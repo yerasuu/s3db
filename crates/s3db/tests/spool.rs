@@ -1,0 +1,250 @@
+//! `SpooledBackend` driven through its public surface only, over an inner
+//! backend that can hold or fail one write the way a slow or flaky network
+//! does. The cases a crash leaves behind (a file of a dead owner) are covered
+//! by backdating the file, as a recovery sweep would find it a minute later.
+
+use anyhow::{Result, anyhow};
+use s3db::{
+    Backend, Cas, DeleteOutcome, ListPage, LocalBackend, LocalEngine, LocalParams, RecoveryReport, SpooledBackend,
+};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
+use tokio::sync::Notify;
+
+fn local(root: &Path) -> Arc<dyn Backend> {
+    Arc::new(LocalBackend::new(&LocalParams {
+        bucket: root.to_string_lossy().into_owned(),
+        engine: LocalEngine::Redb,
+    }))
+}
+
+/// What the first `put_cas` through [`Flaky`] does instead of a plain write.
+#[derive(Debug, Clone, Copy)]
+enum FirstPut {
+    /// Waits for [`Flaky::release`] before writing: a request still in flight.
+    Hold,
+    /// Never reaches the store: the remote is down.
+    Fail,
+}
+
+#[derive(Debug)]
+struct Flaky {
+    inner: Arc<dyn Backend>,
+    first_put: FirstPut,
+    put_armed: AtomicBool,
+    /// While set, every call but the first `put_cas` fails, as during an outage.
+    down: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+impl Flaky {
+    fn new(inner: Arc<dyn Backend>, first_put: FirstPut) -> Arc<Self> {
+        Arc::new(Flaky {
+            inner,
+            first_put,
+            put_armed: AtomicBool::new(true),
+            down: AtomicBool::new(false),
+            entered: Notify::new(),
+            release: Notify::new(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for Flaky {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(anyhow!("remote unreachable"));
+        }
+        self.inner.get(key).await
+    }
+
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        if !self.put_armed.swap(false, Ordering::SeqCst) {
+            if self.down.load(Ordering::SeqCst) {
+                return Err(anyhow!("remote unreachable"));
+            }
+            return self.inner.put_cas(key, body, expected_etag).await;
+        }
+        match self.first_put {
+            FirstPut::Hold => {
+                self.entered.notify_one();
+                self.release.notified().await;
+                self.inner.put_cas(key, body, expected_etag).await
+            }
+            FirstPut::Fail => Err(anyhow!("remote unreachable")),
+        }
+    }
+
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.inner.delete(key).await
+    }
+
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.inner.delete_many(keys).await
+    }
+
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+
+    async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<ListPage> {
+        self.inner.list_page(prefix, after, limit).await
+    }
+
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
+        self.inner.put_stream(key, source).await
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
+        self.inner.get_stream(key, dest).await
+    }
+}
+
+/// A read-modify-write increment, retried on `Conflict` like
+/// `Collection::update`; returns how many conflicts it had to retry.
+async fn increment(backend: &dyn Backend, key: &str) -> Result<usize> {
+    let mut conflicts = 0;
+    loop {
+        let (bytes, etag) = backend.get(key).await?;
+        let n: u64 = std::str::from_utf8(&bytes)?.parse()?;
+        match backend
+            .put_cas(key, (n + 1).to_string().into_bytes(), etag.as_deref())
+            .await?
+        {
+            Cas::Ok => return Ok(conflicts),
+            Cas::Conflict => conflicts += 1,
+        }
+    }
+}
+
+fn spool_files(root: &Path) -> Vec<PathBuf> {
+    match std::fs::read_dir(root) {
+        Ok(entries) => entries.map(|e| e.unwrap().path()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Backdates every spool file past the orphan age, as if its owner had died
+/// a while ago.
+fn age_all(root: &Path) {
+    let old = SystemTime::now() - Duration::from_secs(120);
+    for path in spool_files(root) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+}
+
+/// #331: a sweep that runs while a write is still in flight must not replay
+/// it, or the write lands twice and its caller sees a `Conflict` for its own
+/// landed write.
+#[tokio::test]
+async fn a_sweep_during_an_in_flight_write_does_not_apply_it_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local(&dir.path().join("data"));
+    assert_eq!(store.put_cas("counter", b"0".to_vec(), None).await.unwrap(), Cas::Ok);
+    let flaky = Flaky::new(Arc::clone(&store), FirstPut::Hold);
+    let spooled = Arc::new(SpooledBackend::new(
+        Arc::clone(&flaky) as Arc<dyn Backend>,
+        dir.path().join("spool"),
+    ));
+
+    let writer = tokio::spawn({
+        let spooled = Arc::clone(&spooled);
+        async move { increment(spooled.as_ref(), "counter").await }
+    });
+    flaky.entered.notified().await;
+    let report = spooled.recover_pending().await.unwrap();
+    flaky.release.notify_one();
+    let conflicts = writer.await.unwrap().unwrap();
+
+    assert_eq!(
+        store.get("counter").await.unwrap().0,
+        b"1",
+        "one increment, applied once"
+    );
+    assert_eq!(conflicts, 0, "the writer must not see a conflict for its own write");
+    assert_eq!(report, RecoveryReport::default(), "an in-flight write is not pending");
+}
+
+/// The guarantee the spool exists for: a write that failed while the remote
+/// was down is still delivered, once, by the same live backend's next sweep.
+#[tokio::test]
+async fn a_write_that_failed_during_an_outage_is_replayed_by_the_next_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local(&dir.path().join("data"));
+    let flaky = Flaky::new(Arc::clone(&store), FirstPut::Fail);
+    flaky.down.store(true, Ordering::SeqCst);
+    let spooled = SpooledBackend::new(Arc::clone(&flaky) as Arc<dyn Backend>, dir.path().join("spool"));
+
+    assert!(spooled.put_cas("k", b"value".to_vec(), None).await.is_err());
+    assert_eq!(
+        spooled.recover_pending().await.unwrap(),
+        RecoveryReport {
+            resolved: 0,
+            still_pending: 1
+        },
+        "still down: kept for the next sweep"
+    );
+    flaky.down.store(false, Ordering::SeqCst);
+
+    let report = spooled.recover_pending().await.unwrap();
+    assert_eq!(
+        report,
+        RecoveryReport {
+            resolved: 1,
+            still_pending: 0
+        }
+    );
+    assert_eq!(store.get("k").await.unwrap().0, b"value");
+    assert_eq!(spooled.recover_pending().await.unwrap(), RecoveryReport::default());
+}
+
+/// Same guarantee across a restart: the dead instance's file is adopted by
+/// the next one and its write lands exactly once.
+#[tokio::test]
+async fn a_write_queued_before_a_restart_is_replayed_once_by_the_next_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spool");
+    let store = local(&dir.path().join("data"));
+    assert_eq!(store.put_cas("counter", b"0".to_vec(), None).await.unwrap(), Cas::Ok);
+
+    let flaky = Flaky::new(Arc::clone(&store), FirstPut::Fail);
+    flaky.down.store(true, Ordering::SeqCst);
+    let before = SpooledBackend::new(Arc::clone(&flaky) as Arc<dyn Backend>, &root);
+    let etag = store.get("counter").await.unwrap().1;
+    assert!(before.put_cas("counter", b"1".to_vec(), etag.as_deref()).await.is_err());
+    drop(before);
+    age_all(&root);
+
+    let after = SpooledBackend::new(Arc::clone(&store), &root);
+    let report = after.recover_pending().await.unwrap();
+    assert_eq!(
+        report,
+        RecoveryReport {
+            resolved: 1,
+            still_pending: 0
+        }
+    );
+    assert_eq!(store.get("counter").await.unwrap().0, b"1");
+    assert!(spool_files(&root).is_empty(), "a drained orphan is removed");
+    assert_eq!(after.recover_pending().await.unwrap(), RecoveryReport::default());
+    assert_eq!(store.get("counter").await.unwrap().0, b"1");
+}
