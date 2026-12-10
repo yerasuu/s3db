@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.6.2
+
+### Resilience
+
+- `spool::SpooledBackend::recover_pending` no longer replays an intent whose
+  `put_cas` is still in flight in the same process: each op id is claimed
+  by its writer before the intent is recorded and by a sweep before a
+  replay. A sweep racing a write could land it first, hand the writer a
+  `Cas::Conflict` for its own write, and make a read-modify-write retry
+  (`Collection::update`, a counter) apply it twice.
+- `SpooledBackend::put_cas` reads the key back when the remote call fails:
+  if it holds the exact body just sent, the write landed with its reply
+  lost, the intent is cleared and the call returns `Ok(Cas::Ok)`.
+- `recover_pending` checks the key before replaying: one already holding
+  the intent's exact body is cleared without a write.
+- `SpooledBackend::delete`/`delete_many` drop this instance's queued writes
+  to those keys before deleting, so a later replay of a "must not exist"
+  (`expected_etag = None`) write can't recreate a deleted key.
+- Still undetectable (documented in `spool`): a write whose outcome stayed
+  unknown (remote call and read-back both failed, crash, cancellation) that
+  did land, and whose key another process deleted before the next sweep.
+
 ## v0.6.1
 
 ### Resilience
