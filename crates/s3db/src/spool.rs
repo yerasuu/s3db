@@ -13,23 +13,46 @@
 //! recovery sweep runs.
 //!
 //! [`SpooledBackend::recover_pending`] replays the *exact* original
-//! `(key, expected_etag, body)` as a compare-and-swap. A replay that comes
-//! back `Cas::Conflict` means the key has moved past `expected_etag`: this
-//! write already landed, or another writer won the race under the usual CAS
-//! rules. Either way there's nothing left to redo, so both `Ok` and
-//! `Conflict` clear the intent; only a hard `Err` leaves it for the next
-//! sweep.
+//! `(key, expected_etag, body)` as a compare-and-swap, after checking whether
+//! the key already holds that exact body (then the write landed and only its
+//! record is left to clear). A replay that comes back `Cas::Conflict` means
+//! the key has moved past `expected_etag`: this write landed and was then
+//! overwritten, or another writer won the race under the usual CAS rules.
+//! Either way there's nothing left to redo, so both `Ok` and `Conflict` clear
+//! the intent; only a hard `Err` leaves it for the next sweep.
 //!
-//! An intent is replayed only when nobody in this process owns it. A live
-//! `put_cas` claims its op id before recording the intent and releases it
-//! only after the intent is cleared or the call has returned (or was
-//! cancelled), and a sweep claims the same id before acting on it, then
-//! re-reads the intent under the claim. A sweep therefore never races the
-//! write it would be replaying: replaying an in-flight write lets the replay
-//! land first and hands the original caller a `Conflict` for its own landed
-//! write, which a read-modify-write retry loop then applies again. Another
-//! process's intents are only reachable once its file is adopted, which
-//! `redb`'s lock allows only after that process let go of it.
+//! What keeps a replay from applying a write twice:
+//!
+//! - An intent is replayed only when nobody in this process owns it. A live
+//!   `put_cas` claims its op id before recording the intent and releases it
+//!   only after the intent is cleared or the call has returned (or was
+//!   cancelled), and a sweep claims the same id before acting on it, then
+//!   re-reads the intent under the claim. A sweep therefore never races the
+//!   write it would be replaying: replaying an in-flight write lets the
+//!   replay land first and hands the original caller a `Conflict` for its own
+//!   landed write, which a read-modify-write retry loop then applies again.
+//!   Another process's intents are only reachable once its file is adopted,
+//!   which `redb`'s lock allows only after that process let go of it.
+//! - When the remote call fails, `put_cas` reads the key back before
+//!   returning: if it holds this call's exact body, the write landed (only
+//!   the reply was lost), so the intent is cleared and the caller gets
+//!   `Ok(Cas::Ok)` instead of an error that would leave the write queued.
+//! - A [`Backend::delete`]/[`Backend::delete_many`] through this backend
+//!   first drops every intent this instance still holds for those keys: the
+//!   delete was issued after those writes returned, so replaying one later
+//!   would undo it.
+//!
+//! What it can't rule out: a write whose outcome stayed unknown (the remote
+//! call and the read-back both failed, or the process died or the call was
+//! cancelled mid-request) that did land, and whose key another process
+//! deleted before the next sweep. The backend keeps no record of a deletion,
+//! so the replay of an `expected_etag = None` ("must not exist") write finds
+//! the key absent and creates it again. A replay whose `expected_etag` is a
+//! version the key returns to with the same etag (identical bytes on a
+//! content-hashed etag) also applies again; sealed bodies carry a random
+//! nonce, so that needs an unencrypted caller. And a caller that got an error
+//! and retried the write itself may see it applied twice, once by its retry
+//! and once by the replay; that is the delivery guarantee this module gives.
 //!
 //! Not run automatically: like [`crate::wal::recover_stale`] and
 //! [`crate::txn_update::recover_stale_updates`], calling
@@ -59,7 +82,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::sync::OnceCell;
+use tokio::sync::{Notify, OnceCell};
 
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_writes");
 const DB_EXTENSION: &str = "redb";
@@ -93,6 +116,8 @@ struct WriteSpool {
     /// lock over a set: held only for one insert or remove, never across an
     /// `.await`.
     claimed: Mutex<HashSet<String>>,
+    /// Woken whenever a [`Claim`] is released, for [`Self::claim_waiting`].
+    released: Notify,
 }
 
 /// Exclusive right to act on one intent within this process, released on
@@ -110,6 +135,7 @@ impl Drop for Claim<'_> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.op_id);
+        self.spool.released.notify_waiters();
     }
 }
 
@@ -119,6 +145,7 @@ impl WriteSpool {
             root: root.into(),
             own: OnceCell::new(),
             claimed: Mutex::new(HashSet::new()),
+            released: Notify::new(),
         }
     }
 
@@ -133,6 +160,20 @@ impl WriteSpool {
             spool: self,
             op_id: op_id.to_string(),
         })
+    }
+
+    async fn claim_waiting(&self, op_id: &str) -> Claim<'_> {
+        loop {
+            // Registered before trying, so a release between the failed try
+            // and the `.await` still wakes this task.
+            let released = self.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if let Some(claim) = self.claim(op_id) {
+                return claim;
+            }
+            released.await;
+        }
     }
 
     async fn database(&self) -> Result<&Arc<Database>> {
@@ -350,8 +391,8 @@ impl SpooledBackend {
     /// file that no longer holds it open, never confirmed landed — never one
     /// whose `put_cas` is still running in this process. See this module's
     /// doc comment for why replaying the original `(key, expected_etag, body)`
-    /// is safe, and why this isn't called automatically. Safe to run
-    /// concurrently with writes and with itself.
+    /// is safe, what it can't detect, and why this isn't called
+    /// automatically. Safe to run concurrently with writes and with itself.
     pub async fn recover_pending(&self) -> Result<RecoveryReport> {
         let mut report = RecoveryReport::default();
         if let Some((_, db)) = self.spool.own.get() {
@@ -375,8 +416,8 @@ impl SpooledBackend {
     async fn replay(&self, db: Arc<Database>, report: &mut RecoveryReport) -> Result<usize> {
         let mut still_pending = 0;
         for (op_id, _) in pending_in(Arc::clone(&db)).await? {
-            // Held by a `put_cas` still in flight, or by another sweep:
-            // theirs to finish.
+            // Held by a `put_cas` still in flight, or by another sweep or a
+            // delete: theirs to finish.
             let Some(_claim) = self.spool.claim(&op_id) else {
                 continue;
             };
@@ -384,12 +425,8 @@ impl SpooledBackend {
             let Some(pending) = pending_one(Arc::clone(&db), op_id.clone()).await? else {
                 continue;
             };
-            match self
-                .inner
-                .put_cas(&pending.key, pending.body, pending.expected_etag.as_deref())
-                .await
-            {
-                Ok(_) => {
+            match self.redo(pending).await {
+                Ok(()) => {
                     clear_intent_in(Arc::clone(&db), op_id).await?;
                     report.resolved += 1;
                 }
@@ -401,6 +438,58 @@ impl SpooledBackend {
         }
         report.still_pending += still_pending;
         Ok(still_pending)
+    }
+
+    async fn redo(&self, pending: PendingWrite) -> Result<()> {
+        if self.holds(&pending.key, &pending.body).await? {
+            return Ok(());
+        }
+        self.inner
+            .put_cas(&pending.key, pending.body, pending.expected_etag.as_deref())
+            .await
+            .map(drop)
+    }
+
+    /// Whether `key` currently stores exactly `body`. A sealed body carries a
+    /// random nonce, so a match means this very write landed; for an
+    /// unsealed one it means the key is already in the state the write
+    /// would have produced.
+    async fn holds(&self, key: &str, body: &[u8]) -> Result<bool> {
+        let (stored, etag) = self.inner.get(key).await?;
+        Ok(etag.is_some() && stored == body)
+    }
+
+    /// After the remote call failed: `true` if it landed anyway and its
+    /// intent is cleared. Any failure to tell leaves the intent pending.
+    async fn landed_despite_error(&self, op_id: &str, key: &str) -> Result<bool> {
+        let Some((_, db)) = self.spool.own.get() else {
+            return Ok(false);
+        };
+        let Some(pending) = pending_one(Arc::clone(db), op_id.to_string()).await? else {
+            return Ok(false);
+        };
+        if !self.holds(key, &pending.body).await? {
+            return Ok(false);
+        }
+        clear_intent_in(Arc::clone(db), op_id.to_string()).await?;
+        Ok(true)
+    }
+
+    /// Drops this instance's pending intents for every key `doomed` accepts.
+    /// Waits out an intent another task holds, so a sweep's replay that is
+    /// already under way lands before the delete that follows, not after it.
+    async fn supersede(&self, doomed: impl Fn(&str) -> bool) -> Result<()> {
+        let Some((_, db)) = self.spool.own.get() else {
+            return Ok(());
+        };
+        for (op_id, pending) in pending_in(Arc::clone(db)).await? {
+            if !doomed(&pending.key) {
+                continue;
+            }
+            let _claim = self.spool.claim_waiting(&op_id).await;
+            clear_intent_in(Arc::clone(db), op_id).await?;
+        }
+        Ok(())
     }
 }
 
@@ -425,6 +514,10 @@ impl Backend for SpooledBackend {
         self.inner.get(key).await
     }
 
+    /// Records the intent, then forwards to `inner`. On `Err`, reads the key
+    /// back first: a write that landed with its reply lost returns
+    /// `Ok(Cas::Ok)`, and only one whose outcome is still unknown, or that
+    /// didn't land, stays queued for [`SpooledBackend::recover_pending`].
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         let op_id = random_op_id()?;
         // Before the intent exists, so no sweep ever sees it unowned while
@@ -434,18 +527,32 @@ impl Backend for SpooledBackend {
             .claim(&op_id)
             .context("spool op id already in use (random id collision)")?;
         self.spool.record_intent(&op_id, key, expected_etag, &body).await?;
-        let result = self.inner.put_cas(key, body, expected_etag).await;
-        if result.is_ok() {
-            self.spool.clear_intent(&op_id).await?;
+        match self.inner.put_cas(key, body, expected_etag).await {
+            Ok(cas) => {
+                self.spool.clear_intent(&op_id).await?;
+                Ok(cas)
+            }
+            Err(e) => match self.landed_despite_error(&op_id, key).await {
+                Ok(true) => Ok(Cas::Ok),
+                Ok(false) => Err(e),
+                Err(check) => {
+                    tracing::debug!(target: "s3db::spool", key, error = %check, "could not check a failed write");
+                    Err(e)
+                }
+            },
         }
-        result
     }
 
+    /// Drops this instance's queued writes to `key` before deleting it — see
+    /// this module's doc comment.
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.supersede(|pending| pending == key).await?;
         self.inner.delete(key).await
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        let doomed: HashSet<&str> = keys.iter().map(String::as_str).collect();
+        self.supersede(|pending| doomed.contains(pending)).await?;
         self.inner.delete_many(keys).await
     }
 

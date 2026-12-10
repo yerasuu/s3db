@@ -1,5 +1,5 @@
 //! `SpooledBackend` driven through its public surface only, over an inner
-//! backend that can hold or fail one write the way a slow or flaky network
+//! backend that can hold or lose one write the way a slow or flaky network
 //! does. The cases a crash leaves behind (a file of a dead owner) are covered
 //! by backdating the file, as a recovery sweep would find it a minute later.
 
@@ -25,6 +25,8 @@ fn local(root: &Path) -> Arc<dyn Backend> {
 enum FirstPut {
     /// Waits for [`Flaky::release`] before writing: a request still in flight.
     Hold,
+    /// Writes, then reports an error: the reply was lost after the write landed.
+    LoseReply,
     /// Never reaches the store: the remote is down.
     Fail,
 }
@@ -78,6 +80,10 @@ impl Backend for Flaky {
                 self.entered.notify_one();
                 self.release.notified().await;
                 self.inner.put_cas(key, body, expected_etag).await
+            }
+            FirstPut::LoseReply => {
+                self.inner.put_cas(key, body, expected_etag).await?;
+                Err(anyhow!("connection reset after the request was sent"))
             }
             FirstPut::Fail => Err(anyhow!("remote unreachable")),
         }
@@ -182,6 +188,42 @@ async fn a_sweep_during_an_in_flight_write_does_not_apply_it_twice() {
     );
     assert_eq!(conflicts, 0, "the writer must not see a conflict for its own write");
     assert_eq!(report, RecoveryReport::default(), "an in-flight write is not pending");
+}
+
+/// #332: a create whose reply was lost had landed; once someone deletes the
+/// key, a later sweep must not create it again.
+#[tokio::test]
+async fn a_landed_create_with_a_lost_reply_is_not_resurrected_after_a_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local(&dir.path().join("data"));
+    let flaky = Flaky::new(Arc::clone(&store), FirstPut::LoseReply);
+    let spooled = SpooledBackend::new(flaky as Arc<dyn Backend>, dir.path().join("spool"));
+
+    let put = spooled.put_cas("k", b"value".to_vec(), None).await;
+    assert_eq!(put.unwrap(), Cas::Ok, "the write landed, and the caller is told so");
+    // Another process, which never saw this spool, deletes the key.
+    store.delete("k").await.unwrap();
+
+    spooled.recover_pending().await.unwrap();
+    assert_eq!(store.get("k").await.unwrap().1, None, "a deleted key must stay deleted");
+}
+
+/// #332, when the outcome could not be checked at write time: a delete
+/// through the same backend supersedes the create it had queued.
+#[tokio::test]
+async fn a_delete_through_the_spool_supersedes_a_queued_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local(&dir.path().join("data"));
+    let flaky = Flaky::new(Arc::clone(&store), FirstPut::LoseReply);
+    flaky.down.store(true, Ordering::SeqCst);
+    let spooled = SpooledBackend::new(Arc::clone(&flaky) as Arc<dyn Backend>, dir.path().join("spool"));
+
+    assert!(spooled.put_cas("k", b"value".to_vec(), None).await.is_err());
+    flaky.down.store(false, Ordering::SeqCst);
+    spooled.delete("k").await.unwrap();
+
+    assert_eq!(spooled.recover_pending().await.unwrap(), RecoveryReport::default());
+    assert_eq!(store.get("k").await.unwrap().1, None, "a deleted key must stay deleted");
 }
 
 /// The guarantee the spool exists for: a write that failed while the remote
