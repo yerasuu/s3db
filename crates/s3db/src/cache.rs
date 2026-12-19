@@ -199,7 +199,18 @@ impl Store {
                 let _ = std::fs::remove_file(&path);
                 let opened = std::fs::create_dir_all(dir)
                     .with_context(|| format!("creating {}", dir.display()))
-                    .and_then(|()| Database::create(&path).with_context(|| format!("opening {}", path.display())));
+                    .and_then(|()| Database::create(&path).with_context(|| format!("opening {}", path.display())))
+                    .and_then(|db| {
+                        // Database::create leaves the umask's mode (typically 0644); cached key
+                        // names must not be readable by other accounts.
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                                .with_context(|| format!("restricting {}", path.display()))?;
+                        }
+                        Ok(db)
+                    });
                 let db = match opened {
                     Ok(db) => Some(Arc::new(db)),
                     Err(e) => {

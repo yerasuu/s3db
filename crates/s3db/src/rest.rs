@@ -76,7 +76,12 @@ impl IntoResponse for ApiError {
         let (status, message) = match self {
             ApiError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             ApiError::NotFound(message) => (StatusCode::NOT_FOUND, message),
-            ApiError::Internal(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+            // The full chain can carry object keys and backend/endpoint details; this server has no
+            // auth, so log it and hand the client nothing to enumerate.
+            ApiError::Internal(err) => {
+                tracing::error!(target: "s3db::rest", error = %format!("{err:#}"), "request failed");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string())
+            }
         };
         (status, Json(serde_json::json!({ "error": message }))).into_response()
     }
@@ -146,6 +151,9 @@ async fn list_entries(
     validate_path(&name, "collection name").map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let limit = page.limit.unwrap_or(PAGE).min(PAGE);
     let collection = Collection::new_owned(name);
+    if let Some(after) = page.after.as_deref() {
+        collection.key(after).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    }
     let (entries, next_after) = collection
         .list_names_page(state.backend.as_ref(), page.after.as_deref(), limit)
         .await

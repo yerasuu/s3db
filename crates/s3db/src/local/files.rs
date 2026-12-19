@@ -113,8 +113,14 @@ async fn create_dir_private(dir: &Path) -> Result<()> {
 /// absolute path or any `..` component would otherwise let a caller-
 /// controlled key read/write/delete/list arbitrary paths on disk.
 fn validate_key(key: &str) -> Result<()> {
+    // Allow-list rather than deny-list: on Windows a drive prefix (`C:x`) or a bare root (`\x`)
+    // is not `is_absolute()` yet still replaces or escapes `root` when joined onto it.
     let path = Path::new(key);
-    if path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+    if path.is_absolute()
+        || !path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
         bail!("invalid key {key:?}: must be a relative path with no \"..\" segments");
     }
     Ok(())

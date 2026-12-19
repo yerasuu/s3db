@@ -98,6 +98,14 @@ impl WriteSpool {
                 tokio::task::spawn_blocking(move || -> Result<(PathBuf, Arc<Database>)> {
                     std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
                     let db = Database::create(&path).with_context(|| format!("opening {}", path.display()))?;
+                    // Database::create leaves the umask's mode (typically 0644); the spool holds
+                    // pending write bodies and key names, so keep it owner-only.
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                            .with_context(|| format!("restricting {}", path.display()))?;
+                    }
                     Ok((path, Arc::new(db)))
                 })
                 .await
