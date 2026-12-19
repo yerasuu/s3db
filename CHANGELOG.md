@@ -22,6 +22,19 @@
   unknown (remote call and read-back both failed, crash, cancellation) that
   did land, and whose key another process deleted before the next sweep.
 
+### Security
+
+- `spool` and `cache` `redb` files are owner-only (`0600`); they were left
+  at the umask mode, exposing key names to other accounts.
+- `local` files driver: `validate_key` allow-lists normal path components,
+  closing a Windows drive-prefix/root escape from the bucket directory.
+- `rest`: 500 responses no longer echo the error chain to the (unauthenticated)
+  client; a malformed `?after=` is a 400.
+
+### Dependencies
+
+- Everything updated to latest, including `redb` 5 and `lru` 0.19.
+
 ## v0.6.1
 
 ### Resilience
