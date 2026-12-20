@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.6.3
+
+### Backend drivers
+
+- `Backend::delete_cas(key, expected_etag)`: a compare-and-delete that
+  removes a key only while it still holds the version the caller read, and
+  returns `Cas::Conflict` otherwise (a missing key included). A
+  read-modify-delete no longer discards a write that landed between its
+  read and its delete.
+- `local` (both engines) checks and deletes under the same lock or
+  transaction as `put_cas`. `s3`/`r2` send `DeleteObject` with `If-Match`:
+  an S3-compatible endpoint that ignores that header deletes
+  unconditionally and the client can't tell, so check the endpoint
+  (a `DELETE` with a wrong `If-Match` must answer `412`).
+- A `Backend` implemented outside this crate gets an error from
+  `delete_cas` until it implements it, never a silent unconditional delete.
+
+### Resilience
+
+- `RetryBackend` retries `delete_cas` like `put_cas`: when a retry
+  conflicts and the key is gone, the first attempt landed and the call
+  returns `Ok`.
+- `SpooledBackend::delete_cas` drops this instance's queued writes to the
+  key only when the delete lands, so a later sweep can't recreate it; on a
+  conflict they stay queued. The conditional delete is never spooled itself.
+
 ## v0.6.2
 
 ### Resilience
