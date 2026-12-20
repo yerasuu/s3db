@@ -132,6 +132,35 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// there's no reason one of the two should be able to report what
     /// happened and the other not.
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome>;
+    /// Compare-and-delete: removes `key` only while its etag is still
+    /// `expected_etag`, atomically with that check. [`Cas::Conflict`] when it
+    /// isn't -- including when `key` no longer exists -- and nothing was
+    /// deleted. Unlike [`Self::delete`] this is not best-effort: it is what a
+    /// read-modify-delete sequence uses so a write landing between its read
+    /// and its delete is never discarded with the key.
+    ///
+    /// The provided body fails with a permanent error rather than falling
+    /// back to a read followed by [`Self::delete`], which would reopen exactly
+    /// the window this method exists to close. Every driver and decorator in
+    /// this crate overrides it; a backend implemented outside this crate keeps
+    /// the error until it does the same.
+    ///
+    /// Per driver: `local` (both engines) checks and removes under the same
+    /// lock/transaction as [`Self::put_cas`]. `s3`/`r2` send `DeleteObject`
+    /// with `If-Match`; an S3-compatible endpoint that ignores that header on
+    /// `DELETE` deletes unconditionally, and the client can't tell from the
+    /// response -- see `S3Backend`'s own doc.
+    ///
+    /// # Errors
+    ///
+    /// A transport or storage failure leaves the outcome unknown: the key may
+    /// or may not be gone. Re-read before deciding anything.
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        let _ = expected_etag;
+        Err(permanent(anyhow::anyhow!(
+            "{key}: this backend has no conditional delete (Backend::delete_cas is not implemented)"
+        )))
+    }
     /// Every `(key, size)` under `prefix`, fully paginated internally.
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>>;
     /// Fetches exactly `len` bytes starting at `offset` in `key`'s stored

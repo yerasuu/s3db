@@ -5,6 +5,14 @@
 //! guarantee real S3 gives, so it only needs its endpoint/region derived
 //! from an account id instead of typed in by hand — same `aws-sdk-s3`
 //! client either way.
+//!
+//! [`Backend::delete_cas`] is `DeleteObject` with `If-Match`, which AWS S3
+//! honours on general-purpose buckets. An S3-compatible endpoint that
+//! predates conditional deletes ignores the header and deletes
+//! unconditionally, answering `204` exactly as if the etag had matched, so
+//! the client cannot detect it: on such an endpoint `delete_cas` is only as
+//! safe as a read followed by [`Backend::delete`]. Check the endpoint before
+//! relying on it (send a `DELETE` with a wrong `If-Match` and expect `412`).
 
 use crate::backend::{Backend, Cas, DeleteOutcome};
 use crate::config::{R2Params, S3Params};
@@ -239,6 +247,29 @@ impl Backend for S3Backend {
                     attempted: 1,
                     confirmed: 0,
                 })
+            }
+        }
+    }
+
+    /// `DeleteObject` with `If-Match`. A missing key is a 404, reported as
+    /// `Conflict` like a mismatched etag: the version the caller meant to
+    /// delete is not there either way.
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        let req = self
+            .client
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .if_match(expected_etag);
+        match req.send().await {
+            Ok(_) => Ok(Cas::Ok),
+            Err(err) if is_precondition_failed(&err) || is_not_found(&err) => Ok(Cas::Conflict),
+            Err(err) => {
+                let permanent = status_is_permanent(&err);
+                tag_if(
+                    permanent,
+                    Err(err).with_context(|| format!("couldn't delete {key} from S3")),
+                )
             }
         }
     }

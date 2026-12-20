@@ -90,6 +90,10 @@ impl Backend for LocalBackend {
         self.inner().delete_many(keys).await
     }
 
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        self.inner().delete_cas(key, expected_etag).await
+    }
+
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<crate::backend::ListPage> {
         self.inner().list_page(prefix, after, limit).await
     }

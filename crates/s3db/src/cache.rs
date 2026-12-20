@@ -633,6 +633,14 @@ impl Backend for CachedBackend {
         result
     }
 
+    /// Invalidates whatever the outcome: a `Conflict` means the stored value
+    /// moved past what this cache may hold, an `Err` leaves it unknown.
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        let result = self.inner.delete_cas(key, expected_etag).await;
+        self.remove(key).await;
+        result
+    }
+
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<crate::backend::ListPage> {
         self.inner.list_page(prefix, after, limit).await
     }

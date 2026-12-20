@@ -97,6 +97,13 @@ impl Backend for Flaky {
         self.inner.delete_many(keys).await
     }
 
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(anyhow!("remote unreachable"));
+        }
+        self.inner.delete_cas(key, expected_etag).await
+    }
+
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
         self.inner.list_prefix(prefix).await
     }
@@ -289,4 +296,52 @@ async fn a_write_queued_before_a_restart_is_replayed_once_by_the_next_instance()
     assert!(spool_files(&root).is_empty(), "a drained orphan is removed");
     assert_eq!(after.recover_pending().await.unwrap(), RecoveryReport::default());
     assert_eq!(store.get("counter").await.unwrap().0, b"1");
+}
+
+/// A conditional delete that lands supersedes a queued create the same way a
+/// plain delete does: the create had landed (its reply and read-back were
+/// lost), the caller read it and deleted that version, and a sweep must not
+/// bring it back.
+#[tokio::test]
+async fn a_landed_conditional_delete_supersedes_a_queued_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local(&dir.path().join("data"));
+    let flaky = Flaky::new(Arc::clone(&store), FirstPut::LoseReply);
+    flaky.down.store(true, Ordering::SeqCst);
+    let spooled = SpooledBackend::new(Arc::clone(&flaky) as Arc<dyn Backend>, dir.path().join("spool"));
+
+    assert!(spooled.put_cas("k", b"value".to_vec(), None).await.is_err());
+    flaky.down.store(false, Ordering::SeqCst);
+    let etag = spooled.get("k").await.unwrap().1.unwrap();
+    assert_eq!(spooled.delete_cas("k", &etag).await.unwrap(), Cas::Ok);
+
+    assert_eq!(spooled.recover_pending().await.unwrap(), RecoveryReport::default());
+    assert_eq!(store.get("k").await.unwrap().1, None, "a deleted key must stay deleted");
+}
+
+/// A conditional delete that conflicts removed nothing, so the write it
+/// raced is still owed and the next sweep delivers it.
+#[tokio::test]
+async fn a_conflicting_conditional_delete_keeps_the_queued_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local(&dir.path().join("data"));
+    assert_eq!(store.put_cas("k", b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
+    let read = store.get("k").await.unwrap().1.unwrap();
+    let flaky = Flaky::new(Arc::clone(&store), FirstPut::Fail);
+    flaky.down.store(true, Ordering::SeqCst);
+    let spooled = SpooledBackend::new(Arc::clone(&flaky) as Arc<dyn Backend>, dir.path().join("spool"));
+
+    assert!(spooled.put_cas("k", b"v2".to_vec(), Some(&read)).await.is_err());
+    flaky.down.store(false, Ordering::SeqCst);
+    let stale = format!("{read}-stale");
+    assert_eq!(spooled.delete_cas("k", &stale).await.unwrap(), Cas::Conflict);
+
+    assert_eq!(
+        spooled.recover_pending().await.unwrap(),
+        RecoveryReport {
+            resolved: 1,
+            still_pending: 0
+        }
+    );
+    assert_eq!(store.get("k").await.unwrap().0, b"v2");
 }

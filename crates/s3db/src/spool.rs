@@ -41,6 +41,13 @@
 //!   first drops every intent this instance still holds for those keys: the
 //!   delete was issued after those writes returned, so replaying one later
 //!   would undo it.
+//! - A [`Backend::delete_cas`] holds every intent this instance has for the
+//!   key while it runs and drops them only if the delete lands; on a
+//!   `Conflict` or an error they stay queued, since nothing was superseded.
+//!   The conditional delete itself is never spooled: replaying it later could
+//!   match a key recreated under the same etag (the `local` engines restart
+//!   their version counter at 1) and delete a newer value. An `Err` from it
+//!   leaves its outcome to the caller, who re-reads.
 //!
 //! What it can't rule out: a write whose outcome stayed unknown (the remote
 //! call and the read-back both failed, or the process died or the call was
@@ -554,6 +561,29 @@ impl Backend for SpooledBackend {
         let doomed: HashSet<&str> = keys.iter().map(String::as_str).collect();
         self.supersede(|pending| doomed.contains(pending)).await?;
         self.inner.delete_many(keys).await
+    }
+
+    /// Claims this instance's queued writes to `key` before deleting, so no
+    /// sweep replays one in between, and clears them only once the delete
+    /// landed — see this module's doc comment. Claims are taken in the
+    /// spool's op id order, so two of these on one key can't deadlock.
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        let Some((_, db)) = self.spool.own.get() else {
+            return self.inner.delete_cas(key, expected_etag).await;
+        };
+        let mut held = Vec::new();
+        for (op_id, pending) in pending_in(Arc::clone(db)).await? {
+            if pending.key == key {
+                held.push(self.spool.claim_waiting(&op_id).await);
+            }
+        }
+        let outcome = self.inner.delete_cas(key, expected_etag).await?;
+        if outcome == Cas::Ok {
+            for claim in &held {
+                clear_intent_in(Arc::clone(db), claim.op_id.clone()).await?;
+            }
+        }
+        Ok(outcome)
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {

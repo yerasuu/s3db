@@ -108,6 +108,12 @@ impl Backend for RequestCache {
         result
     }
 
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        let result = self.inner.delete_cas(key, expected_etag).await;
+        self.reads.lock().unwrap().remove(key);
+        result
+    }
+
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<crate::backend::ListPage> {
         self.inner.list_page(prefix, after, limit).await
     }

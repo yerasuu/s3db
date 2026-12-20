@@ -298,6 +298,35 @@ impl Backend for RedbBackend {
         }
     }
 
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        let db = self.database().await?.clone();
+        let key = key.to_string();
+        let expected_etag = expected_etag.to_string();
+        tokio::task::spawn_blocking(move || {
+            let write_txn = db.begin_write().context("beginning redb write transaction")?;
+            let outcome = {
+                let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
+                let current_version = table
+                    .get(key.as_str())
+                    .context("reading from redb")?
+                    .map(|g| g.value().0);
+                if current_version.map(|v| v.to_string()).as_deref() == Some(expected_etag.as_str()) {
+                    table.remove(key.as_str()).context("removing from redb")?;
+                    Cas::Ok
+                } else {
+                    Cas::Conflict
+                }
+            };
+            match outcome {
+                Cas::Ok => write_txn.commit().context("committing redb delete")?,
+                Cas::Conflict => write_txn.abort().context("aborting redb delete")?,
+            }
+            Ok(outcome)
+        })
+        .await
+        .context("redb delete task panicked")?
+    }
+
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         if keys.is_empty() {
             return Ok(DeleteOutcome::default());

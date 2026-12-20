@@ -139,6 +139,14 @@ async fn read_rev(path: &Path) -> Result<Option<u64>> {
     }
 }
 
+async fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
 /// fsyncs a directory itself -- the rename that lands a new name in it is
 /// only as durable as the directory entry that points at it; without this,
 /// power loss right after a successful [`write_atomic`]/[`put_cas`] can
@@ -355,6 +363,31 @@ impl Backend for FilesBackend {
             attempted: 1,
             confirmed: 1,
         })
+    }
+
+    /// Same exclusive lock as [`Self::put_cas`], so the version check and the
+    /// removal are one step for every writer on this machine. Body before
+    /// version, in [`Self::delete`]'s order: a crash between the two leaves a
+    /// key [`Self::get`] already reports as missing.
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        validate_key(key)?;
+        let lock_file = lock_key(&self.lock_path(key), true).await?;
+        let data_path = self.data_path(key);
+        let rev_path = self.rev_path(key);
+        let current = read_rev(&rev_path).await?.map(|n| n.to_string());
+        if current.as_deref() != Some(expected_etag) {
+            return Ok(Cas::Conflict);
+        }
+        let exists = fs::try_exists(&data_path)
+            .await
+            .with_context(|| format!("checking {}", data_path.display()))?;
+        if !exists {
+            return Ok(Cas::Conflict);
+        }
+        remove_if_present(&data_path).await?;
+        remove_if_present(&rev_path).await?;
+        drop(lock_file);
+        Ok(Cas::Ok)
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {

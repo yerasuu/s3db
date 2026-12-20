@@ -237,6 +237,12 @@ impl Backend for MeteredBackend {
         result
     }
 
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        let result = self.inner.delete_cas(key, expected_etag).await;
+        self.record("delete_cas", &result);
+        result
+    }
+
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<crate::backend::ListPage> {
         let result = self.inner.list_page(prefix, after, limit).await;
         self.record("list", &result);
@@ -388,6 +394,51 @@ impl RetryBackend {
         }
     }
 
+    /// [`Self::run_put_cas`]'s reasoning applied to a delete: after a
+    /// transport failure was retried, a `Conflict` may be the first attempt
+    /// having removed the key already. A key now absent is reported as
+    /// `Ok`, since that is the state this delete was meant to leave; one that
+    /// still exists, or a confirming read that keeps failing, stays
+    /// `Conflict` so the caller re-reads.
+    async fn run_delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        let mut attempt = 0;
+        let mut retried_after_failure = false;
+        loop {
+            match self.inner.delete_cas(key, expected_etag).await {
+                Ok(Cas::Conflict) if retried_after_failure => {
+                    return Ok(match self.confirm_absent(key).await {
+                        Ok(true) => Cas::Ok,
+                        Ok(false) | Err(_) => Cas::Conflict,
+                    });
+                }
+                Ok(value) => return Ok(value),
+                Err(err) if crate::backend::is_permanent(&err) => return Err(err),
+                Err(err) if attempt >= self.max_retries => return Err(err),
+                Err(_) => {
+                    retried_after_failure = true;
+                    tokio::time::sleep(self.backoff_for(attempt)).await;
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    /// Whether `key` is gone, retried like [`Self::confirm_own_write`].
+    async fn confirm_absent(&self, key: &str) -> Result<bool> {
+        let mut attempt = 0;
+        loop {
+            match self.inner.get(key).await {
+                Ok((_, etag)) => return Ok(etag.is_none()),
+                Err(err) if crate::backend::is_permanent(&err) => return Err(err),
+                Err(err) if attempt >= self.max_retries => return Err(err),
+                Err(_) => {
+                    tokio::time::sleep(self.backoff_for(attempt)).await;
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
     /// Re-reads `key` up to `max_retries` times (same backoff as
     /// everywhere else here), reporting whether its body matches `body` --
     /// [`Self::run_put_cas`]'s way of telling "this was my own retried
@@ -443,6 +494,10 @@ impl Backend for RetryBackend {
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         self.run(|| self.inner.delete_many(keys)).await
+    }
+
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        self.run_delete_cas(key, expected_etag).await
     }
 
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<crate::backend::ListPage> {
@@ -669,6 +724,11 @@ impl Backend for ThrottledBackend {
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         self.guarded(&self.writes, self.inner.delete_many(keys)).await
+    }
+
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        self.guarded(&self.writes, self.inner.delete_cas(key, expected_etag))
+            .await
     }
 
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<crate::backend::ListPage> {
