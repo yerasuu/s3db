@@ -134,11 +134,13 @@ async fn rerun_after_partial_crash_treats_the_already_applied_op_as_ours() {
     // applied only this one op, then died before reaching the next op --
     // the record is what makes this a genuine "my own prior attempt",
     // distinct from some unrelated write that merely happens to match.
+    let sealed: Vec<_> = ops.iter().map(|op| seal_op(&cipher, op).unwrap()).collect();
     let crashed_record = TxnRecord {
         txn_id: "crashed-attempt".to_string(),
         status: TxnStatus::Preparing,
         started_at_ms: 0,
         ops: ops.clone(),
+        sealed_hashes: sealed.iter().map(|body| sealed_hash(body)).collect(),
     };
     assert_eq!(
         put_json(
@@ -152,14 +154,10 @@ async fn rerun_after_partial_crash_treats_the_already_applied_op_as_ours() {
         .unwrap(),
         Cas::Ok
     );
-    let sealed = cipher
-        .seal(
-            &ops[0].key,
-            &rmp_serde::to_vec_named(&ops[0].value).unwrap(),
-            CompressionStrategy::None,
-        )
-        .unwrap();
-    assert_eq!(backend.put_cas(&ops[0].key, sealed, None).await.unwrap(), Cas::Ok);
+    assert_eq!(
+        backend.put_cas(&ops[0].key, sealed[0].clone(), None).await.unwrap(),
+        Cas::Ok
+    );
 
     let cas = run(&backend, &cipher, ops).await.unwrap();
     assert_eq!(cas, Cas::Ok);
@@ -182,23 +180,18 @@ async fn recover_stale_rolls_back_an_abandoned_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let op = TxnOp::create("a.json".to_string(), &Widget { count: 1 }).unwrap();
+    let sealed = seal_op(&cipher, &op).unwrap();
     let record = TxnRecord {
         txn_id: "deadbeef".to_string(),
         status: TxnStatus::Preparing,
         started_at_ms: 0, // arbitrarily old
         ops: vec![op.clone()],
+        sealed_hashes: vec![sealed_hash(&sealed)],
     };
     put_json(&backend, &txn_key(&record.txn_id), &record, None, &cipher)
         .await
         .unwrap();
     // Simulates the real partial-apply a crashed `run` would leave behind.
-    let sealed = cipher
-        .seal(
-            &op.key,
-            &rmp_serde::to_vec_named(&op.value).unwrap(),
-            CompressionStrategy::None,
-        )
-        .unwrap();
     assert_eq!(backend.put_cas(&op.key, sealed, None).await.unwrap(), Cas::Ok);
 
     let recovered = recover_stale(&backend, &cipher, Duration::ZERO).await.unwrap();

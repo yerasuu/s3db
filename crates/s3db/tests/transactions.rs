@@ -1,0 +1,295 @@
+//! Transactions through the public surface, on a backend where single calls
+//! can be made to fail or stall: what a retry, a sweep and a slow attempt may
+//! and may not do to data that is already committed.
+
+use anyhow::{Result, bail};
+use s3db::txn::{self, TxnOp};
+use s3db::{Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, get_json, put_json};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Semaphore;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Call {
+    Put,
+}
+
+enum Fault {
+    /// Errors without reaching the store.
+    Fail,
+    /// Signals `reached`, then waits for `resume` before going through.
+    Stall {
+        reached: Arc<Semaphore>,
+        resume: Arc<Semaphore>,
+    },
+}
+
+struct Faulty {
+    inner: LocalBackend,
+    /// Each fires once, on the first matching call.
+    faults: Mutex<Vec<(Call, String, Fault)>>,
+}
+
+impl std::fmt::Debug for Faulty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Faulty")
+    }
+}
+
+impl Faulty {
+    /// The `files` engine: it has no native transaction, so it takes the same
+    /// record-and-sweep path as S3.
+    #[allow(deprecated)]
+    fn new(root: &Path) -> Arc<Self> {
+        Arc::new(Faulty {
+            inner: LocalBackend::new(&LocalParams {
+                bucket: root.to_string_lossy().into_owned(),
+                engine: LocalEngine::Files,
+            }),
+            faults: Mutex::default(),
+        })
+    }
+
+    fn inject(&self, call: Call, key_part: &str, fault: Fault) {
+        self.faults.lock().unwrap().push((call, key_part.to_string(), fault));
+    }
+
+    fn stall(&self, call: Call, key_part: &str) -> (Arc<Semaphore>, Arc<Semaphore>) {
+        let (reached, resume) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let fault = Fault::Stall {
+            reached: Arc::clone(&reached),
+            resume: Arc::clone(&resume),
+        };
+        self.inject(call, key_part, fault);
+        (reached, resume)
+    }
+
+    async fn hit(&self, call: Call, key: &str) -> Result<()> {
+        let fault = {
+            let mut faults = self.faults.lock().unwrap();
+            let found = faults.iter().position(|(c, part, _)| *c == call && key.contains(part));
+            found.map(|at| faults.remove(at).2)
+        };
+        match fault {
+            None => {}
+            Some(Fault::Fail) => bail!("injected failure on {key}"),
+            Some(Fault::Stall { reached, resume }) => {
+                reached.add_permits(1);
+                resume.acquire().await?.forget();
+            }
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for Faulty {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.inner.get(key).await
+    }
+
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        self.hit(Call::Put, key).await?;
+        self.inner.put_cas(key, body, expected_etag).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.inner.delete(key).await
+    }
+
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.inner.delete_many(keys).await
+    }
+
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        self.inner.delete_cas(key, expected_etag).await
+    }
+
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
+        self.inner.put_stream(key, source).await
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
+        self.inner.get_stream(key, dest).await
+    }
+}
+
+fn cipher() -> Cipher {
+    Cipher::from_key(&[7; 32], s3db::CipherAlgorithm::default())
+}
+
+async fn value(backend: &Faulty, key: &str) -> Option<i64> {
+    let (value, etag) = get_json::<i64>(backend, key, &cipher()).await.unwrap();
+    etag.map(|_| value)
+}
+
+async fn put(backend: &Faulty, key: &str, value: i64) {
+    let (_, etag) = backend.get(key).await.unwrap();
+    let cas = put_json(backend, key, &value, etag.as_deref(), &cipher())
+        .await
+        .unwrap();
+    assert_eq!(cas, Cas::Ok);
+}
+
+async fn keys(backend: &Faulty, prefix: &str) -> Vec<String> {
+    let listed = backend.list_prefix(prefix).await.unwrap();
+    listed.into_iter().map(|(key, _)| key).collect()
+}
+
+/// Applied in key order: `a` first, `b` second.
+fn batch() -> Vec<TxnOp> {
+    vec![
+        TxnOp::create("data/a".into(), &1i64).unwrap(),
+        TxnOp::create("data/b".into(), &2i64).unwrap(),
+    ]
+}
+
+async fn sweep(backend: &Faulty) -> usize {
+    // The sweep only takes records strictly older than `max_age`.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    txn::recover_stale(backend, &cipher(), Duration::from_millis(1))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn running_a_committed_batch_again_conflicts_and_keeps_its_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    assert_eq!(txn::run(&*backend, &cipher(), batch()).await.unwrap(), Cas::Ok);
+
+    assert_eq!(txn::run(&*backend, &cipher(), batch()).await.unwrap(), Cas::Conflict);
+
+    assert_eq!(value(&backend, "data/a").await, Some(1));
+    assert_eq!(value(&backend, "data/b").await, Some(2));
+}
+
+#[tokio::test]
+async fn sweeping_a_failed_attempt_keeps_what_its_retry_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    backend.inject(Call::Put, "data/b", Fault::Fail);
+    assert!(txn::run(&*backend, &cipher(), batch()).await.is_err());
+    assert_eq!(
+        value(&backend, "data/a").await,
+        Some(1),
+        "the failed attempt created this one"
+    );
+    assert_eq!(txn::run(&*backend, &cipher(), batch()).await.unwrap(), Cas::Ok);
+
+    assert_eq!(sweep(&backend).await, 1);
+
+    assert_eq!(value(&backend, "data/a").await, Some(1));
+    assert_eq!(value(&backend, "data/b").await, Some(2));
+    assert!(keys(&backend, ".conf/txn/").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_attempt_without_a_retry_is_still_rolled_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    backend.inject(Call::Put, "data/b", Fault::Fail);
+    assert!(txn::run(&*backend, &cipher(), batch()).await.is_err());
+
+    assert_eq!(sweep(&backend).await, 1);
+
+    assert_eq!(value(&backend, "data/a").await, None);
+    assert!(keys(&backend, ".conf/txn/").await.is_empty());
+}
+
+/// The retry takes `a` over from the failed attempt, so undoing it is the
+/// retry's job: the failed attempt's record no longer recognizes it.
+#[tokio::test]
+async fn a_retry_that_conflicts_leaves_nothing_of_either_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    backend.inject(Call::Put, "data/b", Fault::Fail);
+    assert!(txn::run(&*backend, &cipher(), batch()).await.is_err());
+    put(&backend, "data/b", 99).await;
+
+    assert_eq!(txn::run(&*backend, &cipher(), batch()).await.unwrap(), Cas::Conflict);
+    sweep(&backend).await;
+
+    assert_eq!(value(&backend, "data/a").await, None);
+    assert_eq!(value(&backend, "data/b").await, Some(99));
+    assert!(keys(&backend, ".conf/txn/").await.is_empty());
+}
+
+/// The first attempt isn't dead, only slow, and wakes up after its retry has
+/// committed the same batch.
+#[tokio::test]
+async fn a_slow_attempt_cannot_undo_the_retry_that_replaced_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    let (reached, resume) = backend.stall(Call::Put, "data/b");
+    let slow = tokio::spawn({
+        let backend = Arc::clone(&backend);
+        async move { txn::run(&*backend, &cipher(), batch()).await }
+    });
+    reached.acquire().await.unwrap().forget();
+    assert_eq!(txn::run(&*backend, &cipher(), batch()).await.unwrap(), Cas::Ok);
+
+    resume.add_permits(1);
+    assert_eq!(slow.await.unwrap().unwrap(), Cas::Conflict);
+
+    assert_eq!(value(&backend, "data/a").await, Some(1));
+    assert_eq!(value(&backend, "data/b").await, Some(2));
+}
+
+/// A record exactly as 0.6.3 and earlier wrote it: no per-op hash.
+async fn put_old_txn_record(backend: &Faulty) {
+    let record = serde_json::json!({
+        "txn_id": "old",
+        "status": "Preparing",
+        "started_at_ms": 1,
+        "ops": [{ "key": "data/a", "value": 1 }, { "key": "data/b", "value": 2 }],
+    });
+    put_json(backend, ".conf/txn/old.json", &record, None, &cipher())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_old_record_of_a_half_applied_batch_is_rolled_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    put_old_txn_record(&backend).await;
+    put(&backend, "data/a", 1).await;
+
+    assert_eq!(sweep(&backend).await, 1);
+
+    assert_eq!(value(&backend, "data/a").await, None);
+    assert!(keys(&backend, ".conf/txn/").await.is_empty());
+}
+
+/// An old record can't tell its own writes from a retry's. With every key
+/// there the batch is whole, so keeping it is right in both cases.
+#[tokio::test]
+async fn an_old_record_of_a_fully_applied_batch_deletes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    put_old_txn_record(&backend).await;
+    put(&backend, "data/a", 1).await;
+    put(&backend, "data/b", 2).await;
+
+    assert_eq!(sweep(&backend).await, 1);
+
+    assert_eq!(value(&backend, "data/a").await, Some(1));
+    assert_eq!(value(&backend, "data/b").await, Some(2));
+    assert!(keys(&backend, ".conf/txn/").await.is_empty());
+}

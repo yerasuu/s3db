@@ -11,6 +11,14 @@
 //! that can be released and re-acquired) because none is needed; that
 //! complexity only shows up once updates are in scope.
 //!
+//! Each attempt recognizes its own writes by a hash of the exact sealed bytes,
+//! kept in its record. Equal *values* prove nothing: a retry of the same batch
+//! writes the same values, and undoing the failed attempt would then delete
+//! what the retry committed. A retry that finds a key left by an earlier
+//! attempt aborts that attempt's record and rewrites the key with its own
+//! bytes, so every key belongs to one attempt at a time. Two identical batches
+//! running at once are resolved the same way: at most one of them commits.
+//!
 //! That protocol is a real transaction only in the sense that it recovers
 //! from a crash partway through — durable record, sweep, rollback. On a
 //! backend with a native transaction (see [`crate::atomic::AtomicBackend`],
@@ -86,14 +94,14 @@ impl ChangePublisher for NoopChangePublisher {
     async fn published(&self, _event: ChangeEvent) {}
 }
 
-/// `Preparing`: ops may or may not all be applied yet -- [`recover_stale`]
-/// only ever touches records in this state. `Committed`: every op landed;
+/// `Preparing`: ops may or may not all be applied yet. `Committed`: every op landed;
 /// the record is deleted right after reaching this state, so in practice
 /// this value is only ever observed transiently, if at all. `Aborting`:
 /// [`recover_stale`] has claimed ownership of a stale `Preparing` record and
 /// is (or already did) roll it back -- this is what stops the original
 /// `run` call, if it's actually still alive and slow rather than dead, from
-/// also trying to commit the same record out from under the sweep.
+/// also trying to commit the same record out from under the sweep. A retry
+/// taking over an earlier attempt's keys claims its record the same way.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 enum TxnStatus {
     #[default]
@@ -114,41 +122,123 @@ struct TxnRecord {
     status: TxnStatus,
     started_at_ms: u64,
     ops: Vec<TxnOp>,
+    /// [`sealed_hash`] of the bytes each op writes, in `ops` order. Empty in a
+    /// record written by 0.6.3 or earlier, which can only be matched by value.
+    #[serde(default)]
+    sealed_hashes: Vec<String>,
+}
+
+impl TxnRecord {
+    fn has_hashes(&self) -> bool {
+        self.sealed_hashes.len() == self.ops.len()
+    }
+
+    /// Whether the object at `op.key` hashing to `hash` is this transaction's
+    /// own write of that same value.
+    fn wrote(&self, op: &TxnOp, hash: &str) -> bool {
+        self.has_hashes()
+            && self
+                .ops
+                .iter()
+                .zip(&self.sealed_hashes)
+                .any(|(own, own_hash)| own.key == op.key && own.value == op.value && own_hash == hash)
+    }
+}
+
+/// FNV-1a, 128-bit, lowercase hex. Every sealed object starts with a random
+/// nonce, so two writes of one value never share their bytes. This only has to
+/// tell those writes apart, not resist someone who can already write to the
+/// bucket, so it isn't worth a cryptographic hash dependency.
+fn sealed_hash(sealed: &[u8]) -> String {
+    const OFFSET_BASIS: u128 = 0x6c62272e07bb014262b821756295c58d;
+    const PRIME: u128 = 0x0000000001000000000000000000013b;
+    let hash = sealed.iter().fold(OFFSET_BASIS, |hash, byte| {
+        (hash ^ u128::from(*byte)).wrapping_mul(PRIME)
+    });
+    format!("{hash:032x}")
+}
+
+fn seal_op(cipher: &Cipher, op: &TxnOp) -> Result<Vec<u8>> {
+    // MessagePack, not JSON -- matches `payload::put_json`'s wire format,
+    // since a `Collection`/entity elsewhere in the app reads this exact key
+    // back through `get_json`/`Collection::get`.
+    let plain = rmp_serde::to_vec_named(&op.value)?;
+    cipher.seal(&op.key, &plain, CompressionStrategy::None)
 }
 
 fn txn_key(txn_id: &str) -> String {
     format!("{TXN_PREFIX}/{txn_id}.json")
 }
 
-/// Whether some *other* transaction's still-durable record claims to have
-/// written `value` at `key` -- the actual evidence [`run_with_publisher`]'s
-/// crash recovery needs to recognize its own prior attempt landing after a
-/// crash. Comparing the stored value to `op.value` alone isn't enough: two
-/// unrelated transactions that happen to write byte-identical content to the
-/// same key (a low-entropy create-only "claim" marker, say) would otherwise
-/// let the second one walk away believing it owns a key the first one
-/// actually holds. A record only survives here while its transaction is
-/// still `Preparing` (or was and crashed) -- [`rollback`] deletes it the
-/// moment a transaction is undone, and a successful commit deletes it right
-/// after -- so this can't mistake an unrelated, already-finished transaction
-/// for the caller's own retry, only a genuinely still-in-flight one.
-async fn find_claiming_record(
+/// Whether the object at `op.key` hashing to `hash` was left by an earlier
+/// attempt that can no longer commit, making it free to take over. An attempt
+/// still `Preparing` is moved to `Aborting` first: it may be slow rather than
+/// dead, and must not commit once a key of its batch has changed hands.
+///
+/// The aborted record stays for [`recover_stale`], because it is the only
+/// trace of whatever else that attempt wrote.
+async fn abort_earlier_attempt(
     backend: &dyn Backend,
     cipher: &Cipher,
-    exclude_txn_id: &str,
-    key: &str,
-    value: &serde_json::Value,
+    own: &TxnRecord,
+    own_etag: Option<&str>,
+    op: &TxnOp,
+    hash: &str,
 ) -> Result<bool> {
+    let own_key = txn_key(&own.txn_id);
     for record_key in list_all_keys(backend, &format!("{TXN_PREFIX}/")).await? {
-        let (record, etag) = get_json::<TxnRecord>(backend, &record_key, cipher).await?;
-        if etag.is_none() || record.txn_id == exclude_txn_id {
+        if record_key == own_key {
             continue;
         }
-        if record.ops.iter().any(|op| op.key == key && op.value == *value) {
-            return Ok(true);
+        let (record, etag) = get_json::<TxnRecord>(backend, &record_key, cipher).await?;
+        let Some(etag) = etag else { continue };
+        if !record.wrote(op, hash) {
+            continue;
         }
+        return match record.status {
+            TxnStatus::Aborting => Ok(true),
+            // Its data is live, only the record's cleanup is missing.
+            TxnStatus::Committed => Ok(false),
+            TxnStatus::Preparing => {
+                // An attempt that has itself been aborted, usually by this
+                // same record's owner, must not take that one down with it.
+                if backend.get(&own_key).await?.1.as_deref() != own_etag {
+                    return Ok(false);
+                }
+                let aborting = TxnRecord {
+                    status: TxnStatus::Aborting,
+                    ..record
+                };
+                // A conflict means it just committed or someone else is
+                // resolving it; neither leaves its keys to this attempt.
+                Ok(put_json(backend, &record_key, &aborting, Some(&etag), cipher).await? == Cas::Ok)
+            }
+        };
     }
     Ok(false)
+}
+
+/// Creates `op.key`, or takes it over from an earlier attempt at the same
+/// write. `false` means somebody else owns the key.
+async fn create_or_take_over(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    own: &TxnRecord,
+    own_etag: Option<&str>,
+    op: &TxnOp,
+    sealed: Vec<u8>,
+) -> Result<bool> {
+    if backend.put_cas(&op.key, sealed.clone(), None).await? == Cas::Ok {
+        return Ok(true);
+    }
+    let (existing, etag) = backend.get(&op.key).await?;
+    let Some(etag) = etag else { return Ok(false) };
+    if !abort_earlier_attempt(backend, cipher, own, own_etag, op, &sealed_hash(&existing)).await? {
+        return Ok(false);
+    }
+    // Rewritten even though the value is the same: from here on the aborted
+    // attempt's rollback no longer recognizes the key as its own.
+    Ok(backend.put_cas(&op.key, sealed, Some(&etag)).await? == Cas::Ok)
 }
 
 /// Real wall-clock time, not a deterministic-replay clock: this is only ever
@@ -180,15 +270,9 @@ async fn run_atomic(
 ) -> Result<Cas> {
     let mut batch = Vec::with_capacity(ops.len());
     for op in &ops {
-        // Same wire format as the CAS-sequential path below and as
-        // `payload::put_json` -- a `Collection`/entity reads this back
-        // through `get_json`/`Collection::get` either way, so the two
-        // protocols must produce byte-identical objects.
-        let plain = rmp_serde::to_vec_named(&op.value)?;
-        let sealed = cipher.seal(&op.key, &plain, CompressionStrategy::None)?;
         batch.push(BatchOp::Put {
             key: op.key.clone(),
-            body: sealed,
+            body: seal_op(cipher, op)?,
             expected_etag: None, // TxnOp is create-only; see the module doc.
         });
     }
@@ -244,13 +328,17 @@ pub async fn run_with_publisher(
     // has no such ordering hazard.
     ops.sort_by(|a, b| a.key.cmp(&b.key));
 
+    // Sealed before the record is written, which has to name these exact bytes.
+    let sealed = ops.iter().map(|op| seal_op(cipher, op)).collect::<Result<Vec<_>>>()?;
+
     let txn_id = random_txn_id()?;
     let record_key = txn_key(&txn_id);
     let record = TxnRecord {
         txn_id: txn_id.clone(),
         status: TxnStatus::Preparing,
         started_at_ms: now_ms(),
-        ops: ops.clone(),
+        ops,
+        sealed_hashes: sealed.iter().map(|body| sealed_hash(body)).collect(),
     };
     match put_json(backend, &record_key, &record, None, cipher).await? {
         Cas::Ok => {}
@@ -263,48 +351,22 @@ pub async fn run_with_publisher(
     // CAS the record from `Preparing` to `Committed`.
     let (_, record_etag) = get_json::<TxnRecord>(backend, &record_key, cipher).await?;
 
-    let mut pending_events = Vec::with_capacity(ops.len());
-    for op in &ops {
-        // MessagePack, not JSON -- matches `payload::put_json`'s wire format,
-        // since a `Collection`/entity elsewhere in the app reads this exact
-        // key back through `get_json`/`Collection::get`.
-        let plain = rmp_serde::to_vec_named(&op.value)?;
-        let sealed = cipher.seal(&op.key, &plain, CompressionStrategy::None)?;
-        match backend.put_cas(&op.key, sealed, None).await? {
-            Cas::Ok => {
-                pending_events.push(ChangeEvent {
-                    key: op.key.clone(),
-                    value: op.value.clone(),
-                });
-                continue;
-            }
-            Cas::Conflict => {
-                let (existing_sealed, existing_etag) = backend.get(&op.key).await?;
-                let is_ours = if existing_etag.is_some() {
-                    let existing_plain = cipher.open(&op.key, &existing_sealed)?;
-                    let existing_value: serde_json::Value = rmp_serde::from_slice(&existing_plain)?;
-                    // Value equality alone isn't identity -- see
-                    // `find_claiming_record`'s doc. Only trust "ours" once a
-                    // still-durable record (not this one) backs it up.
-                    existing_value == op.value
-                        && find_claiming_record(backend, cipher, &txn_id, &op.key, &op.value).await?
-                } else {
-                    false
-                };
-                if is_ours {
-                    // Our own prior attempt at this exact transaction,
-                    // re-running after a crash between this op and the next.
-                    // Its event was already published by that prior attempt
-                    // if the record ever reached Committed, or never should
-                    // be if it didn't -- either way, not appended again here.
-                    continue;
-                }
-                // A genuinely different write got there first -- undo
-                // whatever this attempt already created and give up.
-                rollback(backend, cipher, &record).await?;
-                return Ok(Cas::Conflict);
-            }
+    let mut pending_events = Vec::with_capacity(record.ops.len());
+    for (index, (op, body)) in record.ops.iter().zip(sealed).enumerate() {
+        if !create_or_take_over(backend, cipher, &record, record_etag.as_deref(), op, body).await? {
+            // Somebody else's data is there -- undo what this attempt created
+            // up to here and give up. This op is included in case its write
+            // did land and only the reply was lost.
+            rollback_own(backend, &record, index + 1).await?;
+            delete_object(backend, &record_key).await;
+            return Ok(Cas::Conflict);
         }
+        // An op taken over from an earlier attempt counts too: that attempt
+        // never committed, so it never published it.
+        pending_events.push(ChangeEvent {
+            key: op.key.clone(),
+            value: op.value.clone(),
+        });
     }
 
     let committed = TxnRecord {
@@ -319,48 +381,77 @@ pub async fn run_with_publisher(
             }
             Ok(Cas::Ok)
         }
-        // The record's etag moved out from under us since step 2's read --
-        // the only thing that can do that is `recover_stale` flipping it to
-        // `Aborting`, meaning it already decided this transaction was dead
-        // and is (or just did) roll it back. Doing so ourselves too is safe:
-        // rollback only ever deletes a key if its content still matches
-        // this transaction's own op, so a second pass over the same ops is
-        // a no-op wherever the sweep's pass already ran. `pending_events` is
+        // The record's etag moved out from under us since step 2's read:
+        // `recover_stale` or a retry of this same batch flipped it to
+        // `Aborting`. Rolling back here too is safe, and needed for whatever
+        // this attempt created after that: it only deletes bytes this attempt
+        // wrote, never a key somebody else has rewritten. `pending_events` is
         // dropped, unpublished -- this transaction never reached Committed.
         Cas::Conflict => {
-            rollback(backend, cipher, &committed).await?;
+            rollback_own(backend, &committed, committed.ops.len()).await?;
+            delete_object(backend, &record_key).await;
             Ok(Cas::Conflict)
         }
     }
 }
 
-/// Undoes whatever `record`'s ops actually got applied, then removes the
-/// record itself. Idempotent, and safe to call more than once concurrently
-/// (from [`run`] and [`recover_stale`] both) -- every delete is gated on the
-/// current content still matching exactly what this transaction wrote.
-async fn rollback(backend: &dyn Backend, cipher: &Cipher, record: &TxnRecord) -> Result<()> {
+/// Deletes whatever the first `attempted` ops of `record` created and nobody
+/// has rewritten since. Idempotent, and safe to run from several places at
+/// once: the hash ties each key to this one attempt, and the conditional
+/// delete covers a write landing between the read and the delete.
+///
+/// A failed delete is an error, not something to skip: the caller must keep
+/// the record, which is all a later sweep has to finish the job with.
+async fn rollback_own(backend: &dyn Backend, record: &TxnRecord, attempted: usize) -> Result<()> {
+    for (op, hash) in record.ops.iter().zip(&record.sealed_hashes).take(attempted) {
+        let (sealed, etag) = backend.get(&op.key).await?;
+        let Some(etag) = etag else { continue };
+        if sealed_hash(&sealed) == *hash {
+            // A conflict means the key has just changed hands or is gone.
+            let _ = backend.delete_cas(&op.key, &etag).await?;
+        }
+    }
+    Ok(())
+}
+
+/// [`rollback_own`] for a record without hashes, where an equal value is all
+/// there is to go by and may just as well be a retry's committed write. A
+/// batch with a key missing was visibly left half-applied, so its matching
+/// keys go; one with every key present is left alone, since that is a valid
+/// outcome whoever wrote it and deleting it could destroy committed data.
+async fn rollback_by_value(backend: &dyn Backend, cipher: &Cipher, record: &TxnRecord) -> Result<()> {
+    let mut matching = Vec::new();
+    let mut incomplete = false;
     for op in &record.ops {
         let (sealed, etag) = backend.get(&op.key).await?;
-        if etag.is_none() {
-            continue; // never got created (or something already cleaned it up)
-        }
-        let plain = cipher.open(&op.key, &sealed)?;
-        let value: serde_json::Value = rmp_serde::from_slice(&plain)?;
+        let Some(etag) = etag else {
+            incomplete = true;
+            continue;
+        };
+        let value: serde_json::Value = rmp_serde::from_slice(&cipher.open(&op.key, &sealed)?)?;
         if value == op.value {
-            delete_object(backend, &op.key).await;
+            matching.push((&op.key, etag));
         }
-        // Else: something else legitimately claimed this key after this
-        // transaction gave up on it -- never blind-delete on a mismatch,
-        // that would destroy someone else's real data.
     }
-    delete_object(backend, &txn_key(&record.txn_id)).await;
+    if !incomplete {
+        tracing::warn!(
+            target: "s3db::txn",
+            txn_id = %record.txn_id,
+            "old-format transaction record with every key present: keeping the data"
+        );
+        return Ok(());
+    }
+    for (key, etag) in matching {
+        let _ = backend.delete_cas(key, &etag).await?;
+    }
     Ok(())
 }
 
 /// Sweeps `.conf/txn/` for transactions that have been `Preparing` for
 /// longer than `max_age` and rolls them back -- the recovery path for a
 /// process that crashed mid-[`run`] and never got to either commit or abort
-/// its own record. Returns how many this call actually rolled back.
+/// its own record. Also finishes a stale `Aborting` one, left by a retry that
+/// took over its keys or by a sweep that died halfway. Returns how many this call actually rolled back.
 pub async fn recover_stale(backend: &dyn Backend, cipher: &Cipher, max_age: Duration) -> Result<usize> {
     let keys = list_all_keys(backend, &format!("{TXN_PREFIX}/")).await?;
     let cutoff_ms = max_age.as_millis() as u64;
@@ -369,28 +460,37 @@ pub async fn recover_stale(backend: &dyn Backend, cipher: &Cipher, max_age: Dura
     for key in keys {
         let (record, etag) = get_json::<TxnRecord>(backend, &key, cipher).await?;
         let Some(etag) = etag else { continue };
-        if record.status != TxnStatus::Preparing {
-            continue;
-        }
         if now.saturating_sub(record.started_at_ms) <= cutoff_ms {
             continue;
         }
-        let aborting = TxnRecord {
-            status: TxnStatus::Aborting,
-            ..record
-        };
-        match put_json(backend, &key, &aborting, Some(&etag), cipher).await? {
-            Cas::Ok => {
-                // Ownership has now cleanly transferred to this sweep: the
-                // original `run` call's own step-4 CAS is guaranteed to
-                // lose from here, since the record's etag just changed.
-                rollback(backend, cipher, &aborting).await?;
-                recovered += 1;
+        match record.status {
+            TxnStatus::Committed => continue,
+            // Without hashes there is no telling what was written at these
+            // keys since the sweep that claimed this record died.
+            TxnStatus::Aborting if !record.has_hashes() => continue,
+            TxnStatus::Aborting => rollback_own(backend, &record, record.ops.len()).await?,
+            TxnStatus::Preparing => {
+                let aborting = TxnRecord {
+                    status: TxnStatus::Aborting,
+                    ..record
+                };
+                // Past this CAS the original `run` call's own step-4 CAS is
+                // guaranteed to lose, since the record's etag just changed. A
+                // conflict means someone else (the original caller
+                // mid-commit, a retry, or another sweep) already moved this
+                // record -- leave it alone.
+                if put_json(backend, &key, &aborting, Some(&etag), cipher).await? == Cas::Conflict {
+                    continue;
+                }
+                if aborting.has_hashes() {
+                    rollback_own(backend, &aborting, aborting.ops.len()).await?;
+                } else {
+                    rollback_by_value(backend, cipher, &aborting).await?;
+                }
             }
-            // Someone else (the original caller mid-commit, or another
-            // concurrent sweep) already moved this record -- leave it alone.
-            Cas::Conflict => continue,
         }
+        delete_object(backend, &key).await;
+        recovered += 1;
     }
     Ok(recovered)
 }
