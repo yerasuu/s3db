@@ -14,23 +14,32 @@
 //!
 //! - [`SchemaState::version`] — the highest migration applied.
 //! - [`SchemaState::applied`] — the audit trail, one record per migration.
-//! - [`SchemaState::in_progress`] — the resume cursor, updated once per page.
+//! - [`SchemaState::in_progress`] — the resume cursor, updated after every
+//!   entry rewritten.
 //!
 //! **Why a cursor and not just a version.** A rewrite pass over a large
 //! collection will sometimes die halfway. Without a cursor the only options
 //! are re-running the whole pass — which means feeding already-migrated
 //! entries back through a `Old -> New` transform that has no reason to accept
 //! them — or bumping the version anyway and leaving the tail unmigrated. With
-//! a cursor, a resumed run skips what landed and continues from exactly where
-//! it stopped, so the transform only ever sees `Old` values.
+//! a cursor, a resumed run skips what landed and continues from where it
+//! stopped, so the transform only sees `Old` values.
+//!
+//! **One entry can still be seen twice.** An entry and the cursor are two
+//! objects, so a run that dies after rewriting one and before recording it
+//! (killed, or on a storage error that hides a write that landed) leaves that
+//! single entry looking unmigrated. Only the transform can cover that case, by
+//! recognizing an already-migrated value and answering [`Rewrite::Keep`] or an
+//! error.
 //!
 //! **Writers should be stopped.** This rewrites entries under CAS, so a
-//! concurrent writer's update is never silently clobbered — but it will make
-//! entries fail this pass and land in [`MigrationReport::conflicted`]
-//! instead. Migrating a live collection is possible (re-run until the report
-//! is clean); migrating a quiet one is what this is for.
+//! concurrent writer's update is never silently clobbered — but an entry
+//! that keeps losing to one stops the pass there, unfinished, and lands in
+//! [`MigrationReport::conflicted`]. Migrating a live collection is possible
+//! (re-run until the report is clean); migrating a quiet one is what this is
+//! for.
 
-use crate::backend::Backend;
+use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::collection::Collection;
 use crate::payload::{get_json, put_json};
@@ -40,9 +49,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Entries rewritten per page, and per cursor checkpoint. Small enough that
-/// a crash loses little work, large enough that the checkpoint write is
-/// noise next to the rewrites it covers.
+/// Entry names listed at a time, so a large collection's names are never all
+/// in memory at once.
 const MIGRATE_PAGE: usize = 200;
 
 /// CAS attempts per entry before it's recorded as conflicted.
@@ -70,8 +78,8 @@ pub struct InProgress {
     pub version: u32,
     pub name: String,
     pub started_at_ms: u64,
-    /// Last entry name successfully rewritten. A resume continues strictly
-    /// after this one.
+    /// Last entry name dealt with, rewritten or not. A resume continues
+    /// strictly after this one.
     pub last_name: Option<String>,
     pub entries_rewritten: u64,
 }
@@ -98,15 +106,17 @@ pub struct MigrationReport {
     pub rewritten: u64,
     /// Entries an unchanged transform left alone (`Rewrite::Keep`).
     pub unchanged: u64,
-    /// Entries that lost their CAS race every attempt — a concurrent writer.
-    /// Re-run the migration to pick them up.
+    /// The entry that lost its CAS race every attempt — a concurrent writer —
+    /// and stopped the pass, so never more than one. The migration is not
+    /// recorded as applied: re-run it to continue from this entry.
     pub conflicted: Vec<String>,
     /// Entries that vanished between the listing and the read.
     pub vanished: u64,
 }
 
 impl MigrationReport {
-    /// `true` when nothing needs a re-run.
+    /// `true` when nothing needs a re-run. `false` means the migration is
+    /// still unfinished, whatever else was rewritten.
     pub fn is_clean(&self) -> bool {
         self.conflicted.is_empty()
     }
@@ -177,6 +187,11 @@ pub async fn require_max_known_version(
 /// anything — for adopting this mechanism on data that predates it. Refuses
 /// to lower a recorded version, since that would re-run migrations over
 /// already-migrated entries.
+///
+/// # Errors
+///
+/// Nothing was recorded if the bookkeeping changed while this ran, since the
+/// other writer may have just moved the version past this one.
 pub async fn baseline(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -200,7 +215,9 @@ pub async fn baseline(
         entries_rewritten: 0,
     });
     state.in_progress = None;
-    put_json(backend, &key, &state, etag.as_deref(), cipher).await?;
+    if put_json(backend, &key, &state, etag.as_deref(), cipher).await? == Cas::Conflict {
+        bail!("baseline: {key} changed underneath this call, nothing was recorded -- read it again before retrying");
+    }
     Ok(state)
 }
 
@@ -209,7 +226,9 @@ pub async fn baseline(
 /// Skips entirely (`ran: false`) if the recorded version already covers
 /// `version`. Resumes from the stored cursor if a previous run of this same
 /// version stopped partway. Records the migration as applied only after the
-/// pass reaches the end of the collection.
+/// pass reaches the end of the collection: a pass stopped by a conflicting
+/// writer returns `Ok` with a report that isn't [`MigrationReport::is_clean`],
+/// and has to be run again.
 ///
 /// `transform` sees one deserialized `Old` and returns [`Rewrite`]. It runs
 /// once per entry per attempt, so — like [`Collection::update`]'s mutator —
@@ -266,24 +285,44 @@ where
         let (names, next_after) = collection
             .list_names_page(backend.as_ref(), after.as_deref(), MIGRATE_PAGE)
             .await?;
-        for entry in &names {
+        let mut unsaved = false;
+        for entry in names {
             report.scanned += 1;
-            match rewrite_one::<Old, New, _>(backend.as_ref(), cipher, collection, entry, &transform).await? {
+            let outcome = rewrite_one::<Old, New, _>(backend.as_ref(), cipher, collection, &entry, &transform).await?;
+            match outcome {
                 EntryOutcome::Rewritten => {
                     report.rewritten += 1;
                     progress.entries_rewritten += 1;
                 }
                 EntryOutcome::Unchanged => report.unchanged += 1,
                 EntryOutcome::Vanished => report.vanished += 1,
-                EntryOutcome::Conflicted => report.conflicted.push(entry.clone()),
+                EntryOutcome::Conflicted => {
+                    // The cursor is a single position, so going on would
+                    // either skip this entry for good or, on the re-run, put
+                    // everything rewritten after it through the transform
+                    // again. Stopping short of it is the only safe place.
+                    report.conflicted.push(entry);
+                    state.in_progress = Some(progress);
+                    checkpoint(backend.as_ref(), cipher, &key, &state, state_etag.as_deref()).await?;
+                    return Ok(report);
+                }
+            }
+            progress.last_name = Some(entry);
+            unsaved = true;
+            // Saved per rewritten entry, not per page: whatever the cursor
+            // doesn't cover when a run dies gets transformed a second time.
+            if matches!(outcome, EntryOutcome::Rewritten) {
+                state.in_progress = Some(progress.clone());
+                state_etag = checkpoint(backend.as_ref(), cipher, &key, &state, state_etag.as_deref()).await?;
+                unsaved = false;
             }
         }
-
-        // Checkpoint the cursor once per page: a crash costs at most this
-        // page's rewrites, not the whole pass.
-        progress.last_name = names.last().cloned().or(progress.last_name);
-        state.in_progress = Some(progress.clone());
-        state_etag = checkpoint(backend.as_ref(), cipher, &key, &state, state_etag.as_deref()).await?;
+        // Entries left alone are safe to look at again, so once per page is
+        // enough for them.
+        if unsaved {
+            state.in_progress = Some(progress.clone());
+            state_etag = checkpoint(backend.as_ref(), cipher, &key, &state, state_etag.as_deref()).await?;
+        }
 
         match next_after {
             Some(next) => after = Some(next),
@@ -315,10 +354,15 @@ async fn checkpoint(
     state: &SchemaState,
     expected_etag: Option<&str>,
 ) -> Result<Option<String>> {
-    if put_json(backend, key, state, expected_etag, cipher).await? == crate::backend::Cas::Conflict {
+    if put_json(backend, key, state, expected_etag, cipher).await? == Cas::Conflict {
         bail!("migrate: {key} changed underneath this run -- another migration runner is active");
     }
-    let (_state, etag) = get_json::<SchemaState>(backend, key, cipher).await?;
+    // Taking whatever etag is there now without looking would let this run
+    // carry on over another runner's checkpoint.
+    let (stored, etag) = get_json::<SchemaState>(backend, key, cipher).await?;
+    if stored != *state {
+        bail!("migrate: {key} changed underneath this run -- another migration runner is active");
+    }
     Ok(etag)
 }
 
@@ -351,7 +395,7 @@ where
             Rewrite::Write(new) => new,
             Rewrite::Keep => return Ok(EntryOutcome::Unchanged),
         };
-        if put_json(backend, &entry_key, &new, Some(&etag), cipher).await? == crate::backend::Cas::Ok {
+        if put_json(backend, &entry_key, &new, Some(&etag), cipher).await? == Cas::Ok {
             return Ok(EntryOutcome::Rewritten);
         }
     }
