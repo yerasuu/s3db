@@ -8,3 +8,6 @@
 # path, since cargo test's cwd is each crate's own manifest directory.
 /crates/s3db/local/
 /crates/s3db/data/
+
+# Local task board: it records unfixed vulnerabilities, so it is never published.
+/.brain/
