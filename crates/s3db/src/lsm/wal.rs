@@ -25,14 +25,20 @@
 //! table's own root prefix, so a WAL file moved to another table's path
 //! fails to open rather than replaying someone else's rows.
 //!
-//! [`Wal::replay`] stops at the first *incomplete* frame rather than
-//! erroring -- the one way a crash can corrupt this file is a truncated
-//! write in progress at the moment of the crash, always at the very end,
-//! and stopping there recovers everything before it instead of losing the
-//! whole log over its last, incomplete record. A frame that is complete but
-//! doesn't open is a different thing entirely (a WAL from another table, a
-//! different key, or tampering) and is a hard error: silently continuing
-//! would drop acknowledged writes.
+//! [`Wal::replay`] stops at a *torn tail* rather than erroring -- the one
+//! way a crash can corrupt this file is a truncated write in progress at the
+//! moment of the crash, always at the very end, and stopping there recovers
+//! everything before it instead of losing the whole log over its last,
+//! incomplete record. Anything else is a hard error, because silently
+//! continuing would drop acknowledged writes: a frame that is complete but
+//! doesn't open (a WAL from another table, a different key, or tampering), a
+//! length no append ever writes, or an incomplete frame with intact ones
+//! after it.
+//!
+//! A torn tail has to be cut off before anything is appended after it:
+//! left in place, its length prefix would swallow the next acknowledged
+//! frames. [`Wal::open`] does that for a tail a crash left, and every append
+//! does it for one an earlier failed or cancelled append left.
 //!
 //! [`Wal::rotate`] lets [`super::Table::flush`] hand off the current file to
 //! a sibling `<path>.rotating` name and keep appending new writes to a
@@ -77,7 +83,7 @@ fn rotating_path(path: &Path) -> PathBuf {
 /// correct oldest-first order, before anything opens or replays `path` --
 /// see this module's own doc comment. A no-op if there's no such file,
 /// which is by far the common case (most flushes complete normally).
-pub async fn heal_rotating_wal(path: &Path) -> Result<()> {
+pub async fn heal_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<()> {
     let rotating = rotating_path(path);
     let old_bytes = match fs::read(&rotating).await {
         Ok(bytes) => bytes,
@@ -89,7 +95,11 @@ pub async fn heal_rotating_wal(path: &Path) -> Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
+    // A torn tail is only harmless at the very end of a log: `path`'s frames
+    // are about to follow this one, and it would swallow them.
+    let intact_len = decode_log(&rotating, &old_bytes, cipher, aad)?.intact_len;
     let mut combined = old_bytes;
+    combined.truncate(intact_len);
     combined.extend_from_slice(&current_bytes);
 
     let dir = path.parent().context("WAL path has no parent directory")?;
@@ -132,6 +142,13 @@ pub struct Wal {
     cipher: Cipher,
     /// What every frame's AEAD binds -- see this module's doc comment.
     aad: String,
+    /// Bytes of `file` known to be whole frames -- where the next append
+    /// has to start.
+    intact_len: u64,
+    /// Set while an append is in progress, so it stays set when that append
+    /// fails or its future is dropped: `file` may then hold part of a frame
+    /// past `intact_len`.
+    append_unfinished: bool,
 }
 
 /// The AAD every frame of the WAL for the table rooted at `root` is sealed
@@ -142,10 +159,21 @@ pub fn wal_aad(root: &str) -> String {
 
 impl Wal {
     /// Opens (creating if missing, and any missing parent directories)
-    /// `path` for appending. Doesn't replay it -- see [`Self::replay`],
-    /// called separately so [`super::Table::open`] can build its memtable
-    /// from the result before this handle even exists.
+    /// `path` for appending, cutting off a torn tail first (see this
+    /// module's doc comment). Errors on a log [`Self::replay`] would refuse,
+    /// leaving the file untouched.
     pub async fn open(path: PathBuf, cipher: Cipher, aad: String) -> Result<Self> {
+        Ok(Self::recover(path, cipher, aad).await?.0)
+    }
+
+    /// [`Self::open`] plus what [`Self::replay`] would return, from a single
+    /// read of the file -- so the tail that gets cut off is exactly the one
+    /// the returned rows stop at.
+    pub(super) async fn recover(
+        path: PathBuf,
+        cipher: Cipher,
+        aad: String,
+    ) -> Result<(Self, BTreeMap<LsmKey, MemValue>)> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)
                 .await
@@ -162,12 +190,28 @@ impl Wal {
             .open(&path)
             .await
             .with_context(|| format!("opening WAL {}", path.display()))?;
-        Ok(Wal {
+        let bytes = fs::read(&path)
+            .await
+            .with_context(|| format!("reading WAL {}", path.display()))?;
+        let DecodedLog { rows, intact_len } = decode_log(&path, &bytes, &cipher, &aad)?;
+        let wal = Wal {
             path,
             file,
             cipher,
             aad,
-        })
+            intact_len: intact_len as u64,
+            append_unfinished: false,
+        };
+        if intact_len < bytes.len() {
+            tracing::warn!(
+                target: "s3db::lsm",
+                path = %wal.path.display(),
+                dropped_bytes = bytes.len() - intact_len,
+                "cutting off a WAL record a crash left incomplete"
+            );
+            wal.truncate_to_intact().await?;
+        }
+        Ok((wal, rows))
     }
 
     pub async fn append_put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
@@ -203,12 +247,43 @@ impl Wal {
         let mut frame = Vec::with_capacity(4 + sealed.len());
         frame.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
         frame.extend_from_slice(&sealed);
+        self.discard_unfinished_append().await?;
+        self.append_unfinished = true;
         self.file
             .write_all(&frame)
             .await
             .with_context(|| format!("appending to WAL {}", self.path.display()))?;
         // Durability before this call returns is the entire point of a
         // WAL -- an ack that hasn't hit disk yet isn't a real ack.
+        self.file
+            .sync_all()
+            .await
+            .with_context(|| format!("syncing WAL {}", self.path.display()))?;
+        self.intact_len += frame.len() as u64;
+        self.append_unfinished = false;
+        Ok(())
+    }
+
+    /// Removes whatever an append that failed or was cancelled left behind.
+    /// Nothing may be appended or rotated before this succeeds.
+    async fn discard_unfinished_append(&mut self) -> Result<()> {
+        if !self.append_unfinished {
+            return Ok(());
+        }
+        // Waits for the abandoned write to land, so it can't do so after the
+        // truncation. Its own error was already reported or nobody waits for
+        // it, and its bytes are being discarded either way.
+        let _ = self.file.flush().await;
+        self.truncate_to_intact().await?;
+        self.append_unfinished = false;
+        Ok(())
+    }
+
+    async fn truncate_to_intact(&self) -> Result<()> {
+        self.file
+            .set_len(self.intact_len)
+            .await
+            .with_context(|| format!("truncating WAL {}", self.path.display()))?;
         self.file
             .sync_all()
             .await
@@ -224,7 +299,9 @@ impl Wal {
         self.file
             .set_len(0)
             .await
-            .with_context(|| format!("truncating WAL {}", self.path.display()))
+            .with_context(|| format!("truncating WAL {}", self.path.display()))?;
+        self.intact_len = 0;
+        Ok(())
     }
 
     /// Hands the current file off to its `.rotating` sibling and reopens a
@@ -233,6 +310,7 @@ impl Wal {
     /// file's path; the caller owns cleaning it up (or, on failure, folding
     /// still-undurable records back into the WAL this `Wal` now represents).
     pub async fn rotate(&mut self) -> Result<PathBuf> {
+        self.discard_unfinished_append().await?;
         let rotating = rotating_path(&self.path);
         fs::rename(&self.path, &rotating)
             .await
@@ -243,6 +321,7 @@ impl Wal {
             .open(&self.path)
             .await
             .with_context(|| format!("reopening WAL {}", self.path.display()))?;
+        self.intact_len = 0;
         Ok(rotating)
     }
 
@@ -255,35 +334,76 @@ impl Wal {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
             Err(e) => return Err(e).with_context(|| format!("reading WAL {}", path.display())),
         };
-        let mut out = BTreeMap::new();
-        let mut pos = 0usize;
-        while pos < bytes.len() {
-            let Some(frame) = next_frame(&bytes[pos..]) else {
-                // Incomplete trailing frame: the crash case, see the module
-                // doc. Everything before it is already recovered.
-                break;
-            };
-            let record = cipher.open(aad, frame.sealed).with_context(|| {
-                format!(
-                    "WAL {} has a frame this table's key can't open -- a log from another table, \
-                     a different encryption key, or tampering. Refusing to replay past it rather \
-                     than silently dropping acknowledged writes.",
-                    path.display()
-                )
-            })?;
-            pos += frame.consumed;
-            match parse_record(&record) {
-                Some((_consumed, key, value)) => {
-                    out.insert(key, value);
-                }
-                // A frame that opened but doesn't parse can't come from a
-                // partial write (the AEAD tag covers the whole record), so
-                // this is a real inconsistency rather than the crash case.
-                None => bail!("WAL {} holds a sealed frame that isn't a valid record", path.display()),
-            }
-        }
-        Ok(out)
+        Ok(decode_log(path, &bytes, cipher, aad)?.rows)
     }
+}
+
+/// What a log's bytes describe, and how many of them are whole frames --
+/// anything past `intact_len` is a torn tail.
+struct DecodedLog {
+    rows: BTreeMap<LsmKey, MemValue>,
+    intact_len: usize,
+}
+
+/// `path` only names the log in errors.
+fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<DecodedLog> {
+    let mut rows = BTreeMap::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(frame) = next_frame(&bytes[pos..]) else {
+            if !is_torn_tail(&bytes[pos..], cipher, aad) {
+                bail!(
+                    "WAL {} is damaged at byte {pos}, before its end: what follows isn't a write a crash \
+                     interrupted. Refusing to replay past it rather than silently dropping acknowledged writes.",
+                    path.display()
+                );
+            }
+            break;
+        };
+        let record = cipher.open(aad, frame.sealed).with_context(|| {
+            format!(
+                "WAL {} has a frame this table's key can't open -- a log from another table, \
+                 a different encryption key, or tampering. Refusing to replay past it rather \
+                 than silently dropping acknowledged writes.",
+                path.display()
+            )
+        })?;
+        pos += frame.consumed;
+        match parse_record(&record) {
+            Some((_consumed, key, value)) => {
+                rows.insert(key, value);
+            }
+            // A frame that opened but doesn't parse can't come from a
+            // partial write (the AEAD tag covers the whole record), so
+            // this is a real inconsistency rather than the crash case.
+            None => bail!("WAL {} holds a sealed frame that isn't a valid record", path.display()),
+        }
+    }
+    Ok(DecodedLog { rows, intact_len: pos })
+}
+
+/// Whether `tail`, which doesn't start with a complete frame, is what one
+/// interrupted append leaves at the end of a log -- as opposed to damage in
+/// the middle of it, with acknowledged writes further on.
+fn is_torn_tail(tail: &[u8], cipher: &Cipher, aad: &str) -> bool {
+    if let Some(prefix) = tail.first_chunk::<4>() {
+        match u32::from_le_bytes(*prefix) as usize {
+            // A power loss can persist the file's new size without its data,
+            // which reads back as zeros up to the end.
+            0 => return tail.iter().all(|&byte| byte == 0),
+            // No append ever writes this length, not even partially.
+            len if len > MAX_FRAME_LEN => return false,
+            _ => {}
+        }
+    }
+    // An older version appended after a torn tail, and a damaged length can
+    // point past the end of the file: both look torn from here, and an intact
+    // frame further on is what tells them apart.
+    !(1..tail.len()).any(|at| {
+        next_frame(&tail[at..])
+            .and_then(|frame| cipher.open(aad, frame.sealed).ok())
+            .is_some_and(|record| parse_record(&record).is_some_and(|(consumed, ..)| consumed == record.len()))
+    })
 }
 
 /// One complete frame at the start of `buf`.
@@ -293,7 +413,7 @@ struct Frame<'a> {
 }
 
 /// Reads the frame at the start of `buf` — `None` when `buf` doesn't hold
-/// a complete one (the truncated-tail case [`Wal::replay`] tolerates). The
+/// a complete one (a torn tail, or damage: see [`is_torn_tail`]). The
 /// declared length is bounded before any slice is taken: it is the one
 /// number here that is read before anything is authenticated.
 fn next_frame(buf: &[u8]) -> Option<Frame<'_>> {

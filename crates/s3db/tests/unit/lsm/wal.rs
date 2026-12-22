@@ -174,7 +174,7 @@ async fn heal_rotating_wal_folds_the_leftover_file_back_in_oldest_first_order() 
     wal.append_put(b"b", b"new").await.unwrap(); // a write that landed in the new generation
     drop(wal);
 
-    heal_rotating_wal(&path).await.unwrap();
+    heal_rotating_wal(&path, &test_cipher(), TEST_AAD).await.unwrap();
 
     assert!(
         !dir.path().join("table.wal.rotating").exists(),
@@ -189,6 +189,31 @@ async fn heal_rotating_wal_folds_the_leftover_file_back_in_oldest_first_order() 
     );
 }
 
+/// The rotated file's torn tail stops being at the end of the log once the
+/// newer generation is folded in behind it.
+#[tokio::test]
+async fn heal_rotating_wal_drops_a_torn_tail_instead_of_burying_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("table.wal");
+    let mut wal = Wal::open(path.clone(), test_cipher(), TEST_AAD.to_string())
+        .await
+        .unwrap();
+    wal.append_put(b"a", b"1").await.unwrap();
+    wal.append_put(b"torn", b"never acknowledged").await.unwrap();
+    let rotating = wal.rotate().await.unwrap();
+    wal.append_put(b"b", b"2").await.unwrap();
+    drop(wal);
+    let raw = std::fs::read(&rotating).unwrap();
+    std::fs::write(&rotating, &raw[..raw.len() - 3]).unwrap();
+
+    heal_rotating_wal(&path, &test_cipher(), TEST_AAD).await.unwrap();
+
+    let replayed = Wal::replay(&path, &test_cipher(), TEST_AAD).await.unwrap();
+    assert_eq!(replayed.get(b"a".as_slice()), Some(&MemValue::Put(b"1".to_vec())));
+    assert_eq!(replayed.get(b"b".as_slice()), Some(&MemValue::Put(b"2".to_vec())));
+    assert_eq!(replayed.len(), 2);
+}
+
 #[tokio::test]
 async fn heal_rotating_wal_is_a_no_op_when_nothing_was_rotated() {
     let dir = tempfile::tempdir().unwrap();
@@ -199,7 +224,7 @@ async fn heal_rotating_wal_is_a_no_op_when_nothing_was_rotated() {
     wal.append_put(b"a", b"1").await.unwrap();
     drop(wal);
 
-    heal_rotating_wal(&path).await.unwrap();
+    heal_rotating_wal(&path, &test_cipher(), TEST_AAD).await.unwrap();
 
     let replayed = Wal::replay(&path, &test_cipher(), TEST_AAD).await.unwrap();
     assert_eq!(replayed.get(b"a".as_slice()), Some(&MemValue::Put(b"1".to_vec())));
