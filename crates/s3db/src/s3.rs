@@ -186,14 +186,22 @@ impl Backend for S3Backend {
         let resp = self.client.get_object().bucket(&self.bucket).key(key).send().await;
         match resp {
             Ok(out) => {
-                let etag = out.e_tag().map(str::to_string);
+                // Returned as `None` it would read as "no such key", and a
+                // caller would create over, or default, an object that is
+                // there. Permanent: whatever drops the header does it again.
+                let Some(etag) = out.e_tag().map(str::to_string) else {
+                    return Err(crate::backend::permanent(anyhow::anyhow!(
+                        "S3 returned {key} with no ETag header, which conditional writes depend on \
+                         (check the S3 endpoint/proxy)"
+                    )));
+                };
                 let bytes = out
                     .body
                     .collect()
                     .await
                     .with_context(|| format!("reading body of {key}"))?
                     .into_bytes();
-                Ok((bytes.to_vec(), etag))
+                Ok((bytes.to_vec(), Some(etag)))
             }
             Err(err) if is_not_found(&err) => Ok((Vec::new(), None)),
             Err(err) => {

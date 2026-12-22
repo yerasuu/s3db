@@ -29,6 +29,8 @@ enum Behaviour {
     PauseInResponseBody,
     /// `PUT` reads its headers, then waits for `release` before the body.
     PauseInRequestBody,
+    /// `GET` answers `200` with no `ETag` header.
+    NoEtag,
 }
 
 struct Stub {
@@ -92,10 +94,11 @@ impl Stub {
             let reply = match request.method.as_str() {
                 "GET" => match stored {
                     Some(body) => {
-                        let head = format!(
-                            "HTTP/1.1 200 OK\r\nETag: {ETAG}\r\nContent-Length: {}\r\n\r\n",
-                            body.len()
-                        );
+                        let etag = match self.behaviour {
+                            Behaviour::NoEtag => String::new(),
+                            _ => format!("ETag: {ETAG}\r\n"),
+                        };
+                        let head = format!("HTTP/1.1 200 OK\r\n{etag}Content-Length: {}\r\n\r\n", body.len());
                         let (first, rest) = body.split_at(body.len() / 2);
                         socket.write_all(&[head.as_bytes(), first].concat()).await.unwrap();
                         if self.behaviour == Behaviour::PauseInResponseBody {
@@ -238,6 +241,19 @@ async fn a_slow_upload_of_a_large_body_completes() {
     stub.release.add_permits(1);
     assert_eq!(call.await.unwrap().unwrap(), Cas::Ok);
     assert_eq!(stub.count("PUT"), 1);
+}
+
+/// `(body, None)` is how `Backend::get` says "absent", so an object whose
+/// response lost its `ETag` on the way (a proxy in front of the endpoint)
+/// would be taken for one that doesn't exist.
+#[tokio::test]
+async fn an_object_without_an_etag_is_an_error_not_an_absent_key() {
+    let (_stub, s3) = Stub::start(Behaviour::NoEtag, Some(b"v")).await;
+    let err = s3.get("k").await.unwrap_err();
+    assert!(err.to_string().contains("ETag"), "{err}");
+
+    let (_stub, s3) = Stub::start(Behaviour::NoEtag, None).await;
+    assert_eq!(s3.get("k").await.unwrap(), (Vec::new(), None));
 }
 
 async fn advance(by: Duration) {
