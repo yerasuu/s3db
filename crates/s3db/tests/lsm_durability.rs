@@ -445,3 +445,29 @@ async fn compacting_into_empty_blocks_is_an_error_not_a_panic() {
     assert!(s3db::compact(backend.as_ref(), &cipher(), "t", None, 0).await.is_err());
     assert_eq!(table.scan(None, None).await.unwrap().len(), 2);
 }
+
+/// The log says when and how much this table writes, which is no other
+/// account's business.
+#[cfg(unix)]
+#[tokio::test]
+async fn every_file_of_the_log_is_only_for_its_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |name| std::fs::metadata(dir.path().join(name)).unwrap().permissions().mode() & 0o777;
+    let gate = Gated::new(dir.path(), "/sst/");
+    let table = Table::open(config(gate.clone(), dir.path())).await.unwrap();
+    table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
+    assert_eq!(mode("t.wal"), 0o600, "as created");
+
+    // The second time round, the rotated file is one a rotation created or
+    // healed rather than the one `open` did.
+    for _ in 0..2 {
+        cancel_flush(&table, &gate).await;
+        assert_eq!(mode("t.wal"), 0o600, "after a rotation");
+        assert_eq!(mode("t.wal.rotating"), 0o600, "rotated away");
+        table.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
+    }
+    drop(table);
+    let _reopened = open(dir.path()).await;
+    assert_eq!(mode("t.wal"), 0o600, "healed on open");
+}
