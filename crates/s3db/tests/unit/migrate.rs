@@ -178,6 +178,7 @@ async fn an_interrupted_pass_resumes_from_its_cursor() {
             started_at_ms: 1,
             last_name: Some("w0001".to_string()),
             entries_rewritten: 2,
+            pending: None,
         }),
     };
     crate::payload::put_json(
@@ -234,6 +235,7 @@ async fn a_cursor_from_a_different_version_is_refused_not_discarded() {
                 started_at_ms: 1,
                 last_name: None,
                 entries_rewritten: 0,
+                pending: None,
             }),
         },
         None,

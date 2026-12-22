@@ -6,9 +6,10 @@ use anyhow::{Result, bail};
 use s3db::migrate::{baseline, migrate_entries, schema_state};
 use s3db::{
     Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, LocalBackend, LocalEngine, LocalParams,
-    MigrationReport, Rewrite, SchemaState, put_json,
+    MigrationReport, Rewrite, SchemaState, get_json, put_json,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -32,31 +33,52 @@ struct New {
 #[derive(Debug, Clone, Copy)]
 enum Fault {
     Fail,
+    /// The write lands but its reply is lost.
+    FailLanded,
     Conflict,
+    /// A concurrent writer stores the same value first, under a new etag.
+    Beaten,
     /// The write lands, then another runner's checkpoint replaces it.
     Overtaken,
 }
 
-/// Breaks the next `times` writes to one key.
+/// Breaks the next writes to one key, or one write counted over all of them.
 #[derive(Debug)]
 struct Faulty {
     inner: Arc<dyn Backend>,
-    fault: Mutex<Option<(String, usize, Fault)>>,
+    by_key: Mutex<Option<(String, VecDeque<Fault>)>>,
+    by_count: Mutex<Option<(usize, Fault)>>,
 }
 
 impl Faulty {
     fn on_put(&self, key: &str, times: usize, fault: Fault) {
-        *self.fault.lock().unwrap() = Some((key.to_string(), times, fault));
+        self.on_puts(key, &vec![fault; times]);
+    }
+
+    fn on_puts(&self, key: &str, faults: &[Fault]) {
+        *self.by_key.lock().unwrap() = Some((key.to_string(), faults.iter().copied().collect()));
+    }
+
+    /// Breaks the write that comes after `skipped` more, whatever its key.
+    fn after_puts(&self, skipped: usize, fault: Fault) {
+        *self.by_count.lock().unwrap() = Some((skipped, fault));
+    }
+
+    /// Disarms [`Self::after_puts`]; `true` if it never fired.
+    fn disarm(&self) -> bool {
+        self.by_count.lock().unwrap().take().is_some()
     }
 
     fn next_fault(&self, key: &str) -> Option<Fault> {
-        let mut armed = self.fault.lock().unwrap();
-        let (on, times, fault) = armed.as_mut()?;
-        if on != key || *times == 0 {
-            return None;
+        let mut counted = self.by_count.lock().unwrap();
+        match counted.as_mut() {
+            Some((0, _)) => return counted.take().map(|(_, fault)| fault),
+            Some((skipped, _)) => *skipped -= 1,
+            None => {}
         }
-        *times -= 1;
-        Some(*fault)
+        let mut armed = self.by_key.lock().unwrap();
+        let (on, faults) = armed.as_mut()?;
+        if on == key { faults.pop_front() } else { None }
     }
 }
 
@@ -71,7 +93,16 @@ impl Backend for Faulty {
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         match self.next_fault(key) {
             Some(Fault::Fail) => bail!("injected failure writing {key}"),
+            Some(Fault::FailLanded) => {
+                assert_eq!(self.inner.put_cas(key, body, expected_etag).await?, Cas::Ok);
+                bail!("injected lost reply writing {key}")
+            }
             Some(Fault::Conflict) => Ok(Cas::Conflict),
+            Some(Fault::Beaten) => {
+                let (value, etag) = get_json::<Old>(self.inner.as_ref(), key, &cipher()).await?;
+                put_json(self.inner.as_ref(), key, &value, etag.as_deref(), &cipher()).await?;
+                Ok(Cas::Conflict)
+            }
             Some(Fault::Overtaken) => {
                 let result = self.inner.put_cas(key, body, expected_etag).await?;
                 let (_, etag) = self.inner.get(key).await?;
@@ -116,7 +147,8 @@ async fn people(root: &Path) -> (Arc<Faulty>, Arc<dyn Backend>, Arc<Cipher>) {
             bucket: root.to_string_lossy().into_owned(),
             engine: LocalEngine::Redb,
         })),
-        fault: Mutex::new(None),
+        by_key: Mutex::new(None),
+        by_count: Mutex::new(None),
     });
     let backend: Arc<dyn Backend> = faulty.clone();
     let cipher = Arc::new(cipher());
@@ -157,6 +189,105 @@ async fn a_run_that_dies_mid_page_does_not_transform_its_entries_again() {
 
     let report = rename(&backend, &cipher).await.unwrap();
     assert_eq!((report.scanned, report.rewritten), (2, 2), "only c and d were left");
+    assert_all_migrated_once(&backend, &cipher).await;
+}
+
+#[tokio::test]
+async fn a_rewrite_that_landed_unrecorded_is_not_repeated() {
+    let dir = tempfile::tempdir().unwrap();
+    let (faulty, backend, cipher) = people(dir.path()).await;
+
+    faulty.on_put("people/c.json", 1, Fault::FailLanded);
+    assert!(rename(&backend, &cipher).await.is_err());
+
+    let report = rename(&backend, &cipher).await.unwrap();
+    assert_eq!((report.scanned, report.rewritten), (1, 1), "only d was left");
+    assert_all_migrated_once(&backend, &cipher).await;
+}
+
+/// Whichever write a run dies on, and whether or not that write landed.
+#[tokio::test]
+async fn a_run_that_dies_on_any_write_resumes_without_repeating_one() {
+    for fault in [Fault::Fail, Fault::FailLanded] {
+        let mut skipped = 0;
+        loop {
+            let dir = tempfile::tempdir().unwrap();
+            let (faulty, backend, cipher) = people(dir.path()).await;
+            faulty.after_puts(skipped, fault);
+            let died = rename(&backend, &cipher).await.is_err();
+            if faulty.disarm() {
+                assert!(!died);
+                break;
+            }
+            assert!(died, "{fault:?} after {skipped} writes went unnoticed");
+            rename(&backend, &cipher).await.unwrap();
+            assert_all_migrated_once(&backend, &cipher).await;
+            skipped += 1;
+        }
+        assert!(skipped > 4, "every entry's write was covered");
+    }
+}
+
+/// The write that beat this run's changed the etag without migrating the
+/// entry, so the etag seen before it must not be what a resume compares with.
+#[tokio::test]
+async fn an_entry_a_writer_changed_before_the_run_died_is_still_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let (faulty, backend, cipher) = people(dir.path()).await;
+
+    faulty.on_puts("people/b.json", &[Fault::Beaten, Fault::Fail]);
+    assert!(rename(&backend, &cipher).await.is_err());
+
+    let report = rename(&backend, &cipher).await.unwrap();
+    assert_eq!((report.scanned, report.rewritten), (3, 3), "b, c and d were left");
+    assert_all_migrated_once(&backend, &cipher).await;
+}
+
+/// The bookkeeping as versions without a `pending` field stored it.
+#[tokio::test]
+async fn a_cursor_stored_without_a_pending_rewrite_still_resumes() {
+    #[derive(Serialize)]
+    struct StoredProgress {
+        version: u32,
+        name: String,
+        started_at_ms: u64,
+        last_name: Option<String>,
+        entries_rewritten: u64,
+    }
+    #[derive(Serialize)]
+    struct StoredState {
+        version: u32,
+        applied: Vec<()>,
+        in_progress: Option<StoredProgress>,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_faulty, backend, cipher) = people(dir.path()).await;
+    let (_, etag) = PEOPLE.get::<Old>(backend.as_ref(), &cipher, "a").await.unwrap();
+    let migrated = New {
+        display: "A".to_string(),
+    };
+    PEOPLE
+        .put(backend.as_ref(), &cipher, "a", &migrated, etag.as_deref())
+        .await
+        .unwrap();
+    let stored = StoredState {
+        version: 0,
+        applied: Vec::new(),
+        in_progress: Some(StoredProgress {
+            version: 1,
+            name: "rename".to_string(),
+            started_at_ms: 1,
+            last_name: Some("a".to_string()),
+            entries_rewritten: 1,
+        }),
+    };
+    put_json(backend.as_ref(), STATE_KEY, &stored, None, &cipher)
+        .await
+        .unwrap();
+
+    let report = rename(&backend, &cipher).await.unwrap();
+    assert_eq!((report.scanned, report.rewritten), (3, 3));
     assert_all_migrated_once(&backend, &cipher).await;
 }
 

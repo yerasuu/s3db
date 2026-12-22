@@ -14,7 +14,7 @@
 //!
 //! - [`SchemaState::version`] — the highest migration applied.
 //! - [`SchemaState::applied`] — the audit trail, one record per migration.
-//! - [`SchemaState::in_progress`] — the resume cursor, updated after every
+//! - [`SchemaState::in_progress`] — the resume cursor, updated before every
 //!   entry rewritten.
 //!
 //! **Why a cursor and not just a version.** A rewrite pass over a large
@@ -25,19 +25,20 @@
 //! a cursor, a resumed run skips what landed and continues from where it
 //! stopped, so the transform only sees `Old` values.
 //!
-//! **One entry can still be seen twice.** An entry and the cursor are two
-//! objects, so a run that dies after rewriting one and before recording it
-//! (killed, or on a storage error that hides a write that landed) leaves that
-//! single entry looking unmigrated. Only the transform can cover that case, by
-//! recognizing an already-migrated value and answering [`Rewrite::Keep`] or an
-//! error.
+//! **Why the cursor names the rewrite it is about to do.** An entry and the
+//! cursor are two objects, so a run can die between writing one and the
+//! other. [`InProgress::pending`] is stored first, with the etag the entry had
+//! then: a resume that finds that same etag knows the rewrite never landed,
+//! and one that finds another knows it did.
 //!
 //! **Writers should be stopped.** This rewrites entries under CAS, so a
 //! concurrent writer's update is never silently clobbered — but an entry
 //! that keeps losing to one stops the pass there, unfinished, and lands in
 //! [`MigrationReport::conflicted`]. Migrating a live collection is possible
 //! (re-run until the report is clean); migrating a quiet one is what this is
-//! for.
+//! for. It also has a gap a quiet one doesn't: if a run dies and a writer
+//! replaced its pending entry, the etag moved without the rewrite landing, and
+//! the resume takes that entry for migrated.
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
@@ -72,6 +73,15 @@ pub struct AppliedMigration {
     pub entries_rewritten: u64,
 }
 
+/// The rewrite a run was about to make when it stored its cursor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRewrite {
+    pub name: String,
+    /// The entry's etag before the rewrite. Still being there means the
+    /// rewrite didn't land.
+    pub old_etag: String,
+}
+
 /// A migration that started and hasn't finished — the resume cursor.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InProgress {
@@ -79,9 +89,14 @@ pub struct InProgress {
     pub name: String,
     pub started_at_ms: u64,
     /// Last entry name dealt with, rewritten or not. A resume continues
-    /// strictly after this one.
+    /// strictly after this one, or after [`Self::pending`] if that landed.
     pub last_name: Option<String>,
+    /// Doesn't count [`Self::pending`].
     pub entries_rewritten: u64,
+    /// `None` between rewrites, and in a record stored before this field
+    /// existed.
+    #[serde(default)]
+    pub pending: Option<PendingRewrite>,
 }
 
 /// One collection's migration bookkeeping, at `<prefix>/.schema.json`.
@@ -251,7 +266,7 @@ where
         bail!("migrate_entries: version 0 is the never-migrated baseline, migrations start at 1");
     }
     let key = state_key(collection);
-    let (mut state, mut state_etag) = get_json::<SchemaState>(backend.as_ref(), &key, cipher).await?;
+    let (mut state, state_etag) = get_json::<SchemaState>(backend.as_ref(), &key, cipher).await?;
     if state.version >= version {
         return Ok(MigrationReport::default());
     }
@@ -278,7 +293,16 @@ where
         started_at_ms: now_ms(),
         last_name: None,
         entries_rewritten: 0,
+        pending: None,
     });
+    settle_pending(backend.as_ref(), collection, &mut progress).await?;
+    let mut record = Record {
+        backend: backend.as_ref(),
+        cipher,
+        key,
+        state,
+        etag: state_etag,
+    };
 
     let mut after = progress.last_name.clone();
     loop {
@@ -288,8 +312,7 @@ where
         let mut unsaved = false;
         for entry in names {
             report.scanned += 1;
-            let outcome = rewrite_one::<Old, New, _>(backend.as_ref(), cipher, collection, &entry, &transform).await?;
-            match outcome {
+            match rewrite_one::<Old, New, _>(&mut record, &mut progress, collection, &entry, &transform).await? {
                 EntryOutcome::Rewritten => {
                     report.rewritten += 1;
                     progress.entries_rewritten += 1;
@@ -302,26 +325,17 @@ where
                     // everything rewritten after it through the transform
                     // again. Stopping short of it is the only safe place.
                     report.conflicted.push(entry);
-                    state.in_progress = Some(progress);
-                    checkpoint(backend.as_ref(), cipher, &key, &state, state_etag.as_deref()).await?;
+                    record.save_progress(&progress).await?;
                     return Ok(report);
                 }
             }
             progress.last_name = Some(entry);
             unsaved = true;
-            // Saved per rewritten entry, not per page: whatever the cursor
-            // doesn't cover when a run dies gets transformed a second time.
-            if matches!(outcome, EntryOutcome::Rewritten) {
-                state.in_progress = Some(progress.clone());
-                state_etag = checkpoint(backend.as_ref(), cipher, &key, &state, state_etag.as_deref()).await?;
-                unsaved = false;
-            }
         }
-        // Entries left alone are safe to look at again, so once per page is
-        // enough for them.
+        // Every rewrite already stored the cursor on its way in. This is for
+        // a page of entries left alone, which are safe to look at again.
         if unsaved {
-            state.in_progress = Some(progress.clone());
-            state_etag = checkpoint(backend.as_ref(), cipher, &key, &state, state_etag.as_deref()).await?;
+            record.save_progress(&progress).await?;
         }
 
         match next_after {
@@ -330,40 +344,65 @@ where
         }
     }
 
-    state.version = version;
-    state.applied.push(AppliedMigration {
+    record.state.version = version;
+    record.state.applied.push(AppliedMigration {
         version,
         name: name.to_string(),
         applied_at_ms: now_ms(),
         entries_rewritten: progress.entries_rewritten,
     });
-    state.in_progress = None;
-    checkpoint(backend.as_ref(), cipher, &key, &state, state_etag.as_deref()).await?;
+    record.state.in_progress = None;
+    record.save().await?;
     Ok(report)
 }
 
-/// Writes the bookkeeping object and returns its new etag.
+/// Moves a resumed cursor past the rewrite it was stored for, if that one
+/// landed. If it didn't, the entry is simply the next one of the pass.
+async fn settle_pending(backend: &dyn Backend, collection: &Collection, progress: &mut InProgress) -> Result<()> {
+    let Some(pending) = progress.pending.take() else {
+        return Ok(());
+    };
+    let (_, etag) = backend.get(&collection.key(&pending.name)?).await?;
+    if etag.is_some_and(|etag| etag != pending.old_etag) {
+        progress.last_name = Some(pending.name);
+        progress.entries_rewritten += 1;
+    }
+    Ok(())
+}
+
+/// The bookkeeping object as this run last stored it.
 ///
 /// A conflict here means a second migration runner is working on the same
 /// collection, which is not something to retry into: two runners rewriting
 /// the same entries would each see the other's output as input.
-async fn checkpoint(
-    backend: &dyn Backend,
-    cipher: &Cipher,
-    key: &str,
-    state: &SchemaState,
-    expected_etag: Option<&str>,
-) -> Result<Option<String>> {
-    if put_json(backend, key, state, expected_etag, cipher).await? == Cas::Conflict {
-        bail!("migrate: {key} changed underneath this run -- another migration runner is active");
+struct Record<'a> {
+    backend: &'a dyn Backend,
+    cipher: &'a Cipher,
+    key: String,
+    state: SchemaState,
+    etag: Option<String>,
+}
+
+impl Record<'_> {
+    async fn save_progress(&mut self, progress: &InProgress) -> Result<()> {
+        self.state.in_progress = Some(progress.clone());
+        self.save().await
     }
-    // Taking whatever etag is there now without looking would let this run
-    // carry on over another runner's checkpoint.
-    let (stored, etag) = get_json::<SchemaState>(backend, key, cipher).await?;
-    if stored != *state {
-        bail!("migrate: {key} changed underneath this run -- another migration runner is active");
+
+    async fn save(&mut self) -> Result<()> {
+        let key = &self.key;
+        if put_json(self.backend, key, &self.state, self.etag.as_deref(), self.cipher).await? == Cas::Conflict {
+            bail!("migrate: {key} changed underneath this run -- another migration runner is active");
+        }
+        // Taking whatever etag is there now without looking would let this run
+        // carry on over another runner's checkpoint.
+        let (stored, etag) = get_json::<SchemaState>(self.backend, key, self.cipher).await?;
+        if stored != self.state {
+            bail!("migrate: {key} changed underneath this run -- another migration runner is active");
+        }
+        self.etag = etag;
+        Ok(())
     }
-    Ok(etag)
 }
 
 enum EntryOutcome {
@@ -374,8 +413,8 @@ enum EntryOutcome {
 }
 
 async fn rewrite_one<Old, New, F>(
-    backend: &dyn Backend,
-    cipher: &Cipher,
+    record: &mut Record<'_>,
+    progress: &mut InProgress,
     collection: &Collection,
     name: &str,
     transform: &F,
@@ -385,6 +424,7 @@ where
     New: Serialize,
     F: Fn(Old) -> Result<Rewrite<New>>,
 {
+    let (backend, cipher) = (record.backend, record.cipher);
     let entry_key = collection.key(name)?;
     for _attempt in 0..MAX_ENTRY_ATTEMPTS {
         let (old, etag) = get_json::<Old>(backend, &entry_key, cipher).await?;
@@ -395,7 +435,16 @@ where
             Rewrite::Write(new) => new,
             Rewrite::Keep => return Ok(EntryOutcome::Unchanged),
         };
-        if put_json(backend, &entry_key, &new, Some(&etag), cipher).await? == Cas::Ok {
+        // Again on every attempt: after a lost race the entry has another
+        // etag, which a resume would take for this rewrite having landed.
+        progress.pending = Some(PendingRewrite {
+            name: name.to_string(),
+            old_etag: etag.clone(),
+        });
+        record.save_progress(progress).await?;
+        let written = put_json(backend, &entry_key, &new, Some(&etag), cipher).await?;
+        progress.pending = None;
+        if written == Cas::Ok {
             return Ok(EntryOutcome::Rewritten);
         }
     }
