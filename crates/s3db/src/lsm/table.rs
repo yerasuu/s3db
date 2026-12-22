@@ -18,6 +18,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -490,9 +491,10 @@ impl Table {
     /// a block whose [`super::ColumnStats`] prove no row in it could
     /// possibly match ([`query::Predicate::cannot_match`]) is skipped before ever
     /// being fetched, on top of the key-range skip [`Self::scan`] already
-    /// does. A predicate that can't be decided from stats alone still gets
-    /// the real per-row check below -- pruning only ever removes work, it
-    /// never changes the answer.
+    /// does -- unless its keys overlap rows already read from an older
+    /// SSTable, which it may replace or delete. A predicate that can't be
+    /// decided from stats alone still gets the real per-row check below --
+    /// pruning only ever removes work, it never changes the answer.
     pub async fn scan_typed_where(
         &self,
         start: Option<&[u8]>,
@@ -577,9 +579,9 @@ impl Table {
                 &self.cipher,
                 self.schema.as_ref(),
                 entry,
-                start,
-                end,
+                (start, end),
                 predicates,
+                &merged,
             )
             .await?;
             merged.extend(rows);
@@ -832,15 +834,16 @@ async fn lookup_in_sstable(
 /// whose `[min_key, max_key]` could contain something in `[start, end)` --
 /// blocks are non-overlapping and sorted (see `sstable`'s module doc), so
 /// this is a contiguous run, found and walked without ever touching a block
-/// outside it.
+/// outside it. `older` is what the scan got from the SSTables before this one:
+/// the rows a block here may be hiding.
 async fn scan_sstable(
     backend: &dyn Backend,
     cipher: &Cipher,
     schema: Option<&Schema>,
     entry: &ManifestEntry,
-    start: Option<&[u8]>,
-    end: Option<&[u8]>,
+    (start, end): (Option<&[u8]>, Option<&[u8]>),
     predicates: &[query::Predicate],
+    older: &BTreeMap<LsmKey, MemValue>,
 ) -> Result<Vec<(LsmKey, MemValue)>> {
     let footer_offset = entry
         .byte_len
@@ -861,7 +864,7 @@ async fn scan_sstable(
     };
 
     let mut rows = Vec::new();
-    'block: for (block_idx, block) in block_index.iter().enumerate().skip(first_idx) {
+    for (block_idx, block) in block_index.iter().enumerate().skip(first_idx) {
         if let Some(end) = end
             && block.min_key.as_slice() >= end
         {
@@ -872,12 +875,16 @@ async fn scan_sstable(
         // out-of-range predicate column index (`.get` returns `None`) or a
         // block with no stats for that column just means "can't decide,"
         // never "prune."
-        for predicate in predicates {
-            if let Some(stats) = block.column_stats.get(predicate.column())
-                && predicate.cannot_match(stats)
-            {
-                continue 'block;
-            }
+        let nothing_matches = predicates.iter().any(|predicate| {
+            block
+                .column_stats
+                .get(predicate.column())
+                .is_some_and(|stats| predicate.cannot_match(stats))
+        });
+        // Its rows and tombstones still replace older ones: skipping it while
+        // one of those is in the result would bring the replaced value back.
+        if nothing_matches && !has_key_between(older, &block.min_key, &block.max_key) {
+            continue;
         }
         let sealed_block = backend
             .get_range(&entry.key, block.offset, block.len as u64)
@@ -889,6 +896,12 @@ async fn scan_sstable(
         }));
     }
     Ok(rows)
+}
+
+fn has_key_between(rows: &BTreeMap<LsmKey, MemValue>, min: &[u8], max: &[u8]) -> bool {
+    rows.range::<[u8], _>((Bound::Included(min), Bound::Unbounded))
+        .next()
+        .is_some_and(|(key, _)| key.as_slice() <= max)
 }
 
 #[cfg(test)]

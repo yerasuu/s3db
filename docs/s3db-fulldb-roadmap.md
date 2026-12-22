@@ -212,7 +212,10 @@ paralela.
 > tipos que no coinciden, columna no orderable, bloque sin stats (todo
 > tombstoned, o tabla sin schema) — devuelve `false`: nunca poda de más,
 > como mucho deja de podar. `Table::scan_typed_where` usa eso para saltar
-> bloques enteros sin `get_range` sobre ellos, y aun así vuelve a aplicar
+> bloques enteros sin `get_range` sobre ellos — salvo que el rango de keys
+> del bloque cubra alguna fila ya leída de una SSTable más vieja: ahí el
+> bloque puede traer la versión nueva (o el tombstone) de esa fila, y
+> saltarlo devolvería el valor reemplazado — y aun así vuelve a aplicar
 > el predicado real (`Predicate::matches`) fila por fila sobre lo que sí
 > se trajo — la poda nunca es la fuente de verdad de qué matchea, solo
 > decide qué I/O hace falta para averiguarlo.

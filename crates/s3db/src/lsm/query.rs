@@ -15,7 +15,9 @@
 //! A predicate over a non-orderable column, or one compared against a
 //! block with no stats at all (a schema-less table, or an all-tombstone
 //! block), simply never prunes -- correctness never depends on stats being
-//! present or precise.
+//! present or precise. A block that can't match may still hold the newer
+//! version of a row an older SSTable has a match for, so the scan only skips
+//! it when none of the rows it already read falls in the block's key range.
 
 use super::typed_block::ColumnStats;
 use super::value::Value;
