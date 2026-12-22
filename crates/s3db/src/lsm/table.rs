@@ -20,7 +20,6 @@ use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::fs;
 use tokio::sync::Mutex;
 
 /// 4 MiB — big enough that flushing doesn't dominate write cost, small
@@ -132,7 +131,8 @@ struct State {
     memtable: Memtable,
     /// Rows a [`Table::flush`] took out of `memtable` and hasn't recorded in
     /// the manifest yet: acknowledged, and until then found nowhere else a
-    /// read looks. Older than anything in `memtable`.
+    /// read looks. Older than anything in `memtable`. A flush that fails or is
+    /// cancelled leaves them here for the next one to take along.
     flushing: Option<Arc<Memtable>>,
 }
 
@@ -149,13 +149,13 @@ impl State {
     }
 
     /// Puts rows a flush never published back in the memtable, except those a
-    /// newer write superseded. Returns the ones put back.
-    fn restore_flushing(&mut self) -> BTreeMap<LsmKey, MemValue> {
+    /// newer write superseded.
+    fn restore_flushing(&mut self) {
         let Some(flushing) = self.flushing.take() else {
-            return BTreeMap::new();
+            return;
         };
         let older = Arc::try_unwrap(flushing).map_or_else(|shared| shared.entries().clone(), Memtable::into_entries);
-        self.memtable.merge_older(older)
+        self.memtable.merge_older(older);
     }
 }
 
@@ -588,18 +588,30 @@ impl Table {
         Ok(merged)
     }
 
-    /// `true` when the memtable holds nothing to flush. Distinct from
+    /// Rows an earlier flush took and never published. `None` while a flush
+    /// is running: the ones in `State::flushing` are being dealt with then.
+    fn left_unpublished<'a>(&self, state: &'a State) -> Option<&'a Memtable> {
+        if self.flush_lock.try_lock().is_err() {
+            return None;
+        }
+        state.flushing.as_deref()
+    }
+
+    /// `true` when there is nothing to flush. Distinct from
     /// [`Self::should_flush`], which asks whether a flush is *due*: a table
     /// can hold acked writes that haven't reached the threshold, and a caller
     /// that wants those published anyway (see
     /// [`super::maintenance::LsmMaintenanceConfig::flush_even_if_small`])
     /// needs to tell "nothing to do" apart from "not yet worth it".
     pub async fn is_empty(&self) -> bool {
-        self.state.lock().await.memtable.is_empty()
+        let state = self.state.lock().await;
+        state.memtable.is_empty() && self.left_unpublished(&state).is_none()
     }
 
     pub async fn should_flush(&self) -> bool {
-        self.state.lock().await.memtable.approx_bytes() >= self.flush_threshold_bytes
+        let state = self.state.lock().await;
+        let left_unpublished = self.left_unpublished(&state).map_or(0, Memtable::approx_bytes);
+        state.memtable.approx_bytes() + left_unpublished >= self.flush_threshold_bytes
     }
 
     /// Serializes the entire current memtable into one SSTable object,
@@ -626,26 +638,22 @@ impl Table {
     /// silently lossy across a restart:
     /// - If the object write succeeds but the manifest append fails, the
     ///   object sits in the bucket unreferenced by anything (a leak a
-    ///   future GC sweep could reclaim) -- but [`Self::abort_flush`] has put
-    ///   these rows (and, transitively, the rotated file's records) back
-    ///   somewhere replayable, so a crash or retry still recovers and
-    ///   flushes them again properly.
+    ///   future GC sweep could reclaim) -- but the rows and the rotated file
+    ///   are still there, so a crash or retry recovers and flushes them
+    ///   again properly.
     /// - If the manifest append succeeds but deleting the rotated file
-    ///   afterward fails, `Table::open`'s startup healing step folds it
-    ///   back into the live WAL next time -- replaying it again just
+    ///   afterward fails, the next rotation or `Table::open` folds it
+    ///   back into the live WAL -- replaying it again just
     ///   flushes the same rows into a second, redundant SSTable -- wasteful,
     ///   not incorrect: [`Self::get`] already prefers the newest manifest
     ///   entry for any key, and overlapping SSTables are a normal LSM state
     ///   regardless of how they arose.
     ///
-    /// Every failure path between the drain and the manifest append goes
-    /// through [`Self::abort_flush`], which restores the drained rows into
-    /// the (possibly, by then, no-longer-empty) live memtable and
-    /// re-persists exactly the ones a newer write hasn't already superseded
-    /// -- without that, they'd only still exist in the rotated file, which
-    /// nothing re-replays into this already-open `Table` until its next
-    /// restart, so `get`/`scan` would silently stop seeing them for as long
-    /// as the process keeps running.
+    /// Rows leave `State::flushing`, and their records the rotated file, only
+    /// once the manifest lists them. That needs no cleanup on failure, which
+    /// matters because dropping this future (a timeout, a shutdown) gives no
+    /// chance to run any: failed or cancelled, the rows stay readable, stay
+    /// replayable, and go out with the next flush.
     pub async fn flush(&self) -> Result<Option<FlushedSSTable>> {
         self.ensure_writable().await?;
         // Held for this whole call, including the network I/O below --
@@ -654,16 +662,21 @@ impl Table {
         let _flush_guard = self.flush_lock.lock().await;
         let (flushing, rotating_path) = {
             let mut state = self.state.lock().await;
-            if state.memtable.is_empty() {
+            if state.memtable.is_empty() && state.flushing.is_none() {
                 return Ok(None);
             }
-            let flushing = Arc::new(std::mem::take(&mut state.memtable));
+            // Before touching the rows: if this fails or is cancelled they
+            // are still where they were.
             let rotating_path = state
                 .wal
                 .as_mut()
                 .expect("a writable table always has a WAL")
                 .rotate()
                 .await?;
+            // The rotated file now also holds an unpublished earlier flush's
+            // records, so this one has to publish those rows too.
+            state.restore_flushing();
+            let flushing = Arc::new(std::mem::take(&mut state.memtable));
             state.flushing = Some(Arc::clone(&flushing));
             (flushing, rotating_path)
         };
@@ -671,36 +684,30 @@ impl Table {
         // Decided before building: every block and the footer bind this key
         // into their own AAD (see `sstable`'s module doc), so `build` needs
         // to know it up front, not after sealing.
-        let (key, flushed_at_ms) = match sstable::new_object_key(&self.root) {
-            Ok(v) => v,
-            Err(err) => return self.abort_flush(&rotating_path, err).await,
-        };
-        let (object, meta) = match sstable::build(
+        let (key, flushed_at_ms) = sstable::new_object_key(&self.root)?;
+        let (object, meta) = sstable::build(
             &self.cipher,
             &key,
             self.schema.as_ref(),
             flushing.entries(),
             self.rows_per_block,
-        ) {
-            Ok(v) => v,
-            Err(err) => return self.abort_flush(&rotating_path, err).await,
-        };
+        )?;
 
-        match self.backend.put_cas(&key, object, None).await {
-            Ok(Cas::Ok) => {}
+        match self.backend.put_cas(&key, object, None).await? {
+            Cas::Ok => {}
             // The key includes a millisecond timestamp plus 128 bits of
             // randomness -- a genuine collision here would mean a bug
             // elsewhere, not a race worth retrying (same reasoning
             // `crate::txn::run_with_publisher` already applies to its own
             // random transaction id).
-            Ok(Cas::Conflict) => {
-                let err = anyhow::anyhow!("SSTable key collision at {key} (should never happen)");
-                return self.abort_flush(&rotating_path, err).await;
-            }
-            Err(err) => return self.abort_flush(&rotating_path, err).await,
+            Cas::Conflict => anyhow::bail!("SSTable key collision at {key} (should never happen)"),
         }
 
-        if let Err(err) = manifest::append(
+        // If this fails, the SSTable object itself is already durable in the
+        // bucket, just not referenced by the manifest -- same "future GC
+        // sweep can reclaim the leaked object" trade-off this method's own
+        // doc comment already accepts.
+        manifest::append(
             self.backend.as_ref(),
             &self.cipher,
             &self.root,
@@ -714,22 +721,15 @@ impl Table {
                 flushed_at_ms,
             },
         )
-        .await
-        {
-            // The SSTable object itself is already durable in the bucket at
-            // this point, just not yet referenced by the manifest -- same
-            // "future GC sweep can reclaim the leaked object" trade-off this
-            // method's own doc comment already accepts.
-            return self.abort_flush(&rotating_path, err).await;
-        }
+        .await?;
 
         self.state.lock().await.flushing = None;
         // Durable: this rotated file's records are now redundant with the
         // new manifest entry -- best-effort cleanup, same tolerance as
         // every other "leaked file, not a correctness problem" path in this
-        // crate (if this fails, `Table::open`'s healing step still cleans
-        // it up correctly on the next restart).
-        let _ = fs::remove_file(&rotating_path).await;
+        // crate (if this fails, the next rotation or `Table::open` folds it
+        // in correctly). Blocking on purpose, see `super::wal`'s module doc.
+        let _ = std::fs::remove_file(&rotating_path);
 
         Ok(Some(FlushedSSTable {
             key,
@@ -739,37 +739,6 @@ impl Table {
             byte_len: meta.byte_len,
             footer_len: meta.footer_len,
         }))
-    }
-
-    /// Undoes a failed [`Self::flush`] attempt: merges its rows back into
-    /// the live memtable (a key a write already landed on since the drain
-    /// keeps that newer value -- see [`Memtable::merge_older`]) and
-    /// re-persists exactly the restored entries into the current WAL
-    /// generation, then returns `err` as this call's own result.
-    async fn abort_flush(&self, rotating_path: &std::path::Path, err: anyhow::Error) -> Result<Option<FlushedSSTable>> {
-        let mut state = self.state.lock().await;
-        let restored = state.restore_flushing();
-        let Some(wal) = state.wal.as_mut() else {
-            // Only a writable table ever gets here (`flush` refuses on a
-            // read-only one), so there is nothing to restore into.
-            return Err(err);
-        };
-        for (key, value) in &restored {
-            let appended = match value {
-                MemValue::Put(bytes) => wal.append_put(key, bytes).await,
-                MemValue::Tombstone => wal.append_delete(key).await,
-            };
-            if appended.is_err() {
-                // Couldn't re-persist to the new WAL generation -- leave
-                // `rotating_path` alone rather than deleting it, so
-                // `Table::open`'s healing step can still recover these
-                // records from it if the process goes down before a later
-                // flush attempt succeeds.
-                return Err(err);
-            }
-        }
-        let _ = fs::remove_file(rotating_path).await;
-        Err(err)
     }
 
     /// `true` once this table's manifest has accumulated enough SSTables

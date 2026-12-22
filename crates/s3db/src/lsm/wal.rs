@@ -43,12 +43,17 @@
 //! [`Wal::rotate`] lets [`super::Table::flush`] hand off the current file to
 //! a sibling `<path>.rotating` name and keep appending new writes to a
 //! fresh one at `path`, so a flush's SSTable build + bucket write can run
-//! without blocking those new writes on the same lock. If the process dies
-//! before the flush finishes cleaning that rotated file up,
-//! [`heal_rotating_wal`] (called from [`super::Table::open`]) folds it back
-//! into `path`, oldest-first, before anything replays it -- from then on
-//! it's exactly as if the crash had happened before the flush ever started
-//! rotating.
+//! without blocking those new writes on the same lock. A flush that fails or
+//! is cancelled just leaves the rotated file there: until the rows are
+//! published it's their only copy on disk, so [`heal_rotating_wal`] folds it
+//! back into `path`, oldest-first, before the next rotation reuses its name
+//! or, if the process died, before [`super::Table::open`] replays anything --
+//! from then on it's exactly as if that flush had never started.
+//!
+//! The renames and removals of those two files are plain blocking calls, not
+//! `tokio::fs` ones: a `tokio::fs` operation still runs after its future is
+//! dropped, so one from a cancelled flush could land on a *later* rotation's
+//! file. They touch only directory entries, so they don't hold a worker up.
 
 use super::LsmKey;
 use super::memtable::MemValue;
@@ -77,17 +82,20 @@ fn rotating_path(path: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
-/// Folds a leftover `<path>.rotating` file (left behind by a process that
-/// died between [`Wal::rotate`] and the flush that triggered it either
-/// finishing or cleaning the rotated file back up) into `path`, in the
-/// correct oldest-first order, before anything opens or replays `path` --
-/// see this module's own doc comment. A no-op if there's no such file,
-/// which is by far the common case (most flushes complete normally).
-pub async fn heal_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<()> {
+/// Folds a leftover `<path>.rotating` file (left behind by a flush that
+/// failed, was cancelled, or died with its process) into `path`, in the
+/// correct oldest-first order -- see this module's own doc comment. `None`
+/// if there's no such file, which is by far the common case (most flushes
+/// complete normally).
+///
+/// Otherwise `path` is a new file, so a [`Wal`] already open on it has to
+/// continue on the handle and length returned here. Nothing is awaited after
+/// `path` is replaced, so a caller can't be cancelled before it gets them.
+pub async fn heal_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Option<(fs::File, u64)>> {
     let rotating = rotating_path(path);
     let old_bytes = match fs::read(&rotating).await {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("reading {}", rotating.display())),
     };
     let current_bytes = match fs::read(path).await {
@@ -108,16 +116,20 @@ pub async fn heal_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Resul
         .tempfile_in(dir)
         .with_context(|| format!("creating temp file in {}", dir.display()))?;
     let tmp_path = tmp.into_temp_path();
-    fs::write(&tmp_path, &combined)
-        .await
-        .with_context(|| format!("writing {}", tmp_path.display()))?;
-    let file = fs::File::open(&tmp_path)
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(&tmp_path)
         .await
         .with_context(|| format!("reopening {}", tmp_path.display()))?;
+    file.write_all(&combined)
+        .await
+        .with_context(|| format!("writing {}", tmp_path.display()))?;
+    file.flush()
+        .await
+        .with_context(|| format!("writing {}", tmp_path.display()))?;
     file.sync_all()
         .await
         .with_context(|| format!("syncing {}", tmp_path.display()))?;
-    drop(file);
     tmp_path
         .persist(path)
         .with_context(|| format!("healing WAL -> {}", path.display()))?;
@@ -126,8 +138,8 @@ pub async fn heal_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Resul
     // cleanup, same tolerance as every other post-recovery tidy-up in this
     // crate; a leftover `.rotating` file next to an already-healed `path`
     // is harmless (nothing reads it unless it's about to be healed again).
-    let _ = fs::remove_file(&rotating).await;
-    Ok(())
+    let _ = std::fs::remove_file(&rotating);
+    Ok(Some((file, combined.len() as u64)))
 }
 
 /// Ceiling on one frame's sealed length, so a corrupt or hostile length
@@ -313,21 +325,31 @@ impl Wal {
 
     /// Hands the current file off to its `.rotating` sibling and reopens a
     /// fresh, empty file at this `Wal`'s own path for it to keep appending
-    /// to -- see this module's doc comment. Returns the rotated-away
-    /// file's path; the caller owns cleaning it up (or, on failure, folding
-    /// still-undurable records back into the WAL this `Wal` now represents).
+    /// to -- see this module's doc comment. A sibling an earlier rotation
+    /// left behind is folded in first, so its records end up in the new one
+    /// instead of being replaced by it. Returns the rotated-away file's path;
+    /// the caller removes it once its records are durable elsewhere, and
+    /// leaves it alone otherwise.
+    ///
+    /// On error or cancellation no record is lost and this `Wal` can still
+    /// append: its handle follows its file wherever a rename took it.
     pub async fn rotate(&mut self) -> Result<PathBuf> {
         self.discard_unfinished_append().await?;
+        if let Some((file, len)) = heal_rotating_wal(&self.path, &self.cipher, &self.aad).await? {
+            self.file = file;
+            self.intact_len = len;
+        }
         let rotating = rotating_path(&self.path);
-        fs::rename(&self.path, &rotating)
-            .await
+        std::fs::rename(&self.path, &rotating)
             .with_context(|| format!("rotating WAL {} -> {}", self.path.display(), rotating.display()))?;
-        self.file = OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options
             .open(&self.path)
-            .await
             .with_context(|| format!("reopening WAL {}", self.path.display()))?;
+        self.file = fs::File::from_std(file);
         self.intact_len = 0;
         Ok(rotating)
     }

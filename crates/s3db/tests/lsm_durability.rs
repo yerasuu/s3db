@@ -279,3 +279,94 @@ async fn a_scan_overtaken_by_a_whole_flush_still_sees_its_rows() {
     let (scanned, ()) = tokio::join!(table.scan(None, None), flush);
     assert_eq!(scanned.unwrap(), vec![(b"a".to_vec(), b"1".to_vec())]);
 }
+
+/// Stops a flush of `table` at the write `gate` holds, by dropping it.
+async fn cancel_flush(table: &Table, gate: &Gated) {
+    tokio::select! {
+        _ = table.flush() => panic!("the flush finished before it could be cancelled"),
+        () = gate.arrival() => {}
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_flush_loses_nothing() {
+    for held_write in ["/sst/", "MANIFEST"] {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Gated::new(dir.path(), held_write);
+        let table = Table::open(config(gate.clone(), dir.path()).with_flush_threshold_bytes(1))
+            .await
+            .unwrap();
+        table.put(b"kept".to_vec(), b"1".to_vec()).await.unwrap();
+        table.put(b"changed".to_vec(), b"old".to_vec()).await.unwrap();
+        cancel_flush(&table, &gate).await;
+        assert_eq!(table.get(b"kept").await.unwrap(), Some(b"1".to_vec()), "{held_write}");
+        assert!(!table.is_empty().await, "{held_write}: nobody would retry the flush");
+        assert!(table.should_flush().await, "{held_write}: nobody would retry the flush");
+
+        // Twice, with a newer value in between: the second one has the first
+        // one's rows to carry along.
+        table.put(b"changed".to_vec(), b"new".to_vec()).await.unwrap();
+        cancel_flush(&table, &gate).await;
+        let expected = vec![
+            (b"changed".to_vec(), b"new".to_vec()),
+            (b"kept".to_vec(), b"1".to_vec()),
+        ];
+        assert_eq!(table.scan(None, None).await.unwrap(), expected, "{held_write}");
+
+        // As if the process died here: its log alone has to bring them back.
+        let crashed = tempfile::tempdir().unwrap();
+        for file in ["t.wal", "t.wal.rotating"] {
+            std::fs::copy(dir.path().join(file), crashed.path().join(file)).unwrap();
+        }
+        let recovered = open(crashed.path()).await;
+        assert_eq!(recovered.scan(None, None).await.unwrap(), expected, "{held_write}");
+
+        gate.let_go.add_permits(1);
+        let flushed = table.flush().await.unwrap().unwrap();
+        assert_eq!(flushed.row_count, 2, "{held_write}");
+        assert!(table.is_empty().await, "{held_write}");
+        drop(table);
+        let reopened = open(dir.path()).await;
+        assert!(reopened.is_empty().await, "{held_write}: the log outlived its flush");
+        assert_eq!(reopened.scan(None, None).await.unwrap(), expected, "{held_write}");
+    }
+}
+
+#[tokio::test]
+async fn a_flush_that_cannot_rotate_the_log_loses_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = open(dir.path()).await;
+    table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
+    // Neither readable as a leftover log nor replaceable by a rename.
+    let in_the_way = dir.path().join("t.wal.rotating");
+    std::fs::create_dir(&in_the_way).unwrap();
+
+    assert!(table.flush().await.is_err());
+    assert_eq!(table.get(b"a").await.unwrap(), Some(b"1".to_vec()));
+    table.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
+
+    std::fs::remove_dir(&in_the_way).unwrap();
+    assert_eq!(table.flush().await.unwrap().unwrap().row_count, 2);
+    drop(table);
+    let table = open(dir.path()).await;
+    assert_eq!(table.get(b"a").await.unwrap(), Some(b"1".to_vec()));
+    assert_eq!(table.get(b"b").await.unwrap(), Some(b"2".to_vec()));
+}
+
+/// A handle that folded a leftover log back in keeps appending to the file at
+/// its path, not to the one that file replaced.
+#[tokio::test]
+async fn writes_after_a_failed_flush_is_retried_reach_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Gated::new(dir.path(), "/sst/");
+    let table = Table::open(config(gate.clone(), dir.path())).await.unwrap();
+    for key in [b"a", b"b", b"c"] {
+        table.put(key.to_vec(), b"1".to_vec()).await.unwrap();
+        cancel_flush(&table, &gate).await;
+    }
+    table.put(b"d".to_vec(), b"1".to_vec()).await.unwrap();
+    drop(table);
+
+    let table = open(dir.path()).await;
+    assert_eq!(table.scan(None, None).await.unwrap().len(), 4);
+}
