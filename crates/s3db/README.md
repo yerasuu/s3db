@@ -2,7 +2,7 @@
 
 Typed, encrypted, CAS-consistent database over S3-compatible object storage (S3, R2, or a plain local directory). A `Backend`, a passphrase, and typed values in and out is the whole surface — no daemon, no coordination service.
 
-Full reasoning and trade-offs for everything below live in the module docs (`cargo doc --open`, or [docs.rs](https://docs.rs/s3db)). This is the map, not the territory.
+Full reasoning and trade-offs for everything below live in the module docs (`cargo doc --open`). This is the map, not the territory.
 
 ## Quickstart
 
@@ -61,7 +61,7 @@ let backend = s3db::resilience::build_resilient_backend(raw_backend, config, met
 - **`Singleton`** — same shape, one fixed key.
 - **`Blob`** — a value spanning several objects past the 256 KiB single-object cap, still addressed and CAS'd as one thing.
 - **`SecondaryIndex`** / **`MultiIndex`** — unique and non-unique lookup pointers.
-- **`ShardedIndex`** — `SecondaryIndex` that spreads across shards for a hot index, with online rebalancing.
+- **`ShardedIndex`** — `SecondaryIndex` that spreads across shards for a hot index, with online, two-phase rebalancing. Behind a `CachedBackend`, another process can see a layout change up to one cache TTL late, and the uniqueness guarantee is late with it.
 - **`#[derive(Entity)]`** (from `s3db-macros`) — generates the `Collection`/`SecondaryIndex`/claim-resolve-release boilerplate above from field attributes.
 
 ```rust
@@ -84,17 +84,17 @@ Object keys sort as bytes — `ordinal::encode_u64`/`encode_i64` give fixed-widt
 
 ## Maintenance (all opt-in)
 
-- `migrate` — versioned, resumable schema rewrites per collection.
+- `migrate` — versioned schema rewrites per collection, resumable from a stored cursor. Stop writers while one runs. Archived versions keep the old shape unless `migrate_history` rewrites them too, which destroys the originals.
 - `gc::sweep` / `MaintenanceScanner` — tombstone purge, history pruning, expiry, run together across every registered collection.
 - `ttl` — deadline-in-the-key expiry, identical on every driver.
 - `backup::backup_collection`/`restore_collection` — logical backup/restore, fuzzy-snapshot consistency. `backup_blobs`/`restore_blobs` do the same for a `Blob`. Archived versions are not included.
 - `snapshot::ReadSnapshot` — best-effort, time-bounded point-in-time reads over a collection's history.
 - `key_rotation` — rotate the encryption passphrase without losing access to what's already encrypted.
-- `wal::put_cas_with_wal` — closes the "did that write land" gap for a single `put_cas` outside a transaction.
+- `spool` — local write-intent journal, already wired in by `build_resilient_backend` for non-local drivers; replaying what a crash left is your call (`SpooledBackend::recover_pending`). It replaces the deprecated `wal::put_cas_with_wal`.
 
 ## LSM tables (opt-in)
 
-`lsm::Table` — WAL + memtable + SSTables + compaction, for rows instead of one-object-per-entity. Single-writer per table, enforced by `WriterLease`, not just documented; `Table::open_read_only` for every other reader. Drive `lsm::maintenance::tick` from your own timer.
+`lsm::Table` — WAL + memtable + SSTables + compaction, for rows instead of one-object-per-entity. A table has one writer. To have a second one refused across machines, opt in with `TableConfig::with_writer_lease` and renew the `WriterLease` on your own timer; it is not a fence, since a holder whose lease expired can still write until it notices. Every other process reads through `Table::open_read_only`. Drive `lsm::maintenance::tick` from your own timer.
 
 ## Everything else
 
