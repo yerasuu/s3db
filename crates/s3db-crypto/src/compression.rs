@@ -29,14 +29,26 @@ pub(crate) const ZSTD: u8 = 1;
 ///
 /// `FLOOR` is why this isn't a bare ratio: genuinely repetitive plaintext
 /// compresses far past 1024x (half a megabyte of one repeated byte lands
-/// under a hundred), so a ratio alone would reject perfectly legitimate
-/// data that [`compress_for_seal`] itself produced. The floor gives every
-/// payload a flat allowance first and only lets the ratio raise it, so the
-/// bound can never be tighter than one megabyte of output no matter how
-/// small the compressed form got.
+/// under a hundred), so a ratio alone would keep perfectly legitimate small
+/// data from being compressed. The floor gives every payload a flat
+/// allowance first and only lets the ratio raise it, so the bound can never
+/// be tighter than one megabyte of output no matter how small the
+/// compressed form got.
+///
+/// [`compress_for_seal`] applies the same bound and stores raw whatever is
+/// over it: an object that seals but never opens is lost data.
 const MAX_DECOMPRESSED_RATIO: usize = 1024;
 const MIN_DECOMPRESSED_BYTES: usize = 1024 * 1024;
 const MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+
+/// The most plaintext [`decompress`] accepts out of `compressed_len` bytes.
+/// The only place the bound is computed, so sealing and opening can't
+/// disagree about it.
+fn decompressed_limit(compressed_len: usize) -> usize {
+    compressed_len
+        .saturating_mul(MAX_DECOMPRESSED_RATIO)
+        .clamp(MIN_DECOMPRESSED_BYTES, MAX_DECOMPRESSED_BYTES)
+}
 
 /// How [`crate::Cipher::seal`] decides whether to zstd-compress `plaintext`
 /// before encrypting.
@@ -51,8 +63,11 @@ pub enum CompressionStrategy {
     None,
     /// Compress plaintext at or above `threshold_bytes`, zstd default level.
     /// Falls back to storing raw if compression doesn't actually shrink the
-    /// input (already-compressed or high-entropy data) -- [`crate::Cipher::open`]
-    /// doesn't need to know or care which happened, the header says.
+    /// input (already-compressed or high-entropy data), or if the plaintext
+    /// is larger than `open` would agree to decompress (over 16 MiB, or over
+    /// 1 MiB and more than 1024 times its compressed size) --
+    /// [`crate::Cipher::open`] doesn't need to know or care which happened,
+    /// the header says.
     Auto { threshold_bytes: usize },
 }
 
@@ -64,13 +79,20 @@ pub(crate) fn compress_for_seal(plaintext: &[u8], compression: CompressionStrate
         CompressionStrategy::None => return (NONE, Cow::Borrowed(plaintext)),
         CompressionStrategy::Auto { threshold_bytes } => threshold_bytes,
     };
-    if plaintext.len() < threshold_bytes {
+    // Over the absolute cap no compressed form could be opened again, so
+    // don't spend the CPU producing one.
+    if plaintext.len() < threshold_bytes || plaintext.len() > MAX_DECOMPRESSED_BYTES {
         return (NONE, Cow::Borrowed(plaintext));
     }
     match zstd::encode_all(plaintext, 0) {
-        Ok(compressed) if compressed.len() < plaintext.len() => (ZSTD, Cow::Owned(compressed)),
-        // Didn't actually help (already-compressed/high-entropy input) or
-        // the compressor itself failed -- store raw either way rather than
+        Ok(compressed)
+            if compressed.len() < plaintext.len() && plaintext.len() <= decompressed_limit(compressed.len()) =>
+        {
+            (ZSTD, Cow::Owned(compressed))
+        }
+        // Didn't actually help (already-compressed/high-entropy input), is
+        // so repetitive that `decompress` would take it for a bomb, or the
+        // compressor itself failed -- store raw either way rather than
         // pay decode cost for zero benefit, or fail a write over what's
         // fundamentally an optional optimization.
         _ => (NONE, Cow::Borrowed(plaintext)),
@@ -97,10 +119,7 @@ pub(crate) fn decompress(header: u8, payload: Vec<u8>) -> anyhow::Result<Vec<u8>
 fn decompress_bounded(payload: &[u8]) -> anyhow::Result<Vec<u8>> {
     use std::io::Read;
 
-    let limit = payload
-        .len()
-        .saturating_mul(MAX_DECOMPRESSED_RATIO)
-        .clamp(MIN_DECOMPRESSED_BYTES, MAX_DECOMPRESSED_BYTES);
+    let limit = decompressed_limit(payload.len());
     let decoder = zstd::stream::read::Decoder::new(payload)?;
     // `limit + 1` so hitting exactly `limit` bytes is distinguishable from
     // overrunning it -- a payload whose real plaintext is exactly `limit`
