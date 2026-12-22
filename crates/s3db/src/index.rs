@@ -148,16 +148,10 @@ impl SecondaryIndex {
     /// suffix — used only as a range bound (see [`Self::resolve_range`]),
     /// never as an object key on its own.
     ///
-    /// The suffix has to be left off here specifically because appending it
-    /// to `raw` first would corrupt the bound in exactly the case a range
-    /// query most needs to get right: one `raw` value that's a proper
-    /// prefix of another (`"ab"` vs. `"ab1"`). `"ab.json"` sorts *after*
-    /// `"ab1"` (`.` is `0x2e`, `1` is `0x31`), which would silently exclude
-    /// `"ab1"` from an upper bound of `"ab"`, or include `"ab"` past an
-    /// upper bound that should have excluded it right at `"ab"` itself.
-    /// Comparing the bound against `raw` directly, with no suffix on either
-    /// side, has no such edge case: extending a string (with `.json` or
-    /// anything else) can never make it sort before the string it extends.
+    /// A bound built this way is not exact on its own, because keys carry the
+    /// suffix and `raw` values don't: `"2024.json"` sorts after `"2024-01"`
+    /// (`-` is below `.`) although `"2024"` sorts before it.
+    /// [`Self::resolve_range`] makes up the difference.
     fn segment_prefix(&self, raw: &str) -> Result<String> {
         Ok(format!("{}/{}/{}", self.root, self.kind, self.segment.encode(raw)?))
     }
@@ -342,8 +336,9 @@ impl SecondaryIndex {
         Ok(etag.map(|_| entry.1))
     }
 
-    /// Every pointer entry with `start_raw <= raw < end_raw`, ascending, in
-    /// one native range scan — see [`crate::range::RangeBackend`]'s module
+    /// Every pointer entry with `start_raw <= raw < end_raw`, ascending by
+    /// `raw`, in one native range scan plus, at most, one point read per
+    /// prefix of `end_raw` — see [`crate::range::RangeBackend`]'s module
     /// doc for exactly which backend can honestly give this
     /// (`docs/s3db-local-mode.md`'s whole point) and which can't. Requires
     /// [`Segment::Raw`]: [`Segment::Base64`] doesn't preserve `raw`'s own
@@ -366,15 +361,46 @@ impl SecondaryIndex {
         }
         let range =
             as_range(backend).context("this backend has no native range capability (see docs/s3db-local-mode.md)")?;
-        let entries = range
-            .range(&self.segment_prefix(start_raw)?, &self.segment_prefix(end_raw)?)
-            .await?;
+        let lower = self.segment_prefix(start_raw)?;
+        let upper = self.segment_prefix(end_raw)?;
+        // The store may panic on an inverted range.
+        if start_raw >= end_raw {
+            return Ok(Vec::new());
+        }
+        let mut entries = range.range(&lower, &upper).await?;
+
+        // A proper prefix of `end_raw` is below it, but its key, `{prefix}.json`,
+        // sorts at or past the upper bound when `end_raw` goes on with a byte
+        // below `.`: the scan can't see those, so they are read one by one.
+        for (len, _) in end_raw.char_indices().skip(1) {
+            let raw = &end_raw[..len];
+            if raw < start_raw {
+                continue;
+            }
+            let key = self.key(raw)?;
+            if key < upper {
+                continue;
+            }
+            let (sealed, etag) = backend.get(&key).await?;
+            if etag.is_some() {
+                entries.push((key, sealed));
+            }
+        }
+
         let mut out = Vec::with_capacity(entries.len());
         for (key, sealed) in entries {
+            // The other side of the same mismatch: the scan includes a prefix
+            // of `start_raw` whose suffix sorts it past the lower bound.
+            let raw = self.raw_from_key(&key)?;
+            if raw.as_str() < start_raw {
+                continue;
+            }
             let plain = cipher.open(&key, &sealed)?;
             let value: T = rmp_serde::from_slice(&plain).with_context(|| format!("{key} is invalid"))?;
-            out.push((self.raw_from_key(&key)?, value));
+            out.push((raw, value));
         }
+        // Key order is not raw order, again because of the suffix.
+        out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
 }

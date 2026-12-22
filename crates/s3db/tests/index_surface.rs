@@ -41,3 +41,41 @@ async fn an_empty_value_is_refused_instead_of_naming_the_whole_index() {
         }
     }
 }
+
+/// A raw value that continues with a byte below `.` (space, `-`, `+`, ...)
+/// used to sort on the wrong side of the `.json` suffix of its own prefix.
+#[tokio::test]
+async fn a_range_is_over_the_raw_values_not_over_their_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = backend(dir.path(), LocalEngine::Redb);
+    let c = cipher();
+    let index = SecondaryIndex::new("events", "day", Segment::Raw);
+    let mut raws = [
+        "2024",
+        "2024 b",
+        "2024+b",
+        "2024-01",
+        "2024-01-15",
+        "2024-02",
+        "2024.5",
+        "20240",
+        "2025",
+    ];
+    for raw in raws {
+        assert!(index.claim_once(&b, &c, raw, &raw.to_string()).await.unwrap());
+    }
+    raws.sort_unstable();
+
+    // Every pair of stored values, and bounds that are not stored themselves.
+    let mut bounds = raws.to_vec();
+    bounds.extend(["2023", "2024-", "2024-01-", "2024.json", "3"]);
+    for start in &bounds {
+        for end in &bounds {
+            let got: Vec<(String, String)> = index.resolve_range(&b, &c, start, end).await.unwrap();
+            assert!(got.iter().all(|(raw, value)| raw == value));
+            let got: Vec<&str> = got.iter().map(|(raw, _)| raw.as_str()).collect();
+            let want: Vec<&str> = raws.iter().copied().filter(|r| r >= start && r < end).collect();
+            assert_eq!(got, want, "[{start:?}, {end:?})");
+        }
+    }
+}
