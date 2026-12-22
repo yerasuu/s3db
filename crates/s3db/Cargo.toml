@@ -26,11 +26,11 @@ rest = ["dep:axum", "dep:rmpv", "tokio/net"]
 [dependencies]
 async-trait = "0.1.92"
 axum = { version = "0.8.9", optional = true }
-# Solo para `rest::get_entry`: decodifica a `rmpv::Value` (que sí tiene un
-# variante Binary/Ext) en vez de directo a `serde_json::Value`, así una
-# entrada con bytes crudos (p.ej. un `Uuid`, que en MessagePack -- formato
-# no-human-readable -- serializa como bytes, no como string) no hace fallar
-# toda la lectura -- ver el comentario en `get_entry`.
+# Only for `rest::get_entry`: it decodes into `rmpv::Value` (which does have a
+# Binary/Ext variant) instead of straight into `serde_json::Value`, so that an
+# entry holding raw bytes (a `Uuid`, say, which MessagePack -- not a
+# human-readable format -- serializes as bytes, not as a string) doesn't fail
+# the whole read -- see the comment in `get_entry`.
 rmpv = { version = "1.3.1", optional = true, features = ["with-serde"] }
 futures = "0.3.34"
 s3db-crypto = { path = "../s3db-crypto" }
@@ -93,7 +93,7 @@ toml = "1.2"
 # a real socket -- no need to race a port, no flakiness from one.
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
-# Solo para el test de `rest::get_entry` que reproduce a propósito lo que
-# hace `Uuid` (y cualquier otro tipo con Serialize sensible a
-# `is_human_readable`): serializa como bytes crudos en MessagePack.
+# Only for the `rest::get_entry` test that deliberately reproduces what `Uuid`
+# (and any other type whose Serialize depends on `is_human_readable`) does:
+# serialize as raw bytes in MessagePack.
 serde_bytes = "0.11"

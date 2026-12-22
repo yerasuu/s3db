@@ -223,16 +223,15 @@ async fn get_entry(
         .open(&key, &sealed)
         .with_context(|| format!("decrypting {key}"))
         .map_err(ApiError::Internal)?;
-    // `rmpv::Value`, no `serde_json::Value`, directo: MessagePack tiene un
-    // tipo binario que JSON no tiene, y bastante entidad de uso real trae uno
-    // sin que el caller lo haya pedido -- `Uuid`, por ejemplo, serializa como
-    // string en JSON pero como bytes crudos en cualquier formato
-    // no-human-readable (ver `Serializer::is_human_readable`), MessagePack
-    // entre ellos. Decodificar directo a `serde_json::Value` hacía fallar la
-    // lectura de CUALQUIER entidad con un campo así con "not
-    // JSON-representable" — precisión correcta, pero inútil para el caso de
-    // uso real de este endpoint (mirar los datos), así que se convierte
-    // (`rmpv_to_json`) en vez de exigir que todo el valor ya sea JSON puro.
+    // `rmpv::Value` and not `serde_json::Value` directly: MessagePack has a
+    // binary type JSON lacks, and plenty of real entities carry one without
+    // the caller having asked for it -- a `Uuid`, say, serializes as a string
+    // in JSON but as raw bytes in any non-human-readable format (see
+    // `Serializer::is_human_readable`), MessagePack among them. Decoding
+    // straight into `serde_json::Value` made reading ANY entity with such a
+    // field fail with "not JSON-representable": accurate, but useless for what
+    // this endpoint is for (looking at the data), so it is converted
+    // (`rmpv_to_json`) instead of requiring the whole value to be pure JSON.
     let raw: rmpv::Value = rmp_serde::from_slice(&plain)
         .with_context(|| format!("{key} is not a valid MessagePack value"))
         .map_err(ApiError::Internal)?;
@@ -264,12 +263,11 @@ fn rmpv_to_json(value: rmpv::Value) -> serde_json::Value {
             .unwrap_or_else(|| J::String(i.to_string())),
         V::F32(f) => serde_json::Number::from_f64(f as f64).map(J::Number).unwrap_or(J::Null),
         V::F64(f) => serde_json::Number::from_f64(f).map(J::Number).unwrap_or(J::Null),
-        // Bytes que se declararon "string" en el msgpack pero no son UTF-8
-        // válido: no hay representación de texto razonable, así que se
-        // tratan como binario (mismo prefijo que `Binary`). `is_str()` (que
-        // solo pide un `&self`) decide la rama ANTES de mover `s` con
-        // `into_str`/`into_bytes` -- pedir las dos por valor a la vez no
-        // compila (`Utf8String` no es `Copy`).
+        // Bytes declared as a string in the msgpack that aren't valid UTF-8:
+        // there is no reasonable text form, so they are treated as binary
+        // (same prefix as `Binary`). `is_str()` (which only takes `&self`)
+        // picks the branch BEFORE `into_str`/`into_bytes` moves `s` -- asking
+        // for both by value doesn't compile (`Utf8String` isn't `Copy`).
         V::String(s) if s.is_str() => J::String(s.into_str().expect("is_str() ya lo confirmó")),
         V::String(s) => J::String(format!("base64:{}", BASE64.encode(s.into_bytes()))),
         V::Binary(bytes) => J::String(format!("base64:{}", BASE64.encode(bytes))),
