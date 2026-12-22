@@ -54,6 +54,8 @@ pub struct TableConfig {
     /// their records with no way to tell them apart on replay.
     pub wal_path: PathBuf,
     pub flush_threshold_bytes: usize,
+    /// Rows a block of an SSTable holds at most. Large rows make it fewer: a
+    /// block is also cut at about 1 MiB.
     pub rows_per_block: usize,
     /// `None` (the default): rows are opaque bytes in, opaque bytes out --
     /// [`Table::put`]/[`Table::get`]. `Some`: every block this table

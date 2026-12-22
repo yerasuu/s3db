@@ -9,11 +9,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Counts the partial reads that reach the bucket.
+/// Counts the partial reads that reach the bucket, and what they bring.
 #[derive(Debug)]
 struct Counting {
     inner: Arc<dyn Backend>,
     ranges: AtomicUsize,
+    bytes: AtomicUsize,
 }
 
 impl Counting {
@@ -25,6 +26,7 @@ impl Counting {
                 engine: LocalEngine::Files,
             })),
             ranges: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
         })
     }
 }
@@ -57,6 +59,7 @@ impl Backend for Counting {
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
         self.ranges.fetch_add(1, Ordering::SeqCst);
+        self.bytes.fetch_add(len as usize, Ordering::SeqCst);
         self.inner.get_range(key, offset, len).await
     }
 
@@ -159,5 +162,57 @@ async fn a_scan_whose_bounds_hold_nothing_is_empty() {
         assert_eq!(table.scan(start, end).await.unwrap(), []);
         assert_eq!(table.scan_typed(start, end).await.unwrap(), []);
         assert_eq!(table.scan_typed_where(start, end, &[]).await.unwrap(), []);
+    }
+}
+
+/// Bytes that no compression makes smaller.
+fn noise(len: usize, mut seed: u64) -> Vec<u8> {
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 56) as u8
+    };
+    (0..len).map(|_| next()).collect()
+}
+
+#[tokio::test]
+async fn reading_one_large_row_does_not_fetch_all_the_others() {
+    const KIB: usize = 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Counting::new(dir.path());
+    let cipher = Cipher::derive("lsm scan passphrase", &[7u8; 16]).unwrap();
+    let config = TableConfig::new(backend.clone(), cipher, "t", dir.path().join("t.wal"));
+    let table = Table::open(config).await.unwrap();
+    // The third one is over any budget by itself, between two that aren't.
+    let sizes = [
+        300 * KIB,
+        300 * KIB,
+        2048 * KIB,
+        300 * KIB,
+        300 * KIB,
+        300 * KIB,
+        300 * KIB,
+    ];
+    let rows: Vec<_> = (0u8..)
+        .zip(sizes)
+        .map(|(i, len)| (vec![i], noise(len, i.into())))
+        .collect();
+
+    for merged in [false, true] {
+        for (key, value) in &rows {
+            table.put(key.clone(), value.clone()).await.unwrap();
+        }
+        table.flush().await.unwrap().unwrap();
+        if merged {
+            table.compact().await.unwrap();
+        }
+        for (key, value) in &rows {
+            backend.bytes.store(0, Ordering::SeqCst);
+            assert_eq!(table.get(key).await.unwrap().as_ref(), Some(value));
+            // A byte takes up to two once encoded.
+            let most = 2 * value.len().max(KIB * KIB) + 64 * KIB;
+            let fetched = backend.bytes.load(Ordering::SeqCst);
+            assert!(fetched <= most, "{fetched} bytes for a row of {}", value.len());
+        }
+        assert_eq!(table.scan(None, None).await.unwrap(), rows);
     }
 }

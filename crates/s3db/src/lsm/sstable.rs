@@ -50,6 +50,12 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Key and value bytes a block holds at most, unless a single row is bigger
+/// than that: a read fetches and opens whole blocks, so a table of large rows
+/// would otherwise pay hundreds of them for one. Counted before encoding, which
+/// can double it. High enough that `rows_per_block` decides for small rows.
+const MAX_BLOCK_BYTES: usize = 1024 * 1024;
+
 /// `{root}/sst/{millis}-{random hex}.sst` -- monotonic-ish for readability
 /// when listing a bucket by hand, unique via the random suffix without
 /// needing a persistent counter that would itself need to survive restarts.
@@ -135,7 +141,8 @@ pub struct SSTableMeta {
 
 /// Serializes `rows` (must be non-empty and already sorted — exactly what
 /// [`super::Memtable::drain_sorted`] gives) into one SSTable object, sealing
-/// every `rows_per_block` entries into their own encrypted block under
+/// every `rows_per_block` entries, or fewer if they reach [`MAX_BLOCK_BYTES`]
+/// before, into their own encrypted block under
 /// `sstable_key` (the S3 key this object is about to be written to — bound
 /// into every unit's AAD, so it must be decided before calling this, not
 /// after). `schema` selects the block body format -- `Some` columnarizes
@@ -164,23 +171,27 @@ pub fn build(
     let mut object = Vec::new();
     let mut block_index = Vec::new();
     let mut bloom = Bloom::new(rows.len());
-    let mut chunk: Vec<(LsmKey, MemValue)> = Vec::with_capacity(rows_per_block);
+    let mut chunk: Vec<(LsmKey, MemValue)> = Vec::new();
+    let mut chunk_bytes = 0;
 
     for (key, value) in rows {
         bloom.insert(key);
-        chunk.push((key.clone(), value.clone()));
-        if chunk.len() >= rows_per_block {
+        let row_bytes = key.len() + value.approx_bytes();
+        if chunk.len() >= rows_per_block || chunk_bytes + row_bytes > MAX_BLOCK_BYTES {
             write_block(
                 cipher,
                 sstable_key,
                 schema,
                 &mut object,
                 &mut block_index,
-                std::mem::take(&mut chunk),
+                std::mem::take(&mut chunk), // empty before a first row over the budget: writes nothing
             )?;
+            chunk_bytes = 0;
         }
+        chunk.push((key.clone(), value.clone()));
+        chunk_bytes += row_bytes;
     }
-    write_block(cipher, sstable_key, schema, &mut object, &mut block_index, chunk)?; // trailing partial block, if any
+    write_block(cipher, sstable_key, schema, &mut object, &mut block_index, chunk)?; // the last block
 
     let bloom_bytes = bloom.to_bytes();
     anyhow::ensure!(

@@ -17,7 +17,7 @@ pub enum MemValue {
 }
 
 impl MemValue {
-    fn approx_bytes(&self) -> usize {
+    pub(super) fn approx_bytes(&self) -> usize {
         match self {
             MemValue::Put(bytes) => bytes.len(),
             MemValue::Tombstone => 0,
