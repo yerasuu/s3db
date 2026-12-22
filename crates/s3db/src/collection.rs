@@ -140,6 +140,24 @@ pub enum Update {
     Keep,
 }
 
+/// Deletes the object at `key` only if it still is the generation `etag`
+/// names; `true` once that generation is known to be gone.
+async fn purge_generation(backend: &dyn Backend, key: &str, etag: Option<&str>) -> Result<bool> {
+    if let Some(etag) = etag
+        && backend.delete_cas(key, etag).await? == Cas::Ok
+    {
+        return Ok(true);
+    }
+    // `Conflict` doesn't say whether the key is missing or holds something
+    // else. Either settles it, except the same etag still being there.
+    let (_, current) = backend.get(key).await?;
+    Ok(match (current, etag) {
+        (None, _) => true,
+        (Some(current), Some(etag)) => current != etag,
+        (Some(_), None) => false,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct Collection {
     pub prefix: Cow<'static, str>,
@@ -647,6 +665,13 @@ impl Collection {
     /// originally deleted `name` being the only one who ever gets to try
     /// again. Returns `true` if `name`'s tombstone is `Purged` by the time
     /// this returns (already was, or just became so).
+    ///
+    /// Only ever deletes the generation the tombstone recorded, by its
+    /// `restore_etag`: `Pending` also covers a delete that landed but wasn't
+    /// confirmed, and `name` may have been created again since. A tombstone
+    /// with no `restore_etag` can't tell the two apart, so it stays `Pending`
+    /// for as long as something lives at `name`; calling [`Self::delete`]
+    /// again is what removes that.
     pub async fn retry_pending_purge(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<bool> {
         let tombstone_key = self.tombstone_key(name)?;
         let (tombstone, tomb_etag) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await?;
@@ -656,19 +681,23 @@ impl Collection {
         if tombstone.purge_state == PurgeState::Purged {
             return Ok(true);
         }
-        let confirmed = backend
-            .delete(&self.key(name)?)
-            .await
-            .map(|o| o.confirmed == o.attempted)
-            .unwrap_or(false);
-        if confirmed {
+        // A failure here is one more attempt that didn't confirm, not a
+        // reason to stop the sweep before the other tombstones.
+        let gone = match purge_generation(backend, &self.key(name)?, tombstone.restore_etag.as_deref()).await {
+            Ok(gone) => gone,
+            Err(e) => {
+                tracing::warn!(target: "s3db::collection", name, error = %e, "couldn't retry a pending purge");
+                false
+            }
+        };
+        if gone {
             let purged = Tombstone {
                 purge_state: PurgeState::Purged,
                 ..tombstone
             };
             put_json(backend, &tombstone_key, &purged, tomb_etag.as_deref(), cipher).await?;
         }
-        Ok(confirmed)
+        Ok(gone)
     }
 
     /// Removes a [`PurgeState::Purged`] tombstone record entirely -- call
