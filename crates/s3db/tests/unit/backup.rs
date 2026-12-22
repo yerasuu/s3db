@@ -45,7 +45,7 @@ async fn backup_then_restore_roundtrips_every_entity() {
     assert_eq!(value, Some(Widget { count: 2 }));
 }
 
-/// Like gitquarry's per-repo `RepoConfig` (`{prefix}/{name}/.conf/config.json`): the live
+/// A per-entity config laid out as `{prefix}/{name}/.conf/config.json`: the live
 /// keys carry a suffix the backup's own `{name}.json` layout doesn't.
 #[tokio::test]
 async fn backup_then_restore_roundtrips_a_collection_with_a_suffix() {

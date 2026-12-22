@@ -16,8 +16,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// fails with a clear "not a stream" error instead of a confusing AEAD
 /// failure if ever pointed at the wrong kind of blob.
 ///
-/// The first seven bytes are fixed and date from this crate's life inside
-/// gitquarry -- every stream object already sealed in a live bucket carries
+/// The first seven bytes are fixed and date from before this crate stood on
+/// its own -- every stream object already sealed in a live bucket carries
 /// them, so renaming would make all of those unreadable for nothing but
 /// cosmetics. The eighth byte is the [`CipherAlgorithm`] that sealed the
 /// stream (see [`magic_suffix`]): the chunk framing has nowhere else to put
