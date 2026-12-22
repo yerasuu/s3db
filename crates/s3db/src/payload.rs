@@ -24,15 +24,19 @@ pub const MAX_OBJECT_BYTES: usize = 256 * 1024;
 /// Reads an object from the bucket and decrypts it with `cipher` (bound to
 /// `key` as AAD, see [`Cipher::open`]). Returns `(value, etag)`; if the key
 /// doesn't exist yet returns the `Default` and `None` as etag, which is
-/// exactly what [`put_json`] expects for a "create if not exists".
+/// exactly what [`put_json`] expects for a "create if not exists". A key that
+/// exists but holds no bytes is an error, not a default.
 pub async fn get_json<T: DeserializeOwned + Default>(
     backend: &dyn Backend,
     key: &str,
     cipher: &Cipher,
 ) -> Result<(T, Option<String>)> {
     let (sealed, etag) = backend.get(key).await?;
-    if sealed.is_empty() {
-        return Ok((T::default(), etag));
+    // Only an absent key defaults. No sealed object is ever empty, so one that
+    // exists with no bytes was truncated or tampered with: `open` rejects it,
+    // where a default would pass unauthenticated content off as a real value.
+    if etag.is_none() && sealed.is_empty() {
+        return Ok((T::default(), None));
     }
     let plain = cipher.open(key, &sealed)?;
     let value = rmp_serde::from_slice(&plain).with_context(|| format!("{key} is invalid"))?;
