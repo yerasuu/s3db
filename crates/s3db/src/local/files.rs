@@ -37,16 +37,27 @@
 //! create starts above: see [`super::next_version`]. One floor rather than a
 //! counter left behind per deleted key, because an older version reads such a
 //! leftover as "this key exists" and would refuse to create it ever again.
+//!
+//! Sharing one tree between objects and bookkeeping means not every string can
+//! be a key here: one that names a sidecar or a temporary file, or that spells
+//! another key's path differently (`a//b`), is refused when it would create an
+//! object. Releases up to 0.6.3 accepted those, so what they stored under such
+//! a key stays readable and conditionally writable: see [`refuse_reserved`]
+//! and [`refuse_alias`].
 
 use super::next_version;
 use crate::backend::{Backend, Cas, DeleteOutcome};
 use crate::config::LocalParams;
 use anyhow::{Context, Result, bail};
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use tokio::fs::{self, File, OpenOptions};
 
 const REV_SUFFIX: &str = ".s3dbrev";
 const LOCK_SUFFIX: &str = ".s3dblock";
+/// Prefix of the file a write fills before renaming it into place. A crash in
+/// between leaves it behind.
+const TMP_PREFIX: &str = ".s3db-tmp-";
 /// Names the floor's counter and lock files (`.s3db-etag-floor.s3dbrev`,
 /// `.s3db-etag-floor.s3dblock`) at the bucket root. Built from the sidecar
 /// suffixes so that listings, an older version's included, already skip them.
@@ -90,6 +101,67 @@ impl FilesBackend {
         let mut p = self.data_path(key).into_os_string();
         p.push(LOCK_SUFFIX);
         PathBuf::from(p)
+    }
+
+    /// Whether anything of `key` is on disk, its lock file aside.
+    async fn has_files(&self, key: &str) -> Result<bool> {
+        Ok(exists(&self.data_path(key)).await? || exists(&self.rev_path(key)).await?)
+    }
+
+    /// Whether `key` names one of this engine's own files instead of an
+    /// object. An object stored under such a name by an older version is told
+    /// apart by its counter, which the engine's own files never have.
+    async fn is_internal(&self, key: &str) -> Result<bool> {
+        let path = Path::new(key);
+        if path == Path::new(FLOOR_KEY) {
+            // The one name whose counter isn't an object's.
+            return Ok(true);
+        }
+        let reserved = path.file_name().and_then(|name| name.to_str()).is_some_and(is_reserved);
+        Ok(reserved && !exists(&self.rev_path(key)).await?)
+    }
+
+    /// Locks `key` for an operation that has nothing to do when it isn't
+    /// there, which is what `None` means. Only an attempt to write may
+    /// leave a lock file (and its directories) behind: they are never removed,
+    /// so creating them here would let anyone probing for names grow the
+    /// bucket, and would make reading need write access.
+    async fn lock_existing(&self, key: &str, exclusive: bool) -> Result<Option<File>> {
+        if self.is_internal(key).await? {
+            return Ok(None);
+        }
+        let lock_path = self.lock_path(key);
+        let mut options = OpenOptions::new();
+        if exclusive {
+            options.write(true);
+        } else {
+            options.read(true);
+        }
+        match options.open(&lock_path).await {
+            Ok(file) => take_lock(file, &lock_path, exclusive).await.map(Some),
+            // Every write creates the lock file first, so without one the key
+            // was either never written or was copied here without it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if self.has_files(key).await? {
+                    lock_key(&lock_path, exclusive).await.map(Some)
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(e) => Err(e).with_context(|| format!("opening {}", lock_path.display())),
+        }
+    }
+
+    /// Removes a key's body and counter, body first: see [`Self::delete_cas`].
+    async fn remove_files(&self, key: &str) -> Result<()> {
+        let data_path = self.data_path(key);
+        remove_if_present(&data_path).await?;
+        remove_if_present(&self.rev_path(key)).await?;
+        // Without this a power loss can bring a confirmed delete back.
+        match data_path.parent() {
+            Some(dir) => fsync_dir(dir).await,
+            None => Ok(()),
+        }
     }
 
     /// The highest version a delete in this bucket has recorded, `0` if none
@@ -183,6 +255,45 @@ fn validate_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether a file or directory called `name` could be taken for, or take the
+/// place of, one of this engine's own.
+fn is_reserved(name: &str) -> bool {
+    name.ends_with(REV_SUFFIX) || name.ends_with(LOCK_SUFFIX) || name.starts_with(TMP_PREFIX)
+}
+
+/// Refuses a key whose object would overwrite this engine's own files or be
+/// mistaken for one. Only for creating it: see the module doc.
+fn refuse_reserved(key: &str) -> Result<()> {
+    if key.is_empty() || key == FLOOR_KEY || key.split('/').any(is_reserved) {
+        bail!("invalid key {key:?}: the `files` engine uses this name for its own files");
+    }
+    Ok(())
+}
+
+/// Refuses a key that isn't the canonical spelling of its path. `a//b` and
+/// `a/./b` both land on the file of `a/b`, a different key everywhere else, so
+/// an unconditional write or delete through one would hit an object it doesn't
+/// name. Reads and etag-conditional operations stay allowed for the sake of
+/// data an older version stored that way.
+fn refuse_alias(key: &str) -> Result<()> {
+    let canonical = Path::new(key)
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .filter(|component| component != ".")
+        .collect::<Vec<_>>()
+        .join("/");
+    if canonical != key {
+        bail!("invalid key {key:?}: it names the same file as {canonical:?}");
+    }
+    Ok(())
+}
+
+async fn exists(path: &Path) -> Result<bool> {
+    fs::try_exists(path)
+        .await
+        .with_context(|| format!("checking {}", path.display()))
+}
+
 /// Reads the decimal counter in `path`, or `None` if it doesn't exist yet.
 async fn read_rev(path: &Path) -> Result<Option<u64>> {
     match fs::read_to_string(path).await {
@@ -225,7 +336,7 @@ async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("local storage path has no parent directory")?;
     create_dir_private(dir).await?;
     let tmp = tempfile::Builder::new()
-        .prefix(".s3db-tmp-")
+        .prefix(TMP_PREFIX)
         .tempfile_in(dir)
         .with_context(|| format!("creating temp file in {}", dir.display()))?;
     let tmp_path = tmp.into_temp_path();
@@ -255,7 +366,7 @@ async fn write_atomic_from_file(path: &Path, source: &Path) -> Result<()> {
     let dir = path.parent().context("local storage path has no parent directory")?;
     create_dir_private(dir).await?;
     let tmp = tempfile::Builder::new()
-        .prefix(".s3db-tmp-")
+        .prefix(TMP_PREFIX)
         .tempfile_in(dir)
         .with_context(|| format!("creating temp file in {}", dir.display()))?;
     let tmp_path = tmp.into_temp_path();
@@ -326,6 +437,11 @@ async fn lock_key(lock_path: &Path, exclusive: bool) -> Result<File> {
         .open(lock_path)
         .await
         .with_context(|| format!("opening {}", lock_path.display()))?;
+    take_lock(file, lock_path, exclusive).await
+}
+
+/// The waiting half of [`lock_key`], for a lock file already open.
+async fn take_lock(file: File, lock_path: &Path, exclusive: bool) -> Result<File> {
     let mode = if exclusive { "exclusive" } else { "shared" };
     let context = format!("taking {mode} lock on {}", lock_path.display());
     let std_file = file.into_std().await;
@@ -351,7 +467,9 @@ impl Backend for FilesBackend {
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
         validate_key(key)?;
-        let lock_file = lock_key(&self.lock_path(key), false).await?;
+        let Some(lock_file) = self.lock_existing(key, false).await? else {
+            return Ok((Vec::new(), None));
+        };
         let data_path = self.data_path(key);
         let bytes = match fs::read(&data_path).await {
             Ok(b) => b,
@@ -369,15 +487,26 @@ impl Backend for FilesBackend {
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
         validate_key(key)?;
-        let lock_file = lock_key(&self.lock_path(key), false).await?;
+        let Some(lock_file) = self.lock_existing(key, false).await? else {
+            bail!("{key} doesn't exist in local storage");
+        };
         let data_path = self.data_path(key);
         let mut file = File::open(&data_path)
             .await
             .with_context(|| format!("opening {}", data_path.display()))?;
+        let size = file
+            .metadata()
+            .await
+            .with_context(|| format!("checking the size of {}", data_path.display()))?
+            .len();
+        // Before allocating: an absurd `len` would abort the process.
+        if offset.checked_add(len).is_none_or(|end| end > size) {
+            bail!("{key}: {len} bytes at offset {offset} are past the end of its {size} bytes");
+        }
         file.seek(std::io::SeekFrom::Start(offset))
             .await
             .with_context(|| format!("seeking {} to offset {offset}", data_path.display()))?;
-        let mut buf = vec![0u8; len as usize];
+        let mut buf = vec![0u8; usize::try_from(len).context("range too large for this platform")?];
         file.read_exact(&mut buf)
             .await
             .with_context(|| format!("reading {len} bytes at offset {offset} of {}", data_path.display()))?;
@@ -387,14 +516,26 @@ impl Backend for FilesBackend {
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         validate_key(key)?;
+        if expected_etag.is_none() {
+            refuse_alias(key)?;
+            refuse_reserved(key)?;
+        } else if self.is_internal(key).await? {
+            return Ok(Cas::Conflict);
+        }
         let lock_file = lock_key(&self.lock_path(key), true).await?;
         let rev_path = self.rev_path(key);
-        let current = read_rev(&rev_path).await?;
-        let current_etag = current.map(|n| n.to_string());
+        let counter = read_rev(&rev_path).await?;
+        // A delete that died halfway leaves a counter with no body. `get`
+        // reports that key as missing, so it has to be possible to create it.
+        let current_etag = if exists(&self.data_path(key)).await? {
+            counter.map(|n| n.to_string())
+        } else {
+            None
+        };
         if expected_etag != current_etag.as_deref() {
             return Ok(Cas::Conflict);
         }
-        let next = self.version_after(current).await?;
+        let next = self.version_after(counter).await?;
         write_atomic(&self.data_path(key), &body).await?;
         write_atomic(&rev_path, next.to_string().as_bytes()).await?;
         drop(lock_file); // releases the flock
@@ -403,8 +544,15 @@ impl Backend for FilesBackend {
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         validate_key(key)?;
-        let lock_file = match lock_key(&self.lock_path(key), true).await {
-            Ok(f) => f,
+        refuse_alias(key)?;
+        let lock_file = match self.lock_existing(key, true).await {
+            Ok(Some(f)) => f,
+            Ok(None) => {
+                return Ok(DeleteOutcome {
+                    attempted: 1,
+                    confirmed: 1,
+                });
+            }
             Err(e) => {
                 tracing::warn!(target: "s3db::local::files", key, error = %e, "couldn't delete key");
                 return Ok(DeleteOutcome {
@@ -420,8 +568,13 @@ impl Backend for FilesBackend {
                 confirmed: 0,
             });
         }
-        let _ = fs::remove_file(self.data_path(key)).await;
-        let _ = fs::remove_file(self.rev_path(key)).await;
+        if let Err(e) = self.remove_files(key).await {
+            tracing::warn!(target: "s3db::local::files", key, error = %e, "couldn't delete key");
+            return Ok(DeleteOutcome {
+                attempted: 1,
+                confirmed: 0,
+            });
+        }
         drop(lock_file);
         Ok(DeleteOutcome {
             attempted: 1,
@@ -435,24 +588,20 @@ impl Backend for FilesBackend {
     /// key [`Self::get`] already reports as missing.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         validate_key(key)?;
-        let lock_file = lock_key(&self.lock_path(key), true).await?;
-        let data_path = self.data_path(key);
-        let rev_path = self.rev_path(key);
-        let Some(current) = read_rev(&rev_path).await? else {
+        let Some(lock_file) = self.lock_existing(key, true).await? else {
+            return Ok(Cas::Conflict);
+        };
+        let Some(current) = read_rev(&self.rev_path(key)).await? else {
             return Ok(Cas::Conflict);
         };
         if current.to_string() != expected_etag {
             return Ok(Cas::Conflict);
         }
-        let exists = fs::try_exists(&data_path)
-            .await
-            .with_context(|| format!("checking {}", data_path.display()))?;
-        if !exists {
+        if !exists(&self.data_path(key)).await? {
             return Ok(Cas::Conflict);
         }
         self.raise_floor(current).await?;
-        remove_if_present(&data_path).await?;
-        remove_if_present(&rev_path).await?;
+        self.remove_files(key).await?;
         drop(lock_file);
         Ok(Cas::Ok)
     }
@@ -469,27 +618,22 @@ impl Backend for FilesBackend {
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
         validate_key(prefix)?;
-        // Every prefix this crate actually scans with ends in '/' (a real
-        // directory boundary — `.conf/txn/`, a collection's own prefix,
-        // ...), so walking root.join(prefix) as a directory covers every
-        // real call site.
-        let dir = self.root.join(prefix);
+        // A prefix is a plain string on every other engine, so `work/1` also
+        // selects `work/10/...`: only what precedes its last `/` is a
+        // directory, the rest is a filter over what is in there.
+        let dir = prefix.rfind('/').map_or("", |end| &prefix[..end]);
         let mut out = Vec::new();
-        if dir.is_dir() {
-            walk_dir(&dir, &self.root, &mut out).await?;
-        } else if let Ok(meta) = fs::metadata(&dir).await {
-            // `prefix` happens to name a single object exactly (no
-            // trailing '/'), not a directory of them — a narrow safety
-            // net, not the common path (see above).
-            let key = relative_key(&dir, &self.root);
-            out.push((key, meta.len()));
-        }
+        walk_dir(&self.root.join(dir), &self.root, prefix, &mut out).await?;
+        // `read_dir` has no order, and the other engines list by key.
+        out.sort_unstable();
         Ok(out)
     }
 
     #[cfg(feature = "streaming")]
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
         validate_key(key)?;
+        refuse_alias(key)?;
+        refuse_reserved(key)?;
         let lock_file = lock_key(&self.lock_path(key), true).await?;
         let rev_path = self.rev_path(key);
         let next = self.version_after(read_rev(&rev_path).await?).await?;
@@ -502,7 +646,9 @@ impl Backend for FilesBackend {
     #[cfg(feature = "streaming")]
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
         validate_key(key)?;
-        let lock_file = lock_key(&self.lock_path(key), false).await?;
+        let Some(lock_file) = self.lock_existing(key, false).await? else {
+            bail!("{key} doesn't exist in local storage");
+        };
         let data_path = self.data_path(key);
         let result = match fs::copy(&data_path, dest).await {
             Ok(_) => Ok(()),
@@ -524,37 +670,64 @@ fn relative_key(path: &Path, root: &Path) -> String {
 }
 
 /// Recursive directory walk collecting `(key, size)` for every real object
-/// under `dir` — boxed because an async fn can't call itself directly
-/// (the resulting future would have unbounded size).
+/// under `dir` whose key starts with `prefix` — boxed because an async fn
+/// can't call itself directly (the resulting future would have unbounded size).
 fn walk_dir<'a>(
     dir: &'a Path,
     root: &'a Path,
+    prefix: &'a str,
     out: &'a mut Vec<(String, u64)>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
     Box::pin(async move {
-        let mut entries = fs::read_dir(dir)
-            .await
-            .with_context(|| format!("listing {}", dir.display()))?;
+        let mut entries = match fs::read_dir(dir).await {
+            Ok(entries) => entries,
+            // No key has this directory's path in front of it.
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return Ok(()),
+            Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
+        };
+        let mut counters = HashSet::new();
+        // An object an older version stored under one of these names has a
+        // counter, unlike a sidecar or a crashed write's temp file. Which one
+        // it is can only be told once the whole directory has been read.
+        let mut reserved = Vec::new();
         while let Some(entry) = entries
             .next_entry()
             .await
             .with_context(|| format!("listing {}", dir.display()))?
         {
             let path = entry.path();
+            let key = relative_key(&path, root);
             let file_type = entry
                 .file_type()
                 .await
                 .with_context(|| format!("checking type of {}", path.display()))?;
             if file_type.is_dir() {
-                walk_dir(&path, root, out).await?;
+                let below = format!("{key}/");
+                if below.starts_with(prefix) || prefix.starts_with(&below) {
+                    walk_dir(&path, root, prefix, out).await?;
+                }
                 continue;
             }
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            if name.ends_with(REV_SUFFIX) || name.ends_with(LOCK_SUFFIX) {
-                continue; // internal bookkeeping sidecars, not real keys
+            if let Some(counted) = key.strip_suffix(REV_SUFFIX) {
+                counters.insert(counted.to_string());
+            }
+            if !key.starts_with(prefix) {
+                continue;
+            }
+            if is_reserved(name) {
+                reserved.push((key, entry));
+                continue;
             }
             let size = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
-            out.push((relative_key(&path, root), size));
+            out.push((key, size));
+        }
+        for (key, entry) in reserved {
+            if counters.contains(&key) {
+                let size = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
+                out.push((key, size));
+            }
         }
         Ok(())
     })
