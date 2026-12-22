@@ -4,6 +4,7 @@
 use anyhow::Result;
 use s3db::{
     Backend, CacheBacking, CacheConfig, CachedBackend, Cas, DeleteOutcome, LocalBackend, LocalEngine, LocalParams,
+    TypedCache,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -290,4 +291,43 @@ async fn an_abandoned_cache_is_removed_by_the_next_start() {
         drop((running, started));
         assert!(subdirectories(dir).is_empty(), "{backing:?}: {:?}", subdirectories(dir));
     }
+}
+
+fn typed_cache() -> TypedCache<&'static str> {
+    TypedCache::new(CacheConfig {
+        ttl: Duration::from_secs(3600),
+        ..CacheConfig::default()
+    })
+}
+
+fn typed(cache: &TypedCache<&'static str>) -> Option<&'static str> {
+    cache.get("k").map(|(value, _)| *value)
+}
+
+#[test]
+fn a_typed_read_overtaken_by_a_write_is_not_cached() {
+    let cache = typed_cache();
+    let slow = cache.begin_read("k");
+    cache.invalidate("k");
+    slow.insert(Arc::new("v1"), Some("1".into()));
+    assert_eq!(typed(&cache), None);
+
+    // The same with the new value already read back and cached.
+    let slow = cache.begin_read("k");
+    cache.invalidate("k");
+    cache.begin_read("k").insert(Arc::new("v2"), Some("2".into()));
+    slow.insert(Arc::new("v1"), Some("1".into()));
+    assert_eq!(typed(&cache), Some("v2"));
+}
+
+/// Nobody invalidates for a write made by another process, but the order the
+/// reads began in still tells which value is newer.
+#[test]
+fn a_typed_read_does_not_replace_the_result_of_a_later_one() {
+    let cache = typed_cache();
+    let slow = cache.begin_read("k");
+    std::thread::sleep(Duration::from_millis(1));
+    cache.begin_read("k").insert(Arc::new("v2"), None);
+    slow.insert(Arc::new("v1"), None);
+    assert_eq!(typed(&cache), Some("v2"));
 }

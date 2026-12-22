@@ -143,7 +143,7 @@ struct ReadTicket {
     started: Instant,
 }
 
-/// The bookkeeping all three backings share, always behind one lock:
+/// The bookkeeping [`TypedCache`] and all three backings share, always behind one lock:
 /// invalidating a key and refusing the reads it overtook have to be a single
 /// step.
 struct Index<B> {
@@ -774,16 +774,6 @@ impl Backend for CachedBackend {
     }
 }
 
-/// One [`TypedCache`] entry: the decrypted, deserialized value itself,
-/// wrapped in `Arc` so a cache hit is `Arc::clone` (a refcount bump) rather
-/// than copying the whole struct -- for a value with several text fields,
-/// that's the difference this cache exists to capture.
-struct TypedEntry<T> {
-    value: Arc<T>,
-    etag: Option<String>,
-    inserted_at: Instant,
-}
-
 /// Opt-in per-`Collection` cache of the decrypted, deserialized value,
 /// instead of [`CachedBackend`]'s raw bytes -- trades away reusability
 /// across other types/collections that might share the same S3 key (rare in
@@ -791,9 +781,20 @@ struct TypedEntry<T> {
 /// design) for skipping AEAD-open + deserialize on every hit, which matters
 /// when the priority is read latency and the collection is read far more
 /// than it's written.
+///
+/// It never talks to a `Backend` itself, so keeping it consistent takes the
+/// caller's help on both sides:
+///
+/// - A miss is filled through [`Self::begin_read`], called *before* reading
+///   the backend, so that a value replaced meanwhile isn't cached.
+/// - A write or delete calls [`Self::invalidate`] once the backend answered,
+///   whatever the answer was.
 pub struct TypedCache<T> {
     config: CacheConfig,
-    entries: Mutex<lru::LruCache<String, TypedEntry<T>>>,
+    /// The value is wrapped in `Arc` so a hit is a refcount bump rather than
+    /// a copy of the whole struct -- for a value with several text fields,
+    /// that's the difference this cache exists to capture.
+    index: Mutex<Index<Arc<T>>>,
 }
 
 impl<T> std::fmt::Debug for TypedCache<T> {
@@ -804,42 +805,71 @@ impl<T> std::fmt::Debug for TypedCache<T> {
 
 impl<T> TypedCache<T> {
     pub fn new(config: CacheConfig) -> Self {
-        let capacity = std::num::NonZeroUsize::new(config.max_entries.max(1)).expect("max(1) is never zero");
-        TypedCache {
-            config,
-            entries: Mutex::new(lru::LruCache::new(capacity)),
-        }
+        let index = Mutex::new(Index::new(&config));
+        TypedCache { config, index }
     }
 
     /// A fresh cache hit for `name`, or `None` on a miss/expired entry --
-    /// the caller still has to fall back to a real `get` + [`Self::insert`]
-    /// on `None`, this never talks to a `Backend` itself.
+    /// the caller still has to fall back to [`Self::begin_read`] and a real
+    /// `get` on `None`.
     pub fn get(&self, name: &str) -> Option<(Arc<T>, Option<String>)> {
-        let mut entries = self.entries.lock().unwrap();
-        let hit = entries.get(name)?;
-        if hit.inserted_at.elapsed() >= self.config.ttl {
-            entries.pop(name);
-            return None;
-        }
-        Some((Arc::clone(&hit.value), hit.etag.clone()))
+        with_index(&self.index, |index| index.lookup(name, self.config.ttl))
     }
 
+    /// Announces a read of `name` from the backend. Call it before the read
+    /// starts, and hand the result to [`TypedRead::insert`].
+    pub fn begin_read<'a>(&'a self, name: &'a str) -> TypedRead<'a, T> {
+        TypedRead {
+            cache: self,
+            name,
+            ticket: lock(&self.index).begin_read(name),
+        }
+    }
+
+    /// Caches `value` unconditionally, over any read still in flight.
+    ///
+    /// Only for a value known to be current. One that was *read* may have been
+    /// replaced since, and nothing here can tell: use [`Self::begin_read`].
     pub fn insert(&self, name: &str, value: Arc<T>, etag: Option<String>) {
-        self.entries.lock().unwrap().put(
-            name.to_string(),
-            TypedEntry {
-                value,
-                etag,
-                inserted_at: Instant::now(),
-            },
-        );
+        with_index(&self.index, |index| {
+            index.invalidate(name);
+            let ticket = index.begin_read(name);
+            index.insert(name, &ticket, value, 0, etag, None);
+        });
     }
 
     /// Same invalidation moment as `CachedBackend`'s: any write or delete
     /// through the owning `Collection` must drop the stale entry rather
-    /// than risk serving it past its own TTL.
+    /// than risk serving it past its own TTL. Reads that began before this
+    /// call are not cached either.
     pub fn invalidate(&self, name: &str) {
-        self.entries.lock().unwrap().pop(name);
+        with_index(&self.index, |index| index.invalidate(name));
+    }
+}
+
+/// A read on its way from the backend to a [`TypedCache`], from
+/// [`TypedCache::begin_read`]. Dropping it caches nothing.
+#[must_use = "a read that is never inserted leaves the cache cold"]
+pub struct TypedRead<'a, T> {
+    cache: &'a TypedCache<T>,
+    name: &'a str,
+    ticket: ReadTicket,
+}
+
+impl<T> std::fmt::Debug for TypedRead<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TypedRead").field("name", &self.name).finish()
+    }
+}
+
+impl<T> TypedRead<'_, T> {
+    /// Caches what the read brought back, unless the name was invalidated or
+    /// a later read was cached since it began: the value is then still right
+    /// for the caller that asked, but not for the next one.
+    pub fn insert(self, value: Arc<T>, etag: Option<String>) {
+        with_index(&self.cache.index, |index| {
+            index.insert(self.name, &self.ticket, value, 0, etag, None);
+        });
     }
 }
 
