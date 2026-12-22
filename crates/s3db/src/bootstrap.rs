@@ -435,10 +435,13 @@ fn unwrap_data_key(passphrase: &str, meta: &EncryptionMeta) -> Result<Zeroizing<
     let wrapped = BASE64
         .decode(&meta.wrapped_key)
         .context(".conf/encryption.json: invalid wrapped key (not base64)")?;
-    let key_bytes = wrapper.open(WRAP_AAD, &wrapped).context(
+    // `Zeroizing` immediately, not after the length check: `open` hands back a
+    // plain `Vec<u8>` holding the real data key, and dropping that frees it
+    // without wiping it.
+    let key_bytes = Zeroizing::new(wrapper.open(WRAP_AAD, &wrapped).context(
         "the configured passphrase doesn't match the one used to encrypt this bucket \
          (check `passphrase` in the config)",
-    )?;
+    )?);
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     if key_bytes.len() != KEY_LEN {
         bail!(".conf/encryption.json: wrapped key has the wrong length");
