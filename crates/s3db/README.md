@@ -74,6 +74,12 @@ let backend = s3db::resilience::build_resilient_backend(raw_backend, config, met
 
 `MeteredBackend -> SpooledBackend -> CachedBackend -> RetryBackend -> ThrottledBackend -> driver`. Spooling (durable local write-intent) is unconditional for any driver that isn't already `local` — see `resilience`/`spool`'s module docs for the composition order and why. `cache::TypedCache<T>` is the opt-in alternative that caches decrypted values instead of raw bytes.
 
+**Reads can be stale across processes.** The stack always caches raw bytes, and nothing tells it about writes made elsewhere, so a `get` can return a replaced or deleted version for up to `resilience.cache.ttl` (30 s by default). A CAS write on a stale etag still comes back `Cas::Conflict`, but do not act on a `get` alone, as in a permission check or a check before an unconditional `delete`: use a backend without this cache, or set `ttl = 0`.
+
+**An `Err` from a conditional write may still have been applied.** The S3/R2 driver gives `put_cas` and `delete_cas` a single attempt. `RetryBackend` (part of the stack above) retries and re-reads to recognise its own write; with the bare driver from `build_backend`, as in the quickstart, re-read before retrying.
+
+**Upgrading from 0.6.3 or older with a `disk` cache:** those versions wrote their files straight into the cache `dir`. They are no longer removed, so delete them by hand once; the `s3db-cache-*` subdirectories are the current cache's.
+
 ## Storage primitives
 
 - **`Collection`** — one object per entity, CAS'd, with `update` (CAS retry loop), `put_versioned` (history), soft-`delete`/`restore` (tombstones).
@@ -114,6 +120,8 @@ Object keys sort as bytes — `ordinal::encode_u64`/`encode_i64` give fixed-widt
 ## LSM tables (opt-in)
 
 `lsm::Table` — WAL + memtable + SSTables + compaction, for rows instead of one-object-per-entity. A table has one writer. To have a second one refused across machines, opt in with `TableConfig::with_writer_lease` and renew the `WriterLease` on your own timer; it is not a fence, since a holder whose lease expired can still write until it notices. Every other process reads through `Table::open_read_only`. Drive `lsm::maintenance::tick` from your own timer.
+
+The WAL takes one writable handle at a time: a second `Table::open` on the same `wal_path`, in this process or another, fails until the first is dropped. The lock is an advisory one on a `<wal_path>.lock` file, which is left in place on purpose; do not delete it while the table is open. On a filesystem without file locks the table opens anyway, with a warning and without this check.
 
 ## Everything else
 
