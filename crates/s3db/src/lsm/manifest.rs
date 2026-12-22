@@ -62,8 +62,22 @@ pub(crate) async fn load(backend: &dyn Backend, cipher: &Cipher, root: &str) -> 
     get_json(backend, &manifest_key(root), cipher).await
 }
 
-/// Errors if `manifest` is too big to store, saying what to do about it --
-/// [`put_json`] would only say that an object is.
+/// The manifest has no room for one more SSTable. A type of its own so
+/// [`super::maintenance::tick`] can tell the one flush failure a compaction
+/// may cure from every other.
+#[derive(Debug)]
+pub(crate) struct ManifestFull(String);
+
+impl std::fmt::Display for ManifestFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ManifestFull {}
+
+/// Fails with [`ManifestFull`] if `manifest` is too big to store, saying what
+/// to do about it -- [`put_json`] would only say that an object is.
 fn ensure_fits(root: &str, manifest: &Manifest) -> Result<()> {
     let key = manifest_key(root);
     let size = rmp_serde::to_vec_named(manifest)
@@ -80,10 +94,10 @@ fn ensure_fits(root: &str, manifest: &Manifest) -> Result<()> {
     } else {
         "the table's keys are too long: each SSTable's smallest and largest one are recorded there"
     };
-    bail!(
+    Err(anyhow::Error::new(ManifestFull(format!(
         "{key} would take {size} bytes to list {count} SSTable(s), over the {MAX_OBJECT_BYTES}-byte limit for a \
          single object. Nothing was published and no row was lost -- {remedy}"
-    )
+    ))))
 }
 
 /// Errors if [`append`] couldn't add `entry`. Asked before its SSTable is

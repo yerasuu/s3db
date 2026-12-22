@@ -17,6 +17,7 @@
 //! contend with foreground writes are the caller's decisions, and a spawned
 //! task would take all three away.
 
+use super::manifest::ManifestFull;
 use super::table::{FlushedSSTable, Table};
 use crate::lsm::compactor::CompactionReport;
 use anyhow::Result;
@@ -69,17 +70,33 @@ impl LsmMaintenanceReport {
 /// Flush before compact, in the same tick: a flush is what pushes the SSTable
 /// count over the compaction threshold, so checking compaction first would
 /// always leave the newest SSTable for the tick after next.
+///
+/// The exception is a flush that fails because the manifest is full: only a
+/// compaction makes room in it, so this tick compacts, however few SSTables
+/// there are, and flushes again. Without it every later tick would fail the
+/// same way.
 pub async fn tick(table: &Table, config: &LsmMaintenanceConfig) -> Result<LsmMaintenanceReport> {
     let mut report = LsmMaintenanceReport::default();
 
     if config.flush {
         let due = table.should_flush().await || (config.flush_even_if_small && !table.is_empty().await);
         if due {
-            report.flushed = table.flush().await?;
+            report.flushed = match table.flush().await {
+                Err(error) if config.compact && error.is::<ManifestFull>() => {
+                    let compaction = table.compact().await?;
+                    // With nothing to merge there is no more room than before.
+                    if compaction.sstables_before < 2 {
+                        return Err(error);
+                    }
+                    report.compaction = Some(compaction);
+                    table.flush().await?
+                }
+                flushed => flushed?,
+            };
         }
     }
 
-    if config.compact && table.should_compact().await? {
+    if config.compact && report.compaction.is_none() && table.should_compact().await? {
         report.compaction = Some(table.compact().await?);
     }
 

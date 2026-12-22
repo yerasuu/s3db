@@ -2,7 +2,11 @@
 //! restart, whatever happens to the WAL append or the flush around it.
 
 use anyhow::Result;
-use s3db::{Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, Table, TableConfig};
+use s3db::lsm::tick;
+use s3db::{
+    Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, LsmMaintenanceConfig, Table,
+    TableConfig,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -410,6 +414,33 @@ async fn a_full_manifest_is_reported_and_costs_no_row() {
     assert_eq!(table.scan(None, None).await.unwrap().len(), written);
 }
 
+/// Two SSTables are under the count that makes a compaction due, so nothing
+/// but the failed flush asks for one.
+#[tokio::test]
+async fn a_tick_makes_room_in_a_full_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = Table::open(config(bucket(dir.path()), dir.path()).with_flush_threshold_bytes(1))
+        .await
+        .unwrap();
+    let key = |i: usize| format!("{i:03}{}", "k".repeat(50 * 1024)).into_bytes();
+    let no_compaction = LsmMaintenanceConfig {
+        compact: false,
+        ..Default::default()
+    };
+    for i in 0..2 {
+        table.put(key(i), b"v".to_vec()).await.unwrap();
+        tick(&table, &no_compaction).await.unwrap();
+    }
+    table.put(key(2), b"v".to_vec()).await.unwrap();
+    assert!(tick(&table, &no_compaction).await.is_err(), "the manifest isn't full");
+
+    let report = tick(&table, &LsmMaintenanceConfig::default()).await.unwrap();
+    assert_eq!(report.compaction.unwrap().sstables_before, 2);
+    assert_eq!(report.flushed.unwrap().row_count, 1);
+    assert!(table.is_empty().await);
+    assert_eq!(table.scan(None, None).await.unwrap().len(), 3);
+}
+
 #[tokio::test]
 async fn keys_too_long_for_any_manifest_are_not_blamed_on_a_missing_compaction() {
     let dir = tempfile::tempdir().unwrap();
@@ -422,6 +453,14 @@ async fn keys_too_long_for_any_manifest_are_not_blamed_on_a_missing_compaction()
     assert!(error.contains("keys are too long"), "{error}");
     assert!(backend.list_prefix("t/").await.unwrap().is_empty());
     assert_eq!(table.get(&key).await.unwrap(), Some(b"v".to_vec()));
+
+    // Nor does a tick claim to have cured it: there is nothing to compact.
+    let config = LsmMaintenanceConfig {
+        flush_even_if_small: true,
+        ..Default::default()
+    };
+    let error = format!("{:#}", tick(&table, &config).await.unwrap_err());
+    assert!(error.contains("keys are too long"), "{error}");
 }
 
 #[tokio::test]
