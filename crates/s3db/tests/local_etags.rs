@@ -1,0 +1,261 @@
+//! An etag from a local engine names one generation of one key, for good: a
+//! delete, a reopen, a bucket written by an older library version or a
+//! migration between engines never makes the driver issue it again.
+#![allow(deprecated)]
+
+use s3db::cipher::SALT_LEN;
+use s3db::{Backend, BatchOp, Cas, Cipher, Collection, LocalBackend, LocalEngine, LocalParams, RedbBackend};
+use std::path::Path;
+
+const ENGINES: [LocalEngine; 2] = [LocalEngine::Files, LocalEngine::Redb];
+
+fn open(root: &Path, engine: LocalEngine) -> LocalBackend {
+    LocalBackend::new(&LocalParams {
+        bucket: root.to_string_lossy().into_owned(),
+        engine,
+    })
+}
+
+/// Writes `key` exactly as releases up to 0.6.3 left it on disk.
+fn write_old_format(root: &Path, engine: LocalEngine, key: &str, body: &[u8], version: u64) {
+    match engine {
+        LocalEngine::Files => {
+            std::fs::write(root.join(key), body).unwrap();
+            std::fs::write(root.join(format!("{key}.s3dbrev")), version.to_string()).unwrap();
+            std::fs::write(root.join(format!("{key}.s3dblock")), b"").unwrap();
+        }
+        LocalEngine::Redb => {
+            let table: redb::TableDefinition<&str, (u64, &[u8])> = redb::TableDefinition::new("s3db");
+            let db = redb::Database::create(root.join("s3db.redb")).unwrap();
+            let txn = db.begin_write().unwrap();
+            txn.open_table(table).unwrap().insert(key, (version, body)).unwrap();
+            txn.commit().unwrap();
+        }
+    }
+}
+
+/// Removes `key` the way those releases did: no trace of its version stays.
+fn delete_old_format(root: &Path, engine: LocalEngine, key: &str) {
+    match engine {
+        LocalEngine::Files => {
+            std::fs::remove_file(root.join(key)).unwrap();
+            std::fs::remove_file(root.join(format!("{key}.s3dbrev"))).unwrap();
+        }
+        LocalEngine::Redb => {
+            let table: redb::TableDefinition<&str, (u64, &[u8])> = redb::TableDefinition::new("s3db");
+            let db = redb::Database::create(root.join("s3db.redb")).unwrap();
+            let txn = db.begin_write().unwrap();
+            txn.open_table(table).unwrap().remove(key).unwrap();
+            txn.commit().unwrap();
+        }
+    }
+}
+
+async fn etag(backend: &dyn Backend, key: &str) -> String {
+    backend.get(key).await.unwrap().1.unwrap()
+}
+
+/// Neither conditional operation accepts `stale`, and `body` survives both.
+async fn assert_refused(backend: &dyn Backend, key: &str, stale: &str, body: &[u8], case: &str) {
+    assert_eq!(
+        backend
+            .put_cas(key, b"from a stale writer".to_vec(), Some(stale))
+            .await
+            .unwrap(),
+        Cas::Conflict,
+        "{case}: put_cas"
+    );
+    assert_eq!(
+        backend.delete_cas(key, stale).await.unwrap(),
+        Cas::Conflict,
+        "{case}: delete_cas"
+    );
+    assert_eq!(backend.get(key).await.unwrap().0, body, "{case}");
+}
+
+#[tokio::test]
+async fn an_etag_of_a_deleted_generation_never_matches_a_later_one() {
+    for engine in ENGINES {
+        for how in ["delete", "delete_many", "delete_cas"] {
+            let case = format!("{engine:?}/{how}");
+            let dir = tempfile::tempdir().unwrap();
+            let backend = open(dir.path(), engine);
+            backend.put_cas("k", b"first".to_vec(), None).await.unwrap();
+            let stale = etag(&backend, "k").await;
+            match how {
+                "delete" => assert_eq!(backend.delete("k").await.unwrap().confirmed, 1),
+                "delete_many" => assert_eq!(backend.delete_many(&["k".to_string()]).await.unwrap().confirmed, 1),
+                _ => assert_eq!(backend.delete_cas("k", &stale).await.unwrap(), Cas::Ok),
+            }
+            assert_eq!(
+                backend.put_cas("k", b"second".to_vec(), None).await.unwrap(),
+                Cas::Ok,
+                "{case}"
+            );
+            assert_refused(&backend, "k", &stale, b"second", &case).await;
+        }
+    }
+}
+
+/// A version ahead of anything the clock would give is what a clock set back
+/// after the write looks like; only what the delete recorded can help then,
+/// and it has to be on disk to survive a reopen.
+#[tokio::test]
+async fn a_deleted_version_ahead_of_the_clock_is_not_reissued_after_a_reopen() {
+    const AHEAD: u64 = 1 << 60;
+    for engine in ENGINES {
+        for how in ["delete", "delete_many", "delete_cas"] {
+            let case = format!("{engine:?}/{how}");
+            let dir = tempfile::tempdir().unwrap();
+            write_old_format(dir.path(), engine, "k", b"first", AHEAD);
+            {
+                let backend = open(dir.path(), engine);
+                match how {
+                    "delete" => assert_eq!(backend.delete("k").await.unwrap().confirmed, 1),
+                    "delete_many" => {
+                        assert_eq!(backend.delete_many(&["k".to_string()]).await.unwrap().confirmed, 1)
+                    }
+                    _ => assert_eq!(backend.delete_cas("k", &AHEAD.to_string()).await.unwrap(), Cas::Ok),
+                }
+            }
+            let backend = open(dir.path(), engine);
+            backend.put_cas("k", b"second".to_vec(), None).await.unwrap();
+            let recreated: u64 = etag(&backend, "k").await.parse().unwrap();
+            assert!(recreated > AHEAD, "{case}: {recreated}");
+            assert!(
+                backend.list_prefix("").await.unwrap() == vec![("k".to_string(), 6)],
+                "{case}: the driver's own record must not be listed as a key"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_atomic_batch_never_reissues_a_deleted_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = open(dir.path(), LocalEngine::Redb);
+    backend.put_cas("k", b"first".to_vec(), None).await.unwrap();
+    let stale = etag(&backend, "k").await;
+    let atomic = backend.as_atomic().unwrap();
+    let delete = BatchOp::Delete { key: "k".to_string() };
+    atomic.commit_batch(vec![delete]).await.unwrap();
+    let create = BatchOp::Put {
+        key: "k".to_string(),
+        body: b"second".to_vec(),
+        expected_etag: None,
+    };
+    atomic.commit_batch(vec![create]).await.unwrap();
+    assert_refused(&backend, "k", &stale, b"second", "commit_batch").await;
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn a_streamed_write_never_reissues_a_deleted_version() {
+    for engine in ENGINES {
+        let dir = tempfile::tempdir().unwrap();
+        let source = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(source.path(), b"second").unwrap();
+        let backend = open(dir.path(), engine);
+        backend.put_cas("k", b"first".to_vec(), None).await.unwrap();
+        let stale = etag(&backend, "k").await;
+        backend.delete("k").await.unwrap();
+        backend.put_stream("k", source.path()).await.unwrap();
+        assert_refused(&backend, "k", &stale, b"second", &format!("{engine:?}")).await;
+    }
+}
+
+/// Data written before this format change keeps its bytes and its etag, and
+/// that etag still works for the next conditional write and delete.
+#[tokio::test]
+async fn old_format_data_reads_back_and_its_etags_stay_valid() {
+    for engine in ENGINES {
+        let dir = tempfile::tempdir().unwrap();
+        write_old_format(dir.path(), engine, "updated", b"old", 7);
+        write_old_format(dir.path(), engine, "deleted", b"old", 3);
+        let backend = open(dir.path(), engine);
+        assert_eq!(
+            backend.get("updated").await.unwrap(),
+            (b"old".to_vec(), Some("7".to_string())),
+            "{engine:?}"
+        );
+        assert_eq!(
+            backend.put_cas("updated", b"new".to_vec(), Some("7")).await.unwrap(),
+            Cas::Ok,
+            "{engine:?}"
+        );
+        assert_refused(&backend, "updated", "7", b"new", &format!("{engine:?}")).await;
+        assert_eq!(backend.delete_cas("deleted", "3").await.unwrap(), Cas::Ok, "{engine:?}");
+    }
+}
+
+/// An older version deletes without recording what it deleted, so its etags
+/// (and the history keys built from them) must be out of reach anyway.
+#[tokio::test]
+async fn a_key_deleted_by_an_older_version_does_not_get_its_etags_back() {
+    for engine in ENGINES {
+        let dir = tempfile::tempdir().unwrap();
+        write_old_format(dir.path(), engine, "k", b"first", 1);
+        delete_old_format(dir.path(), engine, "k");
+        let backend = open(dir.path(), engine);
+        backend.put_cas("k", b"second".to_vec(), None).await.unwrap();
+        assert_refused(&backend, "k", "1", b"second", &format!("{engine:?}")).await;
+    }
+}
+
+/// An older version may already have recreated the key, at a version the
+/// deleted generation went through too. Counting on from there would walk
+/// over that generation's etags and archived history one by one.
+#[tokio::test]
+async fn updating_a_key_an_older_version_recreated_skips_its_previous_etags() {
+    for engine in ENGINES {
+        let dir = tempfile::tempdir().unwrap();
+        write_old_format(dir.path(), engine, "k", b"first", 3);
+        delete_old_format(dir.path(), engine, "k");
+        write_old_format(dir.path(), engine, "k", b"second", 2);
+        let backend = open(dir.path(), engine);
+        assert_eq!(
+            backend.put_cas("k", b"updated".to_vec(), Some("2")).await.unwrap(),
+            Cas::Ok
+        );
+        assert_refused(&backend, "k", "3", b"updated", &format!("{engine:?}")).await;
+    }
+}
+
+#[tokio::test]
+async fn restore_brings_back_the_generation_deleted_last() {
+    for engine in ENGINES {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = open(dir.path(), engine);
+        let cipher = Cipher::derive("test passphrase", &[23u8; SALT_LEN]).unwrap();
+        let users = Collection::new("users");
+        for generation in [1u32, 2] {
+            assert_eq!(
+                users.put(&backend, &cipher, "a", &generation, None).await.unwrap(),
+                Cas::Ok
+            );
+            users.delete(&backend, &cipher, "a").await.unwrap();
+        }
+        users.restore::<u32>(&backend, &cipher, "a").await.unwrap();
+        let (restored, _) = users.get::<u32>(&backend, &cipher, "a").await.unwrap();
+        assert_eq!(restored, Some(2), "{engine:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_bulk_load_does_not_reissue_versions_deleted_from_that_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = RedbBackend::new(&LocalParams {
+        bucket: dir.path().to_string_lossy().into_owned(),
+        engine: LocalEngine::Redb,
+    });
+    backend.put_cas("k", b"first".to_vec(), None).await.unwrap();
+    let stale = etag(&backend, "k").await;
+    backend.delete("k").await.unwrap();
+    backend
+        .bulk_load_fresh(vec![("k".to_string(), b"loaded".to_vec())])
+        .await
+        .unwrap();
+    // Also covers version 1, which every bulk load used to stamp.
+    assert_refused(&backend, "k", &stale, b"loaded", "stale").await;
+    assert_refused(&backend, "k", "1", b"loaded", "first version").await;
+}

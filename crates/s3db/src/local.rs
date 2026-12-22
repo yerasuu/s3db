@@ -23,12 +23,38 @@ mod redb_backend;
 
 use crate::backend::{Backend, Cas, DeleteOutcome};
 use crate::config::{LocalEngine, LocalParams};
-use anyhow::Result;
+use anyhow::{Context, Result};
 #[cfg(feature = "streaming")]
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use files::FilesBackend;
 pub use redb_backend::RedbBackend;
+
+/// The version a write stamps, for either engine: above `previous` and never
+/// below the clock, in microseconds. `previous` is the key's own version, or
+/// for a key being created the bucket's floor, the highest version any delete
+/// has recorded.
+///
+/// A counter restarting at 1 would hand a deleted generation's etag to the
+/// next one, so a writer still holding it would pass its CAS against data it
+/// never read, and `.history/{name}/{etag}.json` would name two values.
+///
+/// The floor alone rules that out for deletes that recorded it. The clock
+/// covers the ones that didn't: releases up to 0.6.3 delete without leaving a
+/// trace, before an upgrade or after a rollback, and no key is written once
+/// per microsecond. That is also why updates use it: a key such a release
+/// recreated would otherwise count up through its predecessor's versions. The
+/// result is still the plain `u64` those releases read.
+fn next_version(previous: u64) -> Result<u64> {
+    // A clock that can't be read as a `u64` only loses the second guarantee.
+    let clock = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_micros()).ok())
+        .unwrap_or(0);
+    Ok(previous.checked_add(1).context("version counter exhausted")?.max(clock))
+}
 
 /// Picks [`LocalParams::engine`]'s implementation and forwards every
 /// [`Backend`] call to it. A thin dispatcher, not a third implementation —

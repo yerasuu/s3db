@@ -10,6 +10,11 @@
 //! skip bookkeeping sidecars because there are none: the version lives
 //! alongside the body in the same row, not a second file.
 //!
+//! A second table holds one number: the highest version any delete has
+//! removed, committed with the delete itself. A key created later starts
+//! above it, so an etag never comes back (see [`super::next_version`]). An
+//! older version opens the same file and simply doesn't look at that table.
+//!
 //! `redb::Database` is safe to share across threads but its own operations
 //! are synchronous — every method here runs its actual redb call inside
 //! [`tokio::task::spawn_blocking`] so a contended write transaction (redb
@@ -28,12 +33,13 @@
 //! arbitrary `[start, end)` bound — the primitive
 //! [`crate::index::SecondaryIndex::resolve_range`] uses.
 
+use super::next_version;
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use crate::backend::{Backend, Cas, DeleteOutcome};
 use crate::config::LocalParams;
 use crate::range::RangeBackend;
 use anyhow::{Context, Result, bail};
-use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table, TableDefinition};
 #[cfg(feature = "streaming")]
 use std::path::Path;
 use std::path::PathBuf;
@@ -41,7 +47,43 @@ use std::sync::Arc;
 use tokio::sync::OnceCell;
 
 const TABLE: TableDefinition<&str, (u64, &[u8])> = TableDefinition::new("s3db");
+const FLOOR_TABLE: TableDefinition<(), u64> = TableDefinition::new("s3db_etag_floor");
 const DB_FILENAME: &str = "s3db.redb";
+
+/// The version the next write of `key` gets.
+fn version_after(table: &Table<&str, (u64, &[u8])>, floor: &Table<(), u64>, key: &str) -> Result<u64> {
+    match table.get(key).context("reading from redb")? {
+        Some(row) => next_version(row.value().0),
+        None => next_version(read_floor(floor)?),
+    }
+}
+
+fn read_floor(floor: &Table<(), u64>) -> Result<u64> {
+    Ok(floor
+        .get(())
+        .context("reading the redb etag floor")?
+        .map_or(0, |row| row.value()))
+}
+
+fn raise_floor(floor: &mut Table<(), u64>, version: u64) -> Result<()> {
+    if version > read_floor(floor)? {
+        floor.insert((), version).context("writing the redb etag floor")?;
+    }
+    Ok(())
+}
+
+/// Every removal goes through here, so none can skip the floor. A missing
+/// key isn't an error: "this key is gone" is the outcome either way.
+fn remove_row(table: &mut Table<&str, (u64, &[u8])>, floor: &mut Table<(), u64>, key: &str) -> Result<()> {
+    let removed = table
+        .remove(key)
+        .context("removing from redb")?
+        .map(|row| row.value().0);
+    match removed {
+        Some(version) => raise_floor(floor, version),
+        None => Ok(()),
+    }
+}
 
 /// `create_dir_all`, but owner-only on unix — same reasoning as
 /// [`crate::local::files`] applies per key-directory there: object *keys*
@@ -120,17 +162,40 @@ impl RedbBackend {
             .await
     }
 
-    /// Loads every `(key, body)` pair into this database's table in one
-    /// write transaction, each stamped with version `1` — the primitive
-    /// behind `s3db-local-migrate` (see that binary): a bulk load is a
-    /// one-time, offline operation, never a live [`Backend::put_cas`], so
-    /// there's no prior version to preserve or CAS to honor.
+    /// [`Self::bulk_load_with_etags`] for entries with no etag worth keeping:
+    /// each gets a fresh one.
     ///
     /// Refuses to run against a table that already has rows in it, rather
     /// than silently merging — a migration target should be a fresh
     /// location, and a non-empty table here almost certainly means the
     /// caller pointed this at the wrong directory or ran the tool twice.
     pub async fn bulk_load_fresh(&self, entries: Vec<(String, Vec<u8>)>) -> Result<usize> {
+        let entries = entries.into_iter().map(|(key, body)| (key, body, None)).collect();
+        self.bulk_load_with_etags(entries, 0).await
+    }
+
+    /// Loads every `(key, body, etag)` into this database's table in one
+    /// write transaction — the primitive behind `s3db-local-migrate` (see
+    /// that binary): a bulk load is a one-time, offline operation, never a
+    /// live [`Backend::put_cas`], so there's no CAS to honor.
+    ///
+    /// The etags do have to survive it: tombstones, `.history/` keys and
+    /// update records name versions by etag, and `etag_floor` (see
+    /// [`crate::FilesBackend::etag_floor`]) is what keeps the ones already
+    /// deleted from being issued again here. An entry without an etag gets a
+    /// fresh one.
+    ///
+    /// Refuses a table that already has rows, like [`Self::bulk_load_fresh`].
+    ///
+    /// # Errors
+    ///
+    /// An etag this engine could not have issued (not a decimal `u64`), or
+    /// any storage failure; nothing is loaded in either case.
+    pub async fn bulk_load_with_etags(
+        &self,
+        entries: Vec<(String, Vec<u8>, Option<String>)>,
+        etag_floor: u64,
+    ) -> Result<usize> {
         let db = self.database().await?.clone();
         tokio::task::spawn_blocking(move || -> Result<usize> {
             let write_txn = db.begin_write().context("beginning redb write transaction")?;
@@ -145,9 +210,17 @@ impl RedbBackend {
                          to be overwritten before deleting it yourself"
                     );
                 }
-                for (key, body) in &entries {
+                let mut floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
+                raise_floor(&mut floor, etag_floor)?;
+                for (key, body, etag) in &entries {
+                    let version = match etag {
+                        Some(etag) => etag
+                            .parse()
+                            .with_context(|| format!("{key}: etag {etag:?} is not a version number"))?,
+                        None => version_after(&table, &floor, key)?,
+                    };
                     table
-                        .insert(key.as_str(), (1u64, body.as_slice()))
+                        .insert(key.as_str(), (version, body.as_slice()))
                         .with_context(|| format!("writing {key}"))?;
                     inserted += 1;
                 }
@@ -237,15 +310,15 @@ impl Backend for RedbBackend {
             let write_txn = db.begin_write().context("beginning redb write transaction")?;
             let outcome = {
                 let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
-                let current_version = table
+                let floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
+                let current_etag = table
                     .get(key.as_str())
                     .context("reading from redb")?
-                    .map(|g| g.value().0);
-                let current_etag = current_version.map(|v| v.to_string());
+                    .map(|g| g.value().0.to_string());
                 if expected_etag.as_deref() != current_etag.as_deref() {
                     Cas::Conflict
                 } else {
-                    let next = current_version.unwrap_or(0) + 1;
+                    let next = version_after(&table, &floor, &key)?;
                     table
                         .insert(key.as_str(), (next, body.as_slice()))
                         .context("writing to redb")?;
@@ -274,9 +347,8 @@ impl Backend for RedbBackend {
             let write_txn = db.begin_write().context("beginning redb write transaction")?;
             {
                 let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
-                // Missing-already isn't an error -- `remove` just returns
-                // `None`, same "this key is gone" outcome either way.
-                table.remove(key.as_str()).context("removing from redb")?;
+                let mut floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
+                remove_row(&mut table, &mut floor, &key)?;
             }
             write_txn.commit().context("committing redb delete")?;
             Ok(())
@@ -311,7 +383,8 @@ impl Backend for RedbBackend {
                     .context("reading from redb")?
                     .map(|g| g.value().0);
                 if current_version.map(|v| v.to_string()).as_deref() == Some(expected_etag.as_str()) {
-                    table.remove(key.as_str()).context("removing from redb")?;
+                    let mut floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
+                    remove_row(&mut table, &mut floor, &key)?;
                     Cas::Ok
                 } else {
                     Cas::Conflict
@@ -344,8 +417,9 @@ impl Backend for RedbBackend {
             let mut confirmed = 0;
             {
                 let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
+                let mut floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
                 for key in &keys {
-                    table.remove(key.as_str()).context("removing from redb")?;
+                    remove_row(&mut table, &mut floor, key)?;
                     confirmed += 1;
                 }
             }
@@ -466,12 +540,8 @@ impl Backend for RedbBackend {
                 // `put_stream` has no CAS variant (see the trait doc) --
                 // same unconditional bump-and-overwrite the files backend
                 // does for it.
-                let next = table
-                    .get(key.as_str())
-                    .context("reading from redb")?
-                    .map(|g| g.value().0)
-                    .unwrap_or(0)
-                    + 1;
+                let floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
+                let next = version_after(&table, &floor, &key)?;
                 table
                     .insert(key.as_str(), (next, body.as_slice()))
                     .context("writing to redb")?;
@@ -526,6 +596,7 @@ impl AtomicBackend for RedbBackend {
                 if conflict {
                     BatchOutcome::Conflict
                 } else {
+                    let mut floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
                     for op in &ops {
                         match op {
                             BatchOp::Put { key, body, .. } => {
@@ -536,18 +607,13 @@ impl AtomicBackend for RedbBackend {
                                 // happen in the same transaction either
                                 // way, so there's no window for it to have
                                 // changed between them.
-                                let next = table
-                                    .get(key.as_str())
-                                    .context("reading from redb")?
-                                    .map(|g| g.value().0)
-                                    .unwrap_or(0)
-                                    + 1;
+                                let next = version_after(&table, &floor, key)?;
                                 table
                                     .insert(key.as_str(), (next, body.as_slice()))
                                     .with_context(|| format!("writing {key}"))?;
                             }
                             BatchOp::Delete { key } => {
-                                table.remove(key.as_str()).with_context(|| format!("removing {key}"))?;
+                                remove_row(&mut table, &mut floor, key).with_context(|| format!("removing {key}"))?;
                             }
                         }
                     }

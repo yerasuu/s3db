@@ -31,7 +31,14 @@
 //! transaction, always. See [`crate::local::redb_backend`] for the
 //! alternative that replaces all of this hand-rolled CAS with a real
 //! embedded transaction engine.
+//!
+//! Deleting a key removes its counter with it, so the version it had is
+//! first folded into one bucket-wide floor ([`FLOOR_KEY`]) that every later
+//! create starts above: see [`super::next_version`]. One floor rather than a
+//! counter left behind per deleted key, because an older version reads such a
+//! leftover as "this key exists" and would refuse to create it ever again.
 
+use super::next_version;
 use crate::backend::{Backend, Cas, DeleteOutcome};
 use crate::config::LocalParams;
 use anyhow::{Context, Result, bail};
@@ -40,6 +47,10 @@ use tokio::fs::{self, File, OpenOptions};
 
 const REV_SUFFIX: &str = ".s3dbrev";
 const LOCK_SUFFIX: &str = ".s3dblock";
+/// Names the floor's counter and lock files (`.s3db-etag-floor.s3dbrev`,
+/// `.s3db-etag-floor.s3dblock`) at the bucket root. Built from the sidecar
+/// suffixes so that listings, an older version's included, already skip them.
+const FLOOR_KEY: &str = ".s3db-etag-floor";
 /// How many keys [`FilesBackend::delete_many`] deletes at once — each
 /// delete takes its own `flock`, so a bit of overlap is still worth
 /// something even though this is all local disk (no network round trip to
@@ -79,6 +90,52 @@ impl FilesBackend {
         let mut p = self.data_path(key).into_os_string();
         p.push(LOCK_SUFFIX);
         PathBuf::from(p)
+    }
+
+    /// The highest version a delete in this bucket has recorded, `0` if none
+    /// has. Every key created from now on gets a version above it. Public for
+    /// `s3db-local-migrate`, which has to carry it into the new engine.
+    pub async fn etag_floor(&self) -> Result<u64> {
+        Ok(read_rev(&self.rev_path(FLOOR_KEY)).await?.unwrap_or(0))
+    }
+
+    /// The version the next write of a key gets, `current` being the one it
+    /// has now. The caller holds the key's exclusive lock, which is all the
+    /// floor read needs: a delete of this same key can't be half recorded,
+    /// and the floor file itself is only ever replaced whole.
+    async fn version_after(&self, current: Option<u64>) -> Result<u64> {
+        match current {
+            Some(version) => next_version(version),
+            None => next_version(self.etag_floor().await?),
+        }
+    }
+
+    /// Records `deleted` in the floor. Runs before the counter is removed, so
+    /// a crash in between leaves a floor that is too high, never too low. The
+    /// floor has its own lock because deletes of different keys share it;
+    /// always taken after a key's lock, never before one.
+    async fn raise_floor(&self, deleted: u64) -> Result<()> {
+        let lock_file = lock_key(&self.lock_path(FLOOR_KEY), true).await?;
+        if deleted > self.etag_floor().await? {
+            write_atomic(&self.rev_path(FLOOR_KEY), deleted.to_string().as_bytes()).await?;
+        }
+        drop(lock_file);
+        Ok(())
+    }
+
+    /// [`Self::raise_floor`] with whatever version `key` has. An unreadable
+    /// counter doesn't stop the delete, which is the only way to recover that
+    /// key: nobody can have read an etag from it, and the ones issued before
+    /// it broke are behind the clock.
+    async fn record_deleted_version(&self, key: &str) -> Result<()> {
+        match read_rev(&self.rev_path(key)).await {
+            Ok(Some(version)) => self.raise_floor(version).await,
+            Ok(None) => Ok(()),
+            Err(e) => {
+                tracing::warn!(target: "s3db::local::files", key, error = %e, "deleting a key with an unreadable version counter");
+                Ok(())
+            }
+        }
     }
 }
 
@@ -337,7 +394,7 @@ impl Backend for FilesBackend {
         if expected_etag != current_etag.as_deref() {
             return Ok(Cas::Conflict);
         }
-        let next = current.unwrap_or(0) + 1;
+        let next = self.version_after(current).await?;
         write_atomic(&self.data_path(key), &body).await?;
         write_atomic(&rev_path, next.to_string().as_bytes()).await?;
         drop(lock_file); // releases the flock
@@ -356,6 +413,13 @@ impl Backend for FilesBackend {
                 });
             }
         };
+        if let Err(e) = self.record_deleted_version(key).await {
+            tracing::warn!(target: "s3db::local::files", key, error = %e, "couldn't record the version being deleted, key kept");
+            return Ok(DeleteOutcome {
+                attempted: 1,
+                confirmed: 0,
+            });
+        }
         let _ = fs::remove_file(self.data_path(key)).await;
         let _ = fs::remove_file(self.rev_path(key)).await;
         drop(lock_file);
@@ -374,8 +438,10 @@ impl Backend for FilesBackend {
         let lock_file = lock_key(&self.lock_path(key), true).await?;
         let data_path = self.data_path(key);
         let rev_path = self.rev_path(key);
-        let current = read_rev(&rev_path).await?.map(|n| n.to_string());
-        if current.as_deref() != Some(expected_etag) {
+        let Some(current) = read_rev(&rev_path).await? else {
+            return Ok(Cas::Conflict);
+        };
+        if current.to_string() != expected_etag {
             return Ok(Cas::Conflict);
         }
         let exists = fs::try_exists(&data_path)
@@ -384,6 +450,7 @@ impl Backend for FilesBackend {
         if !exists {
             return Ok(Cas::Conflict);
         }
+        self.raise_floor(current).await?;
         remove_if_present(&data_path).await?;
         remove_if_present(&rev_path).await?;
         drop(lock_file);
@@ -425,7 +492,7 @@ impl Backend for FilesBackend {
         validate_key(key)?;
         let lock_file = lock_key(&self.lock_path(key), true).await?;
         let rev_path = self.rev_path(key);
-        let next = read_rev(&rev_path).await?.unwrap_or(0) + 1;
+        let next = self.version_after(read_rev(&rev_path).await?).await?;
         write_atomic_from_file(&self.data_path(key), source).await?;
         write_atomic(&rev_path, next.to_string().as_bytes()).await?;
         drop(lock_file);

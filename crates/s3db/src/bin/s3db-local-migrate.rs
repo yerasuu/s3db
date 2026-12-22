@@ -11,10 +11,10 @@
 //!
 //! Reads every real key with [`FilesBackend`] (its own `list_prefix`
 //! already skips the CAS sidecars), hands them all to
-//! [`RedbBackend::bulk_load_fresh`] for a single write transaction --
+//! [`RedbBackend::bulk_load_with_etags`] for a single write transaction --
 //! either every key lands, or none do -- then reads every key back out of
-//! that fresh `redb` file and compares it byte-for-byte against what was
-//! just read from `Files`, so a successful run means "confirmed
+//! that fresh `redb` file and compares it byte-for-byte, etag included, against
+//! what was just read from `Files`, so a successful run means "confirmed
 //! identical," not just "the write transaction committed." Old per-key
 //! files are left untouched; this tool only ever adds `s3db.redb`, never
 //! deletes anything, so a failed or aborted run leaves the bucket exactly
@@ -58,25 +58,29 @@ async fn main() -> Result<()> {
 
     let mut entries = Vec::with_capacity(keys.len());
     for (key, _size) in &keys {
-        let (body, _etag) = files.get(key).await.with_context(|| format!("reading {key}"))?;
-        entries.push((key.clone(), body));
+        let (body, etag) = files.get(key).await.with_context(|| format!("reading {key}"))?;
+        entries.push((key.clone(), body, etag));
     }
+    let etag_floor = files.etag_floor().await.context("reading the etag floor")?;
 
     let redb = RedbBackend::new(&LocalParams {
         bucket: root.clone(),
         engine: LocalEngine::Redb,
     });
     let migrated = redb
-        .bulk_load_fresh(entries.clone())
+        .bulk_load_with_etags(entries.clone(), etag_floor)
         .await
         .context("bulk-loading into redb")?;
 
-    for (key, original_body) in &entries {
+    for (key, original_body, original_etag) in &entries {
         let (migrated_body, etag) = redb
             .get(key)
             .await
             .with_context(|| format!("reading back {key} from the migrated redb file"))?;
-        if etag.is_none() || &migrated_body != original_body {
+        // A body whose counter never landed (a crash inside its first write)
+        // has no etag to keep, only to be given.
+        let etag_kept = etag.is_some() && (original_etag.is_none() || &etag == original_etag);
+        if !etag_kept || &migrated_body != original_body {
             bail!(
                 "verification failed: {key} doesn't read back identical from {root}/s3db.redb -- \
                  old per-key files under {root} were left untouched, nothing was deleted, do not \
