@@ -52,7 +52,9 @@
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CipherAlgorithm, CompressionStrategy, KDF_VERSION, KEY_LEN, SALT_LEN};
-use crate::encryption_conf::{BootstrapPolicy, authenticator, ensure_safe_to_initialize, verify};
+use crate::encryption_conf::{
+    BootstrapPolicy, authenticator, ensure_passphrase_not_empty, ensure_safe_to_initialize, verify,
+};
 use crate::payload::{get_json_plain, put_json_plain};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -332,6 +334,7 @@ fn unwrap_and_verify(wrapper: &Cipher, material: &KeyMaterial) -> Result<Cipher>
 /// cipher too, since whoever writes this material also has to authenticate
 /// the config it goes into.
 fn new_key_material(passphrase: &str) -> Result<(KeyMaterial, Cipher, Cipher)> {
+    ensure_passphrase_not_empty(passphrase)?;
     let key_id = random_key_id()?;
     let salt = random_salt()?;
     let wrapper = Cipher::derive(passphrase, &salt)?;

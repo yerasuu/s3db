@@ -30,7 +30,9 @@
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CipherAlgorithm, CompressionStrategy, EncryptionMode, KDF_VERSION, KEY_LEN, SALT_LEN};
-use crate::encryption_conf::{BootstrapPolicy, authenticator, ensure_safe_to_initialize, verify};
+use crate::encryption_conf::{
+    BootstrapPolicy, authenticator, ensure_passphrase_not_empty, ensure_safe_to_initialize, verify,
+};
 use crate::payload::{get_json_plain, put_json_plain};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -341,6 +343,7 @@ pub async fn migrate_unwrapped_meta(
 
 /// A brand-new config: fresh salt, fresh data key, wrapped and authenticated.
 fn new_meta(passphrase: &str, algorithm: CipherAlgorithm) -> Result<(EncryptionMeta, Cipher)> {
+    ensure_passphrase_not_empty(passphrase)?;
     let salt = random_salt()?;
     let wrapper = Cipher::derive(passphrase, &salt)?;
     let data_key = Cipher::random_key()?;

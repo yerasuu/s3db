@@ -106,6 +106,20 @@ pub(crate) async fn ensure_safe_to_initialize(
     Ok(())
 }
 
+/// Refuses to protect a new key with an empty passphrase: the salt sits next to
+/// the wrapped key in the clear, so anyone who can read the bucket could unwrap
+/// it. Only for keys being created -- opening has to keep accepting `""`, or
+/// buckets created before this check would be locked out.
+pub(crate) fn ensure_passphrase_not_empty(passphrase: &str) -> Result<()> {
+    if passphrase.is_empty() {
+        bail!(
+            "refusing to create an encryption key under an empty passphrase: anyone able to read the \
+             bucket could derive it (set `passphrase` in the config)"
+        );
+    }
+    Ok(())
+}
+
 /// A tag over `canonical` that only a holder of `cipher`'s key can produce.
 ///
 /// Built out of [`Cipher::seal`] rather than a separate MAC primitive:
