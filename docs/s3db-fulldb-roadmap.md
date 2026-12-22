@@ -99,6 +99,12 @@ un task en background dentro del crate.
 - *Point lookup*: bloom filter por SSTable descarta las que no contienen
   la key sin abrirlas; binary search en `block_index`; **un `GET` con
   `Range` header** trae solo el bloque relevante, no el objeto entero.
+  El filtro persistido lleva una marca de formato que fija su hash
+  (`crates/s3db/src/lsm/bloom.rs`); los escritos antes de esa marca usaban
+  el hasher de `std`, que puede cambiar entre versiones de Rust, así que se
+  ignoran: esas SSTables se siguen leyendo, con un `GET` de bloque de más
+  por lookup hasta que una compactación las reescriba. Una versión anterior
+  a la marca rechaza las SSTables nuevas con un error.
 - *Range scan*: merge-iterator sobre los SSTables cuyo rango se solapa
   con la query — ya están ordenados por construcción, es un scan
   contiguo real, no N gets.

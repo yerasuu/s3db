@@ -125,8 +125,9 @@ fn bloom_filter_in_the_footer_contains_every_key() {
     let rows = rows(&[("a", "1"), ("b", "2"), ("c", "3")]);
     let (object, _) = build(&cipher, KEY, None, &rows, 10).unwrap();
     let footer = open_footer(&cipher, KEY, &object).unwrap();
+    let bloom = footer.bloom.expect("written with a marker");
     for key in rows.keys() {
-        assert!(footer.bloom.contains(key));
+        assert!(bloom.contains(key));
     }
 }
 
@@ -156,6 +157,7 @@ fn open_footer_bytes_from_just_the_footer_range_matches_open_footer() {
     let sealed_footer = &object[footer_start..footer_end];
 
     let (bloom, block_index) = open_footer_bytes(&cipher, KEY, sealed_footer).unwrap();
+    let bloom = bloom.expect("written with a marker");
     for key in rows.keys() {
         assert!(bloom.contains(key));
     }

@@ -803,7 +803,7 @@ async fn lookup_in_sstable(
         .await
         .with_context(|| format!("fetching footer of {}", entry.key))?;
     let (bloom, block_index) = sstable::open_footer_bytes(cipher, &entry.key, &sealed_footer)?;
-    if !bloom.contains(key) {
+    if bloom.is_some_and(|bloom| !bloom.contains(key)) {
         return Ok(None); // definitely not in this table -- zero further requests
     }
 

@@ -42,7 +42,7 @@ fn to_bytes_and_from_bytes_round_trip() {
         bloom.insert(format!("k{i}").as_bytes());
     }
     let bytes = bloom.to_bytes();
-    let restored = Bloom::from_bytes(&bytes).unwrap();
+    let restored = Bloom::from_bytes(&bytes).unwrap().unwrap();
     for i in 0..50 {
         assert!(restored.contains(format!("k{i}").as_bytes()));
     }
@@ -52,7 +52,9 @@ fn to_bytes_and_from_bytes_round_trip() {
 
 #[test]
 fn from_bytes_rejects_a_truncated_header() {
-    assert!(Bloom::from_bytes(&[1, 2, 3]).is_err());
+    let mut bytes = Bloom::new(10).to_bytes();
+    bytes.truncate(MARKER.len() + 3);
+    assert!(Bloom::from_bytes(&bytes).is_err());
 }
 
 #[test]
@@ -68,15 +70,40 @@ fn from_bytes_rejects_a_body_length_mismatch() {
 /// a `Bloom` whose every `contains` divides by zero.
 #[test]
 fn from_bytes_rejects_a_zero_bit_filter() {
-    let mut bytes = 0u64.to_le_bytes().to_vec();
+    let mut bytes = MARKER.to_vec();
+    bytes.extend_from_slice(&0u64.to_le_bytes());
     bytes.extend_from_slice(&7u32.to_le_bytes());
     assert!(Bloom::from_bytes(&bytes).is_err());
 }
 
 #[test]
-fn from_bytes_rejects_zero_hash_functions() {
-    let mut bytes = 64u64.to_le_bytes().to_vec();
-    bytes.extend_from_slice(&0u32.to_le_bytes());
-    bytes.extend_from_slice(&0u64.to_le_bytes());
-    assert!(Bloom::from_bytes(&bytes).is_err());
+fn from_bytes_rejects_a_hash_count_no_filter_has() {
+    for k in [0, MAX_HASHES + 1, u32::MAX] {
+        let mut bytes = MARKER.to_vec();
+        bytes.extend_from_slice(&64u64.to_le_bytes());
+        bytes.extend_from_slice(&k.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        assert!(Bloom::from_bytes(&bytes).is_err(), "{k}");
+    }
+}
+
+/// Filters already in a bucket are read back with whatever this crate hashes
+/// with today. If this fails, that changed: it takes a new `MARKER`, not just a
+/// new expectation here.
+#[test]
+fn the_stored_bytes_never_change() {
+    let mut bloom = Bloom::new(6);
+    for key in [&b""[..], b"a", b"key-1", b"key-2", &[0, 255, 128]] {
+        bloom.insert(key);
+    }
+    let hex: String = bloom.to_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(hex, "73336462626c6d3140000000000000000700000056551189ec7003b9");
+}
+
+#[test]
+fn a_filter_without_the_marker_is_ignored() {
+    let mut unmarked = 64u64.to_le_bytes().to_vec();
+    unmarked.extend_from_slice(&7u32.to_le_bytes());
+    unmarked.extend_from_slice(&0u64.to_le_bytes());
+    assert!(Bloom::from_bytes(&unmarked).unwrap().is_none());
 }

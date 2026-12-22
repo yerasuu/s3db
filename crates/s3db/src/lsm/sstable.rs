@@ -250,7 +250,7 @@ fn write_block(
 /// equivalent -- kept here rather than duplicated onto a test-only type.
 #[allow(dead_code)]
 pub(crate) struct Footer {
-    pub(crate) bloom: Bloom,
+    pub(crate) bloom: Option<Bloom>,
     pub(crate) block_index: Vec<BlockIndexEntry>,
     pub(crate) blocks_end: u64,
 }
@@ -259,7 +259,7 @@ pub(crate) struct Footer {
 /// plaintext -- the parsing logic shared by [`open_footer`] (fed a complete
 /// object) and phase 2's ranged footer fetch (fed just the footer's own
 /// bytes), so the two paths can never disagree about what a footer means.
-fn parse_footer_plaintext(plain: &[u8]) -> Result<(Bloom, Vec<BlockIndexEntry>)> {
+fn parse_footer_plaintext(plain: &[u8]) -> Result<(Option<Bloom>, Vec<BlockIndexEntry>)> {
     ensure!(plain.len() >= 4, "SSTable footer too short to contain a bloom length");
     let bloom_len = u32::from_le_bytes(plain[0..4].try_into().unwrap()) as usize;
     ensure!(
@@ -304,12 +304,13 @@ pub(crate) fn open_footer(cipher: &Cipher, sstable_key: &str, object: &[u8]) -> 
 /// what a `get_range(key, byte_len - 8 - footer_len, footer_len)` fetches,
 /// per a manifest entry's `byte_len`/`footer_len` (phase 2). No `blocks_end`
 /// here: that field only means something relative to a complete object,
-/// which this path never has.
+/// which this path never has. No filter either for an SSTable written before
+/// filters carried a format marker (see [`super::bloom`]).
 pub(crate) fn open_footer_bytes(
     cipher: &Cipher,
     sstable_key: &str,
     sealed_footer: &[u8],
-) -> Result<(Bloom, Vec<BlockIndexEntry>)> {
+) -> Result<(Option<Bloom>, Vec<BlockIndexEntry>)> {
     let plain = cipher
         .open(&footer_aad(sstable_key), sealed_footer)
         .context("opening SSTable footer")?;

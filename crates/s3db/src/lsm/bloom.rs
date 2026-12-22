@@ -10,14 +10,54 @@
 //! false negatives are not (if a key is actually in the filter, `contains`
 //! always says so) — the one direction a bloom filter is allowed to be
 //! wrong in, and the only direction that keeps "skip this SSTable" safe.
+//!
+//! A filter outlives the process that wrote it, so its bits only mean
+//! something to a reader that hashes keys exactly the same way. Filters
+//! written before [`MARKER`] existed used the standard library's default
+//! hasher, which may change with any Rust release and differs between 32-
+//! and 64-bit targets: a mismatch there reads as "not in this SSTable" for a
+//! row that is. They can't be told apart from good ones, so none is trusted
+//! -- a lookup reads the candidate block instead, until a compaction rewrites
+//! the SSTable.
 
-use std::hash::{Hash, Hasher};
+/// Starts every filter whose bits [`hashes`] sets, and is part of what they
+/// mean: changing the hash takes a new marker. A version from before markers
+/// reads these bytes as a bit count no filter has and refuses the SSTable,
+/// rather than looking keys up with the wrong hash.
+const MARKER: [u8; 8] = *b"s3dbblm1";
+
+/// No filter gets more accurate anywhere near this many hashes, so a higher
+/// count is damage, and would make every lookup pay for it.
+const MAX_HASHES: u32 = 32;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Bloom {
     bits: Vec<u64>,
     num_bits: u64,
     k: u32,
+}
+
+/// The two hashes a key's bit positions derive from. Written out here because
+/// they are part of the stored format (see the module doc): any change needs a
+/// new [`MARKER`].
+fn hashes(key: &[u8]) -> (u64, u64) {
+    // FNV-1a, 64-bit. Its low bits never depend on the high ones, and a
+    // power-of-two filter uses only the low ones -- hence the mixing below.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in key {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let h1 = mix(hash);
+    // Odd, so that `h1 + i * h2` never lands on the same bit for every `i`.
+    let h2 = mix(hash.wrapping_add(0x9e37_79b9_7f4a_7c15)) | 1;
+    (h1, h2)
+}
+
+/// SplitMix64's output function: every input bit affects every output bit.
+fn mix(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 impl Bloom {
@@ -37,21 +77,8 @@ impl Bloom {
         }
     }
 
-    fn hashes(key: &[u8]) -> (u64, u64) {
-        // Two independent hashes from one hasher family by salting the
-        // input differently -- `DefaultHasher` (SipHash) is already a good
-        // enough mix for a probabilistic filter; nothing here needs it to
-        // be cryptographic.
-        let mut h1 = std::collections::hash_map::DefaultHasher::new();
-        key.hash(&mut h1);
-        let mut h2 = std::collections::hash_map::DefaultHasher::new();
-        0xA5u8.hash(&mut h2); // salt so h2 isn't just h1 restated
-        key.hash(&mut h2);
-        (h1.finish(), h2.finish())
-    }
-
     fn bit_positions(&self, key: &[u8]) -> impl Iterator<Item = u64> + '_ {
-        let (h1, h2) = Self::hashes(key);
+        let (h1, h2) = hashes(key);
         (0..self.k as u64).map(move |i| h1.wrapping_add(i.wrapping_mul(h2)) % self.num_bits)
     }
 
@@ -68,12 +95,13 @@ impl Bloom {
             .all(|pos| self.bits[(pos / 64) as usize] & (1u64 << (pos % 64)) != 0)
     }
 
-    /// `[num_bits: u64 LE][k: u32 LE][bits...]` -- fixed header, then the
-    /// raw bit array. No length prefix on the bits themselves: `num_bits`
+    /// `[MARKER][num_bits: u64 LE][k: u32 LE][bits...]` -- fixed header, then
+    /// the raw bit array. No length prefix on the bits themselves: `num_bits`
     /// already determines `bits.len()` (`num_bits.div_ceil(64)` words), and
     /// [`Self::from_bytes`] takes the rest of its input as exactly that.
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(12 + self.bits.len() * 8);
+        let mut out = Vec::with_capacity(MARKER.len() + 12 + self.bits.len() * 8);
+        out.extend_from_slice(&MARKER);
         out.extend_from_slice(&self.num_bits.to_le_bytes());
         out.extend_from_slice(&self.k.to_le_bytes());
         for word in &self.bits {
@@ -82,7 +110,12 @@ impl Bloom {
         out
     }
 
-    pub(crate) fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+    /// `None` for a filter that doesn't start with [`MARKER`]: which hash set
+    /// its bits is unknown, so it can't rule any key out (see the module doc).
+    pub(crate) fn from_bytes(bytes: &[u8]) -> anyhow::Result<Option<Self>> {
+        let Some(bytes) = bytes.strip_prefix(&MARKER) else {
+            return Ok(None);
+        };
         anyhow::ensure!(bytes.len() >= 12, "bloom filter bytes too short for header");
         let num_bits = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
         let k = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
@@ -95,17 +128,19 @@ impl Bloom {
         // return `true` for everything, a filter that prunes nothing) but
         // is equally never something this crate wrote.
         anyhow::ensure!(num_bits > 0, "bloom filter declares zero bits");
-        anyhow::ensure!(k > 0, "bloom filter declares zero hash functions");
-        let word_count = num_bits.div_ceil(64) as usize;
-        let body = &bytes[12..];
         anyhow::ensure!(
-            body.len() == word_count * 8,
-            "bloom filter body length {} doesn't match expected {} bytes for {num_bits} bits",
-            body.len(),
-            word_count * 8
+            (1..=MAX_HASHES).contains(&k),
+            "bloom filter declares {k} hash functions, expected 1 to {MAX_HASHES}"
+        );
+        let body = &bytes[12..];
+        let expected_len = num_bits.div_ceil(64) * 8;
+        anyhow::ensure!(
+            body.len() as u64 == expected_len,
+            "bloom filter body length {} doesn't match expected {expected_len} bytes for {num_bits} bits",
+            body.len()
         );
         let bits = body.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
-        Ok(Bloom { bits, num_bits, k })
+        Ok(Some(Bloom { bits, num_bits, k }))
     }
 }
 
