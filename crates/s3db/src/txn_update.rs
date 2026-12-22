@@ -24,7 +24,8 @@
 //! 4. CAS the record to `Committed`. This is the point of no return: past it
 //!    the transaction *has happened* and any interruption is finished by
 //!    recovery, not undone.
-//! 5. Apply every write, release every lock, delete the record.
+//! 5. Apply every write, CAS the record to `Applied`, release every lock,
+//!    delete the record.
 //!
 //! Ordering: ops are sorted by key, so two transactions over overlapping keys
 //! meet at their first shared key in the same order and one of them
@@ -50,6 +51,14 @@
 //! [`recover_stale_updates`] resolves the owner — rolling a `Preparing` record
 //! back, or a `Committed` one forward — and releases the locks as part of that.
 //! Run it at startup and periodically, exactly like [`crate::txn::recover_stale`].
+//!
+//! **Rolling forward stops where the locks do.** A record can outlive its
+//! transaction (its final delete is best-effort), and by then its keys may hold
+//! newer data. Locks are only released once every write has landed, so a
+//! `Committed` record that no longer holds a key's lock has nothing left to
+//! write there. What remains is a crash after a write landed but before
+//! `Applied` did: a plain write to that key before the sweep looks the same as
+//! one made mid-transaction, and is overwritten like one.
 
 use crate::atomic::{BatchOp, BatchOutcome, as_atomic};
 use crate::backend::{Backend, Cas};
@@ -129,7 +138,9 @@ pub struct UpdateReport {
 /// `Preparing`: locks taken, nothing applied — recovery rolls this back.
 /// `Committed`: the transaction happened — recovery rolls this *forward*,
 /// because undoing a committed transaction is exactly the outcome the commit
-/// point exists to rule out. `Aborting`: a sweep has claimed a stale
+/// point exists to rule out. `Applied`: every write landed too, so only the
+/// locks and the record are left to clean up and writing again could only
+/// revert newer data. `Aborting`: a sweep has claimed a stale
 /// `Preparing` record, which stops the original caller from committing it out
 /// from under the sweep.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -137,6 +148,7 @@ enum UpdateStatus {
     #[default]
     Preparing,
     Committed,
+    Applied,
     Aborting,
 }
 
@@ -220,20 +232,18 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     let (_record, record_etag) = get_json::<UpdateRecord>(backend, &key, cipher).await?;
 
     // Phase 2: locks.
-    let mut held: Vec<&UpdateOp> = Vec::with_capacity(record.ops.len());
-    for op in &record.ops {
+    for (held, op) in record.ops.iter().enumerate() {
         let lock = LockRecord {
             txn_id: txn_id.clone(),
             acquired_at_ms: now_ms(),
         };
         match put_json(backend, &lock_key(&op.key), &lock, None, cipher).await? {
-            Cas::Ok => held.push(op),
+            Cas::Ok => {}
             // Another transaction holds this key. Nothing is applied yet, so
             // giving up costs only the locks already taken. A stale lock is
             // deliberately not stolen here -- see the module doc.
             Cas::Conflict => {
-                release(backend, &held).await;
-                delete_object(backend, &key).await;
+                abandon(backend, cipher, &record, held).await;
                 return Ok(UpdateReport::default());
             }
         }
@@ -243,8 +253,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     for op in &record.ops {
         let (_body, current) = backend.get(&op.key).await?;
         if current.as_deref() != op.expected_etag.as_deref() {
-            release(backend, &held).await;
-            delete_object(backend, &key).await;
+            abandon(backend, cipher, &record, record.ops.len()).await;
             return Ok(UpdateReport::default());
         }
     }
@@ -260,92 +269,170 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
         // to `Aborting`, having decided this transaction was dead. It owns the
         // rollback from here.
         Cas::Conflict => {
-            release(backend, &held).await;
+            if let Err(error) = release(backend, cipher, &txn_id, &record.ops).await {
+                warn_unfinished(&txn_id, &error);
+            }
             return Ok(UpdateReport::default());
         }
     }
 
     // Phase 5: apply, then let go.
     let overwrote_unlocked = apply(backend, cipher, &committed).await?;
-    release(backend, &held).await;
-    delete_object(backend, &key).await;
+    // Everything is written, so a failure from here on is not the caller's:
+    // the record stays and the sweep finishes the cleanup.
+    if let Err(error) = finish(backend, cipher, &committed).await {
+        warn_unfinished(&txn_id, &error);
+    }
     Ok(UpdateReport {
         applied: true,
         overwrote_unlocked,
     })
 }
 
-/// Writes every op of a committed record, returning the keys whose expected
-/// etag had moved and were overwritten anyway.
-///
-/// Idempotent, which is what lets recovery re-run it: an op already applied is
-/// simply written again with the same bytes.
+/// Writes every op of a record this call has just committed, returning the
+/// keys whose expected etag had moved and were overwritten anyway.
 async fn apply(backend: &dyn Backend, cipher: &Cipher, record: &UpdateRecord) -> Result<Vec<String>> {
     let mut overwrote = Vec::new();
     for op in &record.ops {
         let sealed = seal_op(cipher, op)?;
-        match backend.put_cas(&op.key, sealed, op.expected_etag.as_deref()).await? {
-            Cas::Ok => {}
-            Cas::Conflict => {
-                // Phase 3 verified this etag while holding the lock, so the
-                // only way it moved is a writer that doesn't take locks (or
-                // this record being re-applied by recovery after its own
-                // first write landed). Either way the transaction is
-                // committed and a half-applied result is not an option, so it
-                // wins -- and says so.
-                let (current_sealed, current_etag) = backend.get(&op.key).await?;
-                // Ciphertext equality would never match here: `Cipher::seal`
-                // issues a fresh random nonce every call, so two seals of
-                // the identical plaintext are never byte-equal. Compare
-                // what the bytes actually decrypt to instead.
-                let already_ours = current_etag.is_some()
-                    && cipher
-                        .open(&op.key, &current_sealed)
-                        .ok()
-                        .and_then(|plain| rmp_serde::from_slice::<serde_json::Value>(&plain).ok())
-                        .is_some_and(|value| value == op.value);
-                if !already_ours {
-                    let sealed = seal_op(cipher, op)?;
-                    if backend.put_cas(&op.key, sealed, current_etag.as_deref()).await? == Cas::Ok {
-                        overwrote.push(op.key.clone());
-                    } else {
-                        // Lost the race twice: whoever is writing this key is
-                        // doing so continuously, and blindly looping would
-                        // never terminate. Recovery will finish the job.
-                        bail!(
-                            "txn_update: {} is being written continuously by something that ignores transaction locks; \
-                             this transaction is committed and will be completed by recover_stale_updates",
-                            op.key
-                        );
-                    }
-                }
-            }
+        // Phase 3 verified this etag under the lock, so it normally matches.
+        if backend.put_cas(&op.key, sealed, op.expected_etag.as_deref()).await? == Cas::Conflict
+            && apply_if_locked(backend, cipher, &record.txn_id, op).await?
+        {
+            overwrote.push(op.key.clone());
         }
     }
     Ok(overwrote)
+}
+
+/// Writes one op of a committed record that may already be applied, only
+/// while the op's lock still names `txn_id`. Returns whether it replaced a
+/// value other than the one phase 3 verified.
+///
+/// Idempotent, which is what lets recovery run it again.
+async fn apply_if_locked(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, op: &UpdateOp) -> Result<bool> {
+    for _attempt in 0..2 {
+        // Read before checking the lock, never after: another transaction can
+        // only write this key once the lock is released, so if the lock is
+        // still ours that write comes later than this etag and makes the
+        // conditional write below fail instead of being lost.
+        let (current_sealed, current_etag) = backend.get(&op.key).await?;
+        let (lock, lock_etag) = get_json::<LockRecord>(backend, &lock_key(&op.key), cipher).await?;
+        if lock_etag.is_none() || lock.txn_id != txn_id {
+            // Released, so every write of this transaction has landed, and
+            // what the key holds now is newer.
+            return Ok(false);
+        }
+        // Ciphertext equality would never match here: `Cipher::seal` issues a
+        // fresh random nonce every call, so two seals of the identical
+        // plaintext are never byte-equal. Compare what the bytes actually
+        // decrypt to instead.
+        let already_ours = current_etag.is_some()
+            && cipher
+                .open(&op.key, &current_sealed)
+                .ok()
+                .and_then(|plain| rmp_serde::from_slice::<serde_json::Value>(&plain).ok())
+                .is_some_and(|value| value == op.value);
+        if already_ours {
+            return Ok(false);
+        }
+        // Any other value came from a writer that doesn't take locks. The
+        // transaction is committed and a half-applied result is not an
+        // option, so it wins -- and says so.
+        let sealed = seal_op(cipher, op)?;
+        if backend.put_cas(&op.key, sealed, current_etag.as_deref()).await? == Cas::Ok {
+            return Ok(current_etag != op.expected_etag);
+        }
+    }
+    // Lost the race twice: whoever is writing this key is doing so
+    // continuously, and blindly looping would never terminate. Recovery will
+    // finish the job.
+    bail!(
+        "txn_update: {} is being written continuously by something that ignores transaction locks; \
+         this transaction is committed and will be completed by recover_stale_updates",
+        op.key
+    );
+}
+
+/// Cleans up after a fully applied record: marks it `Applied`, releases its
+/// locks, deletes it. The mark comes first so that no crash in between leaves
+/// a record the sweep would write again.
+async fn finish(backend: &dyn Backend, cipher: &Cipher, record: &UpdateRecord) -> Result<()> {
+    let key = record_key(&record.txn_id);
+    if let Err(error) = mark_applied(backend, cipher, &key).await {
+        // Releasing the locks protects newer data just as well.
+        warn_unfinished(&record.txn_id, &error);
+    }
+    release(backend, cipher, &record.txn_id, &record.ops).await?;
+    delete_object(backend, &key).await;
+    Ok(())
+}
+
+async fn mark_applied(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<()> {
+    let (current, etag) = get_json::<UpdateRecord>(backend, key, cipher).await?;
+    if etag.is_some() && current.status == UpdateStatus::Committed {
+        let applied = UpdateRecord {
+            status: UpdateStatus::Applied,
+            ..current
+        };
+        // A conflict means a concurrent sweep or the original caller got here
+        // first, with the same mark or by deleting the record.
+        let _ = put_json(backend, key, &applied, etag.as_deref(), cipher).await?;
+    }
+    Ok(())
+}
+
+/// Gives up on a transaction that never committed, having taken the locks of
+/// its first `held` ops.
+async fn abandon(backend: &dyn Backend, cipher: &Cipher, record: &UpdateRecord, held: usize) {
+    match release(backend, cipher, &record.txn_id, &record.ops[..held]).await {
+        Ok(()) => delete_object(backend, &record_key(&record.txn_id)).await,
+        // The record is what lets the sweep find the lock left behind.
+        Err(error) => warn_unfinished(&record.txn_id, &error),
+    }
+}
+
+fn warn_unfinished(txn_id: &str, error: &anyhow::Error) {
+    tracing::warn!(
+        target: "s3db::txn_update",
+        txn_id,
+        error = %error,
+        "couldn't clean up after a transaction, leaving it to recover_stale_updates"
+    );
 }
 
 /// Same wire format as [`crate::payload::put_json`] -- a `Collection` reads
 /// these keys back through `get_json`, so both paths must produce
 /// byte-identical objects. Not deterministic across calls for the same op
 /// (`Cipher::seal` issues a fresh random nonce every time), which is why
-/// [`apply`]'s "did our own earlier attempt already write this?" check
+/// [`apply_if_locked`]'s "did our own earlier attempt already write this?" check
 /// compares decrypted plaintext, never these bytes directly.
 fn seal_op(cipher: &Cipher, op: &UpdateOp) -> Result<Vec<u8>> {
     let plain = rmp_serde::to_vec_named(&op.value)?;
     cipher.seal(&op.key, &plain, CompressionStrategy::None)
 }
 
-async fn release(backend: &dyn Backend, held: &[&UpdateOp]) {
-    for op in held {
-        delete_object(backend, &lock_key(&op.key)).await;
+/// Releases the locks of `ops` that still name `txn_id`. Never anybody else's:
+/// a lock is what tells recovery that its owner may still have writes to make,
+/// so losing it would leave a committed transaction half-applied.
+async fn release(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, ops: &[UpdateOp]) -> Result<()> {
+    for op in ops {
+        let key = lock_key(&op.key);
+        let (lock, etag) = get_json::<LockRecord>(backend, &key, cipher).await?;
+        let Some(etag) = etag else { continue };
+        if lock.txn_id != txn_id {
+            continue;
+        }
+        match backend.delete_cas(&key, &etag).await {
+            Ok(_) => {}
+            // A backend without conditional deletes. The lock was ours a
+            // moment ago, and one that is never released blocks its key for
+            // good.
+            Err(error) if crate::backend::is_permanent(&error) => delete_object(backend, &key).await,
+            Err(error) => return Err(error),
+        }
     }
-}
-
-async fn release_all(backend: &dyn Backend, record: &UpdateRecord) {
-    for op in &record.ops {
-        delete_object(backend, &lock_key(&op.key)).await;
-    }
+    Ok(())
 }
 
 fn first_duplicate_key(sorted: &[UpdateOp]) -> Option<&str> {
@@ -361,7 +448,9 @@ fn first_duplicate_key(sorted: &[UpdateOp]) -> Option<&str> {
 /// A `Preparing` record is rolled back (nothing was applied — the commit point
 /// is what phase 5 waits for). A `Committed` one is rolled *forward*: it
 /// already happened, and its remaining writes are what everyone else is
-/// waiting on. Undoing it instead would turn a committed transaction into a
+/// waiting on -- but only at keys it still holds the lock of, see the module
+/// doc. An `Applied` one only has its locks and record removed. Undoing a
+/// `Committed` record instead would turn a committed transaction into a
 /// partial one, which is the single thing the whole protocol exists to prevent.
 pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_age: Duration) -> Result<usize> {
     let cutoff_ms = max_age.as_millis() as u64;
@@ -380,9 +469,10 @@ pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_a
         }
         match record.status {
             UpdateStatus::Committed => {
-                apply(backend, cipher, &record).await?;
-                release_all(backend, &record).await;
-                delete_object(backend, &key).await;
+                for op in &record.ops {
+                    apply_if_locked(backend, cipher, &record.txn_id, op).await?;
+                }
+                finish(backend, cipher, &record).await?;
                 recovered += 1;
             }
             UpdateStatus::Preparing => {
@@ -395,16 +485,17 @@ pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_a
                 // commit a transaction this sweep is dismantling.
                 match put_json(backend, &key, &aborting, Some(&etag), cipher).await? {
                     Cas::Ok => {
-                        release_all(backend, &aborting).await;
+                        release(backend, cipher, &aborting.txn_id, &aborting.ops).await?;
                         delete_object(backend, &key).await;
                         recovered += 1;
                     }
                     Cas::Conflict => continue,
                 }
             }
-            UpdateStatus::Aborting => {
-                // A previous sweep claimed it and died before finishing.
-                release_all(backend, &record).await;
+            // Already applied, or a previous sweep claimed it and died before
+            // finishing: either way only the cleanup is missing.
+            UpdateStatus::Applied | UpdateStatus::Aborting => {
+                release(backend, cipher, &record.txn_id, &record.ops).await?;
                 delete_object(backend, &key).await;
                 recovered += 1;
             }

@@ -25,6 +25,18 @@ async fn locks(backend: &LocalBackend) -> Vec<String> {
     list_all_keys(backend, ".conf/txn-update/.locks/").await.unwrap()
 }
 
+/// The lock `txn_id` takes on `key` in phase 2.
+async fn hold_lock(backend: &LocalBackend, cipher: &Cipher, key: &str, txn_id: &str) {
+    let lock = LockRecord {
+        txn_id: txn_id.into(),
+        acquired_at_ms: 1,
+    };
+    assert_eq!(
+        put_json(backend, &lock_key(key), &lock, None, cipher).await.unwrap(),
+        Cas::Ok
+    );
+}
+
 async fn records(backend: &LocalBackend) -> Vec<String> {
     list_all_keys(backend, ".conf/txn-update/")
         .await
@@ -232,9 +244,7 @@ async fn recovery_rolls_back_a_stale_preparing_record() {
     put_json(&backend, &record_key("dead"), &record, None, &cipher)
         .await
         .unwrap();
-    put_json(&backend, &lock_key("a"), &LockRecord::default(), None, &cipher)
-        .await
-        .unwrap();
+    hold_lock(&backend, &cipher, "a", "dead").await;
 
     let recovered = recover_stale_updates(&backend, &cipher, Duration::from_millis(1))
         .await
@@ -274,9 +284,7 @@ async fn recovery_rolls_a_stale_committed_record_forward() {
         .await
         .unwrap();
     for key in ["a", "b"] {
-        put_json(&backend, &lock_key(key), &LockRecord::default(), None, &cipher)
-            .await
-            .unwrap();
+        hold_lock(&backend, &cipher, key, "half").await;
     }
 
     let recovered = recover_stale_updates(&backend, &cipher, Duration::from_millis(1))
@@ -322,6 +330,7 @@ async fn apply_recognizes_an_op_already_applied_by_a_prior_attempt() {
         started_at_ms: 1,
         ops: vec![UpdateOp::update("a".into(), &2i64, &original_etag).unwrap()],
     };
+    hold_lock(&backend, &cipher, "a", "retry").await;
 
     let overwrote = apply(&backend, &cipher, &record).await.unwrap();
 
@@ -346,9 +355,7 @@ async fn recovery_leaves_a_young_transaction_alone() {
     put_json(&backend, &record_key("live"), &record, None, &cipher)
         .await
         .unwrap();
-    put_json(&backend, &lock_key("a"), &LockRecord::default(), None, &cipher)
-        .await
-        .unwrap();
+    hold_lock(&backend, &cipher, "a", "live").await;
 
     let recovered = recover_stale_updates(&backend, &cipher, Duration::from_secs(60))
         .await
@@ -379,6 +386,7 @@ async fn an_unlocked_write_is_overwritten_and_reported() {
     put_json(&backend, &record_key("raced"), &record, None, &cipher)
         .await
         .unwrap();
+    hold_lock(&backend, &cipher, "a", "raced").await;
 
     recover_stale_updates(&backend, &cipher, Duration::from_millis(1))
         .await
@@ -404,9 +412,7 @@ async fn recovery_finishes_an_abandoned_aborting_record() {
     put_json(&backend, &record_key("swept"), &record, None, &cipher)
         .await
         .unwrap();
-    put_json(&backend, &lock_key("a"), &LockRecord::default(), None, &cipher)
-        .await
-        .unwrap();
+    hold_lock(&backend, &cipher, "a", "swept").await;
 
     let recovered = recover_stale_updates(&backend, &cipher, Duration::from_millis(1))
         .await

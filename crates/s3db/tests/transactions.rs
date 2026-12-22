@@ -4,7 +4,10 @@
 
 use anyhow::{Result, bail};
 use s3db::txn::{self, TxnOp};
-use s3db::{Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, get_json, put_json};
+use s3db::{
+    Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, UpdateOp, get_json, put_json,
+    recover_stale_updates, run_update,
+};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,7 +15,9 @@ use tokio::sync::Semaphore;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Call {
+    Get,
     Put,
+    Delete,
 }
 
 enum Fault {
@@ -90,6 +95,7 @@ impl Backend for Faulty {
     }
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.hit(Call::Get, key).await?;
         self.inner.get(key).await
     }
 
@@ -99,6 +105,7 @@ impl Backend for Faulty {
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.hit(Call::Delete, key).await?;
         self.inner.delete(key).await
     }
 
@@ -292,4 +299,158 @@ async fn an_old_record_of_a_fully_applied_batch_deletes_nothing() {
     assert_eq!(value(&backend, "data/a").await, Some(1));
     assert_eq!(value(&backend, "data/b").await, Some(2));
     assert!(keys(&backend, ".conf/txn/").await.is_empty());
+}
+
+const UPDATES: &str = ".conf/txn-update/";
+
+async fn etag(backend: &Faulty, key: &str) -> String {
+    backend.get(key).await.unwrap().1.unwrap()
+}
+
+async fn sweep_updates(backend: &Faulty) -> usize {
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    recover_stale_updates(backend, &cipher(), Duration::from_millis(1))
+        .await
+        .unwrap()
+}
+
+/// A record and its locks exactly as 0.6.3 and earlier wrote them.
+async fn put_old_update_record(backend: &Faulty, etags: [&str; 2], locked: &[&str]) {
+    let record = serde_json::json!({
+        "txn_id": "old",
+        "status": "Committed",
+        "started_at_ms": 1,
+        "ops": [
+            { "key": "data/a", "value": 10, "expected_etag": etags[0] },
+            { "key": "data/b", "value": 20, "expected_etag": etags[1] },
+        ],
+    });
+    put_json(backend, &format!("{UPDATES}old.json"), &record, None, &cipher())
+        .await
+        .unwrap();
+    for lock in locked {
+        let held = serde_json::json!({ "txn_id": "old", "acquired_at_ms": 1 });
+        put_json(backend, &format!("{UPDATES}.locks/{lock}.json"), &held, None, &cipher())
+            .await
+            .unwrap();
+    }
+}
+
+/// The record outlives its transaction when its final, best-effort delete
+/// doesn't land.
+#[tokio::test]
+async fn sweeping_a_finished_update_keeps_newer_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    put(&backend, "data/a", 100).await;
+    let op = UpdateOp::update("data/a".into(), &50i64, &etag(&backend, "data/a").await).unwrap();
+    // Every unconditional delete, so this holds however the locks are released.
+    backend.inject(Call::Delete, ".conf/txn-update/", Fault::Fail);
+    backend.inject(Call::Delete, ".conf/txn-update/", Fault::Fail);
+    assert!(run_update(&*backend, &cipher(), vec![op]).await.unwrap().applied);
+    assert!(!keys(&backend, UPDATES).await.is_empty(), "the record is still there");
+    backend.faults.lock().unwrap().clear();
+    put(&backend, "data/a", 999).await;
+
+    assert_eq!(sweep_updates(&backend).await, 1);
+
+    assert_eq!(value(&backend, "data/a").await, Some(999));
+    assert!(keys(&backend, UPDATES).await.is_empty());
+}
+
+/// Same with the lock left behind as well: only the record's `Applied` status
+/// says that there is nothing more to write.
+#[tokio::test]
+async fn sweeping_a_finished_update_that_kept_its_lock_keeps_newer_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    put(&backend, "data/a", 100).await;
+    let op = UpdateOp::update("data/a".into(), &50i64, &etag(&backend, "data/a").await).unwrap();
+    backend.inject(Call::Get, ".locks/", Fault::Fail);
+    backend.inject(Call::Delete, ".conf/txn-update/", Fault::Fail);
+    backend.inject(Call::Delete, ".conf/txn-update/", Fault::Fail);
+    assert!(run_update(&*backend, &cipher(), vec![op]).await.unwrap().applied);
+    assert_eq!(
+        keys(&backend, UPDATES).await.len(),
+        2,
+        "record and lock are still there"
+    );
+    backend.faults.lock().unwrap().clear();
+    put(&backend, "data/a", 999).await;
+
+    assert_eq!(sweep_updates(&backend).await, 1);
+
+    assert_eq!(value(&backend, "data/a").await, Some(999));
+    assert!(keys(&backend, UPDATES).await.is_empty());
+}
+
+/// Same, but the locks were released and the record never got past
+/// `Committed`, which is also what a record left by an older version is.
+#[tokio::test]
+async fn an_old_committed_record_without_locks_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    put(&backend, "data/a", 1).await;
+    put(&backend, "data/b", 2).await;
+    let etags = [etag(&backend, "data/a").await, etag(&backend, "data/b").await];
+    put_old_update_record(&backend, [&etags[0], &etags[1]], &[]).await;
+    put(&backend, "data/a", 999).await;
+    put(&backend, "data/b", 999).await;
+
+    assert_eq!(sweep_updates(&backend).await, 1);
+
+    assert_eq!(value(&backend, "data/a").await, Some(999));
+    assert_eq!(value(&backend, "data/b").await, Some(999));
+    assert!(keys(&backend, UPDATES).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_old_committed_record_that_holds_its_locks_is_completed() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    put(&backend, "data/a", 1).await;
+    put(&backend, "data/b", 2).await;
+    let etags = [etag(&backend, "data/a").await, etag(&backend, "data/b").await];
+    // Lock names are the base64 of `data/a` and `data/b`.
+    put_old_update_record(&backend, [&etags[0], &etags[1]], &["ZGF0YS9h", "ZGF0YS9i"]).await;
+    put(&backend, "data/a", 10).await;
+
+    assert_eq!(sweep_updates(&backend).await, 1);
+
+    assert_eq!(value(&backend, "data/a").await, Some(10));
+    assert_eq!(value(&backend, "data/b").await, Some(20));
+    assert!(keys(&backend, UPDATES).await.is_empty());
+}
+
+/// A record that failed before taking its lock must not release the one a
+/// live transaction holds: that lock is what recovery goes by.
+#[tokio::test]
+async fn sweeping_a_record_keeps_a_lock_it_never_took() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    backend.inject(Call::Put, ".locks/", Fault::Fail);
+    let create = |value: i64| vec![UpdateOp::create("data/a".into(), &value).unwrap()];
+    assert!(run_update(&*backend, &cipher(), create(1)).await.is_err());
+    // Long enough that the sweep below takes the failed record but not the
+    // live one, with margin so that a loaded machine can't age the live one
+    // past the cutoff too.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let (reached, resume) = backend.stall(Call::Get, "data/a");
+    let live = tokio::spawn({
+        let backend = Arc::clone(&backend);
+        let ops = create(2);
+        async move { run_update(&*backend, &cipher(), ops).await }
+    });
+    reached.acquire().await.unwrap().forget();
+
+    let swept = recover_stale_updates(&*backend, &cipher(), Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(swept, 1);
+    assert_eq!(keys(&backend, ".conf/txn-update/.locks/").await.len(), 1);
+
+    resume.add_permits(1);
+    assert!(live.await.unwrap().unwrap().applied);
+    assert_eq!(value(&backend, "data/a").await, Some(2));
+    assert!(keys(&backend, UPDATES).await.is_empty());
 }
