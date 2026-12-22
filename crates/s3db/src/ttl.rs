@@ -25,10 +25,16 @@
 //! entry's current deadline, so [`expiry_of`] and [`clear_expiry`] are
 //! single-key operations rather than a scan, and so a re-scheduled expiry can
 //! find and drop the deadline it replaces.
+//!
+//! **A deadline belongs to the name, not to one value stored under it.**
+//! Neither deleting an entry nor creating it again moves or clears its
+//! deadline, so a name about to be reused needs [`clear_expiry`] or a new
+//! [`set_expiry`] first. That includes a name whose expiry a sweep started and
+//! didn't finish: [`set_expiry`] fails for it until a sweep does.
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
-use crate::collection::Collection;
+use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, SoftPurge, UPDATE_BASE_BACKOFF};
 use crate::naming::validate_path;
 use crate::ordinal;
 use crate::payload::{delete_object, get_json, put_json};
@@ -54,6 +60,11 @@ const EXPIRY_PAGE: usize = 500;
 /// a rename racing just after the claim lands would win its retry, and
 /// `expire_due` would still delete the entry and then wipe out the
 /// "successful" rename along with it.
+///
+/// A claim outlives the sweep that wrote it when that sweep fails or dies, and
+/// it doesn't record which deadline it replaced. It doesn't need to: it is only
+/// ever written once the entry is due, so whichever sweep finds it finishes
+/// the job.
 const CLAIMED_FOR_PURGE_MS: u64 = u64::MAX;
 
 pub fn now_ms() -> u64 {
@@ -224,6 +235,12 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
 /// counted in [`ExpiryReport::stale_markers`]. That check is what makes
 /// re-scheduling safe: the reverse marker, not the due marker, is the
 /// authority on when an entry expires.
+///
+/// # Errors
+///
+/// An entry that couldn't be expired doesn't stop the ones after it: the first
+/// failure is returned once the sweep is over. Its markers stay in place, so
+/// the next sweep picks it up where this one left it.
 pub async fn expire_due(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -233,12 +250,10 @@ pub async fn expire_due(
 ) -> Result<ExpiryReport> {
     let prefix = due_prefix(collection);
     let mut report = ExpiryReport::default();
+    let mut first_failure = None;
     let mut after: Option<String> = None;
     'pages: loop {
         let page = backend.list_page(&prefix, after.as_deref(), EXPIRY_PAGE).await?;
-        if page.entries.is_empty() {
-            return Ok(report);
-        }
         for (key, _size) in &page.entries {
             let Some((deadline, name)) = parse_due_key(key, &prefix) else {
                 // A key under `.expiry/` this module didn't write. Left alone
@@ -249,53 +264,130 @@ pub async fn expire_due(
             if deadline > now {
                 break 'pages;
             }
-            let reverse_key = expiry_at_key(collection, &name)?;
-            let (current, etag) = get_json::<ExpiryAt>(backend, &reverse_key, cipher).await?;
-            if etag.is_none() || current.expires_at_ms != deadline {
-                // The reverse marker disagrees (re-scheduled, cleared, or
-                // never existed) -- this due marker is stale, and nothing
-                // else here has been touched, so there's nothing to race.
-                delete_object(backend, key).await;
-                report.stale_markers += 1;
-                continue;
+            match expire_one(backend, cipher, collection, key, deadline, &name, config).await {
+                Ok(DueMarker::Expired) => report.expired += 1,
+                Ok(DueMarker::Stale) => report.stale_markers += 1,
+                Ok(DueMarker::Kept) => {}
+                Err(e) => {
+                    tracing::warn!(target: "s3db::ttl", name, error = %e, "couldn't expire an entry, the next sweep retries it");
+                    first_failure.get_or_insert(e.context(format!("expiring {name}")));
+                }
             }
-            // Claim the reverse marker before deleting anything: no conditional
-            // delete of the entry could notice its deadline moving, since that
-            // lives in another object. `Cas::Ok` means nothing else touched it in between --
-            // only then is it safe to actually delete the entry. `Conflict`
-            // means a concurrent `set_expiry`/`clear_expiry` won the race
-            // since the read above; treat this due marker as stale instead
-            // of deleting an entry whose real, current deadline just moved.
-            let claim = put_json(
-                backend,
-                &reverse_key,
-                &ExpiryAt {
-                    expires_at_ms: CLAIMED_FOR_PURGE_MS,
-                },
-                etag.as_deref(),
-                cipher,
-            )
-            .await?;
-            if claim == Cas::Conflict {
-                delete_object(backend, key).await;
-                report.stale_markers += 1;
-                continue;
-            }
-            if config.soft {
-                collection.delete(backend, cipher, &name).await?;
-            } else {
-                delete_object(backend, &collection.key(&name)?).await;
-            }
-            delete_object(backend, &reverse_key).await;
-            delete_object(backend, key).await;
-            report.expired += 1;
         }
         match page.next_after {
             Some(next) => after = Some(next),
-            None => return Ok(report),
+            None => break,
         }
     }
-    Ok(report)
+    match first_failure {
+        Some(e) => Err(e),
+        None => Ok(report),
+    }
+}
+
+/// What [`expire_one`] did about one due marker.
+enum DueMarker {
+    Expired,
+    Stale,
+    /// Another sweep or a renewal got in between; the next sweep decides.
+    Kept,
+}
+
+async fn expire_one(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    due_marker: &str,
+    deadline: u64,
+    name: &str,
+    config: &ExpiryConfig,
+) -> Result<DueMarker> {
+    let reverse_key = expiry_at_key(collection, name)?;
+    let (current, etag) = get_json::<ExpiryAt>(backend, &reverse_key, cipher).await?;
+    // "Never expires" asked for as `u64::MAX` stores the same value as a claim,
+    // but only a real deadline has a due marker of its own.
+    let claimed = etag.is_some()
+        && current.expires_at_ms == CLAIMED_FOR_PURGE_MS
+        && deadline != CLAIMED_FOR_PURGE_MS
+        && backend
+            .get(&due_key(collection, name, CLAIMED_FOR_PURGE_MS)?)
+            .await?
+            .1
+            .is_none();
+    if !claimed {
+        if etag.is_none() || current.expires_at_ms != deadline {
+            // The reverse marker disagrees (re-scheduled, cleared, or
+            // never existed) -- this due marker is stale, and nothing
+            // else here has been touched, so there's nothing to race.
+            delete_object(backend, due_marker).await;
+            return Ok(DueMarker::Stale);
+        }
+        // Claim the reverse marker before deleting anything: no conditional
+        // delete of the entry could notice its deadline moving, since that
+        // lives in another object. `Cas::Ok` means nothing else touched it in
+        // between -- only then is it safe to actually delete the entry.
+        let claim = ExpiryAt {
+            expires_at_ms: CLAIMED_FOR_PURGE_MS,
+        };
+        if put_json(backend, &reverse_key, &claim, etag.as_deref(), cipher).await? == Cas::Conflict {
+            let (current, etag) = get_json::<ExpiryAt>(backend, &reverse_key, cipher).await?;
+            // This due marker is what brings a later sweep back to the entry,
+            // so it only goes once the deadline really moved: another sweep's
+            // claim may never be finished by the sweep that wrote it.
+            if etag.is_some() && [CLAIMED_FOR_PURGE_MS, deadline].contains(&current.expires_at_ms) {
+                return Ok(DueMarker::Kept);
+            }
+            delete_object(backend, due_marker).await;
+            return Ok(DueMarker::Stale);
+        }
+    }
+    purge_claimed(backend, cipher, collection, due_marker, &reverse_key, name, config).await
+}
+
+/// Deletes an entry whose reverse marker holds a claim, then its markers.
+///
+/// Several sweeps can be here for one claim, since nothing tells a claim whose
+/// sweep died from one still being worked on. That is why every delete is
+/// bound to an etag: the slower sweep must not touch an entry created after
+/// the faster one was done.
+async fn purge_claimed(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    due_marker: &str,
+    reverse_key: &str,
+    name: &str,
+    config: &ExpiryConfig,
+) -> Result<DueMarker> {
+    let entry_key = collection.key(name)?;
+    for attempt in 0..MAX_UPDATE_ATTEMPTS {
+        let (sealed, entry_etag) = backend.get(&entry_key).await?;
+        // Read after the entry: a claim still standing now proves that what
+        // was read is what it covers, not something created once it was over.
+        let (marker, marker_etag) = get_json::<ExpiryAt>(backend, reverse_key, cipher).await?;
+        let Some(claim_etag) = marker_etag.filter(|_| marker.expires_at_ms == CLAIMED_FOR_PURGE_MS) else {
+            return Ok(DueMarker::Kept);
+        };
+        let gone = match entry_etag {
+            None => true,
+            Some(etag) if config.soft => match collection.purge_soft(backend, cipher, name, &sealed, &etag).await? {
+                SoftPurge::Confirmed => true,
+                SoftPurge::Unconfirmed(e) => return Err(e),
+                SoftPurge::Raced => false,
+            },
+            Some(etag) => backend.delete_cas(&entry_key, &etag).await? == Cas::Ok,
+        };
+        if gone {
+            // The due marker goes last, and only with the claim: it is the
+            // only way a sweep finds a claim that is still there.
+            if backend.delete_cas(reverse_key, &claim_etag).await? == Cas::Ok {
+                delete_object(backend, due_marker).await;
+            }
+            return Ok(DueMarker::Expired);
+        }
+        tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
+    }
+    anyhow::bail!("{entry_key}: too many CAS conflicts (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
 }
 
 /// `(deadline, entry name)` from a due marker's key, or `None` if the key

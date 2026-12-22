@@ -120,7 +120,7 @@ pub const MAX_UPDATE_ATTEMPTS: u32 = 8;
 /// transport backoff: a lost CAS race means someone else's write *landed*,
 /// so the value to re-read is already there -- there's nothing to wait out
 /// except the other writers in the same herd.
-const UPDATE_BASE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(10);
+pub(crate) const UPDATE_BASE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// What [`Collection::update`]'s mutator decided, after seeing the current
 /// value.
