@@ -309,3 +309,29 @@ async fn a_raw_segment_index_refuses_a_path_unsafe_value() {
         assert!(Widget::OWNER_INDEX.key(bad).is_err(), "{bad:?} should be refused");
     }
 }
+
+#[tokio::test]
+async fn find_by_ignores_a_claim_the_entity_has_since_moved_away_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher(dir.path());
+    let mut account = Account {
+        username: "alice".into(),
+        email: Some("old@example.com".into()),
+        fingerprint: None,
+        is_admin: false,
+    };
+    account.put(&backend, &cipher, None).await.unwrap();
+    account.claim_email(&backend, &cipher).await.unwrap();
+
+    // Changed without releasing the claim, as after a failed release.
+    account.email = Some("new@example.com".into());
+    let (_, etag) = Account::get(&backend, &cipher, "alice").await.unwrap();
+    account.put(&backend, &cipher, etag.as_deref()).await.unwrap();
+
+    assert_eq!(
+        Account::find_by_email(&backend, &cipher, "old@example.com")
+            .await
+            .unwrap(),
+        None
+    );
+}

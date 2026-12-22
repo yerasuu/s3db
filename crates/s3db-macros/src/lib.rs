@@ -235,6 +235,12 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             quote! { Some(self.#field_ident.as_str()) }
         };
 
+        let matches_expr = if index.is_optional {
+            quote! { entity.#field_ident.as_deref() == Some(raw) }
+        } else {
+            quote! { entity.#field_ident.as_str() == raw }
+        };
+
         index_methods.push(quote! {
             /// Single-attempt CAS claim of this entity's `#field_ident` in
             /// its index — see [`s3db::SecondaryIndex::claim_once`] for the
@@ -250,10 +256,13 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             /// Resolves `raw` through the `#field_ident` index, then fetches
             /// the entity it points at — the two-hop pattern every hand-
             /// written index-backed lookup in this codebase already follows.
+            /// `None` too if that entity no longer holds `raw`: a claim
+            /// outlives the value whenever its release is skipped or fails.
             pub async fn #find_by(backend: &dyn s3db::Backend, cipher: &s3db::Cipher, raw: &str) -> anyhow::Result<Option<Self>> {
                 let (pointer, _etag) = Self::#const_name.resolve::<#pointer_name>(backend, cipher, raw).await?;
                 let Some(pointer) = pointer else { return Ok(None) };
-                Ok(Self::get(backend, cipher, &pointer.#pointer_field).await?.0)
+                let (entity, _etag) = Self::get(backend, cipher, &pointer.#pointer_field).await?;
+                Ok(entity.filter(|entity| #matches_expr))
             }
 
             /// Best-effort release of this `#field_ident` claim — a no-op if
