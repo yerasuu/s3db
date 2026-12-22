@@ -5,4 +5,5 @@ mod blob;
 mod coalescer;
 mod collection_delete;
 mod faulty;
+mod names;
 mod ttl;

@@ -1,0 +1,43 @@
+use crate::faulty::Faulty;
+use s3db::gc::sweep;
+use s3db::{Collection, GcConfig};
+use std::time::Duration;
+
+const REPOS: Collection = Collection::new("repos");
+
+/// An entry's name can be the parent of another's, so one's history prefix
+/// contains the other's.
+#[tokio::test]
+async fn the_history_of_a_name_leaves_out_the_names_nested_under_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let mut archived = Vec::new();
+    for name in ["acme", "acme/web"] {
+        REPOS
+            .put_versioned(backend.as_ref(), &cipher, name, &1u32, None)
+            .await
+            .unwrap();
+        let (_, etag) = REPOS.get::<u32>(backend.as_ref(), &cipher, name).await.unwrap();
+        REPOS
+            .put_versioned(backend.as_ref(), &cipher, name, &2u32, etag.as_deref())
+            .await
+            .unwrap();
+        archived.push((name, etag.unwrap()));
+    }
+    for (name, etag) in &archived {
+        let versions = REPOS.list_versions(backend.as_ref(), name).await.unwrap();
+        assert_eq!(versions, std::slice::from_ref(etag), "{name}");
+    }
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let config = GcConfig {
+        history_max_age: Some(Duration::ZERO),
+        ..GcConfig::default()
+    };
+    let report = sweep(backend.as_ref(), &cipher, &REPOS, &config).await.unwrap();
+    assert_eq!(report.history_versions_pruned, 2);
+    for (name, _) in &archived {
+        let versions = REPOS.list_versions(backend.as_ref(), name).await.unwrap();
+        assert_eq!(versions, Vec::<String>::new(), "{name}");
+    }
+}

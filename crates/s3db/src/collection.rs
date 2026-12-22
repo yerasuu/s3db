@@ -941,8 +941,10 @@ impl Collection {
             .filter_map(|key| {
                 let rest = key.strip_prefix(&scan_prefix)?;
                 // `.meta.json` companions carry `Self::version_timestamp`,
-                // not an archived value themselves.
-                if rest.ends_with(".meta.json") {
+                // not an archived value themselves. A `/` is the history of a
+                // name nested under this one: `history_key` lets no etag
+                // carry one.
+                if rest.contains('/') || rest.ends_with(".meta.json") {
                     return None;
                 }
                 rest.strip_suffix(".json").map(str::to_string)
