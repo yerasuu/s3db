@@ -84,6 +84,9 @@ pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
 /// the base row write (and [`Self::delete`] with the base row's removal) --
 /// nothing here keeps the two in sync automatically, same as
 /// [`crate::index::SecondaryIndex`] never auto-syncs either.
+///
+/// Like any [`Table`], it only publishes to the bucket when somebody flushes
+/// it: drive it through [`Self::table`] as well as the base table.
 pub struct SecondaryLsmIndex {
     table: Table,
 }
@@ -96,6 +99,23 @@ impl SecondaryLsmIndex {
         Ok(SecondaryLsmIndex {
             table: Table::open(config).await?,
         })
+    }
+
+    /// How a process that isn't the writer looks things up -- see
+    /// [`Table::open_read_only`]: it finds what the writer has flushed, and
+    /// [`Self::put`] and [`Self::delete`] refuse.
+    pub async fn open_read_only(config: TableConfig) -> Result<Self> {
+        Ok(SecondaryLsmIndex {
+            table: Table::open_read_only(config).await?,
+        })
+    }
+
+    /// The table the entries are in, to flush, compact and renew the lease of
+    /// (or [`super::tick`]) like the base one. Its rows are this index's own
+    /// business: a key written directly into it that isn't a composite one
+    /// makes every scan over it fail.
+    pub fn table(&self) -> &Table {
+        &self.table
     }
 
     pub async fn put(&self, secondary: &[u8], primary: &[u8]) -> Result<()> {
