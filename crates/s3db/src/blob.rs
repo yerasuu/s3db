@@ -44,11 +44,13 @@
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
+use crate::collection::{MAX_UPDATE_ATTEMPTS, UPDATE_BASE_BACKOFF};
 use crate::naming::validate_path;
 use crate::payload::{MAX_OBJECT_BYTES, SweepReport, delete_prefix, get_json, list_all_keys, put_json};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
@@ -346,9 +348,68 @@ impl Blob {
     /// The manifest goes first, so a partial delete leaves unreferenced
     /// parts rather than a blob that reads as present but broken; the
     /// returned [`SweepReport`] says whether the parts are actually gone.
+    ///
+    /// If the name is written again before the parts are swept, they are left
+    /// for [`Self::sweep_orphan_parts`]: which of them the new blob uses is
+    /// only in its manifest, sealed with a key this method doesn't take.
+    ///
+    /// # Errors
+    ///
+    /// When the manifest's removal isn't confirmed. No part was deleted then,
+    /// and calling this again picks up from there.
     pub async fn delete(&self, backend: &dyn Backend, name: &str) -> Result<SweepReport> {
-        let _ = backend.delete(&self.manifest_key(name)?).await;
-        delete_prefix(backend, &format!("{}/", self.parts_prefix(name)?)).await
+        let manifest_key = self.manifest_key(name)?;
+        for attempt in 0..MAX_UPDATE_ATTEMPTS {
+            let (_, etag) = backend.get(&manifest_key).await?;
+            // Listed before the manifest goes, so nothing a later write stores
+            // is on the list.
+            let generations = self.generations(backend, name).await?;
+            if let Some(etag) = etag
+                && backend.delete_cas(&manifest_key, &etag).await? == Cas::Conflict
+            {
+                tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
+                continue;
+            }
+            // A write that had its parts on the list may have published them
+            // the moment the old manifest was gone.
+            if backend.get(&manifest_key).await?.1.is_some() {
+                return Ok(SweepReport::default());
+            }
+            return self.sweep_generations(backend, name, generations).await;
+        }
+        bail!("{manifest_key}: too many CAS conflicts (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
+    }
+
+    /// Every generation with parts of `name` itself. The same listing carries
+    /// those of any blob nested under it (`{name}/...`), told apart by depth: a
+    /// part is always exactly `{generation}/{index}` below its own blob's name.
+    async fn generations(&self, backend: &dyn Backend, name: &str) -> Result<BTreeSet<String>> {
+        let parts_prefix = format!("{}/", self.parts_prefix(name)?);
+        Ok(list_all_keys(backend, &parts_prefix)
+            .await?
+            .into_iter()
+            .filter_map(|key| {
+                let (generation, index) = key.strip_prefix(&parts_prefix)?.split_once('/')?;
+                (!index.contains('/')).then(|| generation.to_string())
+            })
+            .collect())
+    }
+
+    async fn sweep_generations(
+        &self,
+        backend: &dyn Backend,
+        name: &str,
+        generations: impl IntoIterator<Item = String>,
+    ) -> Result<SweepReport> {
+        let parts_prefix = self.parts_prefix(name)?;
+        let mut report = SweepReport::default();
+        for generation in generations {
+            let swept = delete_prefix(backend, &format!("{parts_prefix}/{generation}/")).await?;
+            report.attempted += swept.attempted;
+            report.confirmed += swept.confirmed;
+            report.remaining += swept.remaining;
+        }
+        Ok(report)
     }
 
     /// Every blob name under this prefix, sorted. Skips the `.parts/`
@@ -387,41 +448,22 @@ impl Blob {
         name: &str,
         min_age_ms: u64,
     ) -> Result<SweepReport> {
-        let parts_prefix = self.parts_prefix(name)?;
         let live = match self.head(backend, cipher, name).await? {
             (Some(manifest), _etag) => manifest.generation,
             (None, _etag) => String::new(),
         };
-
-        let mut generations: Vec<String> = list_all_keys(backend, &format!("{parts_prefix}/"))
+        let now = now_ms();
+        let orphans = self
+            .generations(backend, name)
             .await?
             .into_iter()
-            .filter_map(|key| {
-                let rest = key.strip_prefix(&format!("{parts_prefix}/"))?;
-                rest.split_once('/').map(|(generation, _part)| generation.to_string())
-            })
             .filter(|generation| *generation != live)
-            .collect();
-        generations.sort();
-        generations.dedup();
-
-        let now = now_ms();
-        let mut report = SweepReport::default();
-        for generation in generations {
             // A generation id this version didn't write (`None`) is left
             // alone: without an age there's no way to tell it from an
             // in-flight write, and the cost of keeping it is storage, while
             // the cost of removing it could be someone else's blob.
-            match Self::generation_age_ms(&generation, now) {
-                Some(age) if age >= min_age_ms => {}
-                _ => continue,
-            }
-            let swept = delete_prefix(backend, &format!("{parts_prefix}/{generation}/")).await?;
-            report.attempted += swept.attempted;
-            report.confirmed += swept.confirmed;
-            report.remaining += swept.remaining;
-        }
-        Ok(report)
+            .filter(|generation| Self::generation_age_ms(generation, now).is_some_and(|age| age >= min_age_ms));
+        self.sweep_generations(backend, name, orphans).await
     }
 
     /// Sweeps orphan parts across every blob under this `Blob`'s prefix in
@@ -439,16 +481,16 @@ impl Blob {
         min_age_ms: u64,
     ) -> Result<SweepReport> {
         let parts_root = format!("{}/.parts/", self.prefix);
-        let mut names: Vec<String> = list_all_keys(backend, &parts_root)
+        let names: BTreeSet<String> = list_all_keys(backend, &parts_root)
             .await?
             .into_iter()
             .filter_map(|key| {
-                let rest = key.strip_prefix(&parts_root)?;
-                rest.split_once('/').map(|(name, _rest)| name.to_string())
+                // From the right: the name itself may have several components.
+                let (part, _index) = key.strip_prefix(&parts_root)?.rsplit_once('/')?;
+                let (name, _generation) = part.rsplit_once('/')?;
+                Some(name.to_string())
             })
             .collect();
-        names.sort();
-        names.dedup();
 
         let mut report = SweepReport::default();
         for name in names {
