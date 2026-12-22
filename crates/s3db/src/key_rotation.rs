@@ -221,6 +221,14 @@ impl KeyRing {
         )
     }
 
+    /// Makes a stored new generation the active one, retiring the current.
+    fn promote(&mut self, key_id: String, cipher: Cipher, wrapper: Cipher) {
+        let old_id = std::mem::replace(&mut self.active_key_id, key_id);
+        let old_cipher = std::mem::replace(&mut self.active_cipher, cipher);
+        self.active_wrapper = wrapper;
+        self.retired.insert(0, (old_id, old_cipher));
+    }
+
     /// The key every new write seals under.
     pub fn active(&self) -> &Cipher {
         &self.active_cipher
@@ -450,18 +458,33 @@ pub async fn get_or_create_keyring_with_policy(
 /// another process rotated since `ring` was loaded (reload it first) or if the
 /// stored config doesn't authenticate.
 pub async fn rotate(backend: &dyn Backend, ring: &mut KeyRing, new_passphrase: &str) -> Result<String> {
-    for _ in 0..MAX_BOOTSTRAP_RETRIES {
+    // One key for every attempt, so that whichever of them landed is
+    // recognisable by its id.
+    let (material, new_cipher, new_wrapper) = new_key_material(new_passphrase)?;
+    // One read more than there are writes: the last write can also be one that
+    // landed and was reported as a conflict.
+    for attempt in 0..=MAX_BOOTSTRAP_RETRIES {
         let (mut config, etag) = get_json_plain::<EncryptionConfig>(backend, ENCRYPTION_CONFIG_KEY).await?;
         let etag = etag.context("rotate called before this bucket's encryption was ever bootstrapped")?;
+        if config.active_key_id == material.key_id {
+            // Our own write, reported as a conflict because its response was
+            // lost and the driver's retry found the etag already changed.
+            // The id alone is readable by anyone, so the tag has to agree.
+            verify(&new_wrapper, &config.canonical()?, &config.mac, ENCRYPTION_CONFIG_KEY)?;
+            ring.promote(material.key_id.clone(), new_cipher, new_wrapper);
+            return Ok(material.key_id);
+        }
         ring.ensure_current(&config)?;
+        if attempt == MAX_BOOTSTRAP_RETRIES {
+            break;
+        }
 
-        let (material, new_cipher, new_wrapper) = new_key_material(new_passphrase)?;
         for existing in &mut config.keys {
             if existing.key_id == config.active_key_id {
                 existing.retired_at_ms = Some(now_ms());
             }
         }
-        let old_active_id = std::mem::replace(&mut config.active_key_id, material.key_id.clone());
+        config.active_key_id = material.key_id.clone();
         config.keys.push(material.clone());
         // Re-signed under the *new* active key, matching where
         // `get_or_create_keyring` will look for the tag on the next read.
@@ -470,10 +493,7 @@ pub async fn rotate(backend: &dyn Backend, ring: &mut KeyRing, new_passphrase: &
 
         match put_json_plain(backend, ENCRYPTION_CONFIG_KEY, &config, Some(&etag)).await? {
             Cas::Ok => {
-                let old_cipher = std::mem::replace(&mut ring.active_cipher, new_cipher);
-                ring.active_wrapper = new_wrapper;
-                ring.retired.insert(0, (old_active_id, old_cipher));
-                ring.active_key_id = material.key_id.clone();
+                ring.promote(material.key_id.clone(), new_cipher, new_wrapper);
                 return Ok(material.key_id);
             }
             // Someone else rewrote the config concurrently: read it again.

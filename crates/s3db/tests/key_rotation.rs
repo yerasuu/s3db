@@ -2,9 +2,10 @@
 //! they may only do it from a `KeyRing` that matches what is stored there.
 
 use s3db::key_rotation::{EncryptionConfig, KeyRing, forget_key, get_or_create_keyring, rotate};
-use s3db::{Backend, Cas, LocalBackend, LocalEngine, LocalParams};
+use s3db::{Backend, Cas, DeleteOutcome, LocalBackend, LocalEngine, LocalParams};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 const CONFIG_KEY: &str = ".conf/encryption.json";
 
@@ -106,4 +107,91 @@ async fn forget_key_does_not_sign_a_tampered_config() {
     // Nor is the trimmed key reported as already forgotten.
     assert!(forget_key(&backend, &current, &k1).await.is_err());
     assert_eq!(backend.get(CONFIG_KEY).await.unwrap(), tampered);
+}
+
+/// Reports `Cas::Conflict` for the config writes it counts down, the last of
+/// which did land: what a driver returns when it loses the response to a
+/// successful conditional write and its own retry then fails the condition.
+#[derive(Debug)]
+struct LostResponse {
+    inner: LocalBackend,
+    conflicts: AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl Backend for LostResponse {
+    async fn get(&self, key: &str) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+        self.inner.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> anyhow::Result<Cas> {
+        let left = self.conflicts.load(Ordering::SeqCst);
+        if left == 0 {
+            return self.inner.put_cas(key, body, expected_etag).await;
+        }
+        self.conflicts.store(left - 1, Ordering::SeqCst);
+        if left == 1 {
+            assert_eq!(self.inner.put_cas(key, body, expected_etag).await?, Cas::Ok);
+        }
+        Ok(Cas::Conflict)
+    }
+    async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
+        self.inner.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
+        self.inner.delete_many(keys).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> anyhow::Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &Path) -> anyhow::Result<()> {
+        self.inner.put_stream(key, source).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, key: &str, dest: &Path) -> anyhow::Result<()> {
+        self.inner.get_stream(key, dest).await
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[tokio::test]
+async fn rotate_recognises_its_own_write_reported_as_a_conflict() {
+    // On the first attempt, and on the last one `rotate` makes.
+    for conflicts in [1, 5] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LostResponse {
+            inner: backend(dir.path()),
+            conflicts: AtomicU32::new(0),
+        };
+        let mut ring = get_or_create_keyring(&backend, "p1", &HashMap::new()).await.unwrap();
+        let k1 = ring.active_key_id().to_string();
+        let old = ring
+            .active()
+            .seal("k", b"old data", s3db::CompressionStrategy::None)
+            .unwrap();
+
+        backend.conflicts.store(conflicts, Ordering::SeqCst);
+        let k2 = rotate(&backend, &mut ring, "p2").await.unwrap();
+
+        assert_eq!(ring.active_key_id(), k2);
+        assert_eq!(ring.open("k", &old).unwrap(), b"old data");
+        let new = ring
+            .active()
+            .seal("k", b"new data", s3db::CompressionStrategy::None)
+            .unwrap();
+        let reloaded = get_or_create_keyring(&backend, "p2", &passphrases(&[(&k1, "p1")]))
+            .await
+            .unwrap();
+        assert_eq!(reloaded.active_key_id(), k2, "rotated once, not once per attempt");
+        assert_eq!(reloaded.open("k", &new).unwrap(), b"new data");
+
+        // The ring kept the wrapper that signs the config, not just the key.
+        forget_key(&backend, &ring, &k1).await.unwrap();
+        get_or_create_keyring(&backend, "p2", &HashMap::new()).await.unwrap();
+    }
 }
