@@ -825,7 +825,7 @@ async fn flush_does_not_block_a_concurrent_put() {
 /// the drain+rotate step. Before `flush_lock` existed, two concurrent
 /// `flush()` calls could each rotate, with the second's rename silently
 /// clobbering the first's still-in-flight backup -- a crash before the
-/// first flush's `manifest::append` completed would then lose that flush's
+/// first flush's manifest update completed would then lose that flush's
 /// entire WAL generation permanently. This drives two real overlapping
 /// flushes and checks both survive with every row intact.
 #[tokio::test]

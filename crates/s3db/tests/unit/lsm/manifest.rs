@@ -21,6 +21,15 @@ fn entry(key: &str) -> ManifestEntry {
     }
 }
 
+/// What a flush does with an SSTable it uploaded.
+async fn append(backend: &LocalBackend, cipher: &Cipher, root: &str, entry: ManifestEntry) -> Result<()> {
+    let (mut manifest, etag) = load(backend, cipher, root).await?;
+    manifest.sstables.push(entry);
+    let listed = replace(backend, cipher, root, manifest.sstables, etag.as_deref()).await?;
+    assert_eq!(listed, Cas::Ok);
+    Ok(())
+}
+
 #[tokio::test]
 async fn load_of_a_table_that_never_flushed_is_empty_not_an_error() {
     let dir = tempfile::tempdir().unwrap();

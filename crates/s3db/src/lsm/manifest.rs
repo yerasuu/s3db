@@ -13,18 +13,20 @@
 //! [`super::should_compact`] says so only gets there with such keys. At the
 //! limit a flush fails before it uploads anything and its rows stay in the
 //! table's log; compacting makes room again.
+//!
+//! An SSTable is uploaded only *after* loading the manifest that is going to
+//! list it, and gets listed by a CAS against that same version or not at all
+//! ([`replace`] never reloads and retries). So once the manifest has changed,
+//! no object uploaded before the change and missing from it can ever become
+//! live -- which is what lets [`super::compactor`] delete such orphans without
+//! knowing whether whoever uploaded them is still running.
 
 use super::LsmKey;
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::payload::{MAX_OBJECT_BYTES, get_json, put_json};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-
-/// Bounded, not infinite: a manifest update racing against another one
-/// forever would mean something is fundamentally wrong (two writers on a
-/// table meant to have one), not a transient blip worth retrying forever.
-const MAX_APPEND_ATTEMPTS: u32 = 10;
 
 /// One flushed SSTable's entry in the manifest -- everything
 /// [`super::sstable::open_footer_bytes`]/[`super::sstable::decode_block`]
@@ -78,7 +80,11 @@ impl std::error::Error for ManifestFull {}
 
 /// Fails with [`ManifestFull`] if `manifest` is too big to store, saying what
 /// to do about it -- [`put_json`] would only say that an object is.
-fn ensure_fits(root: &str, manifest: &Manifest) -> Result<()> {
+///
+/// [`replace`] checks it too; asking before uploading the SSTable matters
+/// because afterwards every retry would leave one more object in the bucket
+/// that nothing refers to.
+pub(crate) fn ensure_fits(root: &str, manifest: &Manifest) -> Result<()> {
     let key = manifest_key(root);
     let size = rmp_serde::to_vec_named(manifest)
         .with_context(|| format!("serializing {key}"))?
@@ -100,48 +106,13 @@ fn ensure_fits(root: &str, manifest: &Manifest) -> Result<()> {
     ))))
 }
 
-/// Errors if [`append`] couldn't add `entry`. Asked before its SSTable is
-/// uploaded: afterwards, every retry would leave one more object in the
-/// bucket that nothing refers to.
-pub(crate) async fn ensure_room_for(
-    backend: &dyn Backend,
-    cipher: &Cipher,
-    root: &str,
-    entry: &ManifestEntry,
-) -> Result<()> {
-    let (mut manifest, _) = load(backend, cipher, root).await?;
-    manifest.sstables.push(entry.clone());
-    ensure_fits(root, &manifest)
-}
-
-/// Adds `entry` to the manifest, retrying its own read-modify-write CAS
-/// loop on conflict (bounded, see [`MAX_APPEND_ATTEMPTS`]) -- one
-/// [`super::Table`] is the only writer this is meant to support, so a
-/// conflict here means a concurrent flush from *this same* process (or a
-/// misconfigured second writer), not a race this crate is trying to make
-/// safe across genuinely independent writers.
-pub(crate) async fn append(backend: &dyn Backend, cipher: &Cipher, root: &str, entry: ManifestEntry) -> Result<()> {
-    for _ in 0..MAX_APPEND_ATTEMPTS {
-        let (mut manifest, etag) = load(backend, cipher, root).await?;
-        manifest.sstables.push(entry.clone());
-        ensure_fits(root, &manifest)?;
-        match put_json(backend, &manifest_key(root), &manifest, etag.as_deref(), cipher).await? {
-            Cas::Ok => return Ok(()),
-            Cas::Conflict => continue,
-        }
-    }
-    bail!("couldn't update the manifest at {root} after {MAX_APPEND_ATTEMPTS} attempts (high contention)")
-}
-
-/// Replaces the whole `sstables` list in one CAS write -- the compactor's
-/// primitive (phase 3): swap out however many old SSTables for the merged
-/// replacement (or for nothing, if compaction found the table entirely
-/// tombstoned away), atomically, with a single expected-etag check against
-/// whatever [`load`] the caller already did before merging. A single
-/// attempt, not a retry loop like [`append`] -- the compactor's own caller
-/// decides what a conflict here means (something else changed the manifest
-/// mid-compaction) rather than this function silently retrying over a
-/// merge result that might no longer reflect the current manifest at all.
+/// Replaces the whole `sstables` list in one CAS write, against the etag of
+/// whatever [`load`] the caller did before uploading anything: a flush adds
+/// its SSTable to the end, the compactor swaps however many there were for the
+/// merged one (or for nothing, if the table turned out entirely tombstoned
+/// away). A single attempt, because on a conflict the caller has to start over
+/// from a new load: a merge no longer reflects the manifest, and any object
+/// already uploaded may be deleted as an orphan (see the module doc).
 pub(crate) async fn replace(
     backend: &dyn Backend,
     cipher: &Cipher,

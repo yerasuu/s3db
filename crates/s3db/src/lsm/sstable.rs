@@ -66,7 +66,23 @@ pub(crate) fn new_object_key(root: &str) -> Result<(String, u64)> {
     let mut suffix = [0u8; 8];
     getrandom::fill(&mut suffix).context("generating SSTable key suffix")?;
     let suffix = suffix.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    Ok((format!("{root}/sst/{millis}-{suffix}.sst"), millis))
+    Ok((format!("{}{millis}-{suffix}.sst", object_prefix(root)), millis))
+}
+
+/// What every key [`new_object_key`] makes for `root` starts with.
+pub(crate) fn object_prefix(root: &str) -> String {
+    format!("{root}/sst/")
+}
+
+/// The time in a key [`new_object_key`] made for `root`. `None` for any other
+/// key, however similar: this decides what may be deleted as an orphan.
+pub(crate) fn uploaded_at_ms(root: &str, key: &str) -> Option<u64> {
+    let name = key.strip_prefix(&object_prefix(root))?.strip_suffix(".sst")?;
+    let (millis, suffix) = name.split_once('-')?;
+    if suffix.len() != 16 || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    millis.parse().ok()
 }
 
 /// A block's AAD -- binds a sealed block to this exact SSTable key and its

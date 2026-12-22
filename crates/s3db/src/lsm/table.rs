@@ -34,6 +34,10 @@ const DEFAULT_FLUSH_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
 /// the block index and per-block framing overhead stay a small fraction of
 /// the object.
 const DEFAULT_ROWS_PER_BLOCK: usize = 500;
+/// Bounded, not infinite: a flush losing to other manifest updates forever
+/// would mean something is fundamentally wrong (two writers on a table meant
+/// to have one), not a transient blip worth retrying forever.
+const MAX_PUBLISH_ATTEMPTS: u32 = 10;
 
 pub struct TableConfig {
     pub backend: Arc<dyn Backend>,
@@ -182,7 +186,7 @@ pub struct Table {
     /// `flush()` calls (a manual flush racing a maintenance tick, or two
     /// overlapping ticks) could each rotate, with the second's rename
     /// silently clobbering the first's not-yet-durable backup. A crash
-    /// before the first flush's `manifest::append` completed would then lose
+    /// before the first flush's manifest update completed would then lose
     /// that flush's whole WAL generation — an already-fsync'd, acknowledged
     /// write — permanently, since [`super::wal::heal_rotating_wal`] only
     /// ever finds the survivor. This mutex makes the assumption real.
@@ -644,7 +648,7 @@ impl Table {
     /// `flush()` waits rather than racing this one's WAL rotation (see that
     /// field's doc). Within that, the drain and the WAL rotation happen
     /// under `state`'s lock, but the SSTable build and the two network calls
-    /// (`put_cas`, then `manifest::append`) run *after* releasing it:
+    /// (`put_cas`, then the manifest's) run *after* releasing it:
     /// rotation (see [`super::wal`]'s module doc) hands the WAL's current
     /// file off to a `.rotating` sibling and puts a fresh, empty one in its
     /// place before the lock is released, so [`Self::put`]/[`Self::delete`]
@@ -657,8 +661,8 @@ impl Table {
     /// specifically so each failure mode is at worst wasteful, never
     /// silently lossy across a restart:
     /// - If the object write succeeds but the manifest append fails, the
-    ///   object sits in the bucket unreferenced by anything (a leak a
-    ///   future GC sweep could reclaim) -- but the rows and the rotated file
+    ///   object sits in the bucket unreferenced by anything (a later
+    ///   compaction reclaims it) -- but the rows and the rotated file
     ///   are still there, so a crash or retry recovers and flushes them
     ///   again properly.
     /// - If the manifest append succeeds but deleting the rotated file
@@ -705,44 +709,7 @@ impl Table {
             (flushing, rotating_path)
         };
 
-        // Decided before building: every block and the footer bind this key
-        // into their own AAD (see `sstable`'s module doc), so `build` needs
-        // to know it up front, not after sealing.
-        let (key, flushed_at_ms) = sstable::new_object_key(&self.root)?;
-        let (object, meta) = sstable::build(
-            &self.cipher,
-            &key,
-            self.schema.as_ref(),
-            flushing.entries(),
-            self.rows_per_block,
-        )?;
-
-        let entry = ManifestEntry {
-            key: key.clone(),
-            min_key: meta.min_key.clone(),
-            max_key: meta.max_key.clone(),
-            byte_len: meta.byte_len,
-            footer_len: meta.footer_len,
-            level: 0, // full-tiered compaction only -- see `compactor`'s module doc
-            flushed_at_ms,
-        };
-        manifest::ensure_room_for(self.backend.as_ref(), &self.cipher, &self.root, &entry).await?;
-
-        match self.backend.put_cas(&key, object, None).await? {
-            Cas::Ok => {}
-            // The key includes a millisecond timestamp plus 128 bits of
-            // randomness -- a genuine collision here would mean a bug
-            // elsewhere, not a race worth retrying (same reasoning
-            // `crate::txn::run_with_publisher` already applies to its own
-            // random transaction id).
-            Cas::Conflict => anyhow::bail!("SSTable key collision at {key} (should never happen)"),
-        }
-
-        // If this fails, the SSTable object itself is already durable in the
-        // bucket, just not referenced by the manifest -- same "future GC
-        // sweep can reclaim the leaked object" trade-off this method's own
-        // doc comment already accepts.
-        manifest::append(self.backend.as_ref(), &self.cipher, &self.root, entry).await?;
+        let (entry, row_count) = self.publish(&flushing).await?;
 
         self.state.lock().await.flushing = None;
         // Durable: this rotated file's records are now redundant with the
@@ -753,13 +720,79 @@ impl Table {
         let _ = std::fs::remove_file(&rotating_path);
 
         Ok(Some(FlushedSSTable {
-            key,
-            min_key: meta.min_key,
-            max_key: meta.max_key,
-            row_count: meta.row_count,
-            byte_len: meta.byte_len,
-            footer_len: meta.footer_len,
+            key: entry.key,
+            min_key: entry.min_key,
+            max_key: entry.max_key,
+            row_count,
+            byte_len: entry.byte_len,
+            footer_len: entry.footer_len,
         }))
+    }
+
+    /// Uploads `rows` as one SSTable and lists it in the manifest, returning
+    /// its entry and how many rows it holds.
+    ///
+    /// Starts over with a new object whenever the manifest changed since it
+    /// was loaded, instead of listing the one already uploaded: whoever changed
+    /// it may have deleted that one as an orphan (see [`super::manifest`]). Only
+    /// a compaction running during the flush does this, so the extra upload is
+    /// rare.
+    async fn publish(&self, rows: &Memtable) -> Result<(ManifestEntry, usize)> {
+        for _ in 0..MAX_PUBLISH_ATTEMPTS {
+            let (mut manifest, etag) = manifest::load(self.backend.as_ref(), &self.cipher, &self.root).await?;
+            // Decided before building: every block and the footer bind this
+            // key into their own AAD (see `sstable`'s module doc), so `build`
+            // needs to know it up front, not after sealing.
+            let (key, flushed_at_ms) = sstable::new_object_key(&self.root)?;
+            let (object, meta) = sstable::build(
+                &self.cipher,
+                &key,
+                self.schema.as_ref(),
+                rows.entries(),
+                self.rows_per_block,
+            )?;
+            let entry = ManifestEntry {
+                key: key.clone(),
+                min_key: meta.min_key,
+                max_key: meta.max_key,
+                byte_len: meta.byte_len,
+                footer_len: meta.footer_len,
+                level: 0, // full-tiered compaction only -- see `compactor`'s module doc
+                flushed_at_ms,
+            };
+            manifest.sstables.push(entry.clone());
+            manifest::ensure_fits(&self.root, &manifest)?;
+
+            match self.backend.put_cas(&key, object, None).await? {
+                Cas::Ok => {}
+                // The key includes a millisecond timestamp plus 64 bits of
+                // randomness -- a genuine collision here would mean a bug
+                // elsewhere, not a race worth retrying (same reasoning
+                // `crate::txn::run_with_publisher` already applies to its own
+                // random transaction id).
+                Cas::Conflict => anyhow::bail!("SSTable key collision at {key} (should never happen)"),
+            }
+
+            // If this fails, the object stays in the bucket unreferenced
+            // until a compaction sweeps it. Not deleted here: an error leaves
+            // open whether the manifest was written after all.
+            let listed = manifest::replace(
+                self.backend.as_ref(),
+                &self.cipher,
+                &self.root,
+                manifest.sstables,
+                etag.as_deref(),
+            )
+            .await?;
+            match listed {
+                Cas::Ok => return Ok((entry, meta.row_count)),
+                Cas::Conflict => continue,
+            }
+        }
+        anyhow::bail!(
+            "couldn't update the manifest at {} after {MAX_PUBLISH_ATTEMPTS} attempts (high contention)",
+            self.root
+        )
     }
 
     /// `true` once this table's manifest has accumulated enough SSTables

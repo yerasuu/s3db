@@ -7,7 +7,9 @@ use s3db::{
     TableConfig,
 };
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn cipher() -> Cipher {
     Cipher::derive("lsm compaction passphrase", &[6u8; 16]).unwrap()
@@ -101,4 +103,124 @@ async fn a_compaction_that_cannot_delete_what_it_replaced_still_happened() {
     let report = tick(&table, &LsmMaintenanceConfig::default()).await.unwrap();
     assert_eq!(report.compaction.unwrap().sstables_before, 4);
     assert_eq!(table.scan(None, None).await.unwrap().len(), 5);
+}
+
+fn now_ms() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
+}
+
+#[tokio::test]
+async fn a_compaction_deletes_old_sstables_nothing_lists_and_only_those() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = bucket(dir.path());
+    let table = open(backend.clone(), dir.path()).await;
+    let hour = 60 * 60 * 1000;
+    let orphans = [
+        "t/sst/1700000000000-00112233aabbccdd.sst".to_string(),
+        format!("t/sst/{}-00112233aabbccdd.sst", now_ms() - 2 * hour),
+    ];
+    let not_ours_to_delete = [
+        // Could still be on its way to the manifest.
+        format!("t/sst/{}-00112233aabbccdd.sst", now_ms() - hour / 2),
+        // From a machine whose clock runs ahead.
+        format!("t/sst/{}-00112233aabbccdd.sst", now_ms() + 2 * hour),
+        "t/sst/1700000000000-notes.sst".to_string(),
+        "t/sst/1700000000000-00112233aabbccdd.sst.bak".to_string(),
+        "t/sst/old/1700000000000-00112233aabbccdd.sst".to_string(),
+        "t2/sst/1700000000000-00112233aabbccdd.sst".to_string(),
+    ];
+    for key in orphans.iter().chain(&not_ours_to_delete) {
+        assert_eq!(backend.put_cas(key, b"x".to_vec(), None).await.unwrap(), Cas::Ok);
+    }
+
+    flush_each(&table, &["a", "b"]).await;
+    table.compact().await.unwrap();
+    assert_eq!(table.scan(None, None).await.unwrap().len(), 2);
+    for key in &orphans {
+        assert!(backend.get(key).await.unwrap().1.is_none(), "{key} is still there");
+    }
+    for key in &not_ours_to_delete {
+        assert!(backend.get(key).await.unwrap().1.is_some(), "{key} was deleted");
+    }
+    assert_eq!(stored(backend.as_ref()).await.len(), 1 + 5);
+}
+
+/// Compacts the table right before the next write to its manifest.
+#[derive(Debug)]
+struct CompactsInBetween {
+    inner: Arc<dyn Backend>,
+    armed: AtomicBool,
+    last_upload_before_compacting: Mutex<Option<String>>,
+}
+
+#[async_trait::async_trait]
+impl Backend for CompactsInBetween {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.inner.get(key).await
+    }
+
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        if key.ends_with("MANIFEST.json") && self.armed.swap(false, Ordering::SeqCst) {
+            s3db::compact(self.inner.as_ref(), &cipher(), "t", None, 500).await?;
+        }
+        if self.armed.load(Ordering::SeqCst) {
+            *self.last_upload_before_compacting.lock().unwrap() = Some(key.to_string());
+        }
+        self.inner.put_cas(key, body, expected_etag).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.inner.delete(key).await
+    }
+
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.inner.delete_many(keys).await
+    }
+
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
+        self.inner.put_stream(key, source).await
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
+        self.inner.get_stream(key, dest).await
+    }
+}
+
+/// The compaction may have found the object the flush had uploaded and, with
+/// no manifest listing it, deleted it as an orphan.
+#[tokio::test]
+async fn a_flush_overtaken_by_a_compaction_does_not_list_what_it_uploaded_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(CompactsInBetween {
+        inner: bucket(dir.path()),
+        armed: AtomicBool::new(false),
+        last_upload_before_compacting: Mutex::new(None),
+    });
+    let table = open(backend.clone(), dir.path()).await;
+    flush_each(&table, &["a", "b"]).await;
+
+    table.put(b"c".to_vec(), b"v".to_vec()).await.unwrap();
+    backend.armed.store(true, Ordering::SeqCst);
+    let flushed = table.flush().await.unwrap().unwrap();
+    let uploaded = backend.last_upload_before_compacting.lock().unwrap().clone();
+    assert_ne!(Some(&flushed.key), uploaded.as_ref());
+    // Harmless if the compaction does delete it, so do it for sure.
+    backend.delete(&uploaded.unwrap()).await.unwrap();
+    for key in ["a", "b", "c"] {
+        assert_eq!(table.get(key.as_bytes()).await.unwrap(), Some(b"v".to_vec()));
+    }
 }

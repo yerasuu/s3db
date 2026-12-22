@@ -32,6 +32,7 @@ use crate::cipher::Cipher;
 use crate::lsm::manifest::ManifestEntry;
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A table with fewer SSTables than this isn't worth compacting yet — the
 /// read amplification a point lookup pays (one footer fetch per candidate
@@ -39,6 +40,13 @@ use std::collections::BTreeMap;
 /// load-bearing precision, just a reasonable default a caller can ignore
 /// entirely by calling [`compact`] directly on its own schedule instead.
 const DEFAULT_COMPACTION_THRESHOLD: usize = 4;
+
+/// How old an SSTable no manifest lists has to be before a compaction deletes
+/// it. A writer running this code doesn't need the wait (see
+/// [`super::manifest`]), but up to version 0.6.3 one reloads the manifest and
+/// lists an object it uploaded before the change, and it may be flushing the
+/// table a newer process compacts. Far longer than such a flush can take.
+const ORPHAN_GRACE_MS: u64 = 60 * 60 * 1000;
 
 /// `true` once a table has accumulated enough SSTables that compacting is
 /// worth the write amplification (rewriting every live row) it costs.
@@ -64,9 +72,13 @@ pub struct CompactionReport {
 /// tombstones, see the module doc), writes it, swaps the manifest over to
 /// just that one entry, then best-effort deletes the SSTables it replaced.
 ///
+/// It also deletes the orphans under `{root}/sst/`: SSTables over an hour old
+/// that no manifest lists, left by a flush or a compaction that failed or died
+/// between uploading one and listing it, or by a delete that didn't land.
+///
 /// A no-op (`Ok` with `sstables_after == sstables_before`) if there's fewer
 /// than two SSTables to merge -- compacting a single SSTable would rewrite
-/// it for no benefit.
+/// it for no benefit. Orphans wait for the next one that isn't.
 pub async fn compact(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -130,6 +142,17 @@ pub async fn compact(
         }]
     };
     let sstables_after = new_sstables.len();
+    let mut unreferenced: Vec<String> = manifest.sstables.into_iter().map(|entry| entry.key).collect();
+    // Listed before the swap on purpose: that is what makes an unlisted object
+    // found here impossible to become live (see `manifest`'s module doc). One
+    // that shows up later may belong to a flush that saw the new manifest.
+    let orphans = find_orphans(backend, root, |key| {
+        unreferenced
+            .iter()
+            .chain(new_sstables.iter().map(|entry| &entry.key))
+            .any(|known| known == key)
+    })
+    .await;
 
     match manifest::replace(backend, cipher, root, new_sstables, etag.as_deref())
         .await
@@ -139,16 +162,16 @@ pub async fn compact(
         // Something else (a concurrent flush, another compaction run)
         // changed the manifest since the read at the top of this call --
         // the merge this call computed no longer reflects reality. The
-        // newly-written SSTable, if any, is simply unreferenced and safe to
-        // leave for a future compaction to clean up; nothing here corrupts
+        // newly-written SSTable, if any, is simply unreferenced and left for
+        // a future compaction to clean up as an orphan; nothing here corrupts
         // anything by bailing out instead of forcing the stale result in.
         Cas::Conflict => bail!("manifest at {root} changed concurrently during compaction -- retry"),
     }
 
     // The compaction is already committed: failing here would tell the caller
     // to retry something that happened, and hide what it did.
-    let replaced: Vec<String> = manifest.sstables.into_iter().map(|entry| entry.key).collect();
-    delete_unreferenced(backend, root, &replaced).await;
+    unreferenced.extend(orphans);
+    delete_unreferenced(backend, root, &unreferenced).await;
 
     Ok(CompactionReport {
         sstables_before,
@@ -156,6 +179,36 @@ pub async fn compact(
         rows_read,
         rows_after,
     })
+}
+
+/// SSTables under `root` that `is_known` doesn't recognise and are older than
+/// [`ORPHAN_GRACE_MS`]. Best-effort: without a listing the compaction still does
+/// its job, and the next one looks again.
+async fn find_orphans(backend: &dyn Backend, root: &str, is_known: impl Fn(&String) -> bool) -> Vec<String> {
+    let listed = match backend.list_prefix(&sstable::object_prefix(root)).await {
+        Ok(listed) => listed,
+        Err(error) => {
+            tracing::warn!(
+                target: "s3db::lsm",
+                root,
+                error = %format!("{error:#}"),
+                "a compaction couldn't look for orphaned SSTables"
+            );
+            return Vec::new();
+        }
+    };
+    // A clock before 1970 makes everything look new, so nothing is deleted.
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    listed
+        .into_iter()
+        .map(|(key, _size)| key)
+        .filter(|key| {
+            sstable::uploaded_at_ms(root, key).is_some_and(|at| now_ms.saturating_sub(at) > ORPHAN_GRACE_MS)
+                && !is_known(key)
+        })
+        .collect()
 }
 
 /// Best-effort (the contract [`Backend::delete_many`] has everywhere else in
