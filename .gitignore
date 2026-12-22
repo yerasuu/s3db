@@ -1,7 +1,4 @@
 /target
-# Library-only workspace: consumers resolve against their own lockfile, so a
-# lockfile committed here would only ever go stale.
-/Cargo.lock
 
 # ResilienceConfig::local_dir's default ("./local") and CacheBacking::Disk's
 # example dir -- land here when a test builds one without overriding the
