@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -936,6 +937,31 @@ impl Collection {
                 name_and_suffix.strip_suffix(self.suffix).map(str::to_string)
             }
         }
+    }
+
+    /// Every name with archived versions, deleted ones included -- unlike
+    /// [`Self::list_names`], which only knows what is live.
+    pub(crate) async fn list_history_names(&self, backend: &dyn Backend) -> Result<BTreeSet<String>> {
+        let scan_prefix = format!("{}/.history/", self.prefix);
+        Ok(list_all_keys(backend, &scan_prefix)
+            .await?
+            .iter()
+            .filter_map(|key| key.strip_prefix(&scan_prefix)?.rsplit_once('/'))
+            // A key this crate didn't write must not fail the whole sweep.
+            .filter(|(name, _)| validate_path(name, "entity name").is_ok())
+            .map(|(name, _)| name.to_string())
+            .collect())
+    }
+
+    /// `name`'s tombstone, if it has one.
+    pub(crate) async fn tombstone(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+    ) -> Result<Option<Tombstone>> {
+        let (tombstone, etag) = get_json::<Tombstone>(backend, &self.tombstone_key(name)?, cipher).await?;
+        Ok(etag.map(|_| tombstone))
     }
 
     /// Every archived etag for `name`, sorted. There is deliberately no

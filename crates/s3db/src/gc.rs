@@ -3,7 +3,8 @@
 //! tombstone records, and (opt-in) prunes `.history/` entries past a max
 //! age -- checking [`crate::snapshot::list_leases`] first, so an in-flight
 //! [`crate::snapshot::ReadSnapshot`] never has a version pulled out from
-//! under it.
+//! under it. History is pruned for deleted entries too, except the version a
+//! tombstone still names for [`Collection::restore`].
 //!
 //! [`sweep`] takes one `Collection` at a time; a caller with several runs it
 //! once per collection (from a scheduled task, cron, whatever it already
@@ -100,7 +101,7 @@ pub async fn sweep(
     if let Some(max_age) = config.history_max_age {
         let leases = snapshot::list_leases(backend, cipher).await?;
         let max_age_ms = max_age.as_millis() as u64;
-        for name in collection.list_names(backend).await? {
+        for name in collection.list_history_names(backend).await? {
             for version in collection.list_versions(backend, &name).await? {
                 let Some(archived_at_ms) = collection.version_timestamp(backend, cipher, &name, &version).await? else {
                     continue; // no companion timestamp -- can't safely judge its age, leave it
@@ -114,6 +115,13 @@ pub async fn sweep(
                 });
                 if protected {
                     continue; // a live ReadSnapshot might still need this version
+                }
+                // Read here and not from the list taken above: a `delete`
+                // may have landed since. An archive can be older than the
+                // delete that relies on it, so its age says nothing.
+                let tombstone = collection.tombstone(backend, cipher, &name).await?;
+                if tombstone.and_then(|t| t.restore_etag).as_ref() == Some(&version) {
+                    continue;
                 }
                 collection.forget_history_version(backend, &name, &version).await?;
                 report.history_versions_pruned += 1;
