@@ -145,3 +145,19 @@ fn all_orderable_kinds_compute_stats_correctly() {
     assert_eq!(stats[2].min, Some(Value::Bool(false)));
     assert_eq!(stats[2].max, Some(Value::Bool(true)));
 }
+
+#[test]
+fn decode_rejects_a_column_with_fewer_or_more_values_than_rows() {
+    for ages in [vec![], vec![Some(1)], vec![Some(1), Some(2), Some(3)]] {
+        let block = TypedBlock {
+            keys: vec![b"a".to_vec(), b"b".to_vec()],
+            is_tombstone: vec![false, false],
+            columns: vec![
+                ColumnData::Int64(ages.clone()),
+                ColumnData::Text(vec![Some("a".into()), Some("b".into())]),
+            ],
+        };
+        let bytes = rmp_serde::to_vec_named(&block).unwrap();
+        assert!(decode(&schema(), &bytes).is_err(), "{ages:?}");
+    }
+}

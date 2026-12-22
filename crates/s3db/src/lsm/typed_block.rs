@@ -79,6 +79,19 @@ impl ColumnData {
         }
     }
 
+    fn len(&self) -> usize {
+        match self {
+            ColumnData::Int64(v) => v.len(),
+            ColumnData::Float64(v) => v.len(),
+            ColumnData::Text(v) => v.len(),
+            ColumnData::Bytes(v) => v.len(),
+            ColumnData::Timestamp(v) => v.len(),
+            ColumnData::Bool(v) => v.len(),
+            ColumnData::Array(v) => v.len(),
+            ColumnData::Json(v) => v.len(),
+        }
+    }
+
     fn get(&self, row_idx: usize) -> Option<Value> {
         match self {
             ColumnData::Int64(v) => v[row_idx].map(Value::Int64),
@@ -310,6 +323,16 @@ fn bail_unless_consistent(block: &TypedBlock, schema: &Schema, row_count: usize)
             block.columns.len(),
             schema.columns.len()
         );
+    }
+    // `ColumnData::get` indexes by row, so a short column would panic.
+    for (column, def) in block.columns.iter().zip(&schema.columns) {
+        if column.len() != row_count {
+            bail!(
+                "typed block has {row_count} keys but {} value(s) in column {:?}",
+                column.len(),
+                def.name
+            );
+        }
     }
     Ok(())
 }
