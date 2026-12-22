@@ -517,6 +517,76 @@ async fn a_second_handle_on_the_same_log_is_refused_until_the_first_is_gone() {
     assert_eq!(reopened.scan(None, None).await.unwrap().len(), 2);
 }
 
+/// Write and search but not read: everything in the directory works except
+/// opening it to sync it, the one part of that a test can see.
+#[cfg(unix)]
+#[tokio::test]
+async fn nothing_is_acknowledged_while_the_name_of_its_log_is_not_durable() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log_dir = dir.path().join("new").join("log");
+    let allow = |mode| std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    let config = || {
+        let mut config = config(bucket(dir.path()), dir.path());
+        config.wal_path = log_dir.join("t.wal");
+        config
+    };
+    let table = Table::open(config()).await.unwrap();
+    table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
+
+    allow(0o300);
+    if std::fs::read_dir(&log_dir).is_ok() {
+        return; // root: no permission stops it
+    }
+    // Twice: the second one finds the log the first one rotated away.
+    for _ in 0..2 {
+        assert!(table.flush().await.is_err(), "rotated without syncing");
+        assert!(table.put(b"b".to_vec(), b"2".to_vec()).await.is_err(), "acknowledged");
+    }
+    assert_eq!(table.scan(None, None).await.unwrap().len(), 1);
+    drop(table);
+    assert!(Table::open(config()).await.is_err(), "opened without syncing");
+
+    allow(0o700);
+    let table = Table::open(config()).await.unwrap();
+    assert_eq!(table.get(b"a").await.unwrap(), Some(b"1".to_vec()));
+    allow(0o300);
+    assert!(table.flush().await.is_err());
+    allow(0o700);
+    table.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
+    assert_eq!(table.flush().await.unwrap().unwrap().row_count, 2);
+    drop(table);
+    let table = Table::open(config()).await.unwrap();
+    assert!(table.is_empty().await);
+    assert_eq!(table.scan(None, None).await.unwrap().len(), 2);
+}
+
+/// A path with no directory in it, which there is nothing to sync by name.
+/// In a process of its own because the current directory is everyone's.
+#[tokio::test]
+async fn a_log_in_the_current_directory_works() {
+    let Some(dir) = std::env::var_os("S3DB_LSM_CURRENT_DIR").map(PathBuf::from) else {
+        let dir = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_log_in_the_current_directory_works"])
+            .env("S3DB_LSM_CURRENT_DIR", dir.path())
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+        assert!(dir.path().join("t.wal").exists());
+        return;
+    };
+    let gate = Gated::new(&dir, "/sst/");
+    let mut config = config(gate.clone(), &dir);
+    config.wal_path = PathBuf::from("t.wal");
+    let table = Table::open(config).await.unwrap();
+    table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
+    cancel_flush(&table, &gate).await;
+    gate.let_go.add_permits(1);
+    assert_eq!(table.flush().await.unwrap().unwrap().row_count, 1);
+}
+
 /// The log says when and how much this table writes, which is no other
 /// account's business.
 #[cfg(unix)]

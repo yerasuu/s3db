@@ -55,6 +55,10 @@
 //! `tokio::fs` ones: a `tokio::fs` operation still runs after its future is
 //! dropped, so one from a cancelled flush could land on a *later* rotation's
 //! file. They touch only directory entries, so they don't hold a worker up.
+//!
+//! A file's own fsync says nothing about its name: after a power loss, a log
+//! just created or renamed into place may not be there. So no write is
+//! acknowledged, and no leftover removed, until the directory is synced too.
 
 use super::LsmKey;
 use super::memtable::MemValue;
@@ -84,6 +88,47 @@ fn rotating_path(path: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// The directory `path` is in, as something that can be opened.
+fn dir_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
+/// Makes the names created, renamed and removed in `dir` so far durable.
+#[cfg(unix)]
+async fn sync_dir(dir: &Path) -> Result<()> {
+    let opened = fs::File::open(dir)
+        .await
+        .with_context(|| format!("opening {} to sync it", dir.display()))?;
+    opened
+        .sync_all()
+        .await
+        .with_context(|| format!("syncing {}", dir.display()))
+}
+
+/// Only Unix can open a directory to sync it.
+#[cfg(not(unix))]
+async fn sync_dir(_dir: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Creates `dir` and its missing parents, durably.
+async fn create_dir_synced(dir: &Path) -> Result<()> {
+    let missing: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|dir| !dir.as_os_str().is_empty() && !dir.exists())
+        .collect();
+    fs::create_dir_all(dir)
+        .await
+        .with_context(|| format!("creating {}", dir.display()))?;
+    for created in missing {
+        sync_dir(dir_of(created)).await?;
+    }
+    Ok(())
+}
+
 /// The right to use the WAL at one path, given up when dropped (or by the
 /// kernel, if the process dies).
 ///
@@ -99,11 +144,7 @@ impl WalLock {
     /// waiting when another handle has it: that one may live as long as its
     /// process.
     pub(super) async fn acquire(path: &Path) -> Result<Self> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)
-                .await
-                .with_context(|| format!("creating {}", dir.display()))?;
-        }
+        create_dir_synced(dir_of(path)).await?;
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
         let lock_path = PathBuf::from(lock_path);
@@ -149,11 +190,30 @@ impl Drop for WalLock {
 /// correct oldest-first order -- see this module's own doc comment. `None`
 /// if there's no such file, which is by far the common case (most flushes
 /// complete normally).
+pub async fn heal_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Option<(fs::File, u64)>> {
+    let healed = fold_rotating_wal(path, cipher, aad).await?;
+    if healed.is_some() {
+        sync_dir(dir_of(path)).await?;
+        discard_folded(path);
+    }
+    Ok(healed)
+}
+
+/// Removes the rotated file once [`fold_rotating_wal`]'s result is durable.
+/// Best-effort: folding it in again changes nothing, since its records go
+/// before the ones already folded.
+fn discard_folded(path: &Path) {
+    let _ = std::fs::remove_file(rotating_path(path));
+}
+
+/// [`heal_rotating_wal`] up to where `path` has everything but isn't durable
+/// under that name yet, so the rotated file is still needed. `None` if there
+/// is none.
 ///
 /// Otherwise `path` is a new file, so a [`Wal`] already open on it has to
 /// continue on the handle and length returned here. Nothing is awaited after
 /// `path` is replaced, so a caller can't be cancelled before it gets them.
-pub async fn heal_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Option<(fs::File, u64)>> {
+async fn fold_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Option<(fs::File, u64)>> {
     let rotating = rotating_path(path);
     let old_bytes = match fs::read(&rotating).await {
         Ok(bytes) => bytes,
@@ -172,7 +232,7 @@ pub async fn heal_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Resul
     combined.truncate(intact_len);
     combined.extend_from_slice(&current_bytes);
 
-    let dir = path.parent().context("WAL path has no parent directory")?;
+    let dir = dir_of(path);
     let tmp = tempfile::Builder::new()
         .prefix(".s3db-wal-heal-")
         .tempfile_in(dir)
@@ -196,11 +256,6 @@ pub async fn heal_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Resul
         .persist(path)
         .with_context(|| format!("healing WAL -> {}", path.display()))?;
 
-    // The rotated file's content is now folded into `path` -- best-effort
-    // cleanup, same tolerance as every other post-recovery tidy-up in this
-    // crate; a leftover `.rotating` file next to an already-healed `path`
-    // is harmless (nothing reads it unless it's about to be healed again).
-    let _ = std::fs::remove_file(&rotating);
     Ok(Some((file, combined.len() as u64)))
 }
 
@@ -223,6 +278,9 @@ pub struct Wal {
     /// fails or its future is dropped: `file` may then hold part of a frame
     /// past `intact_len`.
     append_unfinished: bool,
+    /// Set from before `path` is renamed or created until its directory is
+    /// synced, so that it stays set if that fails or is cancelled.
+    dir_unsynced: bool,
     _lock: WalLock,
 }
 
@@ -266,13 +324,14 @@ impl Wal {
             .await
             .with_context(|| format!("reading WAL {}", path.display()))?;
         let DecodedLog { rows, intact_len } = decode_log(&path, &bytes, &cipher, &aad)?;
-        let wal = Wal {
+        let mut wal = Wal {
             path,
             file,
             cipher,
             aad,
             intact_len: intact_len as u64,
             append_unfinished: false,
+            dir_unsynced: true,
             _lock: lock,
         };
         if intact_len < bytes.len() {
@@ -284,6 +343,9 @@ impl Wal {
             );
             wal.truncate_to_intact().await?;
         }
+        // Even if the file was already there: whoever created it may not have
+        // got this far.
+        wal.ensure_dir_synced().await?;
         Ok((wal, rows))
     }
 
@@ -320,6 +382,7 @@ impl Wal {
         let mut frame = Vec::with_capacity(4 + sealed.len());
         frame.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
         frame.extend_from_slice(&sealed);
+        self.ensure_dir_synced().await?;
         self.discard_unfinished_append().await?;
         self.append_unfinished = true;
         self.file
@@ -356,6 +419,14 @@ impl Wal {
         let _ = self.file.flush().await;
         self.truncate_to_intact().await?;
         self.append_unfinished = false;
+        Ok(())
+    }
+
+    async fn ensure_dir_synced(&mut self) -> Result<()> {
+        if self.dir_unsynced {
+            sync_dir(dir_of(&self.path)).await?;
+            self.dir_unsynced = false;
+        }
         Ok(())
     }
 
@@ -396,11 +467,15 @@ impl Wal {
     /// append: its handle follows its file wherever a rename took it.
     pub async fn rotate(&mut self) -> Result<PathBuf> {
         self.discard_unfinished_append().await?;
-        if let Some((file, len)) = heal_rotating_wal(&self.path, &self.cipher, &self.aad).await? {
+        if let Some((file, len)) = fold_rotating_wal(&self.path, &self.cipher, &self.aad).await? {
             self.file = file;
             self.intact_len = len;
+            self.dir_unsynced = true;
+            self.ensure_dir_synced().await?;
+            discard_folded(&self.path);
         }
         let rotating = rotating_path(&self.path);
+        self.dir_unsynced = true;
         std::fs::rename(&self.path, &rotating)
             .with_context(|| format!("rotating WAL {} -> {}", self.path.display(), rotating.display()))?;
         let mut options = std::fs::OpenOptions::new();
@@ -412,6 +487,7 @@ impl Wal {
             .with_context(|| format!("reopening WAL {}", self.path.display()))?;
         self.file = fs::File::from_std(file);
         self.intact_len = 0;
+        self.ensure_dir_synced().await?;
         Ok(rotating)
     }
 
