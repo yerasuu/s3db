@@ -70,12 +70,10 @@ pub enum BootstrapPolicy {
 /// in it, unless `policy` says otherwise.
 ///
 /// Only ever reached when `.conf/encryption.json` is absent, which for a
-/// healthy deployment happens exactly once, against an empty bucket -- so
-/// the full listing this does is a one-time cost on the one path where it
-/// buys something. On the path where it costs the most (a large bucket) it
-/// is also the path where it matters most: a large bucket that has lost its
-/// encryption config has lost it to something, and that something is worth
-/// stopping for.
+/// healthy deployment happens exactly once, against an empty bucket. A bucket
+/// that isn't empty may be a large one that lost its config, so this asks for
+/// a single short page: one object is enough to refuse, and the rest of the
+/// page only makes the error more useful.
 pub(crate) async fn ensure_safe_to_initialize(
     backend: &dyn Backend,
     policy: BootstrapPolicy,
@@ -85,22 +83,21 @@ pub(crate) async fn ensure_safe_to_initialize(
         return Ok(());
     }
     let existing = backend
-        .list_prefix("")
+        .list_page("", None, 3)
         .await
         .context("listing the bucket to check whether it is safe to initialize encryption")?;
     // The config object itself can't be in the listing -- this only runs
     // when reading it came back empty -- so any key at all means the bucket
     // held data before encryption was ever set up here.
-    let sample: Vec<&str> = existing.iter().take(3).map(|(key, _)| key.as_str()).collect();
+    let sample: Vec<&str> = existing.entries.iter().map(|(key, _)| key.as_str()).collect();
     if !sample.is_empty() {
         bail!(
             "refusing to initialize bucket encryption: {config_key} does not exist, but the bucket \
-             already holds {} object(s) (e.g. {sample:?}). Either this config was deleted -- in which \
+             already holds objects (e.g. {sample:?}). Either this config was deleted -- in which \
              case generating a new salt here would leave everything already sealed permanently \
              unreadable, and the old config must be restored instead -- or this bucket was genuinely \
              in use for something else first, in which case pass \
-             BootstrapPolicy::AllowNonEmptyBucket to say so explicitly.",
-            existing.len()
+             BootstrapPolicy::AllowNonEmptyBucket to say so explicitly."
         );
     }
     Ok(())
