@@ -116,6 +116,9 @@ impl Backend for Faulty {
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         self.inner.delete(key).await
     }
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        self.inner.delete_cas(key, expected_etag).await
+    }
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         self.inner.delete_many(keys).await
     }
