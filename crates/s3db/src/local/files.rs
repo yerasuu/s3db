@@ -46,7 +46,7 @@
 //! and [`refuse_alias`].
 
 use super::next_version;
-use crate::backend::{Backend, Cas, DeleteOutcome};
+use crate::backend::{Backend, Cas, DeleteOutcome, permanent};
 use crate::config::LocalParams;
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
@@ -238,6 +238,13 @@ async fn create_dir_private(dir: &Path) -> Result<()> {
         .with_context(|| format!("creating {}", dir.display()))
 }
 
+/// Permanent, because the key will be just as invalid on the next attempt:
+/// retrying it, or counting it as storage failing, would let one caller's bad
+/// input slow down or cut off everybody else's requests.
+fn invalid_key(message: String) -> anyhow::Error {
+    permanent(anyhow::anyhow!(message))
+}
+
 /// Rejects a key/prefix that could escape `root` once joined onto it — an
 /// absolute path or any `..` component would otherwise let a caller-
 /// controlled key read/write/delete/list arbitrary paths on disk.
@@ -250,7 +257,9 @@ fn validate_key(key: &str) -> Result<()> {
             .components()
             .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
     {
-        bail!("invalid key {key:?}: must be a relative path with no \"..\" segments");
+        return Err(invalid_key(format!(
+            "invalid key {key:?}: must be a relative path with no \"..\" segments"
+        )));
     }
     Ok(())
 }
@@ -265,7 +274,9 @@ fn is_reserved(name: &str) -> bool {
 /// mistaken for one. Only for creating it: see the module doc.
 fn refuse_reserved(key: &str) -> Result<()> {
     if key.is_empty() || key == FLOOR_KEY || key.split('/').any(is_reserved) {
-        bail!("invalid key {key:?}: the `files` engine uses this name for its own files");
+        return Err(invalid_key(format!(
+            "invalid key {key:?}: the `files` engine uses this name for its own files"
+        )));
     }
     Ok(())
 }
@@ -283,7 +294,9 @@ fn refuse_alias(key: &str) -> Result<()> {
         .collect::<Vec<_>>()
         .join("/");
     if canonical != key {
-        bail!("invalid key {key:?}: it names the same file as {canonical:?}");
+        return Err(invalid_key(format!(
+            "invalid key {key:?}: it names the same file as {canonical:?}"
+        )));
     }
     Ok(())
 }

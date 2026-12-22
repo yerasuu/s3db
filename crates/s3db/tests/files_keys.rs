@@ -4,8 +4,10 @@
 //! releases that accepted every name left it.
 #![allow(deprecated)]
 
-use s3db::{Backend, Cas, LocalBackend, LocalEngine, LocalParams};
+use s3db::{Backend, Cas, LocalBackend, LocalEngine, LocalParams, RetryBackend};
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 fn open(root: &Path, engine: LocalEngine) -> LocalBackend {
     LocalBackend::new(&LocalParams {
@@ -257,4 +259,25 @@ async fn a_delete_that_fails_is_not_confirmed() {
 
     let outcome = backend.delete("d/k").await.unwrap();
     assert_eq!((outcome.attempted, outcome.confirmed), (1, 0));
+}
+
+/// No retry can make a key valid, so the resilience stack must see these
+/// errors as the caller's mistake and not as a sign that storage is failing.
+#[tokio::test]
+async fn a_refused_key_is_not_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    // A backoff no test could sit through: any retry runs into the timeout.
+    let hour = Duration::from_secs(3600);
+    let backend = RetryBackend::new(Arc::new(files(dir.path())), 8, hour);
+    let refused = async {
+        for key in ["../out", "/abs", "a//b", "a.s3dbrev"] {
+            assert!(backend.put_cas(key, b"x".to_vec(), None).await.is_err(), "{key}");
+        }
+        assert!(backend.get("../out").await.is_err());
+        assert!(backend.delete("a//b").await.is_err());
+        assert!(backend.list_prefix("../").await.is_err());
+    };
+    tokio::time::timeout(Duration::from_secs(30), refused)
+        .await
+        .expect("a refused key was retried");
 }
