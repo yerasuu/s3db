@@ -99,6 +99,7 @@ pub struct ResilienceConfig {
     /// recovery replays every orphaned file under it onto its own `inner` —
     /// see [`crate::spool`].
     pub local_dir: PathBuf,
+    /// This and the next two are each lane's limit; zero is taken as one.
     pub max_concurrent_get: usize,
     pub max_concurrent_put: usize,
     pub max_concurrent_list: usize,
@@ -529,8 +530,9 @@ impl Backend for RetryBackend {
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct CircuitBreakerConfig {
-    /// Consecutive real failures (never a `Cas::Conflict`) before the
-    /// breaker opens.
+    /// Consecutive real failures before the breaker opens: never a
+    /// `Cas::Conflict`, nor a request the driver knows can't succeed however
+    /// often it is retried (bad request, denied access, ...).
     pub failure_threshold: u32,
     /// How long the breaker stays open (failing fast, not even calling the
     /// inner backend) before letting one trial call through. Milliseconds in a
@@ -625,6 +627,19 @@ impl CircuitBreaker {
         }
     }
 
+    /// The request itself was unacceptable (malformed, unauthorised, ...). One
+    /// caller repeating such a request must not cut the lane off for the rest,
+    /// so it isn't a failure; nor is it a success, so the failures before it
+    /// keep counting. A trial still has to end one way or the other, and it
+    /// ends in `Closed` because the backend was there to refuse: with the
+    /// count left where it was, the next real failure opens it again.
+    fn record_rejection(&self) {
+        let mut state = self.lock_state();
+        if state.0 == CircuitState::HalfOpen {
+            *state = (CircuitState::Closed, None);
+        }
+    }
+
     /// A panic while holding this lock elsewhere must not wedge the breaker
     /// shut forever -- recover the (possibly stale but still usable) state
     /// instead of propagating the poison.
@@ -647,6 +662,7 @@ impl Admission<'_> {
         self.unsettled_trial = false;
         match result {
             Ok(_) => self.breaker.record_success(),
+            Err(err) if crate::backend::is_permanent(err) => self.breaker.record_rejection(),
             Err(_) => self.breaker.record_failure(),
         }
     }
@@ -682,7 +698,9 @@ impl Lane {
     fn new(name: &'static str, max_concurrent: usize, breaker: CircuitBreakerConfig) -> Self {
         Lane {
             name,
-            permits: Semaphore::new(max_concurrent),
+            // These limits come straight from a config file: zero would leave
+            // every call waiting forever, and tokio panics past its maximum.
+            permits: Semaphore::new(max_concurrent.clamp(1, Semaphore::MAX_PERMITS)),
             breaker: CircuitBreaker::new(breaker),
         }
     }

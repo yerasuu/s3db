@@ -107,3 +107,51 @@ async fn a_cancelled_trial_does_not_leave_the_breaker_open_for_good() {
         .await
         .expect("the successful trial closed the breaker");
 }
+
+/// `Moody` doesn't implement `delete_cas`, whose default body fails with the
+/// error drivers use for a request that can never succeed. Those say nothing
+/// about the backend's health, so other callers' writes must keep flowing.
+#[tokio::test]
+async fn requests_that_can_never_succeed_do_not_open_the_breaker() {
+    let throttled = ThrottledBackend::new(Arc::new(Moody::default()), &config());
+    for _ in 0..5 {
+        let err = throttled.delete_cas("k", "etag").await.unwrap_err();
+        assert!(err.to_string().contains("no conditional delete"), "{err}");
+    }
+    assert_eq!(throttled.put_cas("k", Vec::new(), None).await.unwrap(), Cas::Ok);
+}
+
+/// Nor may one stand in for a recovery: the failures before it still count.
+#[tokio::test]
+async fn a_permanent_error_does_not_reset_the_failure_count() {
+    let inner = Arc::new(Moody::default());
+    let throttled = ThrottledBackend::new(inner.clone(), &config());
+    inner.set(FAILING);
+    assert!(throttled.put_cas("k", Vec::new(), None).await.is_err());
+    assert!(throttled.delete_cas("k", "etag").await.is_err());
+    assert!(throttled.put_cas("k", Vec::new(), None).await.is_err());
+    let err = throttled.put_cas("k", Vec::new(), None).await.unwrap_err();
+    assert!(err.to_string().contains("circuit breaker open"), "{err}");
+}
+
+/// A limit of zero in a config file would leave every call waiting for a
+/// permit that never comes; one past tokio's maximum would panic.
+#[tokio::test]
+async fn out_of_range_concurrency_limits_still_let_calls_through() {
+    for limit in [0, usize::MAX] {
+        let config = ResilienceConfig {
+            max_concurrent_get: limit,
+            max_concurrent_put: limit,
+            max_concurrent_list: limit,
+            ..config()
+        };
+        let throttled = ThrottledBackend::new(Arc::new(Moody::default()), &config);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            throttled.get("k").await.unwrap();
+            throttled.put_cas("k", Vec::new(), None).await.unwrap();
+            throttled.list_prefix("").await.unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("limit {limit}: the call never got a permit"));
+    }
+}
