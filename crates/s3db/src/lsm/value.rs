@@ -1,6 +1,6 @@
 //! Typed row values and the schema that declares their shape —
 //! `docs/s3db-fulldb-roadmap.md` phase 4: "resueltos por el formato de
-//! bloque, no por un enum ad-hoc" for the *storage* side ([`super::typed_block`]
+//! bloque, no por un enum ad-hoc" for the *storage* side (`super::typed_block`
 //! is where that actually happens); this module is just the type vocabulary
 //! both that and a future caller (phase 5's range scan, phase 8's query
 //! builder) share.
@@ -46,7 +46,7 @@ pub enum Value {
 
 /// Which [`Value`] variant a column holds — a [`Schema`] is a sequence of
 /// `(name, ValueKind)` pairs, checked against actual [`Value`]s at
-/// [`super::typed_block::encode`] time so a mismatched row fails loudly
+/// `super::typed_block::encode` time so a mismatched row fails loudly
 /// there rather than silently miscolumnarizing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ValueKind {

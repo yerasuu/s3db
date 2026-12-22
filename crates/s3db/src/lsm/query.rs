@@ -8,10 +8,10 @@
 //! [`super::Table::scan_typed_where`] can decide *without opening a
 //! block* whenever that block's [`super::ColumnStats`] (phase 4's per-block
 //! min/max, computed at flush time and otherwise unused until now) rules
-//! it out entirely. This is a pure optimization -- [`Predicate::cannot_match`]
+//! it out entirely. This is a pure optimization -- `Predicate::cannot_match`
 //! only ever says "definitely nothing in here," never "everything in here
 //! matches," so every block it doesn't prune still gets the real,
-//! authoritative per-row check via [`Predicate::matches`] after decoding.
+//! authoritative per-row check via `Predicate::matches` after decoding.
 //! A predicate over a non-orderable column, or one compared against a
 //! block with no stats at all (a schema-less table, or an all-tombstone
 //! block), simply never prunes -- correctness never depends on stats being

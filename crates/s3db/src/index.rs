@@ -69,7 +69,7 @@ impl IndexKey for u128 {
 pub enum Segment {
     /// `raw` must already be a safe path component (no `/`, `\`, control
     /// chars, no leading `.`) — used as-is, after
-    /// [`crate::naming::validate_segment`] checks that it really is one.
+    /// `crate::naming::validate_segment` checks that it really is one.
     ///
     /// The check is enforced, not assumed: this variant is what
     /// `#[derive(Entity)]` picks by default, so an index over a

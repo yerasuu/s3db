@@ -289,13 +289,13 @@ pub enum MigrationOutcome {
 }
 
 /// Brings a bucket bootstrapped before the wrapped-data-key scheme up to
-/// the current [`EncryptionMeta`] format, **without re-encrypting a single
+/// the current `EncryptionMeta` format, **without re-encrypting a single
 /// object**.
 ///
 /// Such a bucket derived its data key straight from the passphrase
 /// (`Argon2::default()`, the parameters of the time — see
 /// [`Cipher::legacy_key_v0`]) and stored only a salt and a verifier. Today's
-/// [`open_meta`] refuses it: there is no wrapped key to unwrap and no tag to
+/// `open_meta` refuses it: there is no wrapped key to unwrap and no tag to
 /// authenticate the file with. The error it prints says to re-encrypt into a
 /// freshly bootstrapped bucket, which is true but enormous — every object
 /// rewritten, downtime for the duration.

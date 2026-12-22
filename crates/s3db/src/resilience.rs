@@ -26,7 +26,7 @@
 //! all, and every one of those gets it.
 //!
 //! Reads, writes and listings travel independent lanes through the throttle
-//! (see [`Lane`]): each has its own concurrency budget *and* its own circuit
+//! (see `Lane`): each has its own concurrency budget *and* its own circuit
 //! breaker, so one of them going bad can't fail-fast the others.
 //!
 //! Retry sits *outside* throttle deliberately: each individual attempt
@@ -104,7 +104,7 @@ pub struct ResilienceConfig {
     pub max_concurrent_put: usize,
     pub max_concurrent_list: usize,
     pub max_retries: u32,
-    /// Milliseconds in a config file — see [`crate::serde_duration`].
+    /// Milliseconds in a config file — see `crate::serde_duration`.
     #[serde(with = "crate::serde_duration")]
     pub base_backoff: Duration,
     pub circuit_breaker: CircuitBreakerConfig,
@@ -707,7 +707,7 @@ impl Lane {
 }
 
 /// Bounds real network concurrency and measures the error rate, both split
-/// per [`Lane`] (reads, writes, listings) so the three don't block each
+/// per `Lane` (reads, writes, listings) so the three don't block each
 /// other. The permit for one call is held only for the duration of that one
 /// call -- acquired after entering this layer, released before returning --
 /// so it's `RetryBackend`'s job (outside this layer) to decide whether to

@@ -92,7 +92,7 @@ impl std::fmt::Debug for R2Params {
 }
 
 /// Plain local filesystem directory — no external storage provider at all,
-/// see [`crate::local`]'s module doc for the CAS/single-machine tradeoffs
+/// see `crate::local`'s module doc for the CAS/single-machine tradeoffs
 /// that come with it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalParams {
@@ -104,7 +104,7 @@ pub struct LocalParams {
     /// Which on-disk representation this directory uses. Defaults to
     /// [`LocalEngine::Files`] — the format every existing deployment already
     /// has on disk — so upgrading this crate never silently reinterprets a
-    /// directory nobody asked to migrate. See [`crate::local`]'s module doc
+    /// directory nobody asked to migrate. See `crate::local`'s module doc
     /// for what `Redb` gives up the file format for.
     #[serde(default)]
     pub engine: LocalEngine,
@@ -120,7 +120,7 @@ pub struct LocalParams {
 #[allow(deprecated)] // the `#[default]` variant below is itself deprecated
 pub enum LocalEngine {
     /// One real file per key plus its CAS sidecars (`<key>.s3dbrev`,
-    /// `<key>.s3dblock`) — see [`crate::local::files`]. The long-standing
+    /// `<key>.s3dblock`) — see [`crate::FilesBackend`]. The long-standing
     /// default; every directory that predates this field is one of these.
     /// Still the default for that reason (a config that omits `engine` must
     /// keep meaning "this existing Files-format directory," never silently

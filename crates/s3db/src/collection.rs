@@ -216,7 +216,7 @@ impl Collection {
     /// This collection's object key for `name`.
     ///
     /// Fallible because `name` is caller-controlled and gets interpolated
-    /// straight into the key: see [`crate::naming::validate_segment`] for
+    /// straight into the key: see `crate::naming::validate_segment` for
     /// what a name carrying a `/` (or a leading `.`) would otherwise do to
     /// the namespace it lands in.
     pub fn key(&self, name: &str) -> Result<String> {
@@ -397,7 +397,7 @@ impl Collection {
     /// When `name` was first created via [`Self::put_versioned`], if known
     /// -- `None` if it was never recorded (written only via plain
     /// [`Self::put`], created before this tracking existed, or a lost race
-    /// on [`Self::record_created_at`]).
+    /// on `Self::record_created_at`).
     pub async fn created_at(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<Option<u64>> {
         let (record, etag) = get_json::<CreatedAt>(backend, &self.created_at_key(name)?, cipher).await?;
         Ok(etag.map(|_| record.created_at_ms))
@@ -449,7 +449,7 @@ impl Collection {
 
     /// When the `etag` version of `name` was archived, if that's known --
     /// `None` if no companion timestamp was ever written (a lost race on
-    /// [`Self::archive_history_timestamp`]) or the version itself doesn't
+    /// `Self::archive_history_timestamp`) or the version itself doesn't
     /// exist. [`crate::snapshot::ReadSnapshot`] uses this to find the
     /// version that was live as of a given moment.
     pub async fn version_timestamp(

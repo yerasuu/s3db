@@ -215,7 +215,7 @@ impl Table {
     /// memtable — crash recovery, so a process that died between writes and
     /// its last flush comes back up with exactly the state it acked before
     /// dying. Also heals a leftover rotated WAL from a flush that was
-    /// interrupted mid-checkpoint (see [`super::wal`]'s module doc) before
+    /// interrupted mid-checkpoint (see `super::wal`'s module doc) before
     /// replaying, so that gets recovered too, not just plain writes.
     ///
     /// Fails if another handle, in this process or another, has the same
@@ -404,7 +404,7 @@ impl Table {
     }
 
     /// [`Self::put`] for a table with a declared [`TableConfig::schema`] --
-    /// `row` must match it exactly ([`Schema::validate`]), checked here so
+    /// `row` must match it exactly (`Schema::validate`), checked here so
     /// a mismatch fails immediately with a clear error instead of only
     /// surfacing later at [`Self::flush`] time when the whole block it
     /// landed in fails to columnarize.
@@ -519,7 +519,7 @@ impl Table {
     /// every predicate, exactly as if they'd been applied as a plain
     /// in-memory filter afterward. The difference is I/O, not correctness:
     /// a block whose [`super::ColumnStats`] prove no row in it could
-    /// possibly match ([`query::Predicate::cannot_match`]) is skipped before ever
+    /// possibly match (`query::Predicate::cannot_match`) is skipped before ever
     /// being fetched, on top of the key-range skip [`Self::scan`] already
     /// does -- unless its keys overlap rows already read from an older
     /// SSTable, which it may replace or delete. A predicate that can't be
@@ -657,7 +657,7 @@ impl Table {
     /// field's doc). Within that, the drain and the WAL rotation happen
     /// under `state`'s lock, but the SSTable build and the two network calls
     /// (`put_cas`, then the manifest's) run *after* releasing it:
-    /// rotation (see [`super::wal`]'s module doc) hands the WAL's current
+    /// rotation (see `super::wal`'s module doc) hands the WAL's current
     /// file off to a `.rotating` sibling and puts a fresh, empty one in its
     /// place before the lock is released, so [`Self::put`]/[`Self::delete`]
     /// calls landing during this flush's I/O go to that fresh WAL and the

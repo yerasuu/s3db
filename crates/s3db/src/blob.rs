@@ -127,7 +127,7 @@ impl Blob {
     }
 
     /// Overrides [`DEFAULT_PART_BYTES`]. Capped at [`MAX_OBJECT_BYTES`] when
-    /// read back (see [`Self::effective_part_bytes`]) so a mis-set value
+    /// read back (see `Self::effective_part_bytes`) so a mis-set value
     /// can't produce parts this crate's own limits would reject on write.
     pub const fn with_part_bytes(mut self, bytes: usize) -> Self {
         self.part_bytes = bytes;

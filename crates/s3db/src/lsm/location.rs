@@ -48,7 +48,7 @@ impl TableLocation {
 }
 
 /// A name -> `Arc<dyn Backend>` lookup, built once at startup and shared by
-/// every [`Table`]/[`super::SecondaryLsmIndex`] this process opens. Not a
+/// every [`super::Table`]/[`super::SecondaryLsmIndex`] this process opens. Not a
 /// [`Backend`] itself and not meant to be one -- it never sees a request,
 /// it only decides which already-constructed backend a [`TableLocation`]
 /// means.
@@ -80,7 +80,7 @@ impl BackendRegistry {
     /// Builds the [`TableConfig`] a [`super::Table::open`]/[`super::SecondaryLsmIndex::open`]
     /// call needs, by resolving `location`'s backend and plugging in
     /// `location.root` -- the one place that actually turns "which backend
-    /// and root" into something [`Table`] can open, so a caller never has
+    /// and root" into something [`super::Table`] can open, so a caller never has
     /// to know [`TableConfig`]'s other fields just to route a table.
     pub fn table_config(&self, location: &TableLocation, cipher: Cipher, wal_path: PathBuf) -> Result<TableConfig> {
         let backend = self.resolve(location)?;

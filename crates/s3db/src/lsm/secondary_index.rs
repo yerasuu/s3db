@@ -160,7 +160,7 @@ impl SecondaryLsmIndex {
     /// separator appended: comparing a bound *without* a suffix directly
     /// against a composite key *with* one is always correct on its own --
     /// extending a string can never make it sort before the string it
-    /// extends -- the same proof [`crate::index::SecondaryIndex::segment_prefix`]
+    /// extends -- the same proof `crate::index::SecondaryIndex::segment_prefix`
     /// already relies on, just against `0x00 || primary` as the suffix
     /// instead of `.json`.
     pub async fn scan(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Result<Vec<(LsmKey, LsmKey)>> {

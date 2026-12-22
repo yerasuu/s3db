@@ -81,7 +81,7 @@ pub enum CacheBacking {
     /// cache is sized past a few thousand entries, where a file per object
     /// (and removing them all at the end) stops being free. No CAS/version
     /// logic -- a cache has nothing to compare-and-swap against, unlike
-    /// [`crate::local::redb_backend::RedbBackend`].
+    /// [`crate::RedbBackend`].
     Redb { dir: PathBuf },
 }
 
@@ -100,7 +100,7 @@ pub struct CacheConfig {
     /// How long after it was read an object may still be served, and so how
     /// long a write made by another process can go unnoticed (see this
     /// module's doc). Zero never serves a cached object.
-    /// Milliseconds in a config file — see [`crate::serde_duration`].
+    /// Milliseconds in a config file — see `crate::serde_duration`.
     #[serde(with = "crate::serde_duration")]
     pub ttl: Duration,
     pub backing: CacheBacking,

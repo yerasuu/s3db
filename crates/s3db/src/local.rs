@@ -58,7 +58,7 @@ fn next_version(previous: u64) -> Result<u64> {
 
 /// Picks [`LocalParams::engine`]'s implementation and forwards every
 /// [`Backend`] call to it. A thin dispatcher, not a third implementation —
-/// all the real logic lives in [`files`]/[`redb_backend`].
+/// all the real logic lives in `files`/`redb_backend`.
 #[derive(Debug)]
 pub enum LocalBackend {
     Files(FilesBackend),

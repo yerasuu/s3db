@@ -178,7 +178,7 @@ struct TypedBlock {
 }
 
 /// Per-column min/max over the *live* (non-tombstoned) rows in one block —
-/// `None` for both a column [`Value::is_orderable`] says has no meaningful
+/// `None` for both a column `Value::is_orderable` says has no meaningful
 /// order (`Bytes`/`Array`/`Json`), or for a block whose every row happens
 /// to be a tombstone. A future range-scan/query layer (phases 5, 8) uses
 /// this to skip a whole block without decoding it: if a predicate's bound

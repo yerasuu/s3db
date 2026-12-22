@@ -17,13 +17,13 @@
 //! also gets that address accepted, or any IP address for a wildcard bind;
 //! names stay refused, since a name is what rebinding needs.
 //!
-//! Collections are discovered, not registered: [`discover_collections`]
+//! Collections are discovered, not registered: `discover_collections`
 //! walks every key once and takes the top-level path segment as a
 //! collection name, skipping anything starting with `.` (this crate's own
 //! bookkeeping — `.conf`, and every collection's own `.history`/`.deleted`/
 //! `.created`, which live one level deeper and never surface here anyway).
 //! A collection name arriving from a URL is still run through the same
-//! [`crate::naming::validate_path`] every entity name gets, since nothing
+//! `crate::naming::validate_path` every entity name gets, since nothing
 //! about coming from discovery instead of the network makes that check
 //! unnecessary to repeat at this edge.
 

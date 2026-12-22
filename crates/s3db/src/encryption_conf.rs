@@ -19,7 +19,7 @@
 //!    a new one. No error, no warning: a one-request, unauthenticated way to
 //!    render a bucket's entire contents unreadable.
 //!
-//! [`authenticator`]/[`verify`] close (1); [`ensure_safe_to_initialize`]
+//! `authenticator`/`verify` close (1); `ensure_safe_to_initialize`
 //! closes (2).
 //!
 //! ## What is still not covered

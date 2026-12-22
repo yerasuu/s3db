@@ -22,7 +22,7 @@
 //!
 //! A block's plaintext payload is either `rmp_serde`-encoded `Vec<(LsmKey,
 //! MemValue)>` (row-oriented, for a schema-less table) or a
-//! [`super::typed_block`] columnar body (for a table with a declared
+//! `super::typed_block` columnar body (for a table with a declared
 //! [`super::value::Schema`], `docs/s3db-fulldb-roadmap.md` phase 4) — every
 //! function here that reads or writes a block takes `schema: Option<&Schema>`
 //! and picks the matching format; a [`super::Table`]'s schema is fixed for
@@ -34,7 +34,7 @@
 //! the one block it needs in a second — never the whole object.
 //!
 //! [`build`] is the only way to produce one of these (always from a full,
-//! already-sorted memtable drain); [`read_all`]/[`open_footer`] are the two
+//! already-sorted memtable drain); `read_all`/`open_footer` are the two
 //! read primitives everything above this module composes: a full linear
 //! scan (used by the phase-3 compactor to merge whole tables) or a
 //! footer-only open (for the bloom+block-index-driven partial reads phase 2
@@ -141,7 +141,7 @@ pub struct SSTableMeta {
 
 /// Serializes `rows` (must be non-empty and already sorted — exactly what
 /// [`super::Memtable::drain_sorted`] gives) into one SSTable object, sealing
-/// every `rows_per_block` entries, or fewer if they reach [`MAX_BLOCK_BYTES`]
+/// every `rows_per_block` entries, or fewer if they reach `MAX_BLOCK_BYTES`
 /// before, into their own encrypted block under
 /// `sstable_key` (the S3 key this object is about to be written to — bound
 /// into every unit's AAD, so it must be decided before calling this, not
@@ -150,7 +150,7 @@ pub struct SSTableMeta {
 /// `None` keeps the row-oriented format phases 1-3 already use. Returns an
 /// error for a `rows_per_block` of zero, and in the `Some` case when a row's
 /// bytes don't decode as `Vec<Value>` matching `schema` (see
-/// [`typed_block::encode`]) -- `panic`s instead for the invariants a caller
+/// `typed_block::encode`) -- `panic`s instead for the invariants a caller
 /// controls directly (a non-empty, already-sorted memtable drain).
 pub fn build(
     cipher: &Cipher,

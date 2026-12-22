@@ -16,7 +16,7 @@
 //!
 //! An SSTable is uploaded only *after* loading the manifest that is going to
 //! list it, and gets listed by a CAS against that same version or not at all
-//! ([`replace`] never reloads and retries). So once the manifest has changed,
+//! (`replace` never reloads and retries). So once the manifest has changed,
 //! no object uploaded before the change and missing from it can ever become
 //! live -- which is what lets [`super::compactor`] delete such orphans without
 //! knowing whether whoever uploaded them is still running.
@@ -29,7 +29,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// One flushed SSTable's entry in the manifest -- everything
-/// [`super::sstable::open_footer_bytes`]/[`super::sstable::decode_block`]
+/// `super::sstable::open_footer_bytes`/`super::sstable::decode_block`
 /// need to fetch and open it without a preliminary round trip just to learn
 /// sizes. `level` is recorded from phase 1 on (the roadmap's own manifest
 /// shape includes it), but every SSTable this crate produces is `0`:

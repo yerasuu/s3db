@@ -109,7 +109,7 @@ impl std::fmt::Debug for Cipher {
 
 impl Cipher {
     /// Derives the encryption key from a passphrase + salt, sealing with the
-    /// default algorithm -- see [`crate::kdf`] for the derivation itself and
+    /// default algorithm -- see `crate::kdf` for the derivation itself and
     /// its fixed parameters, [`CipherAlgorithm`] for what "default" means.
     pub fn derive(passphrase: &str, salt: &[u8; crate::kdf::SALT_LEN]) -> Result<Self> {
         Self::derive_with(passphrase, salt, CipherAlgorithm::default())
@@ -156,7 +156,7 @@ impl Cipher {
 
     /// A fresh random key for [`Self::from_key`], wiped on drop.
     /// The key material a pre-[`crate::KDF_VERSION`]-`1` bucket derived
-    /// straight from its passphrase — see [`crate::kdf::derive_legacy_v0`].
+    /// straight from its passphrase — see `crate::kdf::derive_legacy_v0`.
     /// Raw bytes rather than a built [`Cipher`] because its one caller
     /// (`s3db::bootstrap`'s migration) needs to *wrap* the key, not only
     /// seal with it.
@@ -235,12 +235,12 @@ impl Cipher {
     }
 
     /// How many nonces this key has handed out in this process so far,
-    /// counted against [`AES_GCM_NONCE_BUDGET`] -- `0` under
+    /// counted against `AES_GCM_NONCE_BUDGET` -- `0` under
     /// [`EncryptionMode::Disabled`] or any algorithm but
     /// [`CipherAlgorithm::Aes256Gcm`], since nothing else is tracked at all.
     ///
     /// The budget lives in memory only and resets to zero on every process
-    /// restart (see [`AES_GCM_NONCE_BUDGET`]'s doc) -- this crate has
+    /// restart (see `AES_GCM_NONCE_BUDGET`'s doc) -- this crate has
     /// nowhere durable of its own to keep it. A caller sealing under
     /// AES-256-GCM at a rate and restart frequency where that distinction
     /// matters can read this before shutting down and hand it back to
@@ -344,7 +344,7 @@ impl Cipher {
     /// whole byte is bound into the AEAD associated data, so neither half
     /// can be tampered with independently of the ciphertext.
     ///
-    /// Fallible only because of [`Self::issue_nonce`]'s budget (and a
+    /// Fallible only because of `Self::issue_nonce`'s budget (and a
     /// system RNG that won't produce bytes): the encryption itself cannot
     /// fail at any size this format allows.
     pub fn seal(&self, aad: &str, plaintext: &[u8], compression: CompressionStrategy) -> Result<Vec<u8>> {
@@ -380,14 +380,14 @@ impl Cipher {
     }
 
     /// Streaming counterpart of [`Self::seal`] for objects too big to want
-    /// fully buffered -- see [`crate::stream`] for the on-disk format and
+    /// fully buffered -- see `crate::stream` for the on-disk format and
     /// every failure mode it detects. A thin forward, the real logic lives
     /// there, not here.
     pub async fn seal_stream(&self, aad: &str, plaintext_path: &Path, sealed_path: &Path) -> Result<()> {
         stream::seal_stream(self, aad, plaintext_path, sealed_path).await
     }
 
-    /// Reverses [`Self::seal_stream`] -- see [`crate::stream::open_stream`].
+    /// Reverses [`Self::seal_stream`] -- see `crate::stream::open_stream`.
     /// Unless it returns `Ok`, `plaintext_path` is deleted rather than left
     /// holding part of the plaintext.
     pub async fn open_stream(&self, aad: &str, sealed_path: &Path, plaintext_path: &Path) -> Result<()> {
@@ -460,7 +460,7 @@ impl Cipher {
     /// caller handling objects of unknown provenance (any object under a
     /// prefix, not just ones it wrote itself) pick the matching
     /// `open`/`open_stream` without needing out-of-band knowledge of which
-    /// format a given key used. See [`stream::is_stream_sealed`].
+    /// format a given key used. See `stream::is_stream_sealed`.
     pub fn is_stream_sealed(prefix: &[u8]) -> bool {
         stream::is_stream_sealed(prefix)
     }

@@ -23,7 +23,7 @@
 //! from a crash partway through — durable record, sweep, rollback. On a
 //! backend with a native transaction (see [`crate::atomic::AtomicBackend`],
 //! today only [`crate::local::RedbBackend`]), none of that machinery is
-//! needed at all: [`as_atomic`] detects the capability and [`run`]/
+//! needed at all: `as_atomic` detects the capability and [`run`]/
 //! [`run_with_publisher`] commit the whole batch as one real transaction
 //! instead, skipping the durable record, the crash-recovery sweep, and the
 //! whole `.conf/txn/` bookkeeping trail. `TxnOp` itself stays create-only

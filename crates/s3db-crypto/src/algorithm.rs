@@ -23,7 +23,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 pub(crate) const NONCE_FIELD_LEN: usize = 24;
 
 /// The AEAD used to seal an object. Every variant takes the same 32-byte
-/// key from [`crate::kdf`], so the algorithm is a per-object property, not a
+/// key from `crate::kdf`, so the algorithm is a per-object property, not a
 /// property of the passphrase or the bucket — one bucket can hold objects
 /// sealed by different algorithms at once, which is what lets the default be
 /// rotated without re-sealing everything up front.
