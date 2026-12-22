@@ -102,3 +102,38 @@ async fn a_put_cancelled_halfway_does_not_corrupt_the_log_for_later_ones() {
     assert_eq!(table.get(b"a").await.unwrap(), Some(b"1".to_vec()));
     assert_eq!(table.get(b"b").await.unwrap(), Some(b"2".to_vec()));
 }
+
+/// The body of `a_put_the_disk_has_no_room_for_is_not_acknowledged`, which
+/// runs it in a process of its own with a file size limit.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "only meaningful under the file size limit its parent test sets"]
+async fn put_past_the_file_size_limit() {
+    let dir = PathBuf::from(std::env::var_os("S3DB_LSM_LIMITED_DIR").unwrap());
+    let table = open(&dir).await;
+    table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
+    let too_big = table.put(b"big".to_vec(), vec![7u8; 256 * 1024]).await;
+    assert!(too_big.is_err(), "acknowledged a row the file has no room for");
+    table.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_put_the_disk_has_no_room_for_is_not_acknowledged() {
+    let dir = tempfile::tempdir().unwrap();
+    // The limit makes the kernel cut the write short, like a full disk does.
+    // SIGXFSZ has to be ignored for that to be an error and not a kill.
+    let child = std::process::Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 64; exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "put_past_the_file_size_limit", "--ignored"])
+        .env("S3DB_LSM_LIMITED_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+
+    let table = open(dir.path()).await;
+    assert_eq!(table.get(b"a").await.unwrap(), Some(b"1".to_vec()));
+    assert_eq!(table.get(b"b").await.unwrap(), Some(b"2".to_vec()));
+    assert_eq!(table.get(b"big").await.unwrap(), None);
+}

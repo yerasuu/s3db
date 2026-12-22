@@ -253,6 +253,13 @@ impl Wal {
             .write_all(&frame)
             .await
             .with_context(|| format!("appending to WAL {}", self.path.display()))?;
+        // `write_all` returns once the bytes are handed to the blocking pool,
+        // and `sync_all` keeps that write's error for the *next* write --
+        // without this flush, a full disk would acknowledge a lost row.
+        self.file
+            .flush()
+            .await
+            .with_context(|| format!("appending to WAL {}", self.path.display()))?;
         // Durability before this call returns is the entire point of a
         // WAL -- an ack that hasn't hit disk yet isn't a real ack.
         self.file
