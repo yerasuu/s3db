@@ -64,6 +64,16 @@ fn stream_magic(sealer: Sealer) -> [u8; STREAM_MAGIC_LEN] {
 /// pack's actual size.
 const STREAM_CHUNK_LEN: usize = 4 * 1024 * 1024;
 
+/// The longest a header and first chunk get, whatever sealed them: magic,
+/// total length, then the chunk's own length, nonce, ciphertext and tag. See
+/// [`crate::Cipher::STREAM_START_LEN`].
+pub(crate) const STREAM_START_LEN: usize = STREAM_MAGIC_LEN
+    + 8
+    + 4
+    + NONCE_LEN
+    + STREAM_CHUNK_LEN
+    + Sealer::Algorithm(CipherAlgorithm::XChaCha20Poly1305).tag_len();
+
 /// How many chunks a [`seal_stream`]/[`open_stream`] stream of `total_len`
 /// plaintext bytes is framed into. A zero-byte file is still exactly one
 /// (empty) chunk, never zero — `open_stream` always expects at least one

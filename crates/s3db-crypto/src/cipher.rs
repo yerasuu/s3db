@@ -442,6 +442,11 @@ impl Cipher {
         stream::open_stream_verified(self, aad, sealed, plaintext).await
     }
 
+    /// How many bytes from the start of a [`Self::seal_stream`] object are
+    /// always enough for [`Self::opens_stream_start`]. An object shorter than
+    /// this has to be passed whole.
+    pub const STREAM_START_LEN: usize = stream::STREAM_START_LEN;
+
     /// Whether this cipher holds the key that sealed a [`Self::seal_stream`]
     /// object, judged by its first chunk alone. `sealed` is the object or a
     /// prefix of it that includes that chunk whole. Says nothing about the

@@ -4,10 +4,13 @@
 //! is reported as a conflict.
 
 use s3db::bootstrap::{change_passphrase, get_or_create_cipher, open_cipher};
-use s3db::key_rotation::{EncryptionConfig, KeyRing, forget_key, get_or_create_keyring, rotate, scan_key_usage};
+use s3db::key_rotation::{
+    EncryptionConfig, KeyRing, KeyUsageReport, forget_key, get_or_create_keyring, rotate, scan_key_usage,
+};
 use s3db::{Backend, Cas, DeleteOutcome, LocalBackend, LocalEngine, LocalParams};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 const CONFIG_KEY: &str = ".conf/encryption.json";
@@ -252,4 +255,100 @@ async fn scan_key_usage_counts_stream_sealed_objects() {
     let report = scan_key_usage(&backend, &ring, &k1, "packs/").await.unwrap();
     assert_eq!(report.checked, 3);
     assert_eq!(report.still_encrypted_under_this_key, 2);
+}
+
+/// Adds up what is read, per key; `get_range` fails when `ranges_fail`.
+#[derive(Debug)]
+struct Counting {
+    inner: LocalBackend,
+    read: Mutex<HashMap<String, usize>>,
+    ranges_fail: bool,
+}
+
+impl Counting {
+    fn new(root: &Path) -> Counting {
+        Counting {
+            inner: backend(root),
+            read: Mutex::default(),
+            ranges_fail: false,
+        }
+    }
+
+    fn add(&self, key: &str, bytes: usize) {
+        *self.read.lock().unwrap().entry(key.to_string()).or_default() += bytes;
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for Counting {
+    async fn get(&self, key: &str) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+        let (body, etag) = self.inner.get(key).await?;
+        self.add(key, body.len());
+        Ok((body, etag))
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> anyhow::Result<Cas> {
+        self.inner.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
+        self.inner.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
+        self.inner.delete_many(keys).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(!self.ranges_fail, "no ranges today");
+        let body = self.inner.get_range(key, offset, len).await?;
+        self.add(key, body.len());
+        Ok(body)
+    }
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &Path) -> anyhow::Result<()> {
+        self.inner.put_stream(key, source).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, key: &str, dest: &Path) -> anyhow::Result<()> {
+        self.inner.get_stream(key, dest).await
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[tokio::test]
+async fn scan_key_usage_reads_only_the_start_of_a_large_stream() {
+    const CHUNK: usize = 4 * 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let mut backend = Counting::new(dir.path());
+    let mut ring = get_or_create_keyring(&backend, "p1", &HashMap::new()).await.unwrap();
+    let k1 = ring.active_key_id().to_string();
+
+    put_stream_sealed(&backend, ring.active(), "data/old-stream", &vec![7; 3 * CHUNK]).await;
+    put_stream_sealed(&backend, ring.active(), "data/one-chunk", &vec![7; CHUNK]).await;
+    // As large as a stream, but only readable whole.
+    let old = ring
+        .active()
+        .seal("data/old-object", &vec![7; 2 * CHUNK], s3db::CompressionStrategy::None)
+        .unwrap();
+    let object_len = old.len();
+    assert_eq!(backend.put_cas("data/old-object", old, None).await.unwrap(), Cas::Ok);
+    rotate(&backend, &mut ring, "p2").await.unwrap();
+    put_stream_sealed(&backend, ring.active(), "data/new-stream", &vec![7; 3 * CHUNK]).await;
+
+    let expected = KeyUsageReport {
+        checked: 4,
+        still_encrypted_under_this_key: 3,
+    };
+    assert_eq!(scan_key_usage(&backend, &ring, &k1, "data/").await.unwrap(), expected);
+    let read = std::mem::take(&mut *backend.read.lock().unwrap());
+    for key in ["data/old-stream", "data/new-stream", "data/one-chunk"] {
+        assert!(read[key] < CHUNK + 1024, "{key}: {} bytes", read[key]);
+    }
+    assert!(read["data/old-object"] < object_len + 1024);
+
+    // A range that can't be read never turns into "not under this key".
+    backend.ranges_fail = true;
+    assert_eq!(scan_key_usage(&backend, &ring, &k1, "data/").await.unwrap(), expected);
 }

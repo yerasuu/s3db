@@ -71,6 +71,8 @@ const VERIFIER_AAD: &str = ".conf/encryption.json#verifier";
 /// as a verifier or an authentication tag.
 const WRAP_AAD: &str = ".conf/encryption.json#wrapped-key";
 const MAX_BOOTSTRAP_RETRIES: u32 = 5;
+/// What [`Cipher::is_stream_sealed`] needs to see of an object.
+const STREAM_PROBE_LEN: u64 = 8;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -543,8 +545,10 @@ pub struct KeyUsageReport {
 /// marker of which key sealed a given object (AEAD ciphertext carries no
 /// such signal by design), so the only way to know is to try opening each
 /// one -- one extra `get` per object, on top of whatever this backend's
-/// own listing costs. Meant for an occasional, deliberate check before a
-/// `forget_key` call, not a hot path.
+/// own listing costs. Only a large stream is spared the full download: its
+/// first chunk (4 MiB) is enough, at the cost of a small extra range request
+/// for every object longer than that. Meant for an occasional, deliberate
+/// check before a `forget_key` call, not a hot path.
 pub async fn scan_key_usage(
     backend: &dyn Backend,
     ring: &KeyRing,
@@ -559,7 +563,16 @@ pub async fn scan_key_usage(
         .with_context(|| format!("{key_id} isn't a retired key this KeyRing knows about"))?;
 
     let mut report = KeyUsageReport::default();
-    for (key, _size) in backend.list_prefix(prefix).await? {
+    for (key, size) in backend.list_prefix(prefix).await? {
+        if size > Cipher::STREAM_START_LEN as u64
+            && let Some(start) = stream_start(backend, &key).await
+        {
+            report.checked += 1;
+            if cipher.opens_stream_start(&key, &start).await {
+                report.still_encrypted_under_this_key += 1;
+            }
+            continue;
+        }
         let (sealed, etag) = backend.get(&key).await?;
         if etag.is_none() {
             continue; // vanished between listing and reading
@@ -575,6 +588,22 @@ pub async fn scan_key_usage(
         }
     }
     Ok(report)
+}
+
+/// The start of the stream stored at `key`, enough to tell which key sealed
+/// it. `None` when it isn't a stream, and also when it couldn't be read: the
+/// object may have shrunk or vanished since it was listed, which `get_range`
+/// reports like any other failure, so the caller's `get` has to settle it.
+async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec<u8>> {
+    // Asked first because the rest of a large object that isn't a stream has
+    // to be downloaded anyway, and this start of it would be read twice.
+    let magic = backend.get_range(key, 0, STREAM_PROBE_LEN).await.ok()?;
+    if !Cipher::is_stream_sealed(&magic) {
+        return None;
+    }
+    let start = backend.get_range(key, 0, Cipher::STREAM_START_LEN as u64).await.ok()?;
+    // Again, because it may have been overwritten between the two reads.
+    Cipher::is_stream_sealed(&start).then_some(start)
 }
 
 /// Removes a retired key from `EncryptionConfig` for good -- call only once
