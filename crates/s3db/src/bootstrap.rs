@@ -210,9 +210,12 @@ pub async fn open_cipher_with_algorithm(
 /// everything that should stop being readable under the old one), see
 /// [`crate::key_rotation`].
 ///
-/// Fails without writing anything if `current_passphrase` is wrong, or if
-/// the stored config doesn't authenticate against it.
+/// Fails without writing anything if `current_passphrase` is wrong, if the
+/// stored config doesn't authenticate against it, or if `new_passphrase` is
+/// empty. An empty `current_passphrase` is accepted, because it is the only
+/// way off one for a bucket created before they were refused.
 pub async fn change_passphrase(backend: &dyn Backend, current_passphrase: &str, new_passphrase: &str) -> Result<()> {
+    ensure_passphrase_not_empty(new_passphrase)?;
     for _ in 0..MAX_BOOTSTRAP_RETRIES {
         let (meta, etag) = get_json_plain::<EncryptionMeta>(backend, ENCRYPTION_META_KEY).await?;
         let etag = etag.context("change_passphrase called before this bucket's encryption was bootstrapped")?;

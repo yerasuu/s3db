@@ -1,7 +1,7 @@
 //! An empty passphrase protects nothing, so no new key may be created under
 //! one. Buckets that already were still have to open.
 
-use s3db::bootstrap::{get_or_create_cipher, get_or_create_cipher_for, open_cipher};
+use s3db::bootstrap::{change_passphrase, get_or_create_cipher, get_or_create_cipher_for, open_cipher};
 use s3db::key_rotation::{get_or_create_keyring, rotate};
 use s3db::{Backend, Cas, EncryptionMode, LocalBackend, LocalEngine, LocalParams};
 use std::collections::HashMap;
@@ -108,6 +108,31 @@ async fn an_existing_keyring_with_an_empty_passphrase_opens_and_can_rotate_away_
     rotate(&backend, &mut ring, "p2").await.unwrap();
     let ring = get_or_create_keyring(&backend, "p2", &retired).await.unwrap();
     assert_eq!(ring.open("k", &KEYRING_SEALED).unwrap(), b"old data");
+}
+
+#[tokio::test]
+async fn changing_to_an_empty_passphrase_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = backend(dir.path());
+    get_or_create_cipher(&backend, "p1").await.unwrap();
+    let before = backend.get(CONFIG_KEY).await.unwrap();
+
+    let err = change_passphrase(&backend, "p1", "").await.unwrap_err();
+    assert!(format!("{err:#}").contains("empty passphrase"), "{err:#}");
+    assert_eq!(backend.get(CONFIG_KEY).await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn an_existing_bucket_can_change_away_from_an_empty_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = backend(dir.path());
+    store_config(&backend, SINGLE_KEY_CONFIG).await;
+
+    change_passphrase(&backend, "", "p2").await.unwrap();
+
+    let cipher = open_cipher(&backend, "p2").await.unwrap();
+    assert_eq!(cipher.open("k", &SINGLE_KEY_SEALED).unwrap(), b"old data");
+    assert!(open_cipher(&backend, "").await.is_err());
 }
 
 /// With encryption off there is no key for the passphrase to protect.

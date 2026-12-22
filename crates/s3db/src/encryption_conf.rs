@@ -106,14 +106,14 @@ pub(crate) async fn ensure_safe_to_initialize(
     Ok(())
 }
 
-/// Refuses to protect a new key with an empty passphrase: the salt sits next to
-/// the wrapped key in the clear, so anyone who can read the bucket could unwrap
-/// it. Only for keys being created -- opening has to keep accepting `""`, or
+/// Refuses to wrap a key under an empty passphrase: the salt sits next to the
+/// wrapped key in the clear, so anyone who can read the bucket could unwrap it.
+/// Only for wrapping keys being created -- opening has to keep accepting `""`, or
 /// buckets created before this check would be locked out.
 pub(crate) fn ensure_passphrase_not_empty(passphrase: &str) -> Result<()> {
     if passphrase.is_empty() {
         bail!(
-            "refusing to create an encryption key under an empty passphrase: anyone able to read the \
+            "refusing to protect an encryption key with an empty passphrase: anyone able to read the \
              bucket could derive it (set `passphrase` in the config)"
         );
     }
