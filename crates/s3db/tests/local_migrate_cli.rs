@@ -114,3 +114,29 @@ async fn an_empty_bucket_has_nothing_to_migrate() {
     assert!(out.stdout.contains("nothing to migrate"), "{}", out.stdout);
     assert!(!dir.path().join("s3db.redb").exists());
 }
+
+/// A `files` directory can hold things that were never keys: the temporary
+/// file of a write that crashed, or an `s3db.redb` opened there once.
+#[tokio::test]
+async fn migrate_loads_only_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = files_backend(dir.path());
+    files.put_cas("nested/a", b"one".to_vec(), None).await.unwrap();
+    std::fs::write(dir.path().join(".s3db-tmp-Ab12Cd"), b"half a write").unwrap();
+    std::fs::write(dir.path().join("nested/.s3db-tmp-Ef34Gh"), b"another").unwrap();
+    std::fs::write(dir.path().join("s3db.redb"), b"").unwrap();
+
+    let dry = run(dir.path(), &["--dry-run"]);
+    assert!(dry.stdout.contains("would migrate 1 key(s)"), "{}", dry.stdout);
+    let out = run(dir.path(), &[]);
+    assert!(out.success, "{}", out.stdout);
+
+    let keys: Vec<String> = redb_backend(dir.path())
+        .list_prefix("")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(keys, ["nested/a"]);
+}

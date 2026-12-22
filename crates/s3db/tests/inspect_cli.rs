@@ -189,3 +189,84 @@ async fn an_unknown_command_explains_itself() {
     assert!(!out.success);
     assert!(out.stderr.contains("usage:"), "{}", out.stderr);
 }
+
+/// Objects that are not one sealed blob are healthy too: an SSTable seals each
+/// block on its own, a large object is sealed in chunks, and a `files`
+/// directory holds leftovers and possibly a `redb` database next to its keys.
+#[tokio::test]
+async fn verify_passes_a_bucket_with_tables_large_objects_and_leftovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = dir.path().join("bucket");
+    seeded(&bucket).await;
+    let sstable = flushed_table(&bucket, &dir.path().join("t.wal")).await;
+
+    let files = backend(&bucket);
+    let cipher = s3db::bootstrap::open_cipher(&files, PASSPHRASE).await.unwrap();
+    let plain = dir.path().join("plain");
+    let sealed = dir.path().join("sealed");
+    std::fs::write(&plain, vec![7u8; 4096]).unwrap();
+    cipher.seal_stream("packs/one", &plain, &sealed).await.unwrap();
+    files
+        .put_cas("packs/one", std::fs::read(&sealed).unwrap(), None)
+        .await
+        .unwrap();
+    std::fs::write(bucket.join("widgets/.s3db-tmp-Ab12Cd"), b"half a write").unwrap();
+    std::fs::write(bucket.join("s3db.redb"), b"not a sealed object").unwrap();
+
+    let clean = run(&bucket, Some(PASSPHRASE), &["verify", ""]);
+    assert!(clean.success, "{}{}", clean.stdout, clean.stderr);
+    assert!(clean.stdout.contains("0 failed"), "{}", clean.stdout);
+    assert!(clean.stdout.contains("SKIP packs/one"), "{}", clean.stdout);
+
+    // Still a check, not a pass for anything named like a table: one flipped
+    // byte in any block, or a lost tail, has to be reported.
+    let healthy = std::fs::read(bucket.join(&sstable)).unwrap();
+    let mut flipped = healthy.clone();
+    flipped[healthy.len() / 2] ^= 1;
+    let truncated = healthy[..healthy.len() - 9].to_vec();
+    for damaged in [flipped, truncated] {
+        std::fs::write(bucket.join(&sstable), damaged).unwrap();
+        let out = run(&bucket, Some(PASSPHRASE), &["verify", ""]);
+        assert!(!out.success, "{}", out.stdout);
+        assert!(out.stdout.contains(&format!("FAIL {sstable}")), "{}", out.stdout);
+        assert!(out.stdout.contains("1 failed"), "{}", out.stdout);
+    }
+}
+
+/// Writes one SSTable of several blocks into the bucket and returns its key.
+async fn flushed_table(bucket: &std::path::Path, wal: &std::path::Path) -> String {
+    let store: std::sync::Arc<dyn Backend> = std::sync::Arc::new(backend(bucket));
+    let cipher = s3db::bootstrap::open_cipher(store.as_ref(), PASSPHRASE).await.unwrap();
+    let config = s3db::TableConfig::new(store, cipher, "events", wal.to_path_buf()).with_rows_per_block(2);
+    let table = s3db::Table::open(config).await.unwrap();
+    for n in 0..7u8 {
+        table.put(vec![n], vec![n; 32]).await.unwrap();
+    }
+    table.flush().await.unwrap().unwrap().key
+}
+
+/// Only the config itself is stored in the clear: an entry whose name merely
+/// ends the same way is sealed like any other.
+#[tokio::test]
+async fn an_entry_named_like_the_config_is_decrypted_and_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    let files = backend(dir.path());
+    let cipher = s3db::bootstrap::open_cipher(&files, PASSPHRASE).await.unwrap();
+    WIDGETS
+        .put(&files, &cipher, "my-encryption", &Widget { count: 9 }, None)
+        .await
+        .unwrap();
+
+    let get = run(dir.path(), Some(PASSPHRASE), &["get", "widgets/my-encryption.json"]);
+    assert!(get.stdout.contains("\"count\": 9"), "{}", get.stdout);
+
+    std::fs::write(dir.path().join("widgets/my-encryption.json"), b"garbage").unwrap();
+    let verify = run(dir.path(), Some(PASSPHRASE), &["verify", ""]);
+    assert!(!verify.success, "{}", verify.stdout);
+    assert!(
+        verify.stdout.contains("FAIL widgets/my-encryption.json"),
+        "{}",
+        verify.stdout
+    );
+}

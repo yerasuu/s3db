@@ -10,7 +10,8 @@
 //! bucket.
 //!
 //! Reads every real key with [`FilesBackend`] (its own `list_prefix`
-//! already skips the CAS sidecars), hands them all to
+//! already skips the CAS sidecars), leaves out what it lists that was never a
+//! key (temporary files, a database file), hands the rest to
 //! [`RedbBackend::bulk_load_with_etags`] for a single write transaction --
 //! either every key lands, or none do -- then reads every key back out of
 //! that fresh `redb` file and compares it byte-for-byte, etag included, against
@@ -41,7 +42,14 @@ async fn main() -> Result<()> {
         bucket: root.clone(),
         engine: LocalEngine::Files,
     });
-    let keys = files.list_prefix("").await.context("listing existing keys")?;
+    let mut keys = files.list_prefix("").await.context("listing existing keys")?;
+    keys.retain(|(key, _size)| {
+        let leftover = is_local_leftover(key);
+        if leftover {
+            println!("leaving out {key}: a database file or a temporary file, not a key");
+        }
+        !leftover
+    });
     println!("found {} key(s) under {root}", keys.len());
     if keys.is_empty() {
         println!("nothing to migrate");
@@ -95,4 +103,13 @@ async fn main() -> Result<()> {
          then either remove them yourself or set `engine = \"files\"` again to roll back"
     );
     Ok(())
+}
+
+/// What a `files` directory lists that was never written as a key.
+fn is_local_leftover(key: &str) -> bool {
+    key == "s3db.redb"
+        || key
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with(".s3db-tmp-"))
 }

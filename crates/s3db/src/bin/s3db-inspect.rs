@@ -29,6 +29,7 @@ commands:
   names <collection>      entry names of a Collection (skips its bookkeeping)
   schema <collection>     a Collection's migration bookkeeping
   verify <prefix>         try to decrypt everything under a prefix, report what fails
+                          (large stream-sealed objects are listed, not checked)
   rm <key> --yes          delete one object
   rebind <key> --from <old-key> [--apply]
                           re-seal an object that was moved without being
@@ -161,7 +162,7 @@ async fn get(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
     // `.conf/encryption.json` is unencrypted plain JSON on purpose -- the one
     // object meant to be read by hand during an incident, which is exactly
     // what this tool is for.
-    if key.ends_with("encryption.json") {
+    if key == s3db::bootstrap::ENCRYPTION_META_KEY {
         println!("{}", String::from_utf8_lossy(&sealed));
         return Ok(());
     }
@@ -244,18 +245,39 @@ async fn verify(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
 
     let mut checked = 0u64;
     let mut failed = 0u64;
+    let mut skipped = 0u64;
     let mut after: Option<String> = None;
     loop {
         let page = backend.list_page(prefix, after.as_deref(), PAGE).await?;
         for (key, _size) in &page.entries {
             // The unencrypted config would obviously fail an AEAD open; it is
             // not a finding.
-            if key.ends_with("encryption.json") {
+            if key == s3db::bootstrap::ENCRYPTION_META_KEY {
+                continue;
+            }
+            if is_local_leftover(key) {
+                println!("SKIP {key}: a database file or a temporary file, not an object");
+                skipped += 1;
+                continue;
+            }
+            let (sealed, _etag) = backend.get(key).await?;
+            // Checking one means writing its plaintext to disk, which a
+            // read-only check has no business doing.
+            if s3db::Cipher::is_stream_sealed(&sealed) {
+                println!("SKIP {key}: stream-sealed, not verified");
+                skipped += 1;
                 continue;
             }
             checked += 1;
-            let (sealed, _etag) = backend.get(key).await?;
-            if let Err(e) = cipher.open(key, &sealed) {
+            let opened = cipher.open(key, &sealed).map(drop).or_else(|e| {
+                // An SSTable seals its parts one by one, never the object as a whole.
+                if key.ends_with(".sst") {
+                    verify_sstable(&cipher, key, &sealed)
+                } else {
+                    Err(e)
+                }
+            });
+            if let Err(e) = opened {
                 failed += 1;
                 println!("FAIL {key}: {e:#}");
             }
@@ -265,11 +287,62 @@ async fn verify(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
             None => break,
         }
     }
-    println!("checked {checked} object(s), {failed} failed to decrypt");
+    println!("checked {checked} object(s), {failed} failed to decrypt, {skipped} skipped");
     if failed > 0 {
         // A nonzero exit so this is usable from a cron job or a CI step
         // without parsing the output.
         std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// What a `files` directory lists that was never written as a key.
+fn is_local_leftover(key: &str) -> bool {
+    key == "s3db.redb"
+        || key
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with(".s3db-tmp-"))
+}
+
+/// Opens every block and the footer of an SSTable, following the layout in
+/// [`s3db::lsm::sstable`]'s module doc. The blocks have to cover everything
+/// before the footer, so a missing or extra stretch is a failure too.
+fn verify_sstable(cipher: &Cipher, key: &str, object: &[u8]) -> Result<()> {
+    let (body, footer_len) = object.split_last_chunk::<8>().context("SSTable too short")?;
+    let footer_start = usize::try_from(u64::from_le_bytes(*footer_len))
+        .ok()
+        .and_then(|len| body.len().checked_sub(len))
+        .context("SSTable footer length exceeds the object")?;
+    let (blocks, footer) = body.split_at(footer_start);
+    let footer = cipher
+        .open(&format!("{key}#footer"), footer)
+        .context("opening SSTable footer")?;
+
+    let (bloom_len, rest) = footer.split_first_chunk::<4>().context("SSTable footer too short")?;
+    let index = rest
+        .get(u32::from_le_bytes(*bloom_len) as usize..)
+        .context("SSTable footer shorter than its bloom filter")?;
+    let index: Vec<s3db::lsm::sstable::BlockIndexEntry> =
+        rmp_serde::from_slice(index).context("parsing SSTable block index")?;
+
+    let mut end = 0usize;
+    for (number, block) in index.iter().enumerate() {
+        // Each block sits right after the previous one, behind a 4-byte length.
+        let start = end + 4;
+        end = start + block.len as usize;
+        if block.offset != start as u64 {
+            bail!("block {number} is not where the index says");
+        }
+        let sealed = blocks
+            .get(start..end)
+            .with_context(|| format!("block {number} is cut short"))?;
+        cipher
+            .open(&format!("{key}#block{number}"), sealed)
+            .with_context(|| format!("opening block {number}"))?;
+    }
+    if end != blocks.len() {
+        bail!("the blocks don't add up to the object's size");
     }
     Ok(())
 }
