@@ -229,7 +229,14 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     if put_json(backend, &key, &record, None, cipher).await? == Cas::Conflict {
         bail!("transaction id collision on {txn_id} (should never happen)");
     }
-    let (_record, record_etag) = get_json::<UpdateRecord>(backend, &key, cipher).await?;
+    let (stored, record_etag) = get_json::<UpdateRecord>(backend, &key, cipher).await?;
+    // A sweep (another clock running ahead, or this call having stalled) may
+    // have claimed the record, and even deleted it, since it was written.
+    // Committing over the etag it left would race its rollback, and a lock
+    // taken with no record to recover it from would block its key for good.
+    if record_etag.is_none() || stored.status != UpdateStatus::Preparing {
+        return Ok(UpdateReport::default());
+    }
 
     // Phase 2: locks.
     for (held, op) in record.ops.iter().enumerate() {

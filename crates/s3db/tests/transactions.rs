@@ -318,6 +318,63 @@ async fn an_old_record_of_a_fully_applied_batch_deletes_nothing() {
     assert!(keys(&backend, ".conf/txn/").await.is_empty());
 }
 
+/// Runs `attempt` up to where it reads its own record back, lets a sweep that
+/// takes it for dead run up to its first read of `sweep_stops_at` (or to its
+/// end), and only then lets each of them finish, the attempt first. Returns
+/// what the attempt and the sweep reported.
+async fn swept_before_reading_its_record<T, A, S>(
+    backend: &Arc<Faulty>,
+    record_prefix: &str,
+    sweep_stops_at: Option<&str>,
+    attempt: A,
+    sweep: S,
+) -> (T, usize)
+where
+    T: Send + 'static,
+    A: Future<Output = T> + Send + 'static,
+    S: Future<Output = usize> + Send + 'static,
+{
+    let (reached, resume) = backend.stall(Call::Get, record_prefix);
+    let attempt = tokio::spawn(attempt);
+    reached.acquire().await.unwrap().forget();
+    let stopped = sweep_stops_at.map(|key| backend.stall(Call::Get, key));
+    let sweep = tokio::spawn(sweep);
+    let Some((sweep_reached, sweep_resume)) = stopped else {
+        let swept = sweep.await.unwrap();
+        resume.add_permits(1);
+        return (attempt.await.unwrap(), swept);
+    };
+    sweep_reached.acquire().await.unwrap().forget();
+    resume.add_permits(1);
+    let outcome = attempt.await.unwrap();
+    sweep_resume.add_permits(1);
+    (outcome, sweep.await.unwrap())
+}
+
+/// With the sweep between claiming the record and rolling it back, or already
+/// done with it.
+#[tokio::test]
+async fn an_attempt_swept_before_it_read_its_record_does_not_commit() {
+    for sweep_stops_at in [Some("data/a"), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Faulty::new(dir.path());
+        let (attempt, sweeper) = (Arc::clone(&backend), Arc::clone(&backend));
+        let (outcome, swept) = swept_before_reading_its_record(
+            &backend,
+            ".conf/txn/",
+            sweep_stops_at,
+            async move { txn::run(&*attempt, &cipher(), batch()).await.unwrap() },
+            async move { sweep(&sweeper).await },
+        )
+        .await;
+
+        assert_eq!((outcome, swept), (Cas::Conflict, 1), "{sweep_stops_at:?}");
+        assert_eq!(value(&backend, "data/a").await, None);
+        assert_eq!(value(&backend, "data/b").await, None);
+        assert!(keys(&backend, ".conf/txn/").await.is_empty());
+    }
+}
+
 const UPDATES: &str = ".conf/txn-update/";
 
 async fn etag(backend: &Faulty, key: &str) -> String {
@@ -329,6 +386,29 @@ async fn sweep_updates(backend: &Faulty) -> usize {
     recover_stale_updates(backend, &cipher(), Duration::from_millis(1))
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn an_update_swept_before_it_read_its_record_does_not_commit() {
+    for sweep_stops_at in [Some(".locks/"), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Faulty::new(dir.path());
+        put(&backend, "data/a", 1).await;
+        let op = UpdateOp::update("data/a".into(), &2i64, &etag(&backend, "data/a").await).unwrap();
+        let (attempt, sweeper) = (Arc::clone(&backend), Arc::clone(&backend));
+        let (report, swept) = swept_before_reading_its_record(
+            &backend,
+            UPDATES,
+            sweep_stops_at,
+            async move { run_update(&*attempt, &cipher(), vec![op]).await.unwrap() },
+            async move { sweep_updates(&sweeper).await },
+        )
+        .await;
+
+        assert_eq!((report.applied, swept), (false, 1), "{sweep_stops_at:?}");
+        assert_eq!(value(&backend, "data/a").await, Some(1));
+        assert!(keys(&backend, UPDATES).await.is_empty());
+    }
 }
 
 /// A record and its locks exactly as 0.6.3 and earlier wrote them.

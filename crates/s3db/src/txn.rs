@@ -349,7 +349,15 @@ pub async fn run_with_publisher(
     // `put_cas`/`put_json` only ever return `Cas`, never the etag of what
     // they just wrote -- this extra read is what step 4 below needs to
     // CAS the record from `Preparing` to `Committed`.
-    let (_, record_etag) = get_json::<TxnRecord>(backend, &record_key, cipher).await?;
+    let (stored, record_etag) = get_json::<TxnRecord>(backend, &record_key, cipher).await?;
+    // Unless it is no longer the record just written: a sweep (another clock
+    // running ahead, or this attempt having stalled) may have claimed it, and
+    // even deleted it, in between. Committing over the etag it left would
+    // report success for keys that sweep is about to roll back. Nothing is
+    // written yet, so the record is all the sweep's to clean up.
+    if record_etag.is_none() || stored.status != TxnStatus::Preparing {
+        return Ok(Cas::Conflict);
+    }
 
     let mut pending_events = Vec::with_capacity(record.ops.len());
     for (index, (op, body)) in record.ops.iter().zip(sealed).enumerate() {
