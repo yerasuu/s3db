@@ -77,9 +77,27 @@ struct EncryptionMeta {
     /// [`crate::encryption_conf`].
     #[serde(default)]
     mac: String,
+    /// Only ever set by [`crate::key_rotation`], whose config lives at this
+    /// same key in another shape. Read to tell the two apart, and never
+    /// written, so neither the stored format nor the tag depends on it.
+    #[serde(default, skip_serializing)]
+    active_key_id: Option<String>,
 }
 
 impl EncryptionMeta {
+    /// Refuses a keyring's config by name. Every field this module needs is
+    /// missing from one, which otherwise reads as a config too old to have
+    /// them.
+    fn ensure_not_keyring(&self) -> Result<()> {
+        if self.wrapped_key.is_empty() && self.active_key_id.is_some() {
+            bail!(
+                "{ENCRYPTION_META_KEY} belongs to a bucket set up with key rotation, which holds several keys: \
+                 open it with key_rotation::get_or_create_keyring instead of the single-key functions in bootstrap"
+            );
+        }
+        Ok(())
+    }
+
     /// The exact bytes the authentication tag covers: this record with `mac`
     /// itself blanked, so producing and checking the tag can never disagree
     /// about whether the tag covers itself. Deterministic because
@@ -245,6 +263,7 @@ pub async fn change_passphrase(backend: &dyn Backend, current_passphrase: &str, 
             // this doesn't touch.
             verifier: meta.verifier.clone(),
             mac: String::new(),
+            active_key_id: None,
         };
         rewrapped.mac = authenticator(&new_wrapper, &rewrapped.canonical()?)?;
 
@@ -305,6 +324,7 @@ pub async fn migrate_unwrapped_meta(
     if !meta.wrapped_key.is_empty() {
         return Ok(MigrationOutcome::AlreadyWrapped);
     }
+    meta.ensure_not_keyring()?;
     if meta.verifier.is_empty() {
         bail!(
             "{ENCRYPTION_META_KEY} has neither a wrapped key nor a verifier, so there is nothing to \
@@ -343,6 +363,7 @@ pub async fn migrate_unwrapped_meta(
         // key this preserves.
         verifier: meta.verifier.clone(),
         mac: String::new(),
+        active_key_id: None,
     };
     migrated.mac = authenticator(&wrapper, &migrated.canonical()?)?;
 
@@ -372,6 +393,7 @@ fn new_meta(passphrase: &str, algorithm: CipherAlgorithm) -> Result<(EncryptionM
         wrapped_key: BASE64.encode(wrapper.seal(WRAP_AAD, data_key.as_slice(), CompressionStrategy::None)?),
         verifier: BASE64.encode(cipher.seal(VERIFIER_AAD, VERIFIER_PLAINTEXT, CompressionStrategy::None)?),
         mac: String::new(),
+        active_key_id: None,
     };
     meta.mac = authenticator(&wrapper, &meta.canonical()?)?;
     Ok((meta, cipher))
@@ -401,6 +423,7 @@ fn open_meta(passphrase: &str, algorithm: CipherAlgorithm, meta: &EncryptionMeta
 /// Re-derives the wrapping key from `passphrase` plus the stored salt,
 /// checks the config authenticates under it, and unwraps the data key.
 fn unwrap_data_key(passphrase: &str, meta: &EncryptionMeta) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    meta.ensure_not_keyring()?;
     if meta.wrapped_key.is_empty() {
         bail!(
             "{ENCRYPTION_META_KEY} has no wrapped data key. This bucket was initialized by a version \
