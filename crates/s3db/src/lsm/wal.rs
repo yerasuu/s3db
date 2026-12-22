@@ -9,9 +9,10 @@
 //! surviving *this process* crashing, not about surviving losing the whole
 //! machine, which the eventual SSTable flush to the bucket already covers.
 //! Single-writer per table, same as everywhere else in this crate's
-//! CAS-based concurrency story: two processes appending to the same WAL
-//! file would corrupt it, so exactly one process should own a given
-//! [`super::Table`] at a time.
+//! CAS-based concurrency story: two handles on the same WAL file would
+//! interleave their frames and rotate each other's file away, so opening one
+//! takes a [`WalLock`] that a second handle, in this process or another, is
+//! refused.
 //!
 //! Format: a flat sequence of `[frame_len: u32 LE][sealed frame]` frames.
 //! Each frame is one AEAD-sealed record, and the record inside it is
@@ -60,6 +61,7 @@ use super::memtable::MemValue;
 use crate::cipher::{Cipher, CompressionStrategy};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
+use std::fs::TryLockError;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use tokio::fs::{self, OpenOptions};
@@ -80,6 +82,66 @@ fn rotating_path(path: &Path) -> PathBuf {
     let mut p = path.as_os_str().to_owned();
     p.push(".rotating");
     PathBuf::from(p)
+}
+
+/// The right to use the WAL at one path, given up when dropped (or by the
+/// kernel, if the process dies).
+///
+/// An advisory lock on a `<path>.lock` sibling, because the log itself won't
+/// do: [`Wal::rotate`] and [`heal_rotating_wal`] put other files in its place.
+/// The sibling is never removed, since whoever is about to lock it would then
+/// hold a file nobody else can find.
+#[derive(Debug)]
+pub(super) struct WalLock(std::fs::File);
+
+impl WalLock {
+    /// Creates `path`'s missing parent directories on the way. Fails instead of
+    /// waiting when another handle has it: that one may live as long as its
+    /// process.
+    pub(super) async fn acquire(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)
+                .await
+                .with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let lock_path = PathBuf::from(lock_path);
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options
+            .open(&lock_path)
+            .with_context(|| format!("opening {}", lock_path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => bail!(
+                "WAL {} is already open, in this process or another -- a table's log takes one handle at a time; \
+                 open the table read-only to read it",
+                path.display()
+            ),
+            // A filesystem without locks is no reason to stop working on it:
+            // it only loses this check.
+            Err(TryLockError::Error(error)) if error.kind() == ErrorKind::Unsupported => tracing::warn!(
+                target: "s3db::lsm",
+                path = %path.display(),
+                "this filesystem has no file locks, so nothing prevents a second handle on this WAL"
+            ),
+            Err(TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("locking {}", lock_path.display()));
+            }
+        }
+        Ok(WalLock(file))
+    }
+}
+
+impl Drop for WalLock {
+    /// Closing the file isn't enough: a child process being spawned at this
+    /// moment holds a copy of it until it execs, and the lock with it.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// Folds a leftover `<path>.rotating` file (left behind by a flush that
@@ -161,6 +223,7 @@ pub struct Wal {
     /// fails or its future is dropped: `file` may then hold part of a frame
     /// past `intact_len`.
     append_unfinished: bool,
+    _lock: WalLock,
 }
 
 /// The AAD every frame of the WAL for the table rooted at `root` is sealed
@@ -173,24 +236,21 @@ impl Wal {
     /// Opens (creating if missing, and any missing parent directories)
     /// `path` for appending, cutting off a torn tail first (see this
     /// module's doc comment). Errors on a log [`Self::replay`] would refuse,
-    /// leaving the file untouched.
+    /// leaving the file untouched, and while another handle has it open.
     pub async fn open(path: PathBuf, cipher: Cipher, aad: String) -> Result<Self> {
-        Ok(Self::recover(path, cipher, aad).await?.0)
+        let lock = WalLock::acquire(&path).await?;
+        Ok(Self::recover(lock, path, cipher, aad).await?.0)
     }
 
     /// [`Self::open`] plus what [`Self::replay`] would return, from a single
     /// read of the file -- so the tail that gets cut off is exactly the one
-    /// the returned rows stop at.
+    /// the returned rows stop at. `lock` is the one on `path`.
     pub(super) async fn recover(
+        lock: WalLock,
         path: PathBuf,
         cipher: Cipher,
         aad: String,
     ) -> Result<(Self, BTreeMap<LsmKey, MemValue>)> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)
-                .await
-                .with_context(|| format!("creating {}", dir.display()))?;
-        }
         let mut options = OpenOptions::new();
         options.create(true).append(true);
         // Owner-only: the frames are sealed, but the file's existence and
@@ -213,6 +273,7 @@ impl Wal {
             aad,
             intact_len: intact_len as u64,
             append_unfinished: false,
+            _lock: lock,
         };
         if intact_len < bytes.len() {
             tracing::warn!(

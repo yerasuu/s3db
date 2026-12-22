@@ -485,6 +485,38 @@ async fn compacting_into_empty_blocks_is_an_error_not_a_panic() {
     assert_eq!(table.scan(None, None).await.unwrap().len(), 2);
 }
 
+#[tokio::test]
+async fn a_second_handle_on_the_same_log_is_refused_until_the_first_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = open(dir.path()).await;
+    first.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
+
+    // The lock is per open file, so another process gets the same answer.
+    let second = Table::open(config(bucket(dir.path()), dir.path())).await;
+    let error = second.err().expect("two handles on one log").to_string();
+    assert!(error.contains("t.wal"), "{error}");
+    assert!(error.contains("already open"), "{error}");
+    let log = s3db::lsm::Wal::open(wal_path(dir.path()), cipher(), "t".into()).await;
+    assert!(log.is_err());
+
+    // Neither reading the table nor writing another one takes this log.
+    Table::open_read_only(config(bucket(dir.path()), dir.path()))
+        .await
+        .unwrap();
+    let mut other = config(bucket(dir.path()), dir.path());
+    other.wal_path = dir.path().join("other.wal");
+    Table::open(other).await.unwrap();
+
+    // Refusing the second one took nothing from the first, before or after it
+    // swaps its log for a new file.
+    first.flush().await.unwrap().unwrap();
+    first.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
+    assert!(Table::open(config(bucket(dir.path()), dir.path())).await.is_err());
+    drop(first);
+    let reopened = open(dir.path()).await;
+    assert_eq!(reopened.scan(None, None).await.unwrap().len(), 2);
+}
+
 /// The log says when and how much this table writes, which is no other
 /// account's business.
 #[cfg(unix)]
@@ -504,6 +536,7 @@ async fn every_file_of_the_log_is_only_for_its_owner() {
         cancel_flush(&table, &gate).await;
         assert_eq!(mode("t.wal"), 0o600, "after a rotation");
         assert_eq!(mode("t.wal.rotating"), 0o600, "rotated away");
+        assert_eq!(mode("t.wal.lock"), 0o600, "its lock");
         table.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
     }
     drop(table);

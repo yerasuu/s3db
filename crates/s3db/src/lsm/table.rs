@@ -13,6 +13,7 @@ use super::lease::WriterLease;
 use super::manifest::{self, ManifestEntry};
 use super::memtable::MemValue;
 use super::value::{Schema, Value};
+use super::wal::WalLock;
 use super::{LsmKey, Memtable, Wal, query, sstable, typed_block};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
@@ -214,6 +215,9 @@ impl Table {
     /// dying. Also heals a leftover rotated WAL from a flush that was
     /// interrupted mid-checkpoint (see [`super::wal`]'s module doc) before
     /// replaying, so that gets recovered too, not just plain writes.
+    ///
+    /// Fails if another handle, in this process or another, has the same
+    /// [`TableConfig::wal_path`] open; dropping that one is what frees it.
     pub async fn open(config: TableConfig) -> Result<Self> {
         // Here and not at the first flush, which would fail with rows already
         // acknowledged.
@@ -225,8 +229,10 @@ impl Table {
         // Every WAL frame is sealed under this table's own key — see
         // `super::wal`'s module doc for why the log can't sit in the clear.
         let aad = super::wal::wal_aad(&config.root);
+        // Before healing, which already replaces the file.
+        let lock = WalLock::acquire(&config.wal_path).await?;
         super::wal::heal_rotating_wal(&config.wal_path, &config.cipher, &aad).await?;
-        let (wal, recovered) = Wal::recover(config.wal_path, config.cipher.clone(), aad).await?;
+        let (wal, recovered) = Wal::recover(lock, config.wal_path, config.cipher.clone(), aad).await?;
         let mut memtable = Memtable::default();
         for (key, value) in recovered {
             match value {
