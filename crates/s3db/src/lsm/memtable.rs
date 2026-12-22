@@ -116,9 +116,16 @@ impl Memtable {
     /// Every entry with `start <= key < end` (either bound `None` for
     /// unbounded), ascending -- the memtable's own contribution to
     /// [`super::Table::scan`], always the freshest since anything in here
-    /// hasn't been flushed yet.
+    /// hasn't been flushed yet. Bounds the wrong way round hold nothing.
     pub fn range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Vec<(LsmKey, MemValue)> {
         use std::ops::Bound;
+        // `BTreeMap::range` panics on these, and they come straight from
+        // whoever called the scan.
+        if let (Some(start), Some(end)) = (start, end)
+            && start >= end
+        {
+            return Vec::new();
+        }
         let start = match start {
             Some(s) => Bound::Included(s.to_vec()),
             None => Bound::Unbounded,

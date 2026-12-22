@@ -145,3 +145,19 @@ async fn a_filtered_scan_still_skips_blocks_that_replace_nothing_it_read() {
         "expected both footers and the one block that can match"
     );
 }
+
+#[tokio::test]
+async fn a_scan_whose_bounds_hold_nothing_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = numbers(Counting::new(dir.path()), dir.path()).await;
+    // Rows on both sides of a flush: each has its own bounds check.
+    flush_rows(&table, &[("a", 1), ("m", 2), ("z", 3)]).await;
+    table.put_typed(b"n".to_vec(), vec![Value::Int64(4)]).await.unwrap();
+
+    for (start, end) in [(b"z", b"a"), (b"n", b"m"), (b"m", b"m")] {
+        let (start, end) = (Some(&start[..]), Some(&end[..]));
+        assert_eq!(table.scan(start, end).await.unwrap(), []);
+        assert_eq!(table.scan_typed(start, end).await.unwrap(), []);
+        assert_eq!(table.scan_typed_where(start, end, &[]).await.unwrap(), []);
+    }
+}
