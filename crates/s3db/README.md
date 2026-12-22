@@ -7,15 +7,32 @@ Full reasoning and trade-offs for everything below live in the module docs (`car
 ## Quickstart
 
 ```rust
-let cfg: BackendConfig = toml::from_str(&config_text)?;
-let backend: Arc<dyn Backend> = build_backend(&cfg)?;
-let cipher = s3db::bootstrap::get_or_create_cipher(backend.as_ref(), &passphrase).await?;
+use s3db::{BackendConfig, Cas, Collection, build_backend};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Default)]
+struct User {
+    email: String,
+}
 
 const USERS: Collection = Collection::new(".conf/users"); // .conf/users/<name>.json
 
-let (user, etag): (Option<User>, Option<String>) = USERS.get(&backend, &cipher, "alice").await?;
-USERS.put(&backend, &cipher, "alice", &user, etag.as_deref()).await?;
+async fn set_email(config_text: &str, passphrase: &str, email: &str) -> anyhow::Result<()> {
+    let cfg: BackendConfig = toml::from_str(config_text)?;
+    let backend = build_backend(&cfg)?;
+    let cipher = s3db::bootstrap::get_or_create_cipher(backend.as_ref(), passphrase).await?;
+
+    let (user, etag) = USERS.get::<User>(backend.as_ref(), &cipher, "alice").await?;
+    let mut user = user.unwrap_or_default();
+    user.email = email.to_string();
+    if USERS.put(backend.as_ref(), &cipher, "alice", &user, etag.as_deref()).await? == Cas::Conflict {
+        anyhow::bail!("alice changed since it was read");
+    }
+    Ok(())
+}
 ```
+
+`config_text` is TOML such as the example under [Backends](#backends); this snippet also needs `anyhow`, `serde` and `toml` as dependencies of your crate.
 
 ## Backends
 
