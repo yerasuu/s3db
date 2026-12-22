@@ -47,6 +47,20 @@ fn local(root: &std::path::Path) -> LocalBackend {
     crate::local::test_support::files_backend(root)
 }
 
+/// Files starting with `prefix` in the cache's own subdirectory of `dir`.
+fn files_named(dir: &Path, prefix: &str) -> Vec<PathBuf> {
+    let children = |dir: &Path| -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(dir).unwrap();
+        entries.map(|entry| entry.unwrap().path()).collect()
+    };
+    children(dir)
+        .iter()
+        .filter(|path| path.is_dir())
+        .flat_map(|instance| children(instance))
+        .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with(prefix))
+        .collect()
+}
+
 #[tokio::test]
 async fn a_second_get_is_served_from_cache() {
     let dir = tempfile::tempdir().unwrap();
@@ -132,10 +146,9 @@ async fn disk_backing_survives_the_memory_cache_never_seeing_it() {
 
     let (bytes, _) = cached.get("a/b/k").await.unwrap();
     assert_eq!(bytes, b"v1");
-    assert!(
-        cache_dir.path().join("a/b/k").is_file(),
-        "expected one real file per key under the cache dir"
-    );
+    let entries = files_named(cache_dir.path(), "entry-");
+    assert_eq!(entries.len(), 1, "expected one real file per cached object");
+    assert_eq!(std::fs::read(&entries[0]).unwrap(), b"v1");
 
     cached.get("a/b/k").await.unwrap();
     assert_eq!(
@@ -168,13 +181,10 @@ async fn redb_backing_survives_the_memory_cache_never_seeing_it() {
 
     let (bytes, _) = cached.get("a/b/k").await.unwrap();
     assert_eq!(bytes, b"v1");
+    assert_eq!(files_named(cache_dir.path(), "s3db-cache.redb").len(), 1);
     assert!(
-        cache_dir.path().join("s3db-cache.redb").is_file(),
+        files_named(cache_dir.path(), "entry-").is_empty(),
         "expected a single db file, not one file per key"
-    );
-    assert!(
-        !cache_dir.path().join("a/b/k").exists(),
-        "the key must not become a real path component on disk"
     );
 
     cached.get("a/b/k").await.unwrap();

@@ -16,46 +16,72 @@
 //! depends on being true; a cache that answered `Ok` before the driver
 //! confirmed it would hand out a fake CAS result and let two concurrent
 //! writers both believe they won.
+//!
+//! # What a cached read may miss
+//!
+//! Within one [`CachedBackend`], a read that starts after a write returned
+//! sees that write. Nothing tells it about writes made anywhere else --
+//! another process, another `CachedBackend`, or the driver used directly --
+//! so for up to [`CacheConfig::ttl`] a `get` can return a version of the key
+//! that has since been replaced or deleted (or report as absent a key that has
+//! since been created). [`crate::resilience::build_resilient_backend`] always
+//! puts this cache in the stack, so that applies to every deployment with more
+//! than one process.
+//!
+//! `put_cas`/`delete_cas` are unaffected in outcome: the driver compares the
+//! etag, a stale one is a `Conflict`, and the conflict drops the stale entry
+//! so the retry reads the current version. What is *not* safe is acting on a
+//! `get` alone -- checking a permission, or confirming that something is still
+//! there before an unconditional `delete`. Read those through a backend with
+//! no cache in it, or set `ttl` to zero.
 
 use crate::backend::{Backend, Cas, DeleteOutcome};
 use anyhow::{Context, Result};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use std::fs::File;
+use std::hash::{Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use tempfile::TempPath;
 
-const CACHE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("cache");
+const CACHE_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("cache");
 const CACHE_DB_FILENAME: &str = "s3db-cache.redb";
 
-/// Where [`CachedBackend`] keeps its bytes. Both are size-capped the same
-/// way (see [`CacheConfig`]); the only difference is what an eviction/miss
-/// costs and whether the cache survives a restart.
+/// Where [`CachedBackend`] keeps its bytes. All are size-capped the same way
+/// (see [`CacheConfig`]) and all start empty; the only difference is what an
+/// insert/hit costs and where the bytes sit.
+///
+/// The on-disk backings put everything in a subdirectory of `dir` that belongs
+/// to one [`CachedBackend`] alone, readable only by its user, and remove it
+/// when dropped. So several processes can share a `dir` -- each with its own
+/// copy, up to its own `max_bytes` -- and other files in it are left alone.
+/// What a killed process leaves behind is removed by the next cache to start
+/// on the same `dir`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CacheBacking {
-    /// In memory, gone on restart, no filesystem I/O of its own.
+    /// In memory, no filesystem I/O of its own.
     #[default]
     Memory,
-    /// One file per key under `dir`, so `max_bytes` can be sized well past
+    /// One file per cached object, so `max_bytes` can be sized well past
     /// what's comfortable to hold in the process's own RAM (a "cache local
-    /// hasta 1GB" in front of a remote driver is the motivating case) --
-    /// survives a restart, at the cost of a local disk write/read per
-    /// miss/insert instead of a `Vec<u8>` clone. Wiped and recreated at
-    /// [`CachedBackend::new`] every start: entries left over from a
-    /// previous run aren't in the fresh in-memory LRU index, so leaving
-    /// them on disk would grow the directory unbounded across restarts
-    /// instead of staying under `max_bytes` -- safe to discard outright
-    /// since this is a cache, never the source of truth.
+    /// hasta 1GB" in front of a remote driver is the motivating case), at the
+    /// cost of a local disk write/read per miss/insert instead of a `Vec<u8>`
+    /// clone.
+    ///
+    /// Versions up to 0.6.3 wrote `dir/<key>` directly and wiped `dir` on
+    /// start. Those files can't be told apart from anyone else's, so they are
+    /// not removed: delete them by hand once after upgrading.
     Disk { dir: PathBuf },
-    /// Same eviction/TTL bookkeeping as `Disk` -- the in-memory LRU index
-    /// (order, size accounting, TTL) is identical -- but the bytes live as
-    /// rows in one `s3db-cache.redb` file instead of one file per key. The
-    /// option once a cache is sized past a few thousand entries, where
-    /// `Disk`'s per-key file (and the `remove_dir_all` wipe on every
-    /// restart that comes with it) stops being free: wiping this backing
-    /// is one `remove_file` regardless of how many entries were in it. No
-    /// CAS/version logic -- a cache has nothing to compare-and-swap
-    /// against, unlike [`crate::local::redb_backend::RedbBackend`].
+    /// Same eviction/TTL bookkeeping as `Disk`, but the bytes live as rows in
+    /// one `s3db-cache.redb` file instead of one file each. The option once a
+    /// cache is sized past a few thousand entries, where a file per object
+    /// (and removing them all at the end) stops being free. No CAS/version
+    /// logic -- a cache has nothing to compare-and-swap against, unlike
+    /// [`crate::local::redb_backend::RedbBackend`].
     Redb { dir: PathBuf },
 }
 
@@ -71,6 +97,9 @@ pub enum CacheBacking {
 pub struct CacheConfig {
     pub max_entries: usize,
     pub max_bytes: Option<usize>,
+    /// How long after it was read an object may still be served, and so how
+    /// long a write made by another process can go unnoticed (see this
+    /// module's doc). Zero never serves a cached object.
     /// Milliseconds in a config file — see [`crate::serde_duration`].
     #[serde(with = "crate::serde_duration")]
     pub ttl: Duration,
@@ -88,213 +117,402 @@ impl Default for CacheConfig {
     }
 }
 
-struct Entry {
-    bytes: Vec<u8>,
-    etag: Option<String>,
-    inserted_at: Instant,
-}
+/// Slots in [`Index::writes`]. Keys share them by hash, so the counters stay
+/// a fixed size however many keys pass through; two keys colliding only costs
+/// an insert that could have been kept.
+const WRITE_SLOTS: usize = 256;
 
-/// [`CacheBacking::Disk`]'s index entry: the bytes themselves live in the
-/// file at [`disk_path`]`(dir, key)`, this only tracks what's needed to
-/// serve a hit without reading the file (`etag`, TTL) and to account the
-/// byte budget without stat-ing it (`size`).
-struct DiskEntry {
+/// One cached object. `body` is whatever the backing needs to find the bytes
+/// again, and never changes once it is here: a newer version of the key gets
+/// a new `body`, so an entry can't end up pairing one version's bytes with
+/// another version's etag.
+struct Entry<B> {
+    body: B,
     etag: Option<String>,
     size: usize,
-    inserted_at: Instant,
+    /// When the driver read that produced this entry *began*. Counting the
+    /// TTL from its end would let a slow read serve bytes older than the TTL
+    /// promises.
+    read_at: Instant,
 }
 
-/// Builds `dir/key`, rejecting a key that would escape `dir` -- an absolute
-/// path or a `..` component would otherwise let a caller-controlled key
-/// read/write outside the cache directory (same concern
-/// [`crate::local::files`]'s own key validation exists for).
-fn disk_path(dir: &Path, key: &str) -> Result<PathBuf> {
-    let rel = Path::new(key);
-    if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-        anyhow::bail!("invalid cache key {key:?}: must be a relative path with no \"..\" segments");
+/// Taken before reading the driver and presented with what was read, so
+/// [`Index::insert`] can tell whether this process wrote the key meanwhile.
+struct ReadTicket {
+    writes: u64,
+    started: Instant,
+}
+
+/// The bookkeeping all three backings share, always behind one lock:
+/// invalidating a key and refusing the reads it overtook have to be a single
+/// step.
+struct Index<B> {
+    entries: lru::LruCache<String, Entry<B>>,
+    total_bytes: usize,
+    writes: [u64; WRITE_SLOTS],
+    /// Bodies no entry refers to any more, for the backing to dispose of
+    /// after releasing the lock.
+    dead: Vec<B>,
+}
+
+impl<B: Clone> Index<B> {
+    fn new(config: &CacheConfig) -> Self {
+        let capacity = std::num::NonZeroUsize::new(config.max_entries).unwrap_or(std::num::NonZeroUsize::MIN);
+        Index {
+            entries: lru::LruCache::new(capacity),
+            total_bytes: 0,
+            writes: [0; WRITE_SLOTS],
+            dead: Vec::new(),
+        }
     }
-    Ok(dir.join(rel))
+
+    fn slot(key: &str) -> usize {
+        let mut hasher = std::hash::DefaultHasher::new();
+        key.hash(&mut hasher);
+        (hasher.finish() % WRITE_SLOTS as u64) as usize
+    }
+
+    fn begin_read(&self, key: &str) -> ReadTicket {
+        ReadTicket {
+            writes: self.writes[Self::slot(key)],
+            started: Instant::now(),
+        }
+    }
+
+    fn lookup(&mut self, key: &str, ttl: Duration) -> Option<(B, Option<String>)> {
+        let hit = self.entries.get(key)?;
+        if hit.read_at.elapsed() >= ttl {
+            self.discard(key);
+            return None;
+        }
+        Some((hit.body.clone(), hit.etag.clone()))
+    }
+
+    /// Whether what a read brought back may be cached: not if this process
+    /// has written the key since the read began, and not over an entry whose
+    /// own read began later.
+    fn accepts(&self, key: &str, ticket: &ReadTicket) -> bool {
+        self.writes[Self::slot(key)] == ticket.writes
+            && self
+                .entries
+                .peek(key)
+                .is_none_or(|current| current.read_at <= ticket.started)
+    }
+
+    fn insert(
+        &mut self,
+        key: &str,
+        ticket: &ReadTicket,
+        body: B,
+        size: usize,
+        etag: Option<String>,
+        max_bytes: Option<usize>,
+    ) {
+        if !self.accepts(key, ticket) {
+            self.dead.push(body);
+            return;
+        }
+        let entry = Entry {
+            body,
+            etag,
+            size,
+            read_at: ticket.started,
+        };
+        self.total_bytes += size;
+        if let Some((_, replaced)) = self.entries.push(key.to_string(), entry) {
+            self.retire(replaced);
+        }
+        while max_bytes.is_some_and(|max| self.total_bytes > max) {
+            let Some((_, evicted)) = self.entries.pop_lru() else {
+                break;
+            };
+            self.retire(evicted);
+        }
+    }
+
+    /// The key was, or may have been, written: drops its entry and every read
+    /// of it still on its way here.
+    fn invalidate(&mut self, key: &str) {
+        let writes = &mut self.writes[Self::slot(key)];
+        *writes = writes.wrapping_add(1);
+        self.discard(key);
+    }
+
+    /// Drops `key`'s entry if `is_lost` recognises its body: by the time a
+    /// caller finds the bytes gone, the key may have a new entry.
+    fn discard_lost(&mut self, key: &str, is_lost: impl FnOnce(&B) -> bool) {
+        if self.entries.peek(key).is_some_and(|entry| is_lost(&entry.body)) {
+            self.discard(key);
+        }
+    }
+
+    fn discard(&mut self, key: &str) {
+        if let Some(entry) = self.entries.pop(key) {
+            self.retire(entry);
+        }
+    }
+
+    fn retire(&mut self, entry: Entry<B>) {
+        self.total_bytes = self.total_bytes.saturating_sub(entry.size);
+        self.dead.push(entry.body);
+    }
 }
 
-/// Writes `bytes` to `path` via a temp-file-then-rename so a concurrent
-/// reader never sees a half-written cache file. Deliberately no fsync,
-/// unlike [`crate::local::files::write_atomic`]'s stricter discipline: that
-/// driver IS the source of truth, this is a cache -- an entry lost to a
-/// power cut before it would have hit disk is just a miss on the next read,
-/// never a correctness problem, so it's not worth paying a sync on every
-/// write-through.
-async fn write_cache_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().context("cache path has no parent directory")?;
-    tokio::fs::create_dir_all(dir)
-        .await
+/// Every critical section leaves the index usable, so a panic in one must not
+/// turn each later cache access into another.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// For backings whose bodies dispose of themselves when dropped: runs `f`,
+/// then drops the dead bodies with the lock already released.
+fn with_index<B, R>(index: &Mutex<Index<B>>, f: impl FnOnce(&mut Index<B>) -> R) -> R {
+    let mut guard = lock(index);
+    let result = f(&mut guard);
+    let dead = std::mem::take(&mut guard.dead);
+    drop(guard);
+    drop(dead);
+    result
+}
+
+const INSTANCE_PREFIX: &str = "s3db-cache-";
+const INSTANCE_LOCK: &str = "in-use.lock";
+const REGISTRY_LOCK: &str = ".s3db-cache.lock";
+
+/// This instance's own subdirectory of the configured one, removed on drop.
+///
+/// The index is private to one [`CachedBackend`], so its bytes have to be as
+/// well: instances sharing files would serve each other's bytes under their
+/// own etags. A subdirectory also means nothing in the configured directory
+/// is deleted unless a cache put it there.
+struct InstanceDir {
+    dir: tempfile::TempDir,
+    /// Locked for as long as this instance lives. The kernel releases it even
+    /// after a crash, which is how a later start tells leftovers from a
+    /// running neighbour.
+    _in_use: File,
+}
+
+impl InstanceDir {
+    fn create(parent: &Path) -> Result<Self> {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        // Held across both the scan and the creation: otherwise a scan could
+        // find a new instance's directory before its lock was taken and
+        // delete it as abandoned.
+        let registry_path = parent.join(REGISTRY_LOCK);
+        let registry = File::create(&registry_path).with_context(|| format!("creating {}", registry_path.display()))?;
+        let abandoned = match registry.lock() {
+            Ok(()) => abandoned_instances(parent),
+            Err(e) => {
+                tracing::warn!(target: "s3db::cache", dir = %parent.display(), error = %e, "can't lock the cache dir, leaving old caches in place");
+                Vec::new()
+            }
+        };
+
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(INSTANCE_PREFIX);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder
+            .tempdir_in(parent)
+            .with_context(|| format!("creating a cache directory in {}", parent.display()))?;
+        let in_use = File::create(dir.path().join(INSTANCE_LOCK))
+            .with_context(|| format!("creating the lock of {}", dir.path().display()))?;
+        if let Err(e) = in_use.try_lock() {
+            tracing::warn!(target: "s3db::cache", dir = %dir.path().display(), error = %e, "can't lock this cache's own dir");
+        }
+        // Released before deleting, which can take long for a large cache;
+        // each leftover's own lock keeps other starts away from it.
+        drop(registry);
+        for (path, _held) in abandoned {
+            if let Err(e) = std::fs::remove_dir_all(&path) {
+                tracing::warn!(target: "s3db::cache", dir = %path.display(), error = %e, "couldn't remove an abandoned cache dir");
+            }
+        }
+        Ok(InstanceDir { dir, _in_use: in_use })
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+/// Cache directories under `parent` whose instance is gone, each with its
+/// lock now held by us. One with no lock file never finished starting or was
+/// already being removed.
+fn abandoned_instances(parent: &Path) -> Vec<(PathBuf, Option<File>)> {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(INSTANCE_PREFIX))
+        .filter_map(|entry| {
+            let path = entry.path();
+            match File::open(path.join(INSTANCE_LOCK)) {
+                Ok(lock) => lock.try_lock().is_ok().then_some((path, Some(lock))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some((path, None)),
+                Err(_) => None,
+            }
+        })
+        .collect()
+}
+
+/// Writes one body to a new file in `dir`. No fsync, unlike
+/// [`crate::local::files::write_atomic`]: that driver IS the source of truth,
+/// this is a cache and starts empty anyway, so there is nothing a power cut
+/// could lose.
+fn write_body(dir: &Path, bytes: &[u8]) -> Result<TempPath> {
+    // Recreated if something cleaned it away (a tmp reaper), or the cache
+    // would stay cold until the next restart.
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(dir)
         .with_context(|| format!("creating {}", dir.display()))?;
-    let tmp = tempfile::Builder::new()
-        .prefix(".s3db-cache-tmp-")
+    let mut file = tempfile::Builder::new()
+        .prefix("entry-")
         .tempfile_in(dir)
-        .with_context(|| format!("creating temp file in {}", dir.display()))?;
-    let tmp_path = tmp.into_temp_path();
-    tokio::fs::write(&tmp_path, bytes)
-        .await
-        .with_context(|| format!("writing {}", tmp_path.display()))?;
-    tmp_path
-        .persist(path)
-        .with_context(|| format!("moving temp file -> {}", path.display()))?;
-    Ok(())
+        .with_context(|| format!("creating a file in {}", dir.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("writing {}", file.path().display()))?;
+    Ok(file.into_temp_path())
+}
+
+fn open_cache_db(path: &Path) -> Result<Arc<Database>> {
+    let db = Database::create(path).with_context(|| format!("opening {}", path.display()))?;
+    Ok(Arc::new(db))
+}
+
+/// Stores `body` as `row` and deletes `dead`, in one transaction so a churny
+/// cache doesn't serialize an insert and its evictions against each other.
+fn write_row(db: &Database, row: u64, body: &[u8], dead: &[u64]) -> Result<()> {
+    let write_txn = db.begin_write().context("beginning cache write transaction")?;
+    {
+        let mut table = write_txn.open_table(CACHE_TABLE).context("opening cache table")?;
+        table.insert(row, body).context("writing cache entry")?;
+        for row in dead {
+            table.remove(row).context("removing evicted cache entry")?;
+        }
+    }
+    write_txn.commit().context("committing cache write")
+}
+
+fn read_row(db: &Database, row: u64) -> Result<Option<Vec<u8>>> {
+    let table = db.begin_read()?.open_table(CACHE_TABLE)?;
+    Ok(table.get(row)?.map(|body| body.value().to_vec()))
 }
 
 /// The actual storage behind [`CachedBackend`] -- see [`CacheBacking`] for
-/// the choice between the two. Every method takes what it needs from
-/// [`CacheConfig`] as a parameter rather than holding one, so the config
-/// stays a single copy on [`CachedBackend`] itself.
+/// the choice between them. `dir`/`db` are `None` when they couldn't be set
+/// up: the cache then never populates, rather than making its construction
+/// fallible.
 enum Store {
     Memory {
-        entries: Mutex<lru::LruCache<String, Entry>>,
-        total_bytes: Mutex<usize>,
+        index: Mutex<Index<Vec<u8>>>,
     },
     Disk {
-        dir: PathBuf,
-        index: Mutex<lru::LruCache<String, DiskEntry>>,
-        total_bytes: Mutex<usize>,
+        /// The file deletes itself with its last reference, so one being read
+        /// outlives its own eviction.
+        index: Mutex<Index<Arc<TempPath>>>,
+        dir: Option<InstanceDir>,
     },
     Redb {
-        /// `None` when opening the db failed -- degrades to "never
-        /// populates", same as `Disk`'s own failure handling, rather than
-        /// making cache construction fallible.
+        /// Shared with the blocking task that writes the row, so a caller
+        /// that stops waiting can't leave a row no entry knows about.
+        index: Arc<Mutex<Index<u64>>>,
         db: Option<Arc<Database>>,
-        index: Mutex<lru::LruCache<String, DiskEntry>>,
-        total_bytes: Mutex<usize>,
+        next_row: AtomicU64,
+        _dir: Option<InstanceDir>,
     },
 }
 
 impl Store {
     fn new(config: &CacheConfig) -> Self {
-        let capacity = std::num::NonZeroUsize::new(config.max_entries.max(1)).expect("max(1) is never zero");
+        let instance = |dir: &Path| {
+            InstanceDir::create(dir)
+                .inspect_err(|e| {
+                    tracing::warn!(target: "s3db::cache", dir = %dir.display(), error = %e, "failed to create the cache dir, caching nothing");
+                })
+                .ok()
+        };
         match &config.backing {
             CacheBacking::Memory => Store::Memory {
-                entries: Mutex::new(lru::LruCache::new(capacity)),
-                total_bytes: Mutex::new(0),
+                index: Mutex::new(Index::new(config)),
             },
-            CacheBacking::Disk { dir } => {
-                // Best-effort wipe+recreate -- see `CacheBacking::Disk`'s doc
-                // for why starting empty matters. A failure here just means
-                // every subsequent insert fails too (logged there, not
-                // fatal): the cache degrades to "never populates", writes
-                // still land on the real driver same as always.
-                let _ = std::fs::remove_dir_all(dir);
-                if let Err(e) = std::fs::create_dir_all(dir) {
-                    tracing::warn!(target: "s3db::cache", dir = %dir.display(), error = %e, "failed to create disk cache dir");
-                }
-                Store::Disk {
-                    dir: dir.clone(),
-                    index: Mutex::new(lru::LruCache::new(capacity)),
-                    total_bytes: Mutex::new(0),
-                }
-            }
+            CacheBacking::Disk { dir } => Store::Disk {
+                index: Mutex::new(Index::new(config)),
+                dir: instance(dir),
+            },
             CacheBacking::Redb { dir } => {
-                // Same "always starts empty" reasoning as `Disk`, but
-                // removing one file is O(1) regardless of how many rows it
-                // held -- unlike `remove_dir_all` walking every one of a
-                // large `Disk` cache's per-key files.
-                let path = dir.join(CACHE_DB_FILENAME);
-                let _ = std::fs::remove_file(&path);
-                let opened = std::fs::create_dir_all(dir)
-                    .with_context(|| format!("creating {}", dir.display()))
-                    .and_then(|()| Database::create(&path).with_context(|| format!("opening {}", path.display())))
-                    .and_then(|db| {
-                        // Database::create leaves the umask's mode (typically 0644); cached key
-                        // names must not be readable by other accounts.
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                                .with_context(|| format!("restricting {}", path.display()))?;
-                        }
-                        Ok(db)
-                    });
-                let db = match opened {
-                    Ok(db) => Some(Arc::new(db)),
-                    Err(e) => {
-                        tracing::warn!(target: "s3db::cache", path = %path.display(), error = %e, "failed to open redb cache db");
-                        None
-                    }
-                };
+                // Where versions up to 0.6.3 kept this cache. Nothing reads it
+                // any more and it can be as large as the cache was.
+                let _ = std::fs::remove_file(dir.join(CACHE_DB_FILENAME));
+                let dir = instance(dir);
+                let db = dir.as_ref().and_then(|dir| {
+                    open_cache_db(&dir.path().join(CACHE_DB_FILENAME))
+                        .inspect_err(|e| {
+                            tracing::warn!(target: "s3db::cache", error = %e, "failed to open redb cache db, caching nothing");
+                        })
+                        .ok()
+                });
                 Store::Redb {
+                    index: Arc::new(Mutex::new(Index::new(config))),
                     db,
-                    index: Mutex::new(lru::LruCache::new(capacity)),
-                    total_bytes: Mutex::new(0),
+                    next_row: AtomicU64::new(0),
+                    _dir: dir,
                 }
             }
+        }
+    }
+
+    fn begin_read(&self, key: &str) -> ReadTicket {
+        match self {
+            Store::Memory { index } => lock(index).begin_read(key),
+            Store::Disk { index, .. } => lock(index).begin_read(key),
+            Store::Redb { index, .. } => lock(index).begin_read(key),
+        }
+    }
+
+    fn invalidate(&self, key: &str) {
+        match self {
+            Store::Memory { index } => with_index(index, |index| index.invalidate(key)),
+            Store::Disk { index, .. } => with_index(index, |index| index.invalidate(key)),
+            // The row stays until the next insert's transaction takes it.
+            Store::Redb { index, .. } => lock(index).invalidate(key),
         }
     }
 
     async fn get_fresh(&self, key: &str, ttl: Duration) -> Option<(Vec<u8>, Option<String>)> {
         match self {
-            Store::Memory { entries, total_bytes } => {
-                let expired_bytes = {
-                    let mut entries = entries.lock().unwrap();
-                    let hit = entries.get(key)?;
-                    if hit.inserted_at.elapsed() > ttl {
-                        Some(entries.pop(key)?.bytes.len())
-                    } else {
-                        return Some((hit.bytes.clone(), hit.etag.clone()));
-                    }
-                };
-                if let Some(len) = expired_bytes {
-                    let mut total = total_bytes.lock().unwrap();
-                    *total = total.saturating_sub(len);
-                }
-                None
-            }
-            Store::Disk { dir, index, .. } => {
-                let (path, etag, expired) = {
-                    let mut idx = index.lock().unwrap();
-                    let hit = idx.get(key)?;
-                    (
-                        disk_path(dir, key).ok()?,
-                        hit.etag.clone(),
-                        hit.inserted_at.elapsed() > ttl,
-                    )
-                };
-                if expired {
-                    self.remove(key).await;
-                    return None;
-                }
-                match tokio::fs::read(&path).await {
+            Store::Memory { index } => with_index(index, |index| index.lookup(key, ttl)),
+            Store::Disk { index, .. } => {
+                let (path, etag) = with_index(index, |index| index.lookup(key, ttl))?;
+                match tokio::fs::read(&**path).await {
                     Ok(bytes) => Some((bytes, etag)),
                     Err(_) => {
-                        // Evicted/lost out from under the index somehow
-                        // (disk cleared by hand, filesystem issue) -- treat
-                        // as a miss and drop the now-stale index entry.
-                        self.remove(key).await;
+                        // Cleared by hand or by a tmp reaper: a miss.
+                        with_index(index, |index| {
+                            index.discard_lost(key, |body| Arc::ptr_eq(body, &path));
+                        });
                         None
                     }
                 }
             }
-            Store::Redb { db, index, .. } => {
+            Store::Redb { index, db, .. } => {
                 let db = db.clone()?;
-                let (etag, expired) = {
-                    let mut idx = index.lock().unwrap();
-                    let hit = idx.get(key)?;
-                    (hit.etag.clone(), hit.inserted_at.elapsed() > ttl)
-                };
-                if expired {
-                    self.remove(key).await;
-                    return None;
-                }
-                let key_owned = key.to_string();
-                let bytes = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
-                    let read_txn = db.begin_read().ok()?;
-                    let table = read_txn.open_table(CACHE_TABLE).ok()?;
-                    Some(table.get(key_owned.as_str()).ok()??.value().to_vec())
-                })
-                .await
-                .ok()?;
-                match bytes {
-                    Some(bytes) => Some((bytes, etag)),
-                    None => {
-                        // Same "lost out from under the index" tolerance as
-                        // `Disk` -- treat as a miss and drop the stale entry.
-                        self.remove(key).await;
+                let (row, etag) = lock(index).lookup(key, ttl)?;
+                match tokio::task::spawn_blocking(move || read_row(&db, row)).await {
+                    Ok(Ok(Some(bytes))) => Some((bytes, etag)),
+                    // Unreadable, or replaced and deleted since the lookup.
+                    _ => {
+                        lock(index).discard_lost(key, |body| *body == row);
                         None
                     }
                 }
@@ -302,130 +520,58 @@ impl Store {
         }
     }
 
-    async fn insert(&self, key: &str, bytes: Vec<u8>, etag: Option<String>, max_bytes: Option<usize>) {
+    /// Best-effort: the driver already has this object, so a failure to store
+    /// it only leaves the key cold.
+    async fn insert(
+        &self,
+        key: &str,
+        ticket: ReadTicket,
+        bytes: Vec<u8>,
+        etag: Option<String>,
+        max_bytes: Option<usize>,
+    ) {
+        let size = bytes.len();
         match self {
-            Store::Memory { entries, total_bytes } => {
-                let new_len = bytes.len();
-                let mut entries = entries.lock().unwrap();
-                let mut total = total_bytes.lock().unwrap();
-                if let Some((_, evicted)) = entries.push(
-                    key.to_string(),
-                    Entry {
-                        bytes,
-                        etag,
-                        inserted_at: Instant::now(),
-                    },
-                ) {
-                    *total = total.saturating_sub(evicted.bytes.len());
-                }
-                *total += new_len;
-                if let Some(max_bytes) = max_bytes {
-                    while *total > max_bytes {
-                        let Some((_, evicted)) = entries.pop_lru() else { break };
-                        *total = total.saturating_sub(evicted.bytes.len());
-                    }
-                }
+            Store::Memory { index } => {
+                with_index(index, |index| index.insert(key, &ticket, bytes, size, etag, max_bytes));
             }
-            Store::Disk {
-                dir,
-                index,
-                total_bytes,
-            } => {
-                let Ok(path) = disk_path(dir, key) else { return };
-                let new_len = bytes.len();
-                if let Err(e) = write_cache_file(&path, &bytes).await {
-                    // Best-effort: the real write already landed on the
-                    // driver (this only ever runs after that succeeded) --
-                    // a disk-cache write failure just means this key stays
-                    // cold, not a failed request.
-                    tracing::warn!(target: "s3db::cache", key, error = %e, "failed to write disk cache entry");
+            Store::Disk { index, dir } => {
+                let Some(dir) = dir else { return };
+                if !lock(index).accepts(key, &ticket) {
                     return;
                 }
-                let mut evict_paths = Vec::new();
-                {
-                    let mut idx = index.lock().unwrap();
-                    let mut total = total_bytes.lock().unwrap();
-                    if let Some((evicted_key, evicted)) = idx.push(
-                        key.to_string(),
-                        DiskEntry {
-                            etag,
-                            size: new_len,
-                            inserted_at: Instant::now(),
-                        },
-                    ) {
-                        *total = total.saturating_sub(evicted.size);
-                        if let Ok(p) = disk_path(dir, &evicted_key) {
-                            evict_paths.push(p);
-                        }
+                let dir = dir.path().to_path_buf();
+                match tokio::task::spawn_blocking(move || write_body(&dir, &bytes)).await {
+                    Ok(Ok(path)) => with_index(index, |index| {
+                        index.insert(key, &ticket, Arc::new(path), size, etag, max_bytes);
+                    }),
+                    Ok(Err(e)) => {
+                        tracing::warn!(target: "s3db::cache", key, error = %e, "failed to write disk cache entry");
                     }
-                    *total += new_len;
-                    if let Some(max_bytes) = max_bytes {
-                        while *total > max_bytes {
-                            let Some((evicted_key, evicted)) = idx.pop_lru() else {
-                                break;
-                            };
-                            *total = total.saturating_sub(evicted.size);
-                            if let Ok(p) = disk_path(dir, &evicted_key) {
-                                evict_paths.push(p);
-                            }
-                        }
-                    }
-                }
-                for p in evict_paths {
-                    let _ = tokio::fs::remove_file(p).await;
+                    Err(e) => tracing::warn!(target: "s3db::cache", error = %e, "disk cache write task panicked"),
                 }
             }
-            Store::Redb { db, index, total_bytes } => {
+            Store::Redb {
+                index, db, next_row, ..
+            } => {
                 let Some(db) = db.clone() else { return };
-                let new_len = bytes.len();
-                let mut evicted_keys = Vec::new();
-                {
-                    let mut idx = index.lock().unwrap();
-                    let mut total = total_bytes.lock().unwrap();
-                    if let Some((evicted_key, evicted)) = idx.push(
-                        key.to_string(),
-                        DiskEntry {
-                            etag,
-                            size: new_len,
-                            inserted_at: Instant::now(),
-                        },
-                    ) {
-                        *total = total.saturating_sub(evicted.size);
-                        evicted_keys.push(evicted_key);
-                    }
-                    *total += new_len;
-                    if let Some(max_bytes) = max_bytes {
-                        while *total > max_bytes {
-                            let Some((evicted_key, evicted)) = idx.pop_lru() else {
-                                break;
-                            };
-                            *total = total.saturating_sub(evicted.size);
-                            evicted_keys.push(evicted_key);
-                        }
-                    }
+                if !lock(index).accepts(key, &ticket) {
+                    return;
                 }
-                let key_owned = key.to_string();
-                // The new row and every eviction land in one write
-                // transaction -- not one transaction per file removal like
-                // `Disk` -- so a churny cache doesn't serialize insert and
-                // eviction as separate redb transactions against each other.
-                let result = tokio::task::spawn_blocking(move || -> Result<()> {
-                    let write_txn = db.begin_write().context("beginning cache write transaction")?;
-                    {
-                        let mut table = write_txn.open_table(CACHE_TABLE).context("opening cache table")?;
-                        table
-                            .insert(key_owned.as_str(), bytes.as_slice())
-                            .context("writing cache entry")?;
-                        for evicted_key in &evicted_keys {
-                            table
-                                .remove(evicted_key.as_str())
-                                .context("removing evicted cache entry")?;
-                        }
+                let index = Arc::clone(index);
+                let row = next_row.fetch_add(1, Ordering::Relaxed);
+                let owned_key = key.to_string();
+                let task = tokio::task::spawn_blocking(move || {
+                    let dead = std::mem::take(&mut lock(&index).dead);
+                    let written = write_row(&db, row, &bytes, &dead);
+                    let mut index = lock(&index);
+                    match written {
+                        Ok(()) => index.insert(&owned_key, &ticket, row, size, etag, max_bytes),
+                        Err(_) => index.dead.extend(dead),
                     }
-                    write_txn.commit().context("committing cache write")
-                })
-                .await;
-                match result {
+                    written
+                });
+                match task.await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         tracing::warn!(target: "s3db::cache", key, error = %e, "failed to write redb cache entry");
@@ -435,60 +581,19 @@ impl Store {
             }
         }
     }
+}
 
-    async fn remove(&self, key: &str) {
-        match self {
-            Store::Memory { entries, total_bytes } => {
-                let mut entries = entries.lock().unwrap();
-                if let Some(evicted) = entries.pop(key) {
-                    let mut total = total_bytes.lock().unwrap();
-                    *total = total.saturating_sub(evicted.bytes.len());
-                }
-            }
-            Store::Disk {
-                dir,
-                index,
-                total_bytes,
-            } => {
-                let removed_size = {
-                    let mut idx = index.lock().unwrap();
-                    idx.pop(key).map(|e| e.size)
-                };
-                if let Some(size) = removed_size {
-                    {
-                        let mut total = total_bytes.lock().unwrap();
-                        *total = total.saturating_sub(size);
-                    }
-                    if let Ok(path) = disk_path(dir, key) {
-                        let _ = tokio::fs::remove_file(path).await;
-                    }
-                }
-            }
-            Store::Redb { db, index, total_bytes } => {
-                let removed_size = {
-                    let mut idx = index.lock().unwrap();
-                    idx.pop(key).map(|e| e.size)
-                };
-                let Some(size) = removed_size else { return };
-                {
-                    let mut total = total_bytes.lock().unwrap();
-                    *total = total.saturating_sub(size);
-                }
-                let Some(db) = db.clone() else { return };
-                let key_owned = key.to_string();
-                let result = tokio::task::spawn_blocking(move || -> Result<()> {
-                    let write_txn = db.begin_write().context("beginning cache write transaction")?;
-                    {
-                        let mut table = write_txn.open_table(CACHE_TABLE).context("opening cache table")?;
-                        table.remove(key_owned.as_str()).context("removing cache entry")?;
-                    }
-                    write_txn.commit().context("committing cache removal")
-                })
-                .await;
-                if let Ok(Err(e)) = result {
-                    tracing::warn!(target: "s3db::cache", key, error = %e, "failed to remove redb cache entry");
-                }
-            }
+/// Invalidates `keys` when dropped, so a write whose caller stops waiting for
+/// it still does: the driver may have applied it by then.
+struct InvalidateOnDrop<'a> {
+    store: &'a Store,
+    keys: Vec<&'a str>,
+}
+
+impl Drop for InvalidateOnDrop<'_> {
+    fn drop(&mut self) {
+        for key in &self.keys {
+            self.store.invalidate(key);
         }
     }
 }
@@ -529,11 +634,8 @@ impl crate::atomic::AtomicBackend for CachedBackend {
             .inner
             .as_atomic()
             .context("CachedBackend::commit_batch: the wrapped backend has no native transaction")?;
-        let result = inner.commit_batch(ops).await;
-        for key in touched {
-            self.remove(&key).await;
-        }
-        result
+        let _invalidate = self.invalidate_on_drop(touched.iter().map(String::as_str));
+        inner.commit_batch(ops).await
     }
 }
 
@@ -556,12 +658,23 @@ impl CachedBackend {
         self.store.get_fresh(key, self.config.ttl).await
     }
 
-    async fn insert(&self, key: &str, bytes: Vec<u8>, etag: Option<String>) {
-        self.store.insert(key, bytes, etag, self.config.max_bytes).await;
+    /// Reads `key` from the driver and caches the answer, unless a write
+    /// through this cache overtook the read: its result is then still right
+    /// for a caller that asked before the write, but not for the next one.
+    async fn fetch(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        let ticket = self.store.begin_read(key);
+        let (bytes, etag) = self.inner.get(key).await?;
+        self.store
+            .insert(key, ticket, bytes.clone(), etag.clone(), self.config.max_bytes)
+            .await;
+        Ok((bytes, etag))
     }
 
-    async fn remove(&self, key: &str) {
-        self.store.remove(key).await;
+    fn invalidate_on_drop<'a>(&'a self, keys: impl IntoIterator<Item = &'a str>) -> InvalidateOnDrop<'a> {
+        InvalidateOnDrop {
+            store: &self.store,
+            keys: keys.into_iter().collect(),
+        }
     }
 }
 
@@ -593,9 +706,7 @@ impl Backend for CachedBackend {
         if let Some(hit) = self.get_fresh(key).await {
             return Ok(hit);
         }
-        let (bytes, etag) = self.inner.get(key).await?;
-        self.insert(key, bytes.clone(), etag.clone()).await;
-        Ok((bytes, etag))
+        self.fetch(key).await
     }
 
     /// Write-through: once the driver actually confirms the write
@@ -608,37 +719,33 @@ impl Backend for CachedBackend {
     /// reasoning `RequestCache` uses: there's no confirmed body to cache,
     /// so a forced re-fetch on the next `get` is the only correct fallback.
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        let invalidate = self.invalidate_on_drop([key]);
         let result = self.inner.put_cas(key, body, expected_etag).await;
-        match &result {
-            Ok(Cas::Ok) => match self.inner.get(key).await {
-                Ok((bytes, etag)) => self.insert(key, bytes, etag).await,
-                Err(_) => self.remove(key).await,
-            },
-            _ => self.remove(key).await,
+        // Before the refresh, whose own read this would otherwise refuse.
+        drop(invalidate);
+        if matches!(result, Ok(Cas::Ok)) {
+            // The write itself succeeded; failing to refresh only leaves the
+            // key uncached.
+            let _ = self.fetch(key).await;
         }
         result
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        let result = self.inner.delete(key).await;
-        self.remove(key).await;
-        result
+        let _invalidate = self.invalidate_on_drop([key]);
+        self.inner.delete(key).await
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
-        let result = self.inner.delete_many(keys).await;
-        for key in keys {
-            self.remove(key).await;
-        }
-        result
+        let _invalidate = self.invalidate_on_drop(keys.iter().map(String::as_str));
+        self.inner.delete_many(keys).await
     }
 
     /// Invalidates whatever the outcome: a `Conflict` means the stored value
     /// moved past what this cache may hold, an `Err` leaves it unknown.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
-        let result = self.inner.delete_cas(key, expected_etag).await;
-        self.remove(key).await;
-        result
+        let _invalidate = self.invalidate_on_drop([key]);
+        self.inner.delete_cas(key, expected_etag).await
     }
 
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<crate::backend::ListPage> {
@@ -653,8 +760,11 @@ impl Backend for CachedBackend {
         self.inner.get_range(key, offset, len).await
     }
 
+    /// Invalidates whatever the outcome, like [`Self::delete_cas`]; the body
+    /// is not cached, being too large to buffer is why it is streamed.
     #[cfg(feature = "streaming")]
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
+        let _invalidate = self.invalidate_on_drop([key]);
         self.inner.put_stream(key, source).await
     }
 
@@ -707,7 +817,7 @@ impl<T> TypedCache<T> {
     pub fn get(&self, name: &str) -> Option<(Arc<T>, Option<String>)> {
         let mut entries = self.entries.lock().unwrap();
         let hit = entries.get(name)?;
-        if hit.inserted_at.elapsed() > self.config.ttl {
+        if hit.inserted_at.elapsed() >= self.config.ttl {
             entries.pop(name);
             return None;
         }
