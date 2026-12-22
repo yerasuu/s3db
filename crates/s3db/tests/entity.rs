@@ -335,3 +335,33 @@ async fn find_by_ignores_a_claim_the_entity_has_since_moved_away_from() {
         None
     );
 }
+
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize, Entity)]
+#[entity(collection = ".conf/gadgets")]
+struct Gadget {
+    #[entity(key)]
+    r#mod: String,
+    #[entity(index)]
+    r#type: String,
+}
+
+#[tokio::test]
+async fn raw_identifier_fields_derive_under_their_plain_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher(dir.path());
+    let gadget = Gadget {
+        r#mod: "g1".into(),
+        r#type: "lamp".into(),
+    };
+    gadget.put(&backend, &cipher, None).await.unwrap();
+    assert!(gadget.claim_type(&backend, &cipher).await.unwrap());
+
+    assert_eq!(
+        Gadget::TYPE_INDEX.key("lamp").unwrap(),
+        ".conf/gadgets.index/type/lamp.json"
+    );
+    assert_eq!(
+        Gadget::find_by_type(&backend, &cipher, "lamp").await.unwrap(),
+        Some(gadget)
+    );
+}

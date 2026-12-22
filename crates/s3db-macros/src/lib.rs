@@ -10,6 +10,7 @@
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
+use syn::ext::IdentExt;
 use syn::{Data, DeriveInput, Fields, Lit, Meta, parse_macro_input};
 
 /// Container attribute: `#[entity(collection = "...")]`, optional
@@ -189,8 +190,11 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let mut index_methods = Vec::new();
     for index in &index_fields {
         let field_ident = &index.ident;
-        let const_name = format_ident!("{}_INDEX", field_ident.to_string().to_uppercase());
-        let pointer_name = format_ident!("__{struct_name}{}Pointer", to_camel(&field_ident.to_string()));
+        // `r#type` prints with its prefix, which is no part of the name and
+        // can't appear inside a longer identifier.
+        let field_name = field_ident.unraw().to_string();
+        let const_name = format_ident!("{}_INDEX", field_name.to_uppercase());
+        let pointer_name = format_ident!("__{}{}Pointer", struct_name.unraw(), to_camel(&field_name));
         // Never bare `collection_prefix`: `Collection::list_names` scans its
         // whole prefix *recursively* (no directory boundary in an S3-style
         // key space), so an index nested directly under the entity's own
@@ -201,7 +205,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             .root
             .clone()
             .unwrap_or_else(|| format!("{collection_prefix}.index"));
-        let kind = index.kind.clone().unwrap_or_else(|| field_ident.to_string());
+        let kind = index.kind.clone().unwrap_or_else(|| field_name.clone());
         let pointer_field = index
             .pointer_field
             .clone()
@@ -210,10 +214,11 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             Segment::Raw => quote! { s3db::Segment::Raw },
             Segment::Base64 => quote! { s3db::Segment::Base64 },
         };
-        let find_by = format_ident!("find_by_{field_ident}");
-        let claim = format_ident!("claim_{field_ident}");
-        let release = format_ident!("release_{field_ident}");
-        let claim_op = format_ident!("{field_ident}_claim_op");
+        let plain_ident = field_ident.unraw();
+        let find_by = format_ident!("find_by_{}", plain_ident);
+        let claim = format_ident!("claim_{}", plain_ident);
+        let release = format_ident!("release_{}", plain_ident);
+        let claim_op = format_ident!("{}_claim_op", plain_ident);
 
         index_items.push(quote! {
             #[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
