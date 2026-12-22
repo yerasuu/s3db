@@ -132,7 +132,8 @@ pub enum LocalEngine {
         note = "one real file plus two CAS sidecars per key -- migrate with `s3db-local-migrate` to `LocalEngine::Redb` (a single file, real ACID CAS)"
     )]
     Files,
-    /// A single `redb` database file — see [`crate::local::redb_backend`].
-    /// Real ACID transactions, native range scans, no CAS emulation.
+    /// A single `redb` database file — see [`crate::RedbBackend`].
+    /// Real ACID transactions, native range scans, no CAS emulation. Only one
+    /// backend instance, across all processes, can have it open at a time.
     Redb,
 }

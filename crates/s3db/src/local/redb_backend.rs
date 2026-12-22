@@ -15,6 +15,11 @@
 //! above it, so an etag never comes back (see [`super::next_version`]). An
 //! older version opens the same file and simply doesn't look at that table.
 //!
+//! `redb` locks that file exclusively, so it has one [`RedbBackend`] at a
+//! time: the first operation takes the lock and it is held until the backend
+//! is dropped. A second backend on the same directory, in this process or
+//! another, gets an error from its own first operation. Share one instance.
+//!
 //! `redb::Database` is safe to share across threads but its own operations
 //! are synchronous — every method here runs its actual redb call inside
 //! [`tokio::task::spawn_blocking`] so a contended write transaction (redb

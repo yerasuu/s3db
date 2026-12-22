@@ -42,6 +42,8 @@ async fn set_email(config_text: &str, passphrase: &str, email: &str) -> anyhow::
 | `r2` | `R2Params { bucket, account_id, access_key_id, secret_access_key }` |
 | `local` | `LocalParams { bucket, engine }` — a filesystem directory, `engine = "redb"` (single file, real ACID CAS) or the deprecated `"files"` |
 
+With `engine = "redb"` one backend instance owns the database file: it takes the lock on its first operation and keeps it until dropped. Any other opener fails while it does, whether a second process, `s3db-inspect` against a live directory or a second backend built in the same process. Share one `Arc<dyn Backend>` instead.
+
 Every tuning type — `ResilienceConfig`, `CacheConfig`, `GcConfig`, `ExpiryConfig`, `LsmMaintenanceConfig`, `MemoryBudget`, `EncryptionMode` — loads from the same config file, `#[serde(default)]` so it only spells out what it changes:
 
 ```toml
