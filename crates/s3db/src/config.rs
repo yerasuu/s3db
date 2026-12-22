@@ -133,7 +133,7 @@ pub enum LocalEngine {
     )]
     Files,
     /// A single `redb` database file — see [`crate::RedbBackend`].
-    /// Real ACID transactions, native range scans, no CAS emulation. Only one
-    /// backend instance, across all processes, can have it open at a time.
+    /// Real ACID transactions, native range scans, no CAS emulation.
+    /// Several processes can have it open and write to it.
     Redb,
 }

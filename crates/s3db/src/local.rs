@@ -22,6 +22,7 @@
 
 mod files;
 mod redb_backend;
+mod shared_database;
 
 use crate::backend::{Backend, Cas, DeleteOutcome};
 use crate::config::{LocalEngine, LocalParams};

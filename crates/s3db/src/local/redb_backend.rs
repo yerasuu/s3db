@@ -15,16 +15,16 @@
 //! above it, so an etag never comes back (see [`super::next_version`]). An
 //! older version opens the same file and simply doesn't look at that table.
 //!
-//! `redb` locks that file exclusively, so it has one [`RedbBackend`] at a
-//! time: the first operation takes the lock and it is held until the backend
-//! is dropped. A second backend on the same directory, in this process or
-//! another, gets an error from its own first operation. Share one instance.
-//!
 //! `redb::Database` is safe to share across threads but its own operations
 //! are synchronous — every method here runs its actual redb call inside
 //! [`tokio::task::spawn_blocking`] so a contended write transaction (redb
 //! serializes its own writers internally) stalls a blocking-pool thread,
 //! never the async runtime.
+//!
+//! Several processes may have the same directory open and all of them write,
+//! one write transaction at a time — see [`super::shared_database`].
+//! A write whose process was killed before it returned may still come up, whole,
+//! with the next write of another one.
 //!
 //! Also implements [`AtomicBackend`]: a real write transaction can commit
 //! several keys — updates included, not just creates — as one all-or-
@@ -38,13 +38,14 @@
 //! arbitrary `[start, end)` bound — the primitive
 //! [`crate::index::SecondaryIndex::resolve_range`] uses.
 
+use super::shared_database::SharedDatabase;
 use super::{DB_FILENAME, files, next_version};
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use crate::backend::{Backend, Cas, DeleteOutcome, permanent};
 use crate::config::LocalParams;
 use crate::range::RangeBackend;
 use anyhow::{Context, Result, bail};
-use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table, TableDefinition};
+use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, Table, TableDefinition};
 #[cfg(feature = "streaming")]
 use std::path::Path;
 use std::path::PathBuf;
@@ -122,7 +123,7 @@ fn create_dir_private(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// `redb::Database::create` writes a new file with whatever the process
+/// [`SharedDatabase::create`] writes a new file with whatever the process
 /// umask leaves it (typically `0644`, world-readable) -- every row's body
 /// is sealed regardless, but a key name is not nothing either, so this
 /// closes the one part of a fresh local bucket that was readable without
@@ -159,7 +160,7 @@ pub struct RedbBackend {
     /// blocking call, not an async one, but the "don't fail at
     /// construction" principle is the same as every other driver's `new()`.
     root: PathBuf,
-    db: OnceCell<Arc<Database>>,
+    db: OnceCell<Arc<SharedDatabase>>,
 }
 
 impl RedbBackend {
@@ -170,11 +171,11 @@ impl RedbBackend {
         }
     }
 
-    async fn database(&self) -> Result<&Arc<Database>> {
+    async fn database(&self) -> Result<&Arc<SharedDatabase>> {
         self.open(FilesData::Refuse).await
     }
 
-    async fn open(&self, files_data: FilesData) -> Result<&Arc<Database>> {
+    async fn open(&self, files_data: FilesData) -> Result<&Arc<SharedDatabase>> {
         self.db
             .get_or_try_init(|| async {
                 let root = self.root.clone();
@@ -188,16 +189,16 @@ impl RedbBackend {
                     if refuses && missing && files::holds_data(&root)? {
                         return Err(refusal(&root));
                     }
-                    // `Database::create` opens the file if it's already a
+                    // `SharedDatabase::create` opens the file if it's already a
                     // valid redb database, and initializes a fresh one if
                     // it's missing or empty -- there's no separate
                     // "does this already exist" branch to write here.
-                    let db = Database::create(&path).with_context(|| format!("opening {}", path.display()))?;
+                    let db = SharedDatabase::create(&path).with_context(|| format!("opening {}", path.display()))?;
                     restrict_to_owner(&path)
                         .with_context(|| format!("restricting permissions on {}", path.display()))?;
                     // A file left by a migration that never committed, or by
                     // a version that did create it over `files` data.
-                    if refuses && !missing && !has_table(&db)? && files::holds_data(&root)? {
+                    if refuses && !missing && !has_table(&*db)? && files::holds_data(&root)? {
                         return Err(refusal(&root));
                     }
                     Ok(Arc::new(db))

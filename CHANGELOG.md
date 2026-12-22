@@ -315,6 +315,10 @@ Changes since v0.6.3.
   the request was at fault, is retried and counts against the circuit breaker.
 - `s3`/`r2`: backends that share a spool directory, as two do with the default
   `local_dir`, no longer replay each other's pending writes.
+- `local` `redb` engine: several processes, and several backends in one process,
+  can have the same directory open and write to it; a second one used to get an
+  error. v0.6.3 and older still need it to themselves: whichever comes second,
+  an old process or a new one, is refused.
 - `local`: etags are never reissued after a delete.
 - `local` files engine: invalid keys are permanent errors, and listing a page
   stops at its end.
