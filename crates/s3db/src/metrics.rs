@@ -24,6 +24,13 @@ pub trait MetricsRecorder: Send + Sync + std::fmt::Debug {
     fn gauge(&self, name: &str, value: f64);
 }
 
+/// Escapes a value going inside `label="..."` in a metric name. Recorders
+/// receive names already formatted, so only whoever builds the label can tell
+/// its value from the syntax around it.
+pub(crate) fn escape_label_value(value: &str) -> String {
+    value.replace('\\', r"\\").replace('"', r#"\""#).replace('\n', r"\n")
+}
+
 /// Discards everything -- the default for a caller that doesn't care to
 /// wire up real metrics, so [`crate::resilience::MeteredBackend`] never
 /// needs an `Option<Arc<dyn MetricsRecorder>>` scattered through its call

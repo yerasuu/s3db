@@ -49,7 +49,7 @@
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::index::Segment;
-use crate::metrics::MetricsRecorder;
+use crate::metrics::{MetricsRecorder, escape_label_value};
 use crate::payload::{MAX_OBJECT_BYTES, delete_object, get_json, list_all_keys, put_json};
 use crate::shard::shard_of;
 use anyhow::{Context, Result, anyhow, bail};
@@ -451,11 +451,12 @@ impl ShardedIndex {
         let epoch = self.current_epoch(backend, cipher).await?;
         let shard_count = 1u32 << epoch.prefix_bits.min(31);
         let mut counts = Vec::with_capacity(shard_count as usize);
+        let kind = escape_label_value(&self.kind);
         for shard in 0..shard_count {
             let prefix = self.shard_prefix(shard, epoch.prefix_bits);
             let count = list_all_keys(backend, &prefix).await?.len();
             metrics.gauge(
-                &format!("s3db_shard_occupancy{{kind=\"{}\",shard=\"{shard}\"}}", self.kind),
+                &format!("s3db_shard_occupancy{{kind=\"{kind}\",shard=\"{shard}\"}}"),
                 count as f64,
             );
             counts.push(count);
