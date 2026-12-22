@@ -1,0 +1,205 @@
+//! What a backup id keeps apart: runs of the same collection, and collections
+//! whose prefixes nest.
+
+use anyhow::{Result, bail};
+use s3db::backup::{backup_collection, restore_collection};
+use s3db::{
+    Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, get_json,
+    list_all_keys, put_json,
+};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// A backend that refuses every write once `writes_left` runs out.
+#[derive(Debug)]
+struct Dying {
+    inner: LocalBackend,
+    writes_left: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Backend for Dying {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.inner.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        let left = self.writes_left.load(Ordering::SeqCst);
+        if left == 0 {
+            bail!("no writes left for {key}");
+        }
+        self.writes_left.store(left - 1, Ordering::SeqCst);
+        self.inner.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.inner.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.inner.delete_many(keys).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
+        self.inner.put_stream(key, source).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
+        self.inner.get_stream(key, dest).await
+    }
+}
+
+fn local(root: &Path) -> LocalBackend {
+    LocalBackend::new(&LocalParams {
+        bucket: root.to_string_lossy().into_owned(),
+        engine: LocalEngine::Redb,
+    })
+}
+
+fn cipher() -> Cipher {
+    Cipher::from_key(&[7; 32], CipherAlgorithm::default())
+}
+
+async fn put(backend: &dyn Backend, collection: &Collection, name: &str, value: u32) {
+    let (_, etag) = backend.get(&collection.key(name).unwrap()).await.unwrap();
+    let cas = collection.put(backend, &cipher(), name, &value, etag.as_deref()).await;
+    assert_eq!(cas.unwrap(), Cas::Ok);
+}
+
+/// Every entry of `collection`, by name.
+async fn entries(backend: &dyn Backend, collection: &Collection) -> Vec<(String, u32)> {
+    let mut entries = Vec::new();
+    for name in collection.list_names(backend).await.unwrap() {
+        let (value, _) = collection.get::<u32>(backend, &cipher(), &name).await.unwrap();
+        entries.push((name, value.unwrap()));
+    }
+    entries
+}
+
+async fn back_up(from: &dyn Backend, to: &dyn Backend, collection: &Collection) -> Result<usize> {
+    let manifest = backup_collection(from, &cipher(), to, &cipher(), collection, "daily", true).await?;
+    Ok(manifest.entity_count)
+}
+
+/// What restoring `collection` into an empty bucket gives.
+async fn restored(backup: &dyn Backend, collection: &Collection) -> Vec<(String, u32)> {
+    let dir = tempfile::tempdir().unwrap();
+    let fresh = local(dir.path());
+    restore_collection(backup, &cipher(), &fresh, &cipher(), collection, "daily")
+        .await
+        .unwrap();
+    entries(&fresh, collection).await
+}
+
+fn named(entries: &[(&str, u32)]) -> Vec<(String, u32)> {
+    entries.iter().map(|(name, value)| (name.to_string(), *value)).collect()
+}
+
+const USERS: Collection = Collection::new("users");
+
+#[tokio::test]
+async fn a_finished_backup_is_not_written_to_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (live, backup) = (local(&dir.path().join("live")), local(&dir.path().join("backup")));
+    put(&live, &USERS, "a", 1).await;
+    assert_eq!(back_up(&live, &backup, &USERS).await.unwrap(), 1);
+
+    put(&live, &USERS, "a", 2).await;
+    put(&live, &USERS, "b", 2).await;
+    let error = back_up(&live, &backup, &USERS).await.unwrap_err();
+    assert!(error.to_string().contains("daily"), "{error}");
+
+    assert_eq!(restored(&backup, &USERS).await, named(&[("a", 1)]));
+}
+
+/// The first run dies after its first write; by the second one that entry
+/// has changed.
+#[tokio::test]
+async fn an_interrupted_backup_run_again_holds_the_current_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = local(&dir.path().join("live"));
+    let backup = Dying {
+        inner: local(&dir.path().join("backup")),
+        writes_left: AtomicUsize::new(1),
+    };
+    put(&live, &USERS, "a", 1).await;
+    put(&live, &USERS, "b", 1).await;
+    assert!(back_up(&live, &backup, &USERS).await.is_err());
+
+    backup.writes_left.store(usize::MAX, Ordering::SeqCst);
+    put(&live, &USERS, "a", 2).await;
+    assert_eq!(back_up(&live, &backup, &USERS).await.unwrap(), 2);
+
+    assert_eq!(restored(&backup, &USERS).await, named(&[("a", 2), ("b", 1)]));
+}
+
+/// Finishing it would produce a backup whose restore never adds up.
+#[tokio::test]
+async fn an_interrupted_backup_holding_a_deleted_entry_is_not_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = local(&dir.path().join("live"));
+    let backup = Dying {
+        inner: local(&dir.path().join("backup")),
+        writes_left: AtomicUsize::new(1),
+    };
+    put(&live, &USERS, "a", 1).await;
+    put(&live, &USERS, "b", 1).await;
+    assert!(back_up(&live, &backup, &USERS).await.is_err());
+
+    backup.writes_left.store(usize::MAX, Ordering::SeqCst);
+    live.delete(&USERS.key("a").unwrap()).await.unwrap();
+    let error = back_up(&live, &backup, &USERS).await.unwrap_err();
+    assert!(error.to_string().contains("users/a.json"), "{error}");
+}
+
+/// Live keys of the two never meet: one's entries end in `/meta.json`.
+#[tokio::test]
+async fn collections_with_nested_prefixes_share_a_backup_id() {
+    const REPOS: Collection = Collection::new_with_suffix("repos", "/meta.json");
+    const HOOKS: Collection = Collection::new("repos/hooks");
+    for order in [[&REPOS, &HOOKS], [&HOOKS, &REPOS]] {
+        let dir = tempfile::tempdir().unwrap();
+        let (live, backup) = (local(&dir.path().join("live")), local(&dir.path().join("backup")));
+        put(&live, &REPOS, "web", 1).await;
+        put(&live, &HOOKS, "push", 2).await;
+        for collection in order {
+            assert_eq!(back_up(&live, &backup, collection).await.unwrap(), 1);
+        }
+
+        assert_eq!(restored(&backup, &REPOS).await, named(&[("web", 1)]));
+        assert_eq!(restored(&backup, &HOOKS).await, named(&[("push", 2)]));
+    }
+}
+
+/// Moves a backup of `repos/hooks` to where 0.6.3 and earlier wrote it.
+#[tokio::test]
+async fn a_nested_backup_from_an_older_version_is_still_found() {
+    const HOOKS: Collection = Collection::new("repos/hooks");
+    let dir = tempfile::tempdir().unwrap();
+    let (live, backup) = (local(&dir.path().join("live")), local(&dir.path().join("backup")));
+    put(&live, &HOOKS, "push", 2).await;
+    let manifest = backup_collection(&live, &cipher(), &backup, &cipher(), &HOOKS, "daily", true)
+        .await
+        .unwrap();
+    for key in list_all_keys(&backup, ".conf/backups/").await.unwrap() {
+        backup.delete(&key).await.unwrap();
+    }
+    let old = ".conf/backups/daily/repos/hooks";
+    put_json(&backup, &format!("{old}/push.json"), &2u32, None, &cipher())
+        .await
+        .unwrap();
+    put_json(&backup, &format!("{old}.manifest.json"), &manifest, None, &cipher())
+        .await
+        .unwrap();
+
+    assert_eq!(restored(&backup, &HOOKS).await, named(&[("push", 2)]));
+    assert!(back_up(&live, &backup, &HOOKS).await.is_err(), "the id is taken");
+    let kept = get_json::<u32>(&backup, &format!("{old}/push.json"), &cipher()).await;
+    assert_eq!(kept.unwrap().0, 2);
+}

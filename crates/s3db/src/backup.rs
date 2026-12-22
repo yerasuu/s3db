@@ -15,14 +15,25 @@
 //! `ReadSnapshot` operates at). [`restore_collection`]'s result carries the
 //! same manifest, so a caller restoring from a backup sees the identical
 //! caveat rather than assuming more precision than the mechanism gives.
+//!
+//! **Not everything around an entity.** Archived versions (`.history/`),
+//! creation times (`.created/`) and expiry deadlines stay behind, so a restored
+//! tombstone records that an entry was deleted without being able to bring it
+//! back anywhere its archive isn't.
+//!
+//! **One backup id, one backup.** A finished backup is never written to again;
+//! only one that was interrupted before its manifest can be run again under
+//! the same id. Several collections may share an id.
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, Tombstone};
+use crate::index::Segment;
 use crate::naming::{validate_path, validate_segment};
-use crate::payload::{delete_object, get_json, put_json};
-use anyhow::{Context, Result, bail};
+use crate::payload::{delete_object, get_json, list_all_keys, put_json};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Entities/tombstones restored per page, and per cursor checkpoint --
@@ -67,36 +78,85 @@ pub struct BackupManifest {
     pub includes_tombstones: bool,
     pub entity_count: usize,
     pub tombstone_count: usize,
-    /// Entities that already existed at this `backup_id`'s destination key
-    /// (a `Cas::Conflict` on the create-only write, most likely a re-run of
-    /// a `backup_id` that was already used) and so were *not* written by
-    /// this call -- kept separate from `entity_count` so a caller can tell
-    /// "already backed up" apart from "freshly backed up" instead of the
-    /// manifest silently claiming every entity landed.
+    /// Entities versions up to 0.6.3 found already stored under this
+    /// `backup_id` and left as they were. Always 0 in a newer backup, which
+    /// writes every entity it counts.
     #[serde(default)]
     pub entity_conflicts: usize,
     #[serde(default)]
     pub tombstone_conflicts: usize,
 }
 
-/// `backup_id` is interpolated straight into an object key, so it goes
-/// through the same check every other caller-supplied name does — without
-/// it an id like `"../repos"` doesn't produce an odd-looking backup, it
-/// writes into live data's namespace (see [`crate::naming`]).
+/// Where a backup's objects go. `backup_id` is interpolated straight into an
+/// object key, so it goes through the same check every other caller-supplied
+/// name does — without it an id like `"../repos"` doesn't produce an
+/// odd-looking backup, it writes into live data's namespace (see
+/// [`crate::naming`]).
+///
+/// A collection prefix with a `/` in it becomes a single component of its own
+/// namespace. Used as is, the backup of `a/b` would sit inside the one of `a`,
+/// whose restore can't tell the two apart.
 fn backup_prefix(backup_id: &str, collection_prefix: &str) -> Result<String> {
+    if collection_prefix.contains('/') {
+        validate_segment(backup_id, "backup id")?;
+        let encoded = Segment::Base64.encode(collection_prefix)?;
+        Ok(format!(".conf/backups/{backup_id}/.nested/{encoded}"))
+    } else {
+        verbatim_prefix(backup_id, collection_prefix)
+    }
+}
+
+/// [`backup_prefix`] as versions up to 0.6.3 built it for every collection.
+fn verbatim_prefix(backup_id: &str, collection_prefix: &str) -> Result<String> {
     validate_segment(backup_id, "backup id")?;
     Ok(format!(".conf/backups/{backup_id}/{collection_prefix}"))
 }
 
-/// Deliberately a sibling of, not nested inside, `backup_prefix`'s own
+/// Deliberately a sibling of, not nested inside, the backup's own
 /// directory: the entities themselves are scanned via
 /// `Collection::list_names` over that prefix, which can't tell a real
 /// entity apart from a same-shaped `{name}.json` sitting in the same
 /// directory -- this stays out of that namespace entirely instead of being
 /// filtered out of it.
-fn manifest_key(backup_id: &str, collection_prefix: &str) -> Result<String> {
-    validate_segment(backup_id, "backup id")?;
-    Ok(format!(".conf/backups/{backup_id}/{collection_prefix}.manifest.json"))
+fn manifest_key(prefix: &str) -> String {
+    format!("{prefix}.manifest.json")
+}
+
+/// The manifest of a finished backup and the prefix its objects are under,
+/// wherever the version that took it put them.
+async fn find_backup(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    backup_id: &str,
+    collection_prefix: &str,
+) -> Result<Option<(BackupManifest, String)>> {
+    let current = backup_prefix(backup_id, collection_prefix)?;
+    let older = verbatim_prefix(backup_id, collection_prefix)?;
+    let older = (older != current).then_some(older);
+    for prefix in [current].into_iter().chain(older) {
+        let (manifest, etag) = get_json::<BackupManifest>(backend, &manifest_key(&prefix), cipher).await?;
+        if etag.is_some() {
+            return Ok(Some((manifest, prefix)));
+        }
+    }
+    Ok(None)
+}
+
+fn already_used(backup_id: &str, prefix: &str) -> anyhow::Error {
+    anyhow!("backup id {backup_id} already names a finished backup of {prefix}, use another one")
+}
+
+/// CAS-with-reread, not a single blind attempt: the caller means to replace
+/// whatever is at `key`, but no etag it holds is atomic with the write, so a
+/// write landing in between must not silently win.
+async fn write_over(backend: &dyn Backend, key: &str, sealed: &[u8], mut expected_etag: Option<String>) -> Result<()> {
+    for _ in 0..3 {
+        match backend.put_cas(key, sealed.to_vec(), expected_etag.as_deref()).await? {
+            Cas::Ok => return Ok(()),
+            Cas::Conflict => expected_etag = backend.get(key).await?.1,
+        }
+    }
+    bail!("{key}: too many CAS conflicts writing it (giving up after 3 attempts)")
 }
 
 /// Backs up every live entity (and, by default, every tombstone) in
@@ -106,6 +166,14 @@ fn manifest_key(backup_id: &str, collection_prefix: &str) -> Result<String> {
 /// a different encryption key); either way each entity is decrypted under
 /// its source key and re-sealed under its destination key, never copied as
 /// raw ciphertext (which would carry the wrong AAD for its new location).
+///
+/// # Errors
+///
+/// When `backup_id` already names a finished backup of this collection, which
+/// is left as it was. Also when an interrupted one left entries that are gone
+/// from the collection by now: a restore would bring those back, and they are
+/// not deleted here because nothing proves that nobody else needs them. Both
+/// need another id.
 pub async fn backup_collection(
     src_backend: &dyn Backend,
     src_cipher: &Cipher,
@@ -117,9 +185,15 @@ pub async fn backup_collection(
 ) -> Result<BackupManifest> {
     let started_at_ms = now_ms();
     let prefix = backup_prefix(backup_id, &collection.prefix)?;
+    if find_backup(dest_backend, dest_cipher, backup_id, &collection.prefix)
+        .await?
+        .is_some()
+    {
+        return Err(already_used(backup_id, &collection.prefix));
+    }
 
+    let mut written = HashSet::new();
     let mut entity_count = 0;
-    let mut entity_conflicts = 0;
     for name in collection.list_names(src_backend).await? {
         let key = collection.key(&name)?;
         let (sealed, etag) = src_backend.get(&key).await?;
@@ -129,22 +203,31 @@ pub async fn backup_collection(
         let plain = src_cipher.open(&key, &sealed)?;
         let dest_key = format!("{prefix}/{name}.json");
         let resealed = dest_cipher.seal(&dest_key, &plain, CompressionStrategy::None)?;
-        match dest_backend.put_cas(&dest_key, resealed, None).await? {
-            Cas::Ok => entity_count += 1,
-            Cas::Conflict => entity_conflicts += 1,
-        }
+        write_over(dest_backend, &dest_key, &resealed, None).await?;
+        written.insert(dest_key);
+        entity_count += 1;
     }
 
     let mut tombstone_count = 0;
-    let mut tombstone_conflicts = 0;
     if include_tombstones {
         for (name, tombstone) in collection.list_tombstones(src_backend, src_cipher).await? {
             let dest_key = format!("{prefix}/.deleted/{name}.json");
-            match put_json(dest_backend, &dest_key, &tombstone, None, dest_cipher).await? {
-                Cas::Ok => tombstone_count += 1,
-                Cas::Conflict => tombstone_conflicts += 1,
-            }
+            let plain = rmp_serde::to_vec_named(&tombstone).with_context(|| format!("serializing {dest_key}"))?;
+            let sealed = dest_cipher.seal(&dest_key, &plain, CompressionStrategy::None)?;
+            write_over(dest_backend, &dest_key, &sealed, None).await?;
+            written.insert(dest_key);
+            tombstone_count += 1;
         }
+    }
+
+    // Checked last, so it also covers an entry that vanished halfway through
+    // this run and that an interrupted one had already copied.
+    if let Some(stray) = list_all_keys(dest_backend, &format!("{prefix}/"))
+        .await?
+        .into_iter()
+        .find(|key| !written.contains(key))
+    {
+        bail!("{stray}: left by another run under backup id {backup_id} and not part of this one, use another id");
     }
 
     let manifest = BackupManifest {
@@ -156,17 +239,12 @@ pub async fn backup_collection(
         includes_tombstones: include_tombstones,
         entity_count,
         tombstone_count,
-        entity_conflicts,
-        tombstone_conflicts,
+        entity_conflicts: 0,
+        tombstone_conflicts: 0,
     };
-    put_json(
-        dest_backend,
-        &manifest_key(backup_id, &collection.prefix)?,
-        &manifest,
-        None,
-        dest_cipher,
-    )
-    .await?;
+    if put_json(dest_backend, &manifest_key(&prefix), &manifest, None, dest_cipher).await? == Cas::Conflict {
+        return Err(already_used(backup_id, &collection.prefix));
+    }
     Ok(manifest)
 }
 
@@ -242,12 +320,9 @@ struct RestoreCtx<'a> {
     backup_id: &'a str,
 }
 
-/// Restores one entity from the backup into `ctx.collection`. CAS-with-
-/// reread, not a single blind attempt: restore overwrites the destination
-/// key unconditionally *by intent* (a deliberate, caller-initiated
-/// overwrite, not a CAS-protected merge), but the etag read here isn't
-/// atomic with the write below, so a write landing on it in between must
-/// not silently leave this entity unrestored.
+/// Restores one entity from the backup into `ctx.collection`, overwriting the
+/// destination key unconditionally *by intent*: a deliberate, caller-initiated
+/// overwrite, not a CAS-protected merge.
 async fn restore_one_entity(ctx: &RestoreCtx<'_>, backup_view: &Collection, name: &str) -> Result<()> {
     let key = backup_view.key(name)?;
     let (sealed, backup_etag) = ctx.backup_backend.get(&key).await?;
@@ -266,18 +341,8 @@ async fn restore_one_entity(ctx: &RestoreCtx<'_>, backup_view: &Collection, name
     let plain = ctx.backup_cipher.open(&key, &sealed)?;
     let dest_key = ctx.collection.key(name)?;
     let resealed = ctx.dest_cipher.seal(&dest_key, &plain, CompressionStrategy::None)?;
-    let (_, mut current_etag) = ctx.dest_backend.get(&dest_key).await?;
-    for _ in 0..3 {
-        match ctx
-            .dest_backend
-            .put_cas(&dest_key, resealed.clone(), current_etag.as_deref())
-            .await?
-        {
-            Cas::Ok => return Ok(()),
-            Cas::Conflict => current_etag = ctx.dest_backend.get(&dest_key).await?.1,
-        }
-    }
-    bail!("{dest_key}: too many CAS conflicts restoring it (giving up after 3 attempts)")
+    let (_, current_etag) = ctx.dest_backend.get(&dest_key).await?;
+    write_over(ctx.dest_backend, &dest_key, &resealed, current_etag).await
 }
 
 /// [`restore_one_entity`]'s tombstone counterpart -- same immutable-backup
@@ -340,14 +405,9 @@ pub async fn restore_collection(
     collection: &Collection,
     backup_id: &str,
 ) -> Result<BackupManifest> {
-    let (manifest, etag) = get_json::<BackupManifest>(
-        backup_backend,
-        &manifest_key(backup_id, &collection.prefix)?,
-        backup_cipher,
-    )
-    .await?;
-    etag.with_context(|| format!("no backup {backup_id} found for collection {}", collection.prefix))?;
-    let prefix = backup_prefix(backup_id, &collection.prefix)?;
+    let (manifest, prefix) = find_backup(backup_backend, backup_cipher, backup_id, &collection.prefix)
+        .await?
+        .with_context(|| format!("no backup {backup_id} found for collection {}", collection.prefix))?;
     // A `Collection` over the backup's own nested prefix. `backup_collection`
     // always writes `{prefix}/{name}.json`, flat, whatever suffix or key
     // entropy the live collection has, so this must not inherit either: with
@@ -458,11 +518,10 @@ pub async fn restore_collection(
 
     // Never declare a restore complete on "the listing ran out" alone --
     // only once the counts actually match what the backup's own manifest
-    // recorded for it. `entity_count`/`tombstone_count` are only what this
-    // *backup* newly wrote; a name already occupied at backup time
-    // (`entity_conflicts`/`tombstone_conflicts`) is still a real object
-    // under the backup's prefix today, so both figure into what a restore
-    // must account for.
+    // recorded for it. A backup taken by 0.6.3 or earlier counted apart the
+    // names it found already occupied (`entity_conflicts`/
+    // `tombstone_conflicts`); those are real objects under its prefix too, so
+    // both figure into what a restore must account for.
     let expected_entities = (manifest.entity_count + manifest.entity_conflicts) as u64;
     if progress.entities_restored != expected_entities {
         bail!(

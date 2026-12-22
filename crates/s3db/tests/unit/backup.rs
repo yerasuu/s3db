@@ -147,7 +147,7 @@ async fn backup_reencrypts_under_a_different_destination_key() {
     // ciphertext copy.
     let (manifest, etag) = get_json::<BackupManifest>(
         &dest_backend,
-        &manifest_key("backup1", "widgets").unwrap(),
+        &manifest_key(&backup_prefix("backup1", "widgets").unwrap()),
         &dest_cipher,
     )
     .await
