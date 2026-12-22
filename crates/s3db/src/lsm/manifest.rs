@@ -5,12 +5,20 @@
 //! writer per table, same accepted limitation as everywhere else here: no
 //! multi-writer consensus, because that would need a coordinator this crate
 //! deliberately doesn't have.
+//!
+//! One object, so it can't grow past [`MAX_OBJECT_BYTES`] (256 KiB). An entry
+//! takes about 200 bytes plus its SSTable's smallest and largest key (one or
+//! two bytes per key byte): over a thousand SSTables with short keys, a
+//! handful with keys of tens of KiB. A table compacted when
+//! [`super::should_compact`] says so only gets there with such keys. At the
+//! limit a flush fails before it uploads anything and its rows stay in the
+//! table's log; compacting makes room again.
 
 use super::LsmKey;
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
-use crate::payload::{get_json, put_json};
-use anyhow::{Result, bail};
+use crate::payload::{MAX_OBJECT_BYTES, get_json, put_json};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// Bounded, not infinite: a manifest update racing against another one
@@ -54,6 +62,44 @@ pub(crate) async fn load(backend: &dyn Backend, cipher: &Cipher, root: &str) -> 
     get_json(backend, &manifest_key(root), cipher).await
 }
 
+/// Errors if `manifest` is too big to store, saying what to do about it --
+/// [`put_json`] would only say that an object is.
+fn ensure_fits(root: &str, manifest: &Manifest) -> Result<()> {
+    let key = manifest_key(root);
+    let size = rmp_serde::to_vec_named(manifest)
+        .with_context(|| format!("serializing {key}"))?
+        .len();
+    if size <= MAX_OBJECT_BYTES {
+        return Ok(());
+    }
+    let count = manifest.sstables.len();
+    // Compacting leaves one SSTable, so it only makes room if there are
+    // several besides the one being added.
+    let remedy = if count > 2 {
+        "compact the table, then flush again"
+    } else {
+        "the table's keys are too long: each SSTable's smallest and largest one are recorded there"
+    };
+    bail!(
+        "{key} would take {size} bytes to list {count} SSTable(s), over the {MAX_OBJECT_BYTES}-byte limit for a \
+         single object. Nothing was published and no row was lost -- {remedy}"
+    )
+}
+
+/// Errors if [`append`] couldn't add `entry`. Asked before its SSTable is
+/// uploaded: afterwards, every retry would leave one more object in the
+/// bucket that nothing refers to.
+pub(crate) async fn ensure_room_for(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    root: &str,
+    entry: &ManifestEntry,
+) -> Result<()> {
+    let (mut manifest, _) = load(backend, cipher, root).await?;
+    manifest.sstables.push(entry.clone());
+    ensure_fits(root, &manifest)
+}
+
 /// Adds `entry` to the manifest, retrying its own read-modify-write CAS
 /// loop on conflict (bounded, see [`MAX_APPEND_ATTEMPTS`]) -- one
 /// [`super::Table`] is the only writer this is meant to support, so a
@@ -64,6 +110,7 @@ pub(crate) async fn append(backend: &dyn Backend, cipher: &Cipher, root: &str, e
     for _ in 0..MAX_APPEND_ATTEMPTS {
         let (mut manifest, etag) = load(backend, cipher, root).await?;
         manifest.sstables.push(entry.clone());
+        ensure_fits(root, &manifest)?;
         match put_json(backend, &manifest_key(root), &manifest, etag.as_deref(), cipher).await? {
             Cas::Ok => return Ok(()),
             Cas::Conflict => continue,
@@ -89,6 +136,7 @@ pub(crate) async fn replace(
     expected_etag: Option<&str>,
 ) -> Result<Cas> {
     let manifest = Manifest { sstables };
+    ensure_fits(root, &manifest)?;
     put_json(backend, &manifest_key(root), &manifest, expected_etag, cipher).await
 }
 

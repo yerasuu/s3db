@@ -83,7 +83,12 @@ de filas y pasa a escalar con el número de flushes.
 vigentes con su rango `(min_key, max_key)` y nivel de compactación.
 Fuente única de verdad de qué existe; se actualiza con `put_cas` igual
 que hoy — single-writer por manifest, mismo principio ya aceptado (sin
-consenso multi-writer, ver sección final).
+consenso multi-writer, ver sección final). Es un solo objeto, así que no
+puede pasar de 256 KiB (`MAX_OBJECT_BYTES`): más de mil SSTables con keys
+cortas, unas pocas con keys de decenas de KiB (cada entrada guarda la menor
+y la mayor). Compactando cuando `should_compact` lo pide solo se llega con
+keys así de largas; si se llega, el flush falla con un error que lo explica antes de
+subir nada, las filas siguen en el WAL local, y compactar hace lugar.
 
 **5. Compactor — implementado, tiered completo, no leveled.** Cada
 llamada mergea *todas* las SSTables de la tabla en una sola (o en cero, si

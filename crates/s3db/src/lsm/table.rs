@@ -667,6 +667,10 @@ impl Table {
     /// matters because dropping this future (a timeout, a shutdown) gives no
     /// chance to run any: failed or cancelled, the rows stay readable, stay
     /// replayable, and go out with the next flush.
+    ///
+    /// Fails without uploading anything when the manifest has no room for one
+    /// more SSTable (see [`super::manifest`]): [`Self::compact`], then flush
+    /// again.
     pub async fn flush(&self) -> Result<Option<FlushedSSTable>> {
         self.ensure_writable().await?;
         // Held for this whole call, including the network I/O below --
@@ -706,6 +710,17 @@ impl Table {
             self.rows_per_block,
         )?;
 
+        let entry = ManifestEntry {
+            key: key.clone(),
+            min_key: meta.min_key.clone(),
+            max_key: meta.max_key.clone(),
+            byte_len: meta.byte_len,
+            footer_len: meta.footer_len,
+            level: 0, // full-tiered compaction only -- see `compactor`'s module doc
+            flushed_at_ms,
+        };
+        manifest::ensure_room_for(self.backend.as_ref(), &self.cipher, &self.root, &entry).await?;
+
         match self.backend.put_cas(&key, object, None).await? {
             Cas::Ok => {}
             // The key includes a millisecond timestamp plus 128 bits of
@@ -720,21 +735,7 @@ impl Table {
         // bucket, just not referenced by the manifest -- same "future GC
         // sweep can reclaim the leaked object" trade-off this method's own
         // doc comment already accepts.
-        manifest::append(
-            self.backend.as_ref(),
-            &self.cipher,
-            &self.root,
-            ManifestEntry {
-                key: key.clone(),
-                min_key: meta.min_key.clone(),
-                max_key: meta.max_key.clone(),
-                byte_len: meta.byte_len,
-                footer_len: meta.footer_len,
-                level: 0, // full-tiered compaction only -- see `compactor`'s module doc
-                flushed_at_ms,
-            },
-        )
-        .await?;
+        manifest::append(self.backend.as_ref(), &self.cipher, &self.root, entry).await?;
 
         self.state.lock().await.flushing = None;
         // Durable: this rotated file's records are now redundant with the

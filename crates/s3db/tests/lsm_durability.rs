@@ -370,3 +370,56 @@ async fn writes_after_a_failed_flush_is_retried_reach_the_log() {
     let table = open(dir.path()).await;
     assert_eq!(table.scan(None, None).await.unwrap().len(), 4);
 }
+
+#[tokio::test]
+async fn a_full_manifest_is_reported_and_costs_no_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = bucket(dir.path());
+    let table = Table::open(config(backend.clone(), dir.path())).await.unwrap();
+    // The manifest records each SSTable's smallest and largest key, so long
+    // ones fill it in a few flushes instead of over a thousand.
+    let key = |i: usize| format!("{i:03}{}", "k".repeat(20 * 1024)).into_bytes();
+    let mut written = 0;
+    let error = loop {
+        assert!(written < 20, "the manifest never filled up");
+        table.put(key(written), b"v".to_vec()).await.unwrap();
+        written += 1;
+        if let Err(error) = table.flush().await {
+            break format!("{error:#}");
+        }
+    };
+    assert!(error.contains("t/MANIFEST.json"), "{error}");
+    assert!(error.contains("262144-byte"), "{error}");
+    assert!(error.contains("compact"), "{error}");
+
+    let stored = backend.list_prefix("t/sst/").await.unwrap().len();
+    assert_eq!(stored, written - 1, "uploaded an SSTable nothing refers to");
+    assert!(table.flush().await.is_err());
+    assert_eq!(backend.list_prefix("t/sst/").await.unwrap().len(), stored);
+
+    assert_eq!(table.scan(None, None).await.unwrap().len(), written);
+    drop(table);
+    let table = open(dir.path()).await;
+    assert_eq!(table.scan(None, None).await.unwrap().len(), written);
+
+    table.compact().await.unwrap();
+    table.flush().await.unwrap().unwrap();
+    drop(table);
+    let table = open(dir.path()).await;
+    assert!(table.is_empty().await);
+    assert_eq!(table.scan(None, None).await.unwrap().len(), written);
+}
+
+#[tokio::test]
+async fn keys_too_long_for_any_manifest_are_not_blamed_on_a_missing_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = bucket(dir.path());
+    let table = Table::open(config(backend.clone(), dir.path())).await.unwrap();
+    let key = vec![b'k'; 200 * 1024];
+    table.put(key.clone(), b"v".to_vec()).await.unwrap();
+
+    let error = format!("{:#}", table.flush().await.unwrap_err());
+    assert!(error.contains("keys are too long"), "{error}");
+    assert!(backend.list_prefix("t/").await.unwrap().is_empty());
+    assert_eq!(table.get(&key).await.unwrap(), Some(b"v".to_vec()));
+}
