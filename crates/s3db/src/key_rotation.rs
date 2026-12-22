@@ -198,6 +198,10 @@ impl KeyRing {
     /// wrapper, and this ring only holds that wrapper while it agrees on
     /// which key is active: signing with an older one leaves a config no
     /// passphrase opens.
+    ///
+    /// Also checks the stored tag, because the caller is about to write a new
+    /// one over that same content: signing without looking would turn an
+    /// edit made by anyone with bucket write access into an authentic one.
     fn ensure_current(&self, config: &EncryptionConfig) -> Result<()> {
         if self.active_key_id != config.active_key_id {
             bail!(
@@ -207,7 +211,12 @@ impl KeyRing {
                 config.active_key_id
             );
         }
-        Ok(())
+        verify(
+            &self.active_wrapper,
+            &config.canonical()?,
+            &config.mac,
+            ENCRYPTION_CONFIG_KEY,
+        )
     }
 
     /// The key every new write seals under.
@@ -435,7 +444,8 @@ pub async fn get_or_create_keyring_with_policy(
 /// readable via `ring.open`'s dual-read until something re-encrypts them
 /// (or forever, if nothing ever does -- `open` doesn't need to know or care
 /// which key it used). Returns the new key's id. Fails, changing nothing, if
-/// another process rotated since `ring` was loaded: reload it first.
+/// another process rotated since `ring` was loaded (reload it first) or if the
+/// stored config doesn't authenticate.
 pub async fn rotate(backend: &dyn Backend, ring: &mut KeyRing, new_passphrase: &str) -> Result<String> {
     for _ in 0..MAX_BOOTSTRAP_RETRIES {
         let (mut config, etag) = get_json_plain::<EncryptionConfig>(backend, ENCRYPTION_CONFIG_KEY).await?;
@@ -545,7 +555,8 @@ pub async fn scan_key_usage(
 /// ([`KeyRing::forget_retired`] is separate, and should usually run first,
 /// well before this on-disk cleanup -- see this module's doc comment). A
 /// no-op (`Ok(())`) if `key_id` is already gone or was never retired. Fails,
-/// changing nothing, if another process rotated since `ring` was loaded.
+/// changing nothing, if another process rotated since `ring` was loaded or if
+/// the stored config doesn't authenticate.
 pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> Result<()> {
     for _ in 0..MAX_BOOTSTRAP_RETRIES {
         let (mut config, etag) = get_json_plain::<EncryptionConfig>(backend, ENCRYPTION_CONFIG_KEY).await?;

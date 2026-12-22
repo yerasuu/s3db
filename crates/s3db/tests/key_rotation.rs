@@ -1,8 +1,8 @@
 //! `rotate` and `forget_key` rewrite and re-sign `.conf/encryption.json`, so
 //! they may only do it from a `KeyRing` that matches what is stored there.
 
-use s3db::key_rotation::{KeyRing, forget_key, get_or_create_keyring, rotate};
-use s3db::{Backend, LocalBackend, LocalEngine, LocalParams};
+use s3db::key_rotation::{EncryptionConfig, KeyRing, forget_key, get_or_create_keyring, rotate};
+use s3db::{Backend, Cas, LocalBackend, LocalEngine, LocalParams};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -67,4 +67,43 @@ async fn rotate_refuses_a_ring_from_before_another_rotation() {
         k2,
         "a refused rotation leaves the ring as it was"
     );
+}
+
+/// Drops `key_id` from the stored config the way someone with bucket write
+/// access but no passphrase would, returning what is stored afterwards.
+async fn trim_key(backend: &dyn Backend, key_id: &str) -> (Vec<u8>, Option<String>) {
+    let (raw, etag) = backend.get(CONFIG_KEY).await.unwrap();
+    let mut config: EncryptionConfig = serde_json::from_slice(&raw).unwrap();
+    config.keys.retain(|key| key.key_id != key_id);
+    let tampered = serde_json::to_vec(&config).unwrap();
+    assert_eq!(
+        backend.put_cas(CONFIG_KEY, tampered, etag.as_deref()).await.unwrap(),
+        Cas::Ok
+    );
+    backend.get(CONFIG_KEY).await.unwrap()
+}
+
+#[tokio::test]
+async fn rotate_does_not_sign_a_tampered_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = backend(dir.path());
+    let (mut current, _, [k1, _, k3]) = three_generations(&backend).await;
+    let tampered = trim_key(&backend, &k1).await;
+
+    assert!(rotate(&backend, &mut current, "p4").await.is_err());
+    assert_eq!(backend.get(CONFIG_KEY).await.unwrap(), tampered);
+    assert_eq!(current.active_key_id(), k3);
+}
+
+#[tokio::test]
+async fn forget_key_does_not_sign_a_tampered_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = backend(dir.path());
+    let (current, _, [k1, k2, _]) = three_generations(&backend).await;
+    let tampered = trim_key(&backend, &k1).await;
+
+    assert!(forget_key(&backend, &current, &k2).await.is_err());
+    // Nor is the trimmed key reported as already forgotten.
+    assert!(forget_key(&backend, &current, &k1).await.is_err());
+    assert_eq!(backend.get(CONFIG_KEY).await.unwrap(), tampered);
 }
