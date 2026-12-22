@@ -193,6 +193,23 @@ impl KeyRing {
         &self.active_key_id
     }
 
+    /// Refuses to go on when `config` is no longer the one this ring was
+    /// loaded from. The tag has to be written under the stored active key's
+    /// wrapper, and this ring only holds that wrapper while it agrees on
+    /// which key is active: signing with an older one leaves a config no
+    /// passphrase opens.
+    fn ensure_current(&self, config: &EncryptionConfig) -> Result<()> {
+        if self.active_key_id != config.active_key_id {
+            bail!(
+                "stale KeyRing: its active key is {}, but {ENCRYPTION_CONFIG_KEY} now names {} (another \
+                 process rotated the key); reload the KeyRing and try again",
+                self.active_key_id,
+                config.active_key_id
+            );
+        }
+        Ok(())
+    }
+
     /// The key every new write seals under.
     pub fn active(&self) -> &Cipher {
         &self.active_cipher
@@ -417,11 +434,13 @@ pub async fn get_or_create_keyring_with_policy(
 /// retires the current one. Existing objects sealed under the old key stay
 /// readable via `ring.open`'s dual-read until something re-encrypts them
 /// (or forever, if nothing ever does -- `open` doesn't need to know or care
-/// which key it used). Returns the new key's id.
+/// which key it used). Returns the new key's id. Fails, changing nothing, if
+/// another process rotated since `ring` was loaded: reload it first.
 pub async fn rotate(backend: &dyn Backend, ring: &mut KeyRing, new_passphrase: &str) -> Result<String> {
     for _ in 0..MAX_BOOTSTRAP_RETRIES {
         let (mut config, etag) = get_json_plain::<EncryptionConfig>(backend, ENCRYPTION_CONFIG_KEY).await?;
         let etag = etag.context("rotate called before this bucket's encryption was ever bootstrapped")?;
+        ring.ensure_current(&config)?;
 
         let (material, new_cipher, new_wrapper) = new_key_material(new_passphrase)?;
         for existing in &mut config.keys {
@@ -444,8 +463,9 @@ pub async fn rotate(backend: &dyn Backend, ring: &mut KeyRing, new_passphrase: &
                 ring.active_key_id = material.key_id.clone();
                 return Ok(material.key_id);
             }
-            // Someone else rotated (or bootstrapped) concurrently -- our
-            // view of `config` is stale, retry against the fresh one.
+            // Someone else rewrote the config concurrently: read it again.
+            // A forgotten key is fine to build on, a rotation is not, and
+            // `ensure_current` tells the two apart.
             Cas::Conflict => continue,
         }
     }
@@ -524,11 +544,13 @@ pub async fn scan_key_usage(
 /// way to verify that itself. Doesn't touch the in-memory `KeyRing`
 /// ([`KeyRing::forget_retired`] is separate, and should usually run first,
 /// well before this on-disk cleanup -- see this module's doc comment). A
-/// no-op (`Ok(())`) if `key_id` is already gone or was never retired.
+/// no-op (`Ok(())`) if `key_id` is already gone or was never retired. Fails,
+/// changing nothing, if another process rotated since `ring` was loaded.
 pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> Result<()> {
     for _ in 0..MAX_BOOTSTRAP_RETRIES {
         let (mut config, etag) = get_json_plain::<EncryptionConfig>(backend, ENCRYPTION_CONFIG_KEY).await?;
         let Some(etag) = etag else { return Ok(()) };
+        ring.ensure_current(&config)?;
         if key_id == config.active_key_id {
             bail!("refusing to forget {key_id}: it's still the active key");
         }
