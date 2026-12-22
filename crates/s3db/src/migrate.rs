@@ -39,6 +39,12 @@
 //! for. It also has a gap a quiet one doesn't: if a run dies and a writer
 //! replaced its pending entry, the etag moved without the rewrite landing, and
 //! the resume takes that entry for migrated.
+//!
+//! **Archived versions are a separate, explicit pass.** [`migrate_entries`]
+//! leaves everything under `.history/` as it was written, because an archive is
+//! the only copy of the value it holds and rewriting it destroys the original.
+//! [`migrate_history`] does it for a caller that accepts that, with its own
+//! cursor and its own record in [`SchemaState`].
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
@@ -76,6 +82,7 @@ pub struct AppliedMigration {
 /// The rewrite a run was about to make when it stored its cursor.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingRewrite {
+    /// Same naming as [`InProgress::last_name`].
     pub name: String,
     /// The entry's etag before the rewrite. Still being there means the
     /// rewrite didn't land.
@@ -88,7 +95,8 @@ pub struct InProgress {
     pub version: u32,
     pub name: String,
     pub started_at_ms: u64,
-    /// Last entry name dealt with, rewritten or not. A resume continues
+    /// Last entry name dealt with, rewritten or not -- for a
+    /// [`migrate_history`] pass, the archive's object key. A resume continues
     /// strictly after this one, or after [`Self::pending`] if that landed.
     pub last_name: Option<String>,
     /// Doesn't count [`Self::pending`].
@@ -109,13 +117,23 @@ pub struct SchemaState {
     pub version: u32,
     pub applied: Vec<AppliedMigration>,
     pub in_progress: Option<InProgress>,
+    /// The migrations whose archived versions were rewritten too, by
+    /// [`migrate_history`]. Empty in a record stored before that existed,
+    /// which is accurate: nothing had touched an archive.
+    #[serde(default)]
+    pub history_applied: Vec<AppliedMigration>,
+    /// Apart from [`Self::in_progress`], so that an unfinished history pass
+    /// doesn't stop the entries from moving on to the next version.
+    #[serde(default)]
+    pub history_in_progress: Option<InProgress>,
 }
 
-/// What [`migrate_entries`] did.
+/// What [`migrate_entries`] or [`migrate_history`] did. For the latter an
+/// "entry" is one archived version, named by its object key.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MigrationReport {
-    /// `false` when the recorded version already covered this migration and
-    /// nothing was read or written.
+    /// `false` when this migration was already recorded as done and no entry
+    /// was read or written.
     pub ran: bool,
     pub scanned: u64,
     pub rewritten: u64,
@@ -238,6 +256,13 @@ pub async fn baseline(
 
 /// Rewrites every entry of `collection` from `Old` to `New`, once.
 ///
+/// **Archived versions keep the old shape.** Afterwards
+/// [`Collection::get_version`] as `New` can return a value whose renamed or
+/// retyped fields are empty, with no error, and [`Collection::restore`] as
+/// `New` writes that value over the live entry. Either restore as `Old` and
+/// convert, or run [`migrate_history`] right after this, before anything
+/// archives a value in the new shape.
+///
 /// Skips entirely (`ran: false`) if the recorded version already covers
 /// `version`. Resumes from the stored cursor if a previous run of this same
 /// version stopped partway. Records the migration as applied only after the
@@ -283,36 +308,202 @@ where
             other.name
         );
     }
-    let mut report = MigrationReport {
-        ran: true,
-        ..MigrationReport::default()
-    };
-    let mut progress = resumed.unwrap_or(InProgress {
-        version,
-        name: name.to_string(),
-        started_at_ms: now_ms(),
-        last_name: None,
-        entries_rewritten: 0,
-        pending: None,
-    });
-    settle_pending(backend.as_ref(), collection, &mut progress).await?;
+    let progress = resumed.unwrap_or_else(|| InProgress::start(version, name));
     let mut record = Record {
         backend: backend.as_ref(),
         cipher,
         key,
         state,
         etag: state_etag,
+        target: Target::Entries,
     };
+    let (report, finished) = run_pass(&mut record, progress, collection, name, &transform).await?;
+    if let Some(applied) = finished {
+        record.state.version = version;
+        record.state.applied.push(applied);
+        record.state.in_progress = None;
+        record.save().await?;
+    }
+    Ok(report)
+}
+
+/// Rewrites every archived version of `collection` from `Old` to `New`, once,
+/// so that [`Collection::get_version`] and [`Collection::restore`] work as
+/// `New` after [`migrate_entries`] ran for the same `version`. Covers the
+/// archives of deleted entries, which is what `restore` reads.
+///
+/// **This replaces the originals.** An archive is the only copy of the value it
+/// holds: whatever `transform` drops is gone. Back the bucket up first if that
+/// matters. Nothing else in this crate calls this.
+///
+/// **The caller vouches for the shape.** An archive carries no schema version,
+/// so nothing here can check that it holds an `Old`, and one that doesn't goes
+/// through `transform` all the same, usually as an `Old` with empty fields.
+/// Concretely:
+///
+/// - Writers have to be stopped from before `migrate_entries` until this
+///   reports [`MigrationReport::is_clean`], across any interrupted run. An
+///   entry overwritten or deleted in between is archived in the new shape.
+/// - If that can't be promised, `transform` has to recognise a value that isn't
+///   an `Old` and answer [`Rewrite::Keep`], or fail.
+/// - Don't re-encrypt the bucket between an interrupted run and its resume: a
+///   changed etag is how a resume knows that the archive it died on was
+///   rewritten, so that one would be left in the old shape.
+///
+/// Resumes and reports exactly as `migrate_entries` does, and is recorded in
+/// [`SchemaState::history_applied`]: once there, a further call returns
+/// `ran: false`. `transform` has the same obligations as there.
+///
+/// # Errors
+///
+/// Refuses, with nothing rewritten, if the entries haven't reached `version`
+/// yet, if a history pass for another version is unfinished, or if one for a
+/// later version already ran, since the archives are past `Old` by then.
+pub async fn migrate_history<Old, New, F>(
+    backend: &Arc<dyn Backend>,
+    cipher: &Arc<Cipher>,
+    collection: &Collection,
+    version: u32,
+    name: &str,
+    transform: F,
+) -> Result<MigrationReport>
+where
+    Old: DeserializeOwned + Default,
+    New: Serialize,
+    F: Fn(Old) -> Result<Rewrite<New>>,
+{
+    if version == 0 {
+        bail!("migrate_history: version 0 is the never-migrated baseline, migrations start at 1");
+    }
+    let key = state_key(collection);
+    let (mut state, state_etag) = get_json::<SchemaState>(backend.as_ref(), &key, cipher).await?;
+    if state.history_applied.iter().any(|done| done.version == version) {
+        return Ok(MigrationReport::default());
+    }
+    if let Some(later) = state.history_applied.iter().find(|done| done.version > version) {
+        bail!(
+            "migrate_history: {key} already had its history rewritten for version {} ({}), which is past version \
+             {version}",
+            later.version,
+            later.name
+        );
+    }
+    // Until then the live entries are still in the old shape, and so is
+    // everything they'd be archived as after this pass.
+    if state.version < version {
+        bail!(
+            "migrate_history: {key} is at version {}, run migrate_entries for version {version} to the end first",
+            state.version
+        );
+    }
+    let resumed = state
+        .history_in_progress
+        .take_if(|progress| progress.version == version);
+    if let Some(other) = &state.history_in_progress {
+        bail!(
+            "migrate_history: {key} has an unfinished history pass for version {} ({}), finish it first",
+            other.version,
+            other.name
+        );
+    }
+    let progress = resumed.unwrap_or_else(|| InProgress::start(version, name));
+    let mut record = Record {
+        backend: backend.as_ref(),
+        cipher,
+        key,
+        state,
+        etag: state_etag,
+        target: Target::History,
+    };
+    let (report, finished) = run_pass(&mut record, progress, collection, name, &transform).await?;
+    if let Some(applied) = finished {
+        record.state.history_applied.push(applied);
+        record.state.history_in_progress = None;
+        record.save().await?;
+    }
+    Ok(report)
+}
+
+/// Which objects a pass goes over, and so which cursor it owns.
+#[derive(Clone, Copy)]
+enum Target {
+    Entries,
+    History,
+}
+
+impl Target {
+    /// History is named by whole object keys: the entries it belongs to may be
+    /// deleted, so listing the collection's names would miss them.
+    fn object_key(self, collection: &Collection, name: &str) -> Result<String> {
+        match self {
+            Target::Entries => collection.key(name),
+            Target::History => Ok(name.to_string()),
+        }
+    }
+
+    async fn page(
+        self,
+        backend: &dyn Backend,
+        collection: &Collection,
+        after: Option<&str>,
+    ) -> Result<(Vec<String>, Option<String>)> {
+        match self {
+            Target::Entries => collection.list_names_page(backend, after, MIGRATE_PAGE).await,
+            Target::History => {
+                let prefix = format!("{}/.history/", collection.prefix);
+                let page = backend.list_page(&prefix, after, MIGRATE_PAGE).await?;
+                let archives = page
+                    .entries
+                    .into_iter()
+                    .map(|(key, _size)| key)
+                    // A `.meta.json` companion holds when the version was
+                    // archived, not a value of the caller's type.
+                    .filter(|key| key.ends_with(".json") && !key.ends_with(".meta.json"))
+                    .collect();
+                Ok((archives, page.next_after))
+            }
+        }
+    }
+}
+
+impl InProgress {
+    fn start(version: u32, name: &str) -> Self {
+        InProgress {
+            version,
+            name: name.to_string(),
+            started_at_ms: now_ms(),
+            ..InProgress::default()
+        }
+    }
+}
+
+/// Takes `progress` to the end of its target. `None` instead of the finished
+/// migration means a conflict stopped it short.
+async fn run_pass<Old, New, F>(
+    record: &mut Record<'_>,
+    mut progress: InProgress,
+    collection: &Collection,
+    name: &str,
+    transform: &F,
+) -> Result<(MigrationReport, Option<AppliedMigration>)>
+where
+    Old: DeserializeOwned + Default,
+    New: Serialize,
+    F: Fn(Old) -> Result<Rewrite<New>>,
+{
+    let mut report = MigrationReport {
+        ran: true,
+        ..MigrationReport::default()
+    };
+    settle_pending(record, collection, &mut progress).await?;
 
     let mut after = progress.last_name.clone();
     loop {
-        let (names, next_after) = collection
-            .list_names_page(backend.as_ref(), after.as_deref(), MIGRATE_PAGE)
-            .await?;
+        let (names, next_after) = record.target.page(record.backend, collection, after.as_deref()).await?;
         let mut unsaved = false;
         for entry in names {
             report.scanned += 1;
-            match rewrite_one::<Old, New, _>(&mut record, &mut progress, collection, &entry, &transform).await? {
+            match rewrite_one::<Old, New, _>(record, &mut progress, collection, &entry, transform).await? {
                 EntryOutcome::Rewritten => {
                     report.rewritten += 1;
                     progress.entries_rewritten += 1;
@@ -326,7 +517,7 @@ where
                     // again. Stopping short of it is the only safe place.
                     report.conflicted.push(entry);
                     record.save_progress(&progress).await?;
-                    return Ok(report);
+                    return Ok((report, None));
                 }
             }
             progress.last_name = Some(entry);
@@ -344,25 +535,25 @@ where
         }
     }
 
-    record.state.version = version;
-    record.state.applied.push(AppliedMigration {
-        version,
+    let applied = AppliedMigration {
+        version: progress.version,
         name: name.to_string(),
         applied_at_ms: now_ms(),
         entries_rewritten: progress.entries_rewritten,
-    });
-    record.state.in_progress = None;
-    record.save().await?;
-    Ok(report)
+    };
+    Ok((report, Some(applied)))
 }
 
 /// Moves a resumed cursor past the rewrite it was stored for, if that one
 /// landed. If it didn't, the entry is simply the next one of the pass.
-async fn settle_pending(backend: &dyn Backend, collection: &Collection, progress: &mut InProgress) -> Result<()> {
+async fn settle_pending(record: &Record<'_>, collection: &Collection, progress: &mut InProgress) -> Result<()> {
     let Some(pending) = progress.pending.take() else {
         return Ok(());
     };
-    let (_, etag) = backend.get(&collection.key(&pending.name)?).await?;
+    let (_, etag) = record
+        .backend
+        .get(&record.target.object_key(collection, &pending.name)?)
+        .await?;
     if etag.is_some_and(|etag| etag != pending.old_etag) {
         progress.last_name = Some(pending.name);
         progress.entries_rewritten += 1;
@@ -381,11 +572,16 @@ struct Record<'a> {
     key: String,
     state: SchemaState,
     etag: Option<String>,
+    target: Target,
 }
 
 impl Record<'_> {
     async fn save_progress(&mut self, progress: &InProgress) -> Result<()> {
-        self.state.in_progress = Some(progress.clone());
+        let slot = match self.target {
+            Target::Entries => &mut self.state.in_progress,
+            Target::History => &mut self.state.history_in_progress,
+        };
+        *slot = Some(progress.clone());
         self.save().await
     }
 
@@ -425,7 +621,7 @@ where
     F: Fn(Old) -> Result<Rewrite<New>>,
 {
     let (backend, cipher) = (record.backend, record.cipher);
-    let entry_key = collection.key(name)?;
+    let entry_key = record.target.object_key(collection, name)?;
     for _attempt in 0..MAX_ENTRY_ATTEMPTS {
         let (old, etag) = get_json::<Old>(backend, &entry_key, cipher).await?;
         let Some(etag) = etag else {

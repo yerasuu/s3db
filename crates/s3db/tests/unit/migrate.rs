@@ -180,6 +180,7 @@ async fn an_interrupted_pass_resumes_from_its_cursor() {
             entries_rewritten: 2,
             pending: None,
         }),
+        ..Default::default()
     };
     crate::payload::put_json(
         backend.as_ref(),
@@ -237,6 +238,7 @@ async fn a_cursor_from_a_different_version_is_refused_not_discarded() {
                 entries_rewritten: 0,
                 pending: None,
             }),
+            ..Default::default()
         },
         None,
         &cipher,

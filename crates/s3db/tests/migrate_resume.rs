@@ -1,12 +1,12 @@
 //! A migration that is interrupted, contended or raced must neither transform
 //! an entry twice nor be recorded as applied while one is still in the old
-//! shape.
+//! shape. Same for the opt-in pass over archived versions.
 
 use anyhow::{Result, bail};
-use s3db::migrate::{baseline, migrate_entries, schema_state};
+use s3db::migrate::{baseline, migrate_entries, migrate_history, schema_state};
 use s3db::{
     Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, LocalBackend, LocalEngine, LocalParams,
-    MigrationReport, Rewrite, SchemaState, get_json, put_json,
+    MigrationReport, Rewrite, SchemaState, get_json, list_all_keys, put_json,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -345,4 +345,225 @@ async fn a_baseline_that_lost_its_write_is_an_error() {
     assert!(err.to_string().contains("nothing was recorded"), "{err}");
     let state = schema_state(backend.as_ref(), &cipher, &PEOPLE).await.unwrap();
     assert_eq!(state, SchemaState::default());
+}
+
+const HISTORY: &str = "people/.history/";
+
+/// [`people`] with two archived versions of `a`, one of `b` and one of a
+/// deleted `d`, and the live entries already migrated.
+async fn people_with_history(root: &Path) -> (Arc<Faulty>, Arc<dyn Backend>, Arc<Cipher>) {
+    let (faulty, backend, cipher) = people(root).await;
+    for (name, next) in [("a", "A2"), ("a", "A3"), ("b", "B2")] {
+        let (_, etag) = PEOPLE.get::<Old>(backend.as_ref(), &cipher, name).await.unwrap();
+        let next = Old {
+            full_name: next.to_string(),
+        };
+        let cas = PEOPLE
+            .put_versioned(backend.as_ref(), &cipher, name, &next, etag.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(cas, Cas::Ok);
+    }
+    PEOPLE.delete(backend.as_ref(), &cipher, "d").await.unwrap();
+    assert!(rename(&backend, &cipher).await.unwrap().is_clean());
+    (faulty, backend, cipher)
+}
+
+async fn rename_history(backend: &Arc<dyn Backend>, cipher: &Arc<Cipher>, version: u32) -> Result<MigrationReport> {
+    migrate_history::<Old, New, _>(backend, cipher, &PEOPLE, version, "rename", |old| {
+        Ok(Rewrite::Write(New { display: old.full_name }))
+    })
+    .await
+}
+
+/// The archives' keys, without their timestamps.
+async fn archives(backend: &Arc<dyn Backend>) -> Vec<String> {
+    let mut keys = list_all_keys(backend.as_ref(), HISTORY).await.unwrap();
+    keys.retain(|key| !key.ends_with(".meta.json"));
+    keys.sort();
+    keys
+}
+
+/// Every object under `.history/`, timestamps included.
+async fn raw_history(backend: &Arc<dyn Backend>) -> Vec<(String, Vec<u8>)> {
+    let mut objects = Vec::new();
+    for key in list_all_keys(backend.as_ref(), HISTORY).await.unwrap() {
+        let body = backend.get(&key).await.unwrap().0;
+        objects.push((key, body));
+    }
+    objects.sort();
+    objects
+}
+
+async fn assert_history_migrated_once(backend: &Arc<dyn Backend>, cipher: &Arc<Cipher>) {
+    let mut values = Vec::new();
+    for key in archives(backend).await {
+        let (value, _) = get_json::<New>(backend.as_ref(), &key, cipher).await.unwrap();
+        values.push(value.display);
+    }
+    values.sort();
+    assert_eq!(values, ["A", "A2", "B", "D"]);
+    let state = schema_state(backend.as_ref(), cipher, &PEOPLE).await.unwrap();
+    assert_eq!((state.version, state.applied.len()), (1, 1));
+    assert_eq!(state.history_in_progress, None);
+    assert_eq!(state.history_applied.len(), 1);
+    assert_eq!(state.history_applied[0].entries_rewritten, 4);
+}
+
+#[tokio::test]
+async fn a_rewritten_history_restores_in_the_new_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_faulty, backend, cipher) = people_with_history(dir.path()).await;
+    let before = raw_history(&backend).await;
+
+    let report = rename_history(&backend, &cipher, 1).await.unwrap();
+    assert!(report.ran && report.is_clean(), "{report:?}");
+    assert_eq!((report.scanned, report.rewritten), (4, 4));
+    assert_history_migrated_once(&backend, &cipher).await;
+
+    let after = raw_history(&backend).await;
+    for ((key, old), (_, new)) in before.iter().zip(&after) {
+        assert_eq!(old == new, key.ends_with(".meta.json"), "{key}");
+    }
+    PEOPLE.restore::<New>(backend.as_ref(), &cipher, "d").await.unwrap();
+    let (restored, _) = PEOPLE.get::<New>(backend.as_ref(), &cipher, "d").await.unwrap();
+    assert_eq!(restored.unwrap().display, "D");
+}
+
+#[tokio::test]
+async fn a_second_history_pass_does_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_faulty, backend, cipher) = people_with_history(dir.path()).await;
+    rename_history(&backend, &cipher, 1).await.unwrap();
+
+    let before = raw_history(&backend).await;
+    let second = rename_history(&backend, &cipher, 1).await.unwrap();
+    assert_eq!(second, MigrationReport::default());
+    assert_eq!(raw_history(&backend).await, before);
+    assert_history_migrated_once(&backend, &cipher).await;
+}
+
+/// Whichever write a history pass dies on, and whether or not it landed.
+#[tokio::test]
+async fn a_history_pass_that_dies_on_any_write_resumes_without_repeating_one() {
+    for fault in [Fault::Fail, Fault::FailLanded] {
+        let mut skipped = 0;
+        loop {
+            let dir = tempfile::tempdir().unwrap();
+            let (faulty, backend, cipher) = people_with_history(dir.path()).await;
+            faulty.after_puts(skipped, fault);
+            let died = rename_history(&backend, &cipher, 1).await.is_err();
+            if faulty.disarm() {
+                assert!(!died);
+                break;
+            }
+            assert!(died, "{fault:?} after {skipped} writes went unnoticed");
+            rename_history(&backend, &cipher, 1).await.unwrap();
+            assert_history_migrated_once(&backend, &cipher).await;
+            skipped += 1;
+        }
+        assert!(skipped > 4, "every archive's write was covered");
+    }
+}
+
+#[tokio::test]
+async fn a_conflicted_archive_keeps_the_history_pass_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let (faulty, backend, cipher) = people_with_history(dir.path()).await;
+    let second = archives(&backend).await.swap_remove(1);
+
+    faulty.on_put(&second, 3, Fault::Conflict);
+    let first = rename_history(&backend, &cipher, 1).await.unwrap();
+    assert_eq!(first.conflicted, [second]);
+    let state = schema_state(backend.as_ref(), &cipher, &PEOPLE).await.unwrap();
+    assert!(state.history_applied.is_empty() && state.history_in_progress.is_some());
+
+    assert!(rename_history(&backend, &cipher, 1).await.unwrap().is_clean());
+    assert_history_migrated_once(&backend, &cipher).await;
+}
+
+/// More timestamps and archives than one listing page holds.
+#[tokio::test]
+async fn a_history_spanning_several_pages_is_rewritten_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_faulty, backend, cipher) = people(dir.path()).await;
+    for n in 0..110 {
+        let (_, etag) = PEOPLE.get::<Old>(backend.as_ref(), &cipher, "a").await.unwrap();
+        let next = Old {
+            full_name: format!("A{n}"),
+        };
+        PEOPLE
+            .put_versioned(backend.as_ref(), &cipher, "a", &next, etag.as_deref())
+            .await
+            .unwrap();
+    }
+    rename(&backend, &cipher).await.unwrap();
+
+    let report = rename_history(&backend, &cipher, 1).await.unwrap();
+    assert_eq!((report.scanned, report.rewritten), (110, 110));
+    for key in archives(&backend).await {
+        let (value, _) = get_json::<New>(backend.as_ref(), &key, &cipher).await.unwrap();
+        assert!(value.display.starts_with('A'), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn migrating_the_entries_alone_leaves_their_history_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_faulty, backend, cipher) = people(dir.path()).await;
+    PEOPLE.delete(backend.as_ref(), &cipher, "d").await.unwrap();
+    let before = raw_history(&backend).await;
+    assert!(!before.is_empty());
+
+    rename(&backend, &cipher).await.unwrap();
+    assert_eq!(raw_history(&backend).await, before);
+    let state = schema_state(backend.as_ref(), &cipher, &PEOPLE).await.unwrap();
+    assert!(state.history_applied.is_empty() && state.history_in_progress.is_none());
+}
+
+#[tokio::test]
+async fn a_history_pass_out_of_order_is_refused_with_nothing_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let (faulty, backend, cipher) = people_with_history(dir.path()).await;
+    let before = raw_history(&backend).await;
+
+    let err = rename_history(&backend, &cipher, 0).await.unwrap_err();
+    assert!(err.to_string().contains("version 0"), "{err}");
+    let err = rename_history(&backend, &cipher, 2).await.unwrap_err();
+    assert!(err.to_string().contains("run migrate_entries"), "{err}");
+
+    baseline(backend.as_ref(), &cipher, &PEOPLE, 3, "adopted")
+        .await
+        .unwrap();
+    faulty.on_put(&archives(&backend).await[0], 1, Fault::Fail);
+    assert!(rename_history(&backend, &cipher, 2).await.is_err());
+    let err = rename_history(&backend, &cipher, 3).await.unwrap_err();
+    assert!(err.to_string().contains("unfinished history pass"), "{err}");
+    assert_eq!(raw_history(&backend).await, before);
+
+    rename_history(&backend, &cipher, 2).await.unwrap();
+    let before = raw_history(&backend).await;
+    let err = rename_history(&backend, &cipher, 1).await.unwrap_err();
+    assert!(err.to_string().contains("past version 1"), "{err}");
+    assert_eq!(raw_history(&backend).await, before);
+}
+
+/// An unfinished history pass and a later migration of the entries share the
+/// record, and neither may drop the other's part of it.
+#[tokio::test]
+async fn an_unfinished_history_pass_survives_the_next_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let (faulty, backend, cipher) = people_with_history(dir.path()).await;
+    faulty.on_put(&archives(&backend).await[2], 1, Fault::FailLanded);
+    assert!(rename_history(&backend, &cipher, 1).await.is_err());
+
+    migrate_entries::<New, New, _>(&backend, &cipher, &PEOPLE, 2, "upper", |new| Ok(Rewrite::Write(new)))
+        .await
+        .unwrap();
+
+    let report = rename_history(&backend, &cipher, 1).await.unwrap();
+    assert_eq!((report.scanned, report.rewritten), (1, 1), "only the last was left");
+    let state = schema_state(backend.as_ref(), &cipher, &PEOPLE).await.unwrap();
+    assert_eq!((state.version, state.history_applied[0].version), (2, 1));
+    assert_eq!(state.history_applied[0].entries_rewritten, 4);
 }
