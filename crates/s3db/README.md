@@ -87,7 +87,7 @@ Object keys sort as bytes — `ordinal::encode_u64`/`encode_i64` give fixed-widt
 - `migrate` — versioned, resumable schema rewrites per collection.
 - `gc::sweep` / `MaintenanceScanner` — tombstone purge, history pruning, expiry, run together across every registered collection.
 - `ttl` — deadline-in-the-key expiry, identical on every driver.
-- `backup::backup_collection`/`restore_collection` — logical backup/restore, fuzzy-snapshot consistency.
+- `backup::backup_collection`/`restore_collection` — logical backup/restore, fuzzy-snapshot consistency. `backup_blobs`/`restore_blobs` do the same for a `Blob`. Archived versions are not included.
 - `snapshot::ReadSnapshot` — best-effort, time-bounded point-in-time reads over a collection's history.
 - `key_rotation` — rotate the encryption passphrase without losing access to what's already encrypted.
 - `wal::put_cas_with_wal` — closes the "did that write land" gap for a single `put_cas` outside a transaction.

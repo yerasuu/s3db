@@ -2,12 +2,13 @@
 //! whose prefixes nest.
 
 use anyhow::{Result, bail};
-use s3db::backup::{backup_collection, restore_collection};
+use s3db::backup::{backup_blobs, backup_collection, restore_blobs, restore_collection};
 use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, get_json,
-    list_all_keys, put_json,
+    Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, LocalBackend, LocalEngine, LocalParams,
+    get_json, list_all_keys, put_json,
 };
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A backend that refuses every write once `writes_left` runs out.
@@ -202,4 +203,48 @@ async fn a_nested_backup_from_an_older_version_is_still_found() {
     assert!(back_up(&live, &backup, &HOOKS).await.is_err(), "the id is taken");
     let kept = get_json::<u32>(&backup, &format!("{old}/push.json"), &cipher()).await;
     assert_eq!(kept.unwrap().0, 2);
+}
+
+#[tokio::test]
+async fn blobs_come_back_whole() {
+    let pages = Blob::new("site/pages").with_part_bytes(4);
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = |name: &str| -> Arc<dyn Backend> { Arc::new(local(&dir.path().join(name))) };
+    let (live, backup, fresh) = (bucket("live"), bucket("backup"), bucket("fresh"));
+    let live_cipher = Arc::new(cipher());
+    let backup_cipher = Arc::new(Cipher::from_key(&[8; 32], CipherAlgorithm::default()));
+    for (name, body) in [("empty", "".as_bytes()), ("en/home", b"several parts")] {
+        let cas = pages.put(live.as_ref(), &live_cipher, name, body, None).await;
+        assert_eq!(cas.unwrap(), Cas::Ok);
+    }
+
+    let run = || backup_blobs(&live, &live_cipher, backup.as_ref(), &backup_cipher, &pages, "daily");
+    assert_eq!(run().await.unwrap().entity_count, 2);
+    assert!(run().await.is_err(), "the id is taken");
+
+    // Something newer is in the way of one of them.
+    pages
+        .put(fresh.as_ref(), &live_cipher, "en/home", b"newer", None)
+        .await
+        .unwrap();
+    restore_blobs(&backup, &backup_cipher, fresh.as_ref(), &live_cipher, &pages, "daily")
+        .await
+        .unwrap();
+    assert_eq!(pages.list_names(fresh.as_ref()).await.unwrap(), ["empty", "en/home"]);
+    for (name, body) in [("empty", "".as_bytes()), ("en/home", b"several parts")] {
+        let (restored, _) = pages.get(&fresh, &live_cipher, name).await.unwrap();
+        assert_eq!(restored.as_deref(), Some(body), "{name}");
+    }
+
+    // As a collection it would restore manifests without parts.
+    let as_collection = Collection::new("site/pages");
+    let result = restore_collection(
+        backup.as_ref(),
+        &backup_cipher,
+        fresh.as_ref(),
+        &live_cipher,
+        &as_collection,
+        "daily",
+    );
+    assert!(result.await.is_err());
 }
