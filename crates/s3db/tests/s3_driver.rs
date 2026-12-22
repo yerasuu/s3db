@@ -31,6 +31,9 @@ enum Behaviour {
     PauseInRequestBody,
     /// `GET` answers `200` with no `ETag` header.
     NoEtag,
+    /// `GET` declares the whole body, sends half of it and hangs up.
+    #[cfg(feature = "streaming")]
+    CutResponseBody,
 }
 
 struct Stub {
@@ -103,6 +106,10 @@ impl Stub {
                         socket.write_all(&[head.as_bytes(), first].concat()).await.unwrap();
                         if self.behaviour == Behaviour::PauseInResponseBody {
                             self.stop_here().await;
+                        }
+                        #[cfg(feature = "streaming")]
+                        if self.behaviour == Behaviour::CutResponseBody {
+                            return;
                         }
                         let _ = socket.write_all(rest).await;
                         continue;
@@ -254,6 +261,38 @@ async fn an_object_without_an_etag_is_an_error_not_an_absent_key() {
 
     let (_stub, s3) = Stub::start(Behaviour::NoEtag, None).await;
     assert_eq!(s3.get("k").await.unwrap(), (Vec::new(), None));
+}
+
+/// Straight from the connection to the writer: the first half is there to be
+/// read while the server still holds back the second.
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn a_download_reaches_its_writer_as_it_arrives() {
+    let object: Vec<u8> = (0..1u32 << 18).flat_map(u32::to_le_bytes).collect();
+    let (stub, s3) = Stub::start(Behaviour::PauseInResponseBody, Some(&object)).await;
+    let (mut writer, mut reader) = tokio::io::duplex(64 * 1024);
+    let call = tokio::spawn(async move { s3.get_stream_to("k", &mut writer).await });
+
+    let mut received = vec![0; object.len() / 2];
+    reader.read_exact(&mut received).await.unwrap();
+    assert!(!call.is_finished());
+    stub.release.add_permits(1);
+    reader.read_to_end(&mut received).await.unwrap();
+    call.await.unwrap().unwrap();
+    assert_eq!(received, object);
+    assert_eq!(stub.count("GET"), 1);
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn a_download_cut_short_is_an_error() {
+    let (_stub, s3) = Stub::start(Behaviour::CutResponseBody, Some(&[7; 1000])).await;
+    let mut received = Vec::new();
+    assert!(s3.get_stream_to("k", &mut received).await.is_err());
+
+    let (_stub, s3) = Stub::start(Behaviour::CutResponseBody, None).await;
+    let err = s3.get_stream_to("k", &mut Vec::new()).await.unwrap_err();
+    assert!(err.to_string().contains("doesn't exist"), "{err}");
 }
 
 async fn advance(by: Duration) {

@@ -28,6 +28,8 @@ use anyhow::bail;
 use anyhow::{Context, Result};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, retry::RetryConfig, timeout::TimeoutConfig};
+#[cfg(feature = "streaming")]
+use aws_sdk_s3::operation::get_object::GetObjectOutput;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::result::SdkError;
@@ -35,7 +37,7 @@ use aws_smithy_runtime_api::client::result::SdkError;
 use std::path::Path;
 use std::time::Duration;
 #[cfg(feature = "streaming")]
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 /// Default region: many S3-compatibles ignore it, but the SDK requires one.
 const DEFAULT_REGION: &str = "us-east-1";
@@ -106,6 +108,17 @@ impl S3Backend {
             true,
             false,
         )
+    }
+
+    /// Sends the `GET` of a streaming download and returns once its headers are
+    /// in, the body still to be read.
+    #[cfg(feature = "streaming")]
+    async fn start_download(&self, key: &str) -> Result<GetObjectOutput> {
+        match self.client.get_object().bucket(&self.bucket).key(key).send().await {
+            Ok(object) => Ok(object),
+            Err(err) if is_not_found(&err) => bail!("{key} doesn't exist in S3"),
+            Err(err) => Err(err).with_context(|| format!("couldn't read {key} from S3")),
+        }
     }
 
     fn from_parts(
@@ -514,50 +527,61 @@ impl Backend for S3Backend {
 
     #[cfg(feature = "streaming")]
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
-        let resp = self.client.get_object().bucket(&self.bucket).key(key).send().await;
-        let mut out = match resp {
-            Ok(out) => out,
-            Err(err) if is_not_found(&err) => bail!("{key} doesn't exist in S3"),
-            Err(err) => return Err(err).with_context(|| format!("couldn't read {key} from S3")),
-        };
-        // S3's own declared size for this object — checked against what
-        // actually lands on disk below. Without this, a body stream that
-        // ends early (a dropped connection, a proxy in front of the
-        // endpoint cutting the response short) just makes `.next()` return
-        // `None` like a normal end-of-stream: no error anywhere in this
-        // function, a silently truncated file written under `dest`, and
-        // the corruption only surfaces later, confusingly, wherever that
-        // file next gets read (e.g. `Cipher::open_stream` failing on a
-        // pack's ciphertext with "early eof").
-        let expected_len = out.content_length();
+        // Before creating `dest`, so that a missing key doesn't leave a file.
+        let object = self.start_download(key).await?;
         let mut file = tokio::fs::File::create(dest)
             .await
             .with_context(|| format!("creating {}", dest.display()))?;
-        // Writes each chunk as it arrives instead of `.collect()`-ing the
-        // whole body first — bounded memory regardless of `key`'s size.
-        let mut actual_len: i64 = 0;
-        while let Some(chunk) = out.body.next().await {
-            let chunk = chunk.with_context(|| format!("reading body of {key}"))?;
-            actual_len += chunk.len() as i64;
-            file.write_all(&chunk)
-                .await
-                .with_context(|| format!("writing {}", dest.display()))?;
-        }
-        if let Some(expected_len) = expected_len
-            && actual_len != expected_len
-        {
-            bail!(
-                "incomplete download of {key}: {actual_len} bytes arrived, \
-                 S3 declared {expected_len} (connection cut off midway)"
-            );
-        }
-        // `tokio::fs::File::poll_write` returns once the write is spawned
-        // on the blocking pool, not once it lands — without this, the last
-        // `write_all` above can still be in flight when this returns,
-        // racing whatever reads `dest` next (e.g. `Cipher::open_stream`).
-        file.flush().await?;
-        Ok(())
+        copy_body(key, object, &mut file, dest.display()).await
     }
+
+    #[cfg(feature = "streaming")]
+    async fn get_stream_to(&self, key: &str, dest: &mut (dyn AsyncWrite + Send + Unpin)) -> Result<()> {
+        let object = self.start_download(key).await?;
+        copy_body(key, object, dest, "to the given writer").await
+    }
+}
+
+/// Copies a download's body to `dest` chunk by chunk as it arrives instead of
+/// `.collect()`-ing it first -- bounded memory regardless of `key`'s size.
+/// `dest_name` is what a failed write is reported against.
+#[cfg(feature = "streaming")]
+async fn copy_body(
+    key: &str,
+    mut object: GetObjectOutput,
+    dest: &mut (dyn AsyncWrite + Send + Unpin),
+    dest_name: impl std::fmt::Display,
+) -> Result<()> {
+    // S3's own declared size for this object — checked against what actually
+    // arrived below. Without this, a body stream that ends early (a dropped
+    // connection, a proxy in front of the endpoint cutting the response
+    // short) just makes `.next()` return `None` like a normal end-of-stream:
+    // no error anywhere in this function, a silently truncated copy in
+    // `dest`, and the corruption only surfaces later, confusingly, wherever
+    // that copy next gets read (e.g. `Cipher::open_stream` failing on a
+    // pack's ciphertext with "early eof").
+    let expected_len = object.content_length();
+    let mut actual_len: i64 = 0;
+    while let Some(chunk) = object.body.next().await {
+        let chunk = chunk.with_context(|| format!("reading body of {key}"))?;
+        actual_len += chunk.len() as i64;
+        dest.write_all(&chunk)
+            .await
+            .with_context(|| format!("writing {dest_name}"))?;
+    }
+    if let Some(expected_len) = expected_len
+        && actual_len != expected_len
+    {
+        bail!(
+            "incomplete download of {key}: {actual_len} bytes arrived, \
+             S3 declared {expected_len} (connection cut off midway)"
+        );
+    }
+    // `tokio::fs::File::poll_write` returns once the write is spawned on the
+    // blocking pool, not once it lands — without this, the last `write_all`
+    // above can still be in flight when this returns, racing whatever reads
+    // the file next (e.g. `Cipher::open_stream`).
+    dest.flush().await.with_context(|| format!("writing {dest_name}"))
 }
 
 pub fn is_not_found<E: std::error::Error + 'static>(err: &SdkError<E, HttpResponse>) -> bool {

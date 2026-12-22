@@ -563,6 +563,22 @@ impl Backend for RedbBackend {
             .await
             .with_context(|| format!("writing {}", dest.display()))
     }
+
+    /// Buffers the whole object, for the reason given in [`Self::put_stream`].
+    #[cfg(feature = "streaming")]
+    async fn get_stream_to(&self, key: &str, dest: &mut (dyn tokio::io::AsyncWrite + Send + Unpin)) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let (body, etag) = self.get(key).await?;
+        if etag.is_none() {
+            bail!("{key} doesn't exist in local storage");
+        }
+        dest.write_all(&body)
+            .await
+            .with_context(|| format!("passing on the body of {key}"))?;
+        dest.flush()
+            .await
+            .with_context(|| format!("passing on the body of {key}"))
+    }
 }
 
 #[async_trait::async_trait]

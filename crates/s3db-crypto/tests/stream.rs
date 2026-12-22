@@ -1,9 +1,16 @@
-//! The stream format as a caller sees it: files in, files out.
+//! The stream format as a caller sees it: files in, files out, or any reader
+//! and writer.
 
 use s3db_crypto::{Cipher, CompressionStrategy};
+use std::io::Cursor;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 /// Enough for a second chunk, whatever is in it.
-const TWO_CHUNKS: usize = 4 * 1024 * 1024 + 1;
+const TWO_CHUNKS: usize = CHUNK + 1;
+const CHUNK: usize = 4 * 1024 * 1024;
+/// Magic and total length, then what each chunk adds to its plaintext.
+const HEADER: usize = 8 + 8;
+const CHUNK_OVERHEAD: usize = 4 + 24 + 16;
 
 fn cipher(key: u8) -> Cipher {
     Cipher::from_key(&[key; 32], Default::default())
@@ -95,4 +102,111 @@ async fn a_failed_open_through_a_symlink_removes_the_file_it_wrote() {
 
     assert!(cipher(1).open_stream("k", &sealed_path, &link).await.is_err());
     assert!(!target.exists());
+}
+
+/// Differs everywhere, so that a chunk out of place can't go unnoticed.
+fn numbered(len: usize) -> Vec<u8> {
+    (0u32..).flat_map(u32::to_le_bytes).take(len).collect()
+}
+
+#[tokio::test]
+async fn a_stream_opens_from_any_reader_into_any_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    for len in [0, 10, CHUNK, TWO_CHUNKS, 2 * CHUNK] {
+        let plain = numbered(len);
+        let sealed = sealed_stream(dir.path(), &plain).await;
+
+        let mut opened = Vec::new();
+        let written = cipher(1).open_stream_to("k", &mut sealed.as_slice(), &mut opened).await;
+        assert_eq!(written.unwrap(), len as u64);
+        assert!(opened == plain, "{len} bytes");
+
+        // From wherever the source stands, not from its beginning.
+        let mut source = Cursor::new([b"skipped", sealed.as_slice()].concat());
+        source.seek(std::io::SeekFrom::Start(7)).await.unwrap();
+        let mut opened = Vec::new();
+        let written = cipher(1).open_stream_verified("k", &mut source, &mut opened).await;
+        assert_eq!(written.unwrap(), len as u64);
+        assert!(opened == plain, "{len} bytes, verified");
+    }
+}
+
+/// Every damage to the second and last chunk or to what follows it, plus one
+/// to the first: the chunk-by-chunk variant hands out intact chunks only and
+/// never the full length, the verified one hands out nothing at all.
+#[tokio::test]
+async fn a_damaged_stream_never_reaches_the_writer_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = numbered(2 * CHUNK);
+    let intact = sealed_stream(dir.path(), &plain).await;
+    let second = HEADER + CHUNK + CHUNK_OVERHEAD;
+    let flipped = |at: usize| {
+        let mut damaged = intact.clone();
+        damaged[at] ^= 1;
+        damaged
+    };
+    let cases = [
+        ("tampered first chunk", flipped(HEADER + 100), 0),
+        ("tampered total length", flipped(8), 0),
+        ("tampered last chunk", flipped(intact.len() - 1), CHUNK),
+        ("cut inside the last chunk", intact[..intact.len() - 1].to_vec(), CHUNK),
+        ("cut between chunks", intact[..second].to_vec(), CHUNK),
+        (
+            "swapped chunks",
+            [&intact[..HEADER], &intact[second..], &intact[HEADER..second]].concat(),
+            0,
+        ),
+        (
+            "repeated last chunk",
+            [intact.as_slice(), &intact[second..]].concat(),
+            CHUNK,
+        ),
+        ("cut header", intact[..HEADER - 1].to_vec(), 0),
+        ("empty", Vec::new(), 0),
+    ];
+    for (case, damaged, handed_out) in cases {
+        let mut opened = Vec::new();
+        let result = cipher(1)
+            .open_stream_to("k", &mut damaged.as_slice(), &mut opened)
+            .await;
+        assert!(result.is_err(), "{case}");
+        assert!(opened == plain[..handed_out], "{case}: {} bytes out", opened.len());
+
+        let mut opened = Vec::new();
+        let result = cipher(1)
+            .open_stream_verified("k", &mut Cursor::new(damaged), &mut opened)
+            .await;
+        assert!(result.is_err(), "{case}");
+        assert!(opened.is_empty(), "{case}: verified let {} bytes out", opened.len());
+    }
+
+    for (key, aad) in [(2, "k"), (1, "other")] {
+        let mut opened = Vec::new();
+        let result = cipher(key)
+            .open_stream_to(aad, &mut intact.as_slice(), &mut opened)
+            .await;
+        assert!(result.is_err() && opened.is_empty(), "key {key}, aad {aad}");
+    }
+}
+
+/// The consumer gets the first chunk while the rest is still on its way.
+#[tokio::test]
+async fn a_stream_opens_chunk_by_chunk_as_it_arrives() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = numbered(TWO_CHUNKS);
+    let sealed = sealed_stream(dir.path(), &plain).await;
+    let (mut upstream, mut source) = tokio::io::duplex(64 * 1024);
+    let (mut sink, mut consumer) = tokio::io::duplex(64 * 1024);
+    let opening = tokio::spawn(async move { cipher(1).open_stream_to("k", &mut source, &mut sink).await });
+
+    let (first, rest) = sealed.split_at(HEADER + CHUNK + CHUNK_OVERHEAD);
+    let mut received = vec![0; CHUNK];
+    let (sent, read) = tokio::join!(upstream.write_all(first), consumer.read_exact(&mut received));
+    sent.unwrap();
+    read.unwrap();
+    upstream.write_all(rest).await.unwrap();
+    drop(upstream);
+    consumer.read_to_end(&mut received).await.unwrap();
+    assert_eq!(opening.await.unwrap().unwrap(), TWO_CHUNKS as u64);
+    assert!(received == plain);
 }

@@ -1,9 +1,14 @@
 use crate::config::BackendConfig;
+#[cfg(feature = "streaming")]
+use anyhow::Context;
 use anyhow::Result;
 #[cfg(not(feature = "streaming"))]
 use anyhow::bail;
 use std::path::Path;
 use std::sync::Arc;
+use tokio::io::AsyncWrite;
+#[cfg(feature = "streaming")]
+use tokio::io::AsyncWriteExt;
 
 /// Wraps an error a driver already knows, from its own HTTP status code,
 /// will never succeed no matter how many times it's retried (bad request,
@@ -211,6 +216,40 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()>;
     #[cfg(not(feature = "streaming"))]
     async fn get_stream(&self, _key: &str, _dest: &Path) -> Result<()> {
+        bail!("streaming is disabled (enable s3db's `streaming` cargo feature)")
+    }
+    /// [`Self::get_stream`] into a writer instead of a file, so that a sealed
+    /// object can be piped into [`crate::Cipher::open_stream_to`] without
+    /// landing on disk. Same handling of a missing key and same feature-gating.
+    ///
+    /// The bytes are whatever is stored, unverified, and an error may come
+    /// after some of them were written: only `Ok` means `dest` got the whole
+    /// object. `dest` is flushed, not shut down, so a pipe has to be dropped
+    /// by the caller once this returns, or its reader waits forever.
+    ///
+    /// The provided body downloads to a temporary file (in
+    /// [`std::env::temp_dir`]) with [`Self::get_stream`] and copies it from
+    /// there: correct for any backend, at the cost of one copy of the object
+    /// on disk while it runs. The drivers in this crate override it to use
+    /// none; a decorator that doesn't forward it keeps that copy.
+    #[cfg(feature = "streaming")]
+    async fn get_stream_to(&self, key: &str, dest: &mut (dyn AsyncWrite + Send + Unpin)) -> Result<()> {
+        let temp = tempfile::NamedTempFile::new().context("creating a temporary file for a download")?;
+        self.get_stream(key, temp.path()).await?;
+        // By path, not through `temp`'s own handle: an implementation may
+        // have replaced the file rather than written into it.
+        let mut file = tokio::fs::File::open(temp.path())
+            .await
+            .with_context(|| format!("opening the downloaded copy of {key}"))?;
+        tokio::io::copy(&mut file, dest)
+            .await
+            .with_context(|| format!("passing on the body of {key}"))?;
+        dest.flush()
+            .await
+            .with_context(|| format!("passing on the body of {key}"))
+    }
+    #[cfg(not(feature = "streaming"))]
+    async fn get_stream_to(&self, _key: &str, _dest: &mut (dyn AsyncWrite + Send + Unpin)) -> Result<()> {
         bail!("streaming is disabled (enable s3db's `streaming` cargo feature)")
     }
 

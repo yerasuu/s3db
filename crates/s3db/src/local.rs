@@ -141,6 +141,11 @@ impl Backend for LocalBackend {
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
         self.inner().get_stream(key, dest).await
     }
+
+    #[cfg(feature = "streaming")]
+    async fn get_stream_to(&self, key: &str, dest: &mut (dyn tokio::io::AsyncWrite + Send + Unpin)) -> Result<()> {
+        self.inner().get_stream_to(key, dest).await
+    }
 }
 
 #[cfg(test)]

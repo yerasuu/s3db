@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite};
 use zeroize::Zeroizing;
 
 /// Bytes every sealed object reserves for its nonce, whichever algorithm
@@ -391,6 +392,54 @@ impl Cipher {
     /// holding part of the plaintext.
     pub async fn open_stream(&self, aad: &str, sealed_path: &Path, plaintext_path: &Path) -> Result<()> {
         stream::open_stream(self, aad, sealed_path, plaintext_path).await
+    }
+
+    /// [`Self::open_stream`] from any reader into any writer, holding one
+    /// chunk (4 MiB) in memory and nothing on disk. Returns the plaintext
+    /// length.
+    ///
+    /// Integrity is proven **per chunk, not for the whole object up front**:
+    /// every byte written has been authenticated, in its position and against
+    /// the object's total length, but a chunk further on may still turn out
+    /// tampered with or missing. `plaintext` has by then received a correct
+    /// beginning of the object, which the caller must discard: only `Ok` means
+    /// the object was intact and complete. In particular, whoever reads the
+    /// other end of a pipe can't tell a failure from the end of the data
+    /// without this result. A stream of a single chunk is proven whole before
+    /// its first byte is written. Where a partial result can't be taken back,
+    /// use [`Self::open_stream_verified`].
+    ///
+    /// `sealed` has to reach end of file right after the object, since bytes
+    /// past the last chunk are an error. `plaintext` is flushed, not shut down.
+    ///
+    /// Under [`EncryptionMode::Disabled`] there is nothing to authenticate
+    /// with: only the framing and the lengths are checked.
+    pub async fn open_stream_to(
+        &self,
+        aad: &str,
+        sealed: &mut (impl AsyncRead + Unpin + ?Sized),
+        plaintext: &mut (impl AsyncWrite + Unpin + ?Sized),
+    ) -> Result<u64> {
+        stream::open_stream_to(self, aad, sealed, plaintext).await
+    }
+
+    /// [`Self::open_stream_to`] that proves the **whole** object, end
+    /// included, before it writes the first byte. It reads and decrypts
+    /// `sealed` twice from its current position, which is why it needs
+    /// [`AsyncSeek`]: with the sealed object in a file, that file is the only
+    /// copy on disk and no plaintext is stored.
+    ///
+    /// An object found damaged leaves `plaintext` untouched. After the first
+    /// pass this can still fail partway through a write or a read, or because
+    /// `sealed` was modified meanwhile; the second pass authenticates every
+    /// chunk again, so even then nothing unauthenticated is written.
+    pub async fn open_stream_verified(
+        &self,
+        aad: &str,
+        sealed: &mut (impl AsyncRead + AsyncSeek + Unpin + ?Sized),
+        plaintext: &mut (impl AsyncWrite + Unpin + ?Sized),
+    ) -> Result<u64> {
+        stream::open_stream_verified(self, aad, sealed, plaintext).await
     }
 
     /// Whether this cipher holds the key that sealed a [`Self::seal_stream`]

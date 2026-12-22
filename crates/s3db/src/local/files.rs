@@ -673,6 +673,31 @@ impl Backend for FilesBackend {
         drop(lock_file);
         result
     }
+
+    #[cfg(feature = "streaming")]
+    async fn get_stream_to(&self, key: &str, dest: &mut (dyn tokio::io::AsyncWrite + Send + Unpin)) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        validate_key(key)?;
+        let Some(lock_file) = self.lock_existing(key, false).await? else {
+            bail!("{key} doesn't exist in local storage");
+        };
+        let data_path = self.data_path(key);
+        let mut file = match File::open(&data_path).await {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("{key} doesn't exist in local storage"),
+            Err(e) => return Err(e).with_context(|| format!("opening {}", data_path.display())),
+        };
+        // Not held while copying: `dest` goes at its consumer's pace, which
+        // would block every writer of this key. A write replaces the file
+        // rather than changing it, so the open handle keeps one version whole.
+        drop(lock_file);
+        tokio::io::copy(&mut file, dest)
+            .await
+            .with_context(|| format!("passing on the body of {key}"))?;
+        dest.flush()
+            .await
+            .with_context(|| format!("passing on the body of {key}"))
+    }
 }
 
 fn relative_key(path: &Path, root: &Path) -> String {

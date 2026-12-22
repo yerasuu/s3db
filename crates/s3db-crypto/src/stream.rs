@@ -1,7 +1,7 @@
 //! Streaming seal/open for objects too big to want fully buffered (git
 //! packs) -- a completely separate on-disk format from [`crate::Cipher::seal`]/
-//! [`crate::Cipher::open`]'s (chunked, file-to-file, no compression -- see
-//! this module's own reasoning below), isolated here so changing the chunking
+//! [`crate::Cipher::open`]'s (chunked, no compression -- see this
+//! module's own reasoning below), isolated here so changing the chunking
 //! scheme, chunk size, or framing never touches the small-object path at
 //! all.
 
@@ -9,8 +9,10 @@ use crate::Cipher;
 use crate::algorithm::{CipherAlgorithm, Sealer};
 use crate::cipher::NONCE_LEN;
 use anyhow::{Context, Result, bail};
+use std::fmt::Display;
+use std::io::SeekFrom;
 use std::path::Path;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
 /// Header for [`seal_stream`]'s output: an 8-byte magic, so [`open_stream`]
 /// fails with a clear "not a stream" error instead of a confusing AEAD
@@ -176,7 +178,7 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
 }
 
 /// Reads a stream's header: what sealed it, and its total plaintext length.
-async fn read_header(cipher: &Cipher, input: &mut (impl AsyncRead + Unpin)) -> Result<(Sealer, u64)> {
+async fn read_header(cipher: &Cipher, input: &mut (impl AsyncRead + Unpin + ?Sized)) -> Result<(Sealer, u64)> {
     let mut magic = [0u8; STREAM_MAGIC_LEN];
     input
         .read_exact(&mut magic)
@@ -202,7 +204,7 @@ async fn read_header(cipher: &Cipher, input: &mut (impl AsyncRead + Unpin)) -> R
 async fn read_chunk(
     cipher: &Cipher,
     aad: &str,
-    input: &mut (impl AsyncRead + Unpin),
+    input: &mut (impl AsyncRead + Unpin + ?Sized),
     sealer: Sealer,
     total_len: u64,
     idx: u64,
@@ -289,6 +291,71 @@ impl Drop for DiscardUnlessComplete<'_> {
     }
 }
 
+/// Opens every chunk of `input` into `output`, each one written only once it
+/// has been authenticated. Returns the plaintext length. `output_name` is what
+/// a failed write is reported against.
+async fn copy_opened(
+    cipher: &Cipher,
+    aad: &str,
+    input: &mut (impl AsyncRead + Unpin + ?Sized),
+    output: &mut (impl AsyncWrite + Unpin + ?Sized),
+    output_name: impl Display,
+) -> Result<u64> {
+    let (sealer, total_len) = read_header(cipher, input).await?;
+    let num_chunks = stream_chunk_count(total_len);
+    for idx in 0..num_chunks {
+        let plain = read_chunk(cipher, aad, input, sealer, total_len, idx).await?;
+        if idx + 1 == num_chunks {
+            // No trailing bytes allowed after the declared final chunk --
+            // catches an appended/duplicated extra chunk. Checked before that
+            // chunk is written, so that a consumer never holds the complete
+            // plaintext of a stream that is then rejected.
+            let mut probe = [0u8; 1];
+            match input.read(&mut probe).await {
+                Ok(0) => {}
+                Ok(_) => bail!("invalid ciphertext (extra bytes after last chunk)"),
+                Err(e) => return Err(e).context("verifying end of stream"),
+            }
+        }
+        output
+            .write_all(&plain)
+            .await
+            .with_context(|| format!("writing {output_name}"))?;
+    }
+    Ok(total_len)
+}
+
+/// [`open_stream`] between any reader and writer. See
+/// [`crate::Cipher::open_stream_to`] for what a failure leaves behind.
+pub(crate) async fn open_stream_to(
+    cipher: &Cipher,
+    aad: &str,
+    sealed: &mut (impl AsyncRead + Unpin + ?Sized),
+    plaintext: &mut (impl AsyncWrite + Unpin + ?Sized),
+) -> Result<u64> {
+    let total_len = copy_opened(cipher, aad, sealed, plaintext, "the plaintext").await?;
+    plaintext.flush().await.context("flushing the plaintext")?;
+    Ok(total_len)
+}
+
+/// [`open_stream_to`] over a source it can read twice: once to prove all of
+/// it, once to hand it out. The second pass authenticates again because the
+/// source may have changed in between.
+pub(crate) async fn open_stream_verified(
+    cipher: &Cipher,
+    aad: &str,
+    sealed: &mut (impl AsyncRead + AsyncSeek + Unpin + ?Sized),
+    plaintext: &mut (impl AsyncWrite + Unpin + ?Sized),
+) -> Result<u64> {
+    let start = sealed.stream_position().await.context("locating the sealed stream")?;
+    copy_opened(cipher, aad, sealed, &mut tokio::io::sink(), "nothing").await?;
+    sealed
+        .seek(SeekFrom::Start(start))
+        .await
+        .context("rewinding the sealed stream")?;
+    open_stream_to(cipher, aad, sealed, plaintext).await
+}
+
 /// Reverses [`seal_stream`]. Fails the same ways [`crate::Cipher::open`]
 /// does (wrong key, tampered content), plus explicitly on:
 /// - a missing/wrong [`STREAM_MAGIC`] (not a stream blob at all, or a plain
@@ -321,25 +388,7 @@ pub(crate) async fn open_stream(cipher: &Cipher, aad: &str, sealed_path: &Path, 
     // runs: some platforms refuse to delete an open file.
     let mut output = output;
 
-    let (sealer, total_len) = read_header(cipher, &mut input).await?;
-    let num_chunks = stream_chunk_count(total_len);
-
-    for idx in 0..num_chunks {
-        let plain = read_chunk(cipher, aad, &mut input, sealer, total_len, idx).await?;
-        output
-            .write_all(&plain)
-            .await
-            .with_context(|| format!("writing {}", plaintext_path.display()))?;
-    }
-
-    // No trailing bytes allowed after the declared final chunk — catches an
-    // appended/duplicated extra chunk.
-    let mut probe = [0u8; 1];
-    match input.read(&mut probe).await {
-        Ok(0) => {}
-        Ok(_) => bail!("invalid ciphertext (extra bytes after last chunk)"),
-        Err(e) => return Err(e).context("verifying end of stream"),
-    }
+    let total_len = copy_opened(cipher, aad, &mut input, &mut output, plaintext_path.display()).await?;
     // Same reasoning as `seal_stream`'s matching `flush()`: the last
     // `write_all` above can still be spawned-but-not-landed on
     // `tokio::fs::File`'s blocking pool at this point, racing the
