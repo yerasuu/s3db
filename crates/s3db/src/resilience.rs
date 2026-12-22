@@ -572,12 +572,19 @@ impl CircuitBreaker {
         }
     }
 
-    /// `true` if a call should even be attempted right now.
-    fn allow(&self) -> bool {
+    /// `Some` if a call should even be attempted right now. The caller must
+    /// hold the returned [`Admission`] until the call has an outcome.
+    fn admit(&self) -> Option<Admission<'_>> {
         let mut state = self.lock_state();
+        let admitted = |unsettled_trial| {
+            Some(Admission {
+                breaker: self,
+                unsettled_trial,
+            })
+        };
         match state.0 {
-            CircuitState::Closed => true,
-            CircuitState::HalfOpen => false, // a trial is already in flight
+            CircuitState::Closed => admitted(false),
+            CircuitState::HalfOpen => None, // a trial is already in flight
             CircuitState::Open => {
                 // Missing `opened_at` shouldn't happen (`Open` is always set
                 // together with `Some(Instant::now())`), but treating it as
@@ -586,11 +593,22 @@ impl CircuitBreaker {
                 let opened_at = state.1.unwrap_or_else(Instant::now);
                 if opened_at.elapsed() >= self.config.open_duration {
                     state.0 = CircuitState::HalfOpen;
-                    true
+                    admitted(true)
                 } else {
-                    false
+                    None
                 }
             }
+        }
+    }
+
+    /// The trial was dropped with no outcome: open again for a fresh
+    /// `open_duration`, since a caller giving up is usually what a hung
+    /// backend looks like. Only from `HalfOpen`: a call admitted before the
+    /// breaker opened may have settled the state in the meantime.
+    fn abandon_trial(&self) {
+        let mut state = self.lock_state();
+        if state.0 == CircuitState::HalfOpen {
+            *state = (CircuitState::Open, Some(Instant::now()));
         }
     }
 
@@ -612,6 +630,33 @@ impl CircuitBreaker {
     /// instead of propagating the poison.
     fn lock_state(&self) -> std::sync::MutexGuard<'_, (CircuitState, Option<Instant>)> {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Leave to make one call. `HalfOpen` rejects everything until its trial
+/// reports back, and a future can be dropped at any await (a caller's
+/// timeout, a disconnected client), so the report can't depend on the call
+/// reaching its end: dropping an unsettled trial reopens the breaker.
+struct Admission<'a> {
+    breaker: &'a CircuitBreaker,
+    unsettled_trial: bool,
+}
+
+impl Admission<'_> {
+    fn settle<T>(mut self, result: &Result<T>) {
+        self.unsettled_trial = false;
+        match result {
+            Ok(_) => self.breaker.record_success(),
+            Err(_) => self.breaker.record_failure(),
+        }
+    }
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        if self.unsettled_trial {
+            self.breaker.abandon_trial();
+        }
     }
 }
 
@@ -675,18 +720,15 @@ impl ThrottledBackend {
     }
 
     async fn guarded<T>(&self, lane: &Lane, call: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-        if !lane.breaker.allow() {
+        let Some(admission) = lane.breaker.admit() else {
             anyhow::bail!(
                 "circuit breaker open for {}: too many recent failures, failing fast",
                 lane.name
             );
-        }
+        };
         let _permit = lane.permits.acquire().await.expect("semaphore is never closed");
         let result = call.await;
-        match &result {
-            Ok(_) => lane.breaker.record_success(),
-            Err(_) => lane.breaker.record_failure(),
-        }
+        admission.settle(&result);
         result
     }
 }
