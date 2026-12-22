@@ -81,12 +81,18 @@ pub enum Segment {
     /// `raw` is arbitrary bytes (a fingerprint, an email) that may contain
     /// path-unsafe characters — URL-safe base64, no padding. Reversible,
     /// not a hash: nothing here needs `raw` to stay secret. Safe by
-    /// construction, so nothing is rejected here.
+    /// construction, so only an empty `raw` is rejected.
     Base64,
 }
 
 impl Segment {
     pub(crate) fn encode(&self, raw: &str) -> Result<String> {
+        // An empty segment makes `root/kind//`, which the `files` engine
+        // collapses to the whole index: listing or clearing "" would reach
+        // every other value's entries.
+        if raw.is_empty() {
+            bail!("invalid index segment: must not be empty");
+        }
         match self {
             Segment::Raw => {
                 validate_segment(raw, "index segment")?;
