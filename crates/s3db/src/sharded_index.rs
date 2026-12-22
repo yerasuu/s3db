@@ -10,32 +10,49 @@
 //!
 //! Rebalancing (splitting shards as an index grows) is explicit and
 //! two-phase, gated by [`ShardEpoch`]: [`ShardedIndex::begin_rebalance`]
-//! doubles `prefix_bits` but keeps every *write* landing on the old shard
-//! layout (`prev_prefix_bits`) until [`ShardedIndex::complete_rebalance`]
-//! has actually copied every old entry to its new home -- a writer that
-//! computed a shard from a `prefix_bits` value nobody else has agreed to
-//! yet would put two different processes' idea of "which shard holds this
-//! segment" out of sync, with no CAS able to catch it (CAS only protects
-//! within one key, never "this logical segment across however many shards
-//! it could be under"). `resolve` checks both layouts while a rebalance is
-//! in flight, so reads never see a gap.
+//! doubles `prefix_bits` and remembers the previous layout in
+//! `prev_prefix_bits`; [`ShardedIndex::complete_rebalance`] moves every
+//! entry to its new shard and then clears it. CAS only protects within one
+//! key, never "this logical segment across the two shards it could be
+//! under", so uniqueness while both layouts are live rests on an order every
+//! participant follows:
+//!
+//! - **An entry is copied to its new key before its old one is deleted**, so
+//!   a claimed segment always exists in at least one layout.
+//! - **A claim checks the old key first, then creates the new one.** Finding
+//!   the old key absent means the segment is free or already moved, and the
+//!   create-only write tells those two apart. Writing the new layout also
+//!   means nothing refills the old one while it drains.
+//! - **A claim only counts once the epoch, read again after the write, still
+//!   names the key it wrote.** That is what makes the cached epoch safe to
+//!   start from: a claim that landed on an abandoned layout is withdrawn and
+//!   retried rather than acknowledged where nobody will look for it.
+//! - **A move whose old key vanished before it could delete it takes its copy
+//!   back**, because that key was released (or withdrawn) in the meantime.
+//!
+//! Reads check new, old, then new again while a rebalance is in flight, so
+//! an entry moving between two of those reads is still found.
+//!
+//! The re-read has to reach storage: two processes that each put a
+//! [`crate::CachedBackend`] in front of the same bucket can see each other's
+//! epoch late by up to its TTL, and the guarantee is late with it.
 //!
 //! Simplification versus a fully general per-shard epoch: this crate tracks
 //! **one** [`ShardEpoch`] for the whole index, not one per old shard being
-//! split. That means a rebalance in flight pins *every* shard's writes to
-//! the old layout, not just the one shard actually being split -- a real
-//! (if usually brief) throughput cost the more general design would avoid.
+//! split. That means a rebalance in flight makes *every* claim and miss check
+//! both layouts, not just those of the one shard actually being split -- a
+//! real (if usually brief) cost the more general design would avoid.
 //! Chosen deliberately for this crate: one epoch record is far simpler to
 //! reason about and CAS correctly than a family of them, and a rebalance is
 //! expected to be rare and short-lived, not a steady-state operation.
 
-use crate::backend::Backend;
-use crate::cipher::Cipher;
+use crate::backend::{Backend, Cas};
+use crate::cipher::{Cipher, CompressionStrategy};
 use crate::index::Segment;
 use crate::metrics::MetricsRecorder;
-use crate::payload::{delete_object, get_json, list_all_keys, put_json};
+use crate::payload::{MAX_OBJECT_BYTES, delete_object, get_json, list_all_keys, put_json};
 use crate::shard::shard_of;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::sync::Mutex;
@@ -50,21 +67,20 @@ use std::time::{Duration, Instant};
 /// expensive operation.
 const MAX_PREFIX_BITS: u8 = 20;
 
+/// How many times one call starts over because a rebalance began underneath
+/// it. Each retry needs another whole rebalance to begin during the call, so
+/// running out means the epoch record is misbehaving, not that load is high.
+const MAX_EPOCH_CHANGES: u32 = 8;
+
 /// Durable rebalance state at `{root}/{kind}/.shard-epoch.json` -- see this
 /// module's doc comment for the two-phase protocol it drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct ShardEpoch {
     pub epoch: u32,
     pub prefix_bits: u8,
-    /// `Some` only while a rebalance is in flight -- every writer computes
-    /// its shard from *this*, not `prefix_bits`, until it's cleared.
+    /// `Some` only while a rebalance is in flight: the layout entries are
+    /// still being moved out of, which every claim and read must check too.
     pub prev_prefix_bits: Option<u8>,
-}
-
-impl ShardEpoch {
-    fn write_bits(&self) -> u8 {
-        self.prev_prefix_bits.unwrap_or(self.prefix_bits)
-    }
 }
 
 pub struct ShardedIndex {
@@ -104,23 +120,36 @@ impl ShardedIndex {
         ))
     }
 
-    /// Reads the current epoch, short-TTL-cached (not per-request) so a
-    /// steady stream of `claim_once`/`resolve` calls doesn't turn into a
-    /// steady stream of extra reads just to check whether a rebalance
-    /// happens to be running.
+    /// Every key `raw` can live under in `epoch`, in the order a reader must
+    /// try them. The new key comes twice while a rebalance is in flight: an
+    /// entry moved after the first look is gone from the old key by the
+    /// second, and only looking at the new one again finds it.
+    fn lookup_keys(&self, raw: &str, epoch: ShardEpoch) -> Result<Vec<String>> {
+        let key = self.key_for(raw, epoch.prefix_bits)?;
+        Ok(match self.old_key_for(raw, epoch)? {
+            Some(old_key) => vec![key.clone(), old_key, key],
+            None => vec![key],
+        })
+    }
+
+    /// The key a rebalance in flight is moving `raw` out of, if it moves.
+    fn old_key_for(&self, raw: &str, epoch: ShardEpoch) -> Result<Option<String>> {
+        let Some(prev_bits) = epoch.prev_prefix_bits else {
+            return Ok(None);
+        };
+        let old_key = self.key_for(raw, prev_bits)?;
+        Ok((old_key != self.key_for(raw, epoch.prefix_bits)?).then_some(old_key))
+    }
+
+    /// The epoch to start an operation from, short-TTL-cached (not
+    /// per-request) so a steady stream of `resolve` calls doesn't turn into a
+    /// steady stream of extra reads just to check whether a rebalance happens
+    /// to be running.
     ///
-    /// The cache is only trusted while it shows *no* rebalance in flight:
-    /// once it does, staleness stops being harmless. A writer holding a
-    /// stale "rebalance in flight" epoch keeps computing `write_bits()` from
-    /// `prev_prefix_bits`, same as a fresh read would while the rebalance is
-    /// genuinely still running -- but if the rebalance has *actually*
-    /// finished (`complete_rebalance` already cleared `prev_prefix_bits`)
-    /// during the up-to-`epoch_cache_ttl` window since this cache entry was
-    /// fetched, that write lands on the now-abandoned old shard layout while
-    /// every fresh `resolve()` only checks the new one -- the entry becomes
-    /// permanently unresolvable. Always re-fetching in that state closes the
-    /// window entirely; the cache still fully applies to the (overwhelmingly
-    /// common) steady-state case where no rebalance is running.
+    /// Possibly stale, so never proof of anything on its own: a caller about
+    /// to report a claim, a miss or a release confirms it against
+    /// [`Self::fetch_epoch`] first. A cached epoch that shows a rebalance in
+    /// flight isn't used at all, since that state is about to change.
     async fn current_epoch(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<ShardEpoch> {
         if let Some((fetched_at, epoch)) = *self.epoch_cache.lock().unwrap()
             && fetched_at.elapsed() < self.epoch_cache_ttl
@@ -128,15 +157,36 @@ impl ShardedIndex {
         {
             return Ok(epoch);
         }
+        self.fetch_epoch(backend, cipher).await
+    }
+
+    /// The epoch as stored right now, refreshing the cache on the way.
+    async fn fetch_epoch(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<ShardEpoch> {
         let (epoch, _etag) = get_json::<ShardEpoch>(backend, &self.epoch_key(), cipher).await?;
         *self.epoch_cache.lock().unwrap() = Some((Instant::now(), epoch));
         Ok(epoch)
     }
 
-    /// Single-attempt CAS claim -- same conflict semantics as
-    /// [`crate::index::SecondaryIndex::claim_once`]. Always writes to the
-    /// shard layout in effect for writers right now (`prev_prefix_bits`
-    /// while a rebalance is in flight, `prefix_bits` otherwise).
+    fn epoch_kept_changing(&self) -> anyhow::Error {
+        anyhow!(
+            "{}/{}: the shard layout changed {MAX_EPOCH_CHANGES} times during one call",
+            self.root,
+            self.kind
+        )
+    }
+
+    /// Create-only claim: `true` if `raw` was free and now points at
+    /// `value`, `false` if it was already claimed -- same conflict semantics
+    /// as [`crate::index::SecondaryIndex::claim_once`], including across a
+    /// rebalance (see this module's doc for how).
+    ///
+    /// Costs one read of the epoch record on top of the write, which is what
+    /// lets the claim be trusted whatever the cached epoch said.
+    ///
+    /// # Errors
+    ///
+    /// The outcome is unknown: `raw` may or may not be claimed. Resolve it
+    /// before deciding anything.
     pub async fn claim_once<T: Serialize>(
         &self,
         backend: &dyn Backend,
@@ -144,48 +194,138 @@ impl ShardedIndex {
         raw: &str,
         value: &T,
     ) -> Result<bool> {
-        let epoch = self.current_epoch(backend, cipher).await?;
-        let key = self.key_for(raw, epoch.write_bits())?;
-        match put_json(backend, &key, value, None, cipher).await? {
-            crate::backend::Cas::Ok => Ok(true),
-            crate::backend::Cas::Conflict => Ok(false),
+        let plain = rmp_serde::to_vec_named(value).with_context(|| format!("serializing the claim of {raw}"))?;
+        if plain.len() > MAX_OBJECT_BYTES {
+            bail!(
+                "{raw}: claim is {} bytes, over this crate's {MAX_OBJECT_BYTES}-byte limit for a single object",
+                plain.len()
+            );
         }
+        let mut epoch = self.current_epoch(backend, cipher).await?;
+        for _ in 0..MAX_EPOCH_CHANGES {
+            if let Some(old_key) = self.old_key_for(raw, epoch)?
+                && backend.get(&old_key).await?.1.is_some()
+            {
+                return Ok(false);
+            }
+            let key = self.key_for(raw, epoch.prefix_bits)?;
+            // Sealed here rather than through `put_json`: the ciphertext, with
+            // its random nonce, is the only thing that tells this write apart
+            // from another claimant's identical value.
+            let sealed = cipher.seal(&key, &plain, CompressionStrategy::None)?;
+            let written = backend.put_cas(&key, sealed.clone(), None).await?;
+            let now = match self.fetch_epoch(backend, cipher).await {
+                Ok(now) => now,
+                Err(err) => {
+                    // The caller is about to be told this failed, so don't
+                    // leave the segment claimed by nobody if it can be helped.
+                    if written == Cas::Ok {
+                        let _ = withdraw(backend, &key, &sealed).await;
+                    }
+                    return Err(err);
+                }
+            };
+            if self.key_for(raw, now.prefix_bits)? == key {
+                return Ok(written == Cas::Ok);
+            }
+            // The write went to a layout a rebalance has since started
+            // emptying, where it excludes nobody. If it can't be withdrawn,
+            // the rebalance took it first: either it moved it, and the entry
+            // now there is this one, or it dropped it for losing to another.
+            // Only the value can tell which, so two claimants storing the
+            // same one could both be told `true` here: a value should name
+            // its owner.
+            if written == Cas::Ok
+                && !withdraw(backend, &key, &sealed).await?
+                && let Some(current) = self.stored(backend, cipher, raw, now).await?
+            {
+                return Ok(current == plain);
+            }
+            epoch = now;
+        }
+        Err(self.epoch_kept_changing())
     }
 
-    /// Resolves `raw`, checking the new shard layout first, then (only
-    /// while a rebalance is in flight) the old one -- an entry not yet
-    /// copied over by [`Self::complete_rebalance`] must still resolve.
+    /// The plaintext `raw` currently points at in `epoch`'s layouts.
+    async fn stored(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        raw: &str,
+        epoch: ShardEpoch,
+    ) -> Result<Option<Vec<u8>>> {
+        for key in self.lookup_keys(raw, epoch)? {
+            if let Some(entry) = read_entry(backend, cipher, &key).await? {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves `raw` in whichever layout holds it. A miss is only reported
+    /// once the stored epoch confirms the right layout was searched, so it
+    /// costs one read more than a hit.
     pub async fn resolve<T: DeserializeOwned + Default>(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         raw: &str,
     ) -> Result<(Option<T>, Option<String>)> {
-        let epoch = self.current_epoch(backend, cipher).await?;
-        let (value, etag) = get_json::<T>(backend, &self.key_for(raw, epoch.prefix_bits)?, cipher).await?;
-        if etag.is_some() {
-            return Ok((Some(value), etag));
+        let mut epoch = self.current_epoch(backend, cipher).await?;
+        for _ in 0..MAX_EPOCH_CHANGES {
+            for key in self.lookup_keys(raw, epoch)? {
+                let (value, etag) = get_json::<T>(backend, &key, cipher).await?;
+                if etag.is_some() {
+                    return Ok((Some(value), etag));
+                }
+            }
+            let now = self.fetch_epoch(backend, cipher).await?;
+            if now.prefix_bits == epoch.prefix_bits {
+                return Ok((None, None));
+            }
+            epoch = now;
         }
-        if let Some(prev_bits) = epoch.prev_prefix_bits {
-            let (value, etag) = get_json::<T>(backend, &self.key_for(raw, prev_bits)?, cipher).await?;
-            return Ok((etag.is_some().then_some(value), etag));
-        }
-        Ok((None, None))
+        Err(self.epoch_kept_changing())
     }
 
+    /// Frees `raw` in every layout it is in. Releasing a segment nobody
+    /// claimed is not an error.
+    ///
+    /// # Errors
+    ///
+    /// `raw` may still be claimed: the epoch or the entry couldn't be read,
+    /// so there was no telling which keys to delete.
     pub async fn release(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str) -> Result<()> {
-        let Ok(epoch) = self.current_epoch(backend, cipher).await else {
-            return Ok(());
-        };
-        delete_object(backend, &self.key_for(raw, epoch.write_bits())?).await;
-        if let Some(prev_bits) = epoch.prev_prefix_bits {
-            delete_object(backend, &self.key_for(raw, prev_bits)?).await;
+        let mut epoch = self.fetch_epoch(backend, cipher).await?;
+        // What is being released, kept across retries so that starting over
+        // doesn't delete a claim somebody else made after this one was freed.
+        let mut releasing = None;
+        for _ in 0..MAX_EPOCH_CHANGES {
+            if releasing.is_none() {
+                releasing = self.stored(backend, cipher, raw, epoch).await?;
+            }
+            if let Some(releasing) = &releasing {
+                // Old key first: once it is gone, a move already under way
+                // takes back whatever it copies. The other way round, a copy
+                // landing between the two deletes would outlive both.
+                let old_key = self.old_key_for(raw, epoch)?;
+                for key in old_key.into_iter().chain([self.key_for(raw, epoch.prefix_bits)?]) {
+                    if read_entry(backend, cipher, &key).await?.as_ref() == Some(releasing) {
+                        delete_object(backend, &key).await;
+                    }
+                }
+            }
+            let now = self.fetch_epoch(backend, cipher).await?;
+            if now.prefix_bits == epoch.prefix_bits {
+                return Ok(());
+            }
+            epoch = now;
         }
-        Ok(())
+        Err(self.epoch_kept_changing())
     }
 
-    /// Doubles `prefix_bits`, pinning every writer to the old layout
-    /// (`prev_prefix_bits`) until [`Self::complete_rebalance`] runs.
+    /// Doubles `prefix_bits`, keeping the old layout (`prev_prefix_bits`)
+    /// readable until [`Self::complete_rebalance`] has emptied it.
     /// Refuses if a rebalance is already in flight -- callers should check
     /// [`Self::occupancy`]/retry, not stack rebalances.
     pub async fn begin_rebalance(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
@@ -205,21 +345,23 @@ impl ShardedIndex {
         epoch.prefix_bits = epoch.prefix_bits.saturating_add(1).min(MAX_PREFIX_BITS);
         epoch.epoch = epoch.epoch.wrapping_add(1);
         match put_json(backend, &self.epoch_key(), &epoch, etag.as_deref(), cipher).await? {
-            crate::backend::Cas::Ok => {
+            Cas::Ok => {
                 *self.epoch_cache.lock().unwrap() = None;
                 Ok(())
             }
-            crate::backend::Cas::Conflict => bail!("shard epoch changed concurrently, retry begin_rebalance"),
+            Cas::Conflict => bail!("shard epoch changed concurrently, retry begin_rebalance"),
         }
     }
 
     /// Copies every entry still sitting under the old shard layout to its
     /// correctly-hashed new shard, then clears `prev_prefix_bits` -- a no-op
     /// if no rebalance is in flight. Safe to call repeatedly (a crash
-    /// mid-copy just means some entries were already moved; re-running
-    /// finds them already at their new home and moves on, and the create-
-    /// only write at the new key is itself idempotent for the same
-    /// content).
+    /// mid-copy just means some entries were already moved, or copied and not
+    /// yet deleted; re-running picks up from either).
+    ///
+    /// Needs [`Backend::delete_cas`]: a plain delete could discard a release
+    /// that landed since the entry was read. On a backend without it this
+    /// fails and the rebalance stays in flight, with every entry reachable.
     pub async fn complete_rebalance(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         let (epoch, etag) = get_json::<ShardEpoch>(backend, &self.epoch_key(), cipher).await?;
         let Some(prev_bits) = epoch.prev_prefix_bits else {
@@ -227,13 +369,13 @@ impl ShardedIndex {
         };
         let old_shard_count = 1u32 << prev_bits.min(31);
 
-        // Copy in passes rather than once: a claimant can land a fresh
-        // write on the old layout after this pass's `list_all_keys` already
-        // ran over that shard (still correctly targeting the old layout --
-        // see `current_epoch`'s own doc comment -- just not yet moved).
-        // Re-scanning until a whole pass finds nothing left means
-        // `prev_prefix_bits` below only ever gets cleared once the old
-        // layout is verified empty, not just "empty as of one snapshot".
+        // Copy in passes rather than once: a claimant that read the epoch
+        // before this rebalance began can still land a write on the old
+        // layout after a pass listed that shard. It withdraws the write
+        // itself, unless it died first. Re-scanning until a whole pass finds
+        // nothing left means `prev_prefix_bits` below only ever gets cleared
+        // once the old layout is verified empty, not just "empty as of one
+        // snapshot".
         const MAX_COPY_PASSES: u32 = 5;
         let mut settled = false;
         for _ in 0..MAX_COPY_PASSES {
@@ -250,17 +392,14 @@ impl ShardedIndex {
                     if new_key == old_key {
                         continue; // this entry's shard didn't actually change
                     }
-                    let (sealed, key_etag) = backend.get(&old_key).await?;
-                    if key_etag.is_none() {
-                        continue; // already moved (or released) by a prior partial run
+                    if self.key_for(&raw, prev_bits)? != old_key {
+                        // Not where the old layout keeps this segment, so
+                        // nothing resolves it: a write stranded by an earlier
+                        // rebalance. Moving it could displace the real entry.
+                        tracing::warn!(target: "s3db::sharded_index", key = old_key, "skipping a misplaced index entry");
+                        continue;
                     }
-                    let plain = cipher.open(&old_key, &sealed)?;
-                    let resealed = cipher.seal(&new_key, &plain, crate::cipher::CompressionStrategy::None)?;
-                    // Create-only, idempotent for the same content -- same
-                    // reasoning as `Collection::delete`'s own archive step.
-                    backend.put_cas(&new_key, resealed, None).await?;
-                    delete_object(backend, &old_key).await;
-                    moved_any = true;
+                    moved_any |= move_entry(backend, cipher, &old_key, &new_key).await?;
                 }
             }
             if !moved_any {
@@ -268,8 +407,8 @@ impl ShardedIndex {
                 break;
             }
         }
-        // Still draining after `MAX_COPY_PASSES` (sustained writes landing
-        // on the old layout faster than each pass can move them) -- leave
+        // Still draining after `MAX_COPY_PASSES` (writes or another mover
+        // keep changing the old layout under each pass) -- leave
         // `prev_prefix_bits` set so `resolve()` keeps checking the old
         // layout too, and a later maintenance-triggered `complete_rebalance`
         // call can keep draining it, instead of silently abandoning
@@ -283,13 +422,13 @@ impl ShardedIndex {
             ..epoch
         };
         match put_json(backend, &self.epoch_key(), &done, etag.as_deref(), cipher).await? {
-            crate::backend::Cas::Ok => {
+            Cas::Ok => {
                 *self.epoch_cache.lock().unwrap() = None;
                 Ok(())
             }
             // Someone else already completed (or started another) rebalance
             // -- leave it to them rather than clobbering a newer epoch.
-            crate::backend::Cas::Conflict => Ok(()),
+            Cas::Conflict => Ok(()),
         }
     }
 
@@ -352,6 +491,58 @@ impl ShardedIndex {
         }
         Ok(false)
     }
+}
+
+/// The plaintext stored at `key`, or `None` if there is nothing there.
+///
+/// Only ever compared, never decoded, so an entry that doesn't open stands
+/// for itself as raw bytes: a corrupt entry must stay releasable.
+async fn read_entry(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Option<Vec<u8>>> {
+    let (sealed, etag) = backend.get(key).await?;
+    Ok(etag.map(|_| cipher.open(key, &sealed).unwrap_or(sealed)))
+}
+
+/// Deletes `key` only while it still holds exactly the `sealed` bytes this
+/// caller wrote. `false` if it doesn't: someone moved, released or replaced
+/// that write, and it is no longer this caller's to take back.
+async fn withdraw(backend: &dyn Backend, key: &str, sealed: &[u8]) -> Result<bool> {
+    match backend.get(key).await? {
+        (stored, Some(etag)) if stored == sealed => Ok(backend.delete_cas(key, &etag).await? == Cas::Ok),
+        _ => Ok(false),
+    }
+}
+
+/// Moves one entry between layouts: create the new key, then delete the old
+/// one if it is still the version that was copied. `false` if there was
+/// nothing at `old_key` to move.
+async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_key: &str) -> Result<bool> {
+    let (sealed, Some(old_etag)) = backend.get(old_key).await? else {
+        return Ok(false); // already moved (or released) by someone else
+    };
+    let plain = cipher.open(old_key, &sealed)?;
+    let resealed = cipher.seal(new_key, &plain, CompressionStrategy::None)?;
+    let created = backend.put_cas(new_key, resealed.clone(), None).await? == Cas::Ok;
+    if !created {
+        let (existing, Some(new_etag)) = backend.get(new_key).await? else {
+            return Ok(true); // released since the conflict, the next pass looks again
+        };
+        // A different value holds the segment under the current layout, and
+        // the old key is a claim that was never acknowledged: drop it. The
+        // same value is a copy left by another run, which may be alive and
+        // about to take it back when it finds the old key gone. Rewriting it
+        // makes the copy this run's, so that withdrawal no longer matches.
+        if cipher.open(new_key, &existing)? == plain
+            && backend.put_cas(new_key, resealed.clone(), Some(&new_etag)).await? == Cas::Conflict
+        {
+            return Ok(true);
+        }
+    }
+    if backend.delete_cas(old_key, &old_etag).await? == Cas::Conflict && created {
+        // Released (or withdrawn by its claimant) after it was read: keeping
+        // the copy would leave the segment claimed for ever.
+        withdraw(backend, new_key, &resealed).await?;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

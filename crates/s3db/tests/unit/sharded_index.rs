@@ -53,8 +53,8 @@ async fn rebalance_keeps_every_entry_resolvable_throughout() {
             "{name} must resolve mid-rebalance"
         );
     }
-    // And a claim on a brand-new name during the rebalance must still
-    // land on the OLD layout (writers pinned until complete_rebalance).
+    // And a claim on a brand-new name during the rebalance must survive
+    // its completion like any other.
     assert!(
         idx.claim_once(
             &backend,
