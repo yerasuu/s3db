@@ -1,8 +1,11 @@
 //! An existing object with no bytes is damage or tampering, never a default
 //! value: nothing this crate seals is empty.
 
-use s3db::{Backend, Cas, Cipher, Collection, LocalBackend, LocalEngine, LocalParams, get_json};
+use s3db::bootstrap::get_or_create_cipher;
+use s3db::key_rotation::get_or_create_keyring;
+use s3db::{Backend, Cas, Cipher, Collection, LocalBackend, LocalEngine, LocalParams, get_json, put_json};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -56,4 +59,36 @@ async fn a_missing_object_still_reads_as_the_default_with_no_etag() {
 
     let (value, etag) = get_json::<User>(&backend, "users/nobody.json", &cipher).await.unwrap();
     assert_eq!((value, etag), (User::default(), None));
+}
+
+#[tokio::test]
+async fn an_object_that_does_not_open_is_named_in_the_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = backend(dir.path());
+    let written = Cipher::from_key(&[7; 32], Default::default());
+    put_json(&backend, "users/alice", &User::default(), None, &written)
+        .await
+        .unwrap();
+
+    let other = Cipher::from_key(&[8; 32], Default::default());
+    let err = get_json::<User>(&backend, "users/alice", &other).await.unwrap_err();
+    assert!(format!("{err:#}").contains("users/alice"), "{err:#}");
+}
+
+#[tokio::test]
+async fn an_emptied_encryption_config_is_reported_as_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = backend(dir.path());
+    let key = ".conf/encryption.json";
+    assert_eq!(backend.put_cas(key, Vec::new(), None).await.unwrap(), Cas::Ok);
+
+    let cipher = get_or_create_cipher(&backend, "pw").await.unwrap_err();
+    let ring = get_or_create_keyring(&backend, "pw", &HashMap::new())
+        .await
+        .unwrap_err();
+    for err in [cipher, ring] {
+        let err = format!("{err:#}");
+        assert!(err.contains(key) && err.contains("exists but is empty"), "{err}");
+    }
+    assert_eq!(backend.get(key).await.unwrap().0, b"", "nothing is written over it");
 }

@@ -38,7 +38,9 @@ pub async fn get_json<T: DeserializeOwned + Default>(
     if etag.is_none() && sealed.is_empty() {
         return Ok((T::default(), None));
     }
-    let plain = cipher.open(key, &sealed)?;
+    let plain = cipher
+        .open(key, &sealed)
+        .with_context(|| format!("couldn't open {key}"))?;
     let value = rmp_serde::from_slice(&plain).with_context(|| format!("{key} is invalid"))?;
     Ok((value, etag))
 }
@@ -78,11 +80,15 @@ pub(crate) async fn get_json_plain<T: DeserializeOwned + Default>(
     key: &str,
 ) -> Result<(T, Option<String>)> {
     let (bytes, etag) = backend.get(key).await?;
-    let value = if bytes.is_empty() {
-        T::default()
-    } else {
-        serde_json::from_slice(&bytes).with_context(|| format!("{key} is invalid"))?
-    };
+    if bytes.is_empty() {
+        // Only an absent key defaults, as in `get_json`: a default config has no
+        // keys in it, which callers would report as an old format or a bad id.
+        if etag.is_some() {
+            bail!("{key} exists but is empty: it was truncated or overwritten, restore it from a backup");
+        }
+        return Ok((T::default(), None));
+    }
+    let value = serde_json::from_slice(&bytes).with_context(|| format!("{key} is invalid"))?;
     Ok((value, etag))
 }
 
