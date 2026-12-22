@@ -41,3 +41,15 @@ async fn the_history_of_a_name_leaves_out_the_names_nested_under_it() {
         assert_eq!(versions, Vec::<String>::new(), "{name}");
     }
 }
+
+#[tokio::test]
+async fn a_page_of_no_names_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    REPOS.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap();
+
+    for after in [None, Some("a")] {
+        let err = REPOS.list_names_page(backend.as_ref(), after, 0).await.unwrap_err();
+        assert!(err.to_string().contains("limit"), "{err}");
+    }
+}

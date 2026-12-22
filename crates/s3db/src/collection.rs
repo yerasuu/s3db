@@ -828,12 +828,20 @@ impl Collection {
     /// *after* the page comes back, a page can contain fewer than `limit`
     /// names while more still remain; trust the returned cursor, never the
     /// page's length, to decide whether to continue.
+    ///
+    /// # Errors
+    ///
+    /// When `limit` is 0, besides a failed listing: no cursor could say that
+    /// names remain, since `None` already means there are none.
     pub async fn list_names_page(
         &self,
         backend: &dyn Backend,
         after: Option<&str>,
         limit: usize,
     ) -> Result<(Vec<String>, Option<String>)> {
+        if limit == 0 {
+            bail!("list_names_page: limit must be at least 1");
+        }
         let scan_prefix = format!("{}/", self.prefix);
         // The cursor a caller hands back is a name; the backend wants a key.
         let mut after_key = match after {
