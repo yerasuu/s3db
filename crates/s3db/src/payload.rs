@@ -111,6 +111,17 @@ pub async fn delete_object(backend: &dyn Backend, key: &str) {
     let _ = backend.delete(key).await;
 }
 
+/// [`delete_object`] for a caller about to report that `key` is gone. A driver
+/// says that a delete didn't land in its [`crate::DeleteOutcome`], not with an
+/// error, so the outcome has to be looked at too.
+pub(crate) async fn delete_confirmed(backend: &dyn Backend, key: &str) -> Result<()> {
+    let outcome = backend.delete(key).await.with_context(|| format!("deleting {key}"))?;
+    if outcome.confirmed < outcome.attempted {
+        bail!("{key}: the backend didn't confirm its delete, it may still be there");
+    }
+    Ok(())
+}
+
 /// [`Backend::list_prefix`], keys only — what most prefix-scans need.
 /// Callers that need size too call `Backend::list_prefix` directly.
 pub async fn list_all_keys(backend: &dyn Backend, prefix: &str) -> Result<Vec<String>> {

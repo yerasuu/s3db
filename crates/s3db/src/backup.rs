@@ -32,7 +32,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, Tombstone};
 use crate::index::Segment;
 use crate::naming::{validate_path, validate_segment};
-use crate::payload::{delete_object, get_json, list_all_keys, put_json};
+use crate::payload::{delete_confirmed, get_json, list_all_keys, put_json};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -545,7 +545,9 @@ pub async fn restore_collection(
         }
     }
 
-    delete_object(dest_backend, &progress_key).await;
+    // Left behind, it would make the next restore of this backup resume from the
+    // end: report success having restored nothing.
+    delete_confirmed(dest_backend, &progress_key).await?;
     Ok(manifest)
 }
 

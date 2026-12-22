@@ -37,7 +37,7 @@ use crate::cipher::Cipher;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, SoftPurge, UPDATE_BASE_BACKOFF};
 use crate::naming::validate_path;
 use crate::ordinal;
-use crate::payload::{delete_object, get_json, put_json};
+use crate::payload::{delete_confirmed, delete_object, get_json, put_json};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -213,15 +213,20 @@ pub async fn expiry_of(
 }
 
 /// Cancels `name`'s expiry, if it has one. Idempotent.
+///
+/// # Errors
+///
+/// `name` may still expire; call this again.
 pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &Collection, name: &str) -> Result<()> {
     let reverse_key = expiry_at_key(collection, name)?;
     let (current, etag) = get_json::<ExpiryAt>(backend, &reverse_key, cipher).await?;
     if etag.is_none() {
         return Ok(());
     }
+    // Only the reverse marker decides: without it, a due marker left behind is
+    // stale and the sweep drops it.
     delete_object(backend, &due_key(collection, name, current.expires_at_ms)?).await;
-    delete_object(backend, &reverse_key).await;
-    Ok(())
+    delete_confirmed(backend, &reverse_key).await
 }
 
 /// Removes every entry whose deadline has passed, and clears their markers.

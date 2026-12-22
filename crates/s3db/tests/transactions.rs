@@ -18,11 +18,14 @@ enum Call {
     Get,
     Put,
     Delete,
+    DeleteCas,
 }
 
 enum Fault {
     /// Errors without reaching the store.
     Fail,
+    /// Fails for good, as on a backend that lacks the operation.
+    Unsupported,
     /// Signals `reached`, then waits for `resume` before going through.
     Stall {
         reached: Arc<Semaphore>,
@@ -79,6 +82,11 @@ impl Faulty {
         match fault {
             None => {}
             Some(Fault::Fail) => bail!("injected failure on {key}"),
+            Some(Fault::Unsupported) => {
+                // Only the crate can mark an error as permanent, which is what
+                // the driver does with a key it can never accept.
+                self.inner.delete_cas("../outside", "1").await?;
+            }
             Some(Fault::Stall { reached, resume }) => {
                 reached.add_permits(1);
                 resume.acquire().await?.forget();
@@ -114,6 +122,7 @@ impl Backend for Faulty {
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        self.hit(Call::DeleteCas, key).await?;
         self.inner.delete_cas(key, expected_etag).await
     }
 
@@ -409,6 +418,24 @@ async fn an_update_swept_before_it_read_its_record_does_not_commit() {
         assert_eq!(value(&backend, "data/a").await, Some(1));
         assert!(keys(&backend, UPDATES).await.is_empty());
     }
+}
+
+/// On a backend without conditional deletes, a lock whose plain delete fails
+/// must not lose its record too: nothing else could ever release it.
+#[tokio::test]
+async fn a_lock_that_could_not_be_released_is_released_by_the_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    backend.inject(Call::DeleteCas, ".locks/", Fault::Unsupported);
+    backend.inject(Call::Delete, ".locks/", Fault::Fail);
+    let op = UpdateOp::create("data/a".into(), &1i64).unwrap();
+    assert!(run_update(&*backend, &cipher(), vec![op]).await.unwrap().applied);
+    assert_eq!(keys(&backend, ".conf/txn-update/.locks/").await.len(), 1);
+
+    assert_eq!(sweep_updates(&backend).await, 1);
+
+    assert!(keys(&backend, UPDATES).await.is_empty());
+    assert_eq!(value(&backend, "data/a").await, Some(1));
 }
 
 /// A record and its locks exactly as 0.6.3 and earlier wrote them.

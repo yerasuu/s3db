@@ -35,7 +35,7 @@ use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::Cipher;
 use crate::index::Segment;
 use crate::naming::validate_path;
-use crate::payload::{SweepReport, delete_object, delete_prefix, get_json, put_json};
+use crate::payload::{SweepReport, delete_confirmed, delete_prefix, get_json, put_json};
 use anyhow::{Result, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -139,13 +139,20 @@ impl MultiIndex {
         self.add(backend, cipher, raw, member, &()).await
     }
 
-    /// Drops one membership. Best-effort, like every other unclaim in this
-    /// crate: a delete that doesn't land leaves a stale member that a later
-    /// remove (or [`Self::clear`]) cleans up, not a wrong answer elsewhere.
+    /// Best-effort [`Self::try_remove`]: a delete that doesn't land goes
+    /// unnoticed and leaves a stale member that a later remove (or
+    /// [`Self::clear`]) cleans up, not a wrong answer elsewhere.
     pub async fn remove(&self, backend: &dyn Backend, raw: &str, member: &str) {
-        if let Ok(key) = self.entry_key(raw, member) {
-            delete_object(backend, &key).await;
-        }
+        let _ = self.try_remove(backend, raw, member).await;
+    }
+
+    /// Drops one membership. Removing one that isn't there is not an error.
+    ///
+    /// # Errors
+    ///
+    /// `member` may still be listed under `raw`; removing it again is safe.
+    pub async fn try_remove(&self, backend: &dyn Backend, raw: &str, member: &str) -> Result<()> {
+        delete_confirmed(backend, &self.entry_key(raw, member)?).await
     }
 
     /// Every member of `raw`, in ascending name order.

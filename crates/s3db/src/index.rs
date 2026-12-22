@@ -12,7 +12,7 @@
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::naming::validate_segment;
-use crate::payload::{delete_object, get_json, put_json};
+use crate::payload::{delete_confirmed, get_json, put_json};
 use crate::range::as_range;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -29,7 +29,7 @@ use std::borrow::Cow;
 ///
 /// Implement this for your own id type (a uid newtype, ...) to use
 /// [`SecondaryIndex::claim_once_typed`]/[`SecondaryIndex::resolve_typed`]/
-/// [`SecondaryIndex::release_typed`] with it directly.
+/// [`SecondaryIndex::try_release_typed`] with it directly.
 pub trait IndexKey {
     fn key_bytes(&self) -> Cow<'_, [u8]>;
 }
@@ -254,9 +254,14 @@ impl SecondaryIndex {
         }
     }
 
+    /// Frees `raw`. Releasing one nobody claimed is not an error.
+    ///
+    /// # Errors
+    ///
+    /// `raw` may still be claimed, and still resolve. Releasing it again is
+    /// safe unless somebody else could have claimed it since.
     pub async fn release(&self, backend: &dyn Backend, raw: &str) -> Result<()> {
-        delete_object(backend, &self.key(raw)?).await;
-        Ok(())
+        delete_confirmed(backend, &self.key(raw)?).await
     }
 
     /// Same key shape as [`Self::key`], but for an [`IndexKey`] instead of
@@ -296,9 +301,19 @@ impl SecondaryIndex {
         Ok((etag.is_some().then_some(value), etag))
     }
 
-    /// [`Self::release`], for an [`IndexKey`] `raw`.
+    /// Best-effort [`Self::try_release_typed`]: a release that failed goes
+    /// unnoticed, and `raw` stays claimed.
     pub async fn release_typed(&self, backend: &dyn Backend, raw: &(impl IndexKey + ?Sized)) {
-        delete_object(backend, &self.key_typed(raw)).await;
+        let _ = self.try_release_typed(backend, raw).await;
+    }
+
+    /// [`Self::release`], for an [`IndexKey`] `raw`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::release`].
+    pub async fn try_release_typed(&self, backend: &dyn Backend, raw: &(impl IndexKey + ?Sized)) -> Result<()> {
+        delete_confirmed(backend, &self.key_typed(raw)).await
     }
 
     /// Opt-in alternative to [`Self::claim_once`]: the pointer entry

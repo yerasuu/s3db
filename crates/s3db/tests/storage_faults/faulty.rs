@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 pub enum Op {
     Get,
     Put,
+    /// Fails the way drivers do: an outcome that confirms nothing.
+    Delete,
     DeleteCas,
 }
 
@@ -98,6 +100,12 @@ impl Backend for Faulty {
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        if self.before(Op::Delete, key).await.is_err() {
+            return Ok(DeleteOutcome {
+                attempted: 1,
+                confirmed: 0,
+            });
+        }
         self.inner.delete(key).await
     }
 

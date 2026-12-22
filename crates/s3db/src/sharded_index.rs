@@ -50,7 +50,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::index::Segment;
 use crate::metrics::{MetricsRecorder, escape_label_value};
-use crate::payload::{MAX_OBJECT_BYTES, delete_object, get_json, list_all_keys, put_json};
+use crate::payload::{MAX_OBJECT_BYTES, delete_confirmed, get_json, list_all_keys, put_json};
 use crate::shard::shard_of;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -293,8 +293,8 @@ impl ShardedIndex {
     ///
     /// # Errors
     ///
-    /// `raw` may still be claimed: the epoch or the entry couldn't be read,
-    /// so there was no telling which keys to delete.
+    /// `raw` may still be claimed: the epoch or the entry couldn't be read, so
+    /// there was no telling which keys to delete, or a delete didn't land.
     pub async fn release(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str) -> Result<()> {
         let mut epoch = self.fetch_epoch(backend, cipher).await?;
         // What is being released, kept across retries so that starting over
@@ -311,7 +311,7 @@ impl ShardedIndex {
                 let old_key = self.old_key_for(raw, epoch)?;
                 for key in old_key.into_iter().chain([self.key_for(raw, epoch.prefix_bits)?]) {
                     if read_entry(backend, cipher, &key).await?.as_ref() == Some(releasing) {
-                        delete_object(backend, &key).await;
+                        delete_confirmed(backend, &key).await?;
                     }
                 }
             }

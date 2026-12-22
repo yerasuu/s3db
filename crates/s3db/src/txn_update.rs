@@ -64,7 +64,7 @@ use crate::atomic::{BatchOp, BatchOutcome, as_atomic};
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::index::Segment;
-use crate::payload::{delete_object, get_json, list_all_keys, put_json};
+use crate::payload::{delete_confirmed, delete_object, get_json, list_all_keys, put_json};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -435,7 +435,7 @@ async fn release(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, ops: &[Up
             // A backend without conditional deletes. The lock was ours a
             // moment ago, and one that is never released blocks its key for
             // good.
-            Err(error) if crate::backend::is_permanent(&error) => delete_object(backend, &key).await,
+            Err(error) if crate::backend::is_permanent(&error) => delete_confirmed(backend, &key).await?,
             Err(error) => return Err(error),
         }
     }

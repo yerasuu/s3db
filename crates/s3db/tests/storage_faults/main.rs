@@ -6,4 +6,5 @@ mod coalescer;
 mod collection_delete;
 mod faulty;
 mod names;
+mod release;
 mod ttl;
