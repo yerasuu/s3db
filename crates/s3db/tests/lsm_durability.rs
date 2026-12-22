@@ -423,3 +423,25 @@ async fn keys_too_long_for_any_manifest_are_not_blamed_on_a_missing_compaction()
     assert!(backend.list_prefix("t/").await.unwrap().is_empty());
     assert_eq!(table.get(&key).await.unwrap(), Some(b"v".to_vec()));
 }
+
+#[tokio::test]
+async fn a_table_with_no_rows_per_block_is_refused_before_it_takes_any() {
+    let dir = tempfile::tempdir().unwrap();
+    let opened = Table::open(config(bucket(dir.path()), dir.path()).with_rows_per_block(0)).await;
+    let error = opened.err().expect("opened a table that can never flush").to_string();
+    assert!(error.contains("rows_per_block"), "{error}");
+    assert!(!wal_path(dir.path()).exists());
+}
+
+#[tokio::test]
+async fn compacting_into_empty_blocks_is_an_error_not_a_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = bucket(dir.path());
+    let table = Table::open(config(backend.clone(), dir.path())).await.unwrap();
+    for key in [b"a", b"b"] {
+        table.put(key.to_vec(), b"1".to_vec()).await.unwrap();
+        table.flush().await.unwrap();
+    }
+    assert!(s3db::compact(backend.as_ref(), &cipher(), "t", None, 0).await.is_err());
+    assert_eq!(table.scan(None, None).await.unwrap().len(), 2);
+}

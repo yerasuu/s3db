@@ -125,10 +125,10 @@ pub struct SSTableMeta {
 /// after). `schema` selects the block body format -- `Some` columnarizes
 /// each block and fills in its [`BlockIndexEntry::column_stats`] (phase 4);
 /// `None` keeps the row-oriented format phases 1-3 already use. Returns an
-/// error only in the `Some` case, when a row's bytes don't decode as
-/// `Vec<Value>` matching `schema` (see [`typed_block::encode`]) --
-/// `panic`s instead for the invariants a caller controls directly (a
-/// non-empty, already-sorted memtable drain).
+/// error for a `rows_per_block` of zero, and in the `Some` case when a row's
+/// bytes don't decode as `Vec<Value>` matching `schema` (see
+/// [`typed_block::encode`]) -- `panic`s instead for the invariants a caller
+/// controls directly (a non-empty, already-sorted memtable drain).
 pub fn build(
     cipher: &Cipher,
     sstable_key: &str,
@@ -140,7 +140,10 @@ pub fn build(
         !rows.is_empty(),
         "build() needs at least one row; caller checks this before flushing"
     );
-    assert!(rows_per_block > 0);
+    ensure!(
+        rows_per_block > 0,
+        "rows_per_block is 0: a block needs at least one row"
+    );
 
     let mut object = Vec::new();
     let mut block_index = Vec::new();

@@ -211,6 +211,13 @@ impl Table {
     /// interrupted mid-checkpoint (see [`super::wal`]'s module doc) before
     /// replaying, so that gets recovered too, not just plain writes.
     pub async fn open(config: TableConfig) -> Result<Self> {
+        // Here and not at the first flush, which would fail with rows already
+        // acknowledged.
+        anyhow::ensure!(
+            config.rows_per_block > 0,
+            "{}: rows_per_block is 0, so this table could never flush",
+            config.root
+        );
         // Every WAL frame is sealed under this table's own key — see
         // `super::wal`'s module doc for why the log can't sit in the clear.
         let aad = super::wal::wal_aad(&config.root);
