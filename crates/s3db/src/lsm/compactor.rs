@@ -1,6 +1,6 @@
 //! Merges every SSTable a table currently has into one, purging tombstones
-//! along the way — `docs/s3db-fulldb-roadmap.md` phase 3: "mantener el
-//! número de SSTables acotado y la amplificación de lectura baja." Replaces
+//! along the way — `docs/s3db-fulldb-roadmap.md` phase 3, keeping the number
+//! of SSTables, and with it read amplification, bounded. Replaces
 //! `crate::gc`/`crate::maintenance` for LSM tables, which don't apply here
 //! (those sweep [`crate::collection::Collection`] tombstones/orphans, a
 //! completely different physical layout).

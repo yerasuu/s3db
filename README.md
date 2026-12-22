@@ -12,15 +12,15 @@ Extracted from gitquarry, where it started as storage plumbing that turned out t
 | [`s3db-crypto`](crates/s3db-crypto) | The AEAD primitive behind encryption-at-rest (XChaCha20Poly1305 or AES-256-GCM + Argon2id + optional zstd), usable standalone |
 | [`s3db-macros`](crates/s3db-macros) | `#[derive(Entity)]` — generates the `Collection`/`SecondaryIndex` boilerplate for a struct |
 
-Start with [`crates/s3db/README.md`](crates/s3db/README.md) for the API, or [`docs/s3db.md`](docs/s3db.md) for the full architecture write-up.
+Start with [`crates/s3db/README.md`](crates/s3db/README.md) for the API, or the design records below for the reasoning behind it.
 
 ## Design docs
 
-> The `docs/` directory these three entries point at was deleted in 74d5330 (a `chore(deps)` commit) and has not been restored; the links are dead until it is. Recover it from that commit's parent if the write-ups are still wanted.
+Written in Spanish, before or while the code was. The crate README and module docs are authoritative where they differ.
 
-- `docs/s3db.md` — architecture as it stands today.
-- `docs/s3db-fulldb-roadmap.md` — the LSM engine over object storage. **Implemented**, phases 1-8: `lsm::Wal`, `Memtable`, `sstable` flush, CAS-controlled `manifest`, `compactor`, typed columnar blocks with per-column stats, `Table::scan`, `SecondaryLsmIndex`, `TableLocation`/`BackendRegistry` multi-backend routing, and `query::Predicate` block pruning. One structural limit to know before reaching for it: a `Table`'s WAL and memtable are local to the process, so a table has a single writer and other processes see only what has been flushed.
-- `docs/s3db-local-mode.md` — `redb`-backed local mode with real ACID transactions. Implemented: `engine = "redb"`, `s3db-local-migrate`, `AtomicBackend`, `RangeBackend`, `atomic::put_with_index`.
+- [`docs/s3db.md`](docs/s3db.md) — historical: faults found in an earlier design and the fixes proposed for them, with a per-section status table (not all were implemented).
+- [`docs/s3db-fulldb-roadmap.md`](docs/s3db-fulldb-roadmap.md) — the LSM engine over object storage. **Implemented**, phases 1-8: `lsm::Wal`, `Memtable`, `sstable` flush, CAS-controlled `manifest`, `compactor`, typed columnar blocks with per-column stats, `Table::scan`, `SecondaryLsmIndex`, `TableLocation`/`BackendRegistry` multi-backend routing, and `query::Predicate` block pruning. One structural limit to know before reaching for it: a `Table`'s WAL and memtable are local to the process, so a table has a single writer and other processes see only what has been flushed.
+- [`docs/s3db-local-mode.md`](docs/s3db-local-mode.md) — `redb`-backed local mode with real ACID transactions. Implemented: `engine = "redb"`, `s3db-local-migrate`, `AtomicBackend`, `RangeBackend`, `atomic::put_with_index`.
 
 ## Status
 
