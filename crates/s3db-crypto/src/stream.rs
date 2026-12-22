@@ -10,7 +10,7 @@ use crate::algorithm::{CipherAlgorithm, Sealer};
 use crate::cipher::NONCE_LEN;
 use anyhow::{Context, Result, bail};
 use std::path::Path;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 /// Header for [`seal_stream`]'s output: an 8-byte magic, so [`open_stream`]
 /// fails with a clear "not a stream" error instead of a confusing AEAD
@@ -175,6 +175,96 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
     Ok(())
 }
 
+/// Reads a stream's header: what sealed it, and its total plaintext length.
+async fn read_header(cipher: &Cipher, input: &mut (impl AsyncRead + Unpin)) -> Result<(Sealer, u64)> {
+    let mut magic = [0u8; STREAM_MAGIC_LEN];
+    input
+        .read_exact(&mut magic)
+        .await
+        .context("invalid ciphertext (not an s3db stream, incomplete header)")?;
+    if &magic[..STREAM_MAGIC_PREFIX.len()] != STREAM_MAGIC_PREFIX.as_slice() {
+        bail!("invalid ciphertext (not an s3db stream)");
+    }
+    let sealer = sealer_from_magic(&magic)?;
+    // Fail on a mode mismatch before reading a single chunk, so the error
+    // names the real problem instead of surfacing as a decrypt failure.
+    cipher.accept(sealer)?;
+    let mut total_len_bytes = [0u8; 8];
+    input
+        .read_exact(&mut total_len_bytes)
+        .await
+        .context("invalid ciphertext (incomplete stream header)")?;
+    Ok((sealer, u64::from_le_bytes(total_len_bytes)))
+}
+
+/// Reads and opens chunk `idx`, which must be the next one in `input` and
+/// below [`stream_chunk_count`] of `total_len`.
+async fn read_chunk(
+    cipher: &Cipher,
+    aad: &str,
+    input: &mut (impl AsyncRead + Unpin),
+    sealer: Sealer,
+    total_len: u64,
+    idx: u64,
+) -> Result<Vec<u8>> {
+    let num_chunks = stream_chunk_count(total_len);
+    let remaining = total_len - idx * STREAM_CHUNK_LEN as u64;
+    let mut len_bytes = [0u8; 4];
+    input
+        .read_exact(&mut len_bytes)
+        .await
+        .with_context(|| format!("truncated ciphertext (chunk {idx} of {num_chunks})"))?;
+    let ciphertext_len = u32::from_le_bytes(len_bytes) as usize;
+    // The declared per-chunk length is storage-controlled, read before
+    // any AEAD check runs — bound it against the max this chunk could
+    // legitimately be (plaintext chunk size + tag) so a malicious
+    // storage provider can't force a multi-GiB allocation per chunk.
+    let expected_ciphertext_len = remaining.min(STREAM_CHUNK_LEN as u64) as usize + sealer.tag_len();
+    if ciphertext_len > expected_ciphertext_len {
+        bail!("invalid ciphertext (chunk {idx} of {num_chunks} declares an oversized length)");
+    }
+
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    input
+        .read_exact(&mut nonce_bytes)
+        .await
+        .with_context(|| format!("truncated ciphertext (chunk {idx} of {num_chunks})"))?;
+
+    let mut ciphertext = vec![0u8; ciphertext_len];
+    input
+        .read_exact(&mut ciphertext)
+        .await
+        .with_context(|| format!("truncated ciphertext (chunk {idx} of {num_chunks})"))?;
+
+    let chunk_aad = format!("{aad}\0stream\0{total_len}\0{idx}");
+    let plain = cipher
+        .open_chunk(sealer, &nonce_bytes, &ciphertext, chunk_aad.as_bytes())
+        .context("couldn't decrypt (wrong passphrase, out-of-order chunk, or the data was modified)")?;
+
+    // Belt-and-suspenders: every chunk but the last must be exactly
+    // STREAM_CHUNK_LEN, the last exactly whatever's left. A chunk that
+    // decrypts validly but at the wrong length would mean `seal_stream`
+    // itself framed it inconsistently with the declared total_len —
+    // this can't happen from tampering alone (the AEAD tag already
+    // ties the ciphertext to this exact plaintext), but it's a cheap,
+    // direct check on the one invariant this whole scheme depends on.
+    let expected_len = remaining.min(STREAM_CHUNK_LEN as u64) as usize;
+    if plain.len() != expected_len {
+        bail!("invalid ciphertext (inconsistent chunk size at {idx})");
+    }
+    Ok(plain)
+}
+
+/// Whether `cipher` opens the first chunk of the stream `sealed` starts with.
+/// One chunk settles which key sealed a stream, because they all share it, so
+/// the caller neither needs the rest nor a file to write the plaintext to.
+pub(crate) async fn opens_stream_start(cipher: &Cipher, aad: &str, mut sealed: &[u8]) -> bool {
+    let Ok((sealer, total_len)) = read_header(cipher, &mut sealed).await else {
+        return false;
+    };
+    read_chunk(cipher, aad, &mut sealed, sealer, total_len, 0).await.is_ok()
+}
+
 /// Reverses [`seal_stream`]. Fails the same ways [`crate::Cipher::open`]
 /// does (wrong key, tampered content), plus explicitly on:
 /// - a missing/wrong [`STREAM_MAGIC`] (not a stream blob at all, or a plain
@@ -196,73 +286,11 @@ pub(crate) async fn open_stream(cipher: &Cipher, aad: &str, sealed_path: &Path, 
         .await
         .with_context(|| format!("creating {}", plaintext_path.display()))?;
 
-    let mut magic = [0u8; STREAM_MAGIC_LEN];
-    input
-        .read_exact(&mut magic)
-        .await
-        .context("invalid ciphertext (not an s3db stream, incomplete header)")?;
-    if &magic[..STREAM_MAGIC_PREFIX.len()] != STREAM_MAGIC_PREFIX.as_slice() {
-        bail!("invalid ciphertext (not an s3db stream)");
-    }
-    let sealer = sealer_from_magic(&magic)?;
-    // Fail on a mode mismatch before reading a single chunk, so the error
-    // names the real problem instead of surfacing as a decrypt failure.
-    cipher.accept(sealer)?;
-    let mut total_len_bytes = [0u8; 8];
-    input
-        .read_exact(&mut total_len_bytes)
-        .await
-        .context("invalid ciphertext (incomplete stream header)")?;
-    let total_len = u64::from_le_bytes(total_len_bytes);
+    let (sealer, total_len) = read_header(cipher, &mut input).await?;
     let num_chunks = stream_chunk_count(total_len);
 
-    let mut remaining = total_len;
     for idx in 0..num_chunks {
-        let mut len_bytes = [0u8; 4];
-        input
-            .read_exact(&mut len_bytes)
-            .await
-            .with_context(|| format!("truncated ciphertext (chunk {idx} of {num_chunks})"))?;
-        let ciphertext_len = u32::from_le_bytes(len_bytes) as usize;
-        // The declared per-chunk length is storage-controlled, read before
-        // any AEAD check runs — bound it against the max this chunk could
-        // legitimately be (plaintext chunk size + tag) so a malicious
-        // storage provider can't force a multi-GiB allocation per chunk.
-        let expected_ciphertext_len = remaining.min(STREAM_CHUNK_LEN as u64) as usize + sealer.tag_len();
-        if ciphertext_len > expected_ciphertext_len {
-            bail!("invalid ciphertext (chunk {idx} of {num_chunks} declares an oversized length)");
-        }
-
-        let mut nonce_bytes = [0u8; NONCE_LEN];
-        input
-            .read_exact(&mut nonce_bytes)
-            .await
-            .with_context(|| format!("truncated ciphertext (chunk {idx} of {num_chunks})"))?;
-
-        let mut ciphertext = vec![0u8; ciphertext_len];
-        input
-            .read_exact(&mut ciphertext)
-            .await
-            .with_context(|| format!("truncated ciphertext (chunk {idx} of {num_chunks})"))?;
-
-        let chunk_aad = format!("{aad}\0stream\0{total_len}\0{idx}");
-        let plain = cipher
-            .open_chunk(sealer, &nonce_bytes, &ciphertext, chunk_aad.as_bytes())
-            .context("couldn't decrypt (wrong passphrase, out-of-order chunk, or the data was modified)")?;
-
-        // Belt-and-suspenders: every chunk but the last must be exactly
-        // STREAM_CHUNK_LEN, the last exactly whatever's left. A chunk that
-        // decrypts validly but at the wrong length would mean `seal_stream`
-        // itself framed it inconsistently with the declared total_len —
-        // this can't happen from tampering alone (the AEAD tag already
-        // ties the ciphertext to this exact plaintext), but it's a cheap,
-        // direct check on the one invariant this whole scheme depends on.
-        let expected_len = remaining.min(STREAM_CHUNK_LEN as u64) as usize;
-        if plain.len() != expected_len {
-            bail!("invalid ciphertext (inconsistent chunk size at {idx})");
-        }
-        remaining -= expected_len as u64;
-
+        let plain = read_chunk(cipher, aad, &mut input, sealer, total_len, idx).await?;
         output
             .write_all(&plain)
             .await

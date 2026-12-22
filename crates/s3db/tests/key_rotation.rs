@@ -4,7 +4,7 @@
 //! is reported as a conflict.
 
 use s3db::bootstrap::{change_passphrase, get_or_create_cipher, open_cipher};
-use s3db::key_rotation::{EncryptionConfig, KeyRing, forget_key, get_or_create_keyring, rotate};
+use s3db::key_rotation::{EncryptionConfig, KeyRing, forget_key, get_or_create_keyring, rotate, scan_key_usage};
 use s3db::{Backend, Cas, DeleteOutcome, LocalBackend, LocalEngine, LocalParams};
 use std::collections::HashMap;
 use std::path::Path;
@@ -218,4 +218,38 @@ async fn change_passphrase_recognises_its_own_write_reported_as_a_conflict() {
         assert_eq!(reopened.open("k", &old).unwrap(), b"old data");
         assert!(open_cipher(&backend, "p1").await.is_err());
     }
+}
+
+/// Stores `plain` under `key` in the format `Cipher::seal_stream` writes.
+async fn put_stream_sealed(backend: &dyn Backend, cipher: &s3db::Cipher, key: &str, plain: &[u8]) {
+    let dir = tempfile::tempdir().unwrap();
+    let (plain_path, sealed_path) = (dir.path().join("plain"), dir.path().join("sealed"));
+    tokio::fs::write(&plain_path, plain).await.unwrap();
+    cipher.seal_stream(key, &plain_path, &sealed_path).await.unwrap();
+    let sealed = tokio::fs::read(&sealed_path).await.unwrap();
+    assert_eq!(backend.put_cas(key, sealed, None).await.unwrap(), Cas::Ok);
+}
+
+/// A miss here is what makes `forget_key` look safe while it is not.
+#[tokio::test]
+async fn scan_key_usage_counts_stream_sealed_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = backend(dir.path());
+    let mut ring = get_or_create_keyring(&backend, "p1", &HashMap::new()).await.unwrap();
+    let k1 = ring.active_key_id().to_string();
+
+    put_stream_sealed(&backend, ring.active(), "packs/empty", b"").await;
+    put_stream_sealed(
+        &backend,
+        ring.active(),
+        "packs/two-chunks",
+        &vec![7; 4 * 1024 * 1024 + 1],
+    )
+    .await;
+    rotate(&backend, &mut ring, "p2").await.unwrap();
+    put_stream_sealed(&backend, ring.active(), "packs/new", b"new").await;
+
+    let report = scan_key_usage(&backend, &ring, &k1, "packs/").await.unwrap();
+    assert_eq!(report.checked, 3);
+    assert_eq!(report.still_encrypted_under_this_key, 2);
 }

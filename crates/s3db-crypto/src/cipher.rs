@@ -391,6 +391,14 @@ impl Cipher {
         stream::open_stream(self, aad, sealed_path, plaintext_path).await
     }
 
+    /// Whether this cipher holds the key that sealed a [`Self::seal_stream`]
+    /// object, judged by its first chunk alone. `sealed` is the object or a
+    /// prefix of it that includes that chunk whole. Says nothing about the
+    /// chunks after it: only [`Self::open_stream`] proves a stream intact.
+    pub async fn opens_stream_start(&self, aad: &str, sealed: &[u8]) -> bool {
+        stream::opens_stream_start(self, aad, sealed).await
+    }
+
     /// `true` if `prefix` (as little as an object's first 8 bytes) was
     /// sealed by [`Self::seal_stream`] rather than [`Self::seal`] -- lets a
     /// caller handling objects of unknown provenance (any object under a

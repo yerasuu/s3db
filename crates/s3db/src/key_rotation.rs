@@ -529,7 +529,9 @@ pub struct KeyUsageReport {
 /// to open it with the object's own key/path as AAD -- the convention
 /// every [`crate::payload::put_json`]-based object in this crate follows
 /// (`Collection` entries and tombstones, TTL markers, snapshot leases,
-/// secondary index entries, blob metadata, ...). An LSM SSTable's blocks
+/// secondary index entries, blob metadata, ...). An object written with
+/// [`Cipher::seal_stream`] is recognised too, provided its AAD was its own key.
+/// An LSM SSTable's blocks
 /// and footer are sealed under a different, structured AAD (see
 /// `crate::lsm::sstable`'s module doc), so this scan will get a spurious
 /// "doesn't open" for them regardless of which key actually sealed them --
@@ -563,7 +565,12 @@ pub async fn scan_key_usage(
             continue; // vanished between listing and reading
         }
         report.checked += 1;
-        if cipher.open(&key, &sealed).is_ok() {
+        let opens = if Cipher::is_stream_sealed(&sealed) {
+            cipher.opens_stream_start(&key, &sealed).await
+        } else {
+            cipher.open(&key, &sealed).is_ok()
+        };
+        if opens {
             report.still_encrypted_under_this_key += 1;
         }
     }
