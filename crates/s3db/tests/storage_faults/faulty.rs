@@ -53,6 +53,11 @@ impl Faulty {
         self.faults.lock().unwrap().push((op, key.to_string(), fault));
     }
 
+    /// `false` once every injected fault has been hit.
+    pub fn has_faults(&self) -> bool {
+        !self.faults.lock().unwrap().is_empty()
+    }
+
     /// `true` when the reply must be lost once the request is applied.
     async fn before(&self, op: Op, key: &str) -> Result<bool> {
         let fault = {

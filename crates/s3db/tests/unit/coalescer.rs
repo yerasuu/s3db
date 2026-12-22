@@ -149,8 +149,17 @@ async fn write_schedules_exactly_one_flush_task_per_debounce_window() {
     coalescer.write("k".to_string(), b"v2".to_vec());
     coalescer.write("k".to_string(), b"v3".to_vec());
 
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let (bytes, _) = coalescer.inner.get("k").await.unwrap();
+    // The flush fsyncs, which takes seconds on a busy disk.
+    let landed = async {
+        loop {
+            let (bytes, etag) = coalescer.inner.get("k").await.unwrap();
+            if etag.is_some() {
+                return bytes;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let bytes = tokio::time::timeout(Duration::from_secs(60), landed).await.unwrap();
     assert_eq!(
         bytes, b"v3",
         "the auto-scheduled flush must have applied only the latest value"
