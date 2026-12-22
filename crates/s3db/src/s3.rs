@@ -87,7 +87,16 @@ impl S3Backend {
     /// `"auto"`. No path-style knob: R2 only supports path-style addressing,
     /// so there's nothing for a config field to toggle.
     pub fn new_r2(cfg: &R2Params) -> Result<Self> {
-        let endpoint = format!("https://{}.r2.cloudflarestorage.com", cfg.account_id);
+        // The id lands in the host signed requests go to: a `/`, `#`, `?`,
+        // `@` or `:` would end the host early and send them somewhere else.
+        // Dots stay, for jurisdiction endpoints (`<id>.eu`), since the
+        // suffix below still pins the domain.
+        let id = &cfg.account_id;
+        anyhow::ensure!(
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'),
+            "R2 account_id {id:?} may only hold ASCII letters, digits, \"-\" and \".\""
+        );
+        let endpoint = format!("https://{id}.r2.cloudflarestorage.com");
         Self::from_parts(
             &cfg.bucket,
             &cfg.access_key_id,
