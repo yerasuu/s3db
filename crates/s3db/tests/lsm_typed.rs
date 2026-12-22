@@ -60,3 +60,39 @@ async fn a_bad_row_already_in_the_log_is_named_and_can_be_deleted() {
     table.delete(b"bad".to_vec()).await.unwrap();
     table.flush().await.unwrap().unwrap();
 }
+
+/// A null is stored exactly like the gap a deleted row leaves, so it is the
+/// row being alive that tells them apart.
+#[tokio::test]
+async fn a_json_null_reads_back_and_does_not_hide_the_rest_of_its_block() {
+    let schema = Schema::new(vec![
+        ColumnDef {
+            name: "n".into(),
+            kind: ValueKind::Int64,
+        },
+        ColumnDef {
+            name: "extra".into(),
+            kind: ValueKind::Json,
+        },
+    ]);
+    let row = |n, extra| vec![Value::Int64(n), Value::Json(extra)];
+    let dir = tempfile::tempdir().unwrap();
+    let table = Table::open(config(dir.path()).with_schema(schema)).await.unwrap();
+    let null = row(1, serde_json::Value::Null);
+    let full = row(2, serde_json::json!({"a": null}));
+    table.put_typed(b"null".to_vec(), null.clone()).await.unwrap();
+    table.put_typed(b"full".to_vec(), full.clone()).await.unwrap();
+    table.delete(b"gone".to_vec()).await.unwrap();
+    table.flush().await.unwrap().unwrap();
+
+    let live = vec![(b"full".to_vec(), full.clone()), (b"null".to_vec(), null.clone())];
+    assert_eq!(table.get_typed(b"null").await.unwrap(), Some(null));
+    assert_eq!(table.get_typed(b"full").await.unwrap(), Some(full));
+    assert_eq!(table.get_typed(b"gone").await.unwrap(), None);
+    assert_eq!(table.scan_typed(None, None).await.unwrap(), live);
+
+    table.delete(b"gone".to_vec()).await.unwrap();
+    table.flush().await.unwrap().unwrap();
+    table.compact().await.unwrap();
+    assert_eq!(table.scan_typed(None, None).await.unwrap(), live);
+}

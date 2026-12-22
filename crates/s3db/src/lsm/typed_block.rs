@@ -31,7 +31,9 @@ use std::cmp::Ordering;
 /// One column's values across every row in a block, in row order --
 /// `None` at index `i` means row `i` is a tombstone (see [`TypedBlock::is_tombstone`]),
 /// since a real, live row always has every column populated
-/// ([`Schema::validate`] guarantees that before a row ever reaches here).
+/// ([`Schema::validate`] guarantees that before a row ever reaches here). Except
+/// in `Json`: MessagePack writes a JSON null and a `None` as the same nil, so
+/// both come back as `None` and [`ColumnData::get_live`] has to sort them out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum ColumnData {
     Int64(Vec<Option<i64>>),
@@ -102,6 +104,16 @@ impl ColumnData {
             ColumnData::Bool(v) => v[row_idx].map(Value::Bool),
             ColumnData::Array(v) => v[row_idx].clone().map(Value::Array),
             ColumnData::Json(v) => v[row_idx].clone().map(Value::Json),
+        }
+    }
+
+    /// [`Self::get`] for a row that isn't a tombstone, where a `Json` slot
+    /// holding nothing can only be a null. Told apart here and not by storing
+    /// nulls differently, so blocks already in a bucket read back too.
+    fn get_live(&self, row_idx: usize) -> Option<Value> {
+        match self {
+            ColumnData::Json(_) => Some(self.get(row_idx).unwrap_or(Value::Json(serde_json::Value::Null))),
+            _ => self.get(row_idx),
         }
     }
 }
@@ -299,7 +311,7 @@ pub(crate) fn decode(schema: &Schema, plain: &[u8]) -> Result<Vec<(LsmKey, MemVa
         let mut row = Vec::with_capacity(schema.columns.len());
         for column in &block.columns {
             let value = column
-                .get(row_idx)
+                .get_live(row_idx)
                 .with_context(|| format!("row {row_idx} at key {key:?}: live row missing a column value"))?;
             row.push(value);
         }
