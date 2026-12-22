@@ -28,14 +28,13 @@ fn now_ms() -> u64 {
 /// Soft-delete marker for one [`Collection`] entry, at
 /// `{prefix}/.deleted/{name}.json`. Decoupled on purpose from whether the
 /// real object's bytes have actually been scrubbed from the backend yet --
-/// [`Backend::delete`] is best-effort and can fail to land, and without this
-/// there'd be no durable record that a retry is still owed.
+/// [`Backend::delete_cas`] can fail to land, and without this there'd be no
+/// durable record that a retry is still owed.
 ///
 /// Deliberately NOT consulted by [`Collection::get`]: checking it on every
 /// read would double every `get`'s round-trip cost forever, to serve a retry
-/// mechanism that doesn't exist in this crate yet (no GC sweep reads
-/// `PurgeState::Pending` today). In the narrow window between a
-/// [`Collection::delete`] call and its underlying [`Backend::delete`]
+/// [`crate::gc::sweep`] already makes. In the narrow window between a
+/// [`Collection::delete`] call and its underlying [`Backend::delete_cas`]
 /// actually landing, `get` still faithfully reports the real backend state,
 /// not the tombstone's intent -- the same "self-healing, not immediately
 /// consistent" tolerance every other best-effort index in this codebase
@@ -53,7 +52,7 @@ pub struct Tombstone {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PurgeState {
-    /// Tombstone written; [`Backend::delete`] on the real object hasn't
+    /// Tombstone written; [`Backend::delete_cas`] on the real object hasn't
     /// confirmed yet (either not attempted, or attempted and failed).
     #[default]
     Pending,
@@ -138,6 +137,17 @@ pub enum Update {
     /// Leave the stored value as it is; [`Collection::update`] returns it
     /// without writing.
     Keep,
+}
+
+/// How one [`Collection::purge_soft`] attempt ended.
+pub(crate) enum SoftPurge {
+    /// The generation is gone.
+    Confirmed,
+    /// The tombstone is written and the delete failed, so whether it landed
+    /// is unknown.
+    Unconfirmed(anyhow::Error),
+    /// Another writer changed the entry or its tombstone; nothing was deleted.
+    Raced,
 }
 
 /// Deletes the object at `key` only if it still is the generation `etag`
@@ -455,88 +465,120 @@ impl Collection {
 
     /// Soft-delete: archives whatever value currently lives at `name` (so
     /// [`Self::restore`] has something to bring back), writes a `Pending`
-    /// tombstone recording that archive's etag, then best-effort-deletes the
-    /// real object -- marking the tombstone `Purged` only once that
-    /// underlying delete actually confirms (or the object was already
-    /// gone). A delete that fails to land leaves the tombstone `Pending`: a
-    /// durable, inspectable record that this key still owes a real purge,
-    /// instead of a lost fire-and-forget with no trace anyone could act on.
+    /// tombstone recording that archive's etag, then deletes exactly that
+    /// generation of the real object -- marking the tombstone `Purged` only
+    /// once that underlying delete actually confirms. An update that lands in
+    /// between is archived and deleted in turn, never discarded unarchived.
+    ///
+    /// Deleting a name that is already gone keeps the `restore_etag` its
+    /// tombstone has, so a repeated call stays restorable.
+    ///
+    /// `Ok` with the tombstone still `Pending` means the delete is owed: a
+    /// durable, inspectable record that [`Self::retry_pending_purge`] settles.
+    ///
+    /// # Errors
+    ///
+    /// When the entry can't be read, when the tombstone can't be written
+    /// (nothing was deleted), when other writers keep winning the race, or
+    /// when the backend refuses the delete in a way no retry fixes -- a
+    /// backend without [`Backend::delete_cas`] among them.
     pub async fn delete(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<()> {
         let key = self.key(name)?;
-        // A real, hard error here (not `Ok((_, None))`, which is `get`'s own
-        // documented "doesn't exist" sentinel) must not be treated the same
-        // as "nothing to archive": a transient read failure silently
-        // swallowed here used to feed `archive_for_delete` an empty etag,
-        // skip archiving whatever was actually still there, and then still
-        // run the unconditional `backend.delete` below -- turning a network
-        // blip into a real object destroyed with no backup and no trace
-        // beyond a warning. Refusing to delete without a confirmed read is
-        // the only safe response.
-        let (sealed, etag) = backend.get(&key).await.with_context(|| {
-            format!("reading {name} before deleting it -- refusing to delete without a confirmed read")
-        })?;
+        for attempt in 0..MAX_UPDATE_ATTEMPTS {
+            // A real, hard error here (not `Ok((_, None))`, which is `get`'s own
+            // documented "doesn't exist" sentinel) must not be treated the same
+            // as "nothing to archive": a network blip would settle a tombstone
+            // for an entry that is still there.
+            let (sealed, etag) = backend.get(&key).await.with_context(|| {
+                format!("reading {name} before deleting it -- refusing to delete without a confirmed read")
+            })?;
+            let Some(etag) = etag else {
+                return self.settle_absent(backend, cipher, name).await;
+            };
+            match self.purge_soft(backend, cipher, name, &sealed, &etag).await? {
+                SoftPurge::Confirmed => return Ok(()),
+                SoftPurge::Unconfirmed(e) if crate::backend::is_permanent(&e) => {
+                    return Err(e.context(format!("deleting {name}")));
+                }
+                SoftPurge::Unconfirmed(e) => {
+                    tracing::warn!(target: "s3db::collection", name, error = %e, "delete not confirmed, its tombstone stays pending");
+                    return Ok(());
+                }
+                SoftPurge::Raced => {
+                    tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
+                }
+            }
+        }
+        bail!("delete: too many CAS conflicts on {key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
+    }
+
+    /// One attempt at soft-deleting the generation of `name` that `sealed` and
+    /// `etag` were just read from: archive, `Pending` tombstone, conditional
+    /// delete, `Purged` tombstone.
+    pub(crate) async fn purge_soft(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        sealed: &[u8],
+        etag: &str,
+    ) -> Result<SoftPurge> {
+        let key = self.key(name)?;
         let restore_etag = self
-            .archive_for_delete(backend, cipher, name, &key, &sealed, etag.as_deref())
+            .archive_for_delete(backend, cipher, name, &key, sealed, etag)
             .await?;
 
         let tombstone_key = self.tombstone_key(name)?;
-        let (_, mut tomb_etag) = get_json::<Tombstone>(backend, &tombstone_key, cipher)
-            .await
-            .unwrap_or_default();
+        let (_, tomb_etag) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await?;
         let pending = Tombstone {
             deleted_at_ms: now_ms(),
             purge_state: PurgeState::Pending,
             restore_etag,
         };
-        // CAS-with-reread, not a single blind attempt: a `Cas::Conflict`
-        // here means some other tombstone (with a different, or no,
-        // `restore_etag`) is already at this key -- silently treating that
-        // as success would proceed to purge under `pending`'s etag/archive
-        // while the *actually stored* tombstone still points `restore` at
-        // the wrong (or no) archived version.
-        let mut wrote_pending = false;
-        for _ in 0..3 {
-            match put_json(backend, &tombstone_key, &pending, tomb_etag.as_deref(), cipher).await {
-                Ok(Cas::Ok) => {
-                    wrote_pending = true;
-                    break;
-                }
-                Ok(Cas::Conflict) => {
-                    tomb_etag = get_json::<Tombstone>(backend, &tombstone_key, cipher)
-                        .await
-                        .unwrap_or_default()
-                        .1;
-                }
-                Err(_) => break,
-            }
-        }
-        if !wrote_pending {
-            // Couldn't even record intent -- nothing to retry from, bail.
-            // Not an error: the tombstone is best-effort by design, same as
-            // the underlying delete it tracks.
-            return Ok(());
+        // Deleting under a tombstone another call wrote would leave `restore`
+        // pointing at the wrong (or no) archived version.
+        if put_json(backend, &tombstone_key, &pending, tomb_etag.as_deref(), cipher).await? == Cas::Conflict {
+            return Ok(SoftPurge::Raced);
         }
 
-        let confirmed = backend
-            .delete(&key)
-            .await
-            .map(|o| o.confirmed == o.attempted)
-            .unwrap_or(false);
-        if confirmed {
-            // Re-read for a fresh etag rather than reusing the one from the
-            // `put_json` above (which only returns `Cas`, never the etag it
-            // just wrote) -- same technique `txn::run` uses for its own
-            // record.
-            if let Ok((_, fresh_etag)) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await {
-                let purged = Tombstone {
-                    purge_state: PurgeState::Purged,
-                    ..pending
-                };
-                let _ = put_json(backend, &tombstone_key, &purged, fresh_etag.as_deref(), cipher).await;
-            }
+        match backend.delete_cas(&key, etag).await {
+            Ok(Cas::Ok) => {}
+            Ok(Cas::Conflict) => return Ok(SoftPurge::Raced),
+            Err(e) => return Ok(SoftPurge::Unconfirmed(e)),
         }
-        // Else: leave `Pending` -- there's no GC sweep to retry it yet, but
-        // the record is there for whenever one exists.
+        // `put_json` doesn't return the etag it wrote, so it has to be read
+        // back -- and by then the tombstone may be a later delete's, whose own
+        // purge this one can't vouch for. Best-effort: a tombstone left
+        // `Pending` is settled by the next `retry_pending_purge`.
+        if let Ok((stored, fresh_etag)) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await
+            && stored == pending
+        {
+            let purged = Tombstone {
+                purge_state: PurgeState::Purged,
+                ..pending
+            };
+            let _ = put_json(backend, &tombstone_key, &purged, fresh_etag.as_deref(), cipher).await;
+        }
+        Ok(SoftPurge::Confirmed)
+    }
+
+    /// The half of [`Self::delete`] for a name with nothing stored: an
+    /// existing tombstone keeps its `restore_etag`, since the archive it names
+    /// is the only way back to the value an earlier call deleted.
+    async fn settle_absent(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<()> {
+        let tombstone_key = self.tombstone_key(name)?;
+        let (tombstone, tomb_etag) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await?;
+        if tomb_etag.is_none() {
+            let purged = Tombstone {
+                deleted_at_ms: now_ms(),
+                purge_state: PurgeState::Purged,
+                restore_etag: None,
+            };
+            // A `Conflict` is another delete recording this name first.
+            put_json(backend, &tombstone_key, &purged, None, cipher).await?;
+        } else if tombstone.purge_state == PurgeState::Pending {
+            self.retry_pending_purge(backend, cipher, name).await?;
+        }
         Ok(())
     }
 
@@ -544,10 +586,8 @@ impl Collection {
     /// `.history/{etag}.json` key (new AAD, since AAD binds to the exact S3
     /// key) and returns that etag on success -- the exact archive
     /// [`Self::restore`] later reads back by way of the tombstone's
-    /// `restore_etag`. `None` if there was nothing to archive (`etag` is
-    /// `None`, i.e. `name` didn't exist) or the archive write/decrypt
-    /// failed -- either way, best-effort, same tolerance as everywhere else
-    /// in this method: a failure to archive just means a later `restore` on
+    /// `restore_etag`. `None` if the archive write/decrypt failed --
+    /// best-effort: a failure to archive just means a later `restore` on
     /// this particular delete won't have anything to bring back.
     async fn archive_for_delete(
         &self,
@@ -556,9 +596,8 @@ impl Collection {
         name: &str,
         key: &str,
         sealed: &[u8],
-        etag: Option<&str>,
+        etag: &str,
     ) -> Result<Option<String>> {
-        let Some(etag) = etag else { return Ok(None) };
         let plaintext = match cipher.open(key, sealed) {
             Ok(p) => p,
             Err(e) => {
@@ -613,7 +652,7 @@ impl Collection {
 
     /// CAS-with-reread instead of a blind create-only write: the key
     /// `name` restores to may still be occupied by an orphaned object a
-    /// failed [`Backend::delete`] never actually cleared (see
+    /// failed [`Backend::delete_cas`] never actually cleared (see
     /// [`PurgeState::Pending`]) -- in that case the restored value should
     /// win, not bounce off a CAS conflict against bytes that were already
     /// supposed to be gone. Also makes a repeated [`Self::restore`] call

@@ -2,17 +2,18 @@
 //! tombstone recorded, never whatever has the name by then.
 #![allow(deprecated)]
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use s3db::cipher::SALT_LEN;
 use s3db::gc::sweep;
 use s3db::{
     Backend, Cas, Cipher, Collection, DeleteOutcome, GcConfig, LocalBackend, LocalEngine, LocalParams, PurgeState,
+    Tombstone, put_json,
 };
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// How the next unconditional delete goes wrong.
+/// How the next delete goes wrong.
 #[derive(Debug, Clone, Copy)]
 enum Fault {
     /// The key is gone but the reply says it isn't, as an S3 timeout does.
@@ -42,18 +43,7 @@ impl Backend for Flaky {
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        let fault = self.next_delete.lock().unwrap().take();
-        match fault {
-            None => return self.inner.delete(key).await,
-            Some(Fault::LandsUnconfirmed) => {
-                self.inner.delete(key).await?;
-            }
-            Some(Fault::DoesNotLand) => {}
-        }
-        Ok(DeleteOutcome {
-            attempted: 1,
-            confirmed: 0,
-        })
+        self.inner.delete(key).await
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
@@ -61,7 +51,15 @@ impl Backend for Flaky {
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
-        self.inner.delete_cas(key, expected_etag).await
+        let fault = self.next_delete.lock().unwrap().take();
+        match fault {
+            None => return self.inner.delete_cas(key, expected_etag).await,
+            Some(Fault::LandsUnconfirmed) => {
+                self.inner.delete_cas(key, expected_etag).await?;
+            }
+            Some(Fault::DoesNotLand) => {}
+        }
+        bail!("{key}: injected delete failure")
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
@@ -171,14 +169,19 @@ async fn a_delete_that_landed_unconfirmed_settles_on_the_retry() {
     }
 }
 
-/// A tombstone without an etag (the entry was absent, or couldn't be
-/// archived) can't tell its own generation from a later one.
+/// A tombstone without an etag (the entry couldn't be archived) can't tell its own generation from a later one.
 #[tokio::test]
 async fn a_tombstone_without_an_etag_deletes_nothing() {
     for engine in ENGINES {
         let dir = tempfile::tempdir().unwrap();
         let (backend, cipher) = setup(dir.path(), engine);
-        delete_with(&backend, &cipher, Fault::DoesNotLand).await;
+        let pending = Tombstone {
+            purge_state: PurgeState::Pending,
+            ..Tombstone::default()
+        };
+        put_json(&backend, "users/.deleted/a.json", &pending, None, &cipher)
+            .await
+            .unwrap();
         create(&backend, &cipher, 2).await;
 
         assert_eq!(sweep_now(&backend, &cipher).await, 0, "{engine:?}");

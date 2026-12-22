@@ -45,10 +45,11 @@ const EXPIRY_PAGE: usize = 500;
 /// [`expire_due`] CAS-writes the reverse marker to this value, under the
 /// etag it just read, before deleting anything -- seeing `Cas::Ok` back is
 /// the only way it can know nothing else (a concurrent [`set_expiry`] or
-/// [`clear_expiry`]) touched that marker since. [`Backend`] has no
-/// conditional *delete*, only a conditional write, so this is what turns
-/// "read, then three unconditioned deletes" into something that can't
-/// destroy a renewal that raced it -- but only because [`set_expiry`]'s own
+/// [`clear_expiry`]) touched that marker since. The deadline and the entry are
+/// two objects, and [`Backend::delete_cas`] is conditional on one, so
+/// deleting the entry can't by itself depend on its deadline not having
+/// moved: this claim is what keeps a sweep from destroying a renewal that
+/// raced it -- but only because [`set_expiry`]'s own
 /// retry loop refuses to write straight over this value: without that,
 /// a rename racing just after the claim lands would win its retry, and
 /// `expire_due` would still delete the entry and then wipe out the
@@ -258,10 +259,9 @@ pub async fn expire_due(
                 report.stale_markers += 1;
                 continue;
             }
-            // Claim the reverse marker before deleting anything: a `Backend`
-            // has no conditional delete, only a conditional write, so this
-            // CAS (against the exact etag just read) is what stands in for
-            // one. `Cas::Ok` means nothing else touched it in between --
+            // Claim the reverse marker before deleting anything: no conditional
+            // delete of the entry could notice its deadline moving, since that
+            // lives in another object. `Cas::Ok` means nothing else touched it in between --
             // only then is it safe to actually delete the entry. `Conflict`
             // means a concurrent `set_expiry`/`clear_expiry` won the race
             // since the read above; treat this due marker as stale instead

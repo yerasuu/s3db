@@ -1,0 +1,129 @@
+//! A local backend whose next request on a chosen key misbehaves.
+
+use anyhow::{Result, bail};
+use futures::future::BoxFuture;
+use s3db::cipher::SALT_LEN;
+use s3db::{Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Get,
+    Put,
+    DeleteCas,
+}
+
+pub enum Fault {
+    /// Nothing reaches the storage.
+    Fail,
+    /// The request is applied and its reply is lost, as an S3 timeout does.
+    LandThenFail,
+    /// Runs first, then the request goes through: another writer in between.
+    After(BoxFuture<'static, ()>),
+}
+
+pub struct Faulty {
+    inner: LocalBackend,
+    faults: Mutex<Vec<(Op, String, Fault)>>,
+}
+
+impl std::fmt::Debug for Faulty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Faulty")
+    }
+}
+
+impl Faulty {
+    pub fn new(root: &Path) -> (Arc<Self>, Arc<Cipher>) {
+        let inner = LocalBackend::new(&LocalParams {
+            bucket: root.to_string_lossy().into_owned(),
+            engine: LocalEngine::Redb,
+        });
+        let backend = Faulty {
+            inner,
+            faults: Mutex::new(Vec::new()),
+        };
+        let cipher = Cipher::derive("test passphrase", &[29u8; SALT_LEN]).unwrap();
+        (Arc::new(backend), Arc::new(cipher))
+    }
+
+    /// Applies `fault` to the next `op` on `key`, once.
+    pub fn next(&self, op: Op, key: &str, fault: Fault) {
+        self.faults.lock().unwrap().push((op, key.to_string(), fault));
+    }
+
+    /// `true` when the reply must be lost once the request is applied.
+    async fn before(&self, op: Op, key: &str) -> Result<bool> {
+        let fault = {
+            let mut faults = self.faults.lock().unwrap();
+            let hit = faults.iter().position(|(on, at, _)| *on == op && at == key);
+            hit.map(|index| faults.remove(index).2)
+        };
+        match fault {
+            None => Ok(false),
+            Some(Fault::Fail) => bail!("injected {op:?} failure on {key}"),
+            Some(Fault::LandThenFail) => Ok(true),
+            Some(Fault::After(other)) => {
+                other.await;
+                Ok(false)
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for Faulty {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.before(Op::Get, key).await?;
+        self.inner.get(key).await
+    }
+
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        let lose_reply = self.before(Op::Put, key).await?;
+        let cas = self.inner.put_cas(key, body, expected_etag).await?;
+        if lose_reply {
+            bail!("injected lost reply on {key}");
+        }
+        Ok(cas)
+    }
+
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.inner.delete(key).await
+    }
+
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.inner.delete_many(keys).await
+    }
+
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        let lose_reply = self.before(Op::DeleteCas, key).await?;
+        let cas = self.inner.delete_cas(key, expected_etag).await?;
+        if lose_reply {
+            bail!("injected lost reply on {key}");
+        }
+        Ok(cas)
+    }
+
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
+        self.inner.put_stream(key, source).await
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
+        self.inner.get_stream(key, dest).await
+    }
+}
