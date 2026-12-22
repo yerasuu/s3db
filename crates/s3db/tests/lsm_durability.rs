@@ -1,10 +1,13 @@
 //! An acknowledged write to an LSM `Table` stays readable and survives a
 //! restart, whatever happens to the WAL append or the flush around it.
 
-use s3db::{Backend, Cipher, LocalBackend, LocalEngine, LocalParams, Table, TableConfig};
+use anyhow::Result;
+use s3db::{Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, Table, TableConfig};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 fn cipher() -> Cipher {
     Cipher::derive("lsm durability passphrase", &[5u8; 16]).unwrap()
@@ -28,6 +31,87 @@ fn config(backend: Arc<dyn Backend>, dir: &Path) -> TableConfig {
 
 async fn open(dir: &Path) -> Table {
     Table::open(config(bucket(dir), dir)).await.unwrap()
+}
+
+/// Holds chosen requests at the bucket until the test lets them go.
+#[derive(Debug)]
+struct Gated {
+    inner: Arc<dyn Backend>,
+    /// Writes to keys containing this wait before reaching the bucket.
+    held_write: &'static str,
+    /// The next manifest read waits with its answer already in hand.
+    hold_next_manifest_read: AtomicBool,
+    arrived: Semaphore,
+    let_go: Semaphore,
+}
+
+impl Gated {
+    fn new(dir: &Path, held_write: &'static str) -> Arc<Self> {
+        Arc::new(Gated {
+            inner: bucket(dir),
+            held_write,
+            hold_next_manifest_read: AtomicBool::new(false),
+            arrived: Semaphore::new(0),
+            let_go: Semaphore::new(0),
+        })
+    }
+
+    async fn hold(&self) {
+        self.arrived.add_permits(1);
+        self.let_go.acquire().await.unwrap().forget();
+    }
+
+    async fn arrival(&self) {
+        self.arrived.acquire().await.unwrap().forget();
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for Gated {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        let answer = self.inner.get(key).await;
+        if key.contains("MANIFEST") && self.hold_next_manifest_read.swap(false, Ordering::SeqCst) {
+            self.hold().await;
+        }
+        answer
+    }
+
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        if key.contains(self.held_write) {
+            self.hold().await;
+        }
+        self.inner.put_cas(key, body, expected_etag).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.inner.delete(key).await
+    }
+
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.inner.delete_many(keys).await
+    }
+
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
+        self.inner.put_stream(key, source).await
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
+        self.inner.get_stream(key, dest).await
+    }
 }
 
 /// A log holding `a` and `b`, plus the offset `b`'s frame starts at.
@@ -136,4 +220,62 @@ async fn a_put_the_disk_has_no_room_for_is_not_acknowledged() {
     assert_eq!(table.get(b"a").await.unwrap(), Some(b"1".to_vec()));
     assert_eq!(table.get(b"b").await.unwrap(), Some(b"2".to_vec()));
     assert_eq!(table.get(b"big").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn reads_during_a_flush_see_the_rows_it_is_publishing() {
+    for held_write in ["/sst/", "MANIFEST"] {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Gated::new(dir.path(), held_write);
+        let table = Table::open(config(gate.clone(), dir.path())).await.unwrap();
+        gate.let_go.add_permits(1);
+        table.put(b"changed".to_vec(), b"old".to_vec()).await.unwrap();
+        table.put(b"deleted".to_vec(), b"old".to_vec()).await.unwrap();
+        table.flush().await.unwrap();
+        gate.arrival().await;
+
+        table.put(b"changed".to_vec(), b"new".to_vec()).await.unwrap();
+        table.put(b"changed again".to_vec(), b"new".to_vec()).await.unwrap();
+        table.delete(b"deleted".to_vec()).await.unwrap();
+        let expected = vec![
+            (b"changed".to_vec(), b"new".to_vec()),
+            (b"changed again".to_vec(), b"newer".to_vec()),
+        ];
+        let reads = async {
+            gate.arrival().await;
+            table.put(b"changed again".to_vec(), b"newer".to_vec()).await.unwrap();
+            let read = (
+                table.get(b"changed").await.unwrap(),
+                table.get(b"changed again").await.unwrap(),
+                table.get(b"deleted").await.unwrap(),
+                table.scan(None, None).await.unwrap(),
+            );
+            gate.let_go.add_permits(1);
+            read
+        };
+        let (flushed, (changed, changed_again, deleted, scanned)) = tokio::join!(table.flush(), reads);
+        flushed.unwrap();
+        assert_eq!(changed, Some(b"new".to_vec()), "{held_write}");
+        assert_eq!(changed_again, Some(b"newer".to_vec()), "{held_write}");
+        assert_eq!(deleted, None, "{held_write}");
+        assert_eq!(scanned, expected, "{held_write}");
+        assert_eq!(table.scan(None, None).await.unwrap(), expected, "{held_write}");
+    }
+}
+
+#[tokio::test]
+async fn a_scan_overtaken_by_a_whole_flush_still_sees_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Gated::new(dir.path(), "no write is held");
+    let table = Table::open(config(gate.clone(), dir.path())).await.unwrap();
+    table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
+
+    gate.hold_next_manifest_read.store(true, Ordering::SeqCst);
+    let flush = async {
+        gate.arrival().await;
+        table.flush().await.unwrap().unwrap();
+        gate.let_go.add_permits(1);
+    };
+    let (scanned, ()) = tokio::join!(table.scan(None, None), flush);
+    assert_eq!(scanned.unwrap(), vec![(b"a".to_vec(), b"1".to_vec())]);
 }

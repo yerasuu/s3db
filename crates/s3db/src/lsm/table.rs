@@ -2,8 +2,9 @@
 //! [`sstable`], and [`super::manifest`] together into "write acks fast,
 //! flush produces one immutable object and records it," plus the read path
 //! that makes a flushed row findable again: memtable first (always
-//! freshest), then the manifest's SSTables newest-to-oldest, each one's
-//! bloom filter and block index fetched and searched via targeted
+//! freshest), then the rows a flush is still publishing, then the
+//! manifest's SSTables newest-to-oldest, each one's bloom filter and block
+//! index fetched and searched via targeted
 //! [`crate::backend::Backend::get_range`] calls rather than the whole
 //! object.
 
@@ -129,6 +130,33 @@ struct State {
     /// becoming a second writer.
     wal: Option<Wal>,
     memtable: Memtable,
+    /// Rows a [`Table::flush`] took out of `memtable` and hasn't recorded in
+    /// the manifest yet: acknowledged, and until then found nowhere else a
+    /// read looks. Older than anything in `memtable`.
+    flushing: Option<Arc<Memtable>>,
+}
+
+impl State {
+    fn get(&self, key: &[u8]) -> Option<&MemValue> {
+        self.memtable
+            .get(key)
+            .or_else(|| self.flushing.as_ref().and_then(|flushing| flushing.get(key)))
+    }
+
+    fn range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> BTreeMap<LsmKey, MemValue> {
+        let older = self.flushing.iter().flat_map(|flushing| flushing.range(start, end));
+        older.chain(self.memtable.range(start, end)).collect()
+    }
+
+    /// Puts rows a flush never published back in the memtable, except those a
+    /// newer write superseded. Returns the ones put back.
+    fn restore_flushing(&mut self) -> BTreeMap<LsmKey, MemValue> {
+        let Some(flushing) = self.flushing.take() else {
+            return BTreeMap::new();
+        };
+        let older = Arc::try_unwrap(flushing).map_or_else(|shared| shared.entries().clone(), Memtable::into_entries);
+        self.memtable.merge_older(older)
+    }
 }
 
 pub struct Table {
@@ -204,6 +232,7 @@ impl Table {
             state: Mutex::new(State {
                 wal: Some(wal),
                 memtable,
+                flushing: None,
             }),
             read_only: false,
             lease: Mutex::new(match config.lease {
@@ -236,6 +265,7 @@ impl Table {
             state: Mutex::new(State {
                 wal: None,
                 memtable: Memtable::default(),
+                flushing: None,
             }),
             read_only: true,
             lease: Mutex::new(LeaseState::Unleased),
@@ -332,14 +362,14 @@ impl Table {
         Ok(())
     }
 
-    /// Reads back a key's state in the *current, unflushed* memtable only —
-    /// never touches the manifest or the bucket. Named deliberately not
-    /// `get`: [`Self::get`] is the complete read (memtable, then every
-    /// flushed SSTable); this one exists for read-your-own-write within one
+    /// Reads back a key's state among the *unflushed* rows only (the memtable,
+    /// then whatever a flush hasn't published yet) — never touches the
+    /// manifest or the bucket. Named deliberately not `get`: [`Self::get`] is
+    /// the complete read (these, then every flushed SSTable); this one exists for read-your-own-write within one
     /// flush window without paying for a manifest fetch, and for this
     /// module's own tests.
     pub async fn get_unflushed(&self, key: &[u8]) -> Option<MemValue> {
-        self.state.lock().await.memtable.get(key).cloned()
+        self.state.lock().await.get(key).cloned()
     }
 
     /// [`Self::put`] for a table with a declared [`TableConfig::schema`] --
@@ -370,9 +400,8 @@ impl Table {
         Ok(Some(row))
     }
 
-    /// The complete read: the current memtable first (always the freshest
-    /// state, since anything in it hasn't been flushed yet), then the
-    /// manifest's SSTables from most to least recently flushed, stopping at
+    /// The complete read: the unflushed rows first (always the freshest
+    /// state, see [`Self::get_unflushed`]), then the manifest's SSTables from most to least recently flushed, stopping at
     /// the first one that has an answer -- a `Put` (returns the value) or a
     /// `Tombstone` (the key was deleted since whichever older SSTable, if
     /// any, still has a stale value for it; `None` is the correct answer,
@@ -384,7 +413,7 @@ impl Table {
     /// enough that this is nowhere near the cost `get_range`-driven block
     /// fetches are optimizing away.
     pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if let Some(value) = self.state.lock().await.memtable.get(key).cloned() {
+        if let Some(value) = self.get_unflushed(key).await {
             return Ok(mem_value_to_get_result(value));
         }
         // One retry on any error: a concurrent `compact()` can swap the
@@ -501,6 +530,11 @@ impl Table {
         end: Option<&[u8]>,
         predicates: &[query::Predicate],
     ) -> Result<BTreeMap<LsmKey, MemValue>> {
+        // Taken before the manifest is read: a flush that finishes in between
+        // moves its rows from here to an SSTable, and in the other order this
+        // scan would look in each place while they are in the other.
+        let unflushed = self.state.lock().await.range(start, end);
+
         // Same one-retry reasoning as `Self::get_from_sstables`: a
         // concurrent `compact()` can delete an SSTable this scan just
         // started reading, right after this call's own manifest load --
@@ -511,11 +545,9 @@ impl Table {
             Err(_) => self.scan_sstables_merged(start, end, predicates).await?,
         };
 
-        // The memtable is always freshest -- applied last so it overrides
-        // whatever any SSTable had for the same key, tombstones included.
-        for (key, value) in self.state.lock().await.memtable.range(start, end) {
-            merged.insert(key, value);
-        }
+        // Applied last so it overrides whatever any older SSTable had for the
+        // same key, tombstones included.
+        merged.extend(unflushed);
 
         Ok(merged)
     }
@@ -586,7 +618,8 @@ impl Table {
     /// place before the lock is released, so [`Self::put`]/[`Self::delete`]
     /// calls landing during this flush's I/O go to that fresh WAL and the
     /// now-empty memtable, never blocking on (or racing) this flush's own
-    /// network round trips.
+    /// network round trips. Reads keep finding the drained rows in
+    /// `State::flushing` until the manifest lists them.
     ///
     /// Ordered `put_cas` -> manifest append -> rotated-file cleanup
     /// specifically so each failure mode is at worst wasteful, never
@@ -619,19 +652,20 @@ impl Table {
         // see the field doc on `flush_lock` for why a second concurrent
         // flush racing this one is the actual bug being closed here.
         let _flush_guard = self.flush_lock.lock().await;
-        let (drained, rotating_path) = {
+        let (flushing, rotating_path) = {
             let mut state = self.state.lock().await;
             if state.memtable.is_empty() {
                 return Ok(None);
             }
-            let drained = state.memtable.drain_sorted();
+            let flushing = Arc::new(std::mem::take(&mut state.memtable));
             let rotating_path = state
                 .wal
                 .as_mut()
                 .expect("a writable table always has a WAL")
                 .rotate()
                 .await?;
-            (drained, rotating_path)
+            state.flushing = Some(Arc::clone(&flushing));
+            (flushing, rotating_path)
         };
 
         // Decided before building: every block and the footer bind this key
@@ -639,13 +673,18 @@ impl Table {
         // to know it up front, not after sealing.
         let (key, flushed_at_ms) = match sstable::new_object_key(&self.root) {
             Ok(v) => v,
-            Err(err) => return self.abort_flush(drained, &rotating_path, err).await,
+            Err(err) => return self.abort_flush(&rotating_path, err).await,
         };
-        let (object, meta) =
-            match sstable::build(&self.cipher, &key, self.schema.as_ref(), &drained, self.rows_per_block) {
-                Ok(v) => v,
-                Err(err) => return self.abort_flush(drained, &rotating_path, err).await,
-            };
+        let (object, meta) = match sstable::build(
+            &self.cipher,
+            &key,
+            self.schema.as_ref(),
+            flushing.entries(),
+            self.rows_per_block,
+        ) {
+            Ok(v) => v,
+            Err(err) => return self.abort_flush(&rotating_path, err).await,
+        };
 
         match self.backend.put_cas(&key, object, None).await {
             Ok(Cas::Ok) => {}
@@ -656,9 +695,9 @@ impl Table {
             // random transaction id).
             Ok(Cas::Conflict) => {
                 let err = anyhow::anyhow!("SSTable key collision at {key} (should never happen)");
-                return self.abort_flush(drained, &rotating_path, err).await;
+                return self.abort_flush(&rotating_path, err).await;
             }
-            Err(err) => return self.abort_flush(drained, &rotating_path, err).await,
+            Err(err) => return self.abort_flush(&rotating_path, err).await,
         }
 
         if let Err(err) = manifest::append(
@@ -681,9 +720,10 @@ impl Table {
             // this point, just not yet referenced by the manifest -- same
             // "future GC sweep can reclaim the leaked object" trade-off this
             // method's own doc comment already accepts.
-            return self.abort_flush(drained, &rotating_path, err).await;
+            return self.abort_flush(&rotating_path, err).await;
         }
 
+        self.state.lock().await.flushing = None;
         // Durable: this rotated file's records are now redundant with the
         // new manifest entry -- best-effort cleanup, same tolerance as
         // every other "leaked file, not a correctness problem" path in this
@@ -701,19 +741,14 @@ impl Table {
         }))
     }
 
-    /// Undoes a failed [`Self::flush`] attempt: merges `drained` back into
+    /// Undoes a failed [`Self::flush`] attempt: merges its rows back into
     /// the live memtable (a key a write already landed on since the drain
     /// keeps that newer value -- see [`Memtable::merge_older`]) and
     /// re-persists exactly the restored entries into the current WAL
     /// generation, then returns `err` as this call's own result.
-    async fn abort_flush(
-        &self,
-        drained: BTreeMap<LsmKey, MemValue>,
-        rotating_path: &std::path::Path,
-        err: anyhow::Error,
-    ) -> Result<Option<FlushedSSTable>> {
+    async fn abort_flush(&self, rotating_path: &std::path::Path, err: anyhow::Error) -> Result<Option<FlushedSSTable>> {
         let mut state = self.state.lock().await;
-        let restored = state.memtable.merge_older(drained);
+        let restored = state.restore_flushing();
         let Some(wal) = state.wal.as_mut() else {
             // Only a writable table ever gets here (`flush` refuses on a
             // read-only one), so there is nothing to restore into.

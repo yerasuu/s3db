@@ -61,6 +61,14 @@ impl Memtable {
         self.entries.get(key)
     }
 
+    pub(super) fn entries(&self) -> &BTreeMap<LsmKey, MemValue> {
+        &self.entries
+    }
+
+    pub(super) fn into_entries(self) -> BTreeMap<LsmKey, MemValue> {
+        self.entries
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
