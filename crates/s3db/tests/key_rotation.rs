@@ -1,6 +1,9 @@
 //! `rotate` and `forget_key` rewrite and re-sign `.conf/encryption.json`, so
 //! they may only do it from a `KeyRing` that matches what is stored there.
+//! They and `change_passphrase` also have to recognise their own write when it
+//! is reported as a conflict.
 
+use s3db::bootstrap::{change_passphrase, get_or_create_cipher, open_cipher};
 use s3db::key_rotation::{EncryptionConfig, KeyRing, forget_key, get_or_create_keyring, rotate};
 use s3db::{Backend, Cas, DeleteOutcome, LocalBackend, LocalEngine, LocalParams};
 use std::collections::HashMap;
@@ -193,5 +196,26 @@ async fn rotate_recognises_its_own_write_reported_as_a_conflict() {
         // The ring kept the wrapper that signs the config, not just the key.
         forget_key(&backend, &ring, &k1).await.unwrap();
         get_or_create_keyring(&backend, "p2", &HashMap::new()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn change_passphrase_recognises_its_own_write_reported_as_a_conflict() {
+    // On the first attempt, and on the last one `change_passphrase` makes.
+    for conflicts in [1, 5] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LostResponse {
+            inner: backend(dir.path()),
+            conflicts: AtomicU32::new(0),
+        };
+        let cipher = get_or_create_cipher(&backend, "p1").await.unwrap();
+        let old = cipher.seal("k", b"old data", s3db::CompressionStrategy::None).unwrap();
+
+        backend.conflicts.store(conflicts, Ordering::SeqCst);
+        change_passphrase(&backend, "p1", "p2").await.unwrap();
+
+        let reopened = open_cipher(&backend, "p2").await.unwrap();
+        assert_eq!(reopened.open("k", &old).unwrap(), b"old data");
+        assert!(open_cipher(&backend, "p1").await.is_err());
     }
 }

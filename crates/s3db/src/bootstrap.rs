@@ -216,16 +216,30 @@ pub async fn open_cipher_with_algorithm(
 /// way off one for a bucket created before they were refused.
 pub async fn change_passphrase(backend: &dyn Backend, current_passphrase: &str, new_passphrase: &str) -> Result<()> {
     ensure_passphrase_not_empty(new_passphrase)?;
-    for _ in 0..MAX_BOOTSTRAP_RETRIES {
+    // One salt for every attempt, so that whichever of them landed is
+    // recognisable by it.
+    let new_salt = random_salt()?;
+    let new_wrapper = Cipher::derive(new_passphrase, &new_salt)?;
+    let new_salt = BASE64.encode(new_salt);
+    // One read more than there are writes: the last write can also be one that
+    // landed and was reported as a conflict.
+    for attempt in 0..=MAX_BOOTSTRAP_RETRIES {
         let (meta, etag) = get_json_plain::<EncryptionMeta>(backend, ENCRYPTION_META_KEY).await?;
         let etag = etag.context("change_passphrase called before this bucket's encryption was bootstrapped")?;
+        if meta.salt == new_salt {
+            // Our own write, reported as a conflict because its response was
+            // lost and the driver's retry found the etag already changed.
+            // The salt alone is readable by anyone, so the tag has to agree.
+            return verify(&new_wrapper, &meta.canonical()?, &meta.mac, ENCRYPTION_META_KEY);
+        }
 
         let data_key = unwrap_data_key(current_passphrase, &meta)?;
-        let new_salt = random_salt()?;
-        let new_wrapper = Cipher::derive(new_passphrase, &new_salt)?;
+        if attempt == MAX_BOOTSTRAP_RETRIES {
+            break;
+        }
         let mut rewrapped = EncryptionMeta {
             kdf_version: KDF_VERSION,
-            salt: BASE64.encode(new_salt),
+            salt: new_salt.clone(),
             wrapped_key: BASE64.encode(new_wrapper.seal(WRAP_AAD, data_key.as_slice(), CompressionStrategy::None)?),
             // Unchanged: the verifier is sealed under the data key, which
             // this doesn't touch.
