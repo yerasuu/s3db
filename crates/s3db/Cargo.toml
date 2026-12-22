@@ -83,6 +83,9 @@ unsafe_code = "forbid"
 all = { level = "warn", priority = -1 }
 
 [dev-dependencies]
+# `tests/s3_driver.rs` skips over the S3 driver's minute-long timeouts by
+# pausing tokio's clock.
+tokio = { version = "1.54.2", features = ["test-util", "net"] }
 # Only the config-file test needs a TOML parser: this crate takes `serde` and
 # lets the application choose its own format.
 toml = "1.2"

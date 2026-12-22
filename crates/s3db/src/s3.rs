@@ -13,6 +13,13 @@
 //! the client cannot detect it: on such an endpoint `delete_cas` is only as
 //! safe as a read followed by [`Backend::delete`]. Check the endpoint before
 //! relying on it (send a `DELETE` with a wrong `If-Match` and expect `412`).
+//!
+//! The SDK retries transient failures on its own, except for the conditional
+//! calls ([`Backend::put_cas`], [`Backend::delete_cas`]), which get a single
+//! attempt and report a lost response as an error, not as a conflict with
+//! their own write. Retrying those is [`crate::resilience::RetryBackend`]'s
+//! job; a caller using this driver without it has to treat such an error as
+//! "may have been applied".
 
 use crate::backend::{Backend, Cas, DeleteOutcome};
 use crate::config::{R2Params, S3Params};
@@ -20,7 +27,7 @@ use crate::config::{R2Params, S3Params};
 use anyhow::bail;
 use anyhow::{Context, Result};
 use aws_sdk_s3::Client;
-use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, retry::RetryConfig};
+use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, retry::RetryConfig, timeout::TimeoutConfig};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::result::SdkError;
@@ -35,6 +42,17 @@ const DEFAULT_REGION: &str = "us-east-1";
 /// Enough to retry transient outages without hanging a push/clone.
 const MAX_RETRY_ATTEMPTS: u32 = 4;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one attempt may go without the response's headers. A connection
+/// that stays up but never answers would otherwise hold its caller, and the
+/// throttle permit it runs under, forever.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Slowest upload that isn't taken for a hung one: the request body is sent
+/// within the same attempt, so its time has to be allowed for on top of
+/// [`RESPONSE_TIMEOUT`]. Low on purpose, since several uploads may be sharing
+/// one slow link. The price is that a hung upload of a large in-memory body
+/// takes as long to give up on: the SDK's stalled-stream protection doesn't
+/// notice it, because such a body is handed to the connection in one piece.
+const MIN_UPLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
 /// `DeleteObjects` caps out at 1000 keys per request — chunking here used to
 /// fall out for free from deleting one `ListObjectsV2` page at a time (a
 /// page is never more than 1000 objects either, see `list_prefix`); now
@@ -111,14 +129,7 @@ impl S3Backend {
             .region(Region::new(region.to_string()))
             .force_path_style(path_style)
             .retry_config(RetryConfig::standard().with_max_attempts(MAX_RETRY_ATTEMPTS))
-            // Connect timeout only: uploading/downloading a big pack can
-            // legitimately take a while, capping the whole request would
-            // cut off valid transfers.
-            .timeout_config(
-                aws_sdk_s3::config::timeout::TimeoutConfig::builder()
-                    .connect_timeout(CONNECT_TIMEOUT)
-                    .build(),
-            );
+            .timeout_config(call_timeouts(0, MAX_RETRY_ATTEMPTS));
 
         if let Some(endpoint) = endpoint_url {
             builder = builder.endpoint_url(endpoint);
@@ -129,6 +140,40 @@ impl S3Backend {
             bucket: bucket.to_string(),
         })
     }
+
+    /// Overrides for a conditional request sending `body_len` bytes: one
+    /// attempt only. When a write lands but its response is lost, an SDK retry
+    /// meets the object that write just stored and gets a 412, which reaches
+    /// the caller as a lost race against itself.
+    /// [`crate::resilience::RetryBackend`] retries too, but re-reads the
+    /// object before believing a conflict, and it can only do that if the
+    /// first failure is reported to it.
+    fn conditional_call(body_len: u64) -> aws_sdk_s3::config::Builder {
+        aws_sdk_s3::Config::builder()
+            .retry_config(RetryConfig::disabled())
+            .timeout_config(call_timeouts(body_len, 1))
+    }
+}
+
+/// Time limits for a call whose request carries `body_len` bytes and that the
+/// SDK may attempt `attempts` times.
+///
+/// None of them covers a downloaded body: the SDK stops counting once a
+/// streamed response's headers are in, and from there stalled-stream
+/// protection (on by default) cuts a transfer that stops moving, however long
+/// one that keeps moving takes.
+///
+/// `read_timeout` is left unset on purpose. It measures the same wait as the
+/// attempt timeout, but the HTTP client keeps a separate connection pool per
+/// distinct value, and this one varies with the size of the body.
+fn call_timeouts(body_len: u64, attempts: u32) -> TimeoutConfig {
+    let attempt = RESPONSE_TIMEOUT + Duration::from_secs(body_len / MIN_UPLOAD_BYTES_PER_SEC);
+    TimeoutConfig::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .operation_attempt_timeout(attempt)
+        // Room for the backoff between attempts as well.
+        .operation_timeout(attempt.saturating_mul(attempts).saturating_add(RESPONSE_TIMEOUT))
+        .build()
 }
 
 #[async_trait::async_trait]
@@ -208,6 +253,7 @@ impl Backend for S3Backend {
     }
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        let body_len = body.len() as u64;
         let req = self
             .client
             .put_object()
@@ -218,6 +264,7 @@ impl Backend for S3Backend {
             Some(etag) => req.if_match(etag),
             None => req.if_none_match("*"),
         };
+        let req = req.customize().config_override(Self::conditional_call(body_len));
         match req.send().await {
             Ok(_) => Ok(Cas::Ok),
             Err(err) if is_precondition_failed(&err) => Ok(Cas::Conflict),
@@ -260,7 +307,9 @@ impl Backend for S3Backend {
             .delete_object()
             .bucket(&self.bucket)
             .key(key)
-            .if_match(expected_etag);
+            .if_match(expected_etag)
+            .customize()
+            .config_override(Self::conditional_call(0));
         match req.send().await {
             Ok(_) => Ok(Cas::Ok),
             Err(err) if is_precondition_failed(&err) || is_not_found(&err) => Ok(Cas::Conflict),
@@ -412,6 +461,10 @@ impl Backend for S3Backend {
             .bucket(&self.bucket)
             .key(key)
             .body(body)
+            .customize()
+            .config_override(
+                aws_sdk_s3::Config::builder().timeout_config(call_timeouts(expected_len, MAX_RETRY_ATTEMPTS)),
+            )
             .send()
             .await
             .with_context(|| format!("uploading {key} to S3"))?;
