@@ -3,7 +3,7 @@
 //! tombstone records, and (opt-in) prunes `.history/` entries past a max
 //! age -- checking [`crate::snapshot::list_leases`] first, so an in-flight
 //! [`crate::snapshot::ReadSnapshot`] never has a version pulled out from
-//! under it. History is pruned for deleted entries too, except the version a
+//! under it. Expired leases are deleted. History is pruned for deleted entries too, except the version a
 //! tombstone still names for [`Collection::restore`].
 //!
 //! [`sweep`] takes one `Collection` at a time; a caller with several runs it
@@ -97,6 +97,8 @@ pub async fn sweep(
             }
         }
     }
+
+    snapshot::prune_expired_leases(backend, cipher).await;
 
     if let Some(max_age) = config.history_max_age {
         let leases = snapshot::list_leases(backend, cipher).await?;

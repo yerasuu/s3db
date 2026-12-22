@@ -161,6 +161,33 @@ impl ReadSnapshot {
     }
 }
 
+fn is_live(lease: &SnapshotLease, now: u64) -> bool {
+    now.saturating_sub(lease.timestamp_ms) <= lease.max_duration_ms
+}
+
+/// Deletes the leases past their own `max_duration_ms`, which nothing else
+/// removes when [`ReadSnapshot::close`] is never called or fails. They
+/// protect nothing by then. Best-effort: leases are shared by the whole
+/// bucket, so one that can't be read (another cipher's, say) is left alone
+/// rather than failing the sweep of an unrelated collection.
+pub(crate) async fn prune_expired_leases(backend: &dyn Backend, cipher: &Cipher) {
+    let now = now_ms();
+    let keys = match list_all_keys(backend, &format!("{SNAPSHOT_PREFIX}/")).await {
+        Ok(keys) => keys,
+        Err(e) => {
+            tracing::warn!(target: "s3db::snapshot", error = %e, "couldn't list snapshot leases");
+            return;
+        }
+    };
+    for key in keys {
+        match get_json::<SnapshotLease>(backend, &key, cipher).await {
+            Ok((lease, Some(_))) if !is_live(&lease, now) => delete_object(backend, &key).await,
+            Ok(_) => {}
+            Err(e) => tracing::warn!(target: "s3db::snapshot", key, error = %e, "couldn't read a snapshot lease"),
+        }
+    }
+}
+
 /// Every currently-registered lease, for [`crate::gc::sweep`] to check
 /// before pruning a `.history/` entry -- a lease past its own
 /// `max_duration_ms` is excluded (its `ReadSnapshot` was only ever entitled
@@ -170,7 +197,7 @@ pub async fn list_leases(backend: &dyn Backend, cipher: &Cipher) -> Result<Vec<S
     let mut leases = Vec::new();
     for key in list_all_keys(backend, &format!("{SNAPSHOT_PREFIX}/")).await? {
         let (lease, etag) = get_json::<SnapshotLease>(backend, &key, cipher).await?;
-        if etag.is_some() && now.saturating_sub(lease.timestamp_ms) <= lease.max_duration_ms {
+        if etag.is_some() && is_live(&lease, now) {
             leases.push(lease);
         }
     }
