@@ -45,9 +45,9 @@
 //! finishing", not "the old writer is definitely gone".
 
 use crate::backend::{Backend, Cas};
-use crate::cipher::Cipher;
-use crate::payload::{delete_object, get_json, put_json};
-use anyhow::{Result, bail};
+use crate::cipher::{Cipher, CompressionStrategy};
+use crate::payload::get_json;
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -82,6 +82,31 @@ impl LeaseRecord {
     pub fn is_expired(&self, now: u64) -> bool {
         now.saturating_sub(self.renewed_at_ms) > self.ttl_ms
     }
+}
+
+/// Stores `record` if the lease is still what `expected_etag` says, returning
+/// the etag it got -- `None` if someone else's record is there instead.
+///
+/// [`Backend::put_cas`] doesn't return the etag, so it takes a second request,
+/// and by then another process may have taken the lease over (its clock only
+/// has to run ahead by the TTL). Adopting that etag would let this holder renew
+/// over the new one, both believing they own the table. Hence the comparison,
+/// of the sealed bytes because their nonce makes every write distinct: two
+/// processes may well be using the same `holder_id`.
+async fn store(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    key: &str,
+    record: &LeaseRecord,
+    expected_etag: Option<&str>,
+) -> Result<Option<String>> {
+    let plain = rmp_serde::to_vec_named(record).with_context(|| format!("serializing {key}"))?;
+    let sealed = cipher.seal(key, &plain, CompressionStrategy::None)?;
+    if backend.put_cas(key, sealed.clone(), expected_etag).await? == Cas::Conflict {
+        return Ok(None);
+    }
+    let (stored, etag) = backend.get(key).await?;
+    Ok(etag.filter(|_| stored == sealed))
 }
 
 /// A held writer lease. Renew it on a timer; stop writing if renewal fails.
@@ -142,15 +167,14 @@ an LSM table supports one writer; open it read-only to read it",
         // CAS against exactly what was read: if another process acquired in
         // between, this loses rather than overwriting a lease that just went
         // live.
-        if put_json(backend, &key, &record, etag.as_deref(), cipher).await? == Cas::Conflict {
+        let Some(new_etag) = store(backend, cipher, &key, &record, etag.as_deref()).await? else {
             bail!("{root}: lost the race to acquire the writer lease, another process got it first");
-        }
-        let (_record, new_etag) = get_json::<LeaseRecord>(backend, &key, cipher).await?;
+        };
         Ok(WriterLease {
             root: root.to_string(),
             holder_id: holder_id.to_string(),
             ttl,
-            etag: new_etag,
+            etag: Some(new_etag),
             renewed_at_ms: now,
         })
     }
@@ -167,16 +191,15 @@ an LSM table supports one writer; open it read-only to read it",
             renewed_at_ms: now,
             ttl_ms: self.ttl.as_millis() as u64,
         };
-        if put_json(backend, &key, &record, self.etag.as_deref(), cipher).await? == Cas::Conflict {
+        let Some(etag) = store(backend, cipher, &key, &record, self.etag.as_deref()).await? else {
             let (current, _etag) = get_json::<LeaseRecord>(backend, &key, cipher).await?;
             bail!(
                 "{}: writer lease lost to {:?} -- stop writing this table",
                 self.root,
                 current.holder_id
             );
-        }
-        let (_record, etag) = get_json::<LeaseRecord>(backend, &key, cipher).await?;
-        self.etag = etag;
+        };
+        self.etag = Some(etag);
         self.renewed_at_ms = now;
         Ok(())
     }
@@ -186,14 +209,14 @@ an LSM table supports one writer; open it read-only to read it",
     /// is for.
     pub async fn release(self, backend: &dyn Backend, cipher: &Cipher) {
         let key = lease_key(&self.root);
-        let (current, _etag) = match get_json::<LeaseRecord>(backend, &key, cipher).await {
-            Ok(pair) => pair,
-            Err(_) => return,
+        let Ok((current, Some(etag))) = get_json::<LeaseRecord>(backend, &key, cipher).await else {
+            return;
         };
         // Never delete a lease that is no longer ours -- that would hand the
-        // table to a third process while the current holder is mid-write.
+        // table to a third process while the current holder is mid-write. The
+        // delete is conditional because it may stop being ours after this read.
         if current.holder_id == self.holder_id {
-            delete_object(backend, &key).await;
+            let _ = backend.delete_cas(&key, &etag).await;
         }
     }
 

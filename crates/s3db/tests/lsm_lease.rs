@@ -1,0 +1,165 @@
+//! A writer lease taken over between two of its holder's requests stays with
+//! whoever took it.
+
+use anyhow::Result;
+use s3db::lsm::WriterLease;
+use s3db::{Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// Gone by the time anyone else looks, as it is for a process whose clock runs
+/// ahead of the holder's.
+const EXPIRED: Duration = Duration::ZERO;
+const TTL: Duration = Duration::from_secs(60);
+
+fn cipher() -> Cipher {
+    Cipher::derive("lsm lease passphrase", &[4u8; 16]).unwrap()
+}
+
+/// Has a process called `taker` take the lease over right after the next write
+/// or read of it.
+#[derive(Debug)]
+struct Overtaken {
+    inner: Arc<dyn Backend>,
+    taker: &'static str,
+    after_next_write: AtomicBool,
+    after_next_read: AtomicBool,
+}
+
+impl Overtaken {
+    #[allow(deprecated)]
+    fn new(dir: &Path, taker: &'static str) -> Self {
+        Overtaken {
+            inner: Arc::new(LocalBackend::new(&LocalParams {
+                bucket: dir.to_string_lossy().into_owned(),
+                engine: LocalEngine::Files,
+            })),
+            taker,
+            after_next_write: AtomicBool::new(false),
+            after_next_read: AtomicBool::new(false),
+        }
+    }
+
+    async fn take_over(&self) {
+        // Past the millisecond the lease was written in, which still counts.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        WriterLease::acquire(self.inner.as_ref(), &cipher(), "t", self.taker, TTL)
+            .await
+            .unwrap();
+    }
+
+    async fn acquire(&self, ttl: Duration) -> Result<WriterLease> {
+        WriterLease::acquire(self, &cipher(), "t", "first", ttl).await
+    }
+
+    async fn holder(&self) -> Option<String> {
+        let current = WriterLease::current(self.inner.as_ref(), &cipher(), "t").await.unwrap();
+        current.map(|record| record.holder_id)
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for Overtaken {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        let answer = self.inner.get(key).await;
+        if self.after_next_read.swap(false, Ordering::SeqCst) {
+            self.take_over().await;
+        }
+        answer
+    }
+
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        let answer = self.inner.put_cas(key, body, expected_etag).await;
+        if self.after_next_write.swap(false, Ordering::SeqCst) {
+            self.take_over().await;
+        }
+        answer
+    }
+
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.inner.delete(key).await
+    }
+
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.inner.delete_many(keys).await
+    }
+
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        self.inner.delete_cas(key, expected_etag).await
+    }
+
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
+        self.inner.put_stream(key, source).await
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
+        self.inner.get_stream(key, dest).await
+    }
+}
+
+/// The second name is a restarted process, or one configured like the first.
+const TAKERS: [&str; 2] = ["second", "first"];
+
+#[tokio::test]
+async fn a_lease_taken_over_while_being_acquired_is_not_acquired() {
+    for taker in TAKERS {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Overtaken::new(dir.path(), taker);
+        backend.after_next_write.store(true, Ordering::SeqCst);
+        assert!(backend.acquire(EXPIRED).await.is_err(), "two holders, taken by {taker}");
+        assert_eq!(backend.holder().await.as_deref(), Some(taker));
+    }
+}
+
+#[tokio::test]
+async fn a_lease_taken_over_while_being_renewed_is_lost_for_good() {
+    for taker in TAKERS {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Overtaken::new(dir.path(), taker);
+        let mut lease = backend.acquire(EXPIRED).await.unwrap();
+        backend.after_next_write.store(true, Ordering::SeqCst);
+        let error = lease.renew(&backend, &cipher()).await.unwrap_err().to_string();
+        assert!(error.contains("lease lost"), "{error}");
+        assert!(lease.renew(&backend, &cipher()).await.is_err(), "renewed over {taker}");
+        assert_eq!(backend.holder().await.as_deref(), Some(taker));
+    }
+}
+
+#[tokio::test]
+async fn releasing_does_not_delete_a_lease_taken_over_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Overtaken::new(dir.path(), "second");
+    let lease = backend.acquire(EXPIRED).await.unwrap();
+    backend.after_next_read.store(true, Ordering::SeqCst);
+    lease.release(&backend, &cipher()).await;
+    assert_eq!(backend.holder().await.as_deref(), Some("second"));
+}
+
+#[tokio::test]
+async fn an_undisputed_lease_is_renewed_and_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Overtaken::new(dir.path(), "nobody");
+    let mut lease = backend.acquire(TTL).await.unwrap();
+    for _ in 0..2 {
+        lease.renew(&backend, &cipher()).await.unwrap();
+    }
+    assert_eq!(backend.holder().await.as_deref(), Some("first"));
+    lease.release(&backend, &cipher()).await;
+    assert_eq!(backend.holder().await, None);
+}
