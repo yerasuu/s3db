@@ -10,6 +10,13 @@
 //! binding `127.0.0.1` is what keeps that off the network; a caller that
 //! binds anywhere else is choosing, deliberately, to expose decrypted data.
 //!
+//! Loopback alone doesn't keep out a web page open in a local browser: its own
+//! domain can be made to resolve to `127.0.0.1` (DNS rebinding) and then read
+//! every entry as same-origin. So [`serve`] answers only requests whose `Host`
+//! is `localhost` or a loopback address. A caller that binds another address
+//! also gets that address accepted, or any IP address for a wildcard bind;
+//! names stay refused, since a name is what rebinding needs.
+//!
 //! Collections are discovered, not registered: [`discover_collections`]
 //! walks every key once and takes the top-level path segment as a
 //! collection name, skipping anything starting with `.` (this crate's own
@@ -27,14 +34,16 @@ use crate::naming::validate_path;
 use anyhow::{Context, Result};
 use axum::Router;
 use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::StatusCode;
+use axum::http::uri::Authority;
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 /// Page size for both collection discovery and entry listing. Not
@@ -67,6 +76,7 @@ struct PageQuery {
 
 enum ApiError {
     BadRequest(String),
+    Forbidden(String),
     NotFound(String),
     Internal(anyhow::Error),
 }
@@ -75,6 +85,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
             ApiError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
+            ApiError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
             ApiError::NotFound(message) => (StatusCode::NOT_FOUND, message),
             // The full chain can carry object keys and backend/endpoint details; this server has no
             // auth, so log it and hand the client nothing to enumerate.
@@ -104,12 +115,44 @@ fn router(state: AppState) -> Router {
 }
 
 pub async fn serve(backend: Arc<dyn Backend>, cipher: Cipher, addr: SocketAddr) -> Result<()> {
-    let app = router(AppState { backend, cipher });
+    // Layered here rather than in `router` because what is acceptable depends
+    // on the address being bound.
+    let app = router(AppState { backend, cipher }).layer(middleware::from_fn(
+        move |request: axum::extract::Request, next: Next| async move {
+            let host = request
+                .headers()
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok());
+            if host.is_some_and(|host| host_is_allowed(host, addr.ip())) {
+                next.run(request).await
+            } else {
+                ApiError::Forbidden("this server is not reachable under that host name".to_string()).into_response()
+            }
+        },
+    ));
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding s3db REST listener to {addr}"))?;
     axum::serve(listener, app).await.context("s3db REST server")
+}
+
+/// Whether `host`, a `Host` header, names this server in a way a DNS record
+/// can't forge. `bound` is the address being listened on.
+fn host_is_allowed(host: &str, bound: IpAddr) -> bool {
+    let Ok(authority) = host.parse::<Authority>() else {
+        return false;
+    };
+    let name = authority.host();
+    let name = name.strip_suffix('.').unwrap_or(name);
+    if name.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    // IPv6 literals keep their brackets in an authority.
+    name.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback() || ip == bound || bound.is_unspecified())
 }
 
 /// The bucket's top-level path segments, minus anything starting with `.`.
@@ -149,7 +192,9 @@ async fn list_entries(
     Query(page): Query<PageQuery>,
 ) -> Result<Json<EntriesBody>, ApiError> {
     validate_path(&name, "collection name").map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let limit = page.limit.unwrap_or(PAGE).min(PAGE);
+    // A page of zero entries has no last name to resume after, and the
+    // listing underneath panics on it.
+    let limit = page.limit.unwrap_or(PAGE).clamp(1, PAGE);
     let collection = Collection::new_owned(name);
     if let Some(after) = page.after.as_deref() {
         collection.key(after).map_err(|e| ApiError::BadRequest(e.to_string()))?;
