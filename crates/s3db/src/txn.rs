@@ -451,7 +451,9 @@ async fn rollback_by_value(backend: &dyn Backend, cipher: &Cipher, record: &TxnR
 /// longer than `max_age` and rolls them back -- the recovery path for a
 /// process that crashed mid-[`run`] and never got to either commit or abort
 /// its own record. Also finishes a stale `Aborting` one, left by a retry that
-/// took over its keys or by a sweep that died halfway. Returns how many this call actually rolled back.
+/// took over its keys or by a sweep that died halfway, and removes the record
+/// (never the data) of a `Committed` one. Returns how many this call actually
+/// rolled back.
 pub async fn recover_stale(backend: &dyn Backend, cipher: &Cipher, max_age: Duration) -> Result<usize> {
     let keys = list_all_keys(backend, &format!("{TXN_PREFIX}/")).await?;
     let cutoff_ms = max_age.as_millis() as u64;
@@ -464,7 +466,13 @@ pub async fn recover_stale(backend: &dyn Backend, cipher: &Cipher, max_age: Dura
             continue;
         }
         match record.status {
-            TxnStatus::Committed => continue,
+            // Every write landed and stays. The record only outlived its own
+            // best-effort delete, and left here every later sweep and every
+            // contended create would read it again.
+            TxnStatus::Committed => {
+                delete_object(backend, &key).await;
+                continue;
+            }
             // Without hashes there is no telling what was written at these
             // keys since the sweep that claimed this record died.
             TxnStatus::Aborting if !record.has_hashes() => continue,

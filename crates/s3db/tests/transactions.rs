@@ -258,6 +258,23 @@ async fn a_slow_attempt_cannot_undo_the_retry_that_replaced_it() {
     assert_eq!(value(&backend, "data/b").await, Some(2));
 }
 
+/// The record's own delete is best-effort, so a committed transaction can
+/// leave it behind. Its data is live: only the record may go.
+#[tokio::test]
+async fn sweeping_a_committed_record_keeps_its_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    backend.inject(Call::Delete, ".conf/txn/", Fault::Fail);
+    assert_eq!(txn::run(&*backend, &cipher(), batch()).await.unwrap(), Cas::Ok);
+    assert_eq!(keys(&backend, ".conf/txn/").await.len(), 1, "the record is still there");
+
+    assert_eq!(sweep(&backend).await, 0, "nothing was rolled back");
+
+    assert!(keys(&backend, ".conf/txn/").await.is_empty());
+    assert_eq!(value(&backend, "data/a").await, Some(1));
+    assert_eq!(value(&backend, "data/b").await, Some(2));
+}
+
 /// A record exactly as 0.6.3 and earlier wrote it: no per-op hash.
 async fn put_old_txn_record(backend: &Faulty) {
     let record = serde_json::json!({
