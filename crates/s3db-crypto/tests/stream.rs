@@ -35,3 +35,64 @@ async fn the_first_chunk_tells_which_key_sealed_a_stream() {
     let not_a_stream = cipher(1).seal("k", b"small", CompressionStrategy::None).unwrap();
     assert!(!cipher(1).opens_stream_start("k", &not_a_stream).await);
 }
+
+/// Every chunk before the bad one was already decrypted and written.
+#[tokio::test]
+async fn a_failed_open_leaves_no_plaintext_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sealed_path, opened_path) = (dir.path().join("sealed"), dir.path().join("opened"));
+    let intact = sealed_stream(dir.path(), &vec![7; TWO_CHUNKS]).await;
+
+    let mut tampered = intact.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    let truncated = intact[..intact.len() - 1].to_vec();
+    let extended = [intact.as_slice(), b"x"].concat();
+    for damaged in [tampered, truncated, extended] {
+        tokio::fs::write(&sealed_path, damaged).await.unwrap();
+        assert!(cipher(1).open_stream("k", &sealed_path, &opened_path).await.is_err());
+        assert!(!opened_path.exists());
+    }
+
+    tokio::fs::write(&sealed_path, intact).await.unwrap();
+    cipher(1).open_stream("k", &sealed_path, &opened_path).await.unwrap();
+    assert_eq!(tokio::fs::read(&opened_path).await.unwrap(), vec![7; TWO_CHUNKS]);
+}
+
+#[tokio::test]
+async fn a_cancelled_open_leaves_no_plaintext_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sealed_path, opened_path) = (dir.path().join("sealed"), dir.path().join("opened"));
+    sealed_stream(dir.path(), &vec![7; 4 * TWO_CHUNKS]).await;
+
+    let cipher = cipher(1);
+    tokio::select! {
+        biased;
+        _ = cipher.open_stream("k", &sealed_path, &opened_path) => panic!("finished before it was cancelled"),
+        _ = async {
+            while std::fs::metadata(&opened_path).map_or(0, |m| m.len()) == 0 {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    assert!(!opened_path.exists());
+}
+
+/// The caller may have handed over a link to the file it wants written.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_open_through_a_symlink_removes_the_file_it_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sealed_path, target, link) = (
+        dir.path().join("sealed"),
+        dir.path().join("target"),
+        dir.path().join("link"),
+    );
+    let mut sealed = sealed_stream(dir.path(), &vec![7; TWO_CHUNKS]).await;
+    *sealed.last_mut().unwrap() ^= 1;
+    tokio::fs::write(&sealed_path, sealed).await.unwrap();
+    tokio::fs::write(&target, b"").await.unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    assert!(cipher(1).open_stream("k", &sealed_path, &link).await.is_err());
+    assert!(!target.exists());
+}

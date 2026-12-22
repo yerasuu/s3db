@@ -387,6 +387,8 @@ impl Cipher {
     }
 
     /// Reverses [`Self::seal_stream`] -- see [`crate::stream::open_stream`].
+    /// Unless it returns `Ok`, `plaintext_path` is deleted rather than left
+    /// holding part of the plaintext.
     pub async fn open_stream(&self, aad: &str, sealed_path: &Path, plaintext_path: &Path) -> Result<()> {
         stream::open_stream(self, aad, sealed_path, plaintext_path).await
     }

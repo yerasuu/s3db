@@ -265,6 +265,30 @@ pub(crate) async fn opens_stream_start(cipher: &Cipher, aad: &str, mut sealed: &
     read_chunk(cipher, aad, &mut sealed, sealer, total_len, 0).await.is_ok()
 }
 
+/// Deletes [`open_stream`]'s output unless the whole stream proved good. A
+/// guard rather than a cleanup on the error path, so that dropping the future
+/// midway counts too.
+struct DiscardUnlessComplete<'a> {
+    path: &'a Path,
+    complete: bool,
+}
+
+impl Drop for DiscardUnlessComplete<'_> {
+    fn drop(&mut self) {
+        if self.complete {
+            return;
+        }
+        // Resolved first so that a symlink loses the file holding the
+        // plaintext, not just the link; and only a regular file, so that a
+        // device or pipe the caller named is never unlinked.
+        if let Ok(target) = std::fs::canonicalize(self.path)
+            && target.is_file()
+        {
+            let _ = std::fs::remove_file(target);
+        }
+    }
+}
+
 /// Reverses [`seal_stream`]. Fails the same ways [`crate::Cipher::open`]
 /// does (wrong key, tampered content), plus explicitly on:
 /// - a missing/wrong [`STREAM_MAGIC`] (not a stream blob at all, or a plain
@@ -278,13 +302,24 @@ pub(crate) async fn opens_stream_start(cipher: &Cipher, aad: &str, mut sealed: &
 /// - trailing bytes after the last expected chunk (an appended/duplicated
 ///   chunk) — checked explicitly once the expected chunk count has been
 ///   read.
+///
+/// `plaintext_path` is overwritten as chunks open, so most failures show up
+/// with some plaintext already there. It is deleted then, and also when the
+/// returned future is dropped before finishing.
 pub(crate) async fn open_stream(cipher: &Cipher, aad: &str, sealed_path: &Path, plaintext_path: &Path) -> Result<()> {
     let mut input = tokio::fs::File::open(sealed_path)
         .await
         .with_context(|| format!("opening {}", sealed_path.display()))?;
-    let mut output = tokio::fs::File::create(plaintext_path)
+    let output = tokio::fs::File::create(plaintext_path)
         .await
         .with_context(|| format!("creating {}", plaintext_path.display()))?;
+    let mut guard = DiscardUnlessComplete {
+        path: plaintext_path,
+        complete: false,
+    };
+    // Rebound so that it is dropped, and the file closed, before the guard
+    // runs: some platforms refuse to delete an open file.
+    let mut output = output;
 
     let (sealer, total_len) = read_header(cipher, &mut input).await?;
     let num_chunks = stream_chunk_count(total_len);
@@ -328,6 +363,7 @@ pub(crate) async fn open_stream(cipher: &Cipher, aad: &str, sealed_path: &Path, 
             plaintext_path.display()
         );
     }
+    guard.complete = true;
     Ok(())
 }
 
