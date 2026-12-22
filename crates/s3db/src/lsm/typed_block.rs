@@ -207,6 +207,15 @@ fn compute_column_stats(kind: ValueKind, column: &ColumnData, row_count: usize) 
     ColumnStats { min, max }
 }
 
+/// The row `bytes` hold, checked against `schema`. [`super::Table::put`] runs
+/// it too: a row [`encode`] can't take would fail every flush from then on.
+pub(crate) fn decode_row(schema: &Schema, key: &[u8], bytes: &[u8]) -> Result<Vec<Value>> {
+    rmp_serde::from_slice(bytes)
+        .map_err(anyhow::Error::from)
+        .and_then(|row: Vec<Value>| schema.validate(&row).map(|()| row))
+        .with_context(|| format!("row at key {key:?} isn't valid for a typed table"))
+}
+
 /// Columnarizes `rows` (each already-sealed-then-opened as plain
 /// `(LsmKey, MemValue)` pairs, same shape the row-oriented format works
 /// with) into one block's plaintext bytes, plus the per-column stats for
@@ -233,9 +242,7 @@ pub(crate) fn encode(schema: &Schema, rows: &[(LsmKey, MemValue)]) -> Result<(Ve
                 }
             }
             MemValue::Put(bytes) => {
-                let row: Vec<Value> = rmp_serde::from_slice(bytes)
-                    .with_context(|| format!("row at key {key:?} isn't valid for a typed table"))?;
-                schema.validate(&row)?;
+                let row = decode_row(schema, key, bytes)?;
                 is_tombstone.push(false);
                 for (column, value) in columns.iter_mut().zip(row) {
                     column.push(Some(value));

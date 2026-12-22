@@ -13,7 +13,7 @@ use super::lease::WriterLease;
 use super::manifest::{self, ManifestEntry};
 use super::memtable::MemValue;
 use super::value::{Schema, Value};
-use super::{LsmKey, Memtable, Wal, query, sstable};
+use super::{LsmKey, Memtable, Wal, query, sstable, typed_block};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use anyhow::{Context, Result};
@@ -345,7 +345,18 @@ impl Table {
     /// Acks once the WAL append is durable on local disk — no request to
     /// `backend` on this path at all, which is the entire reason a WAL
     /// exists here (see the module doc).
+    ///
+    /// On a table with a declared [`TableConfig::schema`], `value` has to be
+    /// an encoded row that matches it; [`Self::put_typed`] does the encoding.
     pub async fn put(&self, key: LsmKey, value: Vec<u8>) -> Result<()> {
+        if let Some(schema) = &self.schema {
+            typed_block::decode_row(schema, &key, &value)?;
+        }
+        self.append_put(key, value).await
+    }
+
+    /// [`Self::put`] once `value` is known to be something a flush can encode.
+    async fn append_put(&self, key: LsmKey, value: Vec<u8>) -> Result<()> {
         self.ensure_writable().await?;
         let mut state = self.state.lock().await;
         let wal = state.wal.as_mut().expect("a writable table always has a WAL");
@@ -385,7 +396,7 @@ impl Table {
             .context("put_typed needs a schema (see TableConfig::with_schema)")?;
         schema.validate(&row)?;
         let bytes = rmp_serde::to_vec_named(&row).context("serializing a typed row never fails")?;
-        self.put(key, bytes).await
+        self.append_put(key, bytes).await
     }
 
     /// [`Self::get`] for a table with a declared [`TableConfig::schema`].
