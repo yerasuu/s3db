@@ -13,7 +13,6 @@ use anyhow::Result;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 /// Bounds [`BatchLoader`]'s fan-out concurrency by a memory budget instead
@@ -72,22 +71,30 @@ impl BatchLoader {
     where
         T: DeserializeOwned + Default + Send + 'static,
     {
-        let semaphore = Arc::new(Semaphore::new(self.budget.max_concurrency()));
-        let mut set = JoinSet::new();
-        for key in keys {
+        // Gathered before the first await so the future never holds the
+        // caller's iterator, which needn't be `Send`.
+        let mut keys = keys.into_iter().collect::<Vec<_>>().into_iter();
+        let fetch = |key: String| {
             let backend = Arc::clone(backend);
             let cipher = Arc::clone(cipher);
-            let semaphore = Arc::clone(&semaphore);
-            set.spawn(async move {
-                let _permit = semaphore.acquire_owned().await.expect("semaphore is never closed");
+            async move {
                 let result = get_json::<T>(backend.as_ref(), &key, &cipher)
                     .await
                     .map(|(value, etag)| etag.is_some().then_some(value));
                 (key, result)
-            });
+            }
+        };
+        // Bounds the tasks themselves, not just the fetches: a task per key
+        // costs memory in proportion to the list, whatever the budget says.
+        let mut set = JoinSet::new();
+        for key in keys.by_ref().take(self.budget.max_concurrency()) {
+            set.spawn(fetch(key));
         }
         let mut out = HashMap::new();
         while let Some(joined) = set.join_next().await {
+            if let Some(key) = keys.next() {
+                set.spawn(fetch(key));
+            }
             // A panicked fetch task is the one case with no key to report
             // against -- everything else (including a real Err from the
             // fetch itself) is captured in the map, not dropped.
