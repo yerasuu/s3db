@@ -7,7 +7,7 @@ fn local(root: &std::path::Path) -> Arc<dyn Backend> {
 
 async fn own_pending(spooled: &SpooledBackend) -> usize {
     match spooled.spool.own.get() {
-        Some((_, db)) => pending_in(Arc::clone(db)).await.unwrap().len(),
+        Some((_, db)) => pending_in(Arc::clone(db)).await.unwrap().pending.len(),
         None => 0,
     }
 }

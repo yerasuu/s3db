@@ -345,3 +345,78 @@ async fn a_conflicting_conditional_delete_keeps_the_queued_write() {
     );
     assert_eq!(store.get("k").await.unwrap().0, b"v2");
 }
+
+/// Leaves one queued write in a spool file under `root` whose owner is gone.
+async fn abandon_a_write(store: &Arc<dyn Backend>, root: &Path, key: &str) {
+    let flaky = Flaky::new(Arc::clone(store), FirstPut::Fail);
+    flaky.down.store(true, Ordering::SeqCst);
+    let dead = SpooledBackend::new(flaky as Arc<dyn Backend>, root);
+    assert!(dead.put_cas(key, b"value".to_vec(), None).await.is_err());
+}
+
+/// One damaged file says nothing about the others: their writes are still
+/// owed, and a sweep that gives up at the damaged one never delivers them.
+#[tokio::test]
+async fn an_unreadable_spool_file_does_not_stop_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spool");
+    let store = local(&dir.path().join("data"));
+    abandon_a_write(&store, &root, "a").await;
+    abandon_a_write(&store, &root, "b").await;
+    let damaged = root.join("damaged.redb");
+    std::fs::write(&damaged, b"not a database").unwrap();
+    age_all(&root);
+
+    let report = SpooledBackend::new(Arc::clone(&store), &root)
+        .recover_pending()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        report,
+        RecoveryReport {
+            resolved: 2,
+            still_pending: 1
+        },
+        "whatever the damaged file holds was not delivered, and the caller has to hear it"
+    );
+    assert_eq!(store.get("a").await.unwrap().0, b"value");
+    assert_eq!(store.get("b").await.unwrap().0, b"value");
+    assert_eq!(spool_files(&root), [damaged], "kept, for whoever can repair it");
+}
+
+#[tokio::test]
+async fn an_undecodable_entry_does_not_stop_the_rest_of_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spool");
+    let store = local(&dir.path().join("data"));
+    abandon_a_write(&store, &root, "a").await;
+    let file = spool_files(&root).remove(0);
+    {
+        let table: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("pending_writes");
+        let db = redb::Database::open(&file).unwrap();
+        let txn = db.begin_write().unwrap();
+        // Op ids are hex, so this one is scanned first.
+        txn.open_table(table)
+            .unwrap()
+            .insert("", b"garbage".as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    age_all(&root);
+
+    let report = SpooledBackend::new(Arc::clone(&store), &root)
+        .recover_pending()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        report,
+        RecoveryReport {
+            resolved: 1,
+            still_pending: 1
+        }
+    );
+    assert_eq!(store.get("a").await.unwrap().0, b"value");
+    assert_eq!(spool_files(&root), [file], "a file with an undelivered entry is kept");
+}

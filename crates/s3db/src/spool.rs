@@ -45,9 +45,9 @@
 //!   key while it runs and drops them only if the delete lands; on a
 //!   `Conflict` or an error they stay queued, since nothing was superseded.
 //!   The conditional delete itself is never spooled: replaying it later could
-//!   match a key recreated under the same etag (the `local` engines restart
-//!   their version counter at 1) and delete a newer value. An `Err` from it
-//!   leaves its outcome to the caller, who re-reads.
+//!   match a key recreated under the same etag (identical bytes, where the
+//!   etag is a content hash) and delete a newer value. An `Err` from it leaves
+//!   its outcome to the caller, who re-reads.
 //!
 //! What it can't rule out: a write whose outcome stayed unknown (the remote
 //! call and the read-back both failed, or the process died or the call was
@@ -75,6 +75,10 @@
 //! holds open any more (a crashed or exited process's), replays it and
 //! deletes it once empty.
 //!
+//! Damage stays contained: a file that can't be opened or an entry that can't
+//! be decoded is logged, left where it is and counted as still pending, and
+//! the sweep goes on. The writes in the other files are owed all the same.
+//!
 //! The spool directory belongs to exactly one backend: recovery replays a
 //! sibling's intents onto *this* instance's `inner`, so two backends sharing
 //! a directory would replay each other's writes onto the wrong store.
@@ -84,9 +88,7 @@ use anyhow::{Context, Result};
 use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-#[cfg(feature = "streaming")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::{Notify, OnceCell};
@@ -308,21 +310,36 @@ async fn clear_intent_in(db: Arc<Database>, op_id: String) -> Result<()> {
     .context("spool clear task panicked")?
 }
 
-async fn pending_in(db: Arc<Database>) -> Result<Vec<(String, PendingWrite)>> {
-    tokio::task::spawn_blocking(move || -> Result<Vec<(String, PendingWrite)>> {
+/// What a scan of one spool file found.
+#[derive(Default)]
+struct Scan {
+    pending: Vec<(String, PendingWrite)>,
+    /// Entries that don't decode: writes nobody can replay, but not a reason
+    /// to give up on the ones next to them.
+    undecodable: usize,
+}
+
+async fn pending_in(db: Arc<Database>) -> Result<Scan> {
+    tokio::task::spawn_blocking(move || -> Result<Scan> {
         let read_txn = db.begin_read().context("beginning spool read transaction")?;
         let table = match read_txn.open_table(TABLE) {
             Ok(table) => table,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Scan::default()),
             Err(e) => return Err(e).context("opening spool table"),
         };
-        let mut out = Vec::new();
+        let mut scan = Scan::default();
         for entry in table.iter().context("scanning spool")? {
             let (op_id, value) = entry.context("reading spool entry")?;
-            let pending: PendingWrite = rmp_serde::from_slice(value.value()).context("deserializing pending write")?;
-            out.push((op_id.value().to_string(), pending));
+            let op_id = op_id.value();
+            match rmp_serde::from_slice(value.value()) {
+                Ok(pending) => scan.pending.push((op_id.to_string(), pending)),
+                Err(e) => {
+                    tracing::warn!(target: "s3db::spool", op_id, error = %e, "skipping an undecodable pending write");
+                    scan.undecodable += 1;
+                }
+            }
         }
-        Ok(out)
+        Ok(scan)
     })
     .await
     .context("spool scan task panicked")?
@@ -366,8 +383,22 @@ pub struct RecoveryReport {
     /// just needed their intent record cleared).
     pub resolved: usize,
     /// Pending writes still unresolved after this sweep — a real error on
-    /// retry, not a conflict. Left in place for the next sweep.
+    /// retry, not a conflict. Left in place for the next sweep. Includes
+    /// entries that can't be decoded, and a spool file that can't be read
+    /// counts as one: it may hold more, or none. Those don't resolve by
+    /// themselves, the log names them.
     pub still_pending: usize,
+}
+
+impl RecoveryReport {
+    /// Turns a failure confined to one spool file into a count, so that the
+    /// sweep reaches the files after it.
+    fn contain(&mut self, path: &Path, outcome: Result<()>) {
+        if let Err(e) = outcome {
+            tracing::warn!(target: "s3db::spool", path = %path.display(), error = %format!("{e:#}"), "couldn't recover a spool file");
+            self.still_pending += 1;
+        }
+    }
 }
 
 /// [`Backend::put_cas`], wrapped with a durable local write-intent record —
@@ -402,27 +433,37 @@ impl SpooledBackend {
     /// automatically. Safe to run concurrently with writes and with itself.
     pub async fn recover_pending(&self) -> Result<RecoveryReport> {
         let mut report = RecoveryReport::default();
-        if let Some((_, db)) = self.spool.own.get() {
-            self.replay(Arc::clone(db), &mut report).await?;
+        if let Some((path, db)) = self.spool.own.get() {
+            let replayed = self.replay(Arc::clone(db), &mut report).await;
+            report.contain(path, replayed.map(drop));
         }
         for path in self.spool.orphan_candidates().await? {
-            let Some(db) = open_if_unlocked(path.clone()).await? else {
-                continue;
-            };
-            if self.replay(Arc::clone(&db), &mut report).await? == 0 {
-                drop(db);
-                tokio::fs::remove_file(&path)
-                    .await
-                    .with_context(|| format!("removing drained spool {}", path.display()))?;
-            }
+            let adopted = self.adopt(&path, &mut report).await;
+            report.contain(&path, adopted);
         }
         Ok(report)
     }
 
+    /// Replays the spool file at `path` and deletes it once empty, unless
+    /// somebody still holds it open.
+    async fn adopt(&self, path: &Path, report: &mut RecoveryReport) -> Result<()> {
+        let Some(db) = open_if_unlocked(path.to_path_buf()).await? else {
+            return Ok(());
+        };
+        if self.replay(Arc::clone(&db), report).await? == 0 {
+            drop(db);
+            tokio::fs::remove_file(path)
+                .await
+                .with_context(|| format!("removing drained spool {}", path.display()))?;
+        }
+        Ok(())
+    }
+
     /// Replays one spool file's entries; returns how many are still pending.
     async fn replay(&self, db: Arc<Database>, report: &mut RecoveryReport) -> Result<usize> {
-        let mut still_pending = 0;
-        for (op_id, _) in pending_in(Arc::clone(&db)).await? {
+        let scan = pending_in(Arc::clone(&db)).await?;
+        let mut still_pending = scan.undecodable;
+        for (op_id, _) in scan.pending {
             // Held by a `put_cas` still in flight, or by another sweep or a
             // delete: theirs to finish.
             let Some(_claim) = self.spool.claim(&op_id) else {
@@ -489,7 +530,7 @@ impl SpooledBackend {
         let Some((_, db)) = self.spool.own.get() else {
             return Ok(());
         };
-        for (op_id, pending) in pending_in(Arc::clone(db)).await? {
+        for (op_id, pending) in pending_in(Arc::clone(db)).await?.pending {
             if !doomed(&pending.key) {
                 continue;
             }
@@ -572,7 +613,7 @@ impl Backend for SpooledBackend {
             return self.inner.delete_cas(key, expected_etag).await;
         };
         let mut held = Vec::new();
-        for (op_id, pending) in pending_in(Arc::clone(db)).await? {
+        for (op_id, pending) in pending_in(Arc::clone(db)).await?.pending {
             if pending.key == key {
                 held.push(self.spool.claim_waiting(&op_id).await);
             }
