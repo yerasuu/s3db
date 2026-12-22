@@ -22,7 +22,9 @@
 //!
 //! - **Changing the passphrase** leaves the data key alone, so nothing in
 //!   the bucket needs re-encrypting. That's
-//!   [`crate::bootstrap::change_passphrase`], and it's cheap.
+//!   [`crate::bootstrap::change_passphrase`], and it's cheap. It exists for
+//!   single-key buckets only: a keyring bucket has no equivalent, and
+//!   `change_passphrase` refuses one.
 //! - **Rotating the key** ([`rotate`]) mints a whole new generation with a
 //!   new data key, so anything sealed under the old one genuinely stops
 //!   being readable with the new key. That's what a suspected key
@@ -32,10 +34,9 @@
 //!
 //! What this module deliberately does NOT solve: surviving a process
 //! restart during a rotation's grace window still requires the caller to
-//! keep supplying every retired generation's own original passphrase --
-//! wrapping makes a *passphrase* change cheap, but each generation's
-//! wrapping key is still derived from its own passphrase, so unwrapping a
-//! retired generation needs the passphrase it was wrapped under.
+//! keep supplying every retired generation's own original passphrase. Each
+//! generation's wrapping key is derived from its own passphrase, so
+//! unwrapping a retired generation needs the passphrase it was wrapped under.
 //! `retired_passphrases` below is an explicit, honest `key_id -> passphrase`
 //! map the caller manages (alongside its own `passphrase` config field), not
 //! persisted anywhere in the bucket. Once a caller's own GC confirms zero
@@ -107,8 +108,7 @@ pub struct KeyMaterial {
     pub salt: String,
     /// Base64 data key, sealed under the passphrase-derived wrapping key.
     /// The passphrase never seals user data itself, only this -- see
-    /// [`crate::bootstrap`]'s module doc for why that indirection is what
-    /// makes a passphrase change cheap.
+    /// [`crate::bootstrap`]'s module doc for what that indirection is for.
     #[serde(default)]
     pub wrapped_key: String,
     /// Base64 `Cipher::seal`ed verifier under this key's *data* key -- lets
@@ -120,10 +120,9 @@ pub struct KeyMaterial {
 
 /// Durable multi-key record at `.conf/encryption.json` -- unencrypted (a
 /// salt isn't secret) and plain JSON on purpose, same as
-/// [`crate::bootstrap`]'s single-key `EncryptionMeta` this replaces (this is
-/// a breaking format change with no migration: pre-alpha, encryption has
-/// always been mandatory and this file has never held anything but a
-/// derivation salt, nothing depends on its old single-key shape surviving).
+/// [`crate::bootstrap`]'s single-key `EncryptionMeta`, which lives at the
+/// same key. A bucket holds one shape or the other, and nothing converts
+/// between them.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct EncryptionConfig {
     pub active_key_id: String,
@@ -147,6 +146,25 @@ impl EncryptionConfig {
         };
         serde_json::to_vec(&unsigned).context("serializing the encryption config for authentication")
     }
+}
+
+/// The stored config, refusing [`crate::bootstrap`]'s by name: it lives at
+/// this same key, and parsed as an [`EncryptionConfig`] it only says that a
+/// field is missing, as if the file were damaged.
+async fn read_config(backend: &dyn Backend) -> Result<(EncryptionConfig, Option<String>)> {
+    let (stored, etag) = get_json_plain::<serde_json::Value>(backend, ENCRYPTION_CONFIG_KEY).await?;
+    if etag.is_none() {
+        return Ok((EncryptionConfig::default(), None));
+    }
+    if stored.get("keys").is_none() && stored.get("salt").is_some() {
+        bail!(
+            "{ENCRYPTION_CONFIG_KEY} belongs to a single-key bucket, set up without key rotation: open it with \
+             bootstrap::get_or_create_cipher or bootstrap::open_cipher instead of the keyring functions in \
+             key_rotation"
+        );
+    }
+    let config = serde_json::from_value(stored).with_context(|| format!("{ENCRYPTION_CONFIG_KEY} is invalid"))?;
+    Ok((config, etag))
 }
 
 /// Every key this process currently has derived, active or retired.
@@ -385,7 +403,7 @@ pub async fn get_or_create_keyring_with_policy(
     policy: BootstrapPolicy,
 ) -> Result<KeyRing> {
     for _ in 0..MAX_BOOTSTRAP_RETRIES {
-        let (config, etag) = get_json_plain::<EncryptionConfig>(backend, ENCRYPTION_CONFIG_KEY).await?;
+        let (config, etag) = read_config(backend).await?;
 
         if etag.is_none() {
             // See `ensure_safe_to_initialize`: a missing config over a
@@ -466,7 +484,7 @@ pub async fn rotate(backend: &dyn Backend, ring: &mut KeyRing, new_passphrase: &
     // One read more than there are writes: the last write can also be one that
     // landed and was reported as a conflict.
     for attempt in 0..=MAX_BOOTSTRAP_RETRIES {
-        let (mut config, etag) = get_json_plain::<EncryptionConfig>(backend, ENCRYPTION_CONFIG_KEY).await?;
+        let (mut config, etag) = read_config(backend).await?;
         let etag = etag.context("rotate called before this bucket's encryption was ever bootstrapped")?;
         if config.active_key_id == material.key_id {
             // Our own write, reported as a conflict because its response was
@@ -618,7 +636,7 @@ async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec<u8>> {
 /// the stored config doesn't authenticate.
 pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> Result<()> {
     for _ in 0..MAX_BOOTSTRAP_RETRIES {
-        let (mut config, etag) = get_json_plain::<EncryptionConfig>(backend, ENCRYPTION_CONFIG_KEY).await?;
+        let (mut config, etag) = read_config(backend).await?;
         let Some(etag) = etag else { return Ok(()) };
         ring.ensure_current(&config)?;
         if key_id == config.active_key_id {

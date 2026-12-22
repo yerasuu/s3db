@@ -40,6 +40,24 @@ async fn a_keyring_bucket_is_named_as_one() {
     assert_eq!(backend.get(CONFIG_KEY).await.unwrap(), before);
 }
 
+/// It used to be reported as `missing field active_key_id`, which reads as a
+/// damaged config.
+#[tokio::test]
+async fn a_single_key_bucket_is_named_as_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = backend(dir.path());
+    get_or_create_cipher(&backend, "pw").await.unwrap();
+    let before = backend.get(CONFIG_KEY).await.unwrap();
+
+    let err = get_or_create_keyring(&backend, "pw", &HashMap::new())
+        .await
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("get_or_create_cipher"), "{msg}");
+    assert!(!msg.contains("missing field"), "{msg}");
+    assert_eq!(backend.get(CONFIG_KEY).await.unwrap(), before);
+}
+
 /// Counts the entries its listings return, and refuses to list everything.
 #[derive(Debug)]
 struct BoundedListing {

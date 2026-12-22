@@ -228,6 +228,8 @@ pub async fn open_cipher_with_algorithm(
 /// everything that should stop being readable under the old one), see
 /// [`crate::key_rotation`].
 ///
+/// Single-key buckets only: one set up through `key_rotation` is refused.
+///
 /// Fails without writing anything if `current_passphrase` is wrong, if the
 /// stored config doesn't authenticate against it, or if `new_passphrase` is
 /// empty. An empty `current_passphrase` is accepted, because it is the only
