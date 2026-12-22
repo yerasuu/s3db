@@ -19,7 +19,7 @@ type CachedGet = (Vec<u8>, Option<String>);
 /// Wraps an inner [`Backend`], remembering the result of each `get` so a
 /// second read of the same key within the same `RequestCache`'s lifetime
 /// doesn't hit the inner backend again. Any write-shaped call
-/// (`put_cas`/`delete`/`delete_many`) invalidates the keys it touches rather
+/// (`put_cas`/`put_stream`/`delete`/`delete_many`) invalidates the keys it touches rather
 /// than trying to patch the cached value in place — guessing the post-write
 /// etag isn't worth the risk of getting it wrong, a forced re-fetch is cheap
 /// and always correct.
@@ -128,7 +128,10 @@ impl Backend for RequestCache {
 
     #[cfg(feature = "streaming")]
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
-        self.inner.put_stream(key, source).await
+        let result = self.inner.put_stream(key, source).await;
+        // Also on error: a failed upload may still have landed.
+        self.reads.lock().unwrap().remove(key);
+        result
     }
 
     #[cfg(feature = "streaming")]
