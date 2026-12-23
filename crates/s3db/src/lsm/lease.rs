@@ -69,6 +69,7 @@ pub struct LeaseRecord {
     /// ever compared for equality and shown in errors, so its shape is the
     /// caller's business.
     pub holder_id: String,
+    /// When the holder took the lease. Renewing it doesn't change this.
     pub acquired_at_ms: u64,
     pub renewed_at_ms: u64,
     pub ttl_ms: u64,
@@ -111,6 +112,8 @@ pub struct WriterLease {
     root: String,
     holder_id: String,
     ttl: Duration,
+    /// Kept to write it again on every renewal, which replaces the whole record.
+    acquired_at_ms: u64,
     /// The etag of the record as this holder last wrote it. Every renewal CASes
     /// against it, so a holder whose lease was taken over discovers it on the
     /// next renewal instead of writing on regardless.
@@ -175,6 +178,7 @@ an LSM table supports one writer; open it read-only to read it",
             root: root.to_string(),
             holder_id: holder_id.to_string(),
             ttl,
+            acquired_at_ms: now,
             etag: Some(new_etag),
             unconfirmed: None,
             renewed_at_ms: now,
@@ -193,7 +197,7 @@ an LSM table supports one writer; open it read-only to read it",
         let now = now_ms();
         let record = LeaseRecord {
             holder_id: self.holder_id.clone(),
-            acquired_at_ms: now,
+            acquired_at_ms: self.acquired_at_ms,
             renewed_at_ms: now,
             ttl_ms: self.ttl.as_millis() as u64,
         };
@@ -272,6 +276,11 @@ an LSM table supports one writer; open it read-only to read it",
     /// the entire reason the WAL is local.
     pub fn looks_valid(&self) -> bool {
         now_ms().saturating_sub(self.renewed_at_ms) <= self.ttl.as_millis() as u64
+    }
+
+    /// The table it was acquired for.
+    pub(super) fn root(&self) -> &str {
+        &self.root
     }
 
     pub fn holder_id(&self) -> &str {

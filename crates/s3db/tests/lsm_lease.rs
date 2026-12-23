@@ -3,7 +3,9 @@
 
 use anyhow::{Result, bail};
 use s3db::lsm::WriterLease;
-use s3db::{Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, RequestCache};
+use s3db::{
+    Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, RequestCache, Table, TableConfig,
+};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -283,4 +285,41 @@ async fn a_backend_without_a_conditional_delete_releases_the_lease_too() {
         Some("second"),
         "released someone else's"
     );
+}
+
+/// It would leave the table unguarded while looking guarded.
+#[tokio::test]
+async fn a_lease_for_another_table_is_refused_when_opening() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(Overtaken::new(dir.path(), "nobody"));
+    let wal = dir.path().join("t.wal");
+    let config = |root: &str| TableConfig::new(backend.clone(), cipher(), root, wal.clone());
+
+    let lease = backend.acquire(TTL).await.unwrap();
+    let opened = Table::open(config("other").with_writer_lease(lease.clone())).await;
+    let error = opened.err().expect("opened with a lease for another table").to_string();
+    assert!(error.contains("another table"), "{error}");
+    assert!(!wal.exists());
+
+    let table = Table::open(config("t").with_writer_lease(lease)).await.unwrap();
+    table.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
+}
+
+#[tokio::test]
+async fn renewing_a_lease_keeps_the_time_it_was_acquired_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Overtaken::new(dir.path(), "nobody");
+    let stored = async || {
+        let current = WriterLease::current(&backend, &cipher(), "t").await.unwrap();
+        current.unwrap()
+    };
+    let mut lease = backend.acquire(TTL).await.unwrap();
+    let acquired = stored().await;
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        lease.renew(&backend, &cipher()).await.unwrap();
+    }
+    let renewed = stored().await;
+    assert_eq!(renewed.acquired_at_ms, acquired.acquired_at_ms);
+    assert!(renewed.renewed_at_ms > acquired.renewed_at_ms);
 }

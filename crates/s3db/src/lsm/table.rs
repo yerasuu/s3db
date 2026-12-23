@@ -17,6 +17,7 @@ use super::wal::WalLock;
 use super::{LsmKey, Memtable, Wal, query, sstable, typed_block};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
+use crate::naming::validate_table_root;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -49,7 +50,9 @@ pub struct TableConfig {
     pub cipher: Cipher,
     /// This table's own key prefix in the bucket — every SSTable this table
     /// flushes lives under `{root}/sst/...`, so two tables never collide
-    /// even sharing one bucket.
+    /// even sharing one bucket. [`Table::open`] refuses one that is empty or has
+    /// an empty, `.` or `..` component; [`Table::open_read_only`] takes any, for
+    /// what an older version stored under such a root.
     pub root: String,
     /// Local file this table's WAL lives at. Caller-chosen, no derived
     /// default (see `crate::config`'s "explicit config, no inference"
@@ -223,7 +226,9 @@ impl Table {
     /// replaying, so that gets recovered too, not just plain writes.
     ///
     /// Fails if another handle, in this process or another, has the same
-    /// [`TableConfig::wal_path`] open; dropping that one is what frees it.
+    /// [`TableConfig::wal_path`] open; dropping that one is what frees it. Also
+    /// fails, before touching the log, if [`TableConfig::root`] is invalid or
+    /// [`TableConfig::lease`] was acquired for another root.
     pub async fn open(config: TableConfig) -> Result<Self> {
         // Here and not at the first flush, which would fail with rows already
         // acknowledged.
@@ -232,6 +237,16 @@ impl Table {
             "{}: rows_per_block is 0, so this table could never flush",
             config.root
         );
+        validate_table_root(&config.root)?;
+        // It would look guarded while nothing kept a second writer off this root.
+        if let Some(lease) = &config.lease {
+            anyhow::ensure!(
+                lease.root() == config.root,
+                "{}: the writer lease given was acquired for another table, {:?}",
+                config.root,
+                lease.root()
+            );
+        }
         // Every WAL frame is sealed under this table's own key — see
         // `super::wal`'s module doc for why the log can't sit in the clear.
         let aad = super::wal::wal_aad(&config.root);

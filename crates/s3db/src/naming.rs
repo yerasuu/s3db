@@ -119,6 +119,19 @@ pub(crate) fn validate_path(raw: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// Rejects an LSM table root that some driver could never store an object
+/// under. Looser than [`validate_path`]: a table already kept under a root like
+/// `.tables/rows` works on every driver, and has to go on taking writes.
+pub(crate) fn validate_table_root(root: &str) -> Result<()> {
+    if let Some(bad) = root.split('/').find(|component| matches!(*component, "" | "." | "..")) {
+        bail!(
+            "invalid table root {root:?}: it has a {bad:?} path component, and not every backend can store objects \
+             under that"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/naming.rs"]
 mod tests;

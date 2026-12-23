@@ -90,6 +90,11 @@ Changes since v0.6.3.
 - LSM tables refuse a `put` or `put_typed` whose key is longer than 4 KiB
   (`SecondaryLsmIndex::put`: both keys together). Longer keys already stored can
   still be read, scanned and deleted, but not overwritten.
+- `Table::open` refuses a `TableConfig::root` that is empty or has an empty, `.`
+  or `..` component (`t/`, `a//b`, `../t`), and a `WriterLease` acquired for
+  another root. On some backends such a table took rows and could never flush
+  them. `Table::open_read_only` still reads one already stored. Before upgrading,
+  flush such a table: rows left in its log can't be recovered by opening it.
 - `Blob::delete` takes the cipher: `delete(backend, cipher, name)`. It deletes only
   the parts the manifest names. Those of an interrupted write under that name,
   or left by a delete that was itself interrupted, now wait for
@@ -218,6 +223,8 @@ Changes since v0.6.3.
 - Cached read-only tables keep working after a compaction.
 - Writer lease: an interrupted renewal no longer loses it, and a holder can't
   adopt a lease taken over from it.
+- `LeaseRecord::acquired_at_ms` keeps the time the lease was acquired; renewals
+  used to reset it.
 
 ### Encryption
 

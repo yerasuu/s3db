@@ -855,3 +855,66 @@ async fn a_large_row_after_damage_is_not_taken_for_part_of_a_torn_tail() {
         assert_eq!(std::fs::read(wal_path(dir.path())).unwrap(), raw, "last: {last}");
     }
 }
+
+/// Its rows would be acknowledged and then never leave the log.
+#[tokio::test]
+async fn a_root_no_flush_can_store_under_is_refused_before_it_takes_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |root: &str| TableConfig::new(bucket(dir.path()), cipher(), root, wal_path(dir.path()));
+    for root in [
+        "",
+        "/",
+        "/abs",
+        "t/",
+        "a//b",
+        ".",
+        "a/./b",
+        "..",
+        "../esc",
+        "a/../../esc",
+    ] {
+        let error = Table::open(at(root)).await.err();
+        let error = error.unwrap_or_else(|| panic!("opened at {root:?}")).to_string();
+        assert!(error.contains("table root"), "{root:?}: {error}");
+        assert!(!wal_path(dir.path()).exists(), "{root:?}");
+    }
+    for root in ["t", "a/b", ".tables/t", "a..b"] {
+        let table = Table::open(at(root)).await.unwrap();
+        table.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
+        table.flush().await.unwrap().unwrap();
+        drop(table);
+        std::fs::remove_file(wal_path(dir.path())).unwrap();
+    }
+}
+
+/// `redb` keys are plain strings, so an older version could fill such a table.
+#[tokio::test]
+async fn rows_stored_under_a_root_no_longer_accepted_can_still_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend: Arc<dyn Backend> = Arc::new(LocalBackend::new(&LocalParams {
+        bucket: dir.path().join("bucket").to_string_lossy().into_owned(),
+        engine: LocalEngine::Redb,
+    }));
+    let key = "a//b/sst/1700000000000-0123456789abcdef.sst".to_string();
+    let rows = [(b"k".to_vec(), MemValue::Put(b"v".to_vec()))];
+    let (object, meta) = sstable::build(&cipher(), &key, None, &rows.into(), 500).unwrap();
+    backend.put_cas(&key, object, None).await.unwrap();
+    let sstables = vec![ManifestEntry {
+        key,
+        min_key: meta.min_key,
+        max_key: meta.max_key,
+        byte_len: meta.byte_len,
+        footer_len: meta.footer_len,
+        level: 0,
+        flushed_at_ms: 1_700_000_000_000,
+    }];
+    // Whatever other fields a manifest gets later, as an older version wrote it.
+    let manifest = std::collections::BTreeMap::from([("sstables", sstables)]);
+    put_json(backend.as_ref(), "a//b/MANIFEST.json", &manifest, None, &cipher())
+        .await
+        .unwrap();
+
+    let config = TableConfig::new(backend, cipher(), "a//b", wal_path(dir.path()));
+    let table = Table::open_read_only(config).await.unwrap();
+    assert_eq!(table.get(b"k").await.unwrap(), Some(b"v".to_vec()));
+}
