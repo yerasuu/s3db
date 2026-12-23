@@ -1,29 +1,58 @@
 # s3db
 
-Typed, encrypted, CAS-consistent database over object storage — S3, R2, or a plain local directory. No daemon, no coordination service, no extra port: a `Backend`, a passphrase, and typed values in and out is the whole surface.
+[![CI](https://github.com/yerasuu/s3db/actions/workflows/ci.yml/badge.svg)](https://github.com/yerasuu/s3db/actions/workflows/ci.yml)
+[![License: AGPL v3+](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue)](LICENSE)
+
+A typed, encrypted database that lives in object storage (Amazon S3, Cloudflare R2) or in a local directory,
+with compare-and-swap consistency. It is a Rust library: there is no daemon, no coordination service and no extra
+port. You bring a bucket and a passphrase, and read and write your own types.
+
+## Features
+
+- **Typed collections** with optimistic concurrency, history, soft delete and restore.
+- **Encryption at rest** by default: XChaCha20-Poly1305 or AES-256-GCM, keys derived with Argon2id, optional zstd.
+- **Unique and non-unique indexes**, including sharded ones that rebalance online.
+- **Transactions** across several objects, on stores that have none.
+- **LSM tables** for row-shaped data: write-ahead log, SSTables, compaction and typed columns.
+- **Operations**: migrations, garbage collection, expiry, backup and restore, key rotation.
+- **Resilience stack**: retries, circuit breaker, throttling, caching and a local write-intent spool.
+
+## Status
+
+Pre-1.0. A minor release may break the API or the stored format; read [the changelog](CHANGELOG.md) before
+upgrading. The S3 and R2 drivers are tested against simulated behaviour, **not against the real services**: try
+your own setup before trusting it with data.
 
 ## Crates
 
 | Crate | What it is |
 |---|---|
-| [`s3db`](crates/s3db) | The engine (plus the `s3db-inspect` and `s3db-local-migrate` binaries): `Backend` drivers, `Collection`/`Singleton`/`Blob`, `SecondaryIndex`, transactions, the `lsm` table engine, GC, backup, caching |
-| [`s3db-crypto`](crates/s3db-crypto) | The AEAD primitive behind encryption-at-rest (XChaCha20Poly1305 or AES-256-GCM + Argon2id + optional zstd), usable standalone |
-| [`s3db-macros`](crates/s3db-macros) | `#[derive(Entity)]` — generates the `Collection`/`SecondaryIndex` boilerplate for a struct |
+| [`s3db`](crates/s3db) | The database, with the `s3db-inspect` and `s3db-local-migrate` tools |
+| [`s3db-crypto`](crates/s3db-crypto) | The encryption primitive, usable on its own |
+| [`s3db-macros`](crates/s3db-macros) | `#[derive(Entity)]`, which writes the collection and index code for a struct |
 
-Start with [`crates/s3db/README.md`](crates/s3db/README.md) for the API, or the design records below for the reasoning behind it.
+Requires Rust 1.97 or newer.
 
-## Design docs
+```sh
+cargo add s3db
+```
 
-Written in Spanish, before or while the code was. The crate README and module docs are authoritative where they differ.
+The [`s3db` README](crates/s3db/README.md) has a quickstart and a tour of the API.
 
-- [`docs/s3db.md`](docs/s3db.md) — historical: faults found in an earlier design and the fixes proposed for them, with a per-section status table (not all were implemented).
-- [`docs/s3db-fulldb-roadmap.md`](docs/s3db-fulldb-roadmap.md) — the LSM engine over object storage. **Implemented**, phases 1-8: `lsm::Wal`, `Memtable`, `sstable` flush, CAS-controlled `manifest`, `compactor`, typed columnar blocks with per-column stats, `Table::scan`, `SecondaryLsmIndex`, `TableLocation`/`BackendRegistry` multi-backend routing, and `query::Predicate` block pruning. One structural limit to know before reaching for it: a `Table`'s WAL and memtable are local to the process, so a table has a single writer and other processes see only what has been flushed.
-- [`docs/s3db-local-mode.md`](docs/s3db-local-mode.md) — `redb`-backed local mode with real ACID transactions. Implemented: `engine = "redb"`, `s3db-local-migrate`, `AtomicBackend`, `RangeBackend`, `atomic::put_with_index`.
+## Security
 
-## Status
+Read [what encryption does not protect](crates/s3db/README.md#what-encryption-does-not-protect) before choosing
+s3db for sensitive data. To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
-Prealpha. The on-disk and on-bucket formats are not stable yet, and there is no migration tooling between versions.
+## Design notes
+
+Longer records of why things are built this way, written in Spanish before or during implementation. Where they
+differ from the code, the module documentation is right.
+
+- [`docs/s3db.md`](docs/s3db.md): faults of an earlier design and the fixes proposed (historical).
+- [`docs/s3db-fulldb-roadmap.md`](docs/s3db-fulldb-roadmap.md): the LSM engine over object storage.
+- [`docs/s3db-local-mode.md`](docs/s3db-local-mode.md): the local mode backed by `redb`.
 
 ## License
 
-AGPL-3.0-or-later. See [LICENSE](LICENSE).
+[AGPL-3.0-or-later](LICENSE).

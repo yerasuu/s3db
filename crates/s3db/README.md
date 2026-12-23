@@ -2,7 +2,15 @@
 
 Typed, encrypted, CAS-consistent database over S3-compatible object storage (S3, R2, or a plain local directory). A `Backend`, a passphrase, and typed values in and out is the whole surface — no daemon, no coordination service.
 
-Full reasoning and trade-offs for everything below live in the module docs (`cargo doc --open`). This is the map, not the territory.
+The module documentation (`cargo doc --open`) has the reasoning and trade-offs; this page is the map.
+
+It is pre-1.0: a minor release may break the API or the stored format. The S3 and R2 drivers have not been tested
+against the real services.
+
+```sh
+cargo add s3db anyhow toml
+cargo add serde --features derive
+```
 
 ## Quickstart
 
@@ -32,7 +40,8 @@ async fn set_email(config_text: &str, passphrase: &str, email: &str) -> anyhow::
 }
 ```
 
-`config_text` is TOML such as the example under [Backends](#backends); this snippet also needs `anyhow`, `serde` and `toml` as dependencies of your crate.
+`config_text` is TOML such as the example under [Backends](#backends). This snippet reads only the backend and uses
+the default encryption.
 
 ## Backends
 
@@ -44,11 +53,25 @@ async fn set_email(config_text: &str, passphrase: &str, email: &str) -> anyhow::
 
 With `engine = "redb"` one backend instance owns the database file: it takes the lock on its first operation and keeps it until dropped. Any other opener fails while it does, whether a second process, `s3db-inspect` against a live directory or a second backend built in the same process. Share one `Arc<dyn Backend>` instead.
 
-Every tuning type — `ResilienceConfig`, `CacheConfig`, `GcConfig`, `ExpiryConfig`, `LsmMaintenanceConfig`, `MemoryBudget`, `EncryptionMode` — loads from the same config file, `#[serde(default)]` so it only spells out what it changes:
+The tuning types (`ResilienceConfig`, `CacheConfig`, `GcConfig`, `ExpiryConfig`, `LsmMaintenanceConfig`,
+`MemoryBudget`, `EncryptionMode`) are all `Deserialize`, so one file can carry them. `BackendConfig` only reads the
+backend keys and ignores the rest: flatten it into your own struct and pass each section where it belongs.
+
+```rust
+#[derive(serde::Deserialize)]
+struct AppConfig {
+    #[serde(flatten)]
+    backend: s3db::BackendConfig,
+    #[serde(default)]
+    resilience: s3db::ResilienceConfig,
+    encryption: s3db::EncryptionMode, // use `bootstrap::get_or_create_cipher_for`
+}
+```
 
 ```toml
 driver = "s3"
 bucket = "novels"
+region = "eu-west-1"
 access_key_id = "..."
 secret_access_key = "..."
 
@@ -56,7 +79,7 @@ secret_access_key = "..."
 mode = "enabled"
 
 [resilience]
-local_dir = "./local"   # SpooledBackend's write-intent journal
+local_dir = "./local"   # the write-intent journal
 max_concurrent_get = 128
 ```
 
@@ -64,12 +87,26 @@ max_concurrent_get = 128
 
 ## Encryption
 
-On by default, XChaCha20Poly1305 (or AES-256-GCM) with an Argon2id-derived key, one salt per bucket. `EncryptionMode::Disabled` needs an explicit opt-out and gives up tamper-evidence along with confidentiality — see `bootstrap`/`cipher`'s module docs for the AEAD framing and how it survives an algorithm change without re-sealing everything.
+On by default: XChaCha20-Poly1305 (or AES-256-GCM) with an Argon2id-derived key, one salt per bucket.
+`EncryptionMode::Disabled` is an explicit opt-out and gives up tamper detection along with confidentiality. The
+`bootstrap` and `cipher` module docs describe the framing, and how the algorithm can change without re-sealing
+everything.
+
+### What encryption does not protect
+
+Values are encrypted and authenticated. The storage provider, or anyone who can access the bucket, still:
+
+- **sees** object names, index values (with raw or Base64 segments an e-mail index shows the addresses), sizes,
+  timestamps and expiry deadlines;
+- can **delete** objects, hide them from listings, or put back an **older version** of one, without being detected.
+
+Changing the passphrase does not revoke a leaked one: an old copy of `.conf/encryption.json` still unwraps the
+same data key. Use one passphrase per bucket.
 
 ## Resilience stack (opt-in)
 
 ```rust
-let backend = s3db::resilience::build_resilient_backend(raw_backend, config, metrics);
+let backend = s3db::resilience::build_resilient_backend(raw_backend, config, metrics).backend;
 ```
 
 `MeteredBackend -> SpooledBackend -> CachedBackend -> RetryBackend -> ThrottledBackend -> driver`. Spooling (durable local write-intent) is unconditional for any driver that isn't already `local` — see `resilience`/`spool`'s module docs for the composition order and why. `cache::TypedCache<T>` is the opt-in alternative that caches decrypted values instead of raw bytes.
@@ -112,21 +149,28 @@ Object keys sort as bytes — `ordinal::encode_u64`/`encode_i64` give fixed-widt
 - `migrate` — versioned schema rewrites per collection, resumable from a stored cursor. Stop writers while one runs. Archived versions keep the old shape unless `migrate_history` rewrites them too, which destroys the originals.
 - `gc::sweep` / `MaintenanceScanner` — tombstone purge, history pruning, expiry, run together across every registered collection.
 - `ttl` — deadline-in-the-key expiry, identical on every driver.
-- `backup::backup_collection`/`restore_collection` — logical backup/restore, fuzzy-snapshot consistency. `backup_blobs`/`restore_blobs` do the same for a `Blob`. Archived versions are not included.
+- `backup::backup_collection`/`restore_collection` — logical backup/restore, fuzzy-snapshot consistency. `backup_blobs`/`restore_blobs` do the same for a `Blob`. Archived versions, indexes, LSM tables and the encryption config are not included: keep `.conf/encryption.json` safe separately.
 - `snapshot::ReadSnapshot` — best-effort, time-bounded point-in-time reads over a collection's history.
 - `key_rotation` — rotate the data key and its passphrase without losing access to what's already encrypted. It is chosen when the bucket is created: a keyring bucket is not interchangeable with a `bootstrap` one, and `bootstrap::change_passphrase` does not work on it.
 - `spool` — local write-intent journal, already wired in by `build_resilient_backend` for non-local drivers; replaying what a crash left is your call (`SpooledBackend::recover_pending`). It replaces the deprecated `wal::put_cas_with_wal`.
 
+Deleted entries stay restorable until garbage collection purges them, and archived versions can outlive them:
+do not treat `delete` as erasure.
+
 ## LSM tables (opt-in)
 
-`lsm::Table` — WAL + memtable + SSTables + compaction, for rows instead of one-object-per-entity. A table has one writer. To have a second one refused across machines, opt in with `TableConfig::with_writer_lease` and renew the `WriterLease` on your own timer; it is not a fence, since a holder whose lease expired can still write until it notices. Every other process reads through `Table::open_read_only`. Drive `lsm::maintenance::tick` from your own timer.
+`lsm::Table` — WAL + memtable + SSTables + compaction, for rows instead of one-object-per-entity. A table has one writer, and rows not yet flushed exist only on its local disk. To have a second one refused across machines, opt in with `TableConfig::with_writer_lease` and renew the `WriterLease` on your own timer; it is not a fence, since a holder whose lease expired can still write until it notices. Every other process reads through `Table::open_read_only`. Drive `lsm::maintenance::tick` from your own timer.
 
 The WAL takes one writable handle at a time: a second `Table::open` on the same `wal_path`, in this process or another, fails until the first is dropped. The lock is an advisory one on a `<wal_path>.lock` file, which is left in place on purpose; do not delete it while the table is open. On a filesystem without file locks the table opens anyway, with a warning and without this check.
 
 ## Everything else
 
-`BatchLoader` (bounded concurrent fan-out), `HealthProbe` (real round-trip readiness), `WriteCoalescer` (debounced writes), `RequestCache` (per-request cache), `s3db-inspect` (CLI for looking at a bucket by hand), `rest::serve` (read-only HTTP browser, behind the `rest` feature).
+`BatchLoader` (bounded concurrent fan-out), `HealthProbe` (real round-trip readiness), `WriteCoalescer` (debounced writes), `RequestCache` (per-request cache), `s3db-inspect` (CLI for looking at a bucket by hand), `rest::serve` (read-only HTTP browser, behind the `rest` feature; it has no authentication and serves decrypted data, so keep it on loopback).
 
 ## Raw primitive
 
 `Backend::list_page(prefix, after, limit)` — a portable, stateless cursor (a key, not an opaque token) that `payload::delete_prefix`/`count_prefix` and everything above builds on. Wire format is MessagePack, always encrypted except `.conf/encryption.json` itself.
+
+## License
+
+AGPL-3.0-or-later.
