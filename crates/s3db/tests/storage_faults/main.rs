@@ -9,6 +9,7 @@ mod gc_race;
 mod listings;
 mod migrate_runners;
 mod names;
+mod reencrypt;
 mod release;
 mod request_cache;
 mod snapshots;

@@ -1,5 +1,6 @@
 //! [`reencrypt`]: what makes a retired key one that nothing needs any more.
 
+use super::rewrites::{Rewrites, tombstone_of};
 use super::{ENCRYPTION_CONFIG_KEY, KeyRing, stored, stream_start};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
@@ -14,7 +15,6 @@ use std::collections::{HashMap, HashSet};
 
 /// Where [`crate::txn`] and [`crate::txn_update`] keep their records and locks.
 const TXN_PREFIXES: [&str; 2] = [".conf/txn/", ".conf/txn-update/"];
-const TOMBSTONE_DIR: &str = "/.deleted/";
 const WRITER_LEASE_NAME: &str = "/WRITER-LEASE.json";
 
 /// Why [`reencrypt`] left an object under a retired key.
@@ -75,6 +75,10 @@ impl ReencryptReport {
 /// under the active key is only read. An error means that the run stopped
 /// there, and what it had rewritten stays rewritten.
 ///
+/// A delete that isn't confirmed while this runs is still owed afterwards, also
+/// if its entry was rewritten: the next [`crate::gc::sweep`] finishes it. Only if
+/// this is killed or cancelled may such an entry stay, to be deleted again.
+///
 /// An object over `max_object_bytes` is skipped, since each is held in memory
 /// about three times over while it is rewritten.
 ///
@@ -84,7 +88,27 @@ impl ReencryptReport {
 pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: u64) -> Result<ReencryptReport> {
     let cipher = ring.cipher()?;
     let objects = backend.list_prefix("").await?;
-    let held = Held::find(backend, &cipher, objects.iter().map(|(key, _size)| key.as_str())).await?;
+    let mut rewrites = Rewrites::default();
+    let keys = objects.iter().map(|(key, _size)| key.as_str());
+    let held = Held::find(backend, &cipher, keys, &mut rewrites).await?;
+    let report = reencrypt_all(backend, ring, &cipher, &held, objects, max_object_bytes, &mut rewrites).await;
+    // After an error too: the next run finds those entries already rewritten and
+    // couldn't tell what they were before.
+    let kept = rewrites.keep_deletes_owed(backend, &cipher).await;
+    let report = report?;
+    kept?;
+    Ok(report)
+}
+
+async fn reencrypt_all(
+    backend: &dyn Backend,
+    ring: &KeyRing,
+    cipher: &Cipher,
+    held: &Held,
+    objects: Vec<(String, u64)>,
+    max_object_bytes: u64,
+    rewrites: &mut Rewrites,
+) -> Result<ReencryptReport> {
     let mut report = ReencryptReport::default();
     for (key, size) in objects {
         if key == ENCRYPTION_CONFIG_KEY {
@@ -104,7 +128,7 @@ pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: 
             report.skipped.push((key, SkipReason::TooLarge));
             continue;
         }
-        let Some(outcome) = reencrypt_one(backend, ring.active_only(), &cipher, &held, &key).await? else {
+        let Some(outcome) = reencrypt_one(backend, ring.active_only(), cipher, held, &key, rewrites).await? else {
             continue; // vanished since it was listed
         };
         report.checked += 1;
@@ -131,6 +155,7 @@ async fn reencrypt_one(
     cipher: &Cipher,
     held: &Held,
     key: &str,
+    rewrites: &mut Rewrites,
 ) -> Result<Option<Outcome>> {
     for attempt in 0..MAX_UPDATE_ATTEMPTS {
         let (sealed, Some(etag)) = backend.get(key).await? else {
@@ -146,6 +171,7 @@ async fn reencrypt_one(
             return Ok(Some(Outcome::Skipped(reason)));
         }
         let resealed = stored::reseal(cipher, key, &sealed).await?;
+        rewrites.add(key, etag.clone(), &resealed);
         if backend.put_cas(key, resealed, Some(&etag)).await? == Cas::Ok {
             return Ok(Some(Outcome::Rewritten));
         }
@@ -188,13 +214,17 @@ struct TxnKey {
 
 impl Held {
     /// Read once, before anything is rewritten. What starts later writes under
-    /// the active key from the start, so there is nothing of it to rewrite.
-    async fn find(backend: &dyn Backend, cipher: &Cipher, keys: impl Iterator<Item = &str>) -> Result<Self> {
+    /// the active key from the start, so there is nothing of it to rewrite. A
+    /// delete is the exception, since it writes no entry: see [`Rewrites`].
+    async fn find(
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        keys: impl Iterator<Item = &str>,
+        rewrites: &mut Rewrites,
+    ) -> Result<Self> {
         let mut held = Held::default();
         for key in keys {
-            let tombstone_of = key
-                .split_once(TOMBSTONE_DIR)
-                .and_then(|(collection, name)| Some((collection, name.strip_suffix(".json")?)));
+            let tombstone_of = tombstone_of(key);
             let is_txn = TXN_PREFIXES.iter().any(|prefix| key.starts_with(prefix));
             let mut is_aborted = key.starts_with(ABORTED_PREFIX);
             if tombstone_of.is_none() && !is_txn && !is_aborted {
@@ -217,18 +247,19 @@ impl Held {
                 continue;
             };
             if let Some((collection, name)) = tombstone_of {
-                if let Ok(Tombstone {
-                    purge_state: PurgeState::Pending,
-                    restore_etag: Some(etag),
-                    ..
-                }) = crate::msgpack::from_slice(&plain)
+                let Ok(tombstone) = crate::msgpack::from_slice::<Tombstone>(&plain) else {
+                    continue;
+                };
+                if tombstone.purge_state == PurgeState::Pending
+                    && let Some(etag) = &tombstone.restore_etag
                 {
                     held.pending_deletes.push(PendingDelete {
                         collection: format!("{collection}/"),
                         name: name.to_string(),
-                        etag,
+                        etag: etag.clone(),
                     });
                 }
+                rewrites.add_earlier_tombstone(&key, tombstone);
             } else if is_aborted {
                 if let Ok(attempt) = crate::msgpack::from_slice::<AbortedAttempt>(&plain) {
                     for write in attempt.writes {

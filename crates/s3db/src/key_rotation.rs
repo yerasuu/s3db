@@ -82,6 +82,7 @@ use std::collections::HashMap;
 use zeroize::Zeroizing;
 
 mod reencrypt;
+mod rewrites;
 mod stored;
 
 pub use reencrypt::{ReencryptReport, SkipReason, reencrypt};

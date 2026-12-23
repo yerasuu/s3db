@@ -41,6 +41,9 @@
 
 - Key derivation wipes Argon2id's 64 MiB of working memory before freeing it.
   The key could be computed from what was left there.
+- `key_rotation::reencrypt`: a delete that isn't confirmed while it runs is
+  still finished by the next `gc::sweep`. If the entry had just been rewritten,
+  the sweep recorded the delete as done and the entry stayed.
 
 ### Backends
 
