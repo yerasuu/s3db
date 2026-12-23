@@ -1,0 +1,70 @@
+name: Release
+
+# Pushing a tag vX.Y.Z tests the workspace, publishes a GitHub release with the
+# notes in tag-changelog/vX.Y.Z.md and uploads the three crates to crates.io.
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # The repository is mirrored on a self-hosted forge that reads these files
+    # too: only one of the two may publish.
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    # CARGO_REGISTRY_TOKEN lives in the "publish" environment.
+    environment: publish
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag against the workspace
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          metadata=$(cargo metadata --no-deps --format-version 1)
+          wrong=$(jq -r --arg v "$tag" '.packages[] | select(.version != $v) | "\(.name) \(.version)"' <<< "$metadata")
+          # The crates pin each other exactly; a stale pin would publish a
+          # release that depends on the previous one.
+          pins=$(jq -r --arg v "=$tag" '.packages[] | .name as $p | .dependencies[]
+            | select(.path != null and .kind != "dev" and .req != $v) | "\($p) -> \(.name) \(.req)"' <<< "$metadata")
+          if [ -n "$wrong$pins" ]; then
+            printf 'tag %s does not match:\n%s\n%s\n' "$GITHUB_REF_NAME" "$wrong" "$pins" >&2
+            exit 1
+          fi
+          [ -s "tag-changelog/${GITHUB_REF_NAME}.md" ] || { echo "no notes for $GITHUB_REF_NAME" >&2; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/master || { echo "the tag is not on master" >&2; exit 1; }
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked --workspace --all-features
+
+      # Builds every crate from its packaged form before anything is public.
+      - name: Package
+        run: cargo package --locked --workspace
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file "tag-changelog/${GITHUB_REF_NAME}.md"
+
+      # Last on purpose: a crates.io upload cannot be undone (yank only hides
+      # it), so everything above must have succeeded first. `--workspace`
+      # uploads in dependency order.
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked --workspace

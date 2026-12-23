@@ -62,6 +62,8 @@ commits in the range, never by feel:
 - Release order: write `tag-changelog/vX.Y.Z.md` first (`crates/s3db/build.rs` fails the build of a version without
   notes), then the bump as its own commit, then fast-forward `master`, then the annotated, signed tag `vX.Y.Z` on
   `master`.
+- Pushing the tag publishes: `.github/workflows/release.yml` tests, creates the GitHub release and uploads the
+  three crates to crates.io (`CARGO_REGISTRY_TOKEN`, environment `publish`). An upload cannot be undone.
 - Tag notes are a technical record: terse bullets anchored in code (module, function, storage prefix, constant and
   value), facts read from the tree *at that tag*, no narrative.
 - `CHANGELOG.md` is the other half of the notes: one section per release, newest first, grouped by area (`### …`),
