@@ -240,6 +240,15 @@ async fn fold_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Op
     // A torn tail is only harmless at the very end of a log: `path`'s frames
     // are about to follow this one, and it would swallow them.
     let intact_len = decode_log(&rotating, &old_bytes, cipher, aad)?.intact_len;
+    if intact_len < old_bytes.len() {
+        // Not what a crash leaves: a log is synced whole before it is set aside.
+        tracing::warn!(
+            target: "s3db::lsm",
+            path = %rotating.display(),
+            dropped_bytes = old_bytes.len() - intact_len,
+            "the log an unfinished flush left is damaged at its end, dropping acknowledged writes that can't be read"
+        );
+    }
     let mut combined = old_bytes;
     combined.truncate(intact_len);
     combined.extend_from_slice(&current_bytes);

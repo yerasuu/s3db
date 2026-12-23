@@ -390,6 +390,8 @@ Changes since v0.6.3.
 - Fixes for rows lost or unreadable: failed or in-progress flushes, torn or
   partly written WAL tails, failed WAL writes, WAL directory sync, typed JSON
   nulls, deeply nested rows, and filtered scans returning replaced values.
+- A damaged end of the log an interrupted flush left (`<wal>.rotating`) is
+  reported as a warning. The rows in it were dropped silently.
 - Keys over 4 KiB from an older version no longer block every flush: the manifest
   records a shorter bound for them, which v0.6.3 reads too.
 - A full manifest is detected before uploading, and maintenance compacts and
