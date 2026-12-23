@@ -18,6 +18,8 @@ enum At {
     AfterGet,
     BeforePut,
     AfterPut,
+    /// Either kind of delete.
+    BeforeDelete,
 }
 
 struct Hook {
@@ -26,12 +28,12 @@ struct Hook {
     run: BoxFuture<'static, Result<()>>,
 }
 
-/// Runs one closure at one exact point of somebody else's operation, which is
+/// Runs a closure, once, at one exact point of somebody else's operation, which is
 /// how these tests place a competing process inside a race window. An error
 /// from the hook is reported as that storage call failing.
 struct Hooked {
     inner: Arc<dyn Backend>,
-    hook: Mutex<Option<Hook>>,
+    hooks: Mutex<Vec<Hook>>,
 }
 
 impl std::fmt::Debug for Hooked {
@@ -44,12 +46,12 @@ impl Hooked {
     fn new(inner: Arc<dyn Backend>) -> Self {
         Hooked {
             inner,
-            hook: Mutex::new(None),
+            hooks: Mutex::default(),
         }
     }
 
     fn once(&self, at: At, key_ends_with: &str, run: impl Future<Output = Result<()>> + Send + 'static) {
-        *self.hook.lock().unwrap() = Some(Hook {
+        self.hooks.lock().unwrap().push(Hook {
             at,
             key_ends_with: key_ends_with.to_string(),
             run: Box::pin(run),
@@ -57,11 +59,13 @@ impl Hooked {
     }
 
     async fn reach(&self, at: At, key: &str) -> Result<()> {
-        let hook = self
-            .hook
-            .lock()
-            .unwrap()
-            .take_if(|hook| hook.at == at && key.ends_with(&hook.key_ends_with));
+        let hook = {
+            let mut hooks = self.hooks.lock().unwrap();
+            let hit = hooks
+                .iter()
+                .position(|hook| hook.at == at && key.ends_with(&hook.key_ends_with));
+            hit.map(|index| hooks.remove(index))
+        };
         match hook {
             Some(hook) => hook.run.await,
             None => Ok(()),
@@ -69,7 +73,7 @@ impl Hooked {
     }
 
     fn assert_hook_ran(&self) {
-        assert!(self.hook.lock().unwrap().is_none(), "the race was never set up");
+        assert!(self.hooks.lock().unwrap().is_empty(), "the race was never set up");
     }
 }
 
@@ -90,12 +94,14 @@ impl Backend for Hooked {
         Ok(result)
     }
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.reach(At::BeforeDelete, key).await?;
         self.inner.delete(key).await
     }
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         self.inner.delete_many(keys).await
     }
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        self.reach(At::BeforeDelete, key).await?;
         self.inner.delete_cas(key, expected_etag).await
     }
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
@@ -393,4 +399,23 @@ async fn every_name_has_exactly_one_owner_under_concurrent_rebalances() {
     for (name, who) in owners {
         assert_eq!(resolve(backend.as_ref(), &name).await, Some(who), "{name}");
     }
+}
+
+/// Another release of the same claim finishes first, and the freed name is
+/// claimed before this one deletes what it read.
+#[tokio::test]
+async fn a_slow_release_does_not_free_the_next_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = local(dir.path());
+    let backend = Hooked::new(inner.clone());
+    assert!(claim(&backend, "name", "first").await);
+    backend.once(At::BeforeDelete, "name.json", async move {
+        index().release(inner.as_ref(), &cipher(), "name").await?;
+        assert!(claim(inner.as_ref(), "name", "second").await);
+        Ok(())
+    });
+    index().release(&backend, &cipher(), "name").await.unwrap();
+
+    backend.assert_hook_ran();
+    assert_eq!(resolve(&backend, "name").await, Some(owner("second")));
 }

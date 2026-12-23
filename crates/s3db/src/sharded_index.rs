@@ -46,7 +46,7 @@
 //! reason about and CAS correctly than a family of them, and a rebalance is
 //! expected to be rare and short-lived, not a steady-state operation.
 
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::index::Segment;
 use crate::metrics::{MetricsRecorder, escape_label_value};
@@ -310,9 +310,7 @@ impl ShardedIndex {
                 // landing between the two deletes would outlive both.
                 let old_key = self.old_key_for(raw, epoch)?;
                 for key in old_key.into_iter().chain([self.key_for(raw, epoch.prefix_bits)?]) {
-                    if read_entry(backend, cipher, &key).await?.as_ref() == Some(releasing) {
-                        delete_confirmed(backend, &key).await?;
-                    }
+                    release_entry(backend, cipher, &key, releasing).await?;
                 }
             }
             let now = self.fetch_epoch(backend, cipher).await?;
@@ -501,6 +499,30 @@ impl ShardedIndex {
 async fn read_entry(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Option<Vec<u8>>> {
     let (sealed, etag) = backend.get(key).await?;
     Ok(etag.map(|_| cipher.open(key, &sealed).unwrap_or(sealed)))
+}
+
+/// Deletes `key` for as long as it holds `releasing`. Each delete is bound to
+/// the version that was read, because the segment may be released and claimed
+/// again in between. A conflict can also be a rebalance rewriting this same
+/// entry, so it looks again instead of taking it for gone.
+async fn release_entry(backend: &dyn Backend, cipher: &Cipher, key: &str, releasing: &[u8]) -> Result<()> {
+    for _ in 0..crate::collection::MAX_UPDATE_ATTEMPTS {
+        let (sealed, Some(etag)) = backend.get_uncached(key).await? else {
+            return Ok(());
+        };
+        if cipher.open(key, &sealed).unwrap_or(sealed) != releasing {
+            return Ok(());
+        }
+        match backend.delete_cas(key, &etag).await {
+            Ok(Cas::Ok) => return Ok(()),
+            Ok(Cas::Conflict) => {}
+            // No conditional delete, so no rebalance can finish here either.
+            // Refusing would leave every claim on such a backend unreleasable.
+            Err(error) if is_permanent(&error) => return delete_confirmed(backend, key).await,
+            Err(error) => return Err(error),
+        }
+    }
+    bail!("{key}: kept changing while it was being released")
 }
 
 /// Deletes `key` only while it still holds exactly the `sealed` bytes this

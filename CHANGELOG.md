@@ -302,6 +302,8 @@ Changes since v0.6.3.
   entry, and `set_expiry` works on it at once. An entry rewritten after a sweep
   that died before deleting it is also kept, and needs a new deadline.
 - `ShardedIndex` claims stay unique across a rebalance.
+- `ShardedIndex::release` no longer deletes a claim somebody else made after the
+  one it was asked to release was already gone.
 - `resolve_range` compares its bounds with the raw values; inverted bounds
   return nothing.
 - `#[derive(Entity)]` works with raw identifier fields (`r#type`).

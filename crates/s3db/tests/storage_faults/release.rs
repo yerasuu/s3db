@@ -54,7 +54,7 @@ async fn a_sharded_claim_that_is_still_there_was_not_released() {
     let backend = backend.as_ref();
     let index = ShardedIndex::new("idx", "name", Segment::Raw);
     index.claim_once(backend, &cipher, "a", &1u32).await.unwrap();
-    backend.next(Op::Delete, "idx/name/0/a.json", Fault::Fail);
+    backend.next(Op::DeleteCas, "idx/name/0/a.json", Fault::Fail);
 
     assert!(index.release(backend, &cipher, "a").await.is_err());
     index.release(backend, &cipher, "a").await.unwrap();
