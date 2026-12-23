@@ -28,9 +28,10 @@ type CachedGet = (Vec<u8>, Option<String>);
 pub struct RequestCache {
     inner: Arc<dyn Backend>,
     reads: Mutex<HashMap<String, CachedGet>>,
-    /// Bumped under the `reads` lock by [`Backend::evict`], so that a read
-    /// begun before it isn't remembered. Not per key: the map only lives for
-    /// one request, so losing another key's read costs next to nothing.
+    /// Bumped under the `reads` lock by [`Backend::evict`] and by every write,
+    /// so that a read begun before either isn't remembered. Not per key: the
+    /// map only lives for one request, so losing another key's read costs next
+    /// to nothing.
     evictions: AtomicU64,
 }
 
@@ -40,6 +41,16 @@ impl RequestCache {
             inner,
             reads: Mutex::new(HashMap::new()),
             evictions: AtomicU64::new(0),
+        }
+    }
+
+    /// Forgets `keys`, along with any read of them still in flight, which may
+    /// be carrying the value from before the write that calls this.
+    fn invalidate<'a>(&self, keys: impl IntoIterator<Item = &'a str>) {
+        let mut reads = self.reads.lock().unwrap();
+        self.evictions.fetch_add(1, Ordering::Relaxed);
+        for key in keys {
+            reads.remove(key);
         }
     }
 }
@@ -53,10 +64,7 @@ impl crate::atomic::AtomicBackend for RequestCache {
             .as_atomic()
             .context("RequestCache::commit_batch: the wrapped backend has no native transaction")?;
         let result = inner.commit_batch(ops).await;
-        let mut reads = self.reads.lock().unwrap();
-        for key in touched {
-            reads.remove(&key);
-        }
+        self.invalidate(touched.iter().map(String::as_str));
         result
     }
 }
@@ -84,9 +92,7 @@ impl Backend for RequestCache {
     fn evict(&self, key: &str) {
         // Below first, or a `get` in between would memoize the old entry again.
         self.inner.evict(key);
-        let mut reads = self.reads.lock().unwrap();
-        self.evictions.fetch_add(1, Ordering::Relaxed);
-        reads.remove(key);
+        self.invalidate([key]);
     }
 
     async fn get(&self, key: &str) -> Result<CachedGet> {
@@ -107,29 +113,25 @@ impl Backend for RequestCache {
         let result = self.inner.put_cas(key, body, expected_etag).await;
         // Invalidate regardless of outcome: even a `Cas::Conflict` means the
         // stored value may have changed underneath us since our last read.
-        self.reads.lock().unwrap().remove(key);
+        self.invalidate([key]);
         result
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         let result = self.inner.delete(key).await;
-        self.reads.lock().unwrap().remove(key);
+        self.invalidate([key]);
         result
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         let result = self.inner.delete_many(keys).await;
-        let mut reads = self.reads.lock().unwrap();
-        for key in keys {
-            reads.remove(key);
-        }
-        drop(reads);
+        self.invalidate(keys.iter().map(String::as_str));
         result
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         let result = self.inner.delete_cas(key, expected_etag).await;
-        self.reads.lock().unwrap().remove(key);
+        self.invalidate([key]);
         result
     }
 
@@ -149,7 +151,7 @@ impl Backend for RequestCache {
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
         let result = self.inner.put_stream(key, source).await;
         // Also on error: a failed upload may still have landed.
-        self.reads.lock().unwrap().remove(key);
+        self.invalidate([key]);
         result
     }
 

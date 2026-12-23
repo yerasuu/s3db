@@ -7,5 +7,6 @@ mod collection_delete;
 mod faulty;
 mod names;
 mod release;
+mod request_cache;
 mod ttl;
 mod update_locks;
