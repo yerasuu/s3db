@@ -22,8 +22,43 @@
 //! [`validate_segment`] is for a name that must stay a *single* path
 //! component, and [`validate_path`] is for one that's allowed to be several
 //! (see its own doc for why a `/` has to keep working there).
+//!
+//! Neither looks at the length, on purpose: names longer than
+//! [`MAX_NEW_NAME_BYTES`] may already be stored, and have to stay readable and
+//! deletable. Only creating one is refused, by [`ensure_creatable`].
 
+use crate::backend::Backend;
 use anyhow::{Result, bail};
+
+/// Longest name a new entry or blob may have, in bytes. S3 takes keys of up to
+/// 1024, and a name shares its key with the prefix, the suffix and, once
+/// archived, `.history/` and an etag.
+const MAX_NEW_NAME_BYTES: usize = 512;
+
+/// Rejects a name too long to be given to something new.
+pub(crate) fn validate_new_name(name: &str, what: &str) -> Result<()> {
+    if name.len() > MAX_NEW_NAME_BYTES {
+        bail!(
+            "invalid {what}: it is {} bytes long, over the {MAX_NEW_NAME_BYTES}-byte limit for a new one",
+            name.len()
+        );
+    }
+    Ok(())
+}
+
+/// [`validate_new_name`] for a write that creates `key` unless it exists. If it
+/// does, the write is left to report its conflict, as for any other name.
+///
+/// Only a name over the limit costs the extra read.
+pub(crate) async fn ensure_creatable(backend: &dyn Backend, key: &str, name: &str, what: &str) -> Result<()> {
+    let Err(too_long) = validate_new_name(name, what) else {
+        return Ok(());
+    };
+    match backend.get(key).await? {
+        (_, Some(_)) => Ok(()),
+        (_, None) => Err(too_long),
+    }
+}
 
 /// Rejects a name that wouldn't stay a single, self-contained path
 /// component once interpolated into an object key. `what` names the kind of

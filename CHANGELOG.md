@@ -65,6 +65,10 @@ Changes since v0.6.3.
 - Index, sharded index and `Blob` removals now return an error when the
   backend doesn't confirm the delete.
 
+- Creating an entry or a blob whose name is longer than 512 bytes is an error
+  (`Collection::put`, `put_versioned` and `update`, `Blob::put`,
+  `atomic::put_with_index`). One already stored can still be read, overwritten,
+  deleted, restored and backed up.
 - `Blob::delete` takes the cipher: `delete(backend, cipher, name)`. It deletes only
   the parts the manifest names. Those of an interrupted write under that name,
   or left by a delete that was itself interrupted, now wait for

@@ -576,7 +576,7 @@ async fn read_blob(
 async fn write_blob_over(blobs: &Blob, backend: &dyn Backend, cipher: &Cipher, name: &str, body: &[u8]) -> Result<()> {
     for _ in 0..3 {
         let (_, etag) = blobs.head(backend, cipher, name).await?;
-        if blobs.put(backend, cipher, name, body, etag.as_deref()).await? == Cas::Ok {
+        if blobs.put_any_name(backend, cipher, name, body, etag.as_deref()).await? == Cas::Ok {
             return Ok(());
         }
     }

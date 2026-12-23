@@ -7,7 +7,7 @@ use crate::backend::{Backend, Cas};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::naming::validate_path;
+use crate::naming::{ensure_creatable, validate_new_name, validate_path};
 use crate::payload::{delete_object, get_json, list_all_keys, put_json};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
@@ -292,6 +292,12 @@ impl Collection {
 
     /// Compare-and-swap write. `expected_etag = None` means "must not exist
     /// yet".
+    ///
+    /// # Errors
+    ///
+    /// Besides a failed write, when it would create an entry whose name is
+    /// longer than 512 bytes. One already stored under such a name can still be
+    /// read, overwritten, deleted and restored.
     pub async fn put<T: Serialize>(
         &self,
         backend: &dyn Backend,
@@ -300,7 +306,11 @@ impl Collection {
         value: &T,
         expected_etag: Option<&str>,
     ) -> Result<Cas> {
-        put_json(backend, &self.key(name)?, value, expected_etag, cipher).await
+        let key = self.key(name)?;
+        if expected_etag.is_none() {
+            ensure_creatable(backend, &key, name, "entity name").await?;
+        }
+        put_json(backend, &key, value, expected_etag, cipher).await
     }
 
     /// Same compare-and-swap write as [`Self::put`], but archives whatever
@@ -785,12 +795,14 @@ impl Collection {
     /// that modified its buffer and then decided against writing it cannot
     /// hand back a value that was never stored. That guarantee is what the
     /// `T: Clone` bound pays for: `mutate` works on a copy.
+    ///
+    /// A new entry's name has the same limit as in [`Self::put`].
     pub async fn update<T, F>(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, mutate: F) -> Result<T>
     where
         T: Clone + Serialize + DeserializeOwned + Default,
         F: FnMut(&mut T) -> Result<Update>,
     {
-        update_at_key(backend, cipher, &self.key(name)?, mutate).await
+        update_at_key(backend, cipher, &self.key(name)?, Some(name), mutate).await
     }
 
     pub async fn list_names(&self, backend: &dyn Backend) -> Result<Vec<String>> {
@@ -1127,14 +1139,21 @@ impl Singleton {
         T: Clone + Serialize + DeserializeOwned + Default,
         F: FnMut(&mut T) -> Result<Update>,
     {
-        update_at_key(backend, cipher, self.key, mutate).await
+        update_at_key(backend, cipher, self.key, None, mutate).await
     }
 }
 
 /// The CAS read-modify-write loop behind [`Collection::update`] and
 /// [`Singleton::update`] -- the two differ only in how they arrive at a
-/// key, so the retry contract lives here once instead of in both.
-async fn update_at_key<T, F>(backend: &dyn Backend, cipher: &Cipher, key: &str, mut mutate: F) -> Result<T>
+/// key, so the retry contract lives here once instead of in both. `name` is the
+/// caller-supplied part of it, if it has one.
+async fn update_at_key<T, F>(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    key: &str,
+    name: Option<&str>,
+    mut mutate: F,
+) -> Result<T>
 where
     T: Clone + Serialize + DeserializeOwned + Default,
     F: FnMut(&mut T) -> Result<Update>,
@@ -1149,6 +1168,11 @@ where
         let mut next = stored.clone();
         if mutate(&mut next)? == Update::Keep {
             return Ok(stored);
+        }
+        if let Some(name) = name
+            && etag.is_none()
+        {
+            validate_new_name(name, "entity name")?;
         }
         match put_json(backend, key, &next, etag.as_deref(), cipher).await? {
             Cas::Ok => return Ok(next),

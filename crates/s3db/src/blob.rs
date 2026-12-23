@@ -46,7 +46,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, UPDATE_BASE_BACKOFF};
-use crate::naming::validate_path;
+use crate::naming::{ensure_creatable, validate_path};
 use crate::payload::{MAX_OBJECT_BYTES, SweepReport, delete_prefix, get_json, list_all_keys, put_json};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -189,7 +189,29 @@ impl Blob {
     /// On [`Cas::Conflict`] the parts this call wrote are swept before
     /// returning: nothing references them, and leaving them behind would
     /// make every lost race cost storage until a GC pass noticed.
+    ///
+    /// # Errors
+    ///
+    /// Besides a failed write, when `body` is over [`Self::max_total_bytes`] or
+    /// this would create a blob whose name is longer than 512 bytes. One already
+    /// stored under such a name can still be read, overwritten and deleted.
     pub async fn put(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        body: &[u8],
+        expected_etag: Option<&str>,
+    ) -> Result<Cas> {
+        if expected_etag.is_none() {
+            ensure_creatable(backend, &self.manifest_key(name)?, name, "blob name").await?;
+        }
+        self.put_any_name(backend, cipher, name, body, expected_etag).await
+    }
+
+    /// [`Self::put`] for a name some bucket already accepted: a backup has to
+    /// be able to copy it, and to bring it back.
+    pub(crate) async fn put_any_name(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
