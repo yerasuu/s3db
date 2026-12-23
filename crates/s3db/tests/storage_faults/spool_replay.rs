@@ -63,6 +63,9 @@ async fn a_rolled_back_batch_does_not_come_back() {
             txn::recover_stale(&s.backend, &s.cipher, Duration::ZERO).await.unwrap(),
             1
         );
+        // The second look is what removes the record.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        txn::recover_stale(&s.backend, &s.cipher, Duration::ZERO).await.unwrap();
 
         assert_nothing_left(&s).await;
     }

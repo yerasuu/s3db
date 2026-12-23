@@ -212,6 +212,7 @@ async fn sweeping_a_failed_attempt_keeps_what_its_retry_committed() {
 
     assert_eq!(value(&backend, "data/a").await, Some(1));
     assert_eq!(value(&backend, "data/b").await, Some(2));
+    assert_eq!(sweep(&backend).await, 0, "the second look isn't counted");
     assert!(keys(&backend, ".conf/txn/").await.is_empty());
 }
 
@@ -225,6 +226,7 @@ async fn a_failed_attempt_without_a_retry_is_still_rolled_back() {
     assert_eq!(sweep(&backend).await, 1);
 
     assert_eq!(value(&backend, "data/a").await, None);
+    assert_eq!(sweep(&backend).await, 0, "the second look isn't counted");
     assert!(keys(&backend, ".conf/txn/").await.is_empty());
 }
 
@@ -243,6 +245,33 @@ async fn a_retry_that_conflicts_leaves_nothing_of_either_attempt() {
 
     assert_eq!(value(&backend, "data/a").await, None);
     assert_eq!(value(&backend, "data/b").await, Some(99));
+    assert_eq!(sweep(&backend).await, 0, "the second look isn't counted");
+    assert!(keys(&backend, ".conf/txn/").await.is_empty());
+}
+
+/// The sweep takes a slow attempt for dead, the attempt creates one more key,
+/// and then it does die.
+#[tokio::test]
+async fn a_key_created_after_the_sweep_by_an_attempt_that_dies_is_rolled_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    let (reached, resume) = backend.stall(Call::Put, "data/b");
+    let slow = tokio::spawn({
+        let backend = Arc::clone(&backend);
+        async move { txn::run(&*backend, &cipher(), batch()).await }
+    });
+    reached.acquire().await.unwrap().forget();
+    assert_eq!(sweep(&backend).await, 1);
+    assert_eq!(value(&backend, "data/a").await, None);
+
+    let (dies, _never) = backend.stall(Call::Get, "data/a");
+    resume.add_permits(1);
+    dies.acquire().await.unwrap().forget();
+    slow.abort();
+    assert_eq!(value(&backend, "data/b").await, Some(2));
+
+    assert_eq!(sweep(&backend).await, 0, "counted already");
+    assert_eq!(value(&backend, "data/b").await, None);
     assert!(keys(&backend, ".conf/txn/").await.is_empty());
 }
 
@@ -380,6 +409,7 @@ async fn an_attempt_swept_before_it_read_its_record_does_not_commit() {
         assert_eq!((outcome, swept), (Cas::Conflict, 1), "{sweep_stops_at:?}");
         assert_eq!(value(&backend, "data/a").await, None);
         assert_eq!(value(&backend, "data/b").await, None);
+        assert_eq!(sweep(&backend).await, 0);
         assert!(keys(&backend, ".conf/txn/").await.is_empty());
     }
 }

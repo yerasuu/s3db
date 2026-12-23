@@ -40,6 +40,7 @@ async fn rerun_after_partial_crash_treats_the_already_applied_op_as_ours() {
         started_at_ms: 0,
         ops: ops.clone(),
         sealed_hashes: sealed.iter().map(|body| sealed_hash(body)).collect(),
+        swept_at_ms: None,
     };
     assert_eq!(
         put_json(
@@ -86,6 +87,7 @@ async fn recover_stale_rolls_back_an_abandoned_transaction() {
         started_at_ms: 0, // arbitrarily old
         ops: vec![op.clone()],
         sealed_hashes: vec![sealed_hash(&sealed)],
+        swept_at_ms: None,
     };
     put_json(&backend, &txn_key(&record.txn_id), &record, None, &cipher)
         .await
@@ -97,5 +99,8 @@ async fn recover_stale_rolls_back_an_abandoned_transaction() {
     assert_eq!(recovered, 1);
     let (_, etag) = get_json::<Widget>(&backend, &op.key, &cipher).await.unwrap();
     assert!(etag.is_none());
+    // Kept for a second look, in case the attempt was only stalled.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(recover_stale(&backend, &cipher, Duration::ZERO).await.unwrap(), 0);
     assert!(list_all_keys(&backend, ".conf/txn/").await.unwrap().is_empty());
 }

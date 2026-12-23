@@ -135,6 +135,10 @@ struct TxnRecord {
     /// record written by 0.6.3 or earlier, which can only be matched by value.
     #[serde(default)]
     sealed_hashes: Vec<String>,
+    /// When a sweep began rolling this back. The record stays for one more
+    /// `max_age` after that, see [`recover_stale`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    swept_at_ms: Option<u64>,
 }
 
 impl TxnRecord {
@@ -360,6 +364,7 @@ pub async fn run_with_publisher(
         started_at_ms: now_ms(),
         ops,
         sealed_hashes: sealed.iter().map(|body| sealed_hash(body)).collect(),
+        swept_at_ms: None,
     };
     match put_state(backend, &record_key, &record, None, cipher).await? {
         Cas::Ok => {}
@@ -483,6 +488,13 @@ async fn rollback_by_value(backend: &dyn Backend, cipher: &Cipher, record: &TxnR
 /// took over its keys or by a sweep that died halfway, and removes the record
 /// (never the data) of a `Committed` one. Returns how many this call actually
 /// rolled back.
+///
+/// The record of what it rolled back stays until a call at least `max_age`
+/// later. Nothing tells a dead process from a stalled one, and a stalled `run`
+/// can still create one key before it finds out: that later call deletes it, and
+/// doesn't count the transaction again. A `run` stalled for even longer than
+/// that, and that then dies before undoing its write, leaves that key behind:
+/// choose `max_age` well above the longest pause a live process can have.
 pub async fn recover_stale(backend: &dyn Backend, cipher: &Cipher, max_age: Duration) -> Result<usize> {
     let keys = list_all_keys(backend, &format!("{TXN_PREFIX}/")).await?;
     let cutoff_ms = max_age.as_millis() as u64;
@@ -505,10 +517,18 @@ pub async fn recover_stale(backend: &dyn Backend, cipher: &Cipher, max_age: Dura
             // Without hashes there is no telling what was written at these
             // keys since the sweep that claimed this record died.
             TxnStatus::Aborting if !record.has_hashes() => continue,
-            TxnStatus::Aborting => rollback_own(backend, &record, record.ops.len()).await?,
-            TxnStatus::Preparing => {
+            TxnStatus::Aborting if let Some(swept_at_ms) = record.swept_at_ms => {
+                if now.saturating_sub(swept_at_ms) > cutoff_ms {
+                    rollback_own(backend, &record, record.ops.len()).await?;
+                    delete_object(backend, &key).await;
+                }
+                continue;
+            }
+            TxnStatus::Aborting | TxnStatus::Preparing => {
+                let has_hashes = record.has_hashes();
                 let aborting = TxnRecord {
                     status: TxnStatus::Aborting,
+                    swept_at_ms: has_hashes.then_some(now),
                     ..record
                 };
                 // Past this CAS the original `run` call's own step-4 CAS is
@@ -519,14 +539,16 @@ pub async fn recover_stale(backend: &dyn Backend, cipher: &Cipher, max_age: Dura
                 if put_state(backend, &key, &aborting, Some(&etag), cipher).await? == Cas::Conflict {
                     continue;
                 }
-                if aborting.has_hashes() {
+                if has_hashes {
                     rollback_own(backend, &aborting, aborting.ops.len()).await?;
                 } else {
+                    // Not twice: by value, a second look could take a retry's
+                    // committed write for this attempt's.
                     rollback_by_value(backend, cipher, &aborting).await?;
+                    delete_object(backend, &key).await;
                 }
             }
         }
-        delete_object(backend, &key).await;
         recovered += 1;
     }
     Ok(recovered)
