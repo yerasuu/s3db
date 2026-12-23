@@ -277,8 +277,8 @@ Changes since v0.6.3.
 
 ### Packaging
 
-- Each published crate carries the license text and a README, and has keywords
-  and categories.
+- Each published crate carries the license text and a README, and has keywords,
+  categories and the repository URL.
 
 ## v0.6.3
 

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Typed, encrypted, CAS-consistent database over S3-compatible object storage"
 license.workspace = true
+repository.workspace = true
 keywords = ["database", "s3", "object-storage", "encryption", "cas"]
 categories = ["database-implementations", "asynchronous"]
 
