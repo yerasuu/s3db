@@ -362,6 +362,8 @@ Changes since v0.6.3.
   more read.
 - `Blob::delete` keeps nested blobs, and the parts of a blob being created under
   the same name at the same time.
+- `Blob::put` no longer deletes the parts of the blob it has just stored when a
+  retried write conflicts with itself: that is now `Cas::Ok`.
 - TTL: a later sweep finishes an expiry that failed halfway, and one failing
   entry no longer stops the sweep.
 - TTL: reusing a name whose expiry was left half done no longer deletes the new

@@ -47,7 +47,9 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, UPDATE_BASE_BACKOFF};
 use crate::naming::{ensure_creatable, validate_path};
-use crate::payload::{MAX_OBJECT_BYTES, SweepReport, get_json, list_all_keys, put_json, sweep_prefix};
+use crate::payload::{
+    MAX_OBJECT_BYTES, SweepReport, get_json, get_json_uncached, list_all_keys, put_json, sweep_prefix,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -188,7 +190,10 @@ impl Blob {
     ///
     /// On [`Cas::Conflict`] the parts this call wrote are swept before
     /// returning: nothing references them, and leaving them behind would
-    /// make every lost race cost storage until a GC pass noticed.
+    /// make every lost race cost storage until a GC pass noticed. They are kept,
+    /// for [`Self::sweep_orphan_parts`], when the manifest can't be read to make
+    /// sure of that: a retried write can conflict with itself, and
+    /// [`Cas::Conflict`] then means that the caller has to read the blob again.
     ///
     /// # Errors
     ///
@@ -256,7 +261,20 @@ impl Blob {
             generation: generation.clone(),
             written_at_ms: now_ms(),
         };
-        let cas = put_json(backend, &self.manifest_key(name)?, &manifest, expected_etag, cipher).await?;
+        let manifest_key = self.manifest_key(name)?;
+        let mut cas = put_json(backend, &manifest_key, &manifest, expected_etag, cipher).await?;
+        if cas == Cas::Conflict {
+            // Perhaps with this very write, landed without a reply and sent
+            // again: deleting its parts would destroy the blob now stored.
+            match get_json_uncached::<BlobManifest>(backend, &manifest_key, cipher).await {
+                Ok((stored, _)) if stored.generation == generation => cas = Cas::Ok,
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(target: "s3db::blob", prefix = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "couldn't read the manifest a write conflicted with, its parts are left for the orphan sweep");
+                    return Ok(Cas::Conflict);
+                }
+            }
+        }
 
         match cas {
             // The manifest now names the new generation, so the previous
