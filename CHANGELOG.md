@@ -42,6 +42,12 @@
 - Key derivation wipes Argon2id's 64 MiB of working memory before freeing it.
   The key could be computed from what was left there.
 
+### Backends
+
+- `RetryBackend`: a write that had to be retried, and whose outcome can't be read
+  back, is now an error. It was reported as `Cas::Conflict`, so when it had landed
+  `Collection::update` applied the change a second time.
+
 ## v0.7.0 - 2026-12-23
 
 ### Upgrading and compatibility

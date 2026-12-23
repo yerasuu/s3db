@@ -21,8 +21,28 @@ pub enum Fault {
     Fail,
     /// The request is applied and its reply is lost, as an S3 timeout does.
     LandThenFail,
+    /// The request is applied and answered with a conflict, as by a client that
+    /// sent it twice by itself.
+    LandThenConflict,
     /// Runs first, then the request goes through: another writer in between.
     After(BoxFuture<'static, ()>),
+}
+
+/// What becomes of the reply to a request that was applied.
+enum Reply {
+    Kept,
+    Lost,
+    Conflict,
+}
+
+impl Reply {
+    fn pass(self, cas: Cas, key: &str) -> Result<Cas> {
+        match self {
+            Reply::Kept => Ok(cas),
+            Reply::Lost => bail!("injected lost reply on {key}"),
+            Reply::Conflict => Ok(Cas::Conflict),
+        }
+    }
 }
 
 pub struct Faulty {
@@ -68,20 +88,20 @@ impl Faulty {
         !self.faults.lock().unwrap().is_empty()
     }
 
-    /// `true` when the reply must be lost once the request is applied.
-    async fn before(&self, op: Op, key: &str) -> Result<bool> {
+    async fn before(&self, op: Op, key: &str) -> Result<Reply> {
         let fault = {
             let mut faults = self.faults.lock().unwrap();
             let hit = faults.iter().position(|(on, at, _)| *on == op && at == key);
             hit.map(|index| faults.remove(index).2)
         };
         match fault {
-            None => Ok(false),
+            None => Ok(Reply::Kept),
             Some(Fault::Fail) => bail!("injected {op:?} failure on {key}"),
-            Some(Fault::LandThenFail) => Ok(true),
+            Some(Fault::LandThenFail) => Ok(Reply::Lost),
+            Some(Fault::LandThenConflict) => Ok(Reply::Conflict),
             Some(Fault::After(other)) => {
                 other.await;
-                Ok(false)
+                Ok(Reply::Kept)
             }
         }
     }
@@ -99,12 +119,9 @@ impl Backend for Faulty {
     }
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        let lose_reply = self.before(Op::Put, key).await?;
+        let reply = self.before(Op::Put, key).await?;
         let cas = self.inner.put_cas(key, body, expected_etag).await?;
-        if lose_reply {
-            bail!("injected lost reply on {key}");
-        }
-        Ok(cas)
+        reply.pass(cas, key)
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
@@ -122,12 +139,9 @@ impl Backend for Faulty {
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
-        let lose_reply = self.before(Op::DeleteCas, key).await?;
+        let reply = self.before(Op::DeleteCas, key).await?;
         let cas = self.inner.delete_cas(key, expected_etag).await?;
-        if lose_reply {
-            bail!("injected lost reply on {key}");
-        }
-        Ok(cas)
+        reply.pass(cas, key)
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {

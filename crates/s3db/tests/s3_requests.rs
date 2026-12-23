@@ -135,8 +135,8 @@ async fn the_read_confirming_a_write_is_not_retried_by_the_driver_too() {
         _ => unavailable(n),
     })
     .await;
-    let written = retrying(backend).put_cas("k", b"v".to_vec(), None).await.unwrap();
-    assert_eq!(written, Cas::Conflict);
+    let written = retrying(backend).put_cas("k", b"v".to_vec(), None).await;
+    assert!(written.is_err(), "{written:?}");
     // Two writes and three reads.
     assert_eq!(seen.lock().unwrap().len(), 5);
 }

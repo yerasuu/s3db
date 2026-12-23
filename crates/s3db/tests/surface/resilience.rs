@@ -1,6 +1,7 @@
 use anyhow::Result;
 use s3db::backend::{Backend, Cas, DeleteOutcome};
 use s3db::resilience::*;
+use s3db::{Cipher, CipherAlgorithm, Collection, Update};
 
 #[cfg(feature = "streaming")]
 use std::path::Path;
@@ -95,7 +96,7 @@ async fn retry_backend_gives_up_after_max_retries() {
 /// for real), but the client never sees that response (a dropped
 /// connection) -- so `RetryBackend` retries the same conditional write,
 /// which now fails its own precondition against the object it just wrote.
-/// `get` additionally fails a fixed number of times, so a test can prove
+/// From then on `get` fails a fixed number of times, so a test can prove
 /// the confirming read itself now retries past a transient failure instead
 /// of reporting a false `Conflict` on the first hiccup.
 #[derive(Debug)]
@@ -111,7 +112,7 @@ impl Backend for FirstWriteLandsButReportsFailure {
         self
     }
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
-        if self.get_fail_next.load(Ordering::SeqCst) > 0 {
+        if self.put_cas_calls.load(Ordering::SeqCst) > 0 && self.get_fail_next.load(Ordering::SeqCst) > 0 {
             self.get_fail_next.fetch_sub(1, Ordering::SeqCst);
             anyhow::bail!("simulated transient failure on the confirming read");
         }
@@ -167,6 +168,32 @@ async fn run_put_cas_retries_the_confirming_read_instead_of_reporting_a_false_co
         Cas::Ok,
         "must recognize its own write landed despite the confirming read's transient failures"
     );
+}
+
+/// The write landed, and every read that could have told failed. Reported as a
+/// `Conflict`, `update` would read the counter back and add to it again.
+#[tokio::test]
+async fn an_update_whose_landed_write_cannot_be_confirmed_is_not_applied_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let flaky: Arc<dyn Backend> = Arc::new(FirstWriteLandsButReportsFailure {
+        inner: local(dir.path()),
+        get_fail_next: AtomicUsize::new(2),
+        put_cas_calls: AtomicUsize::new(0),
+    });
+    let retry = RetryBackend::new(flaky, 1, Duration::from_millis(1));
+    let cipher = Cipher::from_key(&[7; 32], CipherAlgorithm::default());
+    let counters = Collection::new("counters");
+
+    let updated = counters
+        .update(&retry, &cipher, "c", |count: &mut u64| {
+            *count += 1;
+            Ok(Update::Write)
+        })
+        .await;
+
+    assert!(updated.is_err(), "{updated:?}");
+    let (count, _) = counters.get::<u64>(&retry, &cipher, "c").await.unwrap();
+    assert_eq!(count, Some(1));
 }
 
 #[tokio::test]

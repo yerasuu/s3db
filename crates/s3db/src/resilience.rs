@@ -510,6 +510,10 @@ impl RetryBackend {
     /// that retry now fails its own precondition against the object it
     /// just wrote. Re-reading and comparing the stored body before
     /// reporting `Conflict` tells the two cases apart.
+    ///
+    /// When that read fails too, its error is the answer: on a `Conflict` a
+    /// read-modify-write loop derives its change again, on top of the write
+    /// that may have landed.
     async fn run_put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         let mut attempt = 0;
         let mut retried_after_failure = false;
@@ -525,11 +529,11 @@ impl RetryBackend {
                     // single, unretried attempt that a read-after-write
                     // hiccup could turn into a false `Conflict` for a write
                     // that actually landed.
-                    match self.confirm_own_write(key, &body).await {
-                        Ok(true) => return Ok(Cas::Ok),
-                        Ok(false) => return Ok(Cas::Conflict),
-                        Err(_) => return Ok(Cas::Conflict),
-                    }
+                    return match self.confirm_own_write(key, &body).await {
+                        Ok(true) => Ok(Cas::Ok),
+                        Ok(false) => Ok(Cas::Conflict),
+                        Err(err) => Err(err.context(format!("couldn't tell whether the write to {key} landed"))),
+                    };
                 }
                 Ok(value) => return Ok(value),
                 Err(err) if crate::backend::is_permanent(&err) => return Err(err),

@@ -100,10 +100,31 @@ async fn a_run_that_takes_over_never_transforms_what_the_other_wrote() {
     }
 }
 
+async fn assert_transformed_once(backend: &Faulty, cipher: &Cipher) {
+    for name in ["a", "b"] {
+        let (value, _) = PEOPLE.get::<New>(backend, cipher, name).await.unwrap();
+        assert_eq!(value.unwrap().display, name.to_uppercase());
+    }
+}
+
+/// The rewrite of `a` lands and is answered as if somebody else's had.
+#[tokio::test]
+async fn a_rewrite_taken_for_someone_elses_is_not_repeated() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = people(dir.path()).await;
+    backend.next(Op::Put, A, Fault::LandThenConflict);
+
+    let report = rename(backend.clone(), cipher.clone()).await.unwrap();
+
+    assert!(!backend.has_faults());
+    assert_eq!((report.is_clean(), report.rewritten), (true, 2));
+    assert_transformed_once(&backend, &cipher).await;
+}
+
 /// The rewrite of `a` lands and its reply is lost. The retry conflicts with it,
 /// and the reads that would tell whose write is there fail too.
 #[tokio::test]
-async fn a_rewrite_the_retrying_layer_takes_for_someone_elses_is_not_repeated() {
+async fn a_rewrite_that_could_not_be_confirmed_is_not_repeated_by_the_next_run() {
     let dir = tempfile::tempdir().unwrap();
     let (faulty, cipher) = people(dir.path()).await;
     faulty.next(Op::Put, A, Fault::LandThenFail);
@@ -113,14 +134,10 @@ async fn a_rewrite_the_retrying_layer_takes_for_someone_elses_is_not_repeated() 
     }
     let retrying: Arc<dyn Backend> = Arc::new(RetryBackend::new(faulty.clone(), 1, Duration::from_millis(1)));
 
-    let report = rename(retrying, cipher.clone()).await.unwrap();
-
+    assert!(rename(retrying, cipher.clone()).await.is_err());
     assert!(!faulty.has_faults());
-    assert_eq!((report.is_clean(), report.rewritten), (true, 2));
-    for name in ["a", "b"] {
-        let (value, _) = PEOPLE.get::<New>(faulty.as_ref(), &cipher, name).await.unwrap();
-        assert_eq!(value.unwrap().display, name.to_uppercase());
-    }
+    assert!(rename(faulty.clone(), cipher.clone()).await.unwrap().is_clean());
+    assert_transformed_once(&faulty, &cipher).await;
 }
 
 /// Unencrypted on S3, an identical record has an identical etag, and saving it

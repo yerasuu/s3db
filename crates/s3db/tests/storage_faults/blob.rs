@@ -1,7 +1,6 @@
 use crate::faulty::{Fault, Faulty, Op};
-use s3db::{Backend, Blob, BlobManifest, Cas, Cipher, RetryBackend, list_all_keys, put_json};
+use s3db::{Backend, Blob, BlobManifest, Cas, Cipher, list_all_keys, put_json};
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::oneshot;
 
 const DOCS: Blob = Blob::new("docs");
@@ -215,9 +214,8 @@ async fn a_blob_of_many_parts_is_assembled_in_order() {
     assert_eq!(read(&backend, &cipher, "a").await, Some(body));
 }
 
-/// `RetryBackend` answers `Conflict` for a write of its own that landed without
-/// a reply, when it can't read back what the retry ran into. `reads_fail` is how
-/// many reads of the manifest fail from then on.
+/// A client that repeats a write by itself answers `Conflict` when the first one
+/// had landed. `reads_fail` is how many reads of the manifest fail from then on.
 async fn put_that_conflicts_with_itself(
     backend: &Arc<Faulty>,
     cipher: &Cipher,
@@ -225,16 +223,13 @@ async fn put_that_conflicts_with_itself(
     reads_fail: usize,
 ) -> anyhow::Result<Cas> {
     let etag = backend.get(MANIFEST).await?.1;
-    let arm = Arc::clone(backend);
-    let reads = async move {
-        for _ in 0..reads_fail {
-            arm.next(Op::Get, MANIFEST, Fault::Fail);
-        }
-    };
-    backend.next(Op::Put, MANIFEST, Fault::LandThenFail);
-    backend.next(Op::Put, MANIFEST, Fault::After(Box::pin(reads)));
-    let retrying = RetryBackend::new(backend.clone(), 1, Duration::from_millis(1));
-    let cas = DOCS.put(&retrying, cipher, "a", body, etag.as_deref()).await;
+    backend.next(Op::Put, MANIFEST, Fault::LandThenConflict);
+    // The one that comes before the write.
+    backend.next(Op::Get, MANIFEST, Fault::After(Box::pin(async {})));
+    for _ in 0..reads_fail {
+        backend.next(Op::Get, MANIFEST, Fault::Fail);
+    }
+    let cas = DOCS.put(backend.as_ref(), cipher, "a", body, etag.as_deref()).await;
     assert!(!backend.has_faults());
     cas
 }
@@ -244,8 +239,7 @@ async fn a_put_that_conflicts_with_its_own_write_is_a_success() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
     for body in [&b"created"[..], b"overwritten"] {
-        // Both reads of the retry layer, not the one of the blob.
-        let cas = put_that_conflicts_with_itself(&backend, &cipher, body, 2).await;
+        let cas = put_that_conflicts_with_itself(&backend, &cipher, body, 0).await;
         assert_eq!(cas.unwrap(), Cas::Ok);
         assert_eq!(read(&backend, &cipher, "a").await.as_deref(), Some(body));
         let parts = list_all_keys(backend.as_ref(), "docs/.parts/a/").await.unwrap();
@@ -258,7 +252,7 @@ async fn a_put_that_conflicts_with_its_own_write_is_a_success() {
 async fn a_put_that_cannot_look_into_its_conflict_keeps_its_parts() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
-    let cas = put_that_conflicts_with_itself(&backend, &cipher, b"new", 4).await;
+    let cas = put_that_conflicts_with_itself(&backend, &cipher, b"new", 1).await;
     assert_eq!(cas.unwrap(), Cas::Conflict);
     assert_eq!(read(&backend, &cipher, "a").await.as_deref(), Some(&b"new"[..]));
 }
