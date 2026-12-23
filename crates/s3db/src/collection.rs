@@ -1047,19 +1047,40 @@ impl Collection {
     /// deletes and age out old [`PurgeState::Purged`] ones. A separate scan
     /// from [`Self::list_names`] on purpose: tombstones live under
     /// `.deleted/`, a namespace `list_names` explicitly excludes.
+    ///
+    /// # Errors
+    ///
+    /// When the listing fails or any tombstone can't be read: the first such
+    /// failure, after every one of them was tried and logged.
     pub async fn list_tombstones(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<Vec<(String, Tombstone)>> {
+        let (tombstones, failure) = self.scan_tombstones(backend, cipher).await?;
+        failure.map_or(Ok(tombstones), Err)
+    }
+
+    /// [`Self::list_tombstones`], with what could be read next to the first
+    /// failure, for the sweep that must not leave those waiting on a bad one.
+    pub(crate) async fn scan_tombstones(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+    ) -> Result<(Vec<(String, Tombstone)>, Option<anyhow::Error>)> {
         let scan_prefix = format!("{}/.deleted/", self.prefix);
         let mut out = Vec::new();
+        let mut first_failure = None;
         for key in list_all_keys(backend, &scan_prefix).await? {
             let Some(name) = key.strip_prefix(&scan_prefix).and_then(|s| s.strip_suffix(".json")) else {
                 continue;
             };
-            let (tombstone, etag) = get_json::<Tombstone>(backend, &key, cipher).await?;
-            if etag.is_some() {
-                out.push((name.to_string(), tombstone));
+            match get_json::<Tombstone>(backend, &key, cipher).await {
+                Ok((tombstone, Some(_))) => out.push((name.to_string(), tombstone)),
+                Ok((_, None)) => {}
+                Err(error) => {
+                    tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't read a tombstone, skipping it");
+                    first_failure.get_or_insert(error.context(format!("reading the tombstone of {name}")));
+                }
             }
         }
-        Ok(out)
+        Ok((out, first_failure))
     }
 
     /// Retries the underlying delete for a [`PurgeState::Pending`]

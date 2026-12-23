@@ -169,6 +169,33 @@ async fn a_delete_that_landed_unconfirmed_settles_on_the_retry() {
     }
 }
 
+/// One bad record used to end the sweep before any retry.
+#[tokio::test]
+async fn an_unreadable_tombstone_does_not_keep_the_others_from_being_retried() {
+    for engine in ENGINES {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = setup(dir.path(), engine);
+        // Listed before the tombstone of "a".
+        backend
+            .put_cas("users/.deleted/0.json", b"damaged".to_vec(), None)
+            .await
+            .unwrap();
+        create(&backend, &cipher, 1).await;
+        delete_with(&backend, &cipher, Fault::DoesNotLand).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let config = GcConfig {
+            tombstone_retry_age: Duration::ZERO,
+            ..GcConfig::default()
+        };
+
+        let error = sweep(&backend, &cipher, &USERS, &config).await.unwrap_err();
+
+        assert!(error.to_string().contains("tombstone of 0"), "{engine:?}: {error:#}");
+        assert_eq!(value(&backend, &cipher).await, None, "{engine:?}");
+        assert!(USERS.list_tombstones(&backend, &cipher).await.is_err(), "{engine:?}");
+    }
+}
+
 /// A tombstone without an etag (the entry couldn't be archived) can't tell its own generation from a later one.
 #[tokio::test]
 async fn a_tombstone_without_an_etag_deletes_nothing() {

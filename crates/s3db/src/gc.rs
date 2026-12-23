@@ -66,6 +66,12 @@ pub struct GcReport {
 /// traffic -- every step here is the same best-effort, idempotent operation
 /// `Collection` itself already exposes, just driven periodically instead of
 /// only at the moment of the original `delete`/`put_versioned` call.
+///
+/// # Errors
+///
+/// A tombstone that can't be read doesn't stop the rest of the sweep: the first
+/// such failure is returned once it is over. The history of that entry is kept,
+/// since nothing tells which version [`Collection::restore`] needs.
 pub async fn sweep(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -75,7 +81,8 @@ pub async fn sweep(
     let mut report = GcReport::default();
     let now = now_ms();
 
-    for (name, tombstone) in collection.list_tombstones(backend, cipher).await? {
+    let (tombstones, mut first_failure) = collection.scan_tombstones(backend, cipher).await?;
+    for (name, tombstone) in tombstones {
         match tombstone.purge_state {
             PurgeState::Pending => {
                 if now.saturating_sub(tombstone.deleted_at_ms) <= config.tombstone_retry_age.as_millis() as u64 {
@@ -134,7 +141,13 @@ pub async fn sweep(
                 // Read here and not from the list taken above: a `delete`
                 // may have landed since. An archive can be older than the
                 // delete that relies on it, so its age says nothing.
-                let tombstone = collection.tombstone(backend, cipher, &name).await?;
+                let tombstone = match collection.tombstone(backend, cipher, &name).await {
+                    Ok(tombstone) => tombstone,
+                    Err(error) => {
+                        first_failure.get_or_insert(error.context(format!("reading the tombstone of {name}")));
+                        continue;
+                    }
+                };
                 if tombstone.and_then(|t| t.restore_etag).as_ref() == Some(&version) {
                     continue;
                 }
@@ -144,5 +157,5 @@ pub async fn sweep(
         }
     }
 
-    Ok(report)
+    first_failure.map_or(Ok(report), Err)
 }

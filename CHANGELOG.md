@@ -360,6 +360,9 @@ Changes since v0.6.3.
   `Collection::created_at` is still the first creation. Entries created again by
   v0.6.3, or with plain `put`, can't be told apart. Archiving a version takes one
   more read.
+- `gc::sweep` goes on past a tombstone it can't read, keeping that entry's
+  history, and returns the first such error at the end. One damaged record kept
+  every other delete from being retried.
 - `Blob::delete` keeps nested blobs, and the parts of a blob being created under
   the same name at the same time.
 - `Blob::put` no longer deletes the parts of the blob it has just stored when a

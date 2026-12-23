@@ -4,7 +4,7 @@
 
 use s3db::cipher::SALT_LEN;
 use s3db::gc::sweep;
-use s3db::{Cipher, Collection, GcConfig, LocalBackend, LocalEngine, LocalParams};
+use s3db::{Backend, Cipher, Collection, GcConfig, LocalBackend, LocalEngine, LocalParams};
 use std::time::Duration;
 
 #[tokio::test]
@@ -45,4 +45,41 @@ async fn sweep_prunes_a_deleted_entrys_history_but_keeps_it_restorable() {
     };
     sweep(&backend, &cipher, &coll, &forget_tombstone).await.unwrap();
     assert!(coll.list_versions(&backend, "a").await.unwrap().is_empty());
+}
+
+/// Which version `restore` needs is only in the tombstone, so a bad one keeps
+/// that entry's whole history and nothing else's.
+#[tokio::test]
+async fn an_unreadable_tombstone_does_not_stop_history_pruning() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = LocalBackend::new(&LocalParams {
+        bucket: dir.path().to_string_lossy().into_owned(),
+        engine: LocalEngine::Files,
+    });
+    let cipher = Cipher::derive("test passphrase", &[9u8; SALT_LEN]).unwrap();
+    let coll = Collection::new("widgets");
+    // "0" is listed, and so swept, before "a".
+    for name in ["0", "a"] {
+        coll.put_versioned(&backend, &cipher, name, &1u32, None).await.unwrap();
+        let (_, etag) = coll.get::<u32>(&backend, &cipher, name).await.unwrap();
+        coll.put_versioned(&backend, &cipher, name, &2u32, etag.as_deref())
+            .await
+            .unwrap();
+    }
+    coll.delete(&backend, &cipher, "0").await.unwrap();
+    let (_, etag) = backend.get("widgets/.deleted/0.json").await.unwrap();
+    backend
+        .put_cas("widgets/.deleted/0.json", b"damaged".to_vec(), etag.as_deref())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let config = GcConfig {
+        history_max_age: Some(Duration::ZERO),
+        ..GcConfig::default()
+    };
+
+    assert!(sweep(&backend, &cipher, &coll, &config).await.is_err());
+
+    assert!(coll.list_versions(&backend, "a").await.unwrap().is_empty());
+    assert_eq!(coll.list_versions(&backend, "0").await.unwrap().len(), 2);
 }
