@@ -720,9 +720,17 @@ where
         report.scanned += 1;
         match transform(old).with_context(|| format!("migrating {entry_key}"))? {
             Rewrite::Write(new) => {
-                // A conflict is the other run's write landing first.
                 if put_json(backend, &entry_key, &new, Some(&etag), cipher).await? == Cas::Ok {
                     report.rewritten += 1;
+                } else if backend.get(&entry_key).await?.1.as_ref() == Some(&etag) {
+                    // Usually a conflict is the other run's write landing
+                    // first. But S3 also answers one while a write is in
+                    // flight, and that one may still fail: moving on would
+                    // leave the entry in the old shape for good.
+                    bail!(
+                        "migrate: {entry_key} is being written by something else and hasn't changed yet -- run the \
+                         migration again to continue from it"
+                    );
                 }
             }
             Rewrite::Keep => {

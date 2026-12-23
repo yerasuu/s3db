@@ -231,6 +231,23 @@ async fn a_run_that_dies_on_any_write_resumes_without_repeating_one() {
     }
 }
 
+/// S3 also answers a conflict while another conditional write to the key is in
+/// flight, and that one may never land.
+#[tokio::test]
+async fn a_resume_does_not_take_a_conflict_that_changed_nothing_for_a_landed_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let (faulty, backend, cipher) = people(dir.path()).await;
+
+    faulty.on_puts("people/c.json", &[Fault::Fail, Fault::Conflict]);
+    assert!(rename(&backend, &cipher).await.is_err());
+    let err = rename(&backend, &cipher).await.unwrap_err().to_string();
+    assert!(err.contains("people/c.json"), "{err}");
+
+    let report = rename(&backend, &cipher).await.unwrap();
+    assert_eq!((report.scanned, report.rewritten), (2, 2), "c and d were left");
+    assert_all_migrated_once(&backend, &cipher).await;
+}
+
 /// The write that beat this run's changed the etag without migrating the
 /// entry, so the etag seen before it must not be what a resume compares with.
 #[tokio::test]
