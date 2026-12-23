@@ -10,6 +10,8 @@
   Findings). No oversized files — a module outgrowing its siblings becomes a directory module.
 - Every test lives in the crate's `tests/` and exercises only the public surface — no inline `mod tests {}`, no sibling
   `tests.rs`, no test-only visibility (`test-util` features, `#[cfg(test)] pub`).
+  One exception, by owner decision: the existing tests under `tests/unit/` that need private items are compiled into
+  the library via `#[path]`. Don't add to them what the public surface can test.
 
 ## Commits and branches
 
