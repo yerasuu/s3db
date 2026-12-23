@@ -29,6 +29,12 @@
 //! puts this cache in the stack, so that applies to every deployment with more
 //! than one process.
 //!
+//! A write through this cache that returns an error, doesn't confirm every
+//! delete, or is abandoned by its caller may still be applied later, and nothing
+//! says when. Its keys are then left out of the cache for [`CacheConfig::ttl`].
+//! One that lands after that is, for this cache, a write made elsewhere: what
+//! was read before it can be served for up to a `ttl` more.
+//!
 //! `put_cas`/`delete_cas` are unaffected in outcome: the driver compares the
 //! etag, a stale one is a `Conflict`, and the conflict drops the stale entry
 //! so the retry reads the current version. What is *not* safe is acting on a
@@ -118,9 +124,9 @@ impl Default for CacheConfig {
     }
 }
 
-/// Slots in [`Index::writes`]. Keys share them by hash, so the counters stay
-/// a fixed size however many keys pass through; two keys colliding only costs
-/// an insert that could have been kept.
+/// Slots in [`Index::writes`] and [`Index::unconfirmed`]. Keys share them by
+/// hash, so both stay a fixed size however many keys pass through; two keys
+/// colliding only costs inserts that could have been kept.
 const WRITE_SLOTS: usize = 256;
 
 /// One cached object. `body` is whatever the backing needs to find the bytes
@@ -151,6 +157,9 @@ struct Index<B> {
     entries: lru::LruCache<String, Entry<B>>,
     total_bytes: usize,
     writes: [u64; WRITE_SLOTS],
+    /// When a write that may still land was last given up on.
+    unconfirmed: [Option<Instant>; WRITE_SLOTS],
+    ttl: Duration,
     /// Bodies no entry refers to any more, for the backing to dispose of
     /// after releasing the lock.
     dead: Vec<B>,
@@ -163,6 +172,8 @@ impl<B: Clone> Index<B> {
             entries: lru::LruCache::new(capacity),
             total_bytes: 0,
             writes: [0; WRITE_SLOTS],
+            unconfirmed: [None; WRITE_SLOTS],
+            ttl: config.ttl,
             dead: Vec::new(),
         }
     }
@@ -180,9 +191,9 @@ impl<B: Clone> Index<B> {
         }
     }
 
-    fn lookup(&mut self, key: &str, ttl: Duration) -> Option<(B, Option<String>)> {
+    fn lookup(&mut self, key: &str) -> Option<(B, Option<String>)> {
         let hit = self.entries.get(key)?;
-        if hit.read_at.elapsed() >= ttl {
+        if hit.read_at.elapsed() >= self.ttl {
             self.discard(key);
             return None;
         }
@@ -190,10 +201,12 @@ impl<B: Clone> Index<B> {
     }
 
     /// Whether what a read brought back may be cached: not if this process
-    /// has written the key since the read began, and not over an entry whose
-    /// own read began later.
+    /// has written the key since the read began, not within a TTL of a write
+    /// left unconfirmed, and not over an entry whose own read began later.
     fn accepts(&self, key: &str, ticket: &ReadTicket) -> bool {
-        self.writes[Self::slot(key)] == ticket.writes
+        let slot = Self::slot(key);
+        self.writes[slot] == ticket.writes
+            && self.unconfirmed[slot].is_none_or(|at| ticket.started.saturating_duration_since(at) >= self.ttl)
             && self
                 .entries
                 .peek(key)
@@ -237,6 +250,13 @@ impl<B: Clone> Index<B> {
         let writes = &mut self.writes[Self::slot(key)];
         *writes = writes.wrapping_add(1);
         self.discard(key);
+    }
+
+    /// [`Self::invalidate`] for a write that may be applied after this: what is
+    /// read from now on may still be the value it replaces.
+    fn invalidate_unconfirmed(&mut self, key: &str) {
+        self.invalidate(key);
+        self.unconfirmed[Self::slot(key)] = Some(Instant::now());
     }
 
     /// Drops `key`'s entry if `is_lost` recognises its body: by the time a
@@ -481,20 +501,27 @@ impl Store {
         }
     }
 
-    fn invalidate(&self, key: &str) {
+    fn invalidate(&self, key: &str, confirmed: bool) {
+        fn apply<B: Clone>(index: &mut Index<B>, key: &str, confirmed: bool) {
+            if confirmed {
+                index.invalidate(key);
+            } else {
+                index.invalidate_unconfirmed(key);
+            }
+        }
         match self {
-            Store::Memory { index } => with_index(index, |index| index.invalidate(key)),
-            Store::Disk { index, .. } => with_index(index, |index| index.invalidate(key)),
+            Store::Memory { index } => with_index(index, |index| apply(index, key, confirmed)),
+            Store::Disk { index, .. } => with_index(index, |index| apply(index, key, confirmed)),
             // The row stays until the next insert's transaction takes it.
-            Store::Redb { index, .. } => lock(index).invalidate(key),
+            Store::Redb { index, .. } => apply(&mut lock(index), key, confirmed),
         }
     }
 
-    async fn get_fresh(&self, key: &str, ttl: Duration) -> Option<(Vec<u8>, Option<String>)> {
+    async fn get_fresh(&self, key: &str) -> Option<(Vec<u8>, Option<String>)> {
         match self {
-            Store::Memory { index } => with_index(index, |index| index.lookup(key, ttl)),
+            Store::Memory { index } => with_index(index, |index| index.lookup(key)),
             Store::Disk { index, .. } => {
-                let (path, etag) = with_index(index, |index| index.lookup(key, ttl))?;
+                let (path, etag) = with_index(index, |index| index.lookup(key))?;
                 match tokio::fs::read(&**path).await {
                     Ok(bytes) => Some((bytes, etag)),
                     Err(_) => {
@@ -508,7 +535,7 @@ impl Store {
             }
             Store::Redb { index, db, .. } => {
                 let db = db.clone()?;
-                let (row, etag) = lock(index).lookup(key, ttl)?;
+                let (row, etag) = lock(index).lookup(key)?;
                 match tokio::task::spawn_blocking(move || read_row(&db, row)).await {
                     Ok(Ok(Some(bytes))) => Some((bytes, etag)),
                     // Unreadable, or replaced and deleted since the lookup.
@@ -584,17 +611,26 @@ impl Store {
     }
 }
 
-/// Invalidates `keys` when dropped, so a write whose caller stops waiting for
-/// it still does: the driver may have applied it by then.
-struct InvalidateOnDrop<'a> {
+/// A write on its way to the driver. Its keys are invalidated on drop, so that
+/// a caller who stops waiting for it doesn't keep the old values.
+struct PendingWrite<'a> {
     store: &'a Store,
     keys: Vec<&'a str>,
+    confirmed: bool,
 }
 
-impl Drop for InvalidateOnDrop<'_> {
+impl PendingWrite<'_> {
+    /// `confirmed` is false when the answer leaves open that the write is
+    /// still to be applied.
+    fn finish(mut self, confirmed: bool) {
+        self.confirmed = confirmed;
+    }
+}
+
+impl Drop for PendingWrite<'_> {
     fn drop(&mut self) {
         for key in &self.keys {
-            self.store.invalidate(key);
+            self.store.invalidate(key, self.confirmed);
         }
     }
 }
@@ -635,8 +671,10 @@ impl crate::atomic::AtomicBackend for CachedBackend {
             .inner
             .as_atomic()
             .context("CachedBackend::commit_batch: the wrapped backend has no native transaction")?;
-        let _invalidate = self.invalidate_on_drop(touched.iter().map(String::as_str));
-        inner.commit_batch(ops).await
+        let write = self.pending_write(touched.iter().map(String::as_str));
+        let result = inner.commit_batch(ops).await;
+        write.finish(result.is_ok());
+        result
     }
 }
 
@@ -656,7 +694,7 @@ impl CachedBackend {
     }
 
     async fn get_fresh(&self, key: &str) -> Option<(Vec<u8>, Option<String>)> {
-        self.store.get_fresh(key, self.config.ttl).await
+        self.store.get_fresh(key).await
     }
 
     /// Reads `key` from the driver and caches the answer, unless a write
@@ -671,10 +709,11 @@ impl CachedBackend {
         Ok((bytes, etag))
     }
 
-    fn invalidate_on_drop<'a>(&'a self, keys: impl IntoIterator<Item = &'a str>) -> InvalidateOnDrop<'a> {
-        InvalidateOnDrop {
+    fn pending_write<'a>(&'a self, keys: impl IntoIterator<Item = &'a str>) -> PendingWrite<'a> {
+        PendingWrite {
             store: &self.store,
             keys: keys.into_iter().collect(),
+            confirmed: false,
         }
     }
 }
@@ -707,7 +746,7 @@ impl Backend for CachedBackend {
     /// the old entry would undo the eviction.
     fn evict(&self, key: &str) {
         self.inner.evict(key);
-        self.store.invalidate(key);
+        self.store.invalidate(key, true);
     }
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
@@ -727,10 +766,10 @@ impl Backend for CachedBackend {
     /// reasoning `RequestCache` uses: there's no confirmed body to cache,
     /// so a forced re-fetch on the next `get` is the only correct fallback.
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        let invalidate = self.invalidate_on_drop([key]);
+        let write = self.pending_write([key]);
         let result = self.inner.put_cas(key, body, expected_etag).await;
         // Before the refresh, whose own read this would otherwise refuse.
-        drop(invalidate);
+        write.finish(result.is_ok());
         if matches!(result, Ok(Cas::Ok)) {
             // The write itself succeeded; failing to refresh only leaves the
             // key uncached.
@@ -740,20 +779,26 @@ impl Backend for CachedBackend {
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        let _invalidate = self.invalidate_on_drop([key]);
-        self.inner.delete(key).await
+        let write = self.pending_write([key]);
+        let result = self.inner.delete(key).await;
+        write.finish(result.as_ref().is_ok_and(DeleteOutcome::all_confirmed));
+        result
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
-        let _invalidate = self.invalidate_on_drop(keys.iter().map(String::as_str));
-        self.inner.delete_many(keys).await
+        let write = self.pending_write(keys.iter().map(String::as_str));
+        let result = self.inner.delete_many(keys).await;
+        write.finish(result.as_ref().is_ok_and(DeleteOutcome::all_confirmed));
+        result
     }
 
     /// Invalidates whatever the outcome: a `Conflict` means the stored value
     /// moved past what this cache may hold, an `Err` leaves it unknown.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
-        let _invalidate = self.invalidate_on_drop([key]);
-        self.inner.delete_cas(key, expected_etag).await
+        let write = self.pending_write([key]);
+        let result = self.inner.delete_cas(key, expected_etag).await;
+        write.finish(result.is_ok());
+        result
     }
 
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<crate::backend::ListPage> {
@@ -772,8 +817,10 @@ impl Backend for CachedBackend {
     /// is not cached, being too large to buffer is why it is streamed.
     #[cfg(feature = "streaming")]
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
-        let _invalidate = self.invalidate_on_drop([key]);
-        self.inner.put_stream(key, source).await
+        let write = self.pending_write([key]);
+        let result = self.inner.put_stream(key, source).await;
+        write.finish(result.is_ok());
+        result
     }
 
     #[cfg(feature = "streaming")]
@@ -826,7 +873,7 @@ impl<T> TypedCache<T> {
     /// the caller still has to fall back to [`Self::begin_read`] and a real
     /// `get` on `None`.
     pub fn get(&self, name: &str) -> Option<(Arc<T>, Option<String>)> {
-        with_index(&self.index, |index| index.lookup(name, self.config.ttl))
+        with_index(&self.index, |index| index.lookup(name))
     }
 
     /// Announces a read of `name` from the backend. Call it before the read

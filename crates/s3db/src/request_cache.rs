@@ -25,10 +25,11 @@ type CachedGet = (Vec<u8>, Option<String>);
 /// etag isn't worth the risk of getting it wrong, a forced re-fetch is cheap
 /// and always correct.
 ///
-/// A write whose future is dropped before the inner backend answers may still
-/// be applied, at any later moment (a commit on a blocking thread, a request
-/// already sent): the keys it touched are read from the inner backend for the
-/// rest of this cache's life.
+/// A write that returns an error, doesn't confirm every delete, or whose future
+/// is dropped before the inner backend answers may still be applied, at any
+/// later moment (a commit on a blocking thread, a request already sent): the
+/// keys it touched are read from the inner backend for the rest of this cache's
+/// life.
 #[derive(Debug)]
 pub struct RequestCache {
     inner: Arc<dyn Backend>,
@@ -43,8 +44,8 @@ pub struct RequestCache {
 #[derive(Debug, Default)]
 struct Reads {
     cached: HashMap<String, CachedGet>,
-    /// Keys of abandoned writes, never memoized again: nothing tells when, or
-    /// whether, such a write lands.
+    /// Keys of unconfirmed writes, never memoized again: nothing tells when,
+    /// or whether, such a write lands.
     unsettled: HashSet<String>,
 }
 
@@ -53,12 +54,14 @@ struct Reads {
 struct PendingWrite<'a> {
     cache: &'a RequestCache,
     keys: Vec<&'a str>,
-    answered: bool,
+    confirmed: bool,
 }
 
 impl PendingWrite<'_> {
-    fn answered(mut self) {
-        self.answered = true;
+    /// `confirmed` is false when the answer leaves open that the write is
+    /// still to be applied.
+    fn finish(mut self, confirmed: bool) {
+        self.confirmed = confirmed;
     }
 }
 
@@ -66,7 +69,7 @@ impl Drop for PendingWrite<'_> {
     fn drop(&mut self) {
         let mut reads = self.cache.reads();
         self.cache.invalidate(&mut reads, &self.keys);
-        if !self.answered {
+        if !self.confirmed {
             reads.unsettled.extend(self.keys.iter().map(|key| key.to_string()));
         }
     }
@@ -100,7 +103,7 @@ impl RequestCache {
         PendingWrite {
             cache: self,
             keys: keys.into_iter().collect(),
-            answered: false,
+            confirmed: false,
         }
     }
 }
@@ -115,7 +118,7 @@ impl crate::atomic::AtomicBackend for RequestCache {
             .context("RequestCache::commit_batch: the wrapped backend has no native transaction")?;
         let write = self.pending_write(touched.iter().map(String::as_str));
         let result = inner.commit_batch(ops).await;
-        write.answered();
+        write.finish(result.is_ok());
         result
     }
 }
@@ -165,28 +168,28 @@ impl Backend for RequestCache {
         // stored value may have changed underneath us since our last read.
         let write = self.pending_write([key]);
         let result = self.inner.put_cas(key, body, expected_etag).await;
-        write.answered();
+        write.finish(result.is_ok());
         result
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         let write = self.pending_write([key]);
         let result = self.inner.delete(key).await;
-        write.answered();
+        write.finish(result.as_ref().is_ok_and(DeleteOutcome::all_confirmed));
         result
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         let write = self.pending_write(keys.iter().map(String::as_str));
         let result = self.inner.delete_many(keys).await;
-        write.answered();
+        write.finish(result.as_ref().is_ok_and(DeleteOutcome::all_confirmed));
         result
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         let write = self.pending_write([key]);
         let result = self.inner.delete_cas(key, expected_etag).await;
-        write.answered();
+        write.finish(result.is_ok());
         result
     }
 
@@ -204,10 +207,9 @@ impl Backend for RequestCache {
 
     #[cfg(feature = "streaming")]
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
-        // Also on error: a failed upload may still have landed.
         let write = self.pending_write([key]);
         let result = self.inner.put_stream(key, source).await;
-        write.answered();
+        write.finish(result.is_ok());
         result
     }
 

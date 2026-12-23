@@ -90,6 +90,12 @@ pub struct ListPage {
 }
 
 impl DeleteOutcome {
+    /// An unconfirmed key is as unknown as a failed call: a cache must not
+    /// take it for deleted, nor for still there.
+    pub(crate) fn all_confirmed(&self) -> bool {
+        self.confirmed >= self.attempted
+    }
+
     /// Sums a batch of per-key outcomes into one — every driver's
     /// `delete_many` fans out to individual deletes and needs to fold the
     /// results back into a single [`DeleteOutcome`].

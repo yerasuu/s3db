@@ -113,6 +113,8 @@ Changes since v0.6.3.
 
 - Caches no longer keep a value read before a concurrent write, delete or
   `put_stream`, and on-disk caches sharing a `dir` no longer interfere.
+- A write that fails or is cancelled may still land: `CachedBackend` leaves its
+  keys uncached for one `ttl`, `RequestCache` for the rest of its life.
 - `WriteCoalescer` keeps a write pending, and retries, until it is stored.
 - Circuit breaker: a cancelled trial call reopens it, permanent errors don't
   open it, and a zero limit is treated as one.

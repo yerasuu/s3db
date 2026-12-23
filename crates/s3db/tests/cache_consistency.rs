@@ -2,6 +2,7 @@
 //! written: every backing, through the public surface.
 
 use anyhow::Result;
+use s3db::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use s3db::{
     Backend, CacheBacking, CacheConfig, CachedBackend, Cas, DeleteOutcome, LocalBackend, LocalEngine, LocalParams,
     TypedCache,
@@ -20,6 +21,7 @@ struct Driver {
     gets: AtomicUsize,
     hold_next_get: AtomicBool,
     hold_next_put: AtomicBool,
+    lose_next_write: AtomicBool,
     held: Semaphore,
     release: Semaphore,
 }
@@ -34,6 +36,7 @@ impl Driver {
             gets: AtomicUsize::new(0),
             hold_next_get: AtomicBool::new(false),
             hold_next_put: AtomicBool::new(false),
+            lose_next_write: AtomicBool::new(false),
             held: Semaphore::new(0),
             release: Semaphore::new(0),
         })
@@ -53,8 +56,24 @@ impl Driver {
         assert_eq!(cas.unwrap(), Cas::Ok);
     }
 
+    /// An error for a request that was sent: the store hasn't applied it, and
+    /// may still do so.
+    fn lose_if_told(&self) -> Result<()> {
+        anyhow::ensure!(!self.lose_next_write.swap(false, Ordering::SeqCst), "reply lost");
+        Ok(())
+    }
+
     fn gets(&self) -> usize {
         self.gets.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl AtomicBackend for Driver {
+    async fn commit_batch(&self, ops: Vec<BatchOp>) -> Result<BatchOutcome> {
+        self.lose_if_told()?;
+        let store = self.store.as_atomic().unwrap();
+        store.commit_batch(ops).await
     }
 }
 
@@ -70,15 +89,32 @@ impl Backend for Driver {
         answer
     }
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        self.lose_if_told()?;
         let answer = self.store.put_cas(key, body, expected_etag).await;
         self.hold_if(&self.hold_next_put).await;
         answer
     }
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.lose_if_told()?;
         self.store.delete(key).await
     }
+    /// A lost batch delete is reported the way S3 does it for single keys:
+    /// an `Ok` that confirms nothing.
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        if self.lose_next_write.swap(false, Ordering::SeqCst) {
+            return Ok(DeleteOutcome {
+                attempted: keys.len(),
+                confirmed: 0,
+            });
+        }
         self.store.delete_many(keys).await
+    }
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        self.lose_if_told()?;
+        self.store.delete_cas(key, expected_etag).await
+    }
+    fn as_atomic(&self) -> Option<&dyn AtomicBackend> {
+        Some(self)
     }
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
         self.store.list_prefix(prefix).await
@@ -88,6 +124,7 @@ impl Backend for Driver {
     }
     #[cfg(feature = "streaming")]
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
+        self.lose_if_told()?;
         self.store.put_stream(key, source).await
     }
     #[cfg(feature = "streaming")]
@@ -187,6 +224,127 @@ async fn a_cancelled_write_still_drops_the_cached_object() {
 
         assert_eq!(body(cached.as_ref(), "k").await, b"v2", "{backing:?}");
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Write {
+    PutCas,
+    Delete,
+    DeleteMany,
+    DeleteCas,
+    Batch,
+    #[cfg(feature = "streaming")]
+    Stream,
+}
+
+const WRITES: &[Write] = &[
+    Write::PutCas,
+    Write::Delete,
+    Write::DeleteMany,
+    Write::DeleteCas,
+    Write::Batch,
+    #[cfg(feature = "streaming")]
+    Write::Stream,
+];
+
+impl Write {
+    /// Writes `k` through `backend`, returning whether all of it was confirmed.
+    async fn send(self, backend: &dyn Backend, etag: &str, source: &Path) -> bool {
+        match self {
+            Write::PutCas => backend.put_cas("k", b"v2".to_vec(), Some(etag)).await.is_ok(),
+            Write::Delete => backend.delete("k").await.is_ok(),
+            Write::DeleteMany => {
+                let outcome = backend.delete_many(&["k".to_string()]).await.unwrap();
+                outcome.confirmed == outcome.attempted
+            }
+            Write::DeleteCas => backend.delete_cas("k", etag).await.is_ok(),
+            Write::Batch => {
+                let put = BatchOp::Put {
+                    key: "k".into(),
+                    body: b"v2".to_vec(),
+                    expected_etag: Some(etag.to_string()),
+                };
+                backend.as_atomic().unwrap().commit_batch(vec![put]).await.is_ok()
+            }
+            #[cfg(feature = "streaming")]
+            Write::Stream => backend.put_stream("k", source).await.is_ok(),
+        }
+    }
+
+    /// Applies to the store what [`Self::send`] asked for, and returns what
+    /// `k` then holds.
+    async fn land(self, driver: &Driver) -> Option<&'static [u8]> {
+        match self {
+            Write::Delete | Write::DeleteMany | Write::DeleteCas => {
+                driver.store.delete("k").await.unwrap();
+                None
+            }
+            _ => {
+                driver.write_elsewhere("k", b"v2").await;
+                Some(b"v2")
+            }
+        }
+    }
+}
+
+/// An error doesn't say the write won't happen: what is read before it lands
+/// must not be kept.
+#[tokio::test]
+async fn a_failed_write_that_lands_later_leaves_no_old_value_behind() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    std::fs::write(&source, b"v2").unwrap();
+    for (n, backing) in backings(root.path()).into_iter().enumerate() {
+        for &write in WRITES {
+            let driver = Driver::new(&root.path().join(format!("{n}-{write:?}")));
+            driver.write_elsewhere("k", b"v1").await;
+            let cached = cache(&driver, backing.clone());
+            let (_, etag) = cached.get("k").await.unwrap();
+
+            driver.lose_next_write.store(true, Ordering::SeqCst);
+            let confirmed = write.send(cached.as_ref(), &etag.unwrap(), &source).await;
+            assert!(!confirmed, "{write:?}");
+            assert_eq!(body(cached.as_ref(), "k").await, b"v1", "{write:?} {backing:?}");
+
+            let expected = write.land(&driver).await;
+            let (body, etag) = cached.get("k").await.unwrap();
+            assert_eq!(etag.map(|_| body).as_deref(), expected, "{write:?} {backing:?}");
+        }
+    }
+}
+
+/// Keeping a key out of the cache after a failed write lasts one TTL, not for
+/// the cache's whole life; an answered conflict doesn't start it at all.
+#[tokio::test]
+async fn a_failed_write_keeps_its_key_uncached_for_one_ttl() {
+    let root = tempfile::tempdir().unwrap();
+    let driver = Driver::new(root.path());
+    driver.write_elsewhere("k", b"v1").await;
+    let ttl = Duration::from_millis(500);
+    let cached = CachedBackend::new(
+        Arc::clone(&driver) as Arc<dyn Backend>,
+        CacheConfig {
+            ttl,
+            ..CacheConfig::default()
+        },
+    );
+    let driver_reads = async || {
+        let before = driver.gets();
+        cached.get("k").await.unwrap();
+        cached.get("k").await.unwrap();
+        driver.gets() - before
+    };
+
+    let conflict = cached.put_cas("k", b"v2".to_vec(), Some("stale")).await.unwrap();
+    assert_eq!(conflict, Cas::Conflict);
+    assert_eq!(driver_reads().await, 1, "cached after a conflict");
+
+    driver.lose_next_write.store(true, Ordering::SeqCst);
+    cached.delete("k").await.unwrap_err();
+    assert_eq!(driver_reads().await, 2, "uncached after a failed write");
+
+    tokio::time::sleep(ttl).await;
+    assert_eq!(driver_reads().await, 1, "cached again");
 }
 
 /// Replacing an entry must dispose of the old bytes, not of the ones it has

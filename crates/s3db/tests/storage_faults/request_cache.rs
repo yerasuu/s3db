@@ -151,15 +151,25 @@ async fn a_read_overtaken_by_an_upload_is_not_remembered() {
     assert_eq!(after_upload.await.as_deref(), Some(&b"new"[..]));
 }
 
-/// Applies each write only once `land` allows it and never replies, the way a
-/// commit on a blocking thread or a request already sent carries on after its
-/// caller has stopped waiting.
+/// Applies each write only once `land` allows it and never confirms it, the way
+/// a commit on a blocking thread or a request already sent carries on after its
+/// caller has stopped waiting, or has been told it failed.
 #[derive(Debug)]
 struct Unanswered {
     inner: Arc<LocalBackend>,
     started: Arc<Semaphore>,
     land: Arc<Semaphore>,
     landed: Arc<Semaphore>,
+    ending: Ending,
+}
+
+/// How the caller learns nothing about its write.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ending {
+    /// It stops waiting.
+    Cancelled,
+    /// It gets an error.
+    Failed,
 }
 
 impl Unanswered {
@@ -174,6 +184,9 @@ impl Unanswered {
             landed.add_permits(1);
         });
         self.started.add_permits(1);
+        if self.ending == Ending::Failed {
+            anyhow::bail!("reply lost");
+        }
         std::future::pending().await
     }
 }
@@ -256,9 +269,9 @@ enum Lands {
     AfterTheCancel,
 }
 
-/// Cancels `write` through the cache and returns what the cache answers once
-/// the write has been applied all the same.
-async fn read_after_cancelled(write: Write, lands: Lands) -> Option<Vec<u8>> {
+/// Cancels or fails `write` through the cache and returns what the cache
+/// answers once the write has been applied all the same.
+async fn read_after_unanswered(write: Write, ending: Ending, lands: Lands) -> Option<Vec<u8>> {
     let dir = tempfile::tempdir().unwrap();
     let backend = Arc::new(Unanswered {
         inner: Arc::new(LocalBackend::new(&LocalParams {
@@ -268,6 +281,7 @@ async fn read_after_cancelled(write: Write, lands: Lands) -> Option<Vec<u8>> {
         started: Arc::new(Semaphore::new(0)),
         land: Arc::new(Semaphore::new(0)),
         landed: Arc::new(Semaphore::new(0)),
+        ending,
     });
     backend.inner.put_cas("k", b"old".to_vec(), None).await.unwrap();
     let etag = backend.inner.get("k").await.unwrap().1.unwrap();
@@ -282,8 +296,13 @@ async fn read_after_cancelled(write: Write, lands: Lands) -> Option<Vec<u8>> {
         backend.land.add_permits(1);
         backend.landed.acquire().await.unwrap().forget();
     }
-    writer.abort();
-    assert!(writer.await.unwrap_err().is_cancelled());
+    match ending {
+        Ending::Cancelled => {
+            writer.abort();
+            assert!(writer.await.unwrap_err().is_cancelled());
+        }
+        Ending::Failed => writer.await.unwrap(),
+    }
     if lands == Lands::AfterTheCancel {
         // A read in between may still see the old value, but must not keep it.
         assert_eq!(cache.get("k").await.unwrap().0, b"old");
@@ -296,11 +315,11 @@ async fn read_after_cancelled(write: Write, lands: Lands) -> Option<Vec<u8>> {
 }
 
 #[tokio::test]
-async fn a_cancelled_write_leaves_no_old_value_behind() {
+async fn an_unanswered_write_leaves_no_old_value_behind() {
     let new = Some(&b"new"[..]);
     let put: Write = |cache, etag, _| {
         Box::pin(async move {
-            cache.put_cas("k", b"new".to_vec(), Some(etag)).await.unwrap();
+            drop(cache.put_cas("k", b"new".to_vec(), Some(etag)).await);
         })
     };
     let batch: Write = |cache, etag, _| {
@@ -310,22 +329,22 @@ async fn a_cancelled_write_leaves_no_old_value_behind() {
                 body: b"new".to_vec(),
                 expected_etag: Some(etag.to_string()),
             };
-            cache.as_atomic().unwrap().commit_batch(vec![put]).await.unwrap();
+            drop(cache.as_atomic().unwrap().commit_batch(vec![put]).await);
         })
     };
     let delete: Write = |cache, _, _| {
         Box::pin(async move {
-            cache.delete("k").await.unwrap();
+            drop(cache.delete("k").await);
         })
     };
     let delete_many: Write = |cache, _, _| {
         Box::pin(async move {
-            cache.delete_many(&["k".to_string()]).await.unwrap();
+            drop(cache.delete_many(&["k".to_string()]).await);
         })
     };
     let delete_cas: Write = |cache, etag, _| {
         Box::pin(async move {
-            cache.delete_cas("k", etag).await.unwrap();
+            drop(cache.delete_cas("k", etag).await);
         })
     };
     let writes = [
@@ -336,26 +355,30 @@ async fn a_cancelled_write_leaves_no_old_value_behind() {
         ("delete_cas", delete_cas, None),
     ];
 
-    for lands in [Lands::BeforeTheCancel, Lands::AfterTheCancel] {
-        for (name, write, expected) in writes {
-            let read = read_after_cancelled(write, lands).await;
-            assert_eq!(read.as_deref(), expected, "{name}, lands {lands:?}");
+    for ending in [Ending::Cancelled, Ending::Failed] {
+        for lands in [Lands::BeforeTheCancel, Lands::AfterTheCancel] {
+            for (name, write, expected) in writes {
+                let read = read_after_unanswered(write, ending, lands).await;
+                assert_eq!(read.as_deref(), expected, "{name}, {ending:?}, lands {lands:?}");
+            }
         }
     }
 }
 
 #[cfg(feature = "streaming")]
 #[tokio::test]
-async fn a_cancelled_upload_leaves_no_old_value_behind() {
+async fn an_unanswered_upload_leaves_no_old_value_behind() {
     let upload: Write = |cache, _, dir| {
         Box::pin(async move {
             let source = dir.join("source");
             std::fs::write(&source, b"new").unwrap();
-            cache.put_stream("k", &source).await.unwrap();
+            drop(cache.put_stream("k", &source).await);
         })
     };
-    for lands in [Lands::BeforeTheCancel, Lands::AfterTheCancel] {
-        let read = read_after_cancelled(upload, lands).await;
-        assert_eq!(read.as_deref(), Some(&b"new"[..]), "lands {lands:?}");
+    for ending in [Ending::Cancelled, Ending::Failed] {
+        for lands in [Lands::BeforeTheCancel, Lands::AfterTheCancel] {
+            let read = read_after_unanswered(upload, ending, lands).await;
+            assert_eq!(read.as_deref(), Some(&b"new"[..]), "{ending:?}, lands {lands:?}");
+        }
     }
 }
