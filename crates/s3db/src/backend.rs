@@ -253,6 +253,21 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
         bail!("streaming is disabled (enable s3db's `streaming` cargo feature)")
     }
 
+    /// Forgets whatever this backend or one it wraps has cached for `key`, so
+    /// that a `get` starting after this returns asks the driver again. For a
+    /// write made around the cache: by another process, or through the driver
+    /// directly. A read already on its way still answers its own caller, but
+    /// what it brings back is not cached.
+    ///
+    /// Only caches reachable through this trait are affected, not a
+    /// [`crate::TypedCache`], which has its own `invalidate`.
+    ///
+    /// The provided body does nothing, which is right for a driver. A
+    /// decorator has to forward it, or the caches under it keep their entry.
+    fn evict(&self, key: &str) {
+        let _ = key;
+    }
+
     /// Lets a caller downcast `&dyn Backend` back to its concrete type to
     /// check for a capability beyond this trait's minimal surface (see
     /// `crate::atomic::AtomicBackend`). No default body: the unsizing

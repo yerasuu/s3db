@@ -24,7 +24,8 @@
 //! another process, another `CachedBackend`, or the driver used directly --
 //! so for up to [`CacheConfig::ttl`] a `get` can return a version of the key
 //! that has since been replaced or deleted (or report as absent a key that has
-//! since been created). [`crate::resilience::build_resilient_backend`] always
+//! since been created). A caller that learns of such a write can end that early
+//! with [`Backend::evict`]. [`crate::resilience::build_resilient_backend`] always
 //! puts this cache in the stack, so that applies to every deployment with more
 //! than one process.
 //!
@@ -700,6 +701,13 @@ impl Backend for CachedBackend {
     /// staler than the cache itself holds.
     fn as_range(&self) -> Option<&dyn crate::range::RangeBackend> {
         self.inner.as_range()
+    }
+
+    /// Below first: refilling from a cache under this one that still held
+    /// the old entry would undo the eviction.
+    fn evict(&self, key: &str) {
+        self.inner.evict(key);
+        self.store.invalidate(key);
     }
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {

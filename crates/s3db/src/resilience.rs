@@ -214,6 +214,10 @@ impl Backend for MeteredBackend {
         self.inner.as_range()
     }
 
+    fn evict(&self, key: &str) {
+        self.inner.evict(key);
+    }
+
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
         let result = self.inner.get(key).await;
         self.record("get", &result);
@@ -479,6 +483,10 @@ impl Backend for RetryBackend {
 
     fn as_range(&self) -> Option<&dyn crate::range::RangeBackend> {
         self.inner.as_range()
+    }
+
+    fn evict(&self, key: &str) {
+        self.inner.evict(key);
     }
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
@@ -767,6 +775,10 @@ impl Backend for ThrottledBackend {
 
     fn as_range(&self) -> Option<&dyn crate::range::RangeBackend> {
         self.inner.as_range()
+    }
+
+    fn evict(&self, key: &str) {
+        self.inner.evict(key);
     }
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {

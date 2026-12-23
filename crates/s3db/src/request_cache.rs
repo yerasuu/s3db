@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 #[cfg(any(test, feature = "streaming"))]
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A cached `get` result: raw body plus its etag, exactly [`Backend::get`]'s
@@ -27,6 +28,10 @@ type CachedGet = (Vec<u8>, Option<String>);
 pub struct RequestCache {
     inner: Arc<dyn Backend>,
     reads: Mutex<HashMap<String, CachedGet>>,
+    /// Bumped under the `reads` lock by [`Backend::evict`], so that a read
+    /// begun before it isn't remembered. Not per key: the map only lives for
+    /// one request, so losing another key's read costs next to nothing.
+    evictions: AtomicU64,
 }
 
 impl RequestCache {
@@ -34,6 +39,7 @@ impl RequestCache {
         RequestCache {
             inner,
             reads: Mutex::new(HashMap::new()),
+            evictions: AtomicU64::new(0),
         }
     }
 }
@@ -75,12 +81,25 @@ impl Backend for RequestCache {
         self.inner.as_range()
     }
 
+    fn evict(&self, key: &str) {
+        // Below first, or a `get` in between would memoize the old entry again.
+        self.inner.evict(key);
+        let mut reads = self.reads.lock().unwrap();
+        self.evictions.fetch_add(1, Ordering::Relaxed);
+        reads.remove(key);
+    }
+
     async fn get(&self, key: &str) -> Result<CachedGet> {
         if let Some(hit) = self.reads.lock().unwrap().get(key) {
             return Ok(hit.clone());
         }
+        let evictions = self.evictions.load(Ordering::Relaxed);
         let value = self.inner.get(key).await?;
-        self.reads.lock().unwrap().insert(key.to_string(), value.clone());
+        let mut reads = self.reads.lock().unwrap();
+        if self.evictions.load(Ordering::Relaxed) == evictions {
+            reads.insert(key.to_string(), value.clone());
+        }
+        drop(reads);
         Ok(value)
     }
 

@@ -558,6 +558,10 @@ impl Backend for SpooledBackend {
         self.inner.as_range()
     }
 
+    fn evict(&self, key: &str) {
+        self.inner.evict(key);
+    }
+
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
         self.inner.get(key).await
     }
