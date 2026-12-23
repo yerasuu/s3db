@@ -105,6 +105,26 @@ Values are encrypted and authenticated. The storage provider, or anyone who can 
 Changing the passphrase does not revoke a leaked one: an old copy of `.conf/encryption.json` still unwraps the
 same data key. Use one passphrase per bucket.
 
+**Use a different passphrase for every bucket, and pin each bucket.** Encryption proves that a passphrase holder wrote the data, not that you are looking at the right bucket: whoever hosts two buckets under one passphrase can serve either as the other, encryption config included, and without a pin nothing detects it.
+
+```rust
+use s3db::bootstrap::{bucket_fingerprint, get_or_create_cipher, open_pinned_cipher};
+
+let pin = match stored_pin {
+    Some(pin) => pin,
+    None => {
+        // First run only.
+        get_or_create_cipher(backend, passphrase).await?;
+        let pin = bucket_fingerprint(backend, passphrase).await?;
+        save_pin(&pin)?; // anywhere whoever hosts the bucket can't change it
+        pin
+    }
+};
+let cipher = open_pinned_cipher(backend, CipherAlgorithm::default(), passphrase, &pin).await?;
+```
+
+The fingerprint isn't secret and survives `change_passphrase`. With `key_rotation`, use `KeyRing::fingerprint` and `open_pinned_keyring`, and store the fingerprint again after every `rotate`. A pin doesn't detect older versions of individual objects being served.
+
 ## Resilience stack (opt-in)
 
 ```rust

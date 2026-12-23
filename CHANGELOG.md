@@ -186,6 +186,9 @@ Changes since v0.6.3.
 - The encryption config of a new bucket carries a random bucket id under its
   authentication tag. It also carries a format number, so that a config from a
   later version is refused by name instead of as a wrong passphrase.
+- A bucket can be pinned, so that another one under the same passphrase served
+  whole in its place is refused (see New APIs). Without a pin such a swap still
+  can't be detected: pin every bucket and give each its own passphrase.
 - REST server: closes DNS rebinding, over HTTP/1 and HTTP/2.
 - Object keys and entry names are kept out of log messages above `debug`
   level (the `s3db::detail` target carries the full errors).
@@ -208,6 +211,12 @@ Changes since v0.6.3.
 
 ### New APIs
 
+- `BucketFingerprint` identifies a bucket and its data key; it isn't secret and
+  is stored as text. Get it from `bootstrap::bucket_fingerprint` or
+  `KeyRing::fingerprint`, keep it outside the bucket, and open with
+  `bootstrap::open_pinned_cipher` or `key_rotation::open_pinned_keyring`, which
+  refuse any other bucket and never create one. It survives `change_passphrase`
+  and changes with `rotate`. Works for existing buckets too.
 - `migrate::migrate_history`: opt-in rewrite of archived versions, replacing
   the originals. `PendingRewrite` is exported.
 - `backup::backup_blobs` / `restore_blobs`.

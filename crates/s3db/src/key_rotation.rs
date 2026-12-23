@@ -68,6 +68,7 @@ use crate::encryption_conf::{
     BootstrapPolicy, CONFIG_FORMAT, authenticator, ensure_known_format, ensure_passphrase_not_empty,
     ensure_safe_to_initialize, is_unversioned, new_bucket_id, verify,
 };
+use crate::fingerprint::{BucketFingerprint, KeyDigest};
 use crate::payload::{get_json_plain, put_json_plain};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -203,6 +204,8 @@ pub struct KeyRing {
     /// [`crate::encryption_conf`]. That is also the property worth having:
     /// only a holder of the passphrase can rewrite this bucket's key list.
     active_wrapper: Cipher,
+    /// Of the bucket under its active key.
+    fingerprint: BucketFingerprint,
     /// Most-recently-retired first.
     retired: Vec<(String, Cipher)>,
 }
@@ -223,17 +226,25 @@ impl std::fmt::Debug for KeyRing {
 }
 
 impl KeyRing {
-    fn single(key_id: String, cipher: Cipher, wrapper: Cipher) -> Self {
+    fn single(key_id: String, cipher: Cipher, wrapper: Cipher, fingerprint: BucketFingerprint) -> Self {
         KeyRing {
             active_key_id: key_id,
             active_cipher: cipher,
             active_wrapper: wrapper,
+            fingerprint,
             retired: Vec::new(),
         }
     }
 
     pub fn active_key_id(&self) -> &str {
         &self.active_key_id
+    }
+
+    /// What to pin outside the bucket and pass to [`open_pinned_keyring`], so
+    /// that another bucket under the same passphrase isn't taken for this one.
+    /// It covers the active key: pin it again after every [`rotate`].
+    pub fn fingerprint(&self) -> &BucketFingerprint {
+        &self.fingerprint
     }
 
     /// Refuses to go on when `config` is no longer the one this ring was
@@ -263,10 +274,11 @@ impl KeyRing {
     }
 
     /// Makes a stored new generation the active one, retiring the current.
-    fn promote(&mut self, key_id: String, cipher: Cipher, wrapper: Cipher) {
+    fn promote(&mut self, key_id: String, cipher: Cipher, wrapper: Cipher, fingerprint: BucketFingerprint) {
         let old_id = std::mem::replace(&mut self.active_key_id, key_id);
         let old_cipher = std::mem::replace(&mut self.active_cipher, cipher);
         self.active_wrapper = wrapper;
+        self.fingerprint = fingerprint;
         self.retired.insert(0, (old_id, old_cipher));
     }
 
@@ -361,7 +373,7 @@ fn wrapping_cipher(passphrase: &str, material: &KeyMaterial) -> Result<Cipher> {
 }
 
 /// Unwraps one key's data key and checks it against that key's verifier.
-fn unwrap_and_verify(wrapper: &Cipher, material: &KeyMaterial) -> Result<Cipher> {
+fn unwrap_and_verify(wrapper: &Cipher, material: &KeyMaterial) -> Result<(Cipher, KeyDigest)> {
     let wrapped = BASE64
         .decode(&material.wrapped_key)
         .context(".conf/encryption.json: invalid wrapped key (not base64)")?;
@@ -396,14 +408,14 @@ fn unwrap_and_verify(wrapper: &Cipher, material: &KeyMaterial) -> Result<Cipher>
             material.key_id
         )
     })?;
-    Ok(cipher)
+    Ok((cipher, KeyDigest::of(&data_key)))
 }
 
 /// A brand-new key generation: fresh id, fresh salt, fresh data key wrapped
 /// under a wrapping key derived from `passphrase`. Returns the wrapping
 /// cipher too, since whoever writes this material also has to authenticate
 /// the config it goes into.
-fn new_key_material(passphrase: &str) -> Result<(KeyMaterial, Cipher, Cipher)> {
+fn new_key_material(passphrase: &str) -> Result<(KeyMaterial, Cipher, Cipher, KeyDigest)> {
     ensure_passphrase_not_empty(passphrase)?;
     let key_id = random_key_id()?;
     let salt = random_salt()?;
@@ -418,7 +430,7 @@ fn new_key_material(passphrase: &str) -> Result<(KeyMaterial, Cipher, Cipher)> {
         verifier: BASE64.encode(cipher.seal(VERIFIER_AAD, VERIFIER_PLAINTEXT, CompressionStrategy::None)?),
         retired_at_ms: None,
     };
-    Ok((material, cipher, wrapper))
+    Ok((material, cipher, wrapper, KeyDigest::of(&data_key)))
 }
 
 /// Derives (or creates, if the bucket is new) this bucket's [`KeyRing`].
@@ -444,15 +456,52 @@ pub async fn get_or_create_keyring_with_policy(
     retired_passphrases: &HashMap<String, String>,
     policy: BootstrapPolicy,
 ) -> Result<KeyRing> {
+    load_keyring(backend, passphrase, retired_passphrases, Some(policy)).await
+}
+
+/// Opens this bucket's [`KeyRing`] only if it is the bucket the application
+/// pinned (see [`KeyRing::fingerprint`]). Any other is refused, even one under
+/// the same passphrases, which [`get_or_create_keyring`] can't tell apart.
+///
+/// Never creates a bucket: a pinned one that turns out to be empty isn't the one
+/// that was pinned. A process that didn't do the last [`rotate`] needs the
+/// fingerprint of the one that did. If it was lost (a crash between rotating
+/// and storing it), check that the bucket was rotated before pinning again
+/// what [`get_or_create_keyring`] opens.
+pub async fn open_pinned_keyring(
+    backend: &dyn Backend,
+    passphrase: &str,
+    retired_passphrases: &HashMap<String, String>,
+    pinned: &BucketFingerprint,
+) -> Result<KeyRing> {
+    let ring = load_keyring(backend, passphrase, retired_passphrases, None).await?;
+    ring.fingerprint.ensure_pinned(pinned)?;
+    Ok(ring)
+}
+
+/// `create` is the policy for a bucket without a config; `None` never creates
+/// one.
+async fn load_keyring(
+    backend: &dyn Backend,
+    passphrase: &str,
+    retired_passphrases: &HashMap<String, String>,
+    create: Option<BootstrapPolicy>,
+) -> Result<KeyRing> {
     for _ in 0..MAX_BOOTSTRAP_RETRIES {
         let (config, etag) = read_config(backend).await?;
 
         if etag.is_none() {
+            let Some(policy) = create else {
+                bail!(
+                    "this bucket has no {ENCRYPTION_CONFIG_KEY}: it was never bootstrapped, or the path is wrong. \
+                     Refusing to create one -- use get_or_create_keyring if initializing is actually intended"
+                );
+            };
             // See `ensure_safe_to_initialize`: a missing config over a
             // non-empty bucket is either deletion by something hostile or a
             // deliberate adoption, and only the caller knows which.
             ensure_safe_to_initialize(backend, policy, ENCRYPTION_CONFIG_KEY).await?;
-            let (material, cipher, wrapper) = new_key_material(passphrase)?;
+            let (material, cipher, wrapper, key) = new_key_material(passphrase)?;
             let mut config = EncryptionConfig {
                 format: CONFIG_FORMAT,
                 bucket_id: Some(new_bucket_id()?),
@@ -462,7 +511,10 @@ pub async fn get_or_create_keyring_with_policy(
             };
             config.mac = authenticator(&wrapper, &config.canonical()?)?;
             match put_json_plain(backend, ENCRYPTION_CONFIG_KEY, &config, None).await? {
-                Cas::Ok => return Ok(KeyRing::single(material.key_id, cipher, wrapper)),
+                Cas::Ok => {
+                    let fingerprint = BucketFingerprint::new(config.bucket_id.as_deref(), &key);
+                    return Ok(KeyRing::single(material.key_id, cipher, wrapper, fingerprint));
+                }
                 // Another instance bootstrapped the bucket first: discard
                 // ours and read back the one that won.
                 Cas::Conflict => continue,
@@ -487,7 +539,7 @@ pub async fn get_or_create_keyring_with_policy(
             ENCRYPTION_CONFIG_KEY,
         )?;
 
-        let active_cipher = unwrap_and_verify(&active_wrapper, active_material)?;
+        let (active_cipher, active_key) = unwrap_and_verify(&active_wrapper, active_material)?;
         let mut retired = Vec::new();
         for material in &config.keys {
             if material.key_id == config.active_key_id {
@@ -500,7 +552,8 @@ pub async fn get_or_create_keyring_with_policy(
                 )
             })?;
             let wrapper = wrapping_cipher(retired_passphrase, material)?;
-            retired.push((material.key_id.clone(), unwrap_and_verify(&wrapper, material)?));
+            let (cipher, _) = unwrap_and_verify(&wrapper, material)?;
+            retired.push((material.key_id.clone(), cipher));
         }
         // Most-recently-retired first, matching `KeyRing::open`'s try order.
         retired.reverse();
@@ -508,6 +561,7 @@ pub async fn get_or_create_keyring_with_policy(
             active_key_id: config.active_key_id.clone(),
             active_cipher,
             active_wrapper,
+            fingerprint: BucketFingerprint::new(config.bucket_id.as_deref(), &active_key),
             retired,
         });
     }
@@ -517,24 +571,27 @@ pub async fn get_or_create_keyring_with_policy(
 /// Promotes a brand-new key (derived from `new_passphrase`) to active and
 /// retires the current one. Existing objects sealed under the old key stay
 /// readable through a new [`KeyRing::cipher`], which has to replace the one in
-/// use; [`reencrypt`] moves them to the new key. Returns the new key's id. Fails, changing nothing, if
+/// use; [`reencrypt`] moves them to the new key. Returns the new key's id. The
+/// bucket's fingerprint changes with the key: an application that pins it has to
+/// store [`KeyRing::fingerprint`] again afterwards. Fails, changing nothing, if
 /// another process rotated since `ring` was loaded (reload it first) or if the
 /// stored config doesn't authenticate.
 pub async fn rotate(backend: &dyn Backend, ring: &mut KeyRing, new_passphrase: &str) -> Result<String> {
     // One key for every attempt, so that whichever of them landed is
     // recognisable by its id.
-    let (material, new_cipher, new_wrapper) = new_key_material(new_passphrase)?;
+    let (material, new_cipher, new_wrapper, new_key) = new_key_material(new_passphrase)?;
     // One read more than there are writes: the last write can also be one that
     // landed and was reported as a conflict.
     for attempt in 0..=MAX_BOOTSTRAP_RETRIES {
         let (mut config, etag) = read_config(backend).await?;
         let etag = etag.context("rotate called before this bucket's encryption was ever bootstrapped")?;
+        let fingerprint = BucketFingerprint::new(config.bucket_id.as_deref(), &new_key);
         if config.active_key_id == material.key_id {
             // Our own write, reported as a conflict because its response was
             // lost and the driver's retry found the etag already changed.
             // The id alone is readable by anyone, so the tag has to agree.
             verify(&new_wrapper, &config.canonical()?, &config.mac, ENCRYPTION_CONFIG_KEY)?;
-            ring.promote(material.key_id.clone(), new_cipher, new_wrapper);
+            ring.promote(material.key_id.clone(), new_cipher, new_wrapper, fingerprint);
             return Ok(material.key_id);
         }
         ring.ensure_current(&config)?;
@@ -556,7 +613,7 @@ pub async fn rotate(backend: &dyn Backend, ring: &mut KeyRing, new_passphrase: &
 
         match put_json_plain(backend, ENCRYPTION_CONFIG_KEY, &config, Some(&etag)).await? {
             Cas::Ok => {
-                ring.promote(material.key_id.clone(), new_cipher, new_wrapper);
+                ring.promote(material.key_id.clone(), new_cipher, new_wrapper, fingerprint);
                 return Ok(material.key_id);
             }
             // Someone else rewrote the config concurrently: read it again.

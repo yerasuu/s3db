@@ -30,8 +30,21 @@
 //! monotonic counter held somewhere the attacker can't also roll back, which
 //! is state this crate has nowhere to put -- the bucket is the only durable
 //! thing it owns, and that is exactly what's assumed hostile here. A caller
-//! that needs rollback protection has to pin something out of band (object
-//! versioning with retention, or its own record of the current `key_id`).
+//! that needs rollback protection has to pin something out of band: object
+//! versioning with retention, or a [`crate::BucketFingerprint`], which catches a
+//! rollback to before a key rotation.
+//!
+//! **Swapping the whole bucket.** The tag proves that a holder of the
+//! passphrase wrote the config, not that it belongs to *this* bucket. Whoever
+//! hosts two buckets under one passphrase can serve either as the other, config
+//! included, and everything in it authenticates. The random bucket id in the
+//! config can't reveal that by itself, since it is swapped along with the rest.
+//! Only an application that pins the bucket's [`crate::BucketFingerprint`]
+//! outside the bucket detects it, by opening with
+//! [`crate::bootstrap::open_pinned_cipher`] or
+//! [`crate::key_rotation::open_pinned_keyring`]. Use a different passphrase for
+//! every bucket as well: then another bucket's config doesn't authenticate at
+//! all, pinned or not.
 
 use crate::backend::Backend;
 use crate::cipher::Cipher;

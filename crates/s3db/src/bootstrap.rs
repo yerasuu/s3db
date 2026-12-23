@@ -27,6 +27,10 @@
 //! refuses to create a fresh config in a bucket that already has objects in
 //! it. See [`crate::encryption_conf`] for both mechanisms and for what they
 //! still don't cover.
+//!
+//! In particular, neither notices another bucket under the same passphrase
+//! served whole in place of this one. Use one passphrase per bucket, and pin
+//! the bucket: see [`bucket_fingerprint`] and [`open_pinned_cipher`].
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CipherAlgorithm, CompressionStrategy, EncryptionMode, KDF_VERSION, KEY_LEN, SALT_LEN};
@@ -34,6 +38,7 @@ use crate::encryption_conf::{
     BootstrapPolicy, CONFIG_FORMAT, authenticator, ensure_known_format, ensure_passphrase_not_empty,
     ensure_safe_to_initialize, is_unversioned, new_bucket_id, verify,
 };
+use crate::fingerprint::{BucketFingerprint, KeyDigest};
 use crate::payload::{get_json_plain, put_json_plain};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -227,13 +232,53 @@ pub async fn open_cipher_with_algorithm(
     algorithm: CipherAlgorithm,
     passphrase: &str,
 ) -> Result<Cipher> {
+    open_meta(passphrase, algorithm, &read_existing_meta(backend).await?)
+}
+
+/// This bucket's [`BucketFingerprint`], for the application to keep outside the
+/// bucket and pass to [`open_pinned_cipher`] from then on. Never creates a
+/// bucket, and costs as much as opening one.
+///
+/// It is the first look that gets trusted, so take it when the bucket is set
+/// up: [`get_or_create_cipher`] once, this, and then open it pinned before the
+/// first write. That way what gets written to is what was pinned, even if the
+/// store answered the first two calls from different buckets.
+///
+/// Single-key buckets only: for one set up through `key_rotation`, use
+/// [`crate::KeyRing::fingerprint`].
+pub async fn bucket_fingerprint(backend: &dyn Backend, passphrase: &str) -> Result<BucketFingerprint> {
+    let meta = read_existing_meta(backend).await?;
+    let (_, fingerprint) = open_identified(passphrase, CipherAlgorithm::default(), &meta)?;
+    Ok(fingerprint)
+}
+
+/// [`open_cipher_with_algorithm`] for a bucket whose fingerprint the
+/// application has pinned. Any other is refused, even one under the same
+/// passphrase, which no other function here can tell apart.
+///
+/// Never creates a bucket: a pinned one that turns out to be empty isn't the
+/// one that was pinned. The pin outlives [`change_passphrase`].
+pub async fn open_pinned_cipher(
+    backend: &dyn Backend,
+    algorithm: CipherAlgorithm,
+    passphrase: &str,
+    pinned: &BucketFingerprint,
+) -> Result<Cipher> {
+    let meta = read_existing_meta(backend).await?;
+    let (cipher, fingerprint) = open_identified(passphrase, algorithm, &meta)?;
+    fingerprint.ensure_pinned(pinned)?;
+    Ok(cipher)
+}
+
+async fn read_existing_meta(backend: &dyn Backend) -> Result<EncryptionMeta> {
     let (meta, etag) = read_meta(backend).await?;
     if etag.is_none() {
         bail!(
-            "this bucket has no {ENCRYPTION_META_KEY}: it was never bootstrapped, or the path is wrong.              Refusing to create one -- use get_or_create_cipher if initializing is actually intended"
+            "this bucket has no {ENCRYPTION_META_KEY}: it was never bootstrapped, or the path is wrong. \
+             Refusing to create one -- use get_or_create_cipher if initializing is actually intended"
         );
     }
-    open_meta(passphrase, algorithm, &meta)
+    Ok(meta)
 }
 
 /// Replaces the passphrase protecting this bucket, leaving the data key —
@@ -436,6 +481,16 @@ fn new_meta(passphrase: &str, algorithm: CipherAlgorithm) -> Result<(EncryptionM
 /// by a different algorithm still validates. That's what makes changing the
 /// algorithm a config change rather than a re-encryption.
 fn open_meta(passphrase: &str, algorithm: CipherAlgorithm, meta: &EncryptionMeta) -> Result<Cipher> {
+    open_identified(passphrase, algorithm, meta).map(|(cipher, _)| cipher)
+}
+
+/// [`open_meta`], along with the fingerprint of what it opened: both from one
+/// read, so the fingerprint can't be another bucket's.
+fn open_identified(
+    passphrase: &str,
+    algorithm: CipherAlgorithm,
+    meta: &EncryptionMeta,
+) -> Result<(Cipher, BucketFingerprint)> {
     let data_key = unwrap_data_key(passphrase, meta)?;
     let cipher = Cipher::from_key(&data_key, algorithm);
 
@@ -445,7 +500,8 @@ fn open_meta(passphrase: &str, algorithm: CipherAlgorithm, meta: &EncryptionMeta
     cipher
         .open(VERIFIER_AAD, &verifier)
         .context(".conf/encryption.json: the unwrapped data key doesn't open this bucket's verifier")?;
-    Ok(cipher)
+    let fingerprint = BucketFingerprint::new(meta.bucket_id.as_deref(), &KeyDigest::of(&data_key));
+    Ok((cipher, fingerprint))
 }
 
 /// Re-derives the wrapping key from `passphrase` plus the stored salt,
