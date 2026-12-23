@@ -28,6 +28,32 @@
 //! it. See [`crate::encryption_conf`] for both mechanisms and for what they
 //! still don't cover.
 //!
+//! ## What whoever hosts the bucket can do undetected
+//!
+//! With encryption enabled, an object that was altered, or copied to another
+//! key, fails to open. That says each object was sealed for its place by a key
+//! holder, not that the bucket holds what was last written to it. Without the
+//! passphrase, whoever controls the storage can still:
+//!
+//! - **delete** any object, which then reads as never written: entries, index
+//!   claims, locks and tombstones alike;
+//! - **put back an older version** of an object, or of many, and have it read
+//!   as current: a revoked permission can come back;
+//! - **hide** objects from listings, so that backups, migrations, garbage
+//!   collection and key scans silently work on less;
+//! - answer a compare-and-swap falsely, or show different clients different
+//!   states;
+//! - **empty the bucket**, after which [`get_or_create_cipher`] (and
+//!   [`crate::key_rotation::get_or_create_keyring`]) initializes it again as a
+//!   new one, and the application finds no data and no error.
+//!
+//! Against the last one, use `get_or_create_*` only to set a bucket up, and
+//! [`open_cipher`] or, better, [`open_pinned_cipher`]
+//! ([`crate::key_rotation::open_pinned_keyring`] for a keyring) on every later
+//! start: they never create a bucket. Neither they nor the pin detect the
+//! others. That takes state kept outside the bucket, which this crate doesn't
+//! keep.
+//!
 //! ## Encrypting a bucket written in plaintext
 //!
 //! A bucket used with [`EncryptionMode::Disabled`] can't be encrypted where it

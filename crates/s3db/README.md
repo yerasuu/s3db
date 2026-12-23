@@ -102,7 +102,9 @@ Values are encrypted and authenticated. The storage provider, or anyone who can 
 
 - **sees** object names, index values (with raw or Base64 segments an e-mail index shows the addresses), sizes,
   timestamps and expiry deadlines;
-- can **delete** objects, hide them from listings, or put back an **older version** of one, without being detected.
+- can **delete** objects, hide them from listings, or put back an **older version** of one, without being detected;
+- can **empty the bucket**, which `get_or_create_cipher` then initializes again as a new one, with no error. After
+  the first run, open with `open_cipher` or `open_pinned_cipher` (below), which never create one.
 
 Changing the passphrase does not revoke a leaked one: an old copy of `.conf/encryption.json` still unwraps the
 same data key. Use one passphrase per bucket.

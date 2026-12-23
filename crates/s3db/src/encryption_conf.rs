@@ -34,6 +34,11 @@
 //! versioning with retention, or a [`crate::BucketFingerprint`], which catches a
 //! rollback to before a key rotation.
 //!
+//! **Deleting and emptying.** Removing the config of a bucket that holds objects
+//! is refused, as above, but removing everything leaves what looks like a new
+//! bucket. See [`crate::bootstrap`] for this and for what can be done to other
+//! objects without it showing.
+//!
 //! **Swapping the whole bucket.** The tag proves that a holder of the
 //! passphrase wrote the config, not that it belongs to *this* bucket. Whoever
 //! hosts two buckets under one passphrase can serve either as the other, config
