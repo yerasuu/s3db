@@ -141,25 +141,73 @@ async fn flush_abandons_a_stale_value_instead_of_clobbering_a_write_that_landed_
     );
 }
 
-#[tokio::test]
+/// Counts the requests reaching storage, so a test can tell one flush from
+/// several that happen to store the same value.
+#[derive(Debug)]
+struct Counting {
+    inner: Arc<dyn Backend>,
+    gets: std::sync::atomic::AtomicUsize,
+    puts: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Backend for Counting {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> Result<crate::backend::DeleteOutcome> {
+        self.inner.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> Result<crate::backend::DeleteOutcome> {
+        self.inner.delete_many(keys).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &std::path::Path) -> Result<()> {
+        self.inner.put_stream(key, source).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, key: &str, dest: &std::path::Path) -> Result<()> {
+        self.inner.get_stream(key, dest).await
+    }
+}
+
+/// The clock is paused: it only moves when no task can make progress and no
+/// file operation is in flight, so the sleep below ends after every scheduled
+/// flush is over, however slow the disk.
+#[tokio::test(start_paused = true)]
 async fn write_schedules_exactly_one_flush_task_per_debounce_window() {
     let dir = tempfile::tempdir().unwrap();
-    let coalescer = WriteCoalescer::new(backend(dir.path()), Duration::from_millis(20));
+    let storage = Arc::new(Counting {
+        inner: backend(dir.path()),
+        gets: Default::default(),
+        puts: Default::default(),
+    });
+    let coalescer = WriteCoalescer::new(storage.clone(), Duration::from_millis(20));
     coalescer.write("k".to_string(), b"v1".to_vec());
     coalescer.write("k".to_string(), b"v2".to_vec());
     coalescer.write("k".to_string(), b"v3".to_vec());
 
-    // The flush fsyncs, which takes seconds on a busy disk.
-    let landed = async {
-        loop {
-            let (bytes, etag) = coalescer.inner.get("k").await.unwrap();
-            if etag.is_some() {
-                return bytes;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
-    let bytes = tokio::time::timeout(Duration::from_secs(60), landed).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // Each extra task would have read the key's etag before finding out
+    // whether there was still something to store.
+    assert_eq!(storage.gets.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(storage.puts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let (bytes, _) = storage.inner.get("k").await.unwrap();
     assert_eq!(
         bytes, b"v3",
         "the auto-scheduled flush must have applied only the latest value"

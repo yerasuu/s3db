@@ -855,11 +855,12 @@ async fn flush_does_not_block_a_concurrent_put() {
 #[tokio::test]
 async fn two_concurrent_flushes_do_not_clobber_each_others_wal_rotation() {
     let dir = tempfile::tempdir().unwrap();
+    let gate = PutGate::closed();
     let backend: Arc<dyn Backend> = Arc::new(FaultyPutCas {
         inner: test_backend(dir.path()),
-        delay: Duration::from_millis(200),
+        delay: Duration::ZERO,
         fail: false,
-        gate: None,
+        gate: Some(Arc::clone(&gate)),
     });
     let cipher = test_cipher();
     let config = TableConfig::new(
@@ -872,27 +873,31 @@ async fn two_concurrent_flushes_do_not_clobber_each_others_wal_rotation() {
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
 
     let table_1 = Arc::clone(&table);
-    let started = std::time::Instant::now();
     let flush_1 = tokio::spawn(async move { table_1.flush().await });
-    // Let flush_1 drain+rotate and sit inside its (delayed) put_cas, so its
-    // WAL rotation has already happened before flush_2 is even attempted.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // flush_1 has rotated the WAL and is now parked in its upload.
+    gate.entered.acquire().await.unwrap().forget();
 
     // Lands on the fresh post-rotation memtable/WAL -- exactly what a
     // second flush would drain if it ran concurrently instead of waiting.
     table.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
     let table_2 = Arc::clone(&table);
     let flush_2 = tokio::spawn(async move { table_2.flush().await });
+    // With the clock paused, a sleep ends only once no other task can make
+    // progress and no file operation is in flight, however slow the machine:
+    // flush_2 has gone as far as it can while flush_1 is still uploading.
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    tokio::time::resume();
+    assert!(!flush_2.is_finished(), "flush_2 must wait for flush_1's entire call");
+    assert_eq!(
+        gate.entered.available_permits(),
+        0,
+        "flush_2 must not reach its own upload, so not rotate the WAL, while flush_1's is in flight"
+    );
+    gate.open.add_permits(1);
 
     let flushed_1 = flush_1.await.unwrap().unwrap();
     let flushed_2 = flush_2.await.unwrap().unwrap();
-    assert!(
-        started.elapsed() >= Duration::from_millis(350),
-        "flush_2 must wait for flush_1's entire call, network I/O included, \
-         instead of racing its WAL rotation -- took only {:?}",
-        started.elapsed()
-    );
-
     let flushed_1 = flushed_1.expect("flush_1 had a row to flush");
     let flushed_2 = flushed_2.expect("flush_2 had a row to flush");
     assert_ne!(flushed_1.key, flushed_2.key, "each flush must produce its own SSTable");
