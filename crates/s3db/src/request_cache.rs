@@ -163,6 +163,20 @@ impl Backend for RequestCache {
         Ok(value)
     }
 
+    async fn get_uncached(&self, key: &str) -> Result<CachedGet> {
+        let evictions = self.evictions.load(Ordering::Relaxed);
+        let value = self.inner.get_uncached(key).await?;
+        let mut reads = self.reads();
+        if self.evictions.load(Ordering::Relaxed) == evictions && !reads.unsettled.contains(key) {
+            reads.cached.insert(key.to_string(), value.clone());
+        } else {
+            // What is remembered may be older than this answer.
+            reads.cached.remove(key);
+        }
+        drop(reads);
+        Ok(value)
+    }
+
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         // Invalidate regardless of outcome: even a `Cas::Conflict` means the
         // stored value may have changed underneath us since our last read.

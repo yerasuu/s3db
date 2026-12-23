@@ -37,7 +37,7 @@ use crate::cipher::Cipher;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, SoftPurge, UPDATE_BASE_BACKOFF};
 use crate::naming::validate_path;
 use crate::ordinal;
-use crate::payload::{delete_confirmed, delete_object, get_json, put_json};
+use crate::payload::{delete_confirmed, delete_object, get_json, get_json_uncached, put_json};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -142,7 +142,7 @@ pub async fn set_expiry(
     // a resolved race) already created it -- fine either way.
     put_json(backend, &due_key(collection, name, expires_at_ms)?, &(), None, cipher).await?;
 
-    let (mut previous_value, mut reverse_etag) = get_json::<ExpiryAt>(backend, &reverse_key, cipher).await?;
+    let (mut previous_value, mut reverse_etag) = get_json_uncached::<ExpiryAt>(backend, &reverse_key, cipher).await?;
     // CAS-with-reread, not a single blind attempt: a `Cas::Conflict` means a
     // concurrent `set_expiry`/`clear_expiry` (or `expire_due`'s own claim,
     // see `CLAIMED_FOR_PURGE_MS`) changed this name's reverse marker since
@@ -178,7 +178,7 @@ pub async fn set_expiry(
                 return Ok(());
             }
             Cas::Conflict => {
-                let (fresh_value, fresh_etag) = get_json::<ExpiryAt>(backend, &reverse_key, cipher).await?;
+                let (fresh_value, fresh_etag) = get_json_uncached::<ExpiryAt>(backend, &reverse_key, cipher).await?;
                 previous_value = fresh_value;
                 reverse_etag = fresh_etag;
             }
@@ -199,6 +199,9 @@ pub async fn set_ttl(
 }
 
 /// `name`'s current deadline, or `None` if it has none. One `get`.
+///
+/// Cheap enough to call on every read, so a cache in `backend` may answer it: a
+/// change made by another process can go unnoticed for the cache's TTL.
 pub async fn expiry_of(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -216,7 +219,7 @@ pub async fn expiry_of(
 /// `name` may still expire; call this again.
 pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &Collection, name: &str) -> Result<()> {
     let reverse_key = expiry_at_key(collection, name)?;
-    let (current, etag) = get_json::<ExpiryAt>(backend, &reverse_key, cipher).await?;
+    let (current, etag) = get_json_uncached::<ExpiryAt>(backend, &reverse_key, cipher).await?;
     if etag.is_none() {
         return Ok(());
     }
@@ -305,14 +308,14 @@ async fn expire_one(
     config: &ExpiryConfig,
 ) -> Result<DueMarker> {
     let reverse_key = expiry_at_key(collection, name)?;
-    let (current, etag) = get_json::<ExpiryAt>(backend, &reverse_key, cipher).await?;
+    let (current, etag) = get_json_uncached::<ExpiryAt>(backend, &reverse_key, cipher).await?;
     // "Never expires" asked for as `u64::MAX` stores the same value as a claim,
     // but only a real deadline has a due marker of its own.
     let claimed = etag.is_some()
         && current.expires_at_ms == CLAIMED_FOR_PURGE_MS
         && deadline != CLAIMED_FOR_PURGE_MS
         && backend
-            .get(&due_key(collection, name, CLAIMED_FOR_PURGE_MS)?)
+            .get_uncached(&due_key(collection, name, CLAIMED_FOR_PURGE_MS)?)
             .await?
             .1
             .is_none();
@@ -332,7 +335,7 @@ async fn expire_one(
             expires_at_ms: CLAIMED_FOR_PURGE_MS,
         };
         if put_json(backend, &reverse_key, &claim, etag.as_deref(), cipher).await? == Cas::Conflict {
-            let (current, etag) = get_json::<ExpiryAt>(backend, &reverse_key, cipher).await?;
+            let (current, etag) = get_json_uncached::<ExpiryAt>(backend, &reverse_key, cipher).await?;
             // This due marker is what brings a later sweep back to the entry,
             // so it only goes once the deadline really moved: another sweep's
             // claim may never be finished by the sweep that wrote it.
@@ -363,10 +366,10 @@ async fn purge_claimed(
 ) -> Result<DueMarker> {
     let entry_key = collection.key(name)?;
     for attempt in 0..MAX_UPDATE_ATTEMPTS {
-        let (sealed, entry_etag) = backend.get(&entry_key).await?;
+        let (sealed, entry_etag) = backend.get_uncached(&entry_key).await?;
         // Read after the entry: a claim still standing now proves that what
         // was read is what it covers, not something created once it was over.
-        let (marker, marker_etag) = get_json::<ExpiryAt>(backend, reverse_key, cipher).await?;
+        let (marker, marker_etag) = get_json_uncached::<ExpiryAt>(backend, reverse_key, cipher).await?;
         let Some(claim_etag) = marker_etag.filter(|_| marker.expires_at_ms == CLAIMED_FOR_PURGE_MS) else {
             return Ok(DueMarker::Kept);
         };

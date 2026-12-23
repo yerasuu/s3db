@@ -31,7 +31,23 @@ pub async fn get_json<T: DeserializeOwned + Default>(
     key: &str,
     cipher: &Cipher,
 ) -> Result<(T, Option<String>)> {
-    let (sealed, etag) = backend.get(key).await?;
+    open_json(key, backend.get(key).await?, cipher)
+}
+
+/// [`get_json`] through [`Backend::get_uncached`].
+pub(crate) async fn get_json_uncached<T: DeserializeOwned + Default>(
+    backend: &dyn Backend,
+    key: &str,
+    cipher: &Cipher,
+) -> Result<(T, Option<String>)> {
+    open_json(key, backend.get_uncached(key).await?, cipher)
+}
+
+fn open_json<T: DeserializeOwned + Default>(
+    key: &str,
+    (sealed, etag): (Vec<u8>, Option<String>),
+    cipher: &Cipher,
+) -> Result<(T, Option<String>)> {
     // Only an absent key defaults. No sealed object is ever empty, so one that
     // exists with no bytes was truncated or tampered with: `open` rejects it,
     // where a default would pass unauthenticated content off as a real value.

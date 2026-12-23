@@ -288,6 +288,21 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
         let _ = key;
     }
 
+    /// [`Self::get`] answered by the store itself, never by a cache on the way:
+    /// for a decision that must not rest on what another process may have
+    /// replaced since. The caches on the way keep the answer, or at least
+    /// forget the older one.
+    ///
+    /// The provided body evicts the key and reads it, which is right for a
+    /// driver and for any decorator that forwards [`Self::evict`]. Between the
+    /// two calls another task may fill a cache again, with an answer that is
+    /// still newer than this call; a decorator that forwards this method
+    /// instead saves its other callers that eviction.
+    async fn get_uncached(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.evict(key);
+        self.get(key).await
+    }
+
     /// Lets a caller downcast `&dyn Backend` back to its concrete type to
     /// check for a capability beyond this trait's minimal surface (see
     /// `crate::atomic::AtomicBackend`). No default body: the unsizing

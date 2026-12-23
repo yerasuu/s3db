@@ -34,7 +34,7 @@ use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome, as_atomic};
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::payload::{delete_object, get_json, list_all_keys, put_json};
+use crate::payload::{delete_object, get_json_uncached, list_all_keys, put_json};
 use crate::spool::without_replay;
 use crate::typed_value::{self, Packed};
 use anyhow::{Result, bail};
@@ -120,7 +120,7 @@ enum TxnStatus {
 }
 
 /// Durable record of one in-flight transaction, at `.conf/txn/<txn_id>.json`.
-/// `Default` only exists to satisfy [`get_json`]'s `T: DeserializeOwned +
+/// `Default` only exists to satisfy [`get_json_uncached`]'s `T: DeserializeOwned +
 /// Default` bound for the "doesn't exist yet" case -- every real caller here
 /// checks the returned etag for existence, never branches on a
 /// `Default`-constructed record's `status`, so `TxnStatus`'s default variant
@@ -212,7 +212,7 @@ async fn abort_earlier_attempt(
         if record_key == own_key {
             continue;
         }
-        let (record, etag) = get_json::<TxnRecord>(backend, &record_key, cipher).await?;
+        let (record, etag) = get_json_uncached::<TxnRecord>(backend, &record_key, cipher).await?;
         let Some(etag) = etag else { continue };
         if !record.wrote(op, hash) {
             continue;
@@ -224,7 +224,7 @@ async fn abort_earlier_attempt(
             TxnStatus::Preparing => {
                 // An attempt that has itself been aborted, usually by this
                 // same record's owner, must not take that one down with it.
-                if backend.get(&own_key).await?.1.as_deref() != own_etag {
+                if backend.get_uncached(&own_key).await?.1.as_deref() != own_etag {
                     return Ok(false);
                 }
                 let aborting = TxnRecord {
@@ -256,7 +256,7 @@ async fn create_or_take_over(
     if without_replay(backend.put_cas(&op.key, sealed.clone(), None)).await? == Cas::Ok {
         return Ok(true);
     }
-    let (existing, etag) = backend.get(&op.key).await?;
+    let (existing, etag) = backend.get_uncached(&op.key).await?;
     let Some(etag) = etag else { return Ok(false) };
     if !abort_earlier_attempt(backend, cipher, own, own_etag, op, &sealed_hash(&existing)).await? {
         return Ok(false);
@@ -370,7 +370,7 @@ pub async fn run_with_publisher(
     // `put_cas`/`put_json` only ever return `Cas`, never the etag of what
     // they just wrote -- this extra read is what step 4 below needs to
     // CAS the record from `Preparing` to `Committed`.
-    let (stored, record_etag) = get_json::<TxnRecord>(backend, &record_key, cipher).await?;
+    let (stored, record_etag) = get_json_uncached::<TxnRecord>(backend, &record_key, cipher).await?;
     // Unless it is no longer the record just written: a sweep (another clock
     // running ahead, or this attempt having stalled) may have claimed it, and
     // even deleted it, in between. Committing over the etag it left would
@@ -433,7 +433,7 @@ pub async fn run_with_publisher(
 /// the record, which is all a later sweep has to finish the job with.
 async fn rollback_own(backend: &dyn Backend, record: &TxnRecord, attempted: usize) -> Result<()> {
     for (op, hash) in record.ops.iter().zip(&record.sealed_hashes).take(attempted) {
-        let (sealed, etag) = backend.get(&op.key).await?;
+        let (sealed, etag) = backend.get_uncached(&op.key).await?;
         let Some(etag) = etag else { continue };
         if sealed_hash(&sealed) == *hash {
             // A conflict means the key has just changed hands or is gone.
@@ -452,7 +452,7 @@ async fn rollback_by_value(backend: &dyn Backend, cipher: &Cipher, record: &TxnR
     let mut matching = Vec::new();
     let mut incomplete = false;
     for op in &record.ops {
-        let (sealed, etag) = backend.get(&op.key).await?;
+        let (sealed, etag) = backend.get_uncached(&op.key).await?;
         let Some(etag) = etag else {
             incomplete = true;
             continue;
@@ -489,7 +489,7 @@ pub async fn recover_stale(backend: &dyn Backend, cipher: &Cipher, max_age: Dura
     let now = now_ms();
     let mut recovered = 0;
     for key in keys {
-        let (record, etag) = get_json::<TxnRecord>(backend, &key, cipher).await?;
+        let (record, etag) = get_json_uncached::<TxnRecord>(backend, &key, cipher).await?;
         let Some(etag) = etag else { continue };
         if now.saturating_sub(record.started_at_ms) <= cutoff_ms {
             continue;

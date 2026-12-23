@@ -12,4 +12,5 @@ mod release;
 mod request_cache;
 mod spool_replay;
 mod ttl;
+mod uncached;
 mod update_locks;

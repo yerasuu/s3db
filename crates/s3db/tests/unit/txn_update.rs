@@ -1,8 +1,7 @@
 use super::*;
 use crate::config::{LocalEngine, LocalParams};
 use crate::local::LocalBackend;
-use crate::payload::list_all_keys;
-use crate::payload::put_json;
+use crate::payload::{get_json, list_all_keys, put_json};
 
 fn backend_and_cipher(root: &std::path::Path, engine: LocalEngine) -> (LocalBackend, Cipher) {
     let backend = LocalBackend::new(&LocalParams {

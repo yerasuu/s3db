@@ -270,6 +270,12 @@ impl Backend for MeteredBackend {
         result
     }
 
+    async fn get_uncached(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        let result = self.inner.get_uncached(key).await;
+        self.record("get", &result);
+        result
+    }
+
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         let result = self.inner.put_cas(key, body, expected_etag).await;
         self.record("put", &result);
@@ -548,6 +554,10 @@ impl Backend for RetryBackend {
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
         self.run(|| self.inner.get(key)).await
+    }
+
+    async fn get_uncached(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.run(|| self.inner.get_uncached(key)).await
     }
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
@@ -869,6 +879,10 @@ impl Backend for ThrottledBackend {
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
         self.guarded(&self.reads, self.inner.get(key)).await
+    }
+
+    async fn get_uncached(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.guarded(&self.reads, self.inner.get_uncached(key)).await
     }
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {

@@ -1,0 +1,125 @@
+//! What another process wrote after this one cached the key, on the stack
+//! `build_resilient_backend` composes with a request cache on top.
+
+use crate::faulty::{Fault, Faulty, Op};
+use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry};
+use s3db::{
+    Backend, Cipher, Collection, ExpiryConfig, NoopMetrics, RequestCache, ResilienceConfig, UpdateOp,
+    build_resilient_backend, get_json, put_json, run_update,
+};
+use std::path::Path;
+use std::sync::Arc;
+
+const SESSIONS: Collection = Collection::new("sessions");
+
+struct Setup {
+    /// The driver under `ours`.
+    faulty: Arc<Faulty>,
+    ours: RequestCache,
+    theirs: Arc<Faulty>,
+    cipher: Arc<Cipher>,
+}
+
+fn setup(root: &Path) -> Setup {
+    let (faulty, cipher) = Faulty::new(&root.join("bucket"));
+    let config = ResilienceConfig {
+        local_dir: root.join("local"),
+        ..ResilienceConfig::default()
+    };
+    let stack = build_resilient_backend(faulty.clone(), config, Arc::new(NoopMetrics)).backend;
+    Setup {
+        ours: RequestCache::new(stack),
+        theirs: faulty.sibling(),
+        faulty,
+        cipher,
+    }
+}
+
+async fn write(backend: &dyn Backend, key: &str, body: &[u8]) {
+    let (_, etag) = backend.get(key).await.unwrap();
+    backend.put_cas(key, body.to_vec(), etag.as_deref()).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_uncached_read_sees_a_foreign_write_and_so_do_the_reads_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    write(s.theirs.as_ref(), "a", b"v1").await;
+    assert_eq!(s.ours.get("a").await.unwrap().0, b"v1");
+    write(s.theirs.as_ref(), "a", b"v2").await;
+    assert_eq!(s.ours.get("a").await.unwrap().0, b"v1", "the caches are in play");
+
+    assert_eq!(s.ours.get_uncached("a").await.unwrap().0, b"v2");
+
+    // Kept by the caches, or this would fail.
+    s.faulty.next(Op::Get, "a", Fault::Fail);
+    assert_eq!(s.ours.get("a").await.unwrap().0, b"v2");
+    assert!(s.faulty.has_faults());
+}
+
+/// An uncached read is retried like any other.
+#[tokio::test]
+async fn an_uncached_read_goes_through_the_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    write(s.theirs.as_ref(), "a", b"v1").await;
+    s.faulty.next(Op::Get, "a", Fault::Fail);
+    assert_eq!(s.ours.get_uncached("a").await.unwrap().0, b"v1");
+    assert!(!s.faulty.has_faults());
+}
+
+#[tokio::test]
+async fn an_update_with_an_outdated_etag_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    put_json(s.theirs.as_ref(), "a", &1u32, None, &s.cipher).await.unwrap();
+    let (_, outdated) = get_json::<u32>(&s.ours, "a", &s.cipher).await.unwrap();
+    put_json(s.theirs.as_ref(), "a", &2u32, outdated.as_deref(), &s.cipher)
+        .await
+        .unwrap();
+
+    let op = UpdateOp::update("a".into(), &3u32, &outdated.unwrap()).unwrap();
+    assert!(!run_update(&s.ours, &s.cipher, vec![op]).await.unwrap().applied);
+    assert_eq!(
+        get_json::<u32>(s.theirs.as_ref(), "a", &s.cipher).await.unwrap().0,
+        2,
+        "the other process's write is still there"
+    );
+}
+
+/// The sweep would take the new due marker for a leftover of the deadline it
+/// has cached, and delete the only thing that makes the entry expire.
+#[tokio::test]
+async fn an_entry_another_process_made_expire_sooner_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    SESSIONS
+        .put(s.theirs.as_ref(), &s.cipher, "a", &1u32, None)
+        .await
+        .unwrap();
+    set_expiry(&s.ours, &s.cipher, &SESSIONS, "a", 9_000).await.unwrap();
+    assert_eq!(
+        expiry_of(&s.ours, &s.cipher, &SESSIONS, "a").await.unwrap(),
+        Some(9_000)
+    );
+    set_expiry(s.theirs.as_ref(), &s.cipher, &SESSIONS, "a", 1_000)
+        .await
+        .unwrap();
+
+    let report = expire_due(&s.ours, &s.cipher, &SESSIONS, 2_000, &ExpiryConfig::default()).await;
+    assert_eq!(report.unwrap().expired, 1);
+}
+
+#[tokio::test]
+async fn an_expiry_set_by_another_process_is_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    assert_eq!(expiry_of(&s.ours, &s.cipher, &SESSIONS, "a").await.unwrap(), None);
+    set_expiry(s.theirs.as_ref(), &s.cipher, &SESSIONS, "a", 1_000)
+        .await
+        .unwrap();
+
+    clear_expiry(&s.ours, &s.cipher, &SESSIONS, "a").await.unwrap();
+    let left = expiry_of(s.theirs.as_ref(), &s.cipher, &SESSIONS, "a").await.unwrap();
+    assert_eq!(left, None);
+}

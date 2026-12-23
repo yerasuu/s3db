@@ -1,5 +1,6 @@
 use super::*;
 use crate::local::LocalBackend;
+use crate::payload::get_json;
 
 fn test_backend_and_cipher(root: &std::path::Path) -> (LocalBackend, Cipher) {
     test_backend_and_cipher_with(root, crate::config::LocalEngine::Files)

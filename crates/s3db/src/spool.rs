@@ -596,6 +596,10 @@ impl Backend for SpooledBackend {
         self.inner.get(key).await
     }
 
+    async fn get_uncached(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.inner.get_uncached(key).await
+    }
+
     /// Records the intent, then forwards to `inner`. On `Err`, reads the key
     /// back first: a write that landed with its reply lost returns
     /// `Ok(Cas::Ok)`, and only one whose outcome is still unknown, or that

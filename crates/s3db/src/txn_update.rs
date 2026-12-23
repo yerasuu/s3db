@@ -45,6 +45,9 @@
 //! back in [`UpdateReport::overwrote_unlocked`] rather than being swallowed. A
 //! caller that never mixes the two never sees it.
 //!
+//! Every check here reads past the caches ([`Backend::get_uncached`]): what
+//! another process wrote is precisely what they are looking for.
+//!
 //! **Liveness needs the sweep.** A crashed transaction leaves locks behind, and
 //! nothing steals them: a lock whose owner committed must not be taken by
 //! someone who would then race that owner's roll-forward. Instead
@@ -69,7 +72,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::index::Segment;
 use crate::naming::validate_segment;
-use crate::payload::{delete_confirmed, delete_object, get_json, list_all_keys};
+use crate::payload::{delete_confirmed, delete_object, get_json_uncached, list_all_keys};
 use crate::txn::put_state;
 use crate::typed_value::{self, Packed};
 use anyhow::{Result, bail};
@@ -239,7 +242,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     if put_state(backend, &key, &record, None, cipher).await? == Cas::Conflict {
         bail!("transaction id collision on {txn_id} (should never happen)");
     }
-    let (stored, record_etag) = get_json::<UpdateRecord>(backend, &key, cipher).await?;
+    let (stored, record_etag) = get_json_uncached::<UpdateRecord>(backend, &key, cipher).await?;
     // A sweep (another clock running ahead, or this call having stalled) may
     // have claimed the record, and even deleted it, since it was written.
     // Committing over the etag it left would race its rollback, and a lock
@@ -268,7 +271,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
 
     // Phase 3: the etags the caller expected must still hold.
     for op in &record.ops {
-        let (_body, current) = backend.get(&op.key).await?;
+        let (_body, current) = backend.get_uncached(&op.key).await?;
         if current.as_deref() != op.expected_etag.as_deref() {
             abandon(backend, cipher, &record, record.ops.len()).await;
             return Ok(UpdateReport::default());
@@ -333,8 +336,8 @@ async fn apply_if_locked(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, o
         // only write this key once the lock is released, so if the lock is
         // still ours that write comes later than this etag and makes the
         // conditional write below fail instead of being lost.
-        let (current_sealed, current_etag) = backend.get(&op.key).await?;
-        let (lock, lock_etag) = get_json::<LockRecord>(backend, &lock_key(&op.key), cipher).await?;
+        let (current_sealed, current_etag) = backend.get_uncached(&op.key).await?;
+        let (lock, lock_etag) = get_json_uncached::<LockRecord>(backend, &lock_key(&op.key), cipher).await?;
         if lock_etag.is_none() || lock.txn_id != txn_id {
             // Released, so every write of this transaction has landed, and
             // what the key holds now is newer.
@@ -384,7 +387,7 @@ async fn finish(backend: &dyn Backend, cipher: &Cipher, record: &UpdateRecord) -
 }
 
 async fn mark_applied(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<()> {
-    let (current, etag) = get_json::<UpdateRecord>(backend, key, cipher).await?;
+    let (current, etag) = get_json_uncached::<UpdateRecord>(backend, key, cipher).await?;
     if etag.is_some() && current.status == UpdateStatus::Committed {
         let applied = UpdateRecord {
             status: UpdateStatus::Applied,
@@ -433,7 +436,7 @@ fn seal_op(cipher: &Cipher, op: &UpdateOp) -> Result<Vec<u8>> {
 async fn release(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, ops: &[UpdateOp]) -> Result<()> {
     for op in ops {
         let key = lock_key(&op.key);
-        let (lock, etag) = get_json::<LockRecord>(backend, &key, cipher).await?;
+        let (lock, etag) = get_json_uncached::<LockRecord>(backend, &key, cipher).await?;
         let Some(etag) = etag else { continue };
         if lock.txn_id != txn_id {
             continue;
@@ -455,8 +458,7 @@ async fn delete_lock(backend: &dyn Backend, key: &str, etag: &str) -> Result<()>
         // A backend without conditional deletes. Not deleting at all isn't an
         // option: a lock that is never released blocks its key for good.
         Err(error) if crate::backend::is_permanent(&error) => {
-            backend.evict(key);
-            if backend.get(key).await?.1.as_deref() != Some(etag) {
+            if backend.get_uncached(key).await?.1.as_deref() != Some(etag) {
                 return Ok(());
             }
             delete_confirmed(backend, key).await
@@ -470,14 +472,14 @@ async fn delete_lock(backend: &dyn Backend, key: &str, etag: &str) -> Result<()>
 async fn free_orphan_lock(backend: &dyn Backend, cipher: &Cipher, key: &str, max_age_ms: u64) -> Result<()> {
     // The lock before the record, never after: a record is written before its
     // locks and outlives them, so one missing now was not there for this lock.
-    let (lock, etag) = get_json::<LockRecord>(backend, key, cipher).await?;
+    let (lock, etag) = get_json_uncached::<LockRecord>(backend, key, cipher).await?;
     let Some(etag) = etag else { return Ok(()) };
     if now_ms().saturating_sub(lock.acquired_at_ms) <= max_age_ms {
         return Ok(());
     }
     // An id that can't name a record has none, and must not become a key.
     if validate_segment(&lock.txn_id, "transaction id").is_ok()
-        && backend.get(&record_key(&lock.txn_id)).await?.1.is_some()
+        && backend.get_uncached(&record_key(&lock.txn_id)).await?.1.is_some()
     {
         return Ok(());
     }
@@ -520,7 +522,7 @@ pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_a
         .partition(|key| key.starts_with(&locks_prefix));
 
     for key in records {
-        let (record, etag) = get_json::<UpdateRecord>(backend, &key, cipher).await?;
+        let (record, etag) = get_json_uncached::<UpdateRecord>(backend, &key, cipher).await?;
         let Some(etag) = etag else { continue };
         if now.saturating_sub(record.started_at_ms) <= cutoff_ms {
             continue;

@@ -39,8 +39,8 @@
 //! etag, a stale one is a `Conflict`, and the conflict drops the stale entry
 //! so the retry reads the current version. What is *not* safe is acting on a
 //! `get` alone -- checking a permission, or confirming that something is still
-//! there before an unconditional `delete`. Read those through a backend with
-//! no cache in it, or set `ttl` to zero.
+//! there before an unconditional `delete`. Read those with
+//! [`Backend::get_uncached`].
 
 use crate::backend::{Backend, Cas, DeleteOutcome};
 use anyhow::{Context, Result};
@@ -697,12 +697,17 @@ impl CachedBackend {
         self.store.get_fresh(key).await
     }
 
-    /// Reads `key` from the driver and caches the answer, unless a write
+    /// Awaits `read`, a read of `key` below this cache that hasn't started yet,
+    /// and caches the answer, unless a write
     /// through this cache overtook the read: its result is then still right
     /// for a caller that asked before the write, but not for the next one.
-    async fn fetch(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+    async fn fetch(
+        &self,
+        key: &str,
+        read: impl Future<Output = Result<(Vec<u8>, Option<String>)>>,
+    ) -> Result<(Vec<u8>, Option<String>)> {
         let ticket = self.store.begin_read(key);
-        let (bytes, etag) = self.inner.get(key).await?;
+        let (bytes, etag) = read.await?;
         self.store
             .insert(key, ticket, bytes.clone(), etag.clone(), self.config.max_bytes)
             .await;
@@ -753,7 +758,13 @@ impl Backend for CachedBackend {
         if let Some(hit) = self.get_fresh(key).await {
             return Ok(hit);
         }
-        self.fetch(key).await
+        self.fetch(key, self.inner.get(key)).await
+    }
+
+    /// Refreshes the entry too: serving the older one afterwards would take a
+    /// caller back in time.
+    async fn get_uncached(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.fetch(key, self.inner.get_uncached(key)).await
     }
 
     /// Write-through: once the driver actually confirms the write
@@ -773,7 +784,7 @@ impl Backend for CachedBackend {
         if matches!(result, Ok(Cas::Ok)) {
             // The write itself succeeded; failing to refresh only leaves the
             // key uncached.
-            let _ = self.fetch(key).await;
+            let _ = self.fetch(key, self.inner.get(key)).await;
         }
         result
     }

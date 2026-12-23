@@ -123,6 +123,8 @@ Changes since v0.6.3.
 - `Backend::get_stream_to` (`streaming` feature) and `Backend::evict`, both
   with default bodies. Custom decorators should forward them
   (`ThrottledBackend` may still copy a download through a temporary file).
+- `Backend::get_uncached`: a read answered by the store, not by a cache. The
+  default body evicts the key and reads it; custom decorators should forward it.
 - `TypedCache::begin_read` / `TypedRead`: fill a miss through it so a value
   replaced during the read isn't cached.
 - `SecondaryIndex::try_release_typed`, `MultiIndex::try_remove`.
@@ -155,6 +157,10 @@ Changes since v0.6.3.
 
 ### Transactions, collections and maintenance
 
+- Transactions, `set_expiry`, `clear_expiry` and `expire_due` no longer decide
+  on cached reads. `run_update` could overwrite another process's write made
+  after the caller's read, and a sweep could drop a deadline another process had
+  just set. They make more requests when a cache is in the stack.
 - Transactions store values exactly as `Collection::put` does. `IpAddr`,
   `Uuid`, raw bytes, maps with number keys and NaN were written in their JSON
   form, which the typed read of the key then refused.
