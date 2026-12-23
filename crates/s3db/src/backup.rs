@@ -328,6 +328,15 @@ struct RestoreCtx<'a> {
 /// destination key unconditionally *by intent*: a deliberate, caller-initiated
 /// overwrite, not a CAS-protected merge.
 async fn restore_one_entity(ctx: &RestoreCtx<'_>, backup_view: &Collection, name: &str) -> Result<()> {
+    let plain = read_entity(ctx, backup_view, name).await?;
+    let dest_key = ctx.collection.key(name)?;
+    let resealed = ctx.dest_cipher.seal(&dest_key, &plain, CompressionStrategy::None)?;
+    let (_, current_etag) = ctx.dest_backend.get(&dest_key).await?;
+    write_over(ctx.dest_backend, &dest_key, &resealed, current_etag).await
+}
+
+/// One entity's content, out of the backup.
+async fn read_entity(ctx: &RestoreCtx<'_>, backup_view: &Collection, name: &str) -> Result<Vec<u8>> {
     let key = backup_view.key(name)?;
     let (sealed, backup_etag) = ctx.backup_backend.get(&key).await?;
     // Unlike `backup_collection`'s own scroll (where a vanished entity is
@@ -342,11 +351,7 @@ async fn restore_one_entity(ctx: &RestoreCtx<'_>, backup_view: &Collection, name
             ctx.backup_id
         )
     })?;
-    let plain = ctx.backup_cipher.open(&key, &sealed)?;
-    let dest_key = ctx.collection.key(name)?;
-    let resealed = ctx.dest_cipher.seal(&dest_key, &plain, CompressionStrategy::None)?;
-    let (_, current_etag) = ctx.dest_backend.get(&dest_key).await?;
-    write_over(ctx.dest_backend, &dest_key, &resealed, current_etag).await
+    ctx.backup_cipher.open(&key, &sealed)
 }
 
 /// [`restore_one_entity`]'s tombstone counterpart -- same immutable-backup
@@ -360,13 +365,7 @@ async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, key: &str, name: &str) -> R
     // relocate the restored object into a sibling namespace on `dest_backend`
     // instead of refusing it outright.
     validate_path(name, "entity name")?;
-    let (tombstone, backup_etag) = get_json::<Tombstone>(ctx.backup_backend, key, ctx.backup_cipher).await?;
-    backup_etag.with_context(|| {
-        format!(
-            "{key}: listed as part of backup {} but vanished before it could be read",
-            ctx.backup_id
-        )
-    })?;
+    let tombstone = read_tombstone(ctx, key).await?;
     let dest_tombstone_key = format!("{}/.deleted/{name}.json", ctx.collection.prefix);
     let (_, mut current_etag) = ctx.dest_backend.get(&dest_tombstone_key).await?;
     for _ in 0..3 {
@@ -386,6 +385,69 @@ async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, key: &str, name: &str) -> R
     bail!("{dest_tombstone_key}: too many CAS conflicts restoring it (giving up after 3 attempts)")
 }
 
+async fn read_tombstone(ctx: &RestoreCtx<'_>, key: &str) -> Result<Tombstone> {
+    let (tombstone, backup_etag) = get_json::<Tombstone>(ctx.backup_backend, key, ctx.backup_cipher).await?;
+    backup_etag.with_context(|| {
+        format!(
+            "{key}: listed as part of backup {} but vanished before it could be read",
+            ctx.backup_id
+        )
+    })?;
+    Ok(tombstone)
+}
+
+fn check_count(backup_id: &str, what: &str, expected: u64, found: u64) -> Result<()> {
+    if found != expected {
+        bail!("restore: backup {backup_id}'s manifest accounts for {expected} {what} but {found} were found");
+    }
+    Ok(())
+}
+
+/// How many entities a restore has to find. A backup taken by 0.6.3 or earlier
+/// counted apart the names it found already occupied; those are real objects
+/// under its prefix too.
+fn expected_entities(manifest: &BackupManifest) -> u64 {
+    manifest.entity_count.saturating_add(manifest.entity_conflicts) as u64
+}
+
+/// [`expected_entities`] for tombstones.
+fn expected_tombstones(manifest: &BackupManifest) -> u64 {
+    manifest.tombstone_count.saturating_add(manifest.tombstone_conflicts) as u64
+}
+
+/// Opens everything the backup holds and counts it against its manifest, while
+/// the destination is still untouched. Found out halfway, a missing or damaged
+/// object would leave the collection half overwritten and closed to every other
+/// backup, by a restore that can never finish.
+async fn check_backup(
+    ctx: &RestoreCtx<'_>,
+    backup_view: &Collection,
+    manifest: &BackupManifest,
+    tombstones_prefix: &str,
+) -> Result<()> {
+    let names = backup_view.list_names(ctx.backup_backend).await?;
+    check_count(
+        ctx.backup_id,
+        "entities",
+        expected_entities(manifest),
+        names.len() as u64,
+    )?;
+    let mut tombstones = Vec::new();
+    if manifest.includes_tombstones {
+        tombstones = list_all_keys(ctx.backup_backend, tombstones_prefix).await?;
+        tombstones.retain(|key| key.ends_with(".json"));
+        let found = tombstones.len() as u64;
+        check_count(ctx.backup_id, "tombstones", expected_tombstones(manifest), found)?;
+    }
+    for name in &names {
+        read_entity(ctx, backup_view, name).await?;
+    }
+    for key in &tombstones {
+        read_tombstone(ctx, key).await?;
+    }
+    Ok(())
+}
+
 /// Restores every entity (and tombstone, if the backup has any) from a
 /// prior [`backup_collection`] call back into `collection` at
 /// `(dest_backend, dest_cipher)`. Returns the original manifest, unchanged
@@ -401,6 +463,9 @@ async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, key: &str, name: &str) -> R
 /// `Ok` once the number of entities and tombstones actually restored
 /// matches what the manifest recorded -- never on a guess that reaching
 /// the end of a listing meant everything landed.
+///
+/// The whole backup is read once before the first write, so one that is
+/// incomplete or damaged is refused with the collection as it was.
 pub async fn restore_collection(
     backup_backend: &dyn Backend,
     backup_cipher: &Cipher,
@@ -426,6 +491,8 @@ pub async fn restore_collection(
         backup_id,
     };
 
+    let tombstones_prefix = format!("{prefix}/.deleted/");
+
     let progress_key = restore_progress_key(collection);
     let (existing, existing_etag) = get_json::<RestoreProgress>(dest_backend, &progress_key, dest_cipher).await?;
     let mut progress_etag;
@@ -440,6 +507,7 @@ pub async fn restore_collection(
         progress_etag = existing_etag;
         existing
     } else {
+        check_backup(&ctx, &backup_view, &manifest, &tombstones_prefix).await?;
         let fresh = RestoreProgress {
             backup_id: backup_id.to_string(),
             started_at_ms: now_ms(),
@@ -485,7 +553,6 @@ pub async fn restore_collection(
     }
 
     if manifest.includes_tombstones {
-        let tombstones_prefix = format!("{prefix}/.deleted/");
         let mut after = progress.last_key.clone();
         loop {
             let page = backup_backend
@@ -520,29 +587,21 @@ pub async fn restore_collection(
         }
     }
 
-    // Never declare a restore complete on "the listing ran out" alone --
-    // only once the counts actually match what the backup's own manifest
-    // recorded for it. A backup taken by 0.6.3 or earlier counted apart the
-    // names it found already occupied (`entity_conflicts`/
-    // `tombstone_conflicts`); those are real objects under its prefix too, so
-    // both figure into what a restore must account for.
-    let expected_entities = (manifest.entity_count + manifest.entity_conflicts) as u64;
-    if progress.entities_restored != expected_entities {
-        bail!(
-            "restore: backup {backup_id}'s manifest accounts for {expected_entities} entities but only \
-             {} were found and restored -- not marking this restore complete",
-            progress.entities_restored
-        );
-    }
+    // Checked again: a resumed restore didn't go through `check_backup`, and
+    // the backup may have lost something since.
+    check_count(
+        backup_id,
+        "entities",
+        expected_entities(&manifest),
+        progress.entities_restored,
+    )?;
     if manifest.includes_tombstones {
-        let expected_tombstones = (manifest.tombstone_count + manifest.tombstone_conflicts) as u64;
-        if progress.tombstones_restored != expected_tombstones {
-            bail!(
-                "restore: backup {backup_id}'s manifest accounts for {expected_tombstones} tombstones but \
-                 only {} were found and restored -- not marking this restore complete",
-                progress.tombstones_restored
-            );
-        }
+        check_count(
+            backup_id,
+            "tombstones",
+            expected_tombstones(&manifest),
+            progress.tombstones_restored,
+        )?;
     }
 
     // Left behind, it would make the next restore of this backup resume from the

@@ -374,6 +374,12 @@ Changes since v0.6.3.
   return nothing.
 - `#[derive(Entity)]` works with raw identifier fields (`r#type`).
 
+### Backups
+
+- `restore_collection` reads the whole backup before its first write. A missing or
+  damaged object used to leave the collection half restored, and closed to the
+  restore of any other backup.
+
 ### Migrations
 
 - A resumed migration neither skips nor transforms an entry twice, and starting

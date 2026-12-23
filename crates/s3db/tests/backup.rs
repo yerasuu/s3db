@@ -159,6 +159,45 @@ async fn an_interrupted_backup_holding_a_deleted_entry_is_not_finished() {
     assert!(error.to_string().contains("users/a.json"), "{error}");
 }
 
+/// Losing an object of the backup, or damaging one, is found out before the
+/// destination is touched, and another backup can still be restored.
+#[tokio::test]
+async fn an_unusable_backup_changes_nothing_and_blocks_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    for (case, object) in [("entity", "b.json"), ("tombstone", ".deleted/gone.json")] {
+        for damaged in [false, true] {
+            let live = local(&dir.path().join(format!("{case}-{damaged}")));
+            for name in ["a", "b", "gone"] {
+                put(&live, &USERS, name, 1).await;
+            }
+            USERS.delete(&live, &cipher(), "gone").await.unwrap();
+            for id in ["bad", "good"] {
+                backup_collection(&live, &cipher(), &live, &cipher(), &USERS, id, true)
+                    .await
+                    .unwrap();
+            }
+            let object = format!(".conf/backups/bad/users/{object}");
+            let (mut body, etag) = live.get(&object).await.unwrap();
+            if damaged {
+                *body.last_mut().unwrap() ^= 1;
+                live.put_cas(&object, body, etag.as_deref()).await.unwrap();
+            } else {
+                live.delete(&object).await.unwrap();
+            }
+            put(&live, &USERS, "a", 2).await;
+
+            let bad = restore_collection(&live, &cipher(), &live, &cipher(), &USERS, "bad").await;
+            assert!(bad.is_err(), "{case}, damaged: {damaged}");
+            assert_eq!(entries(&live, &USERS).await, named(&[("a", 2), ("b", 1)]), "{case}");
+
+            restore_collection(&live, &cipher(), &live, &cipher(), &USERS, "good")
+                .await
+                .unwrap();
+            assert_eq!(entries(&live, &USERS).await, named(&[("a", 1), ("b", 1)]), "{case}");
+        }
+    }
+}
+
 /// Live keys of the two never meet: one's entries end in `/meta.json`.
 #[tokio::test]
 async fn collections_with_nested_prefixes_share_a_backup_id() {
