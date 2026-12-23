@@ -8,13 +8,16 @@ use s3db::{
     TableConfig,
 };
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
+/// Derived once, to keep that out of what a test measures.
 fn cipher() -> Cipher {
-    Cipher::derive("lsm durability passphrase", &[5u8; 16]).unwrap()
+    static CIPHER: LazyLock<Cipher> =
+        LazyLock::new(|| Cipher::derive("lsm durability passphrase", &[5u8; 16]).unwrap());
+    CIPHER.clone()
 }
 
 #[allow(deprecated)]
@@ -680,4 +683,62 @@ async fn every_file_of_the_log_is_only_for_its_owner() {
     drop(table);
     let _reopened = open(dir.path()).await;
     assert_eq!(mode("t.wal"), 0o600, "healed on open");
+}
+
+/// Telling a torn tail from damage means looking for whole frames in it, at
+/// every offset. Compared with opening the same log undamaged, so that neither
+/// the machine nor the build profile matters.
+#[tokio::test]
+async fn a_large_torn_tail_does_not_make_opening_slow() {
+    let _ = cipher();
+    let dir = tempfile::tempdir().unwrap();
+    let table = open(dir.path()).await;
+    table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
+    table.put(b"big".to_vec(), vec![7; 8 * 1024 * 1024]).await.unwrap();
+    drop(table);
+
+    let start = Instant::now();
+    drop(open(dir.path()).await);
+    let undamaged = start.elapsed();
+
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(wal_path(dir.path()))
+        .unwrap();
+    file.set_len(file.metadata().unwrap().len() - 10).unwrap();
+    let start = Instant::now();
+    let table = open(dir.path()).await;
+    let torn = start.elapsed();
+    assert_eq!(table.get(b"a").await.unwrap(), Some(b"1".to_vec()));
+    assert_eq!(table.get(b"big").await.unwrap(), None);
+    assert!(torn < undamaged * 10, "{torn:?}, against {undamaged:?} undamaged");
+}
+
+/// Rows of more than 1 MiB are only looked for where something that can follow
+/// them does, which a damaged log still has.
+#[tokio::test]
+async fn a_large_row_after_damage_is_not_taken_for_part_of_a_torn_tail() {
+    for last in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let table = open(dir.path()).await;
+        table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
+        table.put(b"big".to_vec(), vec![7; 2 * 1024 * 1024]).await.unwrap();
+        let after_big = std::fs::read(wal_path(dir.path())).unwrap().len();
+        if !last {
+            table.put(b"b".to_vec(), vec![2; 64]).await.unwrap();
+        }
+        drop(table);
+        let mut raw = std::fs::read(wal_path(dir.path())).unwrap();
+        // The first frame claims to reach past the end of the file.
+        raw[..4].copy_from_slice(&u32::to_le_bytes(32 * 1024 * 1024));
+        if !last {
+            // And the one after the large row has no usable length either.
+            raw[after_big..after_big + 4].fill(0xff);
+        }
+        std::fs::write(wal_path(dir.path()), &raw).unwrap();
+
+        let opened = Table::open(config(bucket(dir.path()), dir.path())).await;
+        assert!(opened.is_err(), "last: {last}: opened without acknowledged rows");
+        assert_eq!(std::fs::read(wal_path(dir.path())).unwrap(), raw, "last: {last}");
+    }
 }

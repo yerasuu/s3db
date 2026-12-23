@@ -604,11 +604,45 @@ fn has_unwritten_part(frame: &[u8], offset: usize) -> bool {
     frame.ends_with(&ZEROS) || sectors.contains(&[0; SECTOR_LEN])
 }
 
+/// Where a sealed record has its header byte, right after the nonce. Both are
+/// part of the stored format, so neither can move.
+const SEALED_HEADER_AT: usize = 24;
+
+/// Whether `sealed` can be what [`Wal::append_put`] or [`Wal::append_delete`]
+/// sealed: they never compress, which the header's low half says.
+fn has_record_header(sealed: &[u8]) -> bool {
+    sealed.get(SEALED_HEADER_AT).is_some_and(|header| header & 0x0F == 0)
+}
+
+/// Frames up to this size are cheap enough to try wherever they seem to start.
+const ALWAYS_TRIED_FRAME_LEN: usize = 1024 * 1024;
+
+/// Whether `rest`, what follows a frame, is the end of the log or looks like
+/// another frame. One of the two signs is enough, so that damage to the length
+/// or to the header doesn't hide the frame before it.
+fn can_follow_a_frame(rest: &[u8]) -> bool {
+    let Some(prefix) = rest.first_chunk::<4>() else {
+        return true;
+    };
+    u32::from_le_bytes(*prefix) as usize <= MAX_FRAME_LEN || has_record_header(&rest[4..])
+}
+
 /// Whether a whole frame of this log starts anywhere in `tail` but at its
 /// first byte.
+///
+/// Sealed data read as a length is a possible one every few hundred bytes, and
+/// authenticating what each claims to cover adds up to the cube of the tail's
+/// size: minutes for the largest record. So a frame has to look like one before
+/// it is authenticated, and a large one also has to have a neighbour that does.
+/// What that gives up is a row over [`ALWAYS_TRIED_FRAME_LEN`] with damage
+/// right before it and, right after it, damage to both signs of the next frame.
 fn holds_intact_frame(tail: &[u8], cipher: &Cipher, aad: &str) -> bool {
     (1..tail.len()).any(|at| {
         next_frame(&tail[at..])
+            .filter(|frame| has_record_header(frame.sealed))
+            .filter(|frame| {
+                frame.sealed.len() <= ALWAYS_TRIED_FRAME_LEN || can_follow_a_frame(&tail[at + frame.consumed..])
+            })
             .and_then(|frame| cipher.open(aad, frame.sealed).ok())
             .is_some_and(|record| parse_record(&record).is_some_and(|(consumed, ..)| consumed == record.len()))
     })
