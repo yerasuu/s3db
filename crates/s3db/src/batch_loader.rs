@@ -16,12 +16,12 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 
 /// Bounds [`BatchLoader`]'s fan-out concurrency by a memory budget instead
-/// of a fixed constant: with every object capped at
-/// [`crate::payload::MAX_OBJECT_BYTES`], `max_buffer_bytes / MAX_OBJECT_BYTES`
-/// is exactly how many concurrent fetches can be in flight without risking
-/// more than `max_buffer_bytes` of buffered response bodies at once --
-/// tune `max_buffer_bytes` for the memory this process can actually spare,
-/// not a per-call guess.
+/// of a fixed constant: `max_buffer_bytes / MAX_OBJECT_BYTES` fetches (see
+/// [`crate::payload::MAX_OBJECT_BYTES`]) run at once.
+///
+/// This bounds the fetches in flight, not the memory a load takes: the results
+/// accumulate without limit until it returns. The size cap is also applied
+/// when this crate writes an object, not when it reads one.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct MemoryBudget {

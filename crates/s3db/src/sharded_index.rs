@@ -476,6 +476,10 @@ impl ShardedIndex {
     /// was being released. It counts for nothing, though [`Self::occupancy`]
     /// includes it, and goes with the next claim of that segment.
     ///
+    /// `Ok(())` doesn't mean the rebalance is over: if the old layout keeps
+    /// changing after several passes, it stays in flight, with every entry
+    /// reachable, for a later call to finish.
+    ///
     /// Needs [`Backend::delete_cas`]: a plain delete could discard a release
     /// that landed since the entry was read. On a backend without it this
     /// fails and the rebalance stays in flight, with every entry reachable.

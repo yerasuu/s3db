@@ -35,11 +35,9 @@ pub enum BatchOp {
         body: Vec<u8>,
         expected_etag: Option<String>,
     },
-    /// Unconditional, same best-effort contract as [`Backend::delete`] — no
-    /// CAS-delete variant exists because nothing in this crate has needed
-    /// one yet (see [`Backend::delete`]'s own doc for why that's fine: a
-    /// caller that needs a conditional outcome uses `Put`, never `Delete`,
-    /// to enforce it).
+    /// Unconditional, like [`Backend::delete`]: the batch has no conditional
+    /// delete (outside a batch there is [`Backend::delete_cas`]). A caller that
+    /// needs a conditional outcome puts the condition on a `Put`.
     Delete { key: String },
 }
 

@@ -6,6 +6,10 @@
 //! [`KeyRing::cipher`] gives one that seals with the active key and opens with
 //! the retired ones too, so everything stays readable after a rotation.
 //!
+//! A keyring always seals with the default
+//! [`CipherAlgorithm::XChaCha20Poly1305`](crate::CipherAlgorithm): there is no
+//! algorithm or mode parameter here.
+//!
 //! An app that *does* rotate encryption keys (a suspected passphrase leak,
 //! a compliance-driven schedule, ...) uses this module's
 //! [`get_or_create_keyring`]/[`rotate`] instead of `bootstrap`'s: a

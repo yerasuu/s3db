@@ -21,6 +21,11 @@
 //! reason leaves it there and schedules another one, so a write is only ever
 //! lost with the process. Call [`WriteCoalescer::flush`] for each key before
 //! exiting.
+//!
+//! It stores the bytes it is given, as they are: seal them first (see
+//! [`crate::Cipher::seal`], with the key as AAD) or they are stored in
+//! plaintext. The last write wins, over what other processes stored too: a
+//! flush reads the current etag and writes over whatever is there.
 
 use crate::backend::{Backend, Cas};
 use anyhow::{Result, bail};

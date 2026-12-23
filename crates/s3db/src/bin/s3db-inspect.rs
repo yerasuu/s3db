@@ -5,14 +5,20 @@
 //! equivalent of opening a `psql` shell. A caller migrating off a relational
 //! database gives that up on the day of the cutover; this gives it back.
 //!
-//! Read-only apart from `rm` and `migrate-bootstrap`, both of which need
-//! `--apply`/`--yes` and neither of which touches an object's contents. In particular it opens the
+//! Read-only apart from `rm`, `rebind` and `migrate-bootstrap`, which need
+//! `--yes` or `--apply`: `rm` deletes an object, `rebind` writes one back
+//! re-sealed and `migrate-bootstrap` rewrites `.conf/encryption.json`.
+//!
+//! The commands that decrypt (`rebind` among them) work only on a single-key
+//! bucket with encryption enabled: not on a `key_rotation` keyring one, nor on
+//! one written with encryption disabled. In particular it opens the
 //! bucket's cipher with [`s3db::bootstrap::open_cipher`], never
 //! `get_or_create_cipher`: a mistyped path must fail, not become a freshly
 //! initialized empty bucket whose encryption config was written by a command
 //! that was only meant to look at it.
 //!
-//! The passphrase comes from `S3DB_PASSPHRASE` and never from an argument: an
+//! The passphrase, which `rebind` and `migrate-bootstrap` need too, comes from
+//! `S3DB_PASSPHRASE` and never from an argument: an
 //! argument lands in shell history and in every `ps` listing on the machine.
 
 #[path = "../msgpack.rs"]

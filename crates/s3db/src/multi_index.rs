@@ -5,7 +5,7 @@
 //! hold it. A field that isn't unique needs the other shape: every chapter in
 //! a volume, every work carrying a genre, every job in a state. There was no
 //! way to express that in the `Collection` model at all, only in the `lsm`
-//! engine (`SecondaryLsmIndex`), which a caller on S3 can't reach.
+//! engine (`SecondaryLsmIndex`), which means keeping the rows in an LSM table.
 //!
 //! **Membership lives in the key, not in a value.** One object per
 //! `(value, member)` pair:

@@ -1,6 +1,6 @@
 //! A minimal bloom filter, hand-rolled rather than pulling in a dependency
-//! for something this small: a bit array plus double hashing (`h_i(x) = h1(x)
-//! + i * h2(x)`, Kirsch–Mitzenmacher), which needs only two real hashes no
+//! for something this small: a bit array plus double hashing
+//! (`h_i(x) = h1(x) + i * h2(x)`, Kirsch–Mitzenmacher), which needs only two real hashes no
 //! matter how many `k` ends up being. [`SSTable`](super::sstable::SSTable)
 //! keeps one of these per flush so a point lookup can discard a whole
 //! immutable object without opening it — see that module's doc and

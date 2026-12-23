@@ -192,7 +192,7 @@ pub(crate) async fn get_stream_through_file<B: Backend + ?Sized>(
 /// whatever else `driver = "..."` in the caller's config selects) has to
 /// implement; it's deliberately small — derived from an audit of the S3
 /// calls a real caller actually makes, not a speculative superset (no
-/// presign, multipart, byte-range, versioning, or ACLs anywhere in the
+/// presign, multipart, versioning, or ACLs anywhere in the
 /// tree).
 #[async_trait::async_trait]
 pub trait Backend: Send + Sync + std::fmt::Debug + 'static {

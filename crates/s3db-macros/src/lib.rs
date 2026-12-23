@@ -57,6 +57,26 @@ enum Segment {
     Base64,
 }
 
+/// Generates the `Collection` and `SecondaryIndex` code for a struct with named
+/// fields. The code refers to `s3db`, `serde` and `anyhow`, which the crate
+/// using it has to depend on.
+///
+/// Attributes:
+///
+/// - `#[entity(collection = "...")]` on the struct, required, with an optional
+///   `suffix = "..."` (default `.json`).
+/// - `#[entity(key)]` on one field, required: the entry's name.
+/// - `#[entity(index)]` on any field, for a unique secondary index, optionally
+///   `index(segment = "base64", root = "...", kind = "...", pointer_field = "...")`.
+///
+/// Key and index fields must be string-like (`as_str()`); an index field may be
+/// an `Option` of one. Indexed values are visible in object names, which are not
+/// encrypted.
+///
+/// **Writing doesn't maintain indexes.** `put` neither claims nor releases, so
+/// `find_by_<field>` finds nothing until `claim_<field>` has run. `delete`
+/// doesn't release either. To change an indexed value, `release_<field>` while
+/// the struct still holds the old one, then claim the new one.
 #[proc_macro_derive(Entity, attributes(entity))]
 pub fn derive_entity(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);

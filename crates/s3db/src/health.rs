@@ -8,9 +8,11 @@
 //! restart/routing decisions needs. This type doesn't build its own
 //! decorator stack (this crate doesn't own the driver construction its
 //! caller does), it just documents the one rule a caller building the probe
-//! backend has to follow: no response-caching layer anywhere in it. Retry/
-//! throttle/metrics layers are fine to keep -- they don't hide whether the
-//! backend is reachable, they only reintroduce it after a delay.
+//! backend has to follow: no response-caching layer anywhere in it. That rules
+//! out the stack [`crate::resilience::build_resilient_backend`] returns, which
+//! always caches. Retry and metrics layers are fine to keep. A throttle layer
+//! is too, but its circuit breaker, while open, fails the probe without
+//! reaching the backend.
 
 use crate::backend::Backend;
 use std::sync::Arc;
@@ -43,7 +45,7 @@ impl HealthProbe {
         }
     }
 
-    /// Does a real `get` against the backend right now. `true` if it
+    /// Does a `get` on the probe backend right now. `true` if it
     /// succeeds (the key doesn't need to exist -- a clean "not found" still
     /// proves the backend answered); `false` on any error. Updates
     /// [`Self::last_ready`] as a side effect, so a caller polling this

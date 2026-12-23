@@ -25,6 +25,13 @@
 //! **One backup id, one backup.** A finished backup is never written to again;
 //! only one that was interrupted before its manifest can be run again under
 //! the same id. Several collections may share an id.
+//!
+//! **A collection, not a bucket.** Secondary, multi and sharded indexes, LSM
+//! tables and `.conf/encryption.json` are not part of it. A backup sealed under
+//! a bucket's own cipher can't be opened without that bucket's
+//! `.conf/encryption.json`: keep a copy elsewhere. Restoring writes over a live
+//! entry of the same name without archiving the value it replaces, and leaves
+//! alone entries the backup doesn't have.
 
 use crate::backend::{Backend, Cas};
 use crate::blob::Blob;

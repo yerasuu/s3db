@@ -433,6 +433,10 @@ impl Table {
     /// `backend` on this path at all, which is the entire reason a WAL
     /// exists here (see the module doc).
     ///
+    /// Until a flush, the row exists only in that local log: losing the disk
+    /// loses it, and a table opened with another `wal_path`, on another host
+    /// say, doesn't have it.
+    ///
     /// On a table with a declared [`TableConfig::schema`], `value` has to be
     /// an encoded row that matches it; [`Self::put_typed`] does the encoding.
     ///

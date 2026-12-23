@@ -66,11 +66,6 @@ struct CreatedAt {
     created_at_ms: u64,
 }
 
-/// `Cow` rather than a plain `&'static str`: most collections (users,
-/// groups, ...) have a fixed prefix known at compile time, but a few are
-/// scoped per-call to some runtime value (e.g. "every permission grant
-/// under this one repo uid") — same CRUD/list shape either way, so both get
-/// to share it instead of the runtime-scoped ones reimplementing it by hand.
 /// Whether a [`Collection`]'s keys spread across a hash-prefixed set of
 /// sub-paths instead of sitting flat under one prefix. S3 (and compatibles)
 /// partitions internally by key prefix, and gives more aggregate throughput
@@ -171,6 +166,11 @@ async fn purge_generation(backend: &dyn Backend, key: &str, etag: Option<&str>) 
 
 #[derive(Debug, Clone)]
 pub struct Collection {
+    /// `Cow` rather than a plain `&'static str`: most collections (users,
+    /// groups, ...) have a fixed prefix known at compile time, but a few are
+    /// scoped per-call to some runtime value (e.g. "every permission grant
+    /// under this one repo uid") — same CRUD/list shape either way, so both get
+    /// to share it instead of the runtime-scoped ones reimplementing it by hand.
     pub prefix: Cow<'static, str>,
     /// Appended after `name` to form the full key — `.json` for a flat
     /// `{prefix}/{name}.json` layout, or something like
@@ -834,7 +834,6 @@ impl Collection {
         Ok(())
     }
 
-    /// Every name currently stored, sorted.
     /// Read-modify-write of one entry under CAS, retrying the read when it
     /// loses the race.
     ///
@@ -876,6 +875,7 @@ impl Collection {
         update_at_key(backend, cipher, &self.key(name)?, Some(name), mutate).await
     }
 
+    /// Every name currently stored.
     pub async fn list_names(&self, backend: &dyn Backend) -> Result<Vec<String>> {
         let scan_prefix = format!("{}/", self.prefix);
         // `name_from_key` drops this collection's own bookkeeping

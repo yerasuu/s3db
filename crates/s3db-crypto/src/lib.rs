@@ -1,5 +1,5 @@
-//! `s3db-crypto`: the pure encryption primitive behind `s3db`'s mandatory
-//! encryption-at-rest — derives a key from a passphrase and seals/opens
+//! `s3db-crypto`: the pure encryption primitive behind `s3db`'s
+//! encryption-at-rest (on by default) — derives a key from a passphrase and seals/opens
 //! bytes with AEAD, no storage backend, no `S3`/bucket concept at all. Split
 //! out from `s3db` itself into its own crate specifically so a caller that
 //! doesn't need object storage (sealing session cookies, say — unrelated to

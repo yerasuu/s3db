@@ -292,6 +292,11 @@ async fn read_existing_meta(backend: &dyn Backend) -> Result<EncryptionMeta> {
 ///
 /// Single-key buckets only: one set up through `key_rotation` is refused.
 ///
+/// It does not revoke the old passphrase: whoever kept a copy of the old
+/// `.conf/encryption.json` can still unwrap the same data key with it. If the
+/// passphrase leaked, what is needed is a new data key and re-encrypting, which
+/// a single-key bucket can only do by copying into a new bucket.
+///
 /// Fails without writing anything if `current_passphrase` is wrong, if the
 /// stored config doesn't authenticate against it, or if `new_passphrase` is
 /// empty. An empty `current_passphrase` is accepted, because it is the only

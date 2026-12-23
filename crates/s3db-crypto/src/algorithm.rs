@@ -45,6 +45,10 @@ pub enum CipherAlgorithm {
     /// real consideration here: the birthday bound is reachable at high
     /// object counts under a single key, so prefer the default unless
     /// something external forces this one.
+    ///
+    /// A [`crate::Cipher`] refuses to seal past 2^32 objects under one key,
+    /// but counts them in memory, per process: the count starts again at zero
+    /// on restart unless [`crate::Cipher::seed_nonces_issued`] restores it.
     Aes256Gcm,
 }
 

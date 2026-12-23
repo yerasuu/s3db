@@ -100,8 +100,7 @@ pub struct ColumnDef {
 /// (see [`super::TableConfig::schema`]) -- every row [`super::Table::put_typed`]
 /// accepts must have exactly this many [`Value`]s, each matching its
 /// column's [`ValueKind`] in order. Column *names* exist for a caller's own
-/// readability and for a future query builder (phase 8) to reference by
-/// name; nothing in this crate's own encoding looks a column up by name
+/// readability; nothing in this crate's own encoding looks a column up by name
 /// today, only by position.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Schema {

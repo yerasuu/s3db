@@ -9,9 +9,8 @@
 //!
 //! A [`ReadSnapshot`] only works for as long as the versions it needs stay
 //! in `.history/` -- nothing here prevents pruning by itself.
-//! [`SnapshotLease`] is the durable, hard-capped record a GC/maintenance
-//! sweep (not built in this crate yet) is expected to check before pruning
-//! a history entry: if the entry's timestamp falls inside a live lease's
+//! [`SnapshotLease`] is the durable, hard-capped record that
+//! [`crate::gc::sweep`] checks before pruning a history entry: if the entry's timestamp falls inside a live lease's
 //! window, skip it this pass. [`ReadSnapshot::open`]'s `max_duration` is a
 //! hard cap, not a suggestion -- this is deliberately not a mechanism for
 //! "long-lived" snapshots (that's what a real point-in-time backup restore

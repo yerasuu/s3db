@@ -36,6 +36,12 @@
 //! writing when a renewal finds the lease taken over, so a process that loses
 //! its lease learns so within one renewal interval.
 //!
+//! A `holder_id` must be unique per process. A live lease is granted again to
+//! the holder id that has it, so that a restarted writer needn't wait out its
+//! own TTL, and two processes sharing an id would both get to write. Expiry is
+//! judged by each host's own clock, so clocks that disagree shorten or stretch
+//! the TTL.
+//!
 //! It is **not a fence**. Between the moment a lease expires and the moment
 //! its holder notices, that holder can still write, and S3 has no way to
 //! reject the write on the lease's behalf — a real fence needs the storage

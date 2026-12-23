@@ -29,13 +29,16 @@ pub struct GcConfig {
     /// underlying delete.
     #[serde(with = "crate::serde_duration")]
     pub tombstone_retry_age: Duration,
-    /// How long a tombstone can sit `Purged` before a sweep removes the
-    /// record entirely (the audit trail's own retention window).
+    /// How long after the delete a sweep keeps a `Purged` tombstone before
+    /// removing the record. This is also how long [`Collection::restore`] works:
+    /// it needs the tombstone.
     #[serde(with = "crate::serde_duration")]
     pub tombstone_purge_age: Duration,
     /// If `Some`, prunes `.history/` entries older than this -- `None`
     /// (the default) leaves history pruning to whatever else already
-    /// manages it (or never, if nothing does).
+    /// manages it (or never, if nothing does). Until something prunes them,
+    /// the values of deleted entries stay in `.history/`: a delete is not
+    /// erasure.
     #[serde(with = "crate::serde_duration::optional")]
     pub history_max_age: Option<Duration>,
 }

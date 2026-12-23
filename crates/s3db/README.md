@@ -47,9 +47,9 @@ the default encryption.
 
 | `driver` | Params |
 |---|---|
-| `s3` | `S3Params { bucket, region, endpoint_url, access_key_id, secret_access_key, path_style }` |
+| `s3` | `S3Params { bucket, region, endpoint_url, access_key_id, secret_access_key, path_style, allow_insecure_http }` |
 | `r2` | `R2Params { bucket, account_id, access_key_id, secret_access_key }` |
-| `local` | `LocalParams { bucket, engine }` — a filesystem directory, `engine = "redb"` (single file, real ACID CAS) or the deprecated `"files"` |
+| `local` | `LocalParams { bucket, engine }` — a filesystem directory, `engine = "redb"` (single file, real ACID CAS) or `"files"`, deprecated but still the default when omitted |
 
 `s3` and `r2` check once per backend, on the first `Backend::delete_cas`, that the endpoint honours `If-Match` on `DELETE`. They write, and then remove, one small object under `.conf/s3-delete-probe/`, so the credentials need access to that prefix. Where the endpoint doesn't, `delete_cas` returns an error instead of deleting unconditionally, and so does what depends on it: `Collection::delete`, `Blob::delete`, `ShardedIndex::complete_rebalance`, `expire_due` and transaction rollback. Cloudflare doesn't list that condition as supported on R2, so expect it there.
 
@@ -146,7 +146,7 @@ let backend = s3db::resilience::build_resilient_backend(raw_backend, config, met
 - **`Blob`** — a value spanning several objects past the 256 KiB single-object cap, still addressed and CAS'd as one thing.
 - **`SecondaryIndex`** / **`MultiIndex`** — unique and non-unique lookup pointers. `MultiIndex` opens every entry it counts as a member; its `*_unverified` calls go by key names alone, which anyone who can write to the bucket can create, so never decide on access with them.
 - **`ShardedIndex`** — `SecondaryIndex` that spreads across shards for a hot index, with online, two-phase rebalancing. Behind a `CachedBackend`, `resolve` can see another process's changes up to one cache TTL late; claims and releases read past the cache.
-- **`#[derive(Entity)]`** (from `s3db-macros`) — generates the `Collection`/`SecondaryIndex`/claim-resolve-release boilerplate above from field attributes.
+- **`#[derive(Entity)]`** (from `s3db-macros`) — generates the `Collection`/`SecondaryIndex`/claim-resolve-release boilerplate above from field attributes. Its `put` and `delete` don't claim or release indexes: call `claim_<field>`/`release_<field>` yourself.
 
 ```rust
 #[derive(Serialize, Deserialize, Default, Entity)]

@@ -1,19 +1,24 @@
 //! `s3db`: a typed database over S3-compatible object storage (S3, R2, or a
-//! plain local directory), encryption mandatory, CAS-consistent. A
+//! plain local directory), encrypted by default, CAS-consistent. A
 //! `Backend`, a passphrase, and typed values in and out is the whole
 //! surface.
 //!
-//! [`backend::Backend`] is the storage abstraction (3 implementors, one per
-//! driver); [`cipher::Cipher`]/[`bootstrap`] handle mandatory encryption at
-//! rest; [`payload`] is the raw encrypted-object primitive everything else
+//! Only object bodies are encrypted. Object names, indexed values, members,
+//! sizes and times are visible to the storage provider, so don't put in a name
+//! or an indexed field anything it must not see.
+//!
+//! [`backend::Backend`] is the storage abstraction every driver implements;
+//! [`cipher::Cipher`]/[`bootstrap`] handle encryption at rest (on unless
+//! [`cipher::EncryptionMode::Disabled`] is chosen); [`payload`] is the raw encrypted-object primitive everything else
 //! builds on (MessagePack on the wire, see [`cipher::CompressionStrategy`]
 //! for the optional compression underneath).
 //!
 //! One entry format, transparent backend: every layer above `Backend`
 //! ([`payload`], [`collection::Collection`]/[`collection::Singleton`],
 //! [`index::SecondaryIndex`], [`txn::run`], [`request_cache::RequestCache`])
-//! codes only against `&dyn Backend` — get/put_cas/delete/list_prefix/
-//! put_stream/get_stream, same CAS-etag semantics from every driver. None of
+//! codes only against `&dyn Backend` — get/put_cas/delete/list_prefix (plus
+//! put_stream/get_stream with the `streaming` feature), same CAS-etag semantics
+//! from every driver. None of
 //! it ever touches a provider SDK, a key format, or a request shape
 //! directly, so swapping drivers ([`build_backend`]) changes nothing above
 //! this line.

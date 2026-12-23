@@ -26,6 +26,10 @@
 //! `crate::naming::validate_path` every entity name gets, since nothing
 //! about coming from discovery instead of the network makes that check
 //! unnecessary to repeat at this edge.
+//!
+//! Every collection is read as a plain [`Collection::new`] one (`.json` suffix,
+//! no hash prefix), so one declared otherwise is listed wrongly or not at all.
+//! A root starting with `.` (`.conf/users`, say) never appears.
 
 use crate::backend::Backend;
 use crate::cipher::Cipher;
@@ -104,11 +108,6 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Serves the REST API on `addr` until the listener fails or the returned
-/// future is dropped — same "runs forever, caller decides how to host it"
-/// shape as any other long-running server; wrap it in `tokio::spawn` for a
-/// background admin port, or `.await` it directly if it's the whole
-/// process.
 /// Builds the router without binding anything — split out from [`serve`] so
 /// tests can drive it directly with `tower::ServiceExt::oneshot` instead of
 /// racing a real socket.
@@ -120,6 +119,14 @@ fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Serves the REST API on `addr` until the listener fails or the returned
+/// future is dropped — same "runs forever, caller decides how to host it"
+/// shape as any other long-running server; wrap it in `tokio::spawn` for a
+/// background admin port, or `.await` it directly if it's the whole
+/// process.
+///
+/// **No authentication, and it serves decrypted data:** bind it to loopback.
+/// See the module docs.
 pub async fn serve(backend: Arc<dyn Backend>, cipher: Cipher, addr: SocketAddr) -> Result<()> {
     // Layered here rather than in `router` because what is acceptable depends
     // on the address being bound.

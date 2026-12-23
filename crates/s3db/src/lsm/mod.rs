@@ -6,7 +6,7 @@
 //! "one entity = one S3 object = one request" hits the partition-request
 //! ceiling `docs/s3db.md` documents no matter how the keys are spread.
 //!
-//! Phases 1-4 of the roadmap: [`Wal`] (local durability so [`Table::put`]
+//! The parts: [`Wal`] (local durability so [`Table::put`]
 //! acks without touching the bucket), [`Memtable`] (in-memory order, no
 //! network round trip), [`sstable`] (serializing a full memtable into one
 //! immutable, per-block-encrypted object per flush — the move that turns
@@ -19,8 +19,8 @@
 //! purging tombstones, so read amplification doesn't grow unbounded with
 //! flush count), [`value`]/`typed_block` (a table declared with a
 //! [`value::Schema`] stores real typed, columnar blocks instead of opaque
-//! bytes, with per-column min/max stats a future query builder — phase 8 —
-//! can use to skip whole blocks), [`Table::scan`] (a range over the primary
+//! bytes, with per-column min/max stats that [`query`] uses to skip whole
+//! blocks), [`Table::scan`] (a range over the primary
 //! key, merging the memtable with every overlapping SSTable, skipping
 //! non-overlapping SSTables and blocks via the same manifest/block-index
 //! metadata [`Table::get`] already uses), [`SecondaryLsmIndex`] (a

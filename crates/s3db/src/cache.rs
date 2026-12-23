@@ -7,9 +7,9 @@
 //! type's own doc comment for when to reach for which.
 //!
 //! [`CachedBackend`] is a **write-through** cache: a confirmed `put_cas`
-//! populates it with the bytes the driver just accepted (see
-//! [`CachedBackend::put_cas`]) instead of merely invalidating, so the very
-//! next read doesn't have to round-trip the driver again. There is
+//! reads the key back from the driver and caches what it gets (see
+//! [`CachedBackend::put_cas`]) instead of merely invalidating. That is one
+//! extra `get` per write, so that the next read can be served from the cache. There is
 //! deliberately no write-*back* mode -- `put_cas` is this crate's only write
 //! primitive and its whole point is a real compare-and-swap outcome
 //! (`Cas::Ok`/`Cas::Conflict`) that WAL/lease/manifest code elsewhere
@@ -92,13 +92,11 @@ pub enum CacheBacking {
     Redb { dir: PathBuf },
 }
 
-/// Sizing for either cache. `max_entries` is the primary, O(1)-per-op
-/// budget -- this crate's own default profile assumes small, uniformly-sized
-/// objects (see [`crate::payload::MAX_OBJECT_BYTES`]), so entries alone
-/// already bound memory predictably (`max_entries × typical size`) without
-/// summing/subtracting a byte count on every insert/evict. `max_bytes` is an
-/// optional safety net on top, checked only once `max_entries` is already at
-/// capacity -- not the primary accounting.
+/// Sizing for either cache. `max_entries` bounds the number of entries in both.
+/// `max_bytes` is an optional bound on the bytes [`CachedBackend`] holds,
+/// enforced on every insert; [`TypedCache`] ignores it. With the defaults (no
+/// byte bound, 10,000 entries) and objects of up to
+/// [`crate::payload::MAX_OBJECT_BYTES`], a full cache can take about 2.5 GiB.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct CacheConfig {

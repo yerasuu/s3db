@@ -91,7 +91,7 @@ Solo `LocalBackend` lo implementa. `txn::run` detecta la capability
 (downcast sobre el `Arc<dyn Backend>`, o un parámetro opcional al
 construir el runner) y, si está presente, la usa en vez del protocolo
 actual (`TxnRecord` + `recover_stale`). Ese protocolo **sigue intacto,
-sin cambios, para S3/R2/Azure/GCS** — ahí sí hace falta, es la única
+sin cambios, para S3/R2** — ahí sí hace falta, es la única
 forma de dar algo parecido a atomicidad sin transacción nativa.
 
 > *Today:* only the `redb` engine implements `AtomicBackend`, and it is
@@ -186,7 +186,7 @@ una vez 1 esté. 4 depende solo de 1. 5 depende de 3 y 4 juntos.
 **Todo el modo local, implementado.** `atomic::put_with_index` (fase 5) es
 la pieza final: una `Collection` y un `SecondaryIndex` escriben su fila y su
 puntero dentro del mismo `AtomicBackend::commit_batch`, así que un lector
-nunca ve uno sin el otro. Sobre S3/R2/Azure/GCS sigue sin existir un
+nunca ve uno sin el otro. Sobre S3/R2 sigue sin existir un
 equivalente — no hay transacción nativa que darle, y esa es exactamente la
 brecha que el documento LSM (`docs/s3db-fulldb-roadmap.md`) ataca desde otro
 ángulo.
