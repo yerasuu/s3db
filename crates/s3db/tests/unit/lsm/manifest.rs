@@ -25,7 +25,7 @@ fn entry(key: &str) -> ManifestEntry {
 async fn append(backend: &LocalBackend, cipher: &Cipher, root: &str, entry: ManifestEntry) -> Result<()> {
     let (mut manifest, etag) = load(backend, cipher, root).await?;
     manifest.sstables.push(entry);
-    let listed = replace(backend, cipher, root, manifest.sstables, etag.as_deref()).await?;
+    let listed = replace(backend, cipher, root, manifest, etag.as_deref()).await?;
     assert_eq!(listed, Cas::Ok);
     Ok(())
 }

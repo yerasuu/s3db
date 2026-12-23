@@ -633,7 +633,10 @@ async fn a_manifest_an_older_version_filled_with_one_entry_takes_another() {
         level: 0,
         flushed_at_ms: 1_700_000_000_000,
     };
-    let manifest = Manifest { sstables: vec![entry] };
+    let manifest = Manifest {
+        sstables: vec![entry],
+        ..Manifest::default()
+    };
     put_json(backend.as_ref(), "t/MANIFEST.json", &manifest, None, &cipher())
         .await
         .unwrap();

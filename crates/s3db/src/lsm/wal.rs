@@ -17,7 +17,13 @@
 //! Format: a flat sequence of `[frame_len: u32 LE][sealed frame]` frames.
 //! Each frame is one AEAD-sealed record, and the record inside it is
 //! `[tag: u8][key_len: u32 LE][key][value_len: u32 LE][value]`
-//! (`value_len`/`value` omitted for a delete tag).
+//! (`value_len`/`value` omitted for a delete tag). A third kind,
+//! `[tag: u8][flushes: u64 LE][flush_id: 16 bytes]`, holds no row but a
+//! [`Generation`]: the records after it follow that flush, and the ones before
+//! it, if any are still there, are what that flush publishes. That is how
+//! [`super::Table::open`] tells a log that still has something to add from one
+//! the table has moved past. Records ahead of the first mark come from a table
+//! that hadn't flushed, or from a version that wrote none.
 //!
 //! Sealed, not raw: this file holds every acknowledged write until the next
 //! flush, so writing it in the clear would put the same rows on local disk
@@ -63,6 +69,7 @@
 //! acknowledged, and no leftover removed, until the directory is synced too.
 
 use super::LsmKey;
+use super::manifest::Generation;
 use super::memtable::MemValue;
 use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
 use anyhow::{Context, Result, bail};
@@ -75,6 +82,7 @@ use tokio::io::AsyncWriteExt;
 
 const TAG_PUT: u8 = 0;
 const TAG_DELETE: u8 = 1;
+const TAG_MARK: u8 = 2;
 
 /// The one fixed sibling name [`Wal::rotate`] hands the current file off
 /// to. A single fixed name (not a generation counter) is enough because
@@ -299,18 +307,13 @@ impl Wal {
     /// leaving the file untouched, and while another handle has it open.
     pub async fn open(path: PathBuf, cipher: Cipher, aad: String) -> Result<Self> {
         let lock = WalLock::acquire(&path).await?;
-        Ok(Self::recover(lock, path, cipher, aad).await?.0)
+        Ok(Self::recover(lock, path, cipher, aad).await?.wal)
     }
 
     /// [`Self::open`] plus what [`Self::replay`] would return, from a single
     /// read of the file -- so the tail that gets cut off is exactly the one
     /// the returned rows stop at. `lock` is the one on `path`.
-    pub(super) async fn recover(
-        lock: WalLock,
-        path: PathBuf,
-        cipher: Cipher,
-        aad: String,
-    ) -> Result<(Self, BTreeMap<LsmKey, MemValue>)> {
+    pub(super) async fn recover(lock: WalLock, path: PathBuf, cipher: Cipher, aad: String) -> Result<RecoveredWal> {
         let mut options = OpenOptions::new();
         options.create(true).append(true);
         // Owner-only: the frames are sealed, but the file's existence and
@@ -325,7 +328,11 @@ impl Wal {
         let bytes = fs::read(&path)
             .await
             .with_context(|| format!("reading WAL {}", path.display()))?;
-        let DecodedLog { rows, intact_len } = decode_log(&path, &bytes, &cipher, &aad)?;
+        let DecodedLog {
+            rows,
+            follows,
+            intact_len,
+        } = decode_log(&path, &bytes, &cipher, &aad)?;
         let mut wal = Wal {
             path,
             file,
@@ -348,7 +355,7 @@ impl Wal {
         // Even if the file was already there: whoever created it may not have
         // got this far.
         wal.ensure_dir_synced().await?;
-        Ok((wal, rows))
+        Ok(RecoveredWal { wal, rows, follows })
     }
 
     pub async fn append_put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
@@ -366,6 +373,15 @@ impl Wal {
         record.push(TAG_DELETE);
         record.extend_from_slice(&(key.len() as u32).to_le_bytes());
         record.extend_from_slice(key);
+        self.append_record(&record).await
+    }
+
+    /// Says that what is appended from here on follows `generation`.
+    pub(super) async fn append_mark(&mut self, generation: &Generation) -> Result<()> {
+        let mut record = Vec::with_capacity(1 + 8 + 16);
+        record.push(TAG_MARK);
+        record.extend_from_slice(&generation.flushes.to_le_bytes());
+        record.extend_from_slice(&generation.flush_id);
         self.append_record(&record).await
     }
 
@@ -506,16 +522,28 @@ impl Wal {
     }
 }
 
+/// What [`Wal::recover`] found in a log, ready to append to.
+pub(super) struct RecoveredWal {
+    pub(super) wal: Wal,
+    pub(super) rows: BTreeMap<LsmKey, MemValue>,
+    /// See [`DecodedLog::follows`].
+    pub(super) follows: Vec<Generation>,
+}
+
 /// What a log's bytes describe, and how many of them are whole frames --
 /// anything past `intact_len` is a torn tail.
 struct DecodedLog {
     rows: BTreeMap<LsmKey, MemValue>,
+    /// Every generation some record of the log follows, oldest first. More than
+    /// one when a flush was interrupted; empty in an empty log.
+    follows: Vec<Generation>,
     intact_len: usize,
 }
 
 /// `path` only names the log in errors.
 fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<DecodedLog> {
     let mut rows = BTreeMap::new();
+    let mut follows = Vec::new();
     let mut pos = 0usize;
     while pos < bytes.len() {
         let tail = &bytes[pos..];
@@ -555,16 +583,24 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
         };
         pos += frame.consumed;
         match parse_record(&record) {
-            Some((_consumed, key, value)) => {
+            Some((_consumed, Record::Row(key, value))) => {
+                if follows.is_empty() {
+                    follows.push(Generation::default());
+                }
                 rows.insert(key, value);
             }
+            Some((_consumed, Record::Mark(generation))) => follows.push(generation),
             // A frame that opened but doesn't parse can't come from a
             // partial write (the AEAD tag covers the whole record), so
             // this is a real inconsistency rather than the crash case.
             None => bail!("WAL {} holds a sealed frame that isn't a valid record", path.display()),
         }
     }
-    Ok(DecodedLog { rows, intact_len: pos })
+    Ok(DecodedLog {
+        rows,
+        follows,
+        intact_len: pos,
+    })
 }
 
 /// Whether `tail`, which doesn't start with a complete frame, is what one
@@ -684,11 +720,24 @@ fn next_frame(buf: &[u8]) -> Option<Frame<'_>> {
     })
 }
 
-/// Parses one record from the start of `buf`, returning `(bytes consumed,
-/// key, value)` — `None` if `buf` doesn't hold a complete record (the
+enum Record {
+    Row(LsmKey, MemValue),
+    Mark(Generation),
+}
+
+/// Parses one record from the start of `buf`, returning it and the bytes it
+/// takes — `None` if `buf` doesn't hold a complete record (the
 /// truncation case [`Wal::replay`]'s doc describes).
-fn parse_record(buf: &[u8]) -> Option<(usize, LsmKey, MemValue)> {
+fn parse_record(buf: &[u8]) -> Option<(usize, Record)> {
     let (&tag, rest) = buf.split_first()?;
+    if tag == TAG_MARK {
+        let (flushes, rest) = rest.split_first_chunk::<8>()?;
+        let generation = Generation {
+            flushes: u64::from_le_bytes(*flushes),
+            flush_id: *rest.first_chunk::<16>()?,
+        };
+        return Some((1 + 8 + 16, Record::Mark(generation)));
+    }
     let key_len = u32::from_le_bytes(rest.get(0..4)?.try_into().ok()?) as usize;
     let rest = &rest[4..];
     let key = rest.get(0..key_len)?.to_vec();
@@ -697,9 +746,9 @@ fn parse_record(buf: &[u8]) -> Option<(usize, LsmKey, MemValue)> {
         TAG_PUT => {
             let value_len = u32::from_le_bytes(rest.get(0..4)?.try_into().ok()?) as usize;
             let value = rest.get(4..4 + value_len)?.to_vec();
-            Some((1 + 4 + key_len + 4 + value_len, key, MemValue::Put(value)))
+            Some((1 + 4 + key_len + 4 + value_len, Record::Row(key, MemValue::Put(value))))
         }
-        TAG_DELETE => Some((1 + 4 + key_len, key, MemValue::Tombstone)),
+        TAG_DELETE => Some((1 + 4 + key_len, Record::Row(key, MemValue::Tombstone))),
         _ => None, // unrecognized tag: same as truncation, stop replaying here
     }
 }

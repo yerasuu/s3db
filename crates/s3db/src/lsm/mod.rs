@@ -58,7 +58,7 @@ pub use compactor::{CompactionReport, compact, should_compact};
 pub use lease::{LeaseRecord, WriterLease};
 pub use location::{BackendRegistry, DEFAULT_BACKEND_ID, TableLocation};
 pub use maintenance::{LsmMaintenanceConfig, LsmMaintenanceReport, tick};
-pub use manifest::{Manifest, ManifestEntry};
+pub use manifest::{Generation, Manifest, ManifestEntry};
 pub use memtable::{MemValue, Memtable};
 pub use query::Predicate;
 pub use secondary_index::SecondaryLsmIndex;

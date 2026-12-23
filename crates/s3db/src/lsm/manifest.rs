@@ -51,12 +51,46 @@ pub struct ManifestEntry {
     pub flushed_at_ms: u64,
 }
 
+/// How far a table has got: what its manifest says of the last flush, and what
+/// a [`super::Wal`] says of the flush the rows after it follow.
+///
+/// A log replays as the newest data there is, so it must not outlive a flush it
+/// had no part in. The default is a table that never flushed, or not since
+/// before this was recorded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Generation {
+    /// Grows with every flush, so of two manifests it tells the older one.
+    pub flushes: u64,
+    /// Drawn for each flush: two writers that start from the same manifest both
+    /// count theirs as the next one. All zeros in the default.
+    pub flush_id: [u8; 16],
+}
+
+impl Generation {
+    /// The one a flush leaves on top of a manifest with `flushes`.
+    pub(crate) fn next(flushes: u64) -> Result<Self> {
+        let mut flush_id = [0; 16];
+        getrandom::fill(&mut flush_id).context("generating a flush id")?;
+        Ok(Generation {
+            flushes: flushes + 1,
+            flush_id,
+        })
+    }
+
+    pub(crate) fn is_same_flush(&self, other: &Self) -> bool {
+        self.flush_id == other.flush_id
+    }
+}
+
 /// Every SSTable currently live for one table. `sstables` is in flush order
 /// (oldest first) — a point lookup walks it in reverse so the most recent
 /// write for a key is always the one found first.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Manifest {
     pub sstables: Vec<ManifestEntry>,
+    /// Of the last flush. A compaction keeps it: the rows are the same.
+    #[serde(default)]
+    pub generation: Generation,
 }
 
 fn manifest_key(root: &str) -> String {
@@ -134,7 +168,7 @@ pub(crate) fn ensure_fits(root: &str, manifest: &Manifest) -> Result<()> {
     ))))
 }
 
-/// Replaces the whole `sstables` list in one CAS write, against the etag of
+/// Replaces the whole manifest in one CAS write, against the etag of
 /// whatever [`load`] the caller did before uploading anything: a flush adds
 /// its SSTable to the end, the compactor swaps however many there were for the
 /// merged one (or for nothing, if the table turned out entirely tombstoned
@@ -145,11 +179,10 @@ pub(crate) async fn replace(
     backend: &dyn Backend,
     cipher: &Cipher,
     root: &str,
-    mut sstables: Vec<ManifestEntry>,
+    mut manifest: Manifest,
     expected_etag: Option<&str>,
 ) -> Result<Cas> {
-    shorten_bounds(&mut sstables);
-    let manifest = Manifest { sstables };
+    shorten_bounds(&mut manifest.sstables);
     ensure_fits(root, &manifest)?;
     put_json(backend, &manifest_key(root), &manifest, expected_etag, cipher).await
 }

@@ -16,6 +16,9 @@ Changes since v0.6.3.
   format that v0.6.3 and older refuse to open ("unknown cipher algorithm"),
   never returning wrong data. Existing streams stay readable, but without the
   new protection until they are sealed again.
+- LSM manifests and logs now record which flush they follow. v0.6.3 reads the
+  manifests but refuses a log this version wrote to: before rolling back, flush
+  and close every table, then move its log away.
 - Migrations: `migrate_entries` and `migrate_history` refuse an unfinished
   migration started by v0.6.3 or older while it still has entries left, since
   some may be rewritten already. Finish migrations before upgrading. One that
@@ -118,6 +121,11 @@ Changes since v0.6.3.
   (`Collection::put`, `put_versioned` and `update`, `Blob::put`,
   `atomic::put_with_index`). One already stored can still be read, overwritten,
   deleted, restored and backed up.
+- `Table::open` refuses a log holding rows from before a flush that isn't its
+  own: another writer has published since, or the log is an old copy. They used
+  to replace the newer rows. Move the log away to open the table without them.
+  Opening for writing now reads the manifest, so it needs the bucket.
+- `lsm::Manifest` has a new public field, `generation`.
 - LSM tables refuse a `put` or `put_typed` whose key is longer than 4 KiB
   (`SecondaryLsmIndex::put`: both keys together). Longer keys already stored can
   still be read, scanned and deleted, but not overwritten.

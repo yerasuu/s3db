@@ -10,10 +10,10 @@
 
 use super::compactor::{self, CompactionReport};
 use super::lease::WriterLease;
-use super::manifest::{self, ManifestEntry};
+use super::manifest::{self, Generation, ManifestEntry};
 use super::memtable::MemValue;
 use super::value::{Schema, Value};
-use super::wal::WalLock;
+use super::wal::{RecoveredWal, WalLock};
 use super::{LsmKey, Memtable, Wal, query, sstable, typed_block};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex;
 
 /// 4 MiB — big enough that flushing doesn't dominate write cost, small
@@ -201,6 +202,9 @@ pub struct Table {
     /// write — permanently, since [`super::wal::heal_rotating_wal`] only
     /// ever finds the survivor. This mutex makes the assumption real.
     flush_lock: Mutex<()>,
+    /// [`Generation::flushes`] of the manifest as this handle last left it, or
+    /// found it when it opened.
+    flushes: AtomicU64,
 }
 
 /// This handle's relationship to a [`WriterLease`].
@@ -229,6 +233,13 @@ impl Table {
     /// [`TableConfig::wal_path`] open; dropping that one is what frees it. Also
     /// fails, before touching the log, if [`TableConfig::root`] is invalid or
     /// [`TableConfig::lease`] was acquired for another root.
+    ///
+    /// Also fails, giving up none of them, if the log holds rows from before a
+    /// flush that isn't its own: another writer has published since, or the log
+    /// was restored from a copy. They would replace newer rows, and nothing says
+    /// which ones, so what to do with them is the caller's decision; with the log
+    /// moved away the table opens without them. Telling takes reading the
+    /// manifest, so opening needs the bucket to be reachable.
     pub async fn open(config: TableConfig) -> Result<Self> {
         // Here and not at the first flush, which would fail with rows already
         // acknowledged.
@@ -252,10 +263,15 @@ impl Table {
         let aad = super::wal::wal_aad(&config.root);
         // Before healing, which already replaces the file.
         let lock = WalLock::acquire(&config.wal_path).await?;
+        manifest::evict(config.backend.as_ref(), &config.root);
+        let (manifest, _) = manifest::load(config.backend.as_ref(), &config.cipher, &config.root).await?;
         super::wal::heal_rotating_wal(&config.wal_path, &config.cipher, &aad).await?;
-        let (wal, recovered) = Wal::recover(lock, config.wal_path, config.cipher.clone(), aad).await?;
+        let mut recovered = Wal::recover(lock, config.wal_path.clone(), config.cipher.clone(), aad).await?;
+        settle_generation(&mut recovered, &manifest.generation)
+            .await
+            .with_context(|| format!("{}: opening the log {}", config.root, config.wal_path.display()))?;
         let mut memtable = Memtable::default();
-        for (key, value) in recovered {
+        for (key, value) in recovered.rows {
             match value {
                 MemValue::Put(bytes) => memtable.put(key, bytes),
                 MemValue::Tombstone => memtable.delete(key),
@@ -269,7 +285,7 @@ impl Table {
             rows_per_block: config.rows_per_block,
             schema: config.schema,
             state: Mutex::new(State {
-                wal: Some(wal),
+                wal: Some(recovered.wal),
                 memtable,
                 flushing: None,
             }),
@@ -279,6 +295,7 @@ impl Table {
                 None => LeaseState::Unleased,
             }),
             flush_lock: Mutex::new(()),
+            flushes: AtomicU64::new(manifest.generation.flushes),
         })
     }
 
@@ -309,6 +326,7 @@ impl Table {
             read_only: true,
             lease: Mutex::new(LeaseState::Unleased),
             flush_lock: Mutex::new(()),
+            flushes: AtomicU64::new(0),
         })
     }
 
@@ -750,6 +768,7 @@ impl Table {
         // see the field doc on `flush_lock` for why a second concurrent
         // flush racing this one is the actual bug being closed here.
         let _flush_guard = self.flush_lock.lock().await;
+        let generation = Generation::next(self.flushes.load(Ordering::Relaxed))?;
         let (flushing, rotating_path) = {
             let mut state = self.state.lock().await;
             if state.memtable.is_empty() && state.flushing.is_none() {
@@ -757,12 +776,11 @@ impl Table {
             }
             // Before touching the rows: if this fails or is cancelled they
             // are still where they were.
-            let rotating_path = state
-                .wal
-                .as_mut()
-                .expect("a writable table always has a WAL")
-                .rotate()
-                .await?;
+            let wal = state.wal.as_mut().expect("a writable table always has a WAL");
+            let rotating_path = wal.rotate().await?;
+            // Before publishing: a process that dies right after that has to
+            // recognise the manifest it finds as its own doing.
+            wal.append_mark(&generation).await?;
             // The rotated file now also holds an unpublished earlier flush's
             // records, so this one has to publish those rows too.
             state.restore_flushing();
@@ -771,7 +789,7 @@ impl Table {
             (flushing, rotating_path)
         };
 
-        let (entry, row_count) = self.publish(&flushing).await?;
+        let (entry, row_count) = self.publish(&flushing, generation).await?;
 
         self.state.lock().await.flushing = None;
         // Durable: this rotated file's records are now redundant with the
@@ -792,14 +810,15 @@ impl Table {
     }
 
     /// Uploads `rows` as one SSTable and lists it in the manifest, returning
-    /// its entry and how many rows it holds.
+    /// its entry and how many rows it holds. `generation` is the one the log
+    /// already names as the flush of these rows.
     ///
     /// Starts over with a new object whenever the manifest changed since it
     /// was loaded, instead of listing the one already uploaded: whoever changed
     /// it may have deleted that one as an orphan (see [`super::manifest`]). Only
     /// a compaction running during the flush does this, so the extra upload is
     /// rare.
-    async fn publish(&self, rows: &Memtable) -> Result<(ManifestEntry, usize)> {
+    async fn publish(&self, rows: &Memtable, generation: Generation) -> Result<(ManifestEntry, usize)> {
         for _ in 0..MAX_PUBLISH_ATTEMPTS {
             let (mut manifest, etag) = manifest::load(self.backend.as_ref(), &self.cipher, &self.root).await?;
             // Decided before building: every block and the footer bind this
@@ -823,6 +842,10 @@ impl Table {
                 flushed_at_ms,
             };
             manifest.sstables.push(entry.clone());
+            // Another writer's flush may have come in between, or one of this
+            // handle's own that it was told had failed.
+            let flushes = manifest.generation.flushes + 1;
+            manifest.generation = Generation { flushes, ..generation };
             manifest::shorten_bounds(&mut manifest.sstables);
             manifest::ensure_fits(&self.root, &manifest)?;
 
@@ -846,12 +869,15 @@ impl Table {
                 self.backend.as_ref(),
                 &self.cipher,
                 &self.root,
-                manifest.sstables,
+                manifest,
                 etag.as_deref(),
             )
             .await?;
             match listed {
-                Cas::Ok => return Ok((entry, meta.row_count)),
+                Cas::Ok => {
+                    self.flushes.store(flushes, Ordering::Relaxed);
+                    return Ok((entry, meta.row_count));
+                }
                 Cas::Conflict => continue,
             }
         }
@@ -890,6 +916,33 @@ impl Table {
         )
         .await
     }
+}
+
+/// Refuses a log with rows the table has moved past, given the `published`
+/// generation its manifest is at, and leaves one it accepts saying what its next
+/// rows follow.
+async fn settle_generation(log: &mut RecoveredWal, published: &Generation) -> Result<()> {
+    let known = log.follows.iter().any(|generation| generation.is_same_flush(published));
+    // A table that never flushed is what a log without marks follows anyway.
+    if known || (log.follows.is_empty() && *published == Generation::default()) {
+        return Ok(());
+    }
+    if log.rows.is_empty() {
+        log.wal.reset().await?;
+    } else if log
+        .follows
+        .first()
+        .is_some_and(|oldest| published.flushes > oldest.flushes)
+    {
+        anyhow::bail!(
+            "it holds {} row(s) written before a flush that didn't come from it (the table is at flush {}): another \
+             writer has published since, or this is an old copy of the log. Replaying it would put them over newer \
+             rows. Move the file away to open the table without them",
+            log.rows.len(),
+            published.flushes
+        );
+    }
+    log.wal.append_mark(published).await
 }
 
 fn mem_value_to_get_result(value: MemValue) -> Option<Vec<u8>> {

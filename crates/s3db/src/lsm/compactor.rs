@@ -30,7 +30,7 @@ use super::{LsmKey, manifest, sstable};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
-use crate::lsm::manifest::ManifestEntry;
+use crate::lsm::manifest::{Manifest, ManifestEntry};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 
@@ -165,7 +165,11 @@ pub async fn compact(
     })
     .await;
 
-    match manifest::replace(backend, cipher, root, new_sstables, etag.as_deref())
+    let compacted = Manifest {
+        sstables: new_sstables,
+        generation: manifest.generation,
+    };
+    match manifest::replace(backend, cipher, root, compacted, etag.as_deref())
         .await
         .context("swapping the manifest to the compacted result")?
     {
