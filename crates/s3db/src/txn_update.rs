@@ -194,13 +194,15 @@ fn record_key(txn_id: &str) -> String {
 
 /// Base64 so an arbitrary data key (slashes and all) becomes one safe path
 /// component, and so a lock can never collide with a record.
-fn lock_key(data_key: &str) -> String {
-    format!(
+///
+/// # Errors
+///
+/// `data_key` is empty, so it can't be a key and nothing ever locked it.
+fn lock_key(data_key: &str) -> Result<String> {
+    Ok(format!(
         "{TXN_PREFIX}/.locks/{}.json",
-        Segment::Base64
-            .encode(data_key)
-            .expect("base64 encoding never rejects input")
-    )
+        Segment::Base64.encode(data_key)?
+    ))
 }
 
 /// Applies `ops` atomically, updates included.
@@ -213,6 +215,10 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
             applied: true,
             overwrote_unlocked: Vec::new(),
         });
+    }
+    // Before the record is stored: it would name a key that can't be locked.
+    if ops.iter().any(|op| op.key.is_empty()) {
+        bail!("run_update: an op has an empty key");
     }
     if let Some(atomic) = as_atomic(backend) {
         let mut batch = Vec::with_capacity(ops.len());
@@ -265,7 +271,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
             txn_id: txn_id.clone(),
             acquired_at_ms: now_ms(),
         };
-        match put_state(backend, &lock_key(&op.key), &lock, None, cipher).await? {
+        match put_state(backend, &lock_key(&op.key)?, &lock, None, cipher).await? {
             Cas::Ok => {}
             // Another transaction holds this key. Nothing is applied yet, so
             // giving up costs only the locks already taken. A stale lock is
@@ -345,7 +351,7 @@ async fn apply_if_locked(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, o
         // still ours that write comes later than this etag and makes the
         // conditional write below fail instead of being lost.
         let (current_sealed, current_etag) = backend.get_uncached(&op.key).await?;
-        let (lock, lock_etag) = get_json_uncached::<LockRecord>(backend, &lock_key(&op.key), cipher).await?;
+        let (lock, lock_etag) = get_json_uncached::<LockRecord>(backend, &lock_key(&op.key)?, cipher).await?;
         if lock_etag.is_none() || lock.txn_id != txn_id {
             // Released, so every write of this transaction has landed, and
             // what the key holds now is newer.
@@ -443,7 +449,8 @@ fn seal_op(cipher: &Cipher, op: &UpdateOp) -> Result<Vec<u8>> {
 /// so losing it would leave a committed transaction half-applied.
 async fn release(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, ops: &[UpdateOp]) -> Result<()> {
     for op in ops {
-        let key = lock_key(&op.key);
+        // v0.6.3 stored records with an empty key, which it never locked.
+        let Ok(key) = lock_key(&op.key) else { continue };
         let (lock, etag) = get_json_uncached::<LockRecord>(backend, &key, cipher).await?;
         let Some(etag) = etag else { continue };
         if lock.txn_id != txn_id {

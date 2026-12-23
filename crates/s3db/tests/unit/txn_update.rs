@@ -32,7 +32,9 @@ async fn hold_lock(backend: &LocalBackend, cipher: &Cipher, key: &str, txn_id: &
         acquired_at_ms: 1,
     };
     assert_eq!(
-        put_json(backend, &lock_key(key), &lock, None, cipher).await.unwrap(),
+        put_json(backend, &lock_key(key).unwrap(), &lock, None, cipher)
+            .await
+            .unwrap(),
         Cas::Ok
     );
 }
@@ -54,7 +56,7 @@ async fn a_key_locked_by_another_transaction_blocks_the_batch() {
     put_json(&backend, "a", &1i64, None, &cipher).await.unwrap();
     let etag = etag_of(&backend, "a").await.unwrap();
     // Simulate another transaction holding "a".
-    put_json(&backend, &lock_key("a"), &LockRecord::default(), None, &cipher)
+    put_json(&backend, &lock_key("a").unwrap(), &LockRecord::default(), None, &cipher)
         .await
         .unwrap();
 

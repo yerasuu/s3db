@@ -664,3 +664,36 @@ async fn a_swept_update_keeps_a_type_json_cannot_hold() {
     }
     assert_eq!(etag(&backend, "data/a").await, written, "written once is enough");
 }
+
+#[tokio::test]
+async fn an_update_with_an_empty_key_is_refused_and_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    let ops = vec![
+        UpdateOp::create("data/a".into(), &1i64).unwrap(),
+        UpdateOp::create(String::new(), &2i64).unwrap(),
+    ];
+    assert!(run_update(&*backend, &cipher(), ops).await.is_err());
+    assert!(keys(&backend, "").await.is_empty());
+}
+
+/// v0.6.3 stored the record of such a batch before it panicked.
+#[tokio::test]
+async fn the_record_of_an_update_with_an_empty_key_is_swept() {
+    for status in ["Preparing", "Aborting"] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Faulty::new(dir.path());
+        let record = serde_json::json!({
+            "txn_id": "00",
+            "status": status,
+            "started_at_ms": 1,
+            "ops": [{ "key": "", "value": 1, "expected_etag": null }],
+        });
+        put_json(&*backend, ".conf/txn-update/00.json", &record, None, &cipher())
+            .await
+            .unwrap();
+
+        assert_eq!(sweep_updates(&backend).await, 1, "{status}");
+        assert!(keys(&backend, "").await.is_empty(), "{status}");
+    }
+}
