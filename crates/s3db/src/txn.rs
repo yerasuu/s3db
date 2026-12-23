@@ -39,7 +39,7 @@
 //!   write.
 //!
 //! An attempt that did neither died, was cancelled or is stalled. A sweep rolls
-//! it back, and a later one replaces its record with an [`AbortedAttempt`]
+//! it back, and a later one replaces its record with an `AbortedAttempt`
 //! under `.conf/txn-aborted/`, without the values, which every sweep from then
 //! on checks. It is kept apart so that a contended [`run`], which reads all of
 //! `.conf/txn/`, doesn't pay for past crashes.
