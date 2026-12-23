@@ -107,6 +107,9 @@ Changes since v0.6.3.
 - `backup::backup_blobs` / `restore_blobs`.
 - `Cipher::open_stream_to`, `open_stream_verified`, `opens_stream_start` and
   `STREAM_START_LEN`.
+- `Cipher::open_oversized`: recovers objects that v0.6.3 and older compressed
+  beyond what `open` agrees to decompress, up to a size you give. `open` keeps
+  its limit.
 - `Backend::get_stream_to` (`streaming` feature) and `Backend::evict`, both
   with default bodies. Custom decorators should forward them
   (`ThrottledBackend` may still copy a download through a temporary file).

@@ -365,6 +365,32 @@ impl Cipher {
     /// generic error on purpose, to avoid giving an attacker an "almost"
     /// signal (padding oracle).
     pub fn open(&self, aad: &str, sealed: &[u8]) -> Result<Vec<u8>> {
+        let (compression_code, payload) = self.open_payload(aad, sealed)?;
+        compression::decompress(compression_code, payload)
+    }
+
+    /// [`Self::open`] for recovering an object it refuses with "expands past
+    /// the decompression limit". Up to v0.6.3, [`Self::seal`] under
+    /// [`CompressionStrategy::Auto`] compressed data that no release would
+    /// decompress again: over 16 MiB, or over 1 MiB and more than 1024 times
+    /// its compressed size. The bytes are intact, so this reads them given the
+    /// size to expect. Seal the result again to be done with it.
+    ///
+    /// `max_decompressed_bytes` replaces that limit, also where it is the
+    /// lower of the two, and is how much memory a crafted object can make this
+    /// use (the buffer may grow to about twice that). Crafting one takes the
+    /// key, except under [`EncryptionMode::Disabled`], where being able to
+    /// write to the storage is enough: name the size the data can really have,
+    /// and don't use this for ordinary reads. Everything else is checked
+    /// exactly as [`Self::open`] does.
+    pub fn open_oversized(&self, aad: &str, sealed: &[u8], max_decompressed_bytes: usize) -> Result<Vec<u8>> {
+        let (compression_code, payload) = self.open_payload(aad, sealed)?;
+        compression::decompress_up_to(compression_code, payload, max_decompressed_bytes)
+    }
+
+    /// Authenticates and decrypts a [`Self::seal`] object, leaving its payload
+    /// compressed if it was. Returns the header's compression code with it.
+    fn open_payload(&self, aad: &str, sealed: &[u8]) -> Result<(u8, Vec<u8>)> {
         if sealed.len() < NONCE_LEN + 1 {
             bail!("invalid ciphertext (too short)");
         }
@@ -376,7 +402,7 @@ impl Cipher {
         let sealer = Sealer::from_code(sealer_code)?;
         let combined_aad = header_bound_aad(aad, header);
         let payload = self.open_chunk(sealer, nonce_field, ciphertext, &combined_aad)?;
-        compression::decompress(compression_code, payload)
+        Ok((compression_code, payload))
     }
 
     /// Streaming counterpart of [`Self::seal`] for objects too big to want

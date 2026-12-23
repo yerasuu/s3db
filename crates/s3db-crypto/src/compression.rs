@@ -104,31 +104,39 @@ pub(crate) fn compress_for_seal(plaintext: &[u8], compression: CompressionStrate
 /// [`MAX_DECOMPRESSED_RATIO`]) rather than run to whatever size the payload
 /// asks for.
 pub(crate) fn decompress(header: u8, payload: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+    let limit = decompressed_limit(payload.len());
+    decompress_up_to(header, payload, limit)
+}
+
+/// [`decompress`] with the bound picked by the caller, for the objects that
+/// [`compress_for_seal`] wrote before it applied the same one. A payload that
+/// was stored raw takes no expanding, so `limit` doesn't apply to it.
+pub(crate) fn decompress_up_to(header: u8, payload: Vec<u8>, limit: usize) -> anyhow::Result<Vec<u8>> {
     match header {
         NONE => Ok(payload),
-        ZSTD => decompress_bounded(&payload).context("decompressing"),
+        ZSTD => decompress_bounded(&payload, limit).context("decompressing"),
         other => anyhow::bail!("invalid ciphertext (unknown compression header {other})"),
     }
 }
 
-/// zstd-decodes `payload`, refusing to allocate past the bounds
-/// [`MAX_DECOMPRESSED_RATIO`] documents. Streaming rather than
+/// zstd-decodes `payload`, refusing to produce more than `limit` bytes.
+/// Streaming rather than
 /// `zstd::decode_all` specifically so the limit is enforced *while*
 /// decoding: `decode_all` would have to materialize the whole bomb before
 /// anything could look at its size.
-fn decompress_bounded(payload: &[u8]) -> anyhow::Result<Vec<u8>> {
+fn decompress_bounded(payload: &[u8], limit: usize) -> anyhow::Result<Vec<u8>> {
     use std::io::Read;
 
-    let limit = decompressed_limit(payload.len());
     let decoder = zstd::stream::read::Decoder::new(payload)?;
     // `limit + 1` so hitting exactly `limit` bytes is distinguishable from
     // overrunning it -- a payload whose real plaintext is exactly `limit`
-    // bytes long is legitimate and must still decode.
+    // bytes long is legitimate and must still decode. Saturating because the
+    // limit can be the caller's, up to "none at all".
     let mut out = Vec::new();
-    decoder.take(limit as u64 + 1).read_to_end(&mut out)?;
+    decoder.take((limit as u64).saturating_add(1)).read_to_end(&mut out)?;
     anyhow::ensure!(
         out.len() <= limit,
-        "compressed payload expands past this crate's {limit}-byte decompression limit \
+        "compressed payload expands past the {limit}-byte decompression limit \
          (a {}-byte payload); refusing to allocate further",
         payload.len()
     );
