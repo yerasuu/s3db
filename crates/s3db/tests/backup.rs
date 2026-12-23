@@ -2,7 +2,7 @@
 //! whose prefixes nest.
 
 use anyhow::{Result, bail};
-use s3db::backup::{backup_blobs, backup_collection, restore_blobs, restore_collection};
+use s3db::backup::{abandon_restore, backup_blobs, backup_collection, restore_blobs, restore_collection};
 use s3db::{
     Backend, BackupConsistency, Blob, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, LocalBackend,
     LocalEngine, LocalParams, RestorePhase, get_json, list_all_keys, put_json,
@@ -37,6 +37,9 @@ impl Backend for Dying {
     }
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         self.inner.delete(key).await
+    }
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        self.inner.delete_cas(key, expected_etag).await
     }
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         self.inner.delete_many(keys).await
@@ -387,6 +390,51 @@ async fn an_interrupted_restore_run_again_brings_everything_back() {
         writes += 1;
     }
     assert!(writes > 8, "a write per version and timestamp at least");
+}
+
+/// The backup loses an object once its restore has begun, which can then neither
+/// finish nor make room for another backup.
+#[tokio::test]
+async fn an_abandoned_restore_makes_room_for_another_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = Dying {
+        inner: local(&dir.path().join("live")),
+        writes_left: AtomicUsize::new(usize::MAX),
+    };
+    let backup = local(&dir.path().join("backup"));
+    let (cipher, users) = (cipher(), USERS);
+    for (id, value) in [("good", 1), ("bad", 2)] {
+        for name in ["a", "b"] {
+            put(&live, &USERS, name, value).await;
+        }
+        backup_collection(&live, &cipher, &backup, &cipher, &USERS, id, true)
+            .await
+            .unwrap();
+    }
+    for name in ["a", "b"] {
+        put(&live, &USERS, name, 3).await;
+    }
+    let restore = |id| restore_collection(&backup, &cipher, &live, &cipher, &users, id);
+    let none = abandon_restore(&live, &cipher, &USERS).await.unwrap_err();
+    assert!(none.to_string().contains("no unfinished restore"), "{none:#}");
+
+    // Its record and "a".
+    live.writes_left.store(2, Ordering::SeqCst);
+    assert!(restore("bad").await.is_err());
+    live.writes_left.store(usize::MAX, Ordering::SeqCst);
+    backup.delete(".conf/backups/bad/users/b.json").await.unwrap();
+    assert!(restore("bad").await.is_err());
+    let refused = restore("good").await.unwrap_err();
+    assert!(refused.to_string().contains("abandon_restore"), "{refused:#}");
+
+    let abandoned = abandon_restore(&live, &cipher, &USERS).await.unwrap();
+
+    assert_eq!(abandoned.backup_id, "bad");
+    assert_eq!(entries(&live, &USERS).await, named(&[("a", 2), ("b", 3)]));
+    assert!(abandon_restore(&live, &cipher, &USERS).await.is_err());
+    assert!(restore("bad").await.is_err(), "refused before it writes anything");
+    restore("good").await.unwrap();
+    assert_eq!(entries(&live, &USERS).await, named(&[("a", 1), ("b", 1)]));
 }
 
 /// The manifest and the restore progress as 0.6.3 stored them.

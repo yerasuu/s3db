@@ -41,7 +41,7 @@ use crate::clock::now_ms;
 use crate::collection::{Archived, Collection, Tombstone};
 use crate::index::Segment;
 use crate::naming::{validate_path, validate_segment};
-use crate::payload::{delete_confirmed, get_json, list_all_keys, open_json, put_json};
+use crate::payload::{delete_confirmed, get_json, get_json_uncached, list_all_keys, open_json, put_json};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -683,6 +683,9 @@ async fn restore_keys(
 /// `<etag>.2`, or the next free number. An entry deleted after the backup comes
 /// back and the tombstone of that delete goes; the value it deleted is still an
 /// archived version.
+///
+/// A restore can only be finished with the same backup. If that one is damaged or
+/// lost halfway through, [`abandon_restore`] gives it up.
 pub async fn restore_collection(
     backup_backend: &dyn Backend,
     backup_cipher: &Cipher,
@@ -718,7 +721,7 @@ pub async fn restore_collection(
         if existing.backup_id != backup_id {
             bail!(
                 "{progress_key}: an unfinished restore of backup {} is already in progress for this \
-                 collection -- finish or clear it before restoring a different backup here",
+                 collection -- finish it, or give it up with abandon_restore, before restoring a different backup here",
                 existing.backup_id
             );
         }
@@ -818,6 +821,33 @@ pub async fn restore_collection(
     // end: report success having restored nothing.
     delete_confirmed(dest_backend, &progress_key).await?;
     Ok(manifest)
+}
+
+/// Gives up the unfinished restore of `collection`: forgets its cursor and
+/// returns it. This is the way out when its backup is damaged or gone, since until
+/// then no other backup can be restored here.
+///
+/// Nothing is put back: what was restored so far stays, next to the entries it
+/// didn't get to, and nothing stored says so afterwards. Restore another backup,
+/// which starts from its first entry. A restore still running fails at its next
+/// checkpoint.
+///
+/// # Errors
+///
+/// No restore of `collection` is unfinished, its record can't be read, or it
+/// changed while this ran; nothing was changed in any of those cases.
+pub async fn abandon_restore(
+    dest_backend: &dyn Backend,
+    dest_cipher: &Cipher,
+    collection: &Collection,
+) -> Result<RestoreProgress> {
+    let key = restore_progress_key(collection);
+    let (abandoned, etag) = get_json_uncached::<RestoreProgress>(dest_backend, &key, dest_cipher).await?;
+    let etag = etag.with_context(|| format!("abandon_restore: {} has no unfinished restore", collection.prefix))?;
+    if dest_backend.delete_cas(&key, &etag).await? == Cas::Conflict {
+        bail!("abandon_restore: {key} changed underneath this call, nothing was abandoned");
+    }
+    Ok(abandoned)
 }
 
 /// `blobs` as its backup holds it. A namespace of its own keeps

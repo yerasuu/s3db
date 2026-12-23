@@ -244,6 +244,9 @@ Changes since v0.6.3.
 - `migrate::migrate_history`: opt-in rewrite of archived versions, replacing
   the originals. `PendingRewrite` is exported.
 - `backup::backup_blobs` / `restore_blobs`.
+- `backup::abandon_restore`: gives up an unfinished `restore_collection` whose
+  backup is damaged or gone, so that another backup can be restored there. What it
+  had restored stays. Needs `Backend::delete_cas`.
 - `Cipher::open_stream_to`, `open_stream_verified`, `opens_stream_start` and
   `STREAM_START_LEN`.
 - `key_rotation::reencrypt`: moves everything in the bucket to the active key
