@@ -41,6 +41,9 @@
 - Documented on `Collection::list_names_page`: pages come in the order of the
   keys, not of the names as it said. `a-b` comes before `a`, and a collection
   with a hash prefix has no order to speak of. `list_names` does sort by name.
+- Documented on `SecondaryLsmIndex`: integers go in as `ordinal::encode_u64` or
+  `encode_i64`. The big-endian bytes it recommended nearly always contain a
+  `0x00`, which the index refuses.
 
 ### Backups
 

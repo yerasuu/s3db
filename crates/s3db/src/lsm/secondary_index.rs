@@ -12,14 +12,13 @@
 //! [`crate::index::SecondaryIndex`]: this crate only ever compares raw
 //! bytes, so a caller who wants numeric or timestamp ordering on the
 //! secondary field picks a byte encoding that already sorts that way
-//! (big-endian integers, ISO-8601 timestamps).
+//! ([`crate::ordinal`] names for integers, ISO-8601 timestamps).
 //!
 //! `secondary_key` must not itself contain a `0x00` byte -- [`split_key`]
-//! finds the *first* one and treats it as the separator, so an embedded
-//! `0x00` would silently corrupt the split. The same constraint a
-//! null-terminated C string has, and just as workable in practice: none of
-//! this crate's own byte encodings ([`super::value::Value`], big-endian
-//! integers, UTF-8 text) ever produce one.
+//! finds the *first* one and treats it as the separator, so `put`, `delete`
+//! and `lookup` refuse it. Text rarely has one, but the big-endian bytes of an
+//! integer nearly always do: index [`crate::ordinal::encode_u64`] or
+//! [`crate::ordinal::encode_i64`] of it instead, which sort the same way.
 
 use super::LsmKey;
 use super::table::{Table, TableConfig};
