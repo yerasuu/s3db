@@ -24,7 +24,9 @@
 //! The invariant: **while an attempt that didn't commit may still write, or
 //! something it wrote is still there, a stored object names every key of its
 //! batch and the hash of what it writes there.** Whatever it leaves behind, at
-//! any time, is then found and deleted by the next [`recover_stale`].
+//! any time, is then found and deleted by the next [`recover_stale`]. The
+//! exception is an attempt by v0.6.3 or older, which recorded no hashes: what it
+//! wrote stays.
 //!
 //! It takes an object that outlives the rollback because a create can't be made
 //! conditional on the record: one sent by a process that was stalled lands
@@ -162,7 +164,8 @@ struct TxnRecord {
     started_at_ms: u64,
     ops: Vec<TxnOp>,
     /// [`sealed_hash`] of the bytes each op writes, in `ops` order. Empty in a
-    /// record written by 0.6.3 or earlier, which can only be matched by value.
+    /// record written by 0.6.3 or earlier, whose writes can't be told from
+    /// anybody else's.
     #[serde(default)]
     sealed_hashes: Vec<String>,
     /// When a sweep began rolling this back. The record stays for one more
@@ -574,50 +577,24 @@ async fn rollback_own(backend: &dyn Backend, writes: impl IntoIterator<Item = Ow
     Ok(())
 }
 
-/// [`rollback_own`] for a record without hashes, where an equal value is all
-/// there is to go by and may just as well be a retry's committed write. A
-/// batch with a key missing was visibly left half-applied, so its matching
-/// keys go; one with every key present is left alone, since that is a valid
-/// outcome whoever wrote it and deleting it could destroy committed data.
+/// Lets go of a record without hashes and of nothing else: a key holding the
+/// value of its op may just as well be somebody else's, and nothing stored tells.
 ///
-/// Those versions created the keys in `ops` order and stopped at the first one
-/// they couldn't, so from the first missing or different key on nothing is the
-/// transaction's, however equal its value. Before it an equal value can still be
-/// somebody else's, and nothing stored can tell.
-async fn rollback_by_value(backend: &dyn Backend, cipher: &Cipher, record: &TxnRecord) -> Result<()> {
-    // Such a batch never wrote anything: its ops are sorted, so the empty key
-    // came first and failed. Whatever matches the others is somebody else's.
-    if record.ops.iter().any(|op| op.key.is_empty()) {
-        return Ok(());
-    }
-    let mut matching = Vec::new();
-    let mut incomplete = false;
-    let mut may_be_own = true;
+/// The record goes even so. Kept, it would say no more to the next sweep, and
+/// [`crate::key_rotation::reencrypt`] would skip its keys for good.
+async fn give_up_unhashed(backend: &dyn Backend, record_key: &str, record: &TxnRecord) {
+    // Nothing else will name them once the record is gone.
     for op in &record.ops {
-        let (sealed, etag) = backend.get_uncached(&op.key).await?;
-        let Some(etag) = etag else {
-            incomplete = true;
-            may_be_own = false;
-            continue;
-        };
-        // Not necessarily readable as JSON, now that a key can hold any type.
-        may_be_own = may_be_own && typed_value::is_stored(&cipher.open(&op.key, &sealed)?, &op.value, None);
-        if may_be_own {
-            matching.push((&op.key, etag));
-        }
+        tracing::debug!(target: "s3db::detail", record_key, key = op.key, "a key of the transaction in the next report");
     }
-    if !incomplete {
-        tracing::warn!(
-            target: "s3db::txn",
-            txn_id = %record.txn_id,
-            "old-format transaction record with every key present: keeping the data"
-        );
-        return Ok(());
-    }
-    for (key, etag) in matching {
-        let _ = backend.delete_cas(key, &etag).await?;
-    }
-    Ok(())
+    tracing::warn!(
+        target: "s3db::txn",
+        record_key,
+        ops = record.ops.len(),
+        "gave up a transaction left unfinished by v0.6.3 or older, keeping its keys: \
+         the batch may be half applied and need cleaning up by hand"
+    );
+    delete_object(backend, record_key).await;
 }
 
 /// Sweeps `.conf/txn/` for transactions that have been `Preparing` for
@@ -641,6 +618,14 @@ async fn rollback_by_value(backend: &dyn Backend, cipher: &Cipher, record: &TxnR
 /// each call, for every `run` that died or was cancelled halfway. If they ever
 /// add up, the ones older than every process that could still be running can be
 /// deleted by hand.
+///
+/// The record of a transaction v0.6.3 or older left unfinished doesn't say which
+/// of its keys that one created, so none is deleted, whatever it holds: **the
+/// batch may stay half applied, to be cleaned up by hand.** The record goes, with
+/// a warning in the log, and counts as rolled back unless an older sweep had
+/// already claimed it. The log only has the full keys at debug level, target
+/// `s3db::detail`. To have them otherwise, look at the records under
+/// `.conf/txn/` before the first call.
 ///
 /// All the processes that sweep a bucket have to be on this version: an older
 /// one forgets the transactions it rolls back.
@@ -721,9 +706,11 @@ async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_a
             delete_object(backend, key).await;
             Ok(false)
         }
-        // Without hashes there is no telling what was written at these
-        // keys since the sweep that claimed this record died.
-        TxnStatus::Aborting if !record.has_hashes() => Ok(false),
+        // The sweep that claimed it died, or couldn't delete the record.
+        TxnStatus::Aborting if !record.has_hashes() => {
+            give_up_unhashed(backend, key, &record).await;
+            Ok(false)
+        }
         TxnStatus::Aborting if let Some(swept_at_ms) = record.swept_at_ms => {
             if now.saturating_sub(swept_at_ms) > cutoff_ms {
                 rollback_own(backend, record.writes()).await?;
@@ -749,10 +736,7 @@ async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_a
             if has_hashes {
                 rollback_own(backend, aborting.writes()).await?;
             } else {
-                // Not twice: by value, a second look could take a retry's
-                // committed write for this attempt's.
-                rollback_by_value(backend, cipher, &aborting).await?;
-                delete_object(backend, key).await;
+                give_up_unhashed(backend, key, &aborting).await;
             }
             Ok(true)
         }

@@ -36,9 +36,11 @@ Changes since v0.6.3.
   `expire_due`, `clear_expiry`, transaction rollback and `restore_collection` over
   an entry deleted since the backup. Releasing a `WriterLease` or a
   `run_update` lock works without it.
-- Transaction records left by v0.6.3: a stale `Preparing` one is rolled back
-  by value, and only if one of its keys is missing; a stale `Aborting` one is
-  left in place.
+- Transactions left unfinished by v0.6.3 or older: `txn::recover_stale` removes
+  their record and never deletes their keys, so a batch may stay half applied
+  and need cleaning up by hand. It logs a warning for each; the full keys are
+  only logged at debug level (target `s3db::detail`). To know them beforehand,
+  read the records under `.conf/txn/` before the first `recover_stale`.
 - Creation times (`<prefix>/.created/<name>.json`) have a new optional field,
   `last_created_at_ms`, and those of archived versions
   (`<prefix>/.history/<name>/<etag>.meta.json`) have `created_at_ms`. v0.6.3 reads
@@ -363,10 +365,12 @@ Changes since v0.6.3.
 - Recovery no longer reverts writes newer than a `run_update`, rolls back only
   what the transaction itself wrote, stops a swept transaction from
   committing, and frees leftover records and locks.
-- Recovery of a `txn::run` left unfinished by 0.6.3 or earlier no longer deletes
-  a key that such a version can't have created, because an earlier one of the
-  batch is missing or different. Before that point an equal value still counts
-  as the transaction's, since those records say nothing else.
+- Recovery of a `txn::run` left unfinished by v0.6.3 or older no longer deletes
+  any key. It took every key holding the value of the batch for its own, and
+  could delete somebody else's. The leftovers of such a batch have to be
+  cleaned up by hand, see Upgrading and compatibility.
+- `txn::recover_stale` removes a record that a v0.6.3 sweep claimed and left
+  behind. It used to stay for good, and `reencrypt` skipped its keys.
 - `txn::recover_stale` and `recover_stale_updates` go on after a record they
   can't read or finish, and return the first error at the end. One damaged
   record kept every later transaction unfinished and its keys locked.

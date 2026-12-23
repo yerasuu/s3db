@@ -421,80 +421,89 @@ async fn sweeping_a_committed_record_keeps_its_data() {
 }
 
 /// A record exactly as 0.6.3 and earlier wrote it: no per-op hash.
-async fn put_old_txn_record(backend: &Faulty) {
+async fn put_old_txn_record(backend: &Faulty, status: &str, cipher: &Cipher) {
     let record = serde_json::json!({
         "txn_id": "old",
-        "status": "Preparing",
+        "status": status,
         "started_at_ms": 1,
-        "ops": [{ "key": "data/a", "value": 1 }, { "key": "data/b", "value": 2 }],
+        "ops": [
+            { "key": "data/a", "value": 1 },
+            { "key": "data/b", "value": 2 },
+            { "key": "data/c", "value": 3 },
+        ],
     });
-    put_json(backend, ".conf/txn/old.json", &record, None, &cipher())
+    put_json(backend, ".conf/txn/old.json", &record, None, cipher)
         .await
         .unwrap();
 }
 
+/// Such a record can't tell its own writes from anybody else's, an index entry
+/// or a claim, say, whose value anyone would write: however much of the batch
+/// is there, all of it stays. Only the record goes.
 #[tokio::test]
-async fn an_old_record_of_a_half_applied_batch_is_rolled_back() {
-    let dir = tempfile::tempdir().unwrap();
-    let backend = Faulty::new(dir.path());
-    put_old_txn_record(&backend).await;
-    put(&backend, "data/a", 1).await;
+async fn an_old_record_never_deletes_a_key() {
+    let states: [&[(&str, i64)]; 5] = [
+        &[("data/a", 1)],
+        &[("data/a", 1), ("data/b", 2)],
+        &[("data/b", 2)],
+        &[("data/a", 99), ("data/b", 2)],
+        &[("data/a", 1), ("data/b", 2), ("data/c", 3)],
+    ];
+    // One already claimed was counted by the sweep that did.
+    for (status, counted) in [("Preparing", 1), ("Aborting", 0)] {
+        for state in states {
+            let dir = tempfile::tempdir().unwrap();
+            let backend = Faulty::new(dir.path());
+            put_old_txn_record(&backend, status, &cipher()).await;
+            for (key, value) in state {
+                put(&backend, key, *value).await;
+            }
 
-    assert_eq!(sweep(&backend).await, 1);
+            assert_eq!(sweep(&backend).await, counted, "{status} {state:?}");
 
-    assert_eq!(value(&backend, "data/a").await, None);
-    assert!(keys(&backend, ".conf/txn/").await.is_empty());
-}
-
-/// The old version created the keys in order and stopped at the first one it
-/// couldn't, so an equal value further on is somebody else's: an index entry
-/// or a claim, say, whose value anyone would write.
-#[tokio::test]
-async fn an_old_record_deletes_nothing_past_the_first_key_it_did_not_create() {
-    for first in [None, Some(99)] {
-        let dir = tempfile::tempdir().unwrap();
-        let backend = Faulty::new(dir.path());
-        let record = serde_json::json!({
-            "txn_id": "old",
-            "status": "Preparing",
-            "started_at_ms": 1,
-            "ops": [
-                { "key": "data/a", "value": 1 },
-                { "key": "data/b", "value": 2 },
-                { "key": "data/c", "value": 3 },
-            ],
-        });
-        put_json(&*backend, ".conf/txn/old.json", &record, None, &cipher())
-            .await
-            .unwrap();
-        if let Some(other) = first {
-            put(&backend, "data/a", other).await;
+            for (key, stored) in state {
+                assert_eq!(value(&backend, key).await, Some(*stored), "{status} {state:?}");
+            }
+            assert_eq!(keys(&backend, "").await.len(), state.len(), "{status} {state:?}");
         }
-        put(&backend, "data/b", 2).await;
-
-        assert_eq!(sweep(&backend).await, 1);
-
-        assert_eq!(value(&backend, "data/a").await, first);
-        assert_eq!(value(&backend, "data/b").await, Some(2), "somebody else's");
-        assert!(keys(&backend, ".conf/txn/").await.is_empty());
     }
 }
 
-/// An old record can't tell its own writes from a retry's. With every key
-/// there the batch is whole, so keeping it is right in both cases.
+/// The record's delete is best-effort, and what is left of it must not stay.
 #[tokio::test]
-async fn an_old_record_of_a_fully_applied_batch_deletes_nothing() {
+async fn an_old_record_that_could_not_be_deleted_goes_with_the_next_sweep() {
     let dir = tempfile::tempdir().unwrap();
     let backend = Faulty::new(dir.path());
-    put_old_txn_record(&backend).await;
+    put_old_txn_record(&backend, "Preparing", &cipher()).await;
     put(&backend, "data/a", 1).await;
-    put(&backend, "data/b", 2).await;
-
+    backend.inject(Call::Delete, ".conf/txn/", Fault::Fail);
     assert_eq!(sweep(&backend).await, 1);
+    assert_eq!(keys(&backend, ".conf/txn/").await.len(), 1, "the record is still there");
 
-    assert_eq!(value(&backend, "data/a").await, Some(1));
-    assert_eq!(value(&backend, "data/b").await, Some(2));
-    assert!(keys(&backend, ".conf/txn/").await.is_empty());
+    assert_eq!(sweep(&backend).await, 0);
+
+    assert_eq!(keys(&backend, "").await, ["data/a"]);
+}
+
+#[tokio::test]
+async fn an_old_record_does_not_block_a_key_rotation_once_swept() {
+    for status in ["Preparing", "Aborting"] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Faulty::new(dir.path());
+        let mut ring = get_or_create_keyring(&*backend, "p1", &HashMap::new()).await.unwrap();
+        let old = ring.cipher().unwrap();
+        put_old_txn_record(&backend, status, &old).await;
+        put_json(&*backend, "data/a", &1i64, None, &old).await.unwrap();
+        rotate(&*backend, &mut ring, "p2").await.unwrap();
+
+        sweep_with(&backend, &ring.cipher().unwrap()).await;
+
+        let report = reencrypt(&*backend, &ring, u64::MAX).await.unwrap();
+        assert!(report.is_complete(), "{status}: {report:?}");
+        let kept = get_json::<i64>(&*backend, "data/a", ring.active_only()).await.unwrap();
+        assert_eq!(kept.0, 1, "{status}");
+        assert!(kept.1.is_some(), "{status}");
+    }
 }
 
 /// Runs `attempt` up to where it reads its own record back, lets a sweep that

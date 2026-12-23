@@ -4,7 +4,9 @@
 #![allow(deprecated)]
 
 use anyhow::Result;
-use s3db::{Backend, Cas, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, SpooledBackend, WriteCoalescer};
+use s3db::{
+    Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, SpooledBackend, WriteCoalescer,
+};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -150,4 +152,37 @@ async fn a_queued_write_that_retrying_will_not_fix_is_a_warning() {
         "{warnings:?}"
     );
     assert!(!warnings.iter().any(|(_, line)| line.contains("alice")), "{warnings:?}");
+}
+
+/// Its keys stay and its record goes, so the log is what tells the owner that
+/// there may be half a batch to clean up.
+#[tokio::test]
+async fn an_old_transaction_that_is_given_up_is_a_warning() {
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let backend = LocalBackend::new(&LocalParams {
+        bucket: dir.path().to_string_lossy().into_owned(),
+        engine: LocalEngine::Files,
+    });
+    let cipher = Cipher::from_key(&[7; 32], s3db::CipherAlgorithm::default());
+    let record = serde_json::json!({
+        "txn_id": "old",
+        "status": "Preparing",
+        "started_at_ms": 1,
+        "ops": [{ "key": "people/alice", "value": 1 }],
+    });
+    s3db::put_json(&backend, ".conf/txn/old.json", &record, None, &cipher)
+        .await
+        .unwrap();
+
+    s3db::txn::recover_stale(&backend, &cipher, Duration::ZERO)
+        .await
+        .unwrap();
+
+    let events = capture.0.lock().unwrap();
+    let logged = |at: Level, part: &str| events.iter().any(|(level, line)| *level == at && line.contains(part));
+    assert!(logged(Level::WARN, "may be half applied"), "{events:?}");
+    assert!(!logged(Level::WARN, "alice"), "{events:?}");
+    assert!(logged(Level::DEBUG, "people/alice"), "{events:?}");
 }
