@@ -195,7 +195,7 @@ async fn restore_calls_off_a_delete_that_never_landed() {
     let (backend, cipher) = Faulty::new(dir.path());
     write(&backend, &cipher, 1).await;
     backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
-    USERS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+    assert!(USERS.delete(backend.as_ref(), &cipher, "a").await.is_err());
     let purging = tombstone(&backend, &cipher).await.unwrap().restore_etag.unwrap();
 
     USERS.restore::<u32>(backend.as_ref(), &cipher, "a").await.unwrap();

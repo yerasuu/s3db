@@ -92,7 +92,8 @@ async fn a_failed_delete_does_not_date_the_one_that_lands_later() {
         let (backend, cipher) = Faulty::new(dir.path());
         put(&backend, &cipher, 1).await;
         backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
-        delete(&backend, &cipher).await;
+        assert!(USERS.delete(backend.as_ref(), &cipher, "a").await.is_err());
+        tick().await;
         assert!(etag(&backend).await.is_some(), "its delete is still owed");
 
         let snapshot = open(&backend, &cipher).await;
