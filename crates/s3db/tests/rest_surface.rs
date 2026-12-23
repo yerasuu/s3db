@@ -3,7 +3,7 @@
 #![cfg(feature = "rest")]
 #![allow(deprecated)]
 
-use s3db::{Backend, Cipher, Collection, LocalBackend, LocalEngine, LocalParams};
+use s3db::{Backend, Cipher, Collection, CompressionStrategy, LocalBackend, LocalEngine, LocalParams};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -164,4 +164,54 @@ async fn http2_requests_are_held_to_the_same_names() {
         let (ok, body) = get_h2(addr, path, authority, host).await;
         assert!(!ok && !body.contains("secret"), "{authority} {host:?}: {body}");
     }
+}
+
+/// Stores `plain` as the MessagePack of `users/{name}`, past what the typed API
+/// would write, as whoever holds the key could.
+async fn store_raw(root: &std::path::Path, name: &str, plain: &[u8]) {
+    let backend = LocalBackend::new(&LocalParams {
+        bucket: root.to_string_lossy().to_string(),
+        engine: LocalEngine::Files,
+    });
+    let cipher = Cipher::derive("rest surface test", &[3u8; 16]).unwrap();
+    let key = format!("users/{name}.json");
+    let sealed = cipher.seal(&key, plain, CompressionStrategy::None).unwrap();
+    backend.put_cas(&key, sealed, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_key_that_is_itself_a_map_does_not_inflate_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = serving(dir.path()).await;
+    // {{{"a": nil}: nil}: nil}, and so on.
+    let mut plain = vec![0x81; 20];
+    plain.extend([0xa1, b'a']);
+    plain.extend([0xc0; 20]);
+    store_raw(dir.path(), "keys", &plain).await;
+
+    let response = get(addr, "/collections/users/keys", Some("localhost")).await;
+
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:.300}");
+    assert!(response.contains("<map key 0>"), "{response:.300}");
+    assert!(response.len() < 1000, "{} bytes", response.len());
+}
+
+#[tokio::test]
+async fn a_value_nested_too_deeply_is_an_error_not_a_stack_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = serving(dir.path()).await;
+    let nested = |depth| {
+        // [[[nil]]], and so on.
+        let mut plain = vec![0x91; depth];
+        plain.push(0xc0);
+        plain
+    };
+    store_raw(dir.path(), "ordinary", &nested(200)).await;
+    store_raw(dir.path(), "hostile", &nested(1000)).await;
+
+    let ordinary = get(addr, "/collections/users/ordinary", Some("localhost")).await;
+    let hostile = get(addr, "/collections/users/hostile", Some("localhost")).await;
+
+    assert!(ordinary.starts_with("HTTP/1.1 200"), "{ordinary:.300}");
+    assert!(hostile.starts_with("HTTP/1.1 500"), "{hostile:.300}");
 }

@@ -53,6 +53,11 @@ Changes since v0.6.3.
 
 - `migrate::baseline` refuses while a migration is unfinished, instead of
   discarding its cursor. `migrate::abandon_migration` gives one up.
+- REST (`rest` feature): an entry nested more than 256 arrays or maps deep is
+  answered with an error instead of risking a stack overflow that aborts the
+  process, and a map key that is itself an array or map is shown as a numbered
+  placeholder instead of its JSON, which doubled the answer at every level. The
+  library reads such entries as before.
 - Each `local` engine refuses a directory holding the other's data: `redb` one
   with `files` objects and nothing of its own, `files` one with a used
   `s3db.redb`. After `s3db-local-migrate`, set `engine = "redb"`; to roll back,

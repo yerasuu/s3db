@@ -51,6 +51,12 @@ use std::sync::Arc;
 /// path, and one constant is one fewer knob to document.
 const PAGE: usize = 500;
 
+/// Arrays and maps nested deeper than this aren't served. Decoding, converting
+/// and writing out a value all recurse, and the decoder's own limit of 1024
+/// lets a few hundred stored bytes overflow a worker's stack, which aborts the
+/// process. JSON parsers commonly stop at 128.
+const MAX_DEPTH: usize = 256;
+
 #[derive(Clone)]
 struct AppState {
     backend: Arc<dyn Backend>,
@@ -245,8 +251,10 @@ async fn get_entry(
     // field fail with "not JSON-representable": accurate, but useless for what
     // this endpoint is for (looking at the data), so it is converted
     // (`rmpv_to_json`) instead of requiring the whole value to be pure JSON.
-    let raw: rmpv::Value = rmp_serde::from_slice(&plain)
-        .with_context(|| format!("{key} is not a valid MessagePack value"))
+    let mut decoder = rmp_serde::Deserializer::from_read_ref(&plain);
+    decoder.set_max_depth(MAX_DEPTH);
+    let raw = rmpv::Value::deserialize(&mut decoder)
+        .with_context(|| format!("{key} is not a valid MessagePack value, or is nested too deeply"))
         .map_err(ApiError::Internal)?;
     Ok(Json(rmpv_to_json(raw)))
 }
@@ -287,9 +295,14 @@ fn rmpv_to_json(value: rmpv::Value) -> serde_json::Value {
         V::Array(items) => J::Array(items.into_iter().map(rmpv_to_json).collect()),
         V::Map(entries) => {
             let mut map = serde_json::Map::with_capacity(entries.len());
-            for (k, v) in entries {
+            for (position, (k, v)) in entries.into_iter().enumerate() {
                 let key = match k {
                     V::String(s) => s.into_str().unwrap_or_else(|| "<non-utf8 key>".to_string()),
+                    // Rendered as JSON, a key inside a key would be escaped
+                    // again at every level, doubling the answer each time.
+                    // Numbered so that two of them don't overwrite each other.
+                    V::Array(_) => format!("<array key {position}>"),
+                    V::Map(_) => format!("<map key {position}>"),
                     other => rmpv_to_json(other).to_string(),
                 };
                 map.insert(key, rmpv_to_json(v));
