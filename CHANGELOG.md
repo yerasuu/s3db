@@ -47,6 +47,8 @@
 - Documented on `ReadSnapshot`: it only sees the past of entries replaced with
   `put_versioned` or removed with `delete`. After a `put`, an `update` or a
   transaction it returns the newer value.
+- Documented on `atomic::put_with_index`: an update that changes the indexed
+  value leaves the old value's pointer in place, to be released afterwards.
 
 ### Backups
 

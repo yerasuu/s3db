@@ -97,6 +97,10 @@ pub(crate) fn as_atomic(backend: &dyn Backend) -> Option<&dyn AtomicBackend> {
 /// a fresh create and an update of an existing row+pointer pair, unlike
 /// [`crate::txn::TxnOp`]'s create-only protocol.
 ///
+/// Only the pointer for `index_raw` is written. An update that changes the
+/// indexed value leaves the old value's pointer in place, still resolving to
+/// this row: [`SecondaryIndex::release`] it afterwards.
+///
 /// Either value has the limits of [`crate::put_json`], [`crate::MAX_OBJECT_BYTES`]
 /// among them.
 ///
