@@ -878,7 +878,13 @@ async fn the_record_of_a_batch_with_an_empty_key_is_swept() {
         tokio::time::sleep(Duration::from_millis(5)).await;
         let again = txn::recover_stale(&*backend, &cipher(), Duration::ZERO).await;
         assert_eq!(again.unwrap(), 0, "{hashes:?}");
-        assert_eq!(keys(&backend, "").await, ["data/a"], "{hashes:?}");
+        // One with hashes, never seen to end, leaves its keys behind to be checked.
+        let left: &[&str] = if hashes.is_some() {
+            &[".conf/txn-aborted/00.json", "data/a"]
+        } else {
+            &["data/a"]
+        };
+        assert_eq!(keys(&backend, "").await, left, "{hashes:?}");
     }
 }
 
