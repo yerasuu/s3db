@@ -1,0 +1,379 @@
+#[cfg(any(doc, test))]
+use super::backup_collection;
+#[cfg(test)]
+use super::objects::restore_one_tombstone;
+use super::objects::{RestoreCtx, history_prefix, restore_one_entity, restore_one_key, tombstones_prefix};
+use super::verify::{
+    HISTORY_OBJECTS, TIMES, check_backup, check_count, expected_entities, expected_times, expected_tombstones,
+};
+use super::{BackupManifest, find_backup};
+use crate::backend::{Backend, Cas};
+use crate::cipher::Cipher;
+use crate::clock::now_ms;
+use crate::collection::Collection;
+#[cfg(test)]
+use crate::collection::Tombstone;
+use crate::payload::{delete_confirmed, get_json, get_json_uncached, put_json};
+use crate::ttl;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+/// Entities/tombstones restored per page, and per cursor checkpoint --
+/// same reasoning as [`crate::migrate`]'s `MIGRATE_PAGE`: a crash loses at
+/// most one page's worth of already-redone work, and the checkpoint write
+/// is noise next to the page it covers.
+const RESTORE_PAGE: usize = 200;
+
+/// Which part of a restore a [`RestoreProgress`] cursor belongs to, in the
+/// order they run (the same [`backup_collection`] itself writes them in), so a
+/// crash during entities never has to also redo tombstones that hadn't started
+/// yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RestorePhase {
+    #[default]
+    Entities,
+    Tombstones,
+    History,
+    /// Creation times and deadlines of names without an entry in the backup. The
+    /// others go with their entry, in [`Self::Entities`].
+    Times,
+}
+
+/// [`restore_collection`]'s own resume cursor, mirroring
+/// [`crate::migrate::InProgress`]'s reasoning: a crash partway through a
+/// large restore must not require redoing everything, and must not leave
+/// the destination in a state indistinguishable from a clean, complete
+/// one. Persisted at `<collection.prefix>/.restore.json` on the
+/// *destination* -- its mere existence marks "a restore is in progress or
+/// was interrupted here", and it's deleted only once every entity and
+/// tombstone the manifest says should exist has been accounted for (see
+/// [`restore_collection`]'s post-restore check).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RestoreProgress {
+    pub backup_id: String,
+    pub started_at_ms: u64,
+    pub phase: RestorePhase,
+    /// Last entity name restored, for [`RestorePhase::Entities`]. A resume
+    /// continues strictly after this one via [`Collection::list_names_page`].
+    pub last_name: Option<String>,
+    /// Last *key* restored, for every other phase -- a raw backend key, not a bare name, since
+    /// those phases resume via [`Backend::list_page`] directly rather than a
+    /// `Collection` view.
+    pub last_key: Option<String>,
+    pub entities_restored: u64,
+    pub tombstones_restored: u64,
+    /// Counts what [`BackupManifest::history_objects`] does.
+    #[serde(default)]
+    pub history_restored: u64,
+    /// Creation times and deadlines gone through, those restored with their entry
+    /// included. `None` if the version that began this restore doesn't restore
+    /// them.
+    #[serde(default)]
+    pub times_restored: Option<u64>,
+}
+
+fn restore_progress_key(collection: &Collection) -> String {
+    format!("{}/.restore.json", collection.prefix)
+}
+
+/// Writes the resume cursor and returns its new etag -- a conflict means a
+/// second restore runner is active against the same destination
+/// collection, which is not something to retry into: two runners racing
+/// the same entities would each see the other's writes as the state they
+/// started from.
+async fn checkpoint_restore(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    key: &str,
+    progress: &RestoreProgress,
+    expected_etag: Option<&str>,
+) -> Result<Option<String>> {
+    if put_json(backend, key, progress, expected_etag, cipher).await? == Cas::Conflict {
+        bail!("restore: {key} changed underneath this run -- another restore runner is active");
+    }
+    let (_progress, etag) = get_json::<RestoreProgress>(backend, key, cipher).await?;
+    Ok(etag)
+}
+
+/// [`restore_one_key`] for every key under `keys_prefix` past the cursor,
+/// with a checkpoint per page.
+async fn restore_keys(
+    ctx: &RestoreCtx<'_>,
+    keys_prefix: &str,
+    progress_key: &str,
+    progress: &mut RestoreProgress,
+    progress_etag: &mut Option<String>,
+) -> Result<()> {
+    let mut after = progress.last_key.clone();
+    loop {
+        let page = ctx
+            .backup_backend
+            .list_page(keys_prefix, after.as_deref(), RESTORE_PAGE)
+            .await?;
+        let Some((last_key, _size)) = page.entries.last() else {
+            return Ok(());
+        };
+        for (key, _size) in &page.entries {
+            restore_one_key(ctx, key, progress).await?;
+        }
+        progress.last_key = Some(last_key.clone());
+        *progress_etag = checkpoint_restore(
+            ctx.dest_backend,
+            ctx.dest_cipher,
+            progress_key,
+            progress,
+            progress_etag.as_deref(),
+        )
+        .await?;
+        match page.next_after {
+            Some(next) => after = Some(next),
+            None => return Ok(()),
+        }
+    }
+}
+
+/// Restores every entity, tombstone, archived version, creation time and expiry
+/// deadline (whichever the backup has) from a prior [`backup_collection`] call back into `collection` at
+/// `(dest_backend, dest_cipher)`. Returns the original manifest, unchanged
+/// -- a caller restoring from this inherits the exact same
+/// `BackupConsistency::FuzzySnapshot` caveat the backup itself was taken
+/// under, and should treat the restored result with the same care, not
+/// assume a restore somehow adds precision the backup never had.
+///
+/// Resumable and self-verifying, via [`RestoreProgress`]: a crash partway
+/// through picks back up from its last checkpoint on the next call with
+/// the same `backup_id` (a different `backup_id` while one is already in
+/// progress is refused, not silently overridden), and this only returns
+/// `Ok` once the number of entities and tombstones actually restored
+/// matches what the manifest recorded -- never on a guess that reaching
+/// the end of a listing meant everything landed.
+///
+/// The whole backup is read once before the first write, so one that is
+/// incomplete or damaged is refused with the collection as it was.
+///
+/// Over a collection that isn't empty, entries the backup doesn't have are left
+/// alone: one created again after the delete the backup recorded stays, and
+/// doesn't get that tombstone. Archived versions are added to those already
+/// there; if one is under the same etag with another value, the backup's becomes
+/// `<etag>.2`, or the next free number. An entry deleted after the backup comes
+/// back and the tombstone of that delete goes; the value it deleted is still an
+/// archived version.
+///
+/// A restored entry has the deadline it had in the backup, or none if it had
+/// none there, whatever it has now. One that has passed meanwhile still counts:
+/// the next [`ttl::expire_due`] deletes the entry, unless [`ttl::set_expiry`] or
+/// [`ttl::clear_expiry`] comes first. If a sweep is deleting an entry just then, or
+/// died doing so, this fails; run it again after a sweep. A backup without
+/// deadlines leaves those of the collection alone.
+///
+/// [`Collection::created_at`] is what it was in the backup. To a
+/// [`crate::ReadSnapshot`] of the destination, an entry that wasn't there exists
+/// since the restore.
+///
+/// The indexes over the collection are not restored: see this module's doc for
+/// making them again.
+///
+/// A restore can only be finished with the same backup. If that one is damaged or
+/// lost halfway through, [`abandon_restore`] gives it up.
+pub async fn restore_collection(
+    backup_backend: &dyn Backend,
+    backup_cipher: &Cipher,
+    dest_backend: &dyn Backend,
+    dest_cipher: &Cipher,
+    collection: &Collection,
+    backup_id: &str,
+) -> Result<BackupManifest> {
+    let (manifest, prefix) = find_backup(backup_backend, backup_cipher, backup_id, &collection.prefix)
+        .await?
+        .with_context(|| format!("no backup {backup_id} found for collection {}", collection.prefix))?;
+    // A `Collection` over the backup's own nested prefix. `backup_collection`
+    // always writes `{prefix}/{name}.json`, flat, whatever suffix or key
+    // entropy the live collection has, so this must not inherit either: with
+    // them, no backup key matched and restore found nothing, without error.
+    let backup_view = Collection::new_owned(prefix);
+    let ctx = RestoreCtx {
+        backup_backend,
+        backup_cipher,
+        dest_backend,
+        dest_cipher,
+        collection,
+        backup_id,
+        backup_view: &backup_view,
+        includes_history: manifest.includes_history,
+        includes_times: manifest.includes_times,
+        started_at_ms: manifest.started_at_ms,
+    };
+
+    let progress_key = restore_progress_key(collection);
+    let (existing, existing_etag) = get_json::<RestoreProgress>(dest_backend, &progress_key, dest_cipher).await?;
+    let mut progress_etag;
+    let mut progress = if existing_etag.is_some() {
+        if existing.backup_id != backup_id {
+            bail!(
+                "{progress_key}: an unfinished restore of backup {} is already in progress for this \
+                 collection -- finish it, or give it up with abandon_restore, before restoring a different backup here",
+                existing.backup_id
+            );
+        }
+        progress_etag = existing_etag;
+        if manifest.includes_times && existing.times_restored.is_none() {
+            // Begun by a version that left these behind, with no way to know now
+            // which entries had some: go through them all again.
+            RestoreProgress {
+                backup_id: existing.backup_id,
+                started_at_ms: existing.started_at_ms,
+                times_restored: Some(0),
+                ..RestoreProgress::default()
+            }
+        } else {
+            existing
+        }
+    } else {
+        check_backup(&ctx, &manifest).await?;
+        let fresh = RestoreProgress {
+            backup_id: backup_id.to_string(),
+            started_at_ms: now_ms(),
+            times_restored: Some(0),
+            ..RestoreProgress::default()
+        };
+        progress_etag = checkpoint_restore(dest_backend, dest_cipher, &progress_key, &fresh, None).await?;
+        fresh
+    };
+
+    if progress.phase == RestorePhase::Entities {
+        let mut after = progress.last_name.clone();
+        loop {
+            let (names, next_after) = backup_view
+                .list_names_page(backup_backend, after.as_deref(), RESTORE_PAGE)
+                .await?;
+            for name in &names {
+                restore_one_entity(&ctx, name).await?;
+                progress.entities_restored += 1;
+            }
+            progress.last_name = names.last().cloned().or(progress.last_name);
+            progress_etag = checkpoint_restore(
+                dest_backend,
+                dest_cipher,
+                &progress_key,
+                &progress,
+                progress_etag.as_deref(),
+            )
+            .await?;
+            match next_after {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        progress.phase = RestorePhase::Tombstones;
+        progress_etag = checkpoint_restore(
+            dest_backend,
+            dest_cipher,
+            &progress_key,
+            &progress,
+            progress_etag.as_deref(),
+        )
+        .await?;
+    }
+
+    if progress.phase == RestorePhase::Tombstones {
+        if manifest.includes_tombstones {
+            let tombstones = tombstones_prefix(&backup_view);
+            restore_keys(&ctx, &tombstones, &progress_key, &mut progress, &mut progress_etag).await?;
+        }
+        if manifest.includes_history {
+            progress.phase = RestorePhase::History;
+            progress.last_key = None;
+            progress_etag = checkpoint_restore(
+                dest_backend,
+                dest_cipher,
+                &progress_key,
+                &progress,
+                progress_etag.as_deref(),
+            )
+            .await?;
+        }
+    }
+    if progress.phase == RestorePhase::History {
+        let history = history_prefix(&backup_view);
+        restore_keys(&ctx, &history, &progress_key, &mut progress, &mut progress_etag).await?;
+    }
+    if manifest.includes_times && progress.phase != RestorePhase::Times {
+        progress.phase = RestorePhase::Times;
+        progress.last_key = None;
+        progress_etag = checkpoint_restore(
+            dest_backend,
+            dest_cipher,
+            &progress_key,
+            &progress,
+            progress_etag.as_deref(),
+        )
+        .await?;
+    }
+    if progress.phase == RestorePhase::Times {
+        // In key order, so that one cursor serves both.
+        for times in [backup_view.created_prefix(), ttl::expiry_at_prefix(&backup_view)] {
+            restore_keys(&ctx, &times, &progress_key, &mut progress, &mut progress_etag).await?;
+        }
+    }
+
+    // Checked again: a resumed restore didn't go through `check_backup`, and
+    // the backup may have lost something since.
+    check_count(
+        backup_id,
+        "entities",
+        expected_entities(&manifest),
+        progress.entities_restored,
+    )?;
+    if manifest.includes_tombstones {
+        check_count(
+            backup_id,
+            "tombstones",
+            expected_tombstones(&manifest),
+            progress.tombstones_restored,
+        )?;
+    }
+    if manifest.includes_history {
+        let expected = manifest.history_objects as u64;
+        check_count(backup_id, HISTORY_OBJECTS, expected, progress.history_restored)?;
+    }
+    if manifest.includes_times {
+        let restored = progress.times_restored.unwrap_or(0);
+        check_count(backup_id, TIMES, expected_times(&manifest), restored)?;
+    }
+
+    // Left behind, it would make the next restore of this backup resume from the
+    // end: report success having restored nothing.
+    delete_confirmed(dest_backend, &progress_key).await?;
+    Ok(manifest)
+}
+
+/// Gives up the unfinished restore of `collection`: forgets its cursor and
+/// returns it. This is the way out when its backup is damaged or gone, since until
+/// then no other backup can be restored here.
+///
+/// Nothing is put back: what was restored so far stays, next to the entries it
+/// didn't get to, and nothing stored says so afterwards. Restore another backup,
+/// which starts from its first entry. A restore still running fails at its next
+/// checkpoint.
+///
+/// # Errors
+///
+/// No restore of `collection` is unfinished, its record can't be read, or it
+/// changed while this ran; nothing was changed in any of those cases.
+pub async fn abandon_restore(
+    dest_backend: &dyn Backend,
+    dest_cipher: &Cipher,
+    collection: &Collection,
+) -> Result<RestoreProgress> {
+    let key = restore_progress_key(collection);
+    let (abandoned, etag) = get_json_uncached::<RestoreProgress>(dest_backend, &key, dest_cipher).await?;
+    let etag = etag.with_context(|| format!("abandon_restore: {} has no unfinished restore", collection.prefix))?;
+    if dest_backend.delete_cas(&key, &etag).await? == Cas::Conflict {
+        bail!("abandon_restore: {key} changed underneath this call, nothing was abandoned");
+    }
+    Ok(abandoned)
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/backup.rs"]
+mod tests;

@@ -1,0 +1,280 @@
+#[cfg(doc)]
+use super::restore_collection;
+use super::{RestoreProgress, recorded_name, write_over};
+use crate::backend::{Backend, Cas};
+use crate::cipher::{Cipher, CompressionStrategy};
+use crate::clock::now_ms;
+use crate::collection::{Archived, Collection, Tombstone};
+use crate::naming::validate_path;
+use crate::payload::{get_json, open_json, put_json};
+use crate::ttl;
+use anyhow::{Context, Result, bail};
+use serde::de::DeserializeOwned;
+
+/// Everything one [`restore_collection`] call shares across every entity
+/// and tombstone it restores -- bundled so `restore_one_entity`/
+/// `restore_one_tombstone` take one context argument instead of six
+/// positional ones for what is, per call, always the same fixed set.
+pub(super) struct RestoreCtx<'a> {
+    pub(super) backup_backend: &'a dyn Backend,
+    pub(super) backup_cipher: &'a Cipher,
+    pub(super) dest_backend: &'a dyn Backend,
+    pub(super) dest_cipher: &'a Cipher,
+    pub(super) collection: &'a Collection,
+    pub(super) backup_id: &'a str,
+    /// The backup's own objects, seen as a collection.
+    pub(super) backup_view: &'a Collection,
+    pub(super) includes_history: bool,
+    pub(super) includes_times: bool,
+    /// When the backup was started.
+    pub(super) started_at_ms: u64,
+}
+
+/// Restores one entity from the backup into `ctx.collection`, overwriting the
+/// destination key unconditionally *by intent*: a deliberate, caller-initiated
+/// overwrite, not a CAS-protected merge.
+///
+/// The tombstone of a delete made since the backup goes once the entry is back,
+/// in the order [`Collection::restore`] does it and for the same reason. It would
+/// call a live entry deleted, and undoing it would be refused. An older one was
+/// there when the backup was taken, next to the live entry, and stays.
+pub(super) async fn restore_one_entity(ctx: &RestoreCtx<'_>, name: &str) -> Result<()> {
+    let plain = read_object(ctx, &ctx.backup_view.key(name)?).await?;
+    let dest_key = ctx.collection.key(name)?;
+    let resealed = ctx.dest_cipher.seal(&dest_key, &plain, CompressionStrategy::None)?;
+    let mut creation = None;
+    if ctx.includes_times {
+        let (backend, cipher) = (ctx.backup_backend, ctx.backup_cipher);
+        creation = ctx.backup_view.creation(backend, cipher, name).await?;
+        let expiry = ttl::expiry_of(backend, cipher, ctx.backup_view, name).await?;
+        // Before the entry is written: a sweep going by the deadline of the one
+        // there now would delete what the backup brings back.
+        ttl::restore_expiry(ctx.dest_backend, ctx.dest_cipher, ctx.collection, name, expiry).await?;
+    }
+    let (_, current_etag) = ctx.dest_backend.get_uncached(&dest_key).await?;
+    let came_back_at = current_etag.is_none().then(now_ms);
+    ctx.collection
+        .restore_creation(ctx.dest_backend, ctx.dest_cipher, name, creation, came_back_at)
+        .await?;
+    // Read before the entry is written: only by this etag is it known not to be
+    // the tombstone of a delete made after that.
+    let tombstone_key = ctx.collection.tombstone_key(name)?;
+    let undone = later_tombstone(ctx, &tombstone_key).await?;
+    write_over(ctx.dest_backend, &dest_key, &resealed, current_etag).await?;
+    if let Some(etag) = undone {
+        // A `Conflict` is that later delete's.
+        ctx.dest_backend
+            .delete_cas(&tombstone_key, &etag)
+            .await
+            .with_context(|| format!("removing {tombstone_key}, whose entry was restored"))?;
+    }
+    Ok(())
+}
+
+/// The etag of the tombstone at `key` in the destination, if it is of a delete
+/// made since the backup was started.
+async fn later_tombstone(ctx: &RestoreCtx<'_>, key: &str) -> Result<Option<String>> {
+    let (sealed, etag) = ctx.dest_backend.get_uncached(key).await?;
+    if etag.is_none() {
+        return Ok(None);
+    }
+    match open_json::<Tombstone>(key, (sealed, etag), ctx.dest_cipher) {
+        Ok((tombstone, etag)) => Ok(etag.filter(|_| tombstone.deleted_at_ms >= ctx.started_at_ms)),
+        // Nothing says when that delete was. Failing would leave the restore
+        // unfinished for good, over an object it doesn't need.
+        Err(e) => {
+            tracing::warn!(target: "s3db::backup", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "couldn't read the tombstone of a restored entry, leaving it");
+            Ok(None)
+        }
+    }
+}
+
+/// The content of one of the backup's objects.
+pub(super) async fn read_object(ctx: &RestoreCtx<'_>, key: &str) -> Result<Vec<u8>> {
+    let (sealed, backup_etag) = ctx.backup_backend.get(key).await?;
+    // Unlike `backup_collection`'s own scroll (where a vanished entity is
+    // just a live write racing the backup), a backup is meant to be
+    // immutable once taken -- so listed-but-unreadable here means the
+    // backup itself is corrupt or was modified since, and silently
+    // skipping it would restore an incomplete collection with no signal
+    // that anything was wrong.
+    backup_etag.with_context(|| {
+        format!(
+            "{key}: listed as part of backup {} but vanished before it could be read",
+            ctx.backup_id
+        )
+    })?;
+    ctx.backup_cipher
+        .open(key, &sealed)
+        .with_context(|| format!("couldn't open {key}"))
+}
+
+/// Puts one archived version into the collection's history, next to whatever is
+/// there already: an etag is only unique within the bucket it comes from, so
+/// the destination may have archived another value under it. Returns the version
+/// it can be read back by, or `None` if the backup doesn't have it.
+async fn restore_version(ctx: &RestoreCtx<'_>, name: &str, version: &str) -> Result<Option<String>> {
+    let key = ctx.backup_view.history_key(name, version)?;
+    let (sealed, found) = ctx.backup_backend.get(&key).await?;
+    if found.is_none() {
+        return Ok(None);
+    }
+    let archived = Archived {
+        plain: ctx
+            .backup_cipher
+            .open(&key, &sealed)
+            .with_context(|| format!("couldn't open {key}"))?,
+        times: ctx
+            .backup_view
+            .version_times(ctx.backup_backend, ctx.backup_cipher, name, version)
+            .await?,
+    };
+    let stored = ctx
+        .collection
+        .archive_beside(ctx.dest_backend, ctx.dest_cipher, name, version, 1, &archived)
+        .await?;
+    Ok(Some(stored))
+}
+
+/// Whether nothing is stored at `key` in the destination.
+async fn is_free(ctx: &RestoreCtx<'_>, key: &str) -> Result<bool> {
+    Ok(ctx.dest_backend.get_uncached(key).await?.1.is_none())
+}
+
+fn vanished(ctx: &RestoreCtx<'_>, key: &str) -> String {
+    format!("{key}: vanished from backup {}", ctx.backup_id)
+}
+
+/// Brings back the creation time at `key` if `name` has no entry. If it has one,
+/// either that came from the backup, and its time with it, or it isn't the
+/// backup's to date.
+async fn restore_creation_of_absent(ctx: &RestoreCtx<'_>, key: &str, name: &str) -> Result<()> {
+    if !is_free(ctx, &ctx.collection.key(name)?).await? {
+        return Ok(());
+    }
+    let creation = ctx
+        .backup_view
+        .creation(ctx.backup_backend, ctx.backup_cipher, name)
+        .await?
+        .with_context(|| vanished(ctx, key))?;
+    // A `Conflict` is a time the destination has already.
+    let dest_key = ctx.collection.created_at_key(name)?;
+    put_json(ctx.dest_backend, &dest_key, &creation, None, ctx.dest_cipher).await?;
+    Ok(())
+}
+
+/// [`restore_creation_of_absent`] for the deadline at `key`. It is kept for when
+/// the deleted entry is restored. One that has passed is not: no sweep needs it,
+/// and until the next one it would delete whatever is created under that name.
+async fn restore_expiry_of_absent(ctx: &RestoreCtx<'_>, key: &str, name: &str) -> Result<()> {
+    if !is_free(ctx, &ctx.collection.key(name)?).await?
+        || !is_free(ctx, &ttl::expiry_at_key(ctx.collection, name)?).await?
+    {
+        return Ok(());
+    }
+    let expires_at_ms = ttl::expiry_of(ctx.backup_backend, ctx.backup_cipher, ctx.backup_view, name)
+        .await?
+        .with_context(|| vanished(ctx, key))?;
+    if expires_at_ms > now_ms() {
+        ttl::set_expiry(ctx.dest_backend, ctx.dest_cipher, ctx.collection, name, expires_at_ms).await?;
+    }
+    Ok(())
+}
+
+/// Restores what is at `key`, one of the backup's objects other than an entity.
+pub(super) async fn restore_one_key(ctx: &RestoreCtx<'_>, key: &str, progress: &mut RestoreProgress) -> Result<()> {
+    let tombstones_prefix = tombstones_prefix(ctx.backup_view);
+    if let Some(name) = key
+        .strip_prefix(&tombstones_prefix)
+        .and_then(|s| s.strip_suffix(".json"))
+    {
+        restore_one_tombstone(ctx, key, name).await?;
+        progress.tombstones_restored = progress.tombstones_restored.saturating_add(1);
+    } else if let Some(object) = ctx.backup_view.history_object(key) {
+        // A timestamp goes with its version, which decides where it belongs.
+        if !object.is_timestamp {
+            restore_version(ctx, object.name, object.version)
+                .await?
+                .with_context(|| vanished(ctx, key))?;
+        }
+        progress.history_restored = progress.history_restored.saturating_add(1);
+    } else if let Some(name) = recorded_name(key, &ctx.backup_view.created_prefix()) {
+        restore_creation_of_absent(ctx, key, name).await?;
+        count_time(progress);
+    } else if let Some(name) = recorded_name(key, &ttl::expiry_at_prefix(ctx.backup_view)) {
+        restore_expiry_of_absent(ctx, key, name).await?;
+        count_time(progress);
+    }
+    // Anything else is a foreign key -- left alone, not guessed at.
+    Ok(())
+}
+
+fn count_time(progress: &mut RestoreProgress) {
+    progress.times_restored = Some(progress.times_restored.unwrap_or(0).saturating_add(1));
+}
+
+pub(super) fn tombstones_prefix(backup_view: &Collection) -> String {
+    format!("{}/.deleted/", backup_view.prefix)
+}
+
+pub(super) fn history_prefix(backup_view: &Collection) -> String {
+    format!("{}/.history/", backup_view.prefix)
+}
+
+/// [`restore_one_entity`]'s tombstone counterpart -- same immutable-backup
+/// reasoning for a vanished read, same CAS-with-reread for the write.
+pub(super) async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, key: &str, name: &str) -> Result<()> {
+    // `name` is a raw backend key stripped of its prefix/suffix, not a name
+    // that's been through `Collection::key`/`tombstone_key` yet -- unlike
+    // `restore_one_entity`, which gets that validation for free from
+    // `backup_view.key`/`ctx.collection.key`. Skipping it here would let a
+    // `/`, leading-`.`, or `..` component in a backup's own tombstone key
+    // relocate the restored object into a sibling namespace on `dest_backend`
+    // instead of refusing it outright.
+    validate_path(name, "entity name")?;
+    let mut tombstone = read_record::<Tombstone>(ctx, key).await?;
+    // Created again since the backup, or deleted while it was being taken. The
+    // tombstone would call a live entry deleted, and keep naming an older
+    // archived version as the way back to it.
+    let entry_key = ctx.collection.key(name)?;
+    if ctx.dest_backend.get_uncached(&entry_key).await?.1.is_some() {
+        return Ok(());
+    }
+    // Its version goes first, since what the tombstone has to name is where that
+    // one ends up. If the backup has none, one under that etag here is another
+    // value.
+    if ctx.includes_history
+        && let Some(version) = tombstone.restore_etag.take()
+    {
+        tombstone.restore_etag = restore_version(ctx, name, &version).await?;
+    }
+    let dest_tombstone_key = format!("{}/.deleted/{name}.json", ctx.collection.prefix);
+    let (_, mut current_etag) = ctx.dest_backend.get(&dest_tombstone_key).await?;
+    for _ in 0..3 {
+        match put_json(
+            ctx.dest_backend,
+            &dest_tombstone_key,
+            &tombstone,
+            current_etag.as_deref(),
+            ctx.dest_cipher,
+        )
+        .await?
+        {
+            Cas::Ok => return Ok(()),
+            Cas::Conflict => current_etag = ctx.dest_backend.get(&dest_tombstone_key).await?.1,
+        }
+    }
+    bail!("{dest_tombstone_key}: too many CAS conflicts restoring it (giving up after 3 attempts)")
+}
+
+/// [`read_object`] for one that isn't the caller's data.
+pub(super) async fn read_record<T: DeserializeOwned + Default>(ctx: &RestoreCtx<'_>, key: &str) -> Result<T> {
+    let (record, backup_etag) = get_json::<T>(ctx.backup_backend, key, ctx.backup_cipher).await?;
+    backup_etag.with_context(|| {
+        format!(
+            "{key}: listed as part of backup {} but vanished before it could be read",
+            ctx.backup_id
+        )
+    })?;
+    Ok(record)
+}

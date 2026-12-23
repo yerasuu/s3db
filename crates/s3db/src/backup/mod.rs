@@ -1,0 +1,217 @@
+//! Logical backup/restore of one [`Collection`] (or [`Blob`], see
+//! [`backup_blobs`]) at a time -- a `scroll`
+//! (list + read every entity) copied to a destination, not a storage-level
+//! snapshot (no reliance on any driver-specific point-in-time feature, so it
+//! works identically across every [`crate::backend::Backend`]).
+//!
+//! **Not a point-in-time backup.** [`BackupConsistency::FuzzySnapshot`] is
+//! the one variant today, and it says so explicitly rather than leaving the
+//! reader to assume more than this actually gives: the scroll runs with no
+//! coordination against concurrent writes, so while any *individual* entity
+//! is read whole (never a torn read), the overall backup can mix states
+//! from different instants anywhere within `[started_at_ms, finished_at_ms]`.
+//! A real point-in-time guarantee would need something like MVCC, which
+//! this crate deliberately doesn't have (see [`crate::snapshot`]'s own
+//! module doc for the same honesty at the single-entity scale a
+//! `ReadSnapshot` operates at). [`restore_collection`]'s result carries the
+//! same manifest, so a caller restoring from a backup sees the identical
+//! caveat rather than assuming more precision than the mechanism gives.
+//!
+//! **Not everything around an entity.** Archived versions (`.history/`) come
+//! along, so a deleted entry can still be brought back after a restore, and so do
+//! creation times (`.created/`) and expiry deadlines. None of the three is in a
+//! backup taken by 0.6.3 or earlier, whose tombstones only lead somewhere if the
+//! destination has the archives itself.
+//!
+//! **One backup id, one backup.** A finished backup is never written to again;
+//! only one that was interrupted before its manifest can be run again under
+//! the same id. Several collections may share an id.
+//!
+//! **A collection, not a bucket.** Secondary, multi and sharded indexes, LSM
+//! tables and `.conf/encryption.json` are not part of it. In a restored bucket
+//! every lookup by an indexed value misses, and a unique one can be claimed by
+//! somebody else, until its index is made again from the entries: call
+//! [`crate::SecondaryIndex::reindex`], [`crate::MultiIndex::reindex`] or
+//! [`crate::ShardedIndex::reindex`] for each (`reindex_<field>` with
+//! `#[derive(Entity)]`) before letting writers in. A backup sealed under
+//! a bucket's own cipher can't be opened without that bucket's
+//! `.conf/encryption.json`: keep a copy elsewhere. Restoring writes over a live
+//! entry of the same name without archiving the value it replaces, and leaves
+//! alone entries the backup doesn't have.
+
+mod blobs;
+mod create;
+mod delete;
+mod objects;
+mod restore;
+mod verify;
+
+pub use blobs::{backup_blobs, restore_blobs};
+pub use create::backup_collection;
+pub use delete::delete_backup;
+pub use restore::{RestorePhase, RestoreProgress, abandon_restore, restore_collection};
+
+use crate::backend::{Backend, Cas};
+#[cfg(doc)]
+use crate::blob::Blob;
+use crate::cipher::Cipher;
+#[cfg(doc)]
+use crate::collection::Collection;
+use crate::index::Segment;
+use crate::naming::{validate_path, validate_segment};
+#[cfg(doc)]
+use crate::payload::get_json;
+use crate::payload::{get_json_uncached, list_all_keys};
+use anyhow::{Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackupConsistency {
+    /// `scroll` run without coordination against concurrent writes. Every
+    /// entity individually consistent (read whole), but the set as a whole
+    /// may mix states from different instants within `[started_at_ms,
+    /// finished_at_ms]` -- not a cross-entity atomic point-in-time.
+    #[default]
+    FuzzySnapshot,
+}
+
+/// `Default` only to satisfy [`get_json`]'s `T: DeserializeOwned +
+/// Default` bound for "doesn't exist yet" -- [`restore_collection`] always
+/// checks the returned etag before touching a `Default`-constructed
+/// manifest's fields.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BackupManifest {
+    pub backup_id: String,
+    pub collection_prefix: String,
+    pub started_at_ms: u64,
+    pub finished_at_ms: u64,
+    pub consistency: BackupConsistency,
+    /// `false` only if a caller explicitly opted out via
+    /// [`backup_collection`]'s `include_tombstones: false` -- default
+    /// `true`, since omitting tombstones silently loses the entire audit/
+    /// recovery trail soft-delete exists to provide, at exactly the moment
+    /// (disaster recovery) it's most needed.
+    pub includes_tombstones: bool,
+    pub entity_count: usize,
+    pub tombstone_count: usize,
+    /// Entities versions up to 0.6.3 found already stored under this
+    /// `backup_id` and left as they were. Always 0 in a newer backup, which
+    /// writes every entity it counts.
+    #[serde(default)]
+    pub entity_conflicts: usize,
+    #[serde(default)]
+    pub tombstone_conflicts: usize,
+    /// `false` in a backup taken by 0.6.3 or earlier, and in one of blobs, which
+    /// have no history.
+    #[serde(default)]
+    pub includes_history: bool,
+    /// Objects the backup holds under `.history/`: archived versions, and the
+    /// time each was archived where that is known.
+    #[serde(default)]
+    pub history_objects: usize,
+    /// Whether creation times and expiry deadlines were looked for, so that an
+    /// entry without one here had none. `false` as for [`Self::includes_history`].
+    #[serde(default)]
+    pub includes_times: bool,
+    /// Names with a creation time, those of deleted entries included.
+    #[serde(default)]
+    pub creation_times: usize,
+    /// Names with an expiry deadline, likewise.
+    #[serde(default)]
+    pub expiry_deadlines: usize,
+}
+
+/// Where a backup's objects go. `backup_id` is interpolated straight into an
+/// object key, so it goes through the same check every other caller-supplied
+/// name does — without it an id like `"../repos"` doesn't produce an
+/// odd-looking backup, it writes into live data's namespace (see
+/// [`crate::naming`]).
+///
+/// A collection prefix with a `/` in it becomes a single component of its own
+/// namespace. Used as is, the backup of `a/b` would sit inside the one of `a`,
+/// whose restore can't tell the two apart.
+fn backup_prefix(backup_id: &str, collection_prefix: &str) -> Result<String> {
+    if collection_prefix.contains('/') {
+        let encoded = Segment::Base64.encode(collection_prefix)?;
+        Ok(format!("{}.nested/{encoded}", id_prefix(backup_id)?))
+    } else {
+        verbatim_prefix(backup_id, collection_prefix)
+    }
+}
+
+/// [`backup_prefix`] as versions up to 0.6.3 built it for every collection.
+fn verbatim_prefix(backup_id: &str, collection_prefix: &str) -> Result<String> {
+    Ok(format!("{}{collection_prefix}", id_prefix(backup_id)?))
+}
+
+/// What every object stored under `backup_id` begins with, whatever collection or
+/// blobs it is of.
+fn id_prefix(backup_id: &str) -> Result<String> {
+    validate_segment(backup_id, "backup id")?;
+    Ok(format!(".conf/backups/{backup_id}/"))
+}
+
+/// What [`manifest_key`] ends every manifest with.
+const MANIFEST_SUFFIX: &str = ".manifest.json";
+
+/// Deliberately a sibling of, not nested inside, the backup's own
+/// directory: the entities themselves are scanned via
+/// `Collection::list_names` over that prefix, which can't tell a real
+/// entity apart from a same-shaped `{name}.json` sitting in the same
+/// directory -- this stays out of that namespace entirely instead of being
+/// filtered out of it.
+fn manifest_key(prefix: &str) -> String {
+    format!("{prefix}{MANIFEST_SUFFIX}")
+}
+
+/// The manifest of a finished backup and the prefix its objects are under,
+/// wherever the version that took it put them. Uncached: a backup taken as
+/// missing is written over.
+async fn find_backup(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    backup_id: &str,
+    collection_prefix: &str,
+) -> Result<Option<(BackupManifest, String)>> {
+    let current = backup_prefix(backup_id, collection_prefix)?;
+    let older = verbatim_prefix(backup_id, collection_prefix)?;
+    let older = (older != current).then_some(older);
+    for prefix in [current].into_iter().chain(older) {
+        let (manifest, etag) = get_json_uncached::<BackupManifest>(backend, &manifest_key(&prefix), cipher).await?;
+        if etag.is_some() {
+            return Ok(Some((manifest, prefix)));
+        }
+    }
+    Ok(None)
+}
+
+fn already_used(backup_id: &str, prefix: &str) -> anyhow::Error {
+    anyhow!("backup id {backup_id} already names a finished backup of {prefix}, use another one")
+}
+
+/// CAS-with-reread, not a single blind attempt: the caller means to replace
+/// whatever is at `key`, but no etag it holds is atomic with the write, so a
+/// write landing in between must not silently win.
+async fn write_over(backend: &dyn Backend, key: &str, sealed: &[u8], mut expected_etag: Option<String>) -> Result<()> {
+    for _ in 0..3 {
+        match backend.put_cas(key, sealed.to_vec(), expected_etag.as_deref()).await? {
+            Cas::Ok => return Ok(()),
+            Cas::Conflict => expected_etag = backend.get(key).await?.1,
+        }
+    }
+    bail!("{key}: too many CAS conflicts writing it (giving up after 3 attempts)")
+}
+
+/// The name `key` belongs to among the records under `prefix`, `None` if this
+/// crate didn't write it.
+fn recorded_name<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
+    let name = key.strip_prefix(prefix)?.strip_suffix(".json")?;
+    validate_path(name, "entity name").is_ok().then_some(name)
+}
+
+/// Every name with a record under `prefix`.
+async fn recorded_names(backend: &dyn Backend, prefix: &str) -> Result<Vec<String>> {
+    let keys = list_all_keys(backend, prefix).await?;
+    let names = keys.iter().filter_map(|key| recorded_name(key, prefix));
+    Ok(names.map(str::to_string).collect())
+}
