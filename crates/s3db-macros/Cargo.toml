@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Derive macro for s3db: annotate a struct with #[entity(...)] to generate its Collection/SecondaryIndex boilerplate"
 license.workspace = true
+keywords = ["s3db", "derive", "macro", "database"]
+categories = ["development-tools::procedural-macro-helpers"]
 
 [lib]
 proc-macro = true

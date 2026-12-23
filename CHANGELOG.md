@@ -268,6 +268,11 @@ Changes since v0.6.3.
 - Prometheus output has one `# TYPE` line per metric and escaped label values.
 - A clock set before 1970 no longer panics.
 
+### Packaging
+
+- Each published crate carries the license text and a README, and has keywords
+  and categories.
+
 ## v0.6.3
 
 ### Backend drivers

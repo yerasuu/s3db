@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Pure AEAD encryption primitive (XChaCha20Poly1305 + Argon2id + optional zstd) behind s3db's mandatory encryption-at-rest, usable standalone"
 license.workspace = true
+keywords = ["encryption", "aead", "argon2", "xchacha20", "aes-gcm"]
+categories = ["cryptography"]
 
 [dependencies]
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }
