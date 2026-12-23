@@ -17,6 +17,8 @@
 //! Not additive: a directory is entirely one engine or the other. Changing
 //! it on a directory that already has data needs an explicit migration
 //! tool, not just flipping the config field — see `s3db-local-migrate`.
+//! Each engine refuses a directory that holds the other's data, since it
+//! would otherwise open as an empty (or stale) bucket.
 
 mod files;
 mod redb_backend;
@@ -30,6 +32,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use files::FilesBackend;
 pub use redb_backend::RedbBackend;
+
+/// The `redb` engine's database, directly under the bucket directory.
+const DB_FILENAME: &str = "s3db.redb";
 
 /// The version a write stamps, for either engine: above `previous` and never
 /// below the clock, in microseconds. `previous` is the key's own version, or

@@ -54,8 +54,10 @@ async fn migrate_moves_every_key_and_reads_back_identical_on_redb() {
     assert_eq!(redb.get("a").await.unwrap().0, b"one");
     assert_eq!(redb.get("nested/b").await.unwrap().0, b"two");
 
-    // The old per-key files are left in place, not deleted by the tool.
-    assert_eq!(files.get("a").await.unwrap().0, b"one");
+    // The old per-key files are left in place, not deleted by the tool, but
+    // reading them as the bucket would now miss whatever `redb` writes.
+    assert_eq!(std::fs::read(dir.path().join("a")).unwrap(), b"one");
+    files.get("a").await.unwrap_err();
 }
 
 /// Tombstones, archived history and update records all store etags, so a

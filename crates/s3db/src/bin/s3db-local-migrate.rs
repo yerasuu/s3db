@@ -106,15 +106,16 @@ async fn migrate(root: &str, dry_run: bool) -> Result<()> {
             bail!(
                 "verification failed: {key} doesn't read back identical from {root}/s3db.redb -- \
                  old per-key files under {root} were left untouched, nothing was deleted, do not \
-                 switch `engine` to \"redb\" yet"
+                 switch `engine` to \"redb\" yet: move s3db.redb out of {root} to keep using them"
             );
         }
     }
 
     println!("migrated and verified {migrated} key(s) into {root}/s3db.redb, byte-for-byte identical to the original");
     println!(
-        "old per-key files under {root} were left untouched -- verify the new engine works, \
-         then either remove them yourself or set `engine = \"files\"` again to roll back"
+        "old per-key files under {root} were left untouched -- set `engine = \"redb\"`, verify it works, then \
+         remove them yourself. To roll back instead, move s3db.redb out of {root} and set `engine = \"files\"` again \
+         (writes made through redb stay behind in that file)"
     );
     Ok(())
 }

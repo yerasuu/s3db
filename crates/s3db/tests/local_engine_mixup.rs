@@ -1,0 +1,95 @@
+//! A `local` directory belongs to one engine: the other one has to refuse it
+//! instead of showing an empty or stale bucket.
+#![allow(deprecated)]
+
+use s3db::{Backend, FilesBackend, LocalEngine, LocalParams, RedbBackend};
+use std::path::Path;
+
+fn params(root: &Path, engine: LocalEngine) -> LocalParams {
+    LocalParams {
+        bucket: root.to_string_lossy().into_owned(),
+        engine,
+    }
+}
+
+fn files(root: &Path) -> FilesBackend {
+    FilesBackend::new(&params(root, LocalEngine::Files))
+}
+
+fn redb(root: &Path) -> RedbBackend {
+    RedbBackend::new(&params(root, LocalEngine::Redb))
+}
+
+#[tokio::test]
+async fn redb_refuses_a_files_directory_and_creates_nothing_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    files(dir.path())
+        .put_cas("nested/a", b"one".to_vec(), None)
+        .await
+        .unwrap();
+
+    let err = redb(dir.path()).list_prefix("").await.unwrap_err();
+    assert!(err.to_string().contains("s3db-local-migrate"), "{err:#}");
+    redb(dir.path()).put_cas("b", b"two".to_vec(), None).await.unwrap_err();
+    assert!(!dir.path().join("s3db.redb").exists());
+
+    assert_eq!(files(dir.path()).get("nested/a").await.unwrap().0, b"one");
+}
+
+/// What a migration that died before committing leaves behind.
+#[tokio::test]
+async fn a_database_with_nothing_committed_counts_for_neither_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = files(dir.path());
+    store.put_cas("a", b"one".to_vec(), None).await.unwrap();
+    drop(redb::Database::create(dir.path().join("s3db.redb")).unwrap());
+
+    assert_eq!(store.get("a").await.unwrap().0, b"one");
+    assert_eq!(store.list_prefix("").await.unwrap(), [("a".to_string(), 3)]);
+    redb(dir.path()).get("a").await.unwrap_err();
+}
+
+#[tokio::test]
+async fn files_refuses_a_redb_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = files(dir.path());
+    assert!(store.list_prefix("").await.unwrap().is_empty());
+
+    let database = redb(dir.path());
+    database.put_cas("a", b"one".to_vec(), None).await.unwrap();
+    // Open by its owner, then closed, and by a `files` backend built before
+    // the database existed, like a process still running during a migration.
+    store.list_prefix("").await.unwrap_err();
+    drop(database);
+    store.get("a").await.unwrap_err();
+    store.put_cas("b", b"two".to_vec(), None).await.unwrap_err();
+    store.delete("a").await.unwrap_err();
+    store.list_page("", None, 10).await.unwrap_err();
+
+    assert_eq!(redb(dir.path()).get("a").await.unwrap().0, b"one");
+}
+
+#[tokio::test]
+async fn the_database_name_is_not_an_object_of_the_files_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = files(dir.path());
+    std::fs::write(dir.path().join("s3db.redb"), b"").unwrap();
+
+    assert!(store.list_prefix("").await.unwrap().is_empty());
+    assert_eq!(store.get("s3db.redb").await.unwrap(), (Vec::new(), None));
+    store.put_cas("s3db.redb", b"x".to_vec(), None).await.unwrap_err();
+    store.delete("s3db.redb").await.unwrap();
+    assert!(dir.path().join("s3db.redb").exists());
+}
+
+/// Releases up to 0.6.3 accepted the name, and such an object has a counter.
+#[tokio::test]
+async fn an_object_stored_under_the_database_name_stays_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("s3db.redb"), b"mine").unwrap();
+    std::fs::write(dir.path().join("s3db.redb.s3dbrev"), b"1").unwrap();
+    let store = files(dir.path());
+
+    assert_eq!(store.get("s3db.redb").await.unwrap().0, b"mine");
+    assert_eq!(store.list_prefix("").await.unwrap(), [("s3db.redb".to_string(), 4)]);
+}

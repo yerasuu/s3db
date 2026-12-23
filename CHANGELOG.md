@@ -53,6 +53,11 @@ Changes since v0.6.3.
 
 - `migrate::baseline` refuses while a migration is unfinished, instead of
   discarding its cursor. `migrate::abandon_migration` gives one up.
+- Each `local` engine refuses a directory holding the other's data: `redb` one
+  with `files` objects and nothing of its own, `files` one with a used
+  `s3db.redb`. After `s3db-local-migrate`, set `engine = "redb"`; to roll back,
+  move `s3db.redb` out of the directory first. The `files` engine no longer
+  lists `s3db.redb` as an object, nor creates a key by that name.
 - `TxnOp` and `UpdateOp` have a private field: build them with
   `TxnOp::create`, `UpdateOp::create` or `UpdateOp::update`, which also take a
   `serde_json::Value`.

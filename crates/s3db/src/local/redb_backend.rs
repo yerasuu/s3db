@@ -38,9 +38,9 @@
 //! arbitrary `[start, end)` bound — the primitive
 //! [`crate::index::SecondaryIndex::resolve_range`] uses.
 
-use super::next_version;
+use super::{DB_FILENAME, files, next_version};
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
-use crate::backend::{Backend, Cas, DeleteOutcome};
+use crate::backend::{Backend, Cas, DeleteOutcome, permanent};
 use crate::config::LocalParams;
 use crate::range::RangeBackend;
 use anyhow::{Context, Result, bail};
@@ -53,7 +53,22 @@ use tokio::sync::OnceCell;
 
 const TABLE: TableDefinition<&str, (u64, &[u8])> = TableDefinition::new("s3db");
 const FLOOR_TABLE: TableDefinition<(), u64> = TableDefinition::new("s3db_etag_floor");
-const DB_FILENAME: &str = "s3db.redb";
+
+/// Whether opening a database that holds nothing yet may ignore what the
+/// `files` engine left in the directory: only the migration off it may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilesData {
+    Refuse,
+    Migrating,
+}
+
+fn refusal(root: &std::path::Path) -> anyhow::Error {
+    permanent(anyhow::anyhow!(
+        "{} holds `files` engine data and no `redb` data: opening it with engine = \"redb\" would show an empty \
+         bucket. Migrate it with s3db-local-migrate, or set engine = \"files\"",
+        root.display()
+    ))
+}
 
 /// The version the next write of `key` gets.
 fn version_after(table: &Table<&str, (u64, &[u8])>, floor: &Table<(), u64>, key: &str) -> Result<u64> {
@@ -126,6 +141,16 @@ fn restrict_to_owner(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether anything was ever committed to `db`'s object table.
+pub(super) fn has_table(db: &impl ReadableDatabase) -> Result<bool> {
+    let read_txn = db.begin_read().context("beginning redb read transaction")?;
+    match read_txn.open_table(TABLE) {
+        Ok(_) => Ok(true),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(e) => Err(e).context("opening redb table"),
+    }
+}
+
 #[derive(Debug)]
 pub struct RedbBackend {
     /// Directory holding `s3db.redb` — kept rather than the open `Database`
@@ -146,12 +171,23 @@ impl RedbBackend {
     }
 
     async fn database(&self) -> Result<&Arc<Database>> {
+        self.open(FilesData::Refuse).await
+    }
+
+    async fn open(&self, files_data: FilesData) -> Result<&Arc<Database>> {
         self.db
             .get_or_try_init(|| async {
                 let root = self.root.clone();
                 tokio::task::spawn_blocking(move || {
                     create_dir_private(&root).with_context(|| format!("creating {}", root.display()))?;
                     let path = root.join(DB_FILENAME);
+                    let refuses = files_data == FilesData::Refuse;
+                    // Before creating anything: the new file would make the
+                    // `files` engine's side look migrated.
+                    let missing = std::fs::metadata(&path).map_or(true, |found| found.len() == 0);
+                    if refuses && missing && files::holds_data(&root)? {
+                        return Err(refusal(&root));
+                    }
                     // `Database::create` opens the file if it's already a
                     // valid redb database, and initializes a fresh one if
                     // it's missing or empty -- there's no separate
@@ -159,6 +195,11 @@ impl RedbBackend {
                     let db = Database::create(&path).with_context(|| format!("opening {}", path.display()))?;
                     restrict_to_owner(&path)
                         .with_context(|| format!("restricting permissions on {}", path.display()))?;
+                    // A file left by a migration that never committed, or by
+                    // a version that did create it over `files` data.
+                    if refuses && !missing && !has_table(&db)? && files::holds_data(&root)? {
+                        return Err(refusal(&root));
+                    }
                     Ok(Arc::new(db))
                 })
                 .await
@@ -201,7 +242,7 @@ impl RedbBackend {
         entries: Vec<(String, Vec<u8>, Option<String>)>,
         etag_floor: u64,
     ) -> Result<usize> {
-        let db = self.database().await?.clone();
+        let db = self.open(FilesData::Migrating).await?.clone();
         tokio::task::spawn_blocking(move || -> Result<usize> {
             let write_txn = db.begin_write().context("beginning redb write transaction")?;
             let mut inserted = 0;

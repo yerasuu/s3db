@@ -45,10 +45,11 @@
 //! a key stays readable and conditionally writable: see [`refuse_reserved`]
 //! and [`refuse_alias`].
 
-use super::next_version;
+use super::{DB_FILENAME, next_version, redb_backend};
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, permanent};
 use crate::config::LocalParams;
 use anyhow::{Context, Result, bail};
+use redb::{DatabaseError, ReadOnlyDatabase};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use tokio::fs::{self, File, OpenOptions};
@@ -68,6 +69,78 @@ const FLOOR_KEY: &str = ".s3db-etag-floor";
 /// hide behind).
 const DELETE_CONCURRENCY: usize = 8;
 
+/// The first bytes of every `redb` database file.
+const REDB_MAGIC: &[u8] = b"redb\x1a\x0a\xa9\x0d\x0a";
+
+/// Whether `root` has an object this engine wrote, told by its version
+/// counter. The floor's counter alone doesn't count: nothing is left to show.
+pub(super) fn holds_data(root: &Path) -> Result<bool> {
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            // `lost+found` on a bucket that is a mount point, say.
+            Err(e) if dir != root && e.kind() == std::io::ErrorKind::PermissionDenied => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
+        };
+        for entry in entries {
+            let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
+            let file_type = entry
+                .file_type()
+                .with_context(|| format!("checking type of {}", entry.path().display()))?;
+            if file_type.is_dir() {
+                dirs.push(entry.path());
+                continue;
+            }
+            let path = entry.path();
+            let counted = path.to_str().and_then(|path| path.strip_suffix(REV_SUFFIX));
+            if counted.is_some_and(|object| Path::new(object).is_file()) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Refuses `root` if the `redb` engine has stored anything there: its objects
+/// are not visible here, and what is would be what a migration left behind.
+fn refuse_redb_data(root: &Path) -> Result<()> {
+    let path = root.join(DB_FILENAME);
+    // With a counter it is an object an older version stored under that name.
+    if root.join(format!("{DB_FILENAME}{REV_SUFFIX}")).exists() || !is_redb_file(&path)? {
+        return Ok(());
+    }
+    let why = match ReadOnlyDatabase::open(&path) {
+        Ok(db) => {
+            if !redb_backend::has_table(&db)? {
+                return Ok(());
+            }
+            "holds data".to_string()
+        }
+        Err(DatabaseError::DatabaseAlreadyOpen) => "is open by the `redb` engine".to_string(),
+        Err(e) => format!("can't be checked ({e})"),
+    };
+    Err(invalid_key(format!(
+        "{} {why}: engine = \"files\" would miss what is in it. Set engine = \"redb\", or move the file out of \
+         the directory to go back to the files as they were before migrating",
+        path.display()
+    )))
+}
+
+fn is_redb_file(path: &Path) -> Result<bool> {
+    use std::io::Read;
+    // Anything but a file (a directory holding keys, say) is no database.
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let mut magic = Vec::with_capacity(REDB_MAGIC.len());
+    std::fs::File::open(path)
+        .and_then(|file| file.take(REDB_MAGIC.len() as u64).read_to_end(&mut magic))
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok(magic == REDB_MAGIC)
+}
+
 #[derive(Debug)]
 pub struct FilesBackend {
     root: PathBuf,
@@ -85,6 +158,15 @@ impl FilesBackend {
         FilesBackend {
             root: PathBuf::from(&cfg.bucket),
         }
+    }
+
+    /// Run by every operation, not once: a migration can happen under a
+    /// running process, whose writes would then go to the stale tree.
+    async fn check_directory(&self) -> Result<()> {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || refuse_redb_data(&root))
+            .await
+            .context("directory check task panicked")?
     }
 
     fn data_path(&self, key: &str) -> PathBuf {
@@ -106,6 +188,7 @@ impl FilesBackend {
     /// The first `cap` objects under `prefix` that sort after `after`.
     async fn scan(&self, prefix: &str, after: Option<&str>, cap: usize) -> Result<Vec<(String, u64)>> {
         validate_key(prefix)?;
+        self.check_directory().await?;
         // A prefix is a plain string on every other engine, so `work/1` also
         // selects `work/10/...`: only what precedes its last `/` is a
         // directory, the rest is a filter over what is in there.
@@ -135,7 +218,8 @@ impl FilesBackend {
             // The one name whose counter isn't an object's.
             return Ok(true);
         }
-        let reserved = path.file_name().and_then(|name| name.to_str()).is_some_and(is_reserved);
+        let reserved =
+            path == Path::new(DB_FILENAME) || path.file_name().and_then(|name| name.to_str()).is_some_and(is_reserved);
         Ok(reserved && !exists(&self.rev_path(key)).await?)
     }
 
@@ -291,7 +375,7 @@ fn is_reserved(name: &str) -> bool {
 /// Refuses a key whose object would overwrite this engine's own files or be
 /// mistaken for one. Only for creating it: see the module doc.
 fn refuse_reserved(key: &str) -> Result<()> {
-    if key.is_empty() || key == FLOOR_KEY || key.split('/').any(is_reserved) {
+    if key.is_empty() || key == FLOOR_KEY || key == DB_FILENAME || key.split('/').any(is_reserved) {
         return Err(invalid_key(format!(
             "invalid key {key:?}: the `files` engine uses this name for its own files"
         )));
@@ -498,6 +582,7 @@ impl Backend for FilesBackend {
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
         validate_key(key)?;
+        self.check_directory().await?;
         let Some(lock_file) = self.lock_existing(key, false).await? else {
             return Ok((Vec::new(), None));
         };
@@ -518,6 +603,7 @@ impl Backend for FilesBackend {
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
         validate_key(key)?;
+        self.check_directory().await?;
         let Some(lock_file) = self.lock_existing(key, false).await? else {
             bail!("{key} doesn't exist in local storage");
         };
@@ -547,6 +633,7 @@ impl Backend for FilesBackend {
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         validate_key(key)?;
+        self.check_directory().await?;
         if expected_etag.is_none() {
             refuse_alias(key)?;
             refuse_reserved(key)?;
@@ -575,6 +662,7 @@ impl Backend for FilesBackend {
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         validate_key(key)?;
+        self.check_directory().await?;
         refuse_alias(key)?;
         let lock_file = match self.lock_existing(key, true).await {
             Ok(Some(f)) => f,
@@ -619,6 +707,7 @@ impl Backend for FilesBackend {
     /// key [`Self::get`] already reports as missing.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         validate_key(key)?;
+        self.check_directory().await?;
         let Some(lock_file) = self.lock_existing(key, true).await? else {
             return Ok(Cas::Conflict);
         };
@@ -665,6 +754,7 @@ impl Backend for FilesBackend {
     #[cfg(feature = "streaming")]
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
         validate_key(key)?;
+        self.check_directory().await?;
         refuse_alias(key)?;
         refuse_reserved(key)?;
         let lock_file = lock_key(&self.lock_path(key), true).await?;
@@ -679,6 +769,7 @@ impl Backend for FilesBackend {
     #[cfg(feature = "streaming")]
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
         validate_key(key)?;
+        self.check_directory().await?;
         let Some(lock_file) = self.lock_existing(key, false).await? else {
             bail!("{key} doesn't exist in local storage");
         };
@@ -698,6 +789,7 @@ impl Backend for FilesBackend {
     async fn get_stream_to(&self, key: &str, dest: &mut (dyn tokio::io::AsyncWrite + Send + Unpin)) -> Result<()> {
         use tokio::io::AsyncWriteExt;
         validate_key(key)?;
+        self.check_directory().await?;
         let Some(lock_file) = self.lock_existing(key, false).await? else {
             bail!("{key} doesn't exist in local storage");
         };
@@ -811,7 +903,7 @@ fn walk_dir<'a>(
             }
             // An object an older version stored under a reserved name has a
             // counter, unlike a sidecar or a crashed write's temp file.
-            let reserved = entry.file_name().to_str().is_some_and(is_reserved);
+            let reserved = key == DB_FILENAME || entry.file_name().to_str().is_some_and(is_reserved);
             if reserved && !counters.contains(&key) {
                 continue;
             }

@@ -53,7 +53,7 @@ the default encryption.
 
 `s3` and `r2` check once per backend, on the first `Backend::delete_cas`, that the endpoint honours `If-Match` on `DELETE`. They write, and then remove, one small object under `.conf/s3-delete-probe/`, so the credentials need access to that prefix. Where the endpoint doesn't, `delete_cas` returns an error instead of deleting unconditionally, and so does what depends on it: `Collection::delete`, `Blob::delete`, `ShardedIndex::complete_rebalance`, `expire_due` and transaction rollback. Cloudflare doesn't list that condition as supported on R2, so expect it there.
 
-With `engine = "redb"` one backend instance owns the database file: it takes the lock on its first operation and keeps it until dropped. Any other opener fails while it does, whether a second process, `s3db-inspect` against a live directory or a second backend built in the same process. Share one `Arc<dyn Backend>` instead.
+Each engine refuses a directory holding the other's data, so switching needs `s3db-local-migrate`. With `engine = "redb"` one backend instance owns the database file: it takes the lock on its first operation and keeps it until dropped. Any other opener fails while it does, whether a second process, `s3db-inspect` against a live directory or a second backend built in the same process. Share one `Arc<dyn Backend>` instead.
 
 The tuning types (`ResilienceConfig`, `CacheConfig`, `GcConfig`, `ExpiryConfig`, `LsmMaintenanceConfig`,
 `MemoryBudget`, `EncryptionMode`) are all `Deserialize`, so one file can carry them. `BackendConfig` only reads the
