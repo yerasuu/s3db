@@ -137,7 +137,9 @@ Changes since v0.6.3.
   longer drops what was flushed since. After restoring or deleting a table on
   purpose, move its log away too, even an empty one. Read-only tables and
   `lsm::compact` can't tell.
-- `lsm::Manifest` has a new public field, `generation`.
+- `lsm::Manifest` has a new public field, `generation`, of the new type
+  `lsm::Generation`: the flush count, a random id per flush and the lease
+  generation of the writer.
 - LSM tables refuse a `put` or `put_typed` whose key is longer than 4 KiB
   (`SecondaryLsmIndex::put`: both keys together). Longer keys already stored can
   still be read, scanned and deleted, but not overwritten.
