@@ -58,7 +58,7 @@ const REV_SUFFIX: &str = ".s3dbrev";
 const LOCK_SUFFIX: &str = ".s3dblock";
 /// Prefix of the file a write fills before renaming it into place. A crash in
 /// between leaves it behind.
-const TMP_PREFIX: &str = ".s3db-tmp-";
+pub(super) const TMP_PREFIX: &str = ".s3db-tmp-";
 /// Names the floor's counter and lock files (`.s3db-etag-floor.s3dbrev`,
 /// `.s3db-etag-floor.s3dblock`) at the bucket root. Built from the sidecar
 /// suffixes so that listings, an older version's included, already skip them.

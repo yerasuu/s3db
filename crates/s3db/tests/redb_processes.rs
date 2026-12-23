@@ -219,6 +219,38 @@ async fn a_bucket_in_a_directory_that_is_not_writable_still_opens() {
     assert_eq!(count, "2");
 }
 
+/// The file that tells how locks behave must not pass for an object if a
+/// crash leaves it behind: `files` still reads a directory whose migration
+/// died before committing.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn opening_creates_no_file_that_could_pass_for_an_object() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let watcher = std::thread::spawn({
+        let (root, done) = (dir.path().to_path_buf(), done.clone());
+        move || {
+            let mut seen = std::collections::BTreeSet::new();
+            while !done.load(Ordering::Relaxed) {
+                let names = std::fs::read_dir(&root).unwrap();
+                seen.extend(names.map(|entry| entry.unwrap().file_name().into_string().unwrap()));
+            }
+            seen
+        }
+    });
+    for _ in 0..100 {
+        increment(&bucket(dir.path())).await;
+    }
+    done.store(true, Ordering::Relaxed);
+    let seen = watcher.join().unwrap();
+    let strays: Vec<_> = seen
+        .iter()
+        .filter(|name| *name != "s3db.redb" && !name.starts_with(".s3db-tmp-"))
+        .collect();
+    assert!(strays.is_empty(), "{strays:?}");
+}
+
 /// redb 4.2 and earlier, in s3db up to 0.5.0, lock the file with an exclusive
 /// `flock` and nothing else, which redb 5's shared mode doesn't look at.
 #[cfg(target_os = "linux")]

@@ -10,6 +10,7 @@
 //! the file open. Shared ones coexist; one of ours and an old exclusive one
 //! don't, whichever comes first.
 
+use super::files::TMP_PREFIX;
 use anyhow::{Context, Result, bail};
 use redb::backends::FileBackend;
 use redb::{ConcurrencyMode, Database, DatabaseError, StorageBackend, StorageError};
@@ -125,7 +126,7 @@ impl SharedFlock {
             return Ok(Guard::NotNeeded);
         }
         let dir = path.parent().context("a database file has a parent directory")?;
-        let scratch = match NamedTempFile::new_in(dir) {
+        let scratch = match tempfile::Builder::new().prefix(TMP_PREFIX).tempfile_in(dir) {
             Ok(scratch) => scratch,
             Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
                 tracing::warn!(target: "s3db::local::redb", dir = %dir.display(), "can't create files in the bucket directory, so no other process can share it");
