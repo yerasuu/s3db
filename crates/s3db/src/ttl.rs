@@ -44,7 +44,7 @@ use crate::cipher::Cipher;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, SoftPurge, UPDATE_BASE_BACKOFF};
 use crate::naming::validate_path;
 use crate::ordinal;
-use crate::payload::{get_json, get_json_uncached, put_json};
+use crate::payload::{get_json, get_json_uncached, open_json, put_json};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -147,9 +147,14 @@ fn due_key(collection: &Collection, name: &str, expires_at_ms: u64) -> Result<St
     ))
 }
 
-fn expiry_at_key(collection: &Collection, name: &str) -> Result<String> {
+/// Where [`expiry_at_key`] puts every entry's deadline.
+pub(crate) fn expiry_at_prefix(collection: &Collection) -> String {
+    format!("{}/.expiry-at/", collection.prefix)
+}
+
+pub(crate) fn expiry_at_key(collection: &Collection, name: &str) -> Result<String> {
     validate_path(name, "entity name")?;
-    Ok(format!("{}/.expiry-at/{name}.json", collection.prefix))
+    Ok(format!("{}{name}.json", expiry_at_prefix(collection)))
 }
 
 /// Schedules `name` for removal at or after `expires_at_ms`.
@@ -333,6 +338,56 @@ pub async fn expiry_of(
 ) -> Result<Option<u64>> {
     let (value, etag) = get_json::<ExpiryAt>(backend, &expiry_at_key(collection, name)?, cipher).await?;
     Ok(etag.is_some().then_some(value.expires_at_ms))
+}
+
+/// The deadline a backup keeps for `name`. Not what [`expiry_of`] says while a
+/// sweep is deleting the entry: a claim doesn't record the deadline it replaced,
+/// only that it had passed. One on an earlier entry of that name is none at all.
+pub(crate) async fn expiry_to_back_up(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    name: &str,
+) -> Result<Option<ExpiryAt>> {
+    let (marker, etag) = get_json_uncached::<ReverseMarker>(backend, &expiry_at_key(collection, name)?, cipher).await?;
+    if etag.is_none() {
+        return Ok(None);
+    }
+    if !is_claimed(backend, collection, name, &marker).await? {
+        return Ok(Some(ExpiryAt {
+            expires_at_ms: marker.expires_at_ms,
+        }));
+    }
+    let entry_etag = backend.get_uncached(&collection.key(name)?).await?.1;
+    let due = entry_etag.is_some() && marker.claim.is_none_or(|claim| claim.entry_etag == entry_etag);
+    Ok(due.then(|| ExpiryAt {
+        expires_at_ms: now_ms(),
+    }))
+}
+
+/// Gives `name` the deadline it has in a backup, or none, whatever it has now.
+pub(crate) async fn restore_expiry(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    name: &str,
+    backed_up: Option<u64>,
+) -> Result<()> {
+    let key = expiry_at_key(collection, name)?;
+    let (sealed, etag) = backend.get_uncached(&key).await?;
+    // Failing over one that can't be read would leave the restore unfinished for
+    // good, and it is being replaced anyway. A `Conflict` is another one's, read
+    // again below.
+    if let Some(etag) = etag
+        && let Err(e) = open_json::<ReverseMarker>(&key, (sealed, None), cipher)
+    {
+        tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "replacing a deadline that can't be read with the backup's");
+        backend.delete_cas(&key, &etag).await?;
+    }
+    match backed_up {
+        Some(expires_at_ms) => set_expiry(backend, cipher, collection, name, expires_at_ms).await,
+        None => clear_expiry(backend, cipher, collection, name).await,
+    }
 }
 
 /// Cancels `name`'s expiry, if it has one. Idempotent.

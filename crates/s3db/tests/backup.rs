@@ -3,6 +3,7 @@
 
 use anyhow::{Result, bail};
 use s3db::backup::{abandon_restore, backup_blobs, backup_collection, restore_blobs, restore_collection};
+use s3db::ttl::{expiry_of, set_expiry};
 use s3db::{
     Backend, BackupConsistency, Blob, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, LocalBackend,
     LocalEngine, LocalParams, RestorePhase, get_json, list_all_keys, put_json,
@@ -365,6 +366,14 @@ async fn an_interrupted_restore_run_again_brings_everything_back() {
     let dir = tempfile::tempdir().unwrap();
     let live = with_history(&dir.path().join("live")).await;
     let expected = history(&live).await;
+    for name in ["gone", "kept"] {
+        set_expiry(&live, &cipher(), &USERS, name, u64::MAX - 1).await.unwrap();
+    }
+    let times = async |backend: &dyn Backend, name: &str| {
+        let created_at = USERS.created_at(backend, &cipher(), name).await.unwrap();
+        let expires_at = expiry_of(backend, &cipher(), &USERS, name).await.unwrap();
+        (created_at.unwrap(), expires_at.unwrap())
+    };
     let backup = local(&dir.path().join("backup"));
     back_up(&live, &backup, &USERS).await.unwrap();
 
@@ -382,6 +391,10 @@ async fn an_interrupted_restore_run_again_brings_everything_back() {
             restore().await.unwrap();
         }
         assert_eq!(history(&fresh).await, expected, "after {writes} writes");
+        for name in ["gone", "kept"] {
+            let expected = times(&live, name).await;
+            assert_eq!(times(&fresh, name).await, expected, "{name} after {writes} writes");
+        }
         assert_eq!(entries(&fresh, &USERS).await, named(&[("kept", 3)]));
         assert_eq!(USERS.list_tombstones(&fresh, &cipher).await.unwrap().len(), 1);
         if finished {

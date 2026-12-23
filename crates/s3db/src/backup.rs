@@ -18,10 +18,10 @@
 //! caveat rather than assuming more precision than the mechanism gives.
 //!
 //! **Not everything around an entity.** Archived versions (`.history/`) come
-//! along, so a deleted entry can still be brought back after a restore. Creation
-//! times (`.created/`) and expiry deadlines stay behind. So do archived versions
-//! in a backup taken by 0.6.3 or earlier, whose tombstones only lead somewhere
-//! if the destination has the archives itself.
+//! along, so a deleted entry can still be brought back after a restore, and so do
+//! creation times (`.created/`) and expiry deadlines. None of the three is in a
+//! backup taken by 0.6.3 or earlier, whose tombstones only lead somewhere if the
+//! destination has the archives itself.
 //!
 //! **One backup id, one backup.** A finished backup is never written to again;
 //! only one that was interrupted before its manifest can be run again under
@@ -38,11 +38,13 @@ use crate::backend::{Backend, Cas};
 use crate::blob::Blob;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::collection::{Archived, Collection, Tombstone};
+use crate::collection::{Archived, Collection, CreatedAt, Tombstone};
 use crate::index::Segment;
 use crate::naming::{validate_path, validate_segment};
 use crate::payload::{delete_confirmed, get_json, get_json_uncached, list_all_keys, open_json, put_json};
+use crate::ttl::{self, ExpiryAt};
 use anyhow::{Context, Result, anyhow, bail};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -98,6 +100,16 @@ pub struct BackupManifest {
     /// time each was archived where that is known.
     #[serde(default)]
     pub history_objects: usize,
+    /// Whether creation times and expiry deadlines were looked for, so that an
+    /// entry without one here had none. `false` as for [`Self::includes_history`].
+    #[serde(default)]
+    pub includes_times: bool,
+    /// Names with a creation time, those of deleted entries included.
+    #[serde(default)]
+    pub creation_times: usize,
+    /// Names with an expiry deadline, likewise.
+    #[serde(default)]
+    pub expiry_deadlines: usize,
 }
 
 /// Where a backup's objects go. `backup_id` is interpolated straight into an
@@ -192,8 +204,29 @@ async fn copy_object(
     Ok(true)
 }
 
-/// Backs up every live entity, every archived version (and, by default, every
-/// tombstone) in `collection` from `(src_backend, src_cipher)` to `(dest_backend,
+/// Writes `value` to the backup at `key`.
+async fn write_record<T: Serialize>((backend, cipher): (&dyn Backend, &Cipher), key: &str, value: &T) -> Result<()> {
+    let plain = rmp_serde::to_vec_named(value).with_context(|| format!("serializing {key}"))?;
+    let sealed = cipher.seal(key, &plain, CompressionStrategy::None)?;
+    write_over(backend, key, &sealed, None).await
+}
+
+/// The name `key` belongs to among the records under `prefix`, `None` if this
+/// crate didn't write it.
+fn recorded_name<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
+    let name = key.strip_prefix(prefix)?.strip_suffix(".json")?;
+    validate_path(name, "entity name").is_ok().then_some(name)
+}
+
+/// Every name with a record under `prefix`.
+async fn recorded_names(backend: &dyn Backend, prefix: &str) -> Result<Vec<String>> {
+    let keys = list_all_keys(backend, prefix).await?;
+    let names = keys.iter().filter_map(|key| recorded_name(key, prefix));
+    Ok(names.map(str::to_string).collect())
+}
+
+/// Backs up every live entity, every archived version, creation time and expiry
+/// deadline (and, by default, every tombstone) in `collection` from `(src_backend, src_cipher)` to `(dest_backend,
 /// dest_cipher)` -- the two can be the same backend/cipher (a backup
 /// alongside the live data) or genuinely different ones (a separate bucket,
 /// a different encryption key); either way each entity is decrypted under
@@ -208,8 +241,10 @@ async fn copy_object(
 /// not deleted here because nothing proves that nobody else needs them. Both
 /// need another id.
 ///
-/// Also when an entity or an archived version can't be opened. A damaged version
-/// nobody needs goes with [`Collection::forget_history_version`].
+/// Also when an entity, an archived version, a creation time or a deadline can't
+/// be opened. A damaged version nobody needs goes with
+/// [`Collection::forget_history_version`]; a damaged time, by deleting the object
+/// the error names.
 pub async fn backup_collection(
     src_backend: &dyn Backend,
     src_cipher: &Cipher,
@@ -245,9 +280,7 @@ pub async fn backup_collection(
     if include_tombstones {
         for (name, tombstone) in collection.list_tombstones(src_backend, src_cipher).await? {
             let dest_key = format!("{prefix}/.deleted/{name}.json");
-            let plain = rmp_serde::to_vec_named(&tombstone).with_context(|| format!("serializing {dest_key}"))?;
-            let sealed = dest_cipher.seal(&dest_key, &plain, CompressionStrategy::None)?;
-            write_over(dest_backend, &dest_key, &sealed, None).await?;
+            write_record(dest, &dest_key, &tombstone).await?;
             written.insert(dest_key);
             tombstone_count += 1;
         }
@@ -264,6 +297,26 @@ pub async fn backup_collection(
         if copy_object(src, &key, dest, &dest_key).await? {
             written.insert(dest_key);
             history_objects += 1;
+        }
+    }
+
+    let view = Collection::new_owned(prefix.clone());
+    let mut creation_times = 0;
+    for name in recorded_names(src_backend, &collection.created_prefix()).await? {
+        if let Some(creation) = collection.creation(src_backend, src_cipher, &name).await? {
+            let dest_key = view.created_at_key(&name)?;
+            write_record(dest, &dest_key, &creation).await?;
+            written.insert(dest_key);
+            creation_times += 1;
+        }
+    }
+    let mut expiry_deadlines = 0;
+    for name in recorded_names(src_backend, &ttl::expiry_at_prefix(collection)).await? {
+        if let Some(expiry) = ttl::expiry_to_back_up(src_backend, src_cipher, collection, &name).await? {
+            let dest_key = ttl::expiry_at_key(&view, &name)?;
+            write_record(dest, &dest_key, &expiry).await?;
+            written.insert(dest_key);
+            expiry_deadlines += 1;
         }
     }
 
@@ -290,6 +343,9 @@ pub async fn backup_collection(
         tombstone_conflicts: 0,
         includes_history: true,
         history_objects,
+        includes_times: true,
+        creation_times,
+        expiry_deadlines,
     };
     if put_json(dest_backend, &manifest_key(&prefix), &manifest, None, dest_cipher).await? == Cas::Conflict {
         return Err(already_used(backup_id, &collection.prefix));
@@ -307,6 +363,9 @@ pub enum RestorePhase {
     Entities,
     Tombstones,
     History,
+    /// Creation times and deadlines of names without an entry in the backup. The
+    /// others go with their entry, in [`Self::Entities`].
+    Times,
 }
 
 /// [`restore_collection`]'s own resume cursor, mirroring
@@ -326,8 +385,7 @@ pub struct RestoreProgress {
     /// Last entity name restored, for [`RestorePhase::Entities`]. A resume
     /// continues strictly after this one via [`Collection::list_names_page`].
     pub last_name: Option<String>,
-    /// Last *key* restored, for [`RestorePhase::Tombstones`] and
-    /// [`RestorePhase::History`] -- a raw backend key, not a bare name, since
+    /// Last *key* restored, for every other phase -- a raw backend key, not a bare name, since
     /// those phases resume via [`Backend::list_page`] directly rather than a
     /// `Collection` view.
     pub last_key: Option<String>,
@@ -336,6 +394,11 @@ pub struct RestoreProgress {
     /// Counts what [`BackupManifest::history_objects`] does.
     #[serde(default)]
     pub history_restored: u64,
+    /// Creation times and deadlines gone through, those restored with their entry
+    /// included. `None` if the version that began this restore doesn't restore
+    /// them.
+    #[serde(default)]
+    pub times_restored: Option<u64>,
 }
 
 fn restore_progress_key(collection: &Collection) -> String {
@@ -375,6 +438,7 @@ struct RestoreCtx<'a> {
     /// The backup's own objects, seen as a collection.
     backup_view: &'a Collection,
     includes_history: bool,
+    includes_times: bool,
     /// When the backup was started.
     started_at_ms: u64,
 }
@@ -391,15 +455,20 @@ async fn restore_one_entity(ctx: &RestoreCtx<'_>, name: &str) -> Result<()> {
     let plain = read_object(ctx, &ctx.backup_view.key(name)?).await?;
     let dest_key = ctx.collection.key(name)?;
     let resealed = ctx.dest_cipher.seal(&dest_key, &plain, CompressionStrategy::None)?;
-    let (_, current_etag) = ctx.dest_backend.get_uncached(&dest_key).await?;
-    if current_etag.is_none() {
-        // As in `Collection::restore`: a snapshot opened while the entry was gone
-        // must not see it. Before the entry is written, because a restore cut off
-        // in between finds it there next time and can't tell that it came back.
-        ctx.collection
-            .record_created_at(ctx.dest_backend, ctx.dest_cipher, name, now_ms())
-            .await;
+    let mut creation = None;
+    if ctx.includes_times {
+        let (backend, cipher) = (ctx.backup_backend, ctx.backup_cipher);
+        creation = ctx.backup_view.creation(backend, cipher, name).await?;
+        let expiry = ttl::expiry_of(backend, cipher, ctx.backup_view, name).await?;
+        // Before the entry is written: a sweep going by the deadline of the one
+        // there now would delete what the backup brings back.
+        ttl::restore_expiry(ctx.dest_backend, ctx.dest_cipher, ctx.collection, name, expiry).await?;
     }
+    let (_, current_etag) = ctx.dest_backend.get_uncached(&dest_key).await?;
+    let came_back_at = current_etag.is_none().then(now_ms);
+    ctx.collection
+        .restore_creation(ctx.dest_backend, ctx.dest_cipher, name, creation, came_back_at)
+        .await?;
     // Read before the entry is written: only by this etag is it known not to be
     // the tombstone of a delete made after that.
     let tombstone_key = ctx.collection.tombstone_key(name)?;
@@ -480,7 +549,52 @@ async fn restore_version(ctx: &RestoreCtx<'_>, name: &str, version: &str) -> Res
     Ok(Some(stored))
 }
 
-/// Restores the tombstone or the archived version at `key`, one of the backup's.
+/// Whether nothing is stored at `key` in the destination.
+async fn is_free(ctx: &RestoreCtx<'_>, key: &str) -> Result<bool> {
+    Ok(ctx.dest_backend.get_uncached(key).await?.1.is_none())
+}
+
+fn vanished(ctx: &RestoreCtx<'_>, key: &str) -> String {
+    format!("{key}: vanished from backup {}", ctx.backup_id)
+}
+
+/// Brings back the creation time at `key` if `name` has no entry. If it has one,
+/// either that came from the backup, and its time with it, or it isn't the
+/// backup's to date.
+async fn restore_creation_of_absent(ctx: &RestoreCtx<'_>, key: &str, name: &str) -> Result<()> {
+    if !is_free(ctx, &ctx.collection.key(name)?).await? {
+        return Ok(());
+    }
+    let creation = ctx
+        .backup_view
+        .creation(ctx.backup_backend, ctx.backup_cipher, name)
+        .await?
+        .with_context(|| vanished(ctx, key))?;
+    // A `Conflict` is a time the destination has already.
+    let dest_key = ctx.collection.created_at_key(name)?;
+    put_json(ctx.dest_backend, &dest_key, &creation, None, ctx.dest_cipher).await?;
+    Ok(())
+}
+
+/// [`restore_creation_of_absent`] for the deadline at `key`. It is kept for when
+/// the deleted entry is restored. One that has passed is not: no sweep needs it,
+/// and until the next one it would delete whatever is created under that name.
+async fn restore_expiry_of_absent(ctx: &RestoreCtx<'_>, key: &str, name: &str) -> Result<()> {
+    if !is_free(ctx, &ctx.collection.key(name)?).await?
+        || !is_free(ctx, &ttl::expiry_at_key(ctx.collection, name)?).await?
+    {
+        return Ok(());
+    }
+    let expires_at_ms = ttl::expiry_of(ctx.backup_backend, ctx.backup_cipher, ctx.backup_view, name)
+        .await?
+        .with_context(|| vanished(ctx, key))?;
+    if expires_at_ms > now_ms() {
+        ttl::set_expiry(ctx.dest_backend, ctx.dest_cipher, ctx.collection, name, expires_at_ms).await?;
+    }
+    Ok(())
+}
+
+/// Restores what is at `key`, one of the backup's objects other than an entity.
 async fn restore_one_key(ctx: &RestoreCtx<'_>, key: &str, progress: &mut RestoreProgress) -> Result<()> {
     let tombstones_prefix = tombstones_prefix(ctx.backup_view);
     if let Some(name) = key
@@ -494,12 +608,22 @@ async fn restore_one_key(ctx: &RestoreCtx<'_>, key: &str, progress: &mut Restore
         if !object.is_timestamp {
             restore_version(ctx, object.name, object.version)
                 .await?
-                .with_context(|| format!("{key}: vanished from backup {}", ctx.backup_id))?;
+                .with_context(|| vanished(ctx, key))?;
         }
         progress.history_restored = progress.history_restored.saturating_add(1);
+    } else if let Some(name) = recorded_name(key, &ctx.backup_view.created_prefix()) {
+        restore_creation_of_absent(ctx, key, name).await?;
+        count_time(progress);
+    } else if let Some(name) = recorded_name(key, &ttl::expiry_at_prefix(ctx.backup_view)) {
+        restore_expiry_of_absent(ctx, key, name).await?;
+        count_time(progress);
     }
     // Anything else is a foreign key -- left alone, not guessed at.
     Ok(())
+}
+
+fn count_time(progress: &mut RestoreProgress) {
+    progress.times_restored = Some(progress.times_restored.unwrap_or(0).saturating_add(1));
 }
 
 fn tombstones_prefix(backup_view: &Collection) -> String {
@@ -521,7 +645,7 @@ async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, key: &str, name: &str) -> R
     // relocate the restored object into a sibling namespace on `dest_backend`
     // instead of refusing it outright.
     validate_path(name, "entity name")?;
-    let mut tombstone = read_tombstone(ctx, key).await?;
+    let mut tombstone = read_record::<Tombstone>(ctx, key).await?;
     // Created again since the backup, or deleted while it was being taken. The
     // tombstone would call a live entry deleted, and keep naming an older
     // archived version as the way back to it.
@@ -556,19 +680,23 @@ async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, key: &str, name: &str) -> R
     bail!("{dest_tombstone_key}: too many CAS conflicts restoring it (giving up after 3 attempts)")
 }
 
-async fn read_tombstone(ctx: &RestoreCtx<'_>, key: &str) -> Result<Tombstone> {
-    let (tombstone, backup_etag) = get_json::<Tombstone>(ctx.backup_backend, key, ctx.backup_cipher).await?;
+/// [`read_object`] for one that isn't the caller's data.
+async fn read_record<T: DeserializeOwned + Default>(ctx: &RestoreCtx<'_>, key: &str) -> Result<T> {
+    let (record, backup_etag) = get_json::<T>(ctx.backup_backend, key, ctx.backup_cipher).await?;
     backup_etag.with_context(|| {
         format!(
             "{key}: listed as part of backup {} but vanished before it could be read",
             ctx.backup_id
         )
     })?;
-    Ok(tombstone)
+    Ok(record)
 }
 
 /// What [`check_count`] calls [`BackupManifest::history_objects`].
 const HISTORY_OBJECTS: &str = "history objects";
+
+/// What it calls [`expected_times`].
+const TIMES: &str = "creation times and expiry deadlines";
 
 fn check_count(backup_id: &str, what: &str, expected: u64, found: u64) -> Result<()> {
     if found != expected {
@@ -587,6 +715,10 @@ fn expected_entities(manifest: &BackupManifest) -> u64 {
 /// [`expected_entities`] for tombstones.
 fn expected_tombstones(manifest: &BackupManifest) -> u64 {
     manifest.tombstone_count.saturating_add(manifest.tombstone_conflicts) as u64
+}
+
+fn expected_times(manifest: &BackupManifest) -> u64 {
+    manifest.creation_times.saturating_add(manifest.expiry_deadlines) as u64
 }
 
 /// Opens everything the backup holds and counts it against its manifest, while
@@ -616,11 +748,24 @@ async fn check_backup(ctx: &RestoreCtx<'_>, manifest: &BackupManifest) -> Result
         let found = history.len() as u64;
         check_count(ctx.backup_id, HISTORY_OBJECTS, manifest.history_objects as u64, found)?;
     }
+    let (mut created, mut expiring) = (Vec::new(), Vec::new());
+    if manifest.includes_times {
+        created = recorded_names(ctx.backup_backend, &view.created_prefix()).await?;
+        expiring = recorded_names(ctx.backup_backend, &ttl::expiry_at_prefix(view)).await?;
+        let found = created.len().saturating_add(expiring.len()) as u64;
+        check_count(ctx.backup_id, TIMES, expected_times(manifest), found)?;
+    }
     for name in &names {
         read_object(ctx, &view.key(name)?).await?;
     }
+    for name in &created {
+        read_record::<CreatedAt>(ctx, &view.created_at_key(name)?).await?;
+    }
+    for name in &expiring {
+        read_record::<ExpiryAt>(ctx, &ttl::expiry_at_key(view, name)?).await?;
+    }
     for key in &tombstones {
-        read_tombstone(ctx, key).await?;
+        read_record::<Tombstone>(ctx, key).await?;
     }
     for key in &history {
         read_object(ctx, key).await?;
@@ -665,8 +810,8 @@ async fn restore_keys(
     }
 }
 
-/// Restores every entity, tombstone and archived version (whichever the backup
-/// has) from a prior [`backup_collection`] call back into `collection` at
+/// Restores every entity, tombstone, archived version, creation time and expiry
+/// deadline (whichever the backup has) from a prior [`backup_collection`] call back into `collection` at
 /// `(dest_backend, dest_cipher)`. Returns the original manifest, unchanged
 /// -- a caller restoring from this inherits the exact same
 /// `BackupConsistency::FuzzySnapshot` caveat the backup itself was taken
@@ -691,6 +836,17 @@ async fn restore_keys(
 /// `<etag>.2`, or the next free number. An entry deleted after the backup comes
 /// back and the tombstone of that delete goes; the value it deleted is still an
 /// archived version.
+///
+/// A restored entry has the deadline it had in the backup, or none if it had
+/// none there, whatever it has now. One that has passed meanwhile still counts:
+/// the next [`ttl::expire_due`] deletes the entry, unless [`ttl::set_expiry`] or
+/// [`ttl::clear_expiry`] comes first. If a sweep is deleting an entry just then, or
+/// died doing so, this fails; run it again after a sweep. A backup without
+/// deadlines leaves those of the collection alone.
+///
+/// [`Collection::created_at`] is what it was in the backup. To a
+/// [`crate::ReadSnapshot`] of the destination, an entry that wasn't there exists
+/// since the restore.
 ///
 /// A restore can only be finished with the same backup. If that one is damaged or
 /// lost halfway through, [`abandon_restore`] gives it up.
@@ -719,6 +875,7 @@ pub async fn restore_collection(
         backup_id,
         backup_view: &backup_view,
         includes_history: manifest.includes_history,
+        includes_times: manifest.includes_times,
         started_at_ms: manifest.started_at_ms,
     };
 
@@ -734,12 +891,24 @@ pub async fn restore_collection(
             );
         }
         progress_etag = existing_etag;
-        existing
+        if manifest.includes_times && existing.times_restored.is_none() {
+            // Begun by a version that left these behind, with no way to know now
+            // which entries had some: go through them all again.
+            RestoreProgress {
+                backup_id: existing.backup_id,
+                started_at_ms: existing.started_at_ms,
+                times_restored: Some(0),
+                ..RestoreProgress::default()
+            }
+        } else {
+            existing
+        }
     } else {
         check_backup(&ctx, &manifest).await?;
         let fresh = RestoreProgress {
             backup_id: backup_id.to_string(),
             started_at_ms: now_ms(),
+            times_restored: Some(0),
             ..RestoreProgress::default()
         };
         progress_etag = checkpoint_restore(dest_backend, dest_cipher, &progress_key, &fresh, None).await?;
@@ -803,6 +972,24 @@ pub async fn restore_collection(
         let history = history_prefix(&backup_view);
         restore_keys(&ctx, &history, &progress_key, &mut progress, &mut progress_etag).await?;
     }
+    if manifest.includes_times && progress.phase != RestorePhase::Times {
+        progress.phase = RestorePhase::Times;
+        progress.last_key = None;
+        progress_etag = checkpoint_restore(
+            dest_backend,
+            dest_cipher,
+            &progress_key,
+            &progress,
+            progress_etag.as_deref(),
+        )
+        .await?;
+    }
+    if progress.phase == RestorePhase::Times {
+        // In key order, so that one cursor serves both.
+        for times in [backup_view.created_prefix(), ttl::expiry_at_prefix(&backup_view)] {
+            restore_keys(&ctx, &times, &progress_key, &mut progress, &mut progress_etag).await?;
+        }
+    }
 
     // Checked again: a resumed restore didn't go through `check_backup`, and
     // the backup may have lost something since.
@@ -823,6 +1010,10 @@ pub async fn restore_collection(
     if manifest.includes_history {
         let expected = manifest.history_objects as u64;
         check_count(backup_id, HISTORY_OBJECTS, expected, progress.history_restored)?;
+    }
+    if manifest.includes_times {
+        let restored = progress.times_restored.unwrap_or(0);
+        check_count(backup_id, TIMES, expected_times(&manifest), restored)?;
     }
 
     // Left behind, it would make the next restore of this backup resume from the

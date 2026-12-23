@@ -83,7 +83,7 @@ pub(crate) struct HistoryObject<'a> {
 /// Companion record at `{prefix}/.created/{name}.json` -- see
 /// [`Collection::put_versioned`]/[`Collection::created_at`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-struct CreatedAt {
+pub(crate) struct CreatedAt {
     /// The first time ever. Releases up to 0.6.3 know no other.
     created_at_ms: u64,
     /// The last time, once the entry has been deleted and created again.
@@ -411,9 +411,14 @@ impl Collection {
         Ok(cas)
     }
 
-    fn created_at_key(&self, name: &str) -> Result<String> {
+    /// Where [`Self::created_at_key`] puts every creation time.
+    pub(crate) fn created_prefix(&self) -> String {
+        format!("{}/.created/", self.prefix)
+    }
+
+    pub(crate) fn created_at_key(&self, name: &str) -> Result<String> {
         validate_path(name, "entity name")?;
-        Ok(format!("{}/.created/{name}.json", self.prefix))
+        Ok(format!("{}{name}.json", self.created_prefix()))
     }
 
     /// Records that `name`, which has a creation time already, was created again
@@ -426,7 +431,7 @@ impl Collection {
     /// `at_ms` is taken before the entry is written, so no version of it is
     /// older than that. Best-effort, since the entry is stored by now: without
     /// this record `ReadSnapshot::get` takes the entry for the one before it.
-    pub(crate) async fn record_created_at(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, at_ms: u64) {
+    async fn record_created_at(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, at_ms: u64) {
         let recorded = async {
             let key = self.created_at_key(name)?;
             for attempt in 0..MAX_UPDATE_ATTEMPTS {
@@ -454,11 +459,75 @@ impl Collection {
     /// about to be archived. One that doesn't open is as good as none: it must
     /// not keep the entry from being replaced.
     async fn creation_of_live(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<Option<u64>> {
-        let key = self.created_at_key(name)?;
-        let (sealed, _) = backend.get_uncached(&key).await?;
-        let plain = cipher.open(&key, &sealed).ok();
-        let record = plain.and_then(|plain| crate::msgpack::from_slice::<CreatedAt>(&plain).ok());
+        let (record, _) = self
+            .readable_creation(backend, cipher, &self.created_at_key(name)?)
+            .await?;
         Ok(record.map(|record| record.last()))
+    }
+
+    /// The creation times at `key`, `None` if they don't open, and their etag.
+    async fn readable_creation(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        key: &str,
+    ) -> Result<(Option<CreatedAt>, Option<String>)> {
+        let (sealed, etag) = backend.get_uncached(key).await?;
+        let plain = cipher.open(key, &sealed).ok();
+        let record = plain.and_then(|plain| crate::msgpack::from_slice::<CreatedAt>(&plain).ok());
+        Ok((record, etag))
+    }
+
+    /// Gives `name` the creation time `backed_up` has for it, before its entry is
+    /// written over from that backup. `came_back_at` is now if there is no entry to
+    /// write over: as in [`Self::restore`], a snapshot opened while it was gone
+    /// must not see it.
+    ///
+    /// Before and not after, because a restore cut off in between finds the entry
+    /// there next time and can't tell that it came back. Without a time in either
+    /// place it stays unknown.
+    pub(crate) async fn restore_creation(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        backed_up: Option<CreatedAt>,
+        came_back_at: Option<u64>,
+    ) -> Result<()> {
+        let key = self.created_at_key(name)?;
+        for attempt in 0..MAX_UPDATE_ATTEMPTS {
+            let (stored, etag) = self.readable_creation(backend, cipher, &key).await?;
+            let Some(first) = backed_up.or(stored) else {
+                return Ok(());
+            };
+            // The bucket's own, not the backup's: when an entry was last created
+            // is asked about snapshots of this bucket.
+            let last = stored
+                .unwrap_or(first)
+                .last()
+                .max(first.created_at_ms)
+                .max(came_back_at.unwrap_or(0));
+            let record = CreatedAt {
+                created_at_ms: first.created_at_ms,
+                last_created_at_ms: (last > first.created_at_ms).then_some(last),
+            };
+            if stored == Some(record) || put_json(backend, &key, &record, etag.as_deref(), cipher).await? == Cas::Ok {
+                return Ok(());
+            }
+            tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
+        }
+        bail!("too many CAS conflicts on {key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
+    }
+
+    /// What is recorded about the creation of `name`.
+    pub(crate) async fn creation(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+    ) -> Result<Option<CreatedAt>> {
+        let (record, etag) = get_json::<CreatedAt>(backend, &self.created_at_key(name)?, cipher).await?;
+        Ok(etag.map(|_| record))
     }
 
     /// When `name` was last created, whether for the first time or after a
@@ -469,8 +538,8 @@ impl Collection {
         cipher: &Cipher,
         name: &str,
     ) -> Result<Option<u64>> {
-        let (record, etag) = get_json::<CreatedAt>(backend, &self.created_at_key(name)?, cipher).await?;
-        Ok(etag.map(|_| record.last()))
+        let record = self.creation(backend, cipher, name).await?;
+        Ok(record.map(|record| record.last()))
     }
 
     /// When `name` was first created via [`Self::put_versioned`], if known
@@ -479,8 +548,8 @@ impl Collection {
     /// couldn't be written). Deleting the entry and creating it again doesn't
     /// change it.
     pub async fn created_at(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<Option<u64>> {
-        let (record, etag) = get_json::<CreatedAt>(backend, &self.created_at_key(name)?, cipher).await?;
-        Ok(etag.map(|_| record.created_at_ms))
+        let record = self.creation(backend, cipher, name).await?;
+        Ok(record.map(|record| record.created_at_ms))
     }
 
     /// One archived version's key under `name`'s history namespace.

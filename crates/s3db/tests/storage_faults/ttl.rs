@@ -1,5 +1,6 @@
 use crate::faulty::{Fault, Faulty, Op};
-use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry};
+use s3db::backup::{backup_collection, restore_collection};
+use s3db::ttl::{clear_expiry, expire_due, expiry_of, now_ms, set_expiry};
 use s3db::{Backend, Cas, Cipher, Collection, ExpiryAt, ExpiryConfig, ExpiryReport, get_json, list_all_keys, put_json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -446,4 +447,33 @@ async fn a_claim_in_the_old_format_is_not_taken_for_a_deadline_of_never() {
         assert!(renewed.unwrap_err().to_string().contains("purging"), "{deadline}");
     }
     assert_expires_now(&backend, &cipher, &HARD).await;
+}
+
+/// Taken while a sweep that died is still to be finished: its claim says that the
+/// deadline had passed, not which one it was.
+#[tokio::test]
+async fn a_backup_of_an_entry_being_expired_keeps_it_due() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = due_entry(dir.path()).await;
+    let bucket = backend.as_ref();
+    let sessions = SESSIONS;
+    let restore = || restore_collection(bucket, &cipher, bucket, &cipher, &sessions, "daily");
+    backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
+    assert!(sweep(&backend, &cipher, &HARD).await.is_err());
+    let manifest = backup_collection(bucket, &cipher, bucket, &cipher, &SESSIONS, "daily", true)
+        .await
+        .unwrap();
+    assert_eq!(manifest.expiry_deadlines, 1);
+
+    let error = restore().await.unwrap_err();
+    assert!(error.to_string().contains("expiry sweep"), "{error:#}");
+    assert_expires_now(&backend, &cipher, &HARD).await;
+
+    restore().await.unwrap();
+    assert_eq!(value(&backend, &cipher, "a").await, Some(1));
+    let deadline = expiry_of(bucket, &cipher, &SESSIONS, "a").await.unwrap();
+    assert!(deadline.is_some_and(|at| at <= now_ms()), "{deadline:?}");
+    let report = expire_due(bucket, &cipher, &SESSIONS, now_ms(), &HARD).await.unwrap();
+    assert_eq!(report.expired, 1);
+    assert_eq!(value(&backend, &cipher, "a").await, None);
 }

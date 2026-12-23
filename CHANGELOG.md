@@ -68,9 +68,10 @@ Changes since v0.6.3.
 - Backups of a collection whose prefix contains `/` are stored under a new
   layout. Older backups can still be restored; v0.6.3 doesn't find the new
   ones.
-- v0.6.3 restores a new backup without its archived versions, and can't go on with
-  a restore that this version left unfinished among them. This version finishes
-  one that v0.6.3 started.
+- v0.6.3 restores a new backup without its archived versions, creation times and
+  expiry deadlines, and can't go on with a restore that this version left
+  unfinished among them. This version finishes one that v0.6.3 started, going
+  through the entries again if the backup has times.
 
 ### Breaking changes
 
@@ -128,7 +129,13 @@ Changes since v0.6.3.
   and a `put` on a typed table whose bytes aren't a valid row.
 - `backup_collection` includes archived versions and fails if one can't be opened
   (`Collection::forget_history_version` removes it). `BackupManifest` and
-  `RestoreProgress` have new public fields, and `RestorePhase` a new variant.
+  `RestoreProgress` have new public fields, and `RestorePhase` two new variants,
+  `History` and `Times`.
+- `backup_collection` includes creation times and expiry deadlines and fails if one
+  can't be opened; delete the object the error names. `restore_collection` gives
+  each restored entry the deadline it had in the backup, or none if it had none,
+  instead of leaving the one there. An entry whose deadline has passed since is
+  deleted by the next sweep.
 - `backup_collection` refuses a `backup_id` that already names a finished
   backup of that collection, and an interrupted one holding entries that have
   since been deleted.
@@ -455,6 +462,9 @@ Changes since v0.6.3.
 
 ### Backups
 
+- Restoring a backup brings back when each entry was created and when it expires. A
+  restored entry used to lose its deadline and never expire. Backups taken before
+  this still restore, without either.
 - `restore_collection` reads the whole backup before its first write. A missing or
   damaged object used to leave the collection half restored, and closed to the
   restore of any other backup.
