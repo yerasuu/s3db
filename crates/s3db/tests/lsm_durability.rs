@@ -243,6 +243,26 @@ async fn damage_no_interrupted_write_explains_is_refused_and_the_log_left_alone(
     }
 }
 
+/// Zeros in a row stored without encryption are its data, not a part of the
+/// write that never reached the disk.
+#[tokio::test]
+async fn an_unencrypted_log_opened_with_a_key_is_refused_and_left_alone() {
+    let zeros_inside = [vec![0; 2048], vec![1; 64]].concat();
+    for (name, value) in [("zeros at its end", vec![0; 32]), ("a sector of zeros", zeros_inside)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut unencrypted = config(bucket(dir.path()), dir.path());
+        unencrypted.cipher = Cipher::disabled();
+        let table = Table::open(unencrypted).await.unwrap();
+        table.put(b"a".to_vec(), value).await.unwrap();
+        drop(table);
+        let raw = std::fs::read(wal_path(dir.path())).unwrap();
+
+        let opened = Table::open(config(bucket(dir.path()), dir.path())).await;
+        assert!(opened.is_err(), "{name}: opened without an acknowledged row");
+        assert_eq!(std::fs::read(wal_path(dir.path())).unwrap(), raw, "{name}");
+    }
+}
+
 #[tokio::test]
 async fn a_put_cancelled_halfway_does_not_corrupt_the_log_for_later_ones() {
     let dir = tempfile::tempdir().unwrap();

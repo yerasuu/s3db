@@ -536,6 +536,7 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
             Err(_)
                 if frame.consumed == tail.len()
                     && cipher.mode() != EncryptionMode::Disabled
+                    && has_encrypted_header(frame.sealed)
                     && has_unwritten_part(tail, pos)
                     && !holds_intact_frame(tail, cipher, aad) =>
             {
@@ -612,6 +613,19 @@ const SEALED_HEADER_AT: usize = 24;
 /// sealed: they never compress, which the header's low half says.
 fn has_record_header(sealed: &[u8]) -> bool {
     sealed.get(SEALED_HEADER_AT).is_some_and(|header| header & 0x0F == 0)
+}
+
+/// The header's high half in a record sealed with encryption disabled.
+const UNENCRYPTED_SEALER: u8 = 0xF;
+
+/// Whether `sealed` can be a record an encrypting cipher sealed. In one that
+/// isn't encrypted, zeros are just as likely to be the row's own. A header that
+/// was never written reads as zero, which names an encrypting sealer too.
+fn has_encrypted_header(sealed: &[u8]) -> bool {
+    has_record_header(sealed)
+        && sealed
+            .get(SEALED_HEADER_AT)
+            .is_some_and(|header| header >> 4 != UNENCRYPTED_SEALER)
 }
 
 /// Frames up to this size are cheap enough to try wherever they seem to start.
