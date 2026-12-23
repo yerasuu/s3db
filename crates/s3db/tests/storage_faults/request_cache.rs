@@ -1,7 +1,8 @@
 use anyhow::Result;
 use futures::future::BoxFuture;
-use s3db::atomic::BatchOp;
+use s3db::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use s3db::{Backend, Cas, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, RequestCache};
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -148,4 +149,213 @@ async fn a_read_overtaken_by_an_upload_is_not_remembered() {
         })
     });
     assert_eq!(after_upload.await.as_deref(), Some(&b"new"[..]));
+}
+
+/// Applies each write only once `land` allows it and never replies, the way a
+/// commit on a blocking thread or a request already sent carries on after its
+/// caller has stopped waiting.
+#[derive(Debug)]
+struct Unanswered {
+    inner: Arc<LocalBackend>,
+    started: Arc<Semaphore>,
+    land: Arc<Semaphore>,
+    landed: Arc<Semaphore>,
+}
+
+impl Unanswered {
+    async fn apply<F>(&self, write: impl FnOnce(Arc<LocalBackend>) -> F) -> Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let (write, land, landed) = (write(self.inner.clone()), self.land.clone(), self.landed.clone());
+        tokio::spawn(async move {
+            land.acquire().await.unwrap().forget();
+            write.await;
+            landed.add_permits(1);
+        });
+        self.started.add_permits(1);
+        std::future::pending().await
+    }
+}
+
+#[async_trait::async_trait]
+impl AtomicBackend for Unanswered {
+    async fn commit_batch(&self, ops: Vec<BatchOp>) -> Result<BatchOutcome> {
+        self.apply(|inner| async move {
+            inner.as_atomic().unwrap().commit_batch(ops).await.unwrap();
+        })
+        .await?;
+        unreachable!()
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for Unanswered {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_atomic(&self) -> Option<&dyn AtomicBackend> {
+        Some(self)
+    }
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.inner.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        let (key, etag) = (key.to_string(), expected_etag.map(str::to_string));
+        self.apply(|inner| async move {
+            inner.put_cas(&key, body, etag.as_deref()).await.unwrap();
+        })
+        .await?;
+        unreachable!()
+    }
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        let key = key.to_string();
+        self.apply(|inner| async move {
+            inner.delete(&key).await.unwrap();
+        })
+        .await?;
+        unreachable!()
+    }
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        let keys = keys.to_vec();
+        self.apply(|inner| async move {
+            inner.delete_many(&keys).await.unwrap();
+        })
+        .await?;
+        unreachable!()
+    }
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        let (key, etag) = (key.to_string(), expected_etag.to_string());
+        self.apply(|inner| async move {
+            inner.delete_cas(&key, &etag).await.unwrap();
+        })
+        .await?;
+        unreachable!()
+    }
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
+        let (key, source) = (key.to_string(), source.to_path_buf());
+        self.apply(|inner| async move { inner.put_stream(&key, &source).await.unwrap() })
+            .await
+    }
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
+        self.inner.get_stream(key, dest).await
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lands {
+    BeforeTheCancel,
+    AfterTheCancel,
+}
+
+/// Cancels `write` through the cache and returns what the cache answers once
+/// the write has been applied all the same.
+async fn read_after_cancelled(write: Write, lands: Lands) -> Option<Vec<u8>> {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(Unanswered {
+        inner: Arc::new(LocalBackend::new(&LocalParams {
+            bucket: dir.path().join("bucket").to_string_lossy().into_owned(),
+            engine: LocalEngine::Redb,
+        })),
+        started: Arc::new(Semaphore::new(0)),
+        land: Arc::new(Semaphore::new(0)),
+        landed: Arc::new(Semaphore::new(0)),
+    });
+    backend.inner.put_cas("k", b"old".to_vec(), None).await.unwrap();
+    let etag = backend.inner.get("k").await.unwrap().1.unwrap();
+    let cache = Arc::new(RequestCache::new(backend.clone()));
+    assert_eq!(cache.get("k").await.unwrap().0, b"old");
+
+    let writer = cache.clone();
+    let source = dir.path().to_path_buf();
+    let writer = tokio::spawn(async move { write(&writer, &etag, &source).await });
+    backend.started.acquire().await.unwrap().forget();
+    if lands == Lands::BeforeTheCancel {
+        backend.land.add_permits(1);
+        backend.landed.acquire().await.unwrap().forget();
+    }
+    writer.abort();
+    assert!(writer.await.unwrap_err().is_cancelled());
+    if lands == Lands::AfterTheCancel {
+        // A read in between may still see the old value, but must not keep it.
+        assert_eq!(cache.get("k").await.unwrap().0, b"old");
+        backend.land.add_permits(1);
+        backend.landed.acquire().await.unwrap().forget();
+    }
+
+    let (body, etag) = cache.get("k").await.unwrap();
+    etag.map(|_| body)
+}
+
+#[tokio::test]
+async fn a_cancelled_write_leaves_no_old_value_behind() {
+    let new = Some(&b"new"[..]);
+    let put: Write = |cache, etag, _| {
+        Box::pin(async move {
+            cache.put_cas("k", b"new".to_vec(), Some(etag)).await.unwrap();
+        })
+    };
+    let batch: Write = |cache, etag, _| {
+        Box::pin(async move {
+            let put = BatchOp::Put {
+                key: "k".into(),
+                body: b"new".to_vec(),
+                expected_etag: Some(etag.to_string()),
+            };
+            cache.as_atomic().unwrap().commit_batch(vec![put]).await.unwrap();
+        })
+    };
+    let delete: Write = |cache, _, _| {
+        Box::pin(async move {
+            cache.delete("k").await.unwrap();
+        })
+    };
+    let delete_many: Write = |cache, _, _| {
+        Box::pin(async move {
+            cache.delete_many(&["k".to_string()]).await.unwrap();
+        })
+    };
+    let delete_cas: Write = |cache, etag, _| {
+        Box::pin(async move {
+            cache.delete_cas("k", etag).await.unwrap();
+        })
+    };
+    let writes = [
+        ("put_cas", put, new),
+        ("commit_batch", batch, new),
+        ("delete", delete, None),
+        ("delete_many", delete_many, None),
+        ("delete_cas", delete_cas, None),
+    ];
+
+    for lands in [Lands::BeforeTheCancel, Lands::AfterTheCancel] {
+        for (name, write, expected) in writes {
+            let read = read_after_cancelled(write, lands).await;
+            assert_eq!(read.as_deref(), expected, "{name}, lands {lands:?}");
+        }
+    }
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn a_cancelled_upload_leaves_no_old_value_behind() {
+    let upload: Write = |cache, _, dir| {
+        Box::pin(async move {
+            let source = dir.join("source");
+            std::fs::write(&source, b"new").unwrap();
+            cache.put_stream("k", &source).await.unwrap();
+        })
+    };
+    for lands in [Lands::BeforeTheCancel, Lands::AfterTheCancel] {
+        let read = read_after_cancelled(upload, lands).await;
+        assert_eq!(read.as_deref(), Some(&b"new"[..]), "lands {lands:?}");
+    }
 }

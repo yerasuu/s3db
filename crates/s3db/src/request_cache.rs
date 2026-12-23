@@ -7,11 +7,11 @@
 
 use crate::backend::{Backend, Cas, DeleteOutcome};
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(feature = "streaming")]
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// A cached `get` result: raw body plus its etag, exactly [`Backend::get`]'s
 /// own return shape.
@@ -24,10 +24,15 @@ type CachedGet = (Vec<u8>, Option<String>);
 /// than trying to patch the cached value in place — guessing the post-write
 /// etag isn't worth the risk of getting it wrong, a forced re-fetch is cheap
 /// and always correct.
+///
+/// A write whose future is dropped before the inner backend answers may still
+/// be applied, at any later moment (a commit on a blocking thread, a request
+/// already sent): the keys it touched are read from the inner backend for the
+/// rest of this cache's life.
 #[derive(Debug)]
 pub struct RequestCache {
     inner: Arc<dyn Backend>,
-    reads: Mutex<HashMap<String, CachedGet>>,
+    reads: Mutex<Reads>,
     /// Bumped under the `reads` lock by [`Backend::evict`] and by every write,
     /// so that a read begun before either isn't remembered. Not per key: the
     /// map only lives for one request, so losing another key's read costs next
@@ -35,22 +40,67 @@ pub struct RequestCache {
     evictions: AtomicU64,
 }
 
+#[derive(Debug, Default)]
+struct Reads {
+    cached: HashMap<String, CachedGet>,
+    /// Keys of abandoned writes, never memoized again: nothing tells when, or
+    /// whether, such a write lands.
+    unsettled: HashSet<String>,
+}
+
+/// A write on its way through the cache. Its keys are forgotten on drop, so
+/// that a caller who stops waiting for it doesn't keep the old values.
+struct PendingWrite<'a> {
+    cache: &'a RequestCache,
+    keys: Vec<&'a str>,
+    answered: bool,
+}
+
+impl PendingWrite<'_> {
+    fn answered(mut self) {
+        self.answered = true;
+    }
+}
+
+impl Drop for PendingWrite<'_> {
+    fn drop(&mut self) {
+        let mut reads = self.cache.reads();
+        self.cache.invalidate(&mut reads, &self.keys);
+        if !self.answered {
+            reads.unsettled.extend(self.keys.iter().map(|key| key.to_string()));
+        }
+    }
+}
+
 impl RequestCache {
     pub fn new(inner: Arc<dyn Backend>) -> Self {
         RequestCache {
             inner,
-            reads: Mutex::new(HashMap::new()),
+            reads: Mutex::default(),
             evictions: AtomicU64::new(0),
         }
     }
 
+    /// A poisoned lock is still good: each entry is inserted or removed whole,
+    /// and panicking again from [`PendingWrite::drop`] would abort.
+    fn reads(&self) -> MutexGuard<'_, Reads> {
+        self.reads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Forgets `keys`, along with any read of them still in flight, which may
     /// be carrying the value from before the write that calls this.
-    fn invalidate<'a>(&self, keys: impl IntoIterator<Item = &'a str>) {
-        let mut reads = self.reads.lock().unwrap();
+    fn invalidate(&self, reads: &mut Reads, keys: &[&str]) {
         self.evictions.fetch_add(1, Ordering::Relaxed);
-        for key in keys {
-            reads.remove(key);
+        for &key in keys {
+            reads.cached.remove(key);
+        }
+    }
+
+    fn pending_write<'a>(&'a self, keys: impl IntoIterator<Item = &'a str>) -> PendingWrite<'a> {
+        PendingWrite {
+            cache: self,
+            keys: keys.into_iter().collect(),
+            answered: false,
         }
     }
 }
@@ -63,8 +113,9 @@ impl crate::atomic::AtomicBackend for RequestCache {
             .inner
             .as_atomic()
             .context("RequestCache::commit_batch: the wrapped backend has no native transaction")?;
+        let write = self.pending_write(touched.iter().map(String::as_str));
         let result = inner.commit_batch(ops).await;
-        self.invalidate(touched.iter().map(String::as_str));
+        write.answered();
         result
     }
 }
@@ -92,46 +143,50 @@ impl Backend for RequestCache {
     fn evict(&self, key: &str) {
         // Below first, or a `get` in between would memoize the old entry again.
         self.inner.evict(key);
-        self.invalidate([key]);
+        self.invalidate(&mut self.reads(), &[key]);
     }
 
     async fn get(&self, key: &str) -> Result<CachedGet> {
-        if let Some(hit) = self.reads.lock().unwrap().get(key) {
+        if let Some(hit) = self.reads().cached.get(key) {
             return Ok(hit.clone());
         }
         let evictions = self.evictions.load(Ordering::Relaxed);
         let value = self.inner.get(key).await?;
-        let mut reads = self.reads.lock().unwrap();
-        if self.evictions.load(Ordering::Relaxed) == evictions {
-            reads.insert(key.to_string(), value.clone());
+        let mut reads = self.reads();
+        if self.evictions.load(Ordering::Relaxed) == evictions && !reads.unsettled.contains(key) {
+            reads.cached.insert(key.to_string(), value.clone());
         }
         drop(reads);
         Ok(value)
     }
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        let result = self.inner.put_cas(key, body, expected_etag).await;
         // Invalidate regardless of outcome: even a `Cas::Conflict` means the
         // stored value may have changed underneath us since our last read.
-        self.invalidate([key]);
+        let write = self.pending_write([key]);
+        let result = self.inner.put_cas(key, body, expected_etag).await;
+        write.answered();
         result
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        let write = self.pending_write([key]);
         let result = self.inner.delete(key).await;
-        self.invalidate([key]);
+        write.answered();
         result
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        let write = self.pending_write(keys.iter().map(String::as_str));
         let result = self.inner.delete_many(keys).await;
-        self.invalidate(keys.iter().map(String::as_str));
+        write.answered();
         result
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        let write = self.pending_write([key]);
         let result = self.inner.delete_cas(key, expected_etag).await;
-        self.invalidate([key]);
+        write.answered();
         result
     }
 
@@ -149,9 +204,10 @@ impl Backend for RequestCache {
 
     #[cfg(feature = "streaming")]
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
-        let result = self.inner.put_stream(key, source).await;
         // Also on error: a failed upload may still have landed.
-        self.invalidate([key]);
+        let write = self.pending_write([key]);
+        let result = self.inner.put_stream(key, source).await;
+        write.answered();
         result
     }
 
