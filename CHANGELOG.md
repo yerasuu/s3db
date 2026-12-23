@@ -149,6 +149,8 @@ Changes since v0.6.3.
   instead of "not found".
 - `s3`/`r2`: a bucket that doesn't exist is an error. It used to read as an
   empty one: every key absent and every `delete` confirmed.
+- `s3`/`r2`: `put_cas` over a key deleted since it was read is a
+  `Cas::Conflict`, as in the `local` engines, not a permanent error.
 - `local`: etags are never reissued after a delete.
 - `local` files engine: invalid keys are permanent errors, and listing a page
   stops at its end.

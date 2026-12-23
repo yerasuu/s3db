@@ -299,6 +299,9 @@ impl Backend for S3Backend {
         match req.send().await {
             Ok(_) => Ok(Cas::Ok),
             Err(err) if is_precondition_failed(&err) => Ok(Cas::Conflict),
+            // What S3 answers to `If-Match` when the object was deleted since
+            // it was read: a lost race like any other.
+            Err(err) if expected_etag.is_some() && is_not_found(&err) => Ok(Cas::Conflict),
             Err(err) => {
                 let permanent = status_is_permanent(&err);
                 tag_if(

@@ -230,3 +230,26 @@ async fn an_absent_key_in_an_existing_bucket_is_not_an_error() {
     assert_eq!(s3.delete("k").await.unwrap().confirmed, 1);
     assert!(fake.keys().is_empty());
 }
+
+/// S3 answers `If-Match` on a key that is gone with 404, not 412. Every
+/// read-modify-write that loses to a delete gets it.
+#[tokio::test]
+async fn overwriting_a_key_deleted_meanwhile_is_a_conflict() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    let read = fake.store("k", b"v1");
+    s3.delete("k").await.unwrap();
+    assert_eq!(
+        s3.put_cas("k", b"v2".to_vec(), Some(&read)).await.unwrap(),
+        Cas::Conflict
+    );
+    assert!(fake.keys().is_empty());
+}
+
+#[tokio::test]
+async fn overwriting_in_a_missing_bucket_is_an_error_not_a_conflict() {
+    let (_fake, s3) = Fake::start(Endpoint::NoSuchBucket).await;
+    for expected in [Some("\"v1\""), None] {
+        let err = s3.put_cas("k", b"v2".to_vec(), expected).await.unwrap_err();
+        assert!(format!("{err:#}").contains("NoSuchBucket"), "{err:#}");
+    }
+}
