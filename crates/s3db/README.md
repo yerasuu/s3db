@@ -145,7 +145,7 @@ let backend = s3db::resilience::build_resilient_backend(raw_backend, config, met
 - **`Singleton`** — same shape, one fixed key.
 - **`Blob`** — a value spanning several objects past the 256 KiB single-object cap, still addressed and CAS'd as one thing.
 - **`SecondaryIndex`** / **`MultiIndex`** — unique and non-unique lookup pointers. `MultiIndex` opens every entry it counts as a member; its `*_unverified` calls go by key names alone, which anyone who can write to the bucket can create, so never decide on access with them.
-- **`ShardedIndex`** — `SecondaryIndex` that spreads across shards for a hot index, with online, two-phase rebalancing. Behind a `CachedBackend`, another process can see a layout change up to one cache TTL late, and the uniqueness guarantee is late with it.
+- **`ShardedIndex`** — `SecondaryIndex` that spreads across shards for a hot index, with online, two-phase rebalancing. Behind a `CachedBackend`, `resolve` can see another process's changes up to one cache TTL late; claims and releases read past the cache.
 - **`#[derive(Entity)]`** (from `s3db-macros`) — generates the `Collection`/`SecondaryIndex`/claim-resolve-release boilerplate above from field attributes.
 
 ```rust

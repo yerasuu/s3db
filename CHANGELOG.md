@@ -306,6 +306,12 @@ Changes since v0.6.3.
   one it was asked to release was already gone.
 - `ShardedIndex`: during a rebalance, `resolve` and `release` could take a claim
   that was about to be refused for the entry really held.
+- `ShardedIndex::resolve` could return such a claim for up to 5 seconds after a
+  rebalance began. It now reads the shard layout on a hit too, not only on a
+  miss: one more request per lookup, which a cache in the stack can answer.
+- `ShardedIndex` claims, releases and rebalances no longer decide on cached
+  reads. Behind a `CachedBackend`, a claim could be acknowledged on a layout
+  another process had already abandoned, giving one value two owners.
 - `resolve_range` compares its bounds with the raw values; inverted bounds
   return nothing.
 - `#[derive(Entity)]` works with raw identifier fields (`r#type`).

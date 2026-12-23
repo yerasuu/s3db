@@ -6,8 +6,8 @@
 use anyhow::{Result, bail};
 use futures::future::BoxFuture;
 use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, Segment,
-    ShardedIndex, put_json,
+    Backend, CacheConfig, CachedBackend, Cas, Cipher, CipherAlgorithm, DeleteOutcome, LocalBackend, LocalEngine,
+    LocalParams, Segment, ShardedIndex, put_json,
 };
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -428,11 +428,10 @@ async fn overtaken_by_a_move_and_a_late_claim(backend: &Hooked, inner: Arc<dyn B
     let name = moving_names(1).await.remove(0);
     assert!(claim(backend, &name, "first").await);
     index().begin_rebalance(backend, &cipher()).await.unwrap();
-    let old_key = format!("ns/name/0/{name}.json");
+    let moved = name.clone();
     backend.once(At::AfterGet, &format!("/1/{name}.json"), async move {
         index().complete_rebalance(inner.as_ref(), &cipher()).await?;
-        let late = put_json(inner.as_ref(), &old_key, &owner("late"), None, &cipher()).await?;
-        assert_eq!(late, Cas::Ok);
+        late_claim_on_the_old_key(inner.as_ref(), &moved).await;
         Ok(())
     });
     name
@@ -460,4 +459,66 @@ async fn a_moved_entry_is_released_instead_of_a_late_claim_on_its_old_key() {
     backend.assert_hook_ran();
     assert_eq!(resolve(&backend, &name).await, None);
     assert!(claim(&backend, &name, "second").await);
+}
+
+/// What a claimant that knows only the old layout writes, before it finds out
+/// that the claim is refused.
+async fn late_claim_on_the_old_key(backend: &dyn Backend, name: &str) {
+    let old_key = format!("ns/name/0/{name}.json");
+    let written = put_json(backend, &old_key, &owner("late"), None, &cipher()).await;
+    assert_eq!(written.unwrap(), Cas::Ok);
+}
+
+#[tokio::test]
+async fn a_stale_epoch_cache_does_not_resolve_a_claim_about_to_be_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = local(dir.path());
+    let backend = backend.as_ref();
+    let name = moving_names(1).await.remove(0);
+    assert!(claim(backend, &name, "first").await);
+    let stale = index();
+    stale.resolve::<String>(backend, &cipher(), &name).await.unwrap();
+    rebalance(backend).await.unwrap();
+    late_claim_on_the_old_key(backend, &name).await;
+
+    let (found, _) = stale.resolve::<String>(backend, &cipher(), &name).await.unwrap();
+    assert_eq!(found, Some(owner("first")));
+}
+
+#[tokio::test]
+async fn a_release_overtaken_by_a_rebalance_frees_the_claim_and_not_a_refused_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = local(dir.path());
+    let backend = Hooked::new(inner.clone());
+    let name = moving_names(1).await.remove(0);
+    assert!(claim(&backend, &name, "first").await);
+    let moved = name.clone();
+    backend.once(At::AfterGet, EPOCH, async move {
+        rebalance(inner.as_ref()).await?;
+        late_claim_on_the_old_key(inner.as_ref(), &moved).await;
+        Ok(())
+    });
+    index().release(&backend, &cipher(), &name).await.unwrap();
+
+    backend.assert_hook_ran();
+    assert_eq!(resolve(&backend, &name).await, None);
+}
+
+/// Another process rebalances while this one's backend has the epoch cached.
+#[tokio::test]
+async fn a_cached_backend_does_not_acknowledge_a_second_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = local(dir.path());
+    rebalance(inner.as_ref()).await.unwrap();
+    let cached = CachedBackend::new(inner.clone(), CacheConfig::default());
+    assert_eq!(resolve(&cached, "nobody").await, None);
+
+    let names: Vec<String> = (0..16).map(|i| format!("user-{i}")).collect();
+    for name in &names {
+        assert!(claim(inner.as_ref(), name, "first").await);
+    }
+    rebalance(inner.as_ref()).await.unwrap();
+    for name in &names {
+        assert!(!claim(&cached, name, "second").await, "{name} was claimed twice");
+    }
 }

@@ -35,9 +35,11 @@
 //! holds wins: the old one may hold a claim made with an old epoch after the
 //! real entry was moved, about to be withdrawn.
 //!
-//! The re-read has to reach storage: two processes that each put a
-//! [`crate::CachedBackend`] in front of the same bucket can see each other's
-//! epoch late by up to its TTL, and the guarantee is late with it.
+//! Claims, releases and rebalances read past the caches
+//! ([`Backend::get_uncached`]), since another process may have changed what
+//! those hold. [`ShardedIndex::resolve`] doesn't: behind a
+//! [`crate::CachedBackend`] it can see a release, a claim or a new layout late
+//! by up to its TTL, like any other read.
 //!
 //! Simplification versus a fully general per-shard epoch: this crate tracks
 //! **one** [`ShardEpoch`] for the whole index, not one per old shard being
@@ -52,7 +54,7 @@ use crate::backend::{Backend, Cas, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::index::Segment;
 use crate::metrics::{MetricsRecorder, escape_label_value};
-use crate::payload::{MAX_OBJECT_BYTES, delete_confirmed, get_json, list_all_keys, put_json};
+use crate::payload::{MAX_OBJECT_BYTES, delete_confirmed, get_json, get_json_uncached, list_all_keys, put_json};
 use crate::shard::shard_of;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -83,6 +85,22 @@ pub struct ShardEpoch {
     /// `Some` only while a rebalance is in flight: the layout entries are
     /// still being moved out of, which every claim and read must check too.
     pub prev_prefix_bits: Option<u8>,
+}
+
+/// Whether a cache in the backend may answer a read.
+#[derive(Clone, Copy)]
+enum Read {
+    Cached,
+    Uncached,
+}
+
+impl Read {
+    async fn get(self, backend: &dyn Backend, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        match self {
+            Read::Cached => backend.get(key).await,
+            Read::Uncached => backend.get_uncached(key).await,
+        }
+    }
 }
 
 pub struct ShardedIndex {
@@ -149,22 +167,26 @@ impl ShardedIndex {
     /// to be running.
     ///
     /// Possibly stale, so never proof of anything on its own: a caller about
-    /// to report a claim, a miss or a release confirms it against
+    /// to report a claim, a lookup or a release confirms it against
     /// [`Self::fetch_epoch`] first. A cached epoch that shows a rebalance in
     /// flight isn't used at all, since that state is about to change.
-    async fn current_epoch(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<ShardEpoch> {
+    async fn current_epoch(&self, backend: &dyn Backend, cipher: &Cipher, read: Read) -> Result<ShardEpoch> {
         if let Some((fetched_at, epoch)) = *self.epoch_cache.lock().unwrap()
             && fetched_at.elapsed() < self.epoch_cache_ttl
             && epoch.prev_prefix_bits.is_none()
         {
             return Ok(epoch);
         }
-        self.fetch_epoch(backend, cipher).await
+        self.fetch_epoch(backend, cipher, read).await
     }
 
-    /// The epoch as stored right now, refreshing the cache on the way.
-    async fn fetch_epoch(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<ShardEpoch> {
-        let (epoch, _etag) = get_json::<ShardEpoch>(backend, &self.epoch_key(), cipher).await?;
+    /// The epoch as stored right now, refreshing this handle's cache on the way.
+    async fn fetch_epoch(&self, backend: &dyn Backend, cipher: &Cipher, read: Read) -> Result<ShardEpoch> {
+        let key = self.epoch_key();
+        let (epoch, _etag) = match read {
+            Read::Cached => get_json::<ShardEpoch>(backend, &key, cipher).await?,
+            Read::Uncached => get_json_uncached::<ShardEpoch>(backend, &key, cipher).await?,
+        };
         *self.epoch_cache.lock().unwrap() = Some((Instant::now(), epoch));
         Ok(epoch)
     }
@@ -203,10 +225,10 @@ impl ShardedIndex {
                 plain.len()
             );
         }
-        let mut epoch = self.current_epoch(backend, cipher).await?;
+        let mut epoch = self.current_epoch(backend, cipher, Read::Uncached).await?;
         for _ in 0..MAX_EPOCH_CHANGES {
             if let Some(old_key) = self.old_key_for(raw, epoch)?
-                && backend.get(&old_key).await?.1.is_some()
+                && backend.get_uncached(&old_key).await?.1.is_some()
             {
                 return Ok(false);
             }
@@ -216,7 +238,7 @@ impl ShardedIndex {
             // from another claimant's identical value.
             let sealed = cipher.seal(&key, &plain, CompressionStrategy::None)?;
             let written = backend.put_cas(&key, sealed.clone(), None).await?;
-            let now = match self.fetch_epoch(backend, cipher).await {
+            let now = match self.fetch_epoch(backend, cipher, Read::Uncached).await {
                 Ok(now) => now,
                 Err(err) => {
                     // The caller is about to be told this failed, so don't
@@ -249,11 +271,11 @@ impl ShardedIndex {
     }
 
     /// The entry `raw` currently points at in `epoch`'s layouts.
-    async fn find(&self, backend: &dyn Backend, raw: &str, epoch: ShardEpoch) -> Result<Option<Entry>> {
+    async fn find(&self, backend: &dyn Backend, raw: &str, epoch: ShardEpoch, read: Read) -> Result<Option<Entry>> {
         let current = self.key_for(raw, epoch.prefix_bits)?;
         let mut on_old_key = None;
         for key in self.lookup_keys(raw, epoch)? {
-            let (sealed, Some(etag)) = backend.get(&key).await? else {
+            let (sealed, Some(etag)) = read.get(backend, &key).await? else {
                 continue;
             };
             let entry = Entry { key, sealed, etag };
@@ -273,33 +295,36 @@ impl ShardedIndex {
         raw: &str,
         epoch: ShardEpoch,
     ) -> Result<Option<Vec<u8>>> {
-        let entry = self.find(backend, raw, epoch).await?;
+        let entry = self.find(backend, raw, epoch, Read::Uncached).await?;
         Ok(entry.map(|entry| comparable(cipher, &entry.key, entry.sealed)))
     }
 
-    /// Resolves `raw` in whichever layout holds it. A miss is only reported
-    /// once the stored epoch confirms the right layout was searched, so it
-    /// costs one read more than a hit.
+    /// Resolves `raw` in whichever layout holds it. Costs one read of the epoch
+    /// record on top of the entry's: neither a miss nor a hit counts until it
+    /// confirms that the right layout was searched. On an abandoned one, what
+    /// is found can be a claim that is about to be refused.
     pub async fn resolve<T: DeserializeOwned + Default>(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         raw: &str,
     ) -> Result<(Option<T>, Option<String>)> {
-        let mut epoch = self.current_epoch(backend, cipher).await?;
+        let mut epoch = self.current_epoch(backend, cipher, Read::Cached).await?;
         for _ in 0..MAX_EPOCH_CHANGES {
-            if let Some(Entry { key, sealed, etag }) = self.find(backend, raw, epoch).await? {
-                let plain = cipher
-                    .open(&key, &sealed)
-                    .with_context(|| format!("couldn't open {key}"))?;
-                let value = rmp_serde::from_slice(&plain).with_context(|| format!("{key} is invalid"))?;
-                return Ok((Some(value), Some(etag)));
+            let found = self.find(backend, raw, epoch, Read::Cached).await?;
+            let now = self.fetch_epoch(backend, cipher, Read::Cached).await?;
+            if now.prefix_bits != epoch.prefix_bits {
+                epoch = now;
+                continue;
             }
-            let now = self.fetch_epoch(backend, cipher).await?;
-            if now.prefix_bits == epoch.prefix_bits {
+            let Some(Entry { key, sealed, etag }) = found else {
                 return Ok((None, None));
-            }
-            epoch = now;
+            };
+            let plain = cipher
+                .open(&key, &sealed)
+                .with_context(|| format!("couldn't open {key}"))?;
+            let value = rmp_serde::from_slice(&plain).with_context(|| format!("{key} is invalid"))?;
+            return Ok((Some(value), Some(etag)));
         }
         Err(self.epoch_kept_changing())
     }
@@ -312,13 +337,24 @@ impl ShardedIndex {
     /// `raw` may still be claimed: the epoch or the entry couldn't be read, so
     /// there was no telling which keys to delete, or a delete didn't land.
     pub async fn release(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str) -> Result<()> {
-        let mut epoch = self.fetch_epoch(backend, cipher).await?;
+        let mut epoch = self.fetch_epoch(backend, cipher, Read::Uncached).await?;
         // What is being released, kept across retries so that starting over
         // doesn't delete a claim somebody else made after this one was freed.
         let mut releasing = None;
         for _ in 0..MAX_EPOCH_CHANGES {
             if releasing.is_none() {
-                releasing = self.stored(backend, cipher, raw, epoch).await?;
+                let found = self.stored(backend, cipher, raw, epoch).await?;
+                // Same as in `resolve`: only on the current layout is it sure
+                // to be the claim to release.
+                let now = self.fetch_epoch(backend, cipher, Read::Uncached).await?;
+                if now.prefix_bits != epoch.prefix_bits {
+                    epoch = now;
+                    continue;
+                }
+                if found.is_none() {
+                    return Ok(());
+                }
+                releasing = found;
             }
             if let Some(releasing) = &releasing {
                 // Old key first: once it is gone, a move already under way
@@ -329,7 +365,7 @@ impl ShardedIndex {
                     release_entry(backend, cipher, &key, releasing).await?;
                 }
             }
-            let now = self.fetch_epoch(backend, cipher).await?;
+            let now = self.fetch_epoch(backend, cipher, Read::Uncached).await?;
             if now.prefix_bits == epoch.prefix_bits {
                 return Ok(());
             }
@@ -343,7 +379,7 @@ impl ShardedIndex {
     /// Refuses if a rebalance is already in flight -- callers should check
     /// [`Self::occupancy`]/retry, not stack rebalances.
     pub async fn begin_rebalance(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
-        let (mut epoch, etag) = get_json::<ShardEpoch>(backend, &self.epoch_key(), cipher).await?;
+        let (mut epoch, etag) = get_json_uncached::<ShardEpoch>(backend, &self.epoch_key(), cipher).await?;
         if epoch.prev_prefix_bits.is_some() {
             bail!("a rebalance is already in progress for {}/{}", self.root, self.kind);
         }
@@ -377,7 +413,7 @@ impl ShardedIndex {
     /// that landed since the entry was read. On a backend without it this
     /// fails and the rebalance stays in flight, with every entry reachable.
     pub async fn complete_rebalance(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
-        let (epoch, etag) = get_json::<ShardEpoch>(backend, &self.epoch_key(), cipher).await?;
+        let (epoch, etag) = get_json_uncached::<ShardEpoch>(backend, &self.epoch_key(), cipher).await?;
         let Some(prev_bits) = epoch.prev_prefix_bits else {
             return Ok(());
         };
@@ -462,7 +498,7 @@ impl ShardedIndex {
         cipher: &Cipher,
         metrics: &dyn MetricsRecorder,
     ) -> Result<Vec<usize>> {
-        let epoch = self.current_epoch(backend, cipher).await?;
+        let epoch = self.current_epoch(backend, cipher, Read::Cached).await?;
         let shard_count = 1u32 << epoch.prefix_bits.min(31);
         let mut counts = Vec::with_capacity(shard_count as usize);
         let kind = escape_label_value(&self.kind);
@@ -492,7 +528,7 @@ impl ShardedIndex {
         metrics: &dyn MetricsRecorder,
         threshold: usize,
     ) -> Result<bool> {
-        let epoch = self.current_epoch(backend, cipher).await?;
+        let epoch = self.current_epoch(backend, cipher, Read::Cached).await?;
         if epoch.prev_prefix_bits.is_some() {
             return Ok(false); // already migrating, don't stack another
         }
@@ -550,7 +586,7 @@ async fn release_entry(backend: &dyn Backend, cipher: &Cipher, key: &str, releas
 /// caller wrote. `false` if it doesn't: someone moved, released or replaced
 /// that write, and it is no longer this caller's to take back.
 async fn withdraw(backend: &dyn Backend, key: &str, sealed: &[u8]) -> Result<bool> {
-    match backend.get(key).await? {
+    match backend.get_uncached(key).await? {
         (stored, Some(etag)) if stored == sealed => Ok(backend.delete_cas(key, &etag).await? == Cas::Ok),
         _ => Ok(false),
     }
@@ -560,14 +596,14 @@ async fn withdraw(backend: &dyn Backend, key: &str, sealed: &[u8]) -> Result<boo
 /// one if it is still the version that was copied. `false` if there was
 /// nothing at `old_key` to move.
 async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_key: &str) -> Result<bool> {
-    let (sealed, Some(old_etag)) = backend.get(old_key).await? else {
+    let (sealed, Some(old_etag)) = backend.get_uncached(old_key).await? else {
         return Ok(false); // already moved (or released) by someone else
     };
     let plain = cipher.open(old_key, &sealed)?;
     let resealed = cipher.seal(new_key, &plain, CompressionStrategy::None)?;
     let created = backend.put_cas(new_key, resealed.clone(), None).await? == Cas::Ok;
     if !created {
-        let (existing, Some(new_etag)) = backend.get(new_key).await? else {
+        let (existing, Some(new_etag)) = backend.get_uncached(new_key).await? else {
             return Ok(true); // released since the conflict, the next pass looks again
         };
         // A different value holds the segment under the current layout, and
