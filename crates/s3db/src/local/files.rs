@@ -651,7 +651,7 @@ impl Backend for FilesBackend {
         self.scan(prefix, None, usize::MAX).await
     }
 
-    /// Stops at the page's end: see [`walk_dir`].
+    /// Stops at the page's end: see `walk_dir`.
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<ListPage> {
         // One key past the page proves that more remain.
         let cap = if limit == 0 { 0 } else { limit.saturating_add(1) };
