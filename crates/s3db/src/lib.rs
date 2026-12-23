@@ -52,6 +52,7 @@ pub mod ordinal;
 pub mod payload;
 pub mod range;
 mod redact;
+mod reindex;
 pub mod request_cache;
 pub mod resilience;
 #[cfg(feature = "rest")]
@@ -98,6 +99,7 @@ pub use payload::{
     MAX_OBJECT_BYTES, SweepReport, count_prefix, delete_object, delete_prefix, get_json, list_all_keys, put_json,
 };
 pub use range::RangeBackend;
+pub use reindex::{ReindexConflict, ReindexReport};
 pub use request_cache::RequestCache;
 pub use resilience::{
     CircuitBreakerConfig, MeteredBackend, ResilienceConfig, ResilientBackend, RetryBackend, ThrottledBackend,

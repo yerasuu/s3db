@@ -28,7 +28,12 @@
 //! the same id. Several collections may share an id.
 //!
 //! **A collection, not a bucket.** Secondary, multi and sharded indexes, LSM
-//! tables and `.conf/encryption.json` are not part of it. A backup sealed under
+//! tables and `.conf/encryption.json` are not part of it. In a restored bucket
+//! every lookup by an indexed value misses, and a unique one can be claimed by
+//! somebody else, until its index is made again from the entries: call
+//! [`crate::SecondaryIndex::reindex`], [`crate::MultiIndex::reindex`] or
+//! [`crate::ShardedIndex::reindex`] for each (`reindex_<field>` with
+//! `#[derive(Entity)]`) before letting writers in. A backup sealed under
 //! a bucket's own cipher can't be opened without that bucket's
 //! `.conf/encryption.json`: keep a copy elsewhere. Restoring writes over a live
 //! entry of the same name without archiving the value it replaces, and leaves
@@ -855,6 +860,9 @@ async fn restore_keys(
 /// [`Collection::created_at`] is what it was in the backup. To a
 /// [`crate::ReadSnapshot`] of the destination, an entry that wasn't there exists
 /// since the restore.
+///
+/// The indexes over the collection are not restored: see this module's doc for
+/// making them again.
 ///
 /// A restore can only be finished with the same backup. If that one is damaged or
 /// lost halfway through, [`abandon_restore`] gives it up.

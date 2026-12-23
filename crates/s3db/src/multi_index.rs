@@ -41,9 +41,11 @@
 use crate::backend::{Backend, Cas};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::Cipher;
+use crate::collection::Collection;
 use crate::index::Segment;
 use crate::naming::validate_path;
 use crate::payload::{SweepReport, delete_confirmed, get_json, put_json, sweep_prefix};
+use crate::reindex::{Entities, ReindexReport};
 use anyhow::{Context, Result, bail};
 use futures::stream::{StreamExt, TryStreamExt};
 use serde::Serialize;
@@ -150,6 +152,49 @@ impl MultiIndex {
     /// answer and there's no payload worth denormalizing.
     pub async fn add_member(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str, member: &str) -> Result<()> {
         self.add(backend, cipher, raw, member, &()).await
+    }
+
+    /// Adds every membership the entries of `collection` have, for an index that was
+    /// lost: a backup doesn't include them, so run this after restoring into
+    /// another bucket.
+    ///
+    /// `members` gives, for an entry and its name, each value it has with the
+    /// member to record under it, usually that name, and the payload.
+    ///
+    /// Only adds, as [`Self::add`] does: a membership already there gets the new
+    /// payload, so an interrupted run is simply run again, and one no entry has
+    /// any more stays until [`Self::clear`] or [`Self::try_remove`]. Nothing else
+    /// may write to the collection meanwhile, or a member can be added after the
+    /// entry gave the value up.
+    ///
+    /// # Errors
+    ///
+    /// When an entry can't be read or its value isn't one this index takes. The
+    /// error names the entry; those listed before it are indexed, the rest aren't.
+    pub async fn reindex<T, P, I>(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        collection: &Collection,
+        members: impl Fn(&str, &T) -> I,
+    ) -> Result<ReindexReport>
+    where
+        T: DeserializeOwned + Default,
+        P: Serialize,
+        I: IntoIterator<Item = (String, String, P)>,
+    {
+        let mut report = ReindexReport::default();
+        let mut entities = Entities::new(backend, cipher, collection);
+        while let Some((name, entity)) = entities.next::<T>().await? {
+            report.entities += 1;
+            for (raw, member, payload) in members(&name, &entity) {
+                self.add(backend, cipher, &raw, &member, &payload)
+                    .await
+                    .with_context(|| format!("reindex: couldn't index entry {name:?}"))?;
+                report.record(&name, raw, true);
+            }
+        }
+        Ok(report)
     }
 
     /// Best-effort [`Self::try_remove`]: a delete that doesn't land goes

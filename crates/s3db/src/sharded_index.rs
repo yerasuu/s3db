@@ -60,10 +60,11 @@
 
 use crate::backend::{Backend, Cas, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::collection::MAX_UPDATE_ATTEMPTS;
+use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
 use crate::index::Segment;
 use crate::metrics::{MetricsRecorder, escape_label_value};
 use crate::payload::{decode, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, put_json};
+use crate::reindex::{Entities, ReindexReport};
 use crate::shard::shard_of;
 use crate::txn::sealed_hash;
 use anyhow::{Context, Result, anyhow, bail};
@@ -436,10 +437,20 @@ impl ShardedIndex {
         cipher: &Cipher,
         raw: &str,
     ) -> Result<(Option<T>, Option<String>)> {
-        let mut epoch = self.current_epoch(backend, cipher, Read::Cached).await?;
+        self.resolve_through(backend, cipher, raw, Read::Cached).await
+    }
+
+    async fn resolve_through<T: DeserializeOwned + Default>(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        raw: &str,
+        read: Read,
+    ) -> Result<(Option<T>, Option<String>)> {
+        let mut epoch = self.current_epoch(backend, cipher, read).await?;
         for _ in 0..MAX_EPOCH_CHANGES {
-            let found = self.find(backend, cipher, raw, epoch, Read::Cached).await?;
-            let now = self.fetch_epoch(backend, cipher, Read::Cached).await?;
+            let found = self.find(backend, cipher, raw, epoch, read).await?;
+            let now = self.fetch_epoch(backend, cipher, read).await?;
             if now.prefix_bits != epoch.prefix_bits {
                 epoch = now;
                 continue;
@@ -450,6 +461,62 @@ impl ShardedIndex {
             return Ok((Some(decode(&key, &claim?.value)?), Some(etag)));
         }
         Err(self.epoch_kept_changing())
+    }
+
+    /// Claims what every entry of `collection` should have here, exactly as
+    /// [`crate::SecondaryIndex::reindex`] does, conflicts and errors included.
+    ///
+    /// An index that lost everything, its layout record too, starts over
+    /// unsharded: rebalance it again if it needs to be. With claims left but no
+    /// record, this fails like any other call.
+    pub async fn reindex<T, P, I>(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        collection: &Collection,
+        pointers: impl Fn(&str, &T) -> I,
+    ) -> Result<ReindexReport>
+    where
+        T: DeserializeOwned + Default,
+        P: Serialize + DeserializeOwned + Default + PartialEq,
+        I: IntoIterator<Item = (String, P)>,
+    {
+        let mut report = ReindexReport::default();
+        let mut entities = Entities::new(backend, cipher, collection);
+        while let Some((name, entity)) = entities.next::<T>().await? {
+            report.entities += 1;
+            for (raw, pointer) in pointers(&name, &entity) {
+                let held = self
+                    .claim_or_match(backend, cipher, &raw, &pointer)
+                    .await
+                    .with_context(|| format!("reindex: couldn't index entry {name:?}"))?;
+                report.record(&name, raw, held);
+            }
+        }
+        Ok(report)
+    }
+
+    /// Whether `raw` points at `value` once this returns, claiming it if it was
+    /// free.
+    async fn claim_or_match<T>(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str, value: &T) -> Result<bool>
+    where
+        T: Serialize + DeserializeOwned + Default + PartialEq,
+    {
+        for _ in 0..MAX_UPDATE_ATTEMPTS {
+            if self.claim_once(backend, cipher, raw, value).await? {
+                return Ok(true);
+            }
+            let (held, _) = self.resolve_through::<T>(backend, cipher, raw, Read::Uncached).await?;
+            // `None`: released since the claim was refused.
+            if let Some(held) = held {
+                return Ok(held == *value);
+            }
+        }
+        bail!(
+            "{}/{}: one value was claimed and released {MAX_UPDATE_ATTEMPTS} times during one call",
+            self.root,
+            self.kind
+        )
     }
 
     /// Frees `raw` in every layout it is in. Releasing a segment nobody

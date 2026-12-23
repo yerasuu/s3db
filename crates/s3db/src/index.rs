@@ -11,9 +11,11 @@
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
+use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
 use crate::naming::validate_segment;
-use crate::payload::{decode, delete_confirmed, get_json, put_json};
+use crate::payload::{decode, delete_confirmed, get_json, get_json_uncached, put_json};
 use crate::range::as_range;
+use crate::reindex::{Entities, ReindexReport};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -262,6 +264,76 @@ impl SecondaryIndex {
     /// safe unless somebody else could have claimed it since.
     pub async fn release(&self, backend: &dyn Backend, raw: &str) -> Result<()> {
         delete_confirmed(backend, &self.key(raw)?).await
+    }
+
+    /// Claims what every entry of `collection` should have here, for an index that
+    /// was lost: a backup doesn't include them, so run this after restoring into
+    /// another bucket, before anybody can claim one of the values.
+    ///
+    /// `pointers` gives, for an entry and its name, each value to claim with what
+    /// it points at: an `Option` if it is at most one, a `Vec` if it can be more.
+    /// `#[derive(Entity)]` has `reindex_<field>`, which knows both.
+    ///
+    /// Only adds. What is already claimed stays as it is: with an equal pointer it
+    /// counts as done, so an interrupted run is simply run again, and with another
+    /// it goes to [`ReindexReport::conflicts`], for the caller to settle
+    /// ([`Self::put_raw`] replaces a pointer). Of two entries with the same value,
+    /// the one listed first gets it.
+    ///
+    /// Nothing else may write to the collection meanwhile: a value that an entry
+    /// gives up between being read and being claimed here stays claimed.
+    ///
+    /// An index filled through [`Self::claim_once_typed`] can't be made this way.
+    ///
+    /// # Errors
+    ///
+    /// When an entry can't be read or its value isn't one this index takes. The
+    /// error names the entry; those listed before it are indexed, the rest aren't.
+    pub async fn reindex<T, P, I>(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        collection: &Collection,
+        pointers: impl Fn(&str, &T) -> I,
+    ) -> Result<ReindexReport>
+    where
+        T: DeserializeOwned + Default,
+        P: Serialize + DeserializeOwned + Default + PartialEq,
+        I: IntoIterator<Item = (String, P)>,
+    {
+        let mut report = ReindexReport::default();
+        let mut entities = Entities::new(backend, cipher, collection);
+        while let Some((name, entity)) = entities.next::<T>().await? {
+            report.entities += 1;
+            for (raw, pointer) in pointers(&name, &entity) {
+                let held = self
+                    .claim_or_match(backend, cipher, &raw, &pointer)
+                    .await
+                    .with_context(|| format!("reindex: couldn't index entry {name:?}"))?;
+                report.record(&name, raw, held);
+            }
+        }
+        Ok(report)
+    }
+
+    /// Whether `raw` points at `value` once this returns, claiming it if it was
+    /// free.
+    async fn claim_or_match<T>(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str, value: &T) -> Result<bool>
+    where
+        T: Serialize + DeserializeOwned + Default + PartialEq,
+    {
+        let key = self.key(raw)?;
+        for _ in 0..MAX_UPDATE_ATTEMPTS {
+            if self.claim_once(backend, cipher, raw, value).await? {
+                return Ok(true);
+            }
+            let (held, etag) = get_json_uncached::<T>(backend, &key, cipher).await?;
+            // `None`: released since the claim was refused.
+            if etag.is_some() {
+                return Ok(held == *value);
+            }
+        }
+        bail!("{key} was claimed and released {MAX_UPDATE_ATTEMPTS} times during one call")
     }
 
     /// Same key shape as [`Self::key`], but for an [`IndexKey`] instead of

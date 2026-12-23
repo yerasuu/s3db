@@ -77,6 +77,8 @@ enum Segment {
 /// `find_by_<field>` finds nothing until `claim_<field>` has run. `delete`
 /// doesn't release either. To change an indexed value, `release_<field>` while
 /// the struct still holds the old one, then claim the new one.
+/// `reindex_<field>` claims it for every stored entry, after restoring a backup,
+/// which has no indexes.
 #[proc_macro_derive(Entity, attributes(entity))]
 pub fn derive_entity(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -239,6 +241,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         let claim = format_ident!("claim_{}", plain_ident);
         let release = format_ident!("release_{}", plain_ident);
         let claim_op = format_ident!("{}_claim_op", plain_ident);
+        let reindex = format_ident!("reindex_{}", plain_ident);
 
         index_items.push(quote! {
             #[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -258,6 +261,12 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             quote! { self.#field_ident.as_deref() }
         } else {
             quote! { Some(self.#field_ident.as_str()) }
+        };
+
+        let raw_of_entity = if index.is_optional {
+            quote! { entity.#field_ident.as_deref() }
+        } else {
+            quote! { Some(entity.#field_ident.as_str()) }
         };
 
         let matches_expr = if index.is_optional {
@@ -288,6 +297,17 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 let Some(pointer) = pointer else { return Ok(None) };
                 let (entity, _etag) = Self::get(backend, cipher, &pointer.#pointer_field).await?;
                 Ok(entity.filter(|entity| #matches_expr))
+            }
+
+            /// Claims `#field_ident` for every stored entity that has one, after
+            /// restoring a backup, which has no indexes -- see
+            /// [`s3db::SecondaryIndex::reindex`] for what it does with a value
+            /// that is already claimed.
+            pub async fn #reindex(backend: &dyn s3db::Backend, cipher: &s3db::Cipher) -> anyhow::Result<s3db::ReindexReport> {
+                Self::#const_name.reindex(backend, cipher, &Self::COLLECTION, |_name: &str, entity: &Self| {
+                    let raw: Option<&str> = #raw_of_entity;
+                    raw.map(|raw| (raw.to_string(), #pointer_name { #pointer_field: entity.#key_field.as_str().to_string() }))
+                }).await
             }
 
             /// Best-effort release of this `#field_ident` claim — a no-op if
