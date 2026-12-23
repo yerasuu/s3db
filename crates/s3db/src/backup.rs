@@ -366,6 +366,13 @@ async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, key: &str, name: &str) -> R
     // instead of refusing it outright.
     validate_path(name, "entity name")?;
     let tombstone = read_tombstone(ctx, key).await?;
+    // Created again since the backup, or deleted while it was being taken. The
+    // tombstone would call a live entry deleted, and keep naming an older
+    // archived version as the way back to it.
+    let entry_key = ctx.collection.key(name)?;
+    if ctx.dest_backend.get_uncached(&entry_key).await?.1.is_some() {
+        return Ok(());
+    }
     let dest_tombstone_key = format!("{}/.deleted/{name}.json", ctx.collection.prefix);
     let (_, mut current_etag) = ctx.dest_backend.get(&dest_tombstone_key).await?;
     for _ in 0..3 {
@@ -466,6 +473,11 @@ async fn check_backup(
 ///
 /// The whole backup is read once before the first write, so one that is
 /// incomplete or damaged is refused with the collection as it was.
+///
+/// Over a collection that isn't empty, entries the backup doesn't have are left
+/// alone: one created again after the delete the backup recorded stays, and
+/// doesn't get that tombstone. An entry deleted after the backup comes back, but
+/// the tombstone of that delete stays too.
 pub async fn restore_collection(
     backup_backend: &dyn Backend,
     backup_cipher: &Cipher,

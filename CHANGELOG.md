@@ -383,6 +383,8 @@ Changes since v0.6.3.
 - `restore_collection` reads the whole backup before its first write. A missing or
   damaged object used to leave the collection half restored, and closed to the
   restore of any other backup.
+- `restore_collection` no longer adds the backup's tombstone to an entry created
+  again since, which left it live and deleted at once.
 
 ### Migrations
 

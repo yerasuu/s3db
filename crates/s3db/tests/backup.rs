@@ -198,6 +198,30 @@ async fn an_unusable_backup_changes_nothing_and_blocks_nothing() {
     }
 }
 
+#[tokio::test]
+async fn an_entry_created_again_after_the_backup_gets_no_tombstone() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = local(dir.path());
+    for name in ["again", "gone"] {
+        put(&live, &USERS, name, 1).await;
+        USERS.delete(&live, &cipher(), name).await.unwrap();
+    }
+    back_up(&live, &live, &USERS).await.unwrap();
+    put(&live, &USERS, "again", 2).await;
+    for name in ["again", "gone"] {
+        USERS.forget_tombstone(&live, &cipher(), name).await.unwrap();
+    }
+
+    restore_collection(&live, &cipher(), &live, &cipher(), &USERS, "daily")
+        .await
+        .unwrap();
+
+    assert_eq!(entries(&live, &USERS).await, named(&[("again", 2)]));
+    let tombstones = USERS.list_tombstones(&live, &cipher()).await.unwrap();
+    let names: Vec<_> = tombstones.into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["gone"]);
+}
+
 /// Live keys of the two never meet: one's entries end in `/meta.json`.
 #[tokio::test]
 async fn collections_with_nested_prefixes_share_a_backup_id() {
