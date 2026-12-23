@@ -1,5 +1,7 @@
 use crate::faulty::{Fault, Faulty, Op};
-use s3db::{Cas, Cipher, Collection, PurgeState, Tombstone};
+use s3db::cipher::SALT_LEN;
+use s3db::ttl::{expire_due, set_expiry};
+use s3db::{Backend, Cas, Cipher, Collection, ExpiryConfig, PurgeState, Tombstone};
 use std::sync::Arc;
 
 const USERS: Collection = Collection::new("users");
@@ -96,4 +98,88 @@ async fn deleting_again_settles_an_unconfirmed_delete() {
     );
     USERS.restore::<u32>(backend.as_ref(), &cipher, "a").await.unwrap();
     assert_eq!(value(&backend, &cipher).await, Some(5));
+}
+
+/// Deleting on would leave a tombstone with nothing behind it.
+#[tokio::test]
+async fn an_entry_that_cannot_be_archived_is_not_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    write(&backend, &cipher, 1).await;
+    let etag = backend.get(ENTRY).await.unwrap().1.unwrap();
+
+    backend.next(Op::Put, &format!("users/.history/a/{etag}.json"), Fault::Fail);
+    assert!(USERS.delete(backend.as_ref(), &cipher, "a").await.is_err());
+    assert_eq!(value(&backend, &cipher).await, Some(1));
+    assert_eq!(tombstone(&backend, &cipher).await, None);
+
+    USERS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+    USERS.restore::<u32>(backend.as_ref(), &cipher, "a").await.unwrap();
+    assert_eq!(value(&backend, &cipher).await, Some(1));
+}
+
+#[tokio::test]
+async fn a_soft_expiry_that_cannot_archive_keeps_the_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    write(&backend, &cipher, 1).await;
+    set_expiry(backend.as_ref(), &cipher, &USERS, "a", 1_000).await.unwrap();
+    let etag = backend.get(ENTRY).await.unwrap().1.unwrap();
+    let soft = ExpiryConfig { soft: true };
+
+    backend.next(Op::Put, &format!("users/.history/a/{etag}.json"), Fault::Fail);
+    assert!(
+        expire_due(backend.as_ref(), &cipher, &USERS, 5_000, &soft)
+            .await
+            .is_err()
+    );
+    assert_eq!(value(&backend, &cipher).await, Some(1));
+
+    // The next sweep finishes it.
+    expire_due(backend.as_ref(), &cipher, &USERS, 5_000, &soft)
+        .await
+        .unwrap();
+    assert_eq!(value(&backend, &cipher).await, None);
+    USERS.restore::<u32>(backend.as_ref(), &cipher, "a").await.unwrap();
+}
+
+#[tokio::test]
+async fn an_entry_that_does_not_open_is_only_deleted_when_asked_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let other = Cipher::derive("another passphrase", &[1u8; SALT_LEN]).unwrap();
+    write(&backend, &other, 1).await;
+
+    let err = USERS.delete(backend.as_ref(), &cipher, "a").await.unwrap_err();
+    assert!(format!("{err:#}").contains("delete_without_archive"), "{err:#}");
+    assert_eq!(value(&backend, &other).await, Some(1));
+    assert_eq!(tombstone(&backend, &cipher).await, None);
+
+    USERS
+        .delete_without_archive(backend.as_ref(), &cipher, "a")
+        .await
+        .unwrap();
+    assert_eq!(backend.get(ENTRY).await.unwrap().1, None);
+    let tombstone = tombstone(&backend, &cipher).await.unwrap();
+    assert_eq!(tombstone.purge_state, PurgeState::Purged);
+    assert_eq!(tombstone.restore_etag, None);
+    assert!(USERS.restore::<u32>(backend.as_ref(), &cipher, "a").await.is_err());
+}
+
+/// A sweep can't finish this one later: its tombstone names no version.
+#[tokio::test]
+async fn an_unconfirmed_delete_without_archive_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    write(&backend, &cipher, 1).await;
+
+    backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
+    let deleted = USERS.delete_without_archive(backend.as_ref(), &cipher, "a").await;
+    assert!(deleted.is_err());
+
+    USERS
+        .delete_without_archive(backend.as_ref(), &cipher, "a")
+        .await
+        .unwrap();
+    assert_eq!(value(&backend, &cipher).await, None);
 }

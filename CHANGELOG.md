@@ -124,6 +124,10 @@ Changes since v0.6.3.
 - `delete_prefix` refuses a prefix that covers or lies inside `.conf/`: `"."` or
   `".conf"` deleted `.conf/encryption.json`, and with it access to all data.
   Delete what is really meant to go there (an old backup) key by key.
+- `Collection::delete`, and a soft expiry, return an error and delete nothing when
+  the copy `restore` needs can't be stored, or when the entry can't be decrypted
+  (it may be sealed under another key). They used to delete it for good.
+  `Collection::delete_without_archive` removes such an entry on purpose.
 
 ### Security
 

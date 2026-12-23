@@ -36,7 +36,8 @@ pub struct Tombstone {
     pub purge_state: PurgeState,
     /// The archived-history etag ([`Collection::get_version`]) that held
     /// this entry's value at the moment it was deleted -- `None` if the
-    /// entry either didn't exist or couldn't be archived, in which case
+    /// entry didn't exist or was deleted without keeping a copy
+    /// ([`Collection::delete_without_archive`]), in which case
     /// [`Collection::restore`] has nothing to bring back.
     pub restore_etag: Option<String>,
 }
@@ -128,6 +129,15 @@ pub enum Update {
     /// Leave the stored value as it is; [`Collection::update`] returns it
     /// without writing.
     Keep,
+}
+
+/// What a delete does about the copy [`Collection::restore`] needs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Archive {
+    /// Nothing is deleted unless the copy is stored.
+    Required,
+    /// The value is discarded for good.
+    Skip,
 }
 
 /// How one [`Collection::purge_soft`] attempt ended.
@@ -479,11 +489,33 @@ impl Collection {
     ///
     /// # Errors
     ///
-    /// When the entry can't be read, when the tombstone can't be written
-    /// (nothing was deleted), when other writers keep winning the race, or
-    /// when the backend refuses the delete in a way no retry fixes -- a
-    /// backend without [`Backend::delete_cas`] among them.
+    /// When the entry can't be read, can't be decrypted or can't be archived,
+    /// or when the tombstone can't be written: nothing was deleted then. Also
+    /// when other writers keep winning the race, or when the backend refuses
+    /// the delete in a way no retry fixes -- a backend without
+    /// [`Backend::delete_cas`] among them.
+    ///
+    /// An entry that doesn't decrypt is refused because it may only be sealed
+    /// under another key. [`Self::delete_without_archive`] removes it anyway.
     pub async fn delete(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<()> {
+        self.delete_with(backend, cipher, name, Archive::Required).await
+    }
+
+    /// Deletes `name` **for good**: no copy is kept, so [`Self::restore`] can't
+    /// bring it back. This is what removes an entry [`Self::delete`] refuses
+    /// because it can't be decrypted -- damaged, or sealed under a key that is
+    /// lost. Its tombstone records the delete, with nothing to restore.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::delete`], and also when the backend doesn't confirm the
+    /// delete: the entry may still be there, and since no sweep can finish this
+    /// one, call it again.
+    pub async fn delete_without_archive(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<()> {
+        self.delete_with(backend, cipher, name, Archive::Skip).await
+    }
+
+    async fn delete_with(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, archive: Archive) -> Result<()> {
         let key = self.key(name)?;
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
             // A real, hard error here (not `Ok((_, None))`, which is `get`'s own
@@ -496,9 +528,13 @@ impl Collection {
             let Some(etag) = etag else {
                 return self.settle_absent(backend, cipher, name).await;
             };
-            match self.purge_soft(backend, cipher, name, &sealed, &etag).await? {
+            let attempt_outcome = match archive {
+                Archive::Required => self.purge_soft(backend, cipher, name, &sealed, &etag).await?,
+                Archive::Skip => self.purge_recorded(backend, cipher, name, &etag, None).await?,
+            };
+            match attempt_outcome {
                 SoftPurge::Confirmed => return Ok(()),
-                SoftPurge::Unconfirmed(e) if crate::backend::is_permanent(&e) => {
+                SoftPurge::Unconfirmed(e) if archive == Archive::Skip || crate::backend::is_permanent(&e) => {
                     return Err(e.context(format!("deleting {name}")));
                 }
                 SoftPurge::Unconfirmed(e) => {
@@ -524,13 +560,26 @@ impl Collection {
         sealed: &[u8],
         etag: &str,
     ) -> Result<SoftPurge> {
-        let key = self.key(name)?;
-        let restore_etag = self
-            .archive_for_delete(backend, cipher, name, &key, sealed, etag)
-            .await?;
+        self.archive_for_delete(backend, cipher, name, sealed, etag).await?;
+        self.purge_recorded(backend, cipher, name, etag, Some(etag.to_string()))
+            .await
+    }
 
+    /// The part of [`Self::purge_soft`] after the archive: a tombstone naming
+    /// `restore_etag`, then the delete.
+    async fn purge_recorded(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        etag: &str,
+        restore_etag: Option<String>,
+    ) -> Result<SoftPurge> {
+        let key = self.key(name)?;
         let tombstone_key = self.tombstone_key(name)?;
-        let (_, tomb_etag) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await?;
+        // Only its etag: a tombstone that doesn't open is no reason to keep the
+        // entry, and may well be sealed under the same lost key.
+        let (_, tomb_etag) = backend.get(&tombstone_key).await?;
         let pending = Tombstone {
             deleted_at_ms: now_ms(),
             purge_state: PurgeState::Pending,
@@ -585,43 +634,34 @@ impl Collection {
 
     /// Re-encrypts `name`'s current sealed bytes under its own
     /// `.history/{etag}.json` key (new AAD, since AAD binds to the exact S3
-    /// key) and returns that etag on success -- the exact archive
-    /// [`Self::restore`] later reads back by way of the tombstone's
-    /// `restore_etag`. `None` if the archive write/decrypt failed --
-    /// best-effort: a failure to archive just means a later `restore` on
-    /// this particular delete won't have anything to bring back.
+    /// key) -- the exact archive [`Self::restore`] later reads back by way of
+    /// the tombstone's `restore_etag`. An error is the caller's cue to delete
+    /// nothing: the live entry is the only copy there is.
     async fn archive_for_delete(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
-        key: &str,
         sealed: &[u8],
         etag: &str,
-    ) -> Result<Option<String>> {
-        let plaintext = match cipher.open(key, sealed) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "couldn't decrypt entry to archive it before deleting");
-                return Ok(None);
-            }
-        };
+    ) -> Result<()> {
+        let plaintext = cipher.open(&self.key(name)?, sealed).with_context(|| {
+            format!(
+                "{name} can't be decrypted, so no copy of it can be kept and it was not deleted; \
+                 delete_without_archive removes it for good"
+            )
+        })?;
         let history_key = self.history_key(name, etag)?;
         let resealed = cipher.seal(&history_key, &plaintext, CompressionStrategy::None)?;
         // Create-only, but idempotent in practice: the same etag always
         // archives the same content, so a `Cas::Conflict` here just means
         // this exact archive entry already exists (a prior delete attempt
         // that got this far but failed later) -- fine either way.
-        match backend.put_cas(&history_key, resealed, None).await {
-            Ok(_) => {
-                self.archive_history_timestamp(backend, cipher, name, etag).await?;
-                Ok(Some(etag.to_string()))
-            }
-            Err(e) => {
-                tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "couldn't archive entry before deleting it");
-                Ok(None)
-            }
-        }
+        backend
+            .put_cas(&history_key, resealed, None)
+            .await
+            .with_context(|| format!("archiving {name} before deleting it; it was not deleted"))?;
+        self.archive_history_timestamp(backend, cipher, name, etag).await
     }
 
     /// Undoes a [`Self::delete`]: re-writes `name` from the archived
