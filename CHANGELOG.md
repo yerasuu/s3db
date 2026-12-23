@@ -136,6 +136,11 @@
   error; those already left are resolved. With names of 255 bytes at most, that is
   a key over 180 bytes in `run_update` (its lock holds it in base64), and one with
   a segment over 246 bytes, or a NUL, in either. These errors are no longer retried.
+- `files` engine: a `run_update` that creates both `a` and `a/b`, which can't be a
+  file and a directory at once, writes nothing and returns an error. It used to
+  commit, write `a` and only then fail, with its locks and record left behind and
+  every `recover_stale_updates` returning an error. One that clashes with a key
+  already stored fails as before, but no longer leaves its locks for the sweep.
 
 ## v0.7.0 - 2026-12-23
 

@@ -89,6 +89,8 @@ tokio::task_local! {
     static RETRIED_ABOVE: ();
     /// Set while a key is read by [`before_creating`].
     static BEFORE_CREATING: ();
+    /// The keys given to [`before_committing`] while it reads one of them.
+    static COMMITTING: Arc<[String]>;
 }
 
 /// Tells the decorators above a driver that a delete it is reporting as
@@ -123,6 +125,22 @@ pub(crate) async fn before_creating<F: Future>(read: F) -> F::Output {
 /// Whether the read being run comes from [`before_creating`].
 pub(crate) fn is_before_creating() -> bool {
     BEFORE_CREATING.try_with(|()| ()).is_ok()
+}
+
+/// Runs `read`, the read of a key about to be created by a batch that isn't
+/// committed yet: `keys`, all of its keys in order. The driver fails, with a
+/// [`permanent`] error, if it can't store this one next to what it holds or to the rest of `keys`.
+///
+/// Not [`refused`], since deleting the other key can make room for it, and only
+/// before the commit point: recovery has to keep a committed value it can't
+/// write yet.
+pub(crate) async fn before_committing<F: Future>(keys: Arc<[String]>, read: F) -> F::Output {
+    COMMITTING.scope(keys, read).await
+}
+
+/// The batch of the [`before_committing`] the read being run comes from.
+pub(crate) fn committing() -> Option<Arc<[String]>> {
+    COMMITTING.try_with(Arc::clone).ok()
 }
 
 /// Runs `delete` and returns the keys it gave [`report_transient_delete`],

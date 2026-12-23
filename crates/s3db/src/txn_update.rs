@@ -19,7 +19,7 @@
 //!    attempt — nothing has been applied yet, so aborting is free.
 //! 3. Re-read every key and check its etag still matches what the caller
 //!    expected (and that a create-only op's key still doesn't exist, and is one
-//!    the store would take). This is the check the locks make meaningful: no
+//!    the store would take next to the others). This is the check the locks make meaningful: no
 //!    other transaction can invalidate it between here and step 5.
 //! 4. CAS the record to `Committed`. This is the point of no return: past it
 //!    the transaction *has happened* and any interruption is finished by
@@ -75,7 +75,7 @@
 //! one made mid-transaction, and is overwritten like one.
 
 use crate::atomic::{BatchOp, BatchOutcome, as_atomic};
-use crate::backend::{Backend, Cas, before_creating, is_refused};
+use crate::backend::{Backend, Cas, before_committing, before_creating, is_permanent, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::index::Segment;
@@ -85,6 +85,7 @@ use crate::txn::{put_state, warn_skipped};
 use crate::typed_value::{self, Packed};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Records and locks live under `.conf/`, alongside every other piece of
@@ -305,11 +306,17 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     }
 
     // Phase 3: the etags the caller expected must still hold.
+    let keys: Arc<[String]> = record.ops.iter().map(|op| op.key.clone()).collect();
     for op in &record.ops {
-        let (_body, current) = match read_target(backend, op).await {
+        let read = read_target(backend, op);
+        let read = match op.expected_etag {
+            Some(_) => read.await,
+            None => before_committing(Arc::clone(&keys), read).await,
+        };
+        let (_body, current) = match read {
             Ok(read) => read,
             // Past the commit point it would be too late to find out.
-            Err(error) if is_refused(&error) => {
+            Err(error) if is_permanent(&error) => {
                 abandon(backend, cipher, &record, record.ops.len()).await;
                 return Err(error);
             }
@@ -520,7 +527,7 @@ async fn delete_lock(backend: &dyn Backend, key: &str, etag: &str) -> Result<()>
         Ok(_) => Ok(()),
         // A backend without conditional deletes. Not deleting at all isn't an
         // option: a lock that is never released blocks its key for good.
-        Err(error) if crate::backend::is_permanent(&error) => {
+        Err(error) if is_permanent(&error) => {
             if backend.get_uncached(key).await?.1.as_deref() != Some(etag) {
                 return Ok(());
             }

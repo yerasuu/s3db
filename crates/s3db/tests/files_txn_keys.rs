@@ -60,24 +60,28 @@ async fn assert_run_is_undone(key: &str) {
     assert_eq!(keys(&*backend).await, [""; 0], "{key:?}");
 }
 
+fn bare_and_decorated(root: &Path, spool: &Path) -> [Arc<dyn Backend>; 2] {
+    let backend = files(root);
+    let config = ResilienceConfig {
+        local_dir: spool.into(),
+        ..ResilienceConfig::default()
+    };
+    let stack = build_resilient_backend(backend.clone(), config, Arc::new(NoopMetrics));
+    [backend, stack.backend]
+}
+
 /// A `run_update` creating `key` fails with nothing left, sweep or no sweep,
 /// both on the bare driver and through the decorators.
 async fn assert_update_writes_nothing(key: &str) {
     let dir = tempfile::tempdir().unwrap();
     let spool = tempfile::tempdir().unwrap();
-    let backend = files(dir.path());
-    let config = ResilienceConfig {
-        local_dir: spool.path().into(),
-        ..ResilienceConfig::default()
-    };
-    let stack = build_resilient_backend(backend.clone(), config, Arc::new(NoopMetrics));
-    for backend in [&backend, &stack.backend] {
+    for backend in bare_and_decorated(dir.path(), spool.path()) {
         let ops = vec![
             UpdateOp::create("!first".into(), &1i64).unwrap(),
             UpdateOp::create(key.into(), &2i64).unwrap(),
         ];
-        assert!(run_update(&**backend, &cipher(), ops).await.is_err(), "{key:?}");
-        assert_eq!(keys(&**backend).await, [""; 0], "{key:?}");
+        assert!(run_update(&*backend, &cipher(), ops).await.is_err(), "{key:?}");
+        assert_eq!(keys(&*backend).await, [""; 0], "{key:?}");
     }
 }
 
@@ -192,4 +196,38 @@ async fn a_dead_update_whose_lock_has_a_name_too_long_is_rolled_back() {
 
     assert_eq!(sweep_updates(&*backend).await, 1);
     assert_eq!(keys(&*backend).await, [""; 0]);
+}
+
+/// On disk a path is a file or a directory, never both.
+#[tokio::test]
+async fn an_update_creating_a_key_below_another_writes_nothing() {
+    for (upper, lower) in [("data/a", "data/a/b"), ("data/a", "data/a/b/c"), ("!first", "!first/b")] {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = tempfile::tempdir().unwrap();
+        for backend in bare_and_decorated(dir.path(), spool.path()) {
+            let ops = [upper, "data/a.x", lower].map(|key| UpdateOp::create(key.into(), &1i64).unwrap());
+            assert!(run_update(&*backend, &cipher(), ops.into()).await.is_err(), "{lower}");
+            assert_eq!(keys(&*backend).await, [""; 0], "{lower}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_update_clashing_with_a_stored_key_writes_nothing() {
+    for (stored, key) in [
+        ("data/a", "data/a/b"),
+        ("data/a", "data/a/b/c"),
+        ("data/a/b", "data/a"),
+        ("data/a/b/c", "data/a"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = tempfile::tempdir().unwrap();
+        for backend in bare_and_decorated(dir.path(), spool.path()) {
+            let _ = put_json(&*backend, stored, &7i64, None, &cipher()).await.unwrap();
+            let ops = ["!first", key].map(|key| UpdateOp::create(key.into(), &1i64).unwrap());
+            assert!(run_update(&*backend, &cipher(), ops.into()).await.is_err(), "{key}");
+            assert_eq!(keys(&*backend).await, [stored], "{key}");
+            assert_eq!(number(&*backend, stored).await, 7, "{key}");
+        }
+    }
 }

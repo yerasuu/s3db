@@ -211,6 +211,36 @@ impl FilesBackend {
         Ok(exists(&self.data_path(key)).await? || exists(&self.rev_path(key)).await?)
     }
 
+    /// Fails if `key` can't be created because a path is either a file or a
+    /// directory: `a` and `a/b` can't both be objects, whether the other one is
+    /// stored or about to be, in `batch` (sorted). A directory outlives the
+    /// objects in it, so its name stays taken after they are deleted.
+    async fn refuse_clash(&self, key: &str, batch: &[String]) -> Result<()> {
+        // Looking only upwards is enough within the batch: of two keys that
+        // clash, the longer one finds the other.
+        for (end, _) in key.match_indices('/') {
+            let parent = &key[..end];
+            if batch.binary_search_by(|other| other.as_str().cmp(parent)).is_ok()
+                || metadata(&self.data_path(parent))
+                    .await?
+                    .is_some_and(|found| !found.is_dir())
+            {
+                return Err(permanent(anyhow::anyhow!(
+                    "can't create {key:?}: the `files` engine can't hold it together with {parent:?}"
+                )));
+            }
+        }
+        if metadata(&self.data_path(key))
+            .await?
+            .is_some_and(|found| found.is_dir())
+        {
+            return Err(permanent(anyhow::anyhow!(
+                "can't create {key:?}: the `files` engine has a directory of that name, for the keys under it"
+            )));
+        }
+        Ok(())
+    }
+
     /// Whether `key` names one of this engine's own files instead of an
     /// object. An object stored under such a name by an older version is told
     /// apart by its counter, which the engine's own files never have.
@@ -413,6 +443,17 @@ async fn exists(path: &Path) -> Result<bool> {
     fs::try_exists(path).await.map_err(|e| path_error(e, path, "checking"))
 }
 
+/// What is at `path`, `None` if nothing is or can be: a file is in the place of
+/// one of its directories.
+async fn metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match fs::metadata(path).await {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(None),
+        Err(e) => Err(path_error(e, path, "checking")),
+    }
+}
+
 /// The error of a call on `path`, refused if no file can have that name: one
 /// too long (255 bytes at most on nearly every file system, a sidecar's suffix
 /// included) or with a NUL. The limit is the file system's, so it is learnt from
@@ -603,6 +644,9 @@ impl Backend for FilesBackend {
         // which must not be taken for this one's.
         if crate::backend::is_before_creating() {
             ensure_creatable(key)?;
+        }
+        if let Some(batch) = crate::backend::committing() {
+            self.refuse_clash(key, &batch).await?;
         }
         let Some(lock_file) = self.lock_existing(key, false).await? else {
             return Ok((Vec::new(), None));
