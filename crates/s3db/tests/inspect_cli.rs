@@ -3,9 +3,8 @@
 //! functions would miss what actually matters about a CLI — that the argument
 //! parsing, the passphrase-from-environment rule, and the exit codes behave.
 //!
-//! Matches the CLI's own `--local` default (`LocalEngine::Files`, deprecated)
-//! rather than an internal test helper — this is an integration test crate,
-//! outside the library, so it only has the public API to work with.
+//! Most tests use `LocalEngine::Files` (deprecated) because they damage or add
+//! single objects behind the driver's back, which takes one file per key.
 #![allow(deprecated)]
 
 use s3db::{Backend, Collection, LocalBackend, LocalEngine, LocalParams};
@@ -88,6 +87,29 @@ async fn lists_counts_and_decrypts() {
 
     let schema = run(dir.path(), Some(PASSPHRASE), &["schema", "widgets"]);
     assert!(schema.stdout.contains("version: 2"), "{}", schema.stdout);
+}
+
+/// The engine is a property of the directory, and an operator mid-incident may
+/// not know which one it has.
+#[tokio::test]
+async fn local_reads_a_redb_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let redb = LocalBackend::new(&LocalParams {
+        bucket: dir.path().to_string_lossy().to_string(),
+        engine: LocalEngine::Redb,
+    });
+    let cipher = s3db::bootstrap::get_or_create_cipher(&redb, PASSPHRASE).await.unwrap();
+    WIDGETS
+        .put(&redb, &cipher, "w1", &Widget { count: 1 }, None)
+        .await
+        .unwrap();
+
+    let while_open = run(dir.path(), None, &["names", "widgets"]);
+    assert_eq!(while_open.stdout, "w1\n1 entry name(s)\n", "{}", while_open.stderr);
+
+    drop(redb);
+    let get = run(dir.path(), Some(PASSPHRASE), &["get", "widgets/w1.json"]);
+    assert!(get.stdout.contains("\"count\": 1"), "{}{}", get.stdout, get.stderr);
 }
 
 /// The encryption config is unencrypted plain JSON on purpose — the one object

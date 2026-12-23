@@ -21,6 +21,9 @@
   already names an older one (as `local` buckets from 0.6.3 have) no longer
   leaves the newer value with the older one's creation time. `ReadSnapshot`
   could then show it at a time before it existed.
+- `s3db-inspect --local <dir>` also opens a directory of the `redb` engine. It
+  took every directory for a `files` one and failed, asking for a setting that
+  only `--config` has.
 
 ### Backups
 

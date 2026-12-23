@@ -52,7 +52,7 @@ commands:
                           current config (keep a copy) unless --apply is given
 
 backend:
-  --local <dir>           the local `files` driver over a directory
+  --local <dir>           a `local` driver directory, of either engine
   --config <file.json>    a serialized BackendConfig ({\"driver\": \"s3\", ...})
 
 environment:
@@ -83,7 +83,7 @@ fn printable_error(text: &str) -> String {
 
 async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (backend, rest) = parse_backend(&args)?;
+    let (backend, rest) = parse_backend(&args).await?;
     let Some((command, operands)) = rest.split_first() else {
         bail!("{USAGE}");
     };
@@ -107,19 +107,11 @@ async fn run() -> Result<()> {
 }
 
 /// Builds the backend from the leading flags and returns whatever is left.
-fn parse_backend(args: &[String]) -> Result<(Arc<dyn Backend>, &[String])> {
+async fn parse_backend(args: &[String]) -> Result<(Arc<dyn Backend>, &[String])> {
     match args.split_first().map(|(head, tail)| (head.as_str(), tail)) {
         Some(("--local", tail)) => {
             let (dir, rest) = tail.split_first().context("--local needs a directory")?;
-            // Defaults to the deprecated engine for back-compat with existing
-            // directories -- inspecting a `Redb`-engine bucket needs `--config`
-            // with an explicit `engine = "redb"` instead.
-            #[allow(deprecated)]
-            let config = BackendConfig::Local(s3db::LocalParams {
-                bucket: dir.clone(),
-                engine: s3db::LocalEngine::Files,
-            });
-            Ok((build_backend(&config)?, rest))
+            Ok((local_backend(dir).await?, rest))
         }
         Some(("--config", tail)) => {
             let (path, rest) = tail.split_first().context("--config needs a file")?;
@@ -129,6 +121,27 @@ fn parse_backend(args: &[String]) -> Result<(Arc<dyn Backend>, &[String])> {
         }
         _ => bail!("{USAGE}"),
     }
+}
+
+/// The driver for a local directory, with the engine its data belongs to.
+///
+/// `s3db.redb` being there doesn't settle it: a migration that never committed
+/// leaves one beside the live files. The `files` engine knows the difference
+/// and refuses every operation when the data is in the database.
+async fn local_backend(dir: &str) -> Result<Arc<dyn Backend>> {
+    let open = |engine| {
+        build_backend(&BackendConfig::Local(s3db::LocalParams {
+            bucket: dir.to_string(),
+            engine,
+        }))
+    };
+    #[allow(deprecated)]
+    let files = open(s3db::LocalEngine::Files)?;
+    let has_database = std::path::Path::new(dir).join("s3db.redb").is_file();
+    if has_database && files.get(s3db::bootstrap::ENCRYPTION_META_KEY).await.is_err() {
+        return open(s3db::LocalEngine::Redb);
+    }
+    Ok(files)
 }
 
 /// Opens the bucket's cipher. Separate from [`parse_backend`] because half
