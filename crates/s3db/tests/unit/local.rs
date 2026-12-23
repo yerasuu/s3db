@@ -173,7 +173,7 @@ async fn files_engine_serializes_contending_writers_without_blocking_the_runtime
 }
 
 /// The cursor contract, asserted against both engines — `redb` pushes it into
-/// its B-tree range, `files` gets the sorting default — so the two can never
+/// its B-tree range, `files` walks its directories in key order — so the two can never
 /// drift on what a page means.
 #[tokio::test]
 async fn both_engines_page_a_prefix_in_key_order() {

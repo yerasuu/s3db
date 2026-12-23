@@ -281,3 +281,103 @@ async fn a_refused_key_is_not_retried() {
         .await
         .expect("a refused key was retried");
 }
+
+/// Directory order isn't key order (`a.json` sorts before what is in `a/`), so
+/// a page has to be the same slice the flat namespaces cut, wherever it starts.
+#[tokio::test]
+async fn a_page_is_the_same_on_both_engines() {
+    let stored = [
+        "a.json",
+        "a/x",
+        "a/y/z",
+        "a/y0",
+        "a0",
+        "b/1",
+        "work-1",
+        "work/1/a",
+        "work/10/a",
+    ];
+    let (files_dir, redb_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let files = files(files_dir.path());
+    let redb = open(redb_dir.path(), LocalEngine::Redb);
+    for key in stored {
+        create(&files, key, b"xy").await;
+        create(&redb, key, b"xy").await;
+    }
+    // Data of an older release under a reserved name, and a deleted key, whose
+    // lock file and directory stay behind.
+    write_raw(files_dir.path(), "a/y/old.s3dblock", b"xy", "7");
+    create(&redb, "a/y/old.s3dblock", b"xy").await;
+    create(&files, "a/gone/k", b"xy").await;
+    files.delete("a/gone/k").await.unwrap();
+
+    let cursors = [
+        "",
+        "0",
+        "a",
+        "a.json",
+        "a/",
+        "a/x",
+        "a/y",
+        "a/y/",
+        "a/y/z",
+        "a/y0",
+        "a/zz",
+        "a0",
+        "work/1",
+        "work/1/a",
+        "work/10/a",
+        "zz",
+    ];
+    for prefix in ["", "a", "a/", "a/y", "a/y/", "work/1", "work/1/", "nope/"] {
+        for after in std::iter::once(None).chain(cursors.map(Some)) {
+            for limit in [0, 1, 2, 3, 100, usize::MAX] {
+                assert_eq!(
+                    files.list_page(prefix, after, limit).await.unwrap(),
+                    redb.list_page(prefix, after, limit).await.unwrap(),
+                    "prefix {prefix:?}, after {after:?}, limit {limit}"
+                );
+            }
+        }
+    }
+}
+
+/// A directory nobody may read shows whether a page went into it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_page_reads_neither_what_its_cursor_passed_nor_what_follows_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    for key in ["a/1", "b/1", "b/2", "b/3", "c/1"] {
+        create(&backend, key, b"x").await;
+    }
+    let set_mode = |name: &str, mode: u32| {
+        std::fs::set_permissions(dir.path().join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode("a", 0o000);
+    set_mode("c", 0o000);
+    // Root reads it anyway, and then nothing here can be observed.
+    let enforced = std::fs::read_dir(dir.path().join("a")).is_err();
+    let page = backend.list_page("", Some("a0"), 1).await;
+    set_mode("a", 0o700);
+    set_mode("c", 0o700);
+
+    if enforced {
+        let page = page.unwrap();
+        assert_eq!(page.entries, [("b/1".to_string(), 1)]);
+        assert_eq!(page.next_after.as_deref(), Some("b/1"));
+    }
+}
+
+/// A backslash is a separator only on Windows: elsewhere it is part of a name,
+/// and rewriting it listed a key that doesn't exist, out of order.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_backslash_in_a_key_is_listed_as_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    create(&backend, r"a\b", b"x").await;
+    assert_eq!(keys(&backend, "").await, [r"a\b"]);
+}

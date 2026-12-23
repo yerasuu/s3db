@@ -283,7 +283,9 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// immediately correct and consistently ordered, and a driver that can
     /// genuinely push `after`/`limit` into its own request (`s3`'s
     /// `start_after`/`max_keys`, `redb`'s ordered range) overrides it to
-    /// also bound what gets fetched. A caller that needs the strong
+    /// also bound what gets fetched. `local`'s `files` engine has no index to
+    /// do that with: it stops at the page's end, but still reads the names of
+    /// every directory it goes into. A caller that needs the strong
     /// guarantee should check its driver rather than assume.
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<ListPage> {
         let mut entries = self.list_prefix(prefix).await?;

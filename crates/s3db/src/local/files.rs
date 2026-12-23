@@ -46,7 +46,7 @@
 //! and [`refuse_alias`].
 
 use super::next_version;
-use crate::backend::{Backend, Cas, DeleteOutcome, permanent};
+use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, permanent};
 use crate::config::LocalParams;
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
@@ -101,6 +101,24 @@ impl FilesBackend {
         let mut p = self.data_path(key).into_os_string();
         p.push(LOCK_SUFFIX);
         PathBuf::from(p)
+    }
+
+    /// The first `cap` objects under `prefix` that sort after `after`.
+    async fn scan(&self, prefix: &str, after: Option<&str>, cap: usize) -> Result<Vec<(String, u64)>> {
+        validate_key(prefix)?;
+        // A prefix is a plain string on every other engine, so `work/1` also
+        // selects `work/10/...`: only what precedes its last `/` is a
+        // directory, the rest is a filter over what is in there.
+        let dir = prefix.rfind('/').map_or("", |end| &prefix[..end]);
+        let scan = Scan {
+            root: &self.root,
+            prefix,
+            after,
+            cap,
+        };
+        let mut out = Vec::new();
+        walk_dir(&self.root.join(dir), &scan, &mut out).await?;
+        Ok(out)
     }
 
     /// Whether anything of `key` is on disk, its lock file aside.
@@ -630,16 +648,18 @@ impl Backend for FilesBackend {
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
-        validate_key(prefix)?;
-        // A prefix is a plain string on every other engine, so `work/1` also
-        // selects `work/10/...`: only what precedes its last `/` is a
-        // directory, the rest is a filter over what is in there.
-        let dir = prefix.rfind('/').map_or("", |end| &prefix[..end]);
-        let mut out = Vec::new();
-        walk_dir(&self.root.join(dir), &self.root, prefix, &mut out).await?;
-        // `read_dir` has no order, and the other engines list by key.
-        out.sort_unstable();
-        Ok(out)
+        self.scan(prefix, None, usize::MAX).await
+    }
+
+    /// Stops at the page's end: see [`walk_dir`].
+    async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<ListPage> {
+        // One key past the page proves that more remain.
+        let cap = if limit == 0 { 0 } else { limit.saturating_add(1) };
+        let mut entries = self.scan(prefix, after, cap).await?;
+        let more = entries.len() > limit;
+        entries.truncate(limit);
+        let next_after = entries.last().filter(|_| more).map(|(key, _)| key.clone());
+        Ok(ListPage { entries, next_after })
     }
 
     #[cfg(feature = "streaming")]
@@ -704,20 +724,47 @@ fn relative_key(path: &Path, root: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
-        .replace('\\', "/")
+        // Elsewhere than on Windows a backslash is part of the name.
+        .replace(std::path::MAIN_SEPARATOR, "/")
 }
 
-/// Recursive directory walk collecting `(key, size)` for every real object
-/// under `dir` whose key starts with `prefix` — boxed because an async fn
-/// can't call itself directly (the resulting future would have unbounded size).
-fn walk_dir<'a>(
-    dir: &'a Path,
+/// What one listing is after.
+struct Scan<'a> {
     root: &'a Path,
     prefix: &'a str,
+    /// Only keys sorting after this one.
+    after: Option<&'a str>,
+    /// How many keys are enough.
+    cap: usize,
+}
+
+impl Scan<'_> {
+    fn wants_key(&self, key: &str) -> bool {
+        key.starts_with(self.prefix) && self.after.is_none_or(|after| key > after)
+    }
+
+    /// Whether some key starting with `below`, a directory's path and its `/`,
+    /// could be wanted.
+    fn wants_dir(&self, below: &str) -> bool {
+        (below.starts_with(self.prefix) || self.prefix.starts_with(below))
+            && self.after.is_none_or(|after| below > after || after.starts_with(below))
+    }
+}
+
+/// Appends `(key, size)` for the objects under `dir` that `scan` wants, in key
+/// order, until there are enough: no directory beyond that point, or wholly
+/// behind the cursor, is read. Boxed because an async fn can't call itself
+/// directly (the resulting future would have unbounded size).
+fn walk_dir<'a>(
+    dir: &'a Path,
+    scan: &'a Scan<'a>,
     out: &'a mut Vec<(String, u64)>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
     Box::pin(async move {
+        if out.len() >= scan.cap {
+            return Ok(());
+        }
         let mut entries = match fs::read_dir(dir).await {
             Ok(entries) => entries,
             // No key has this directory's path in front of it.
@@ -725,47 +772,51 @@ fn walk_dir<'a>(
             Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
         };
         let mut counters = HashSet::new();
-        // An object an older version stored under one of these names has a
-        // counter, unlike a sidecar or a crashed write's temp file. Which one
-        // it is can only be told once the whole directory has been read.
-        let mut reserved = Vec::new();
+        // A directory sorts by its path and a `/`, the start of every key in
+        // it: that puts `a.json` before what is in `a/`, as in a flat namespace.
+        let mut found = Vec::new();
         while let Some(entry) = entries
             .next_entry()
             .await
             .with_context(|| format!("listing {}", dir.display()))?
         {
             let path = entry.path();
-            let key = relative_key(&path, root);
+            let key = relative_key(&path, scan.root);
             let file_type = entry
                 .file_type()
                 .await
                 .with_context(|| format!("checking type of {}", path.display()))?;
             if file_type.is_dir() {
                 let below = format!("{key}/");
-                if below.starts_with(prefix) || prefix.starts_with(&below) {
-                    walk_dir(&path, root, prefix, out).await?;
+                if scan.wants_dir(&below) {
+                    found.push((below, true, entry));
                 }
                 continue;
             }
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
             if let Some(counted) = key.strip_suffix(REV_SUFFIX) {
                 counters.insert(counted.to_string());
             }
-            if !key.starts_with(prefix) {
+            if scan.wants_key(&key) {
+                found.push((key, false, entry));
+            }
+        }
+        found.sort_unstable_by(|(a, ..), (b, ..)| a.cmp(b));
+        for (key, is_dir, entry) in found {
+            if out.len() >= scan.cap {
+                break;
+            }
+            if is_dir {
+                walk_dir(&entry.path(), scan, out).await?;
                 continue;
             }
-            if is_reserved(name) {
-                reserved.push((key, entry));
+            // An object an older version stored under a reserved name has a
+            // counter, unlike a sidecar or a crashed write's temp file.
+            let reserved = entry.file_name().to_str().is_some_and(is_reserved);
+            if reserved && !counters.contains(&key) {
                 continue;
             }
             let size = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
             out.push((key, size));
-        }
-        for (key, entry) in reserved {
-            if counters.contains(&key) {
-                let size = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
-                out.push((key, size));
-            }
         }
         Ok(())
     })
