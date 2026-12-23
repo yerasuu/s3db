@@ -4,7 +4,8 @@
 //! age -- checking [`crate::snapshot::list_leases`] first, so an in-flight
 //! [`crate::snapshot::ReadSnapshot`] never has a version pulled out from
 //! under it. Expired leases are deleted. History is pruned for deleted entries too, except the version a
-//! tombstone still names for [`Collection::restore`].
+//! tombstone still names for [`Collection::restore`]. An archive of the value an entry holds right now
+//! stays as well, since a `delete` starting at any moment would rely on it.
 //!
 //! [`sweep`] takes one `Collection` at a time; a caller with several runs it
 //! once per collection (from a scheduled task, cron, whatever it already
@@ -98,6 +99,7 @@ pub async fn sweep(
         let leases = snapshot::list_leases(backend, cipher).await?;
         let max_age_ms = max_age.as_millis() as u64;
         for name in collection.list_history_names(backend).await? {
+            let mut live_etag = None;
             for version in collection.list_versions(backend, &name).await? {
                 let Some(archived_at_ms) = collection.version_timestamp(backend, cipher, &name, &version).await? else {
                     continue; // no companion timestamp -- can't safely judge its age, leave it
@@ -111,6 +113,20 @@ pub async fn sweep(
                 });
                 if protected {
                     continue; // a live ReadSnapshot might still need this version
+                }
+                // An overwrite or a delete that didn't land leaves the live
+                // value archived, and the next `delete` finds that archive
+                // instead of writing its own. It may do so after the tombstone
+                // is read below and before the version goes, so the only safe
+                // answer is to keep it. Read once and before any tombstone: a
+                // value that isn't live by then never is again, and whoever
+                // deleted it has already stored the tombstone.
+                let live_etag = match &live_etag {
+                    Some(etag) => etag,
+                    None => live_etag.insert(backend.get(&collection.key(&name)?).await?.1),
+                };
+                if live_etag.as_ref() == Some(&version) {
+                    continue;
                 }
                 // Read here and not from the list taken above: a `delete`
                 // may have landed since. An archive can be older than the
