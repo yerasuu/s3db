@@ -217,3 +217,34 @@ async fn concurrent_acquisitions_produce_exactly_one_holder() {
         acquired[0]
     );
 }
+
+/// A lease that stopped being renewed makes its table refuse writes, rather
+/// than keep them coming from a process another one has taken over from.
+///
+/// The renewal reading is backdated instead of slept past: expiry is judged by
+/// the wall clock, and a TTL short enough to sleep through can also lapse
+/// between a renewal and the write after it on a busy machine.
+#[tokio::test]
+async fn a_locally_expired_lease_stops_the_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = (test_backend(dir.path()), test_cipher());
+    let ttl = Duration::from_secs(3600);
+    let mut lease = WriterLease::acquire(backend.as_ref(), &cipher, "rows", "writer-a", ttl)
+        .await
+        .unwrap();
+    lease.renewed_at_ms -= u64::try_from(ttl.as_millis()).unwrap() + 1;
+    let config =
+        crate::lsm::TableConfig::new(backend, cipher, "rows", dir.path().join("t.wal")).with_writer_lease(lease);
+    let table = crate::lsm::Table::open(config).await.unwrap();
+
+    let err = table.put(b"k".to_vec(), b"v".to_vec()).await.unwrap_err();
+
+    assert!(err.to_string().contains("expired locally"), "{err}");
+    assert!(err.to_string().contains("writer-a"), "{err}");
+    // Renewing brings it back, which is what a renewal timer is for.
+    table.renew_lease().await.unwrap();
+    assert!(
+        table.put(b"k".to_vec(), b"v".to_vec()).await.is_ok(),
+        "a renewed lease must accept writes again"
+    );
+}

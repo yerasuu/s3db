@@ -17,6 +17,23 @@ async fn open_table(dir: &std::path::Path) -> Table {
     Table::open(config).await.unwrap()
 }
 
+/// Parks every `put_cas` until the test opens the gate, so "while the flush is
+/// uploading" is an ordering the test controls rather than a guess at timing.
+#[derive(Debug)]
+struct PutGate {
+    entered: tokio::sync::Semaphore,
+    open: tokio::sync::Semaphore,
+}
+
+impl PutGate {
+    fn closed() -> Arc<Self> {
+        Arc::new(PutGate {
+            entered: tokio::sync::Semaphore::new(0),
+            open: tokio::sync::Semaphore::new(0),
+        })
+    }
+}
+
 /// Wraps a real backend so `put_cas` can be made to sleep and/or fail on
 /// demand -- lets a test observe what happens *during* `Table::flush`'s
 /// network I/O (a concurrent `put`'s own latency, what a failure restores)
@@ -26,6 +43,7 @@ struct FaultyPutCas {
     inner: Arc<dyn Backend>,
     delay: Duration,
     fail: bool,
+    gate: Option<Arc<PutGate>>,
 }
 
 #[async_trait::async_trait]
@@ -37,6 +55,11 @@ impl Backend for FaultyPutCas {
         self.inner.get(key).await
     }
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        if let Some(gate) = &self.gate {
+            gate.entered.add_permits(1);
+            // Dropped at once: one permit opens the gate for good.
+            drop(gate.open.acquire().await?);
+        }
         tokio::time::sleep(self.delay).await;
         if self.fail {
             anyhow::bail!("simulated put_cas failure");
@@ -791,10 +814,12 @@ async fn scan_typed_decodes_rows_across_memtable_and_a_flushed_sstable() {
 #[tokio::test]
 async fn flush_does_not_block_a_concurrent_put() {
     let dir = tempfile::tempdir().unwrap();
+    let gate = PutGate::closed();
     let backend: Arc<dyn Backend> = Arc::new(FaultyPutCas {
         inner: test_backend(dir.path()),
-        delay: Duration::from_millis(300),
+        delay: Duration::ZERO,
         fail: false,
+        gate: Some(Arc::clone(&gate)),
     });
     let config = TableConfig::new(backend, test_cipher(), "audit_log", dir.path().join("table.wal"));
     let table = Arc::new(Table::open(config).await.unwrap());
@@ -802,18 +827,17 @@ async fn flush_does_not_block_a_concurrent_put() {
 
     let flush_table = Arc::clone(&table);
     let flush_task = tokio::spawn(async move { flush_table.flush().await });
-    // Give the flush a moment to be sitting inside its (delayed) put_cas,
-    // not still holding the table's state lock.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(gate.entered.acquire().await.unwrap());
 
-    let started = std::time::Instant::now();
-    table.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
-    assert!(
-        started.elapsed() < Duration::from_millis(250),
-        "a concurrent put must not wait for the in-flight flush's network I/O, took {:?}",
-        started.elapsed()
-    );
+    // The upload cannot finish until the gate opens below, so a put that waits
+    // for it never returns. The timeout only turns that hang into a failure,
+    // and is generous because the put fsyncs its WAL.
+    tokio::time::timeout(Duration::from_secs(60), table.put(b"b".to_vec(), b"2".to_vec()))
+        .await
+        .expect("a concurrent put must not wait for the in-flight flush's network I/O")
+        .unwrap();
 
+    gate.open.add_permits(1);
     flush_task.await.unwrap().unwrap();
     assert_eq!(table.get_unflushed(b"b").await, Some(MemValue::Put(b"2".to_vec())));
 }
@@ -835,6 +859,7 @@ async fn two_concurrent_flushes_do_not_clobber_each_others_wal_rotation() {
         inner: test_backend(dir.path()),
         delay: Duration::from_millis(200),
         fail: false,
+        gate: None,
     });
     let cipher = test_cipher();
     let config = TableConfig::new(
@@ -889,6 +914,7 @@ async fn flush_failure_restores_the_row_into_the_live_memtable() {
         inner: test_backend(dir.path()),
         delay: Duration::ZERO,
         fail: true,
+        gate: None,
     });
     let config = TableConfig::new(backend, test_cipher(), "audit_log", dir.path().join("table.wal"));
     let table = Table::open(config).await.unwrap();
@@ -917,6 +943,7 @@ async fn flush_failure_does_not_clobber_a_write_that_landed_during_it() {
         inner: test_backend(dir.path()),
         delay: Duration::from_millis(150),
         fail: true,
+        gate: None,
     });
     let config = TableConfig::new(backend, test_cipher(), "audit_log", dir.path().join("table.wal"));
     let table = Arc::new(Table::open(config).await.unwrap());
@@ -1037,42 +1064,6 @@ async fn a_table_holding_a_lease_writes_normally_and_reports_its_holder() {
         "giving up the lease must revoke this handle's right to write, not restore it: {err}"
     );
     assert!(table.renew_lease().await.is_err(), "and there is nothing left to renew");
-}
-
-/// A lease that stopped being renewed makes this handle refuse writes, rather
-/// than keep them coming from a process another one has taken over from.
-#[tokio::test]
-async fn a_locally_expired_lease_stops_the_writes() {
-    let dir = tempfile::tempdir().unwrap();
-    let backend = test_backend(dir.path());
-    let lease = crate::lsm::WriterLease::acquire(
-        backend.as_ref(),
-        &test_cipher(),
-        "audit_log",
-        "writer-a",
-        // Short enough to lapse during the test, long enough that a renewal
-        // then leaves comfortable room to write.
-        Duration::from_millis(200),
-    )
-    .await
-    .unwrap();
-    let table = Table::open(
-        TableConfig::new(backend, test_cipher(), "audit_log", dir.path().join("t.wal")).with_writer_lease(lease),
-    )
-    .await
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    let err = table.put(LsmKey::from(b"k".to_vec()), b"v".to_vec()).await.unwrap_err();
-
-    assert!(err.to_string().contains("expired locally"), "{err}");
-    assert!(err.to_string().contains("writer-a"), "{err}");
-    // Renewing brings it back, which is what a renewal timer is for.
-    table.renew_lease().await.unwrap();
-    assert!(
-        table.put(LsmKey::from(b"k".to_vec()), b"v".to_vec()).await.is_ok(),
-        "a renewed lease must accept writes again"
-    );
 }
 
 #[tokio::test]
