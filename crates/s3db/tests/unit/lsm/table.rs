@@ -34,14 +34,13 @@ impl PutGate {
     }
 }
 
-/// Wraps a real backend so `put_cas` can be made to sleep and/or fail on
-/// demand -- lets a test observe what happens *during* `Table::flush`'s
+/// Wraps a real backend so `put_cas` can be held at a gate and/or made to fail
+/// on demand -- lets a test observe what happens *during* `Table::flush`'s
 /// network I/O (a concurrent `put`'s own latency, what a failure restores)
 /// instead of only ever seeing the before/after.
 #[derive(Debug)]
 struct FaultyPutCas {
     inner: Arc<dyn Backend>,
-    delay: Duration,
     fail: bool,
     gate: Option<Arc<PutGate>>,
 }
@@ -60,7 +59,6 @@ impl Backend for FaultyPutCas {
             // Dropped at once: one permit opens the gate for good.
             drop(gate.open.acquire().await?);
         }
-        tokio::time::sleep(self.delay).await;
         if self.fail {
             anyhow::bail!("simulated put_cas failure");
         }
@@ -817,7 +815,6 @@ async fn flush_does_not_block_a_concurrent_put() {
     let gate = PutGate::closed();
     let backend: Arc<dyn Backend> = Arc::new(FaultyPutCas {
         inner: test_backend(dir.path()),
-        delay: Duration::ZERO,
         fail: false,
         gate: Some(Arc::clone(&gate)),
     });
@@ -858,7 +855,6 @@ async fn two_concurrent_flushes_do_not_clobber_each_others_wal_rotation() {
     let gate = PutGate::closed();
     let backend: Arc<dyn Backend> = Arc::new(FaultyPutCas {
         inner: test_backend(dir.path()),
-        delay: Duration::ZERO,
         fail: false,
         gate: Some(Arc::clone(&gate)),
     });
@@ -917,7 +913,6 @@ async fn flush_failure_restores_the_row_into_the_live_memtable() {
     let dir = tempfile::tempdir().unwrap();
     let backend: Arc<dyn Backend> = Arc::new(FaultyPutCas {
         inner: test_backend(dir.path()),
-        delay: Duration::ZERO,
         fail: true,
         gate: None,
     });
@@ -944,11 +939,11 @@ async fn flush_failure_restores_the_row_into_the_live_memtable() {
 #[tokio::test]
 async fn flush_failure_does_not_clobber_a_write_that_landed_during_it() {
     let dir = tempfile::tempdir().unwrap();
+    let gate = PutGate::closed();
     let backend: Arc<dyn Backend> = Arc::new(FaultyPutCas {
         inner: test_backend(dir.path()),
-        delay: Duration::from_millis(150),
         fail: true,
-        gate: None,
+        gate: Some(Arc::clone(&gate)),
     });
     let config = TableConfig::new(backend, test_cipher(), "audit_log", dir.path().join("table.wal"));
     let table = Arc::new(Table::open(config).await.unwrap());
@@ -956,16 +951,26 @@ async fn flush_failure_does_not_clobber_a_write_that_landed_during_it() {
 
     let flush_table = Arc::clone(&table);
     let flush_task = tokio::spawn(async move { flush_table.flush().await });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    // Lands on the fresh post-rotation memtable/WAL while the doomed flush
-    // is still sleeping inside its own put_cas.
+    // The doomed flush has drained the memtable and cannot fail before the
+    // gate opens, so this put is certain to land while it is in flight.
+    drop(gate.entered.acquire().await.unwrap());
     table.put(b"a".to_vec(), b"new".to_vec()).await.unwrap();
+    gate.open.add_permits(1);
 
     assert!(flush_task.await.unwrap().is_err());
     assert_eq!(
         table.get_unflushed(b"a").await,
         Some(MemValue::Put(b"new".to_vec())),
-        "the write that landed during the failed flush must win over the value it restores"
+        "the write that landed during the failed flush must win over the row it left unpublished"
+    );
+
+    // The next flush is what folds that unpublished row back into the
+    // memtable; failing again keeps the result observable there.
+    assert!(table.flush().await.is_err());
+    assert_eq!(
+        table.get_unflushed(b"a").await,
+        Some(MemValue::Put(b"new".to_vec())),
+        "restoring the unpublished row must not overwrite the newer write"
     );
 }
 
