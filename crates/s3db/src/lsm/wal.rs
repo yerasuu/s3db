@@ -30,7 +30,9 @@
 //! way a crash can corrupt this file is a truncated write in progress at the
 //! moment of the crash, always at the very end, and stopping there recovers
 //! everything before it instead of losing the whole log over its last,
-//! incomplete record. Anything else is a hard error, because silently
+//! incomplete record. A power loss can also leave that last write with its
+//! full size but only some of its data, the rest reading as zeros; that counts
+//! as torn too. Anything else is a hard error, because silently
 //! continuing would drop acknowledged writes: a frame that is complete but
 //! doesn't open (a WAL from another table, a different key, or tampering), a
 //! length no append ever writes, or an incomplete frame with intact ones
@@ -62,7 +64,7 @@
 
 use super::LsmKey;
 use super::memtable::MemValue;
-use crate::cipher::{Cipher, CompressionStrategy};
+use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::fs::TryLockError;
@@ -516,8 +518,9 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
     let mut rows = BTreeMap::new();
     let mut pos = 0usize;
     while pos < bytes.len() {
-        let Some(frame) = next_frame(&bytes[pos..]) else {
-            if !is_torn_tail(&bytes[pos..], cipher, aad) {
+        let tail = &bytes[pos..];
+        let Some(frame) = next_frame(tail) else {
+            if !is_torn_tail(tail, cipher, aad) {
                 bail!(
                     "WAL {} is damaged at byte {pos}, before its end: what follows isn't a write a crash \
                      interrupted. Refusing to replay past it rather than silently dropping acknowledged writes.",
@@ -526,14 +529,29 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
             }
             break;
         };
-        let record = cipher.open(aad, frame.sealed).with_context(|| {
-            format!(
-                "WAL {} has a frame this table's key can't open -- a log from another table, \
-                 a different encryption key, or tampering. Refusing to replay past it rather \
-                 than silently dropping acknowledged writes.",
-                path.display()
-            )
-        })?;
+        let record = match cipher.open(aad, frame.sealed) {
+            Ok(record) => record,
+            // Each append is synced before the next one starts, so only the
+            // last frame can be missing part of its data.
+            Err(_)
+                if frame.consumed == tail.len()
+                    && cipher.mode() != EncryptionMode::Disabled
+                    && has_unwritten_part(tail, pos)
+                    && !holds_intact_frame(tail, cipher, aad) =>
+            {
+                break;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "WAL {} has a frame this table's key can't open -- a log from another table, \
+                         a different encryption key, or tampering. Refusing to replay past it rather \
+                         than silently dropping acknowledged writes.",
+                        path.display()
+                    )
+                });
+            }
+        };
         pos += frame.consumed;
         match parse_record(&record) {
             Some((_consumed, key, value)) => {
@@ -565,7 +583,31 @@ fn is_torn_tail(tail: &[u8], cipher: &Cipher, aad: &str) -> bool {
     // An older version appended after a torn tail, and a damaged length can
     // point past the end of the file: both look torn from here, and an intact
     // frame further on is what tells them apart.
-    !(1..tail.len()).any(|at| {
+    !holds_intact_frame(tail, cipher, aad)
+}
+
+/// The least a disk writes at once; file systems use this or a multiple.
+const SECTOR_LEN: usize = 512;
+
+/// Whether some of `frame`, which starts at byte `offset` of the file, was
+/// never written: a whole sector of zeros, or zeros at its very end. Sealed
+/// data is indistinguishable from random, so it holds neither -- which is not
+/// true of a log with encryption disabled.
+fn has_unwritten_part(frame: &[u8], offset: usize) -> bool {
+    // As long as an authentication tag, which is what a frame ends with.
+    const ZEROS: [u8; 16] = [0; 16];
+    let to_first_sector = offset.next_multiple_of(SECTOR_LEN) - offset;
+    let (sectors, _) = frame
+        .get(to_first_sector..)
+        .unwrap_or_default()
+        .as_chunks::<SECTOR_LEN>();
+    frame.ends_with(&ZEROS) || sectors.contains(&[0; SECTOR_LEN])
+}
+
+/// Whether a whole frame of this log starts anywhere in `tail` but at its
+/// first byte.
+fn holds_intact_frame(tail: &[u8], cipher: &Cipher, aad: &str) -> bool {
+    (1..tail.len()).any(|at| {
         next_frame(&tail[at..])
             .and_then(|frame| cipher.open(aad, frame.sealed).ok())
             .is_some_and(|record| parse_record(&record).is_some_and(|(consumed, ..)| consumed == record.len()))

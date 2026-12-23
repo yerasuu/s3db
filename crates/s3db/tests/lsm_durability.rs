@@ -172,6 +172,74 @@ async fn a_damaged_length_before_acknowledged_rows_is_refused_and_the_log_left_a
     }
 }
 
+/// `a`, then `b` with a value long enough to span several disk sectors, plus
+/// the offset `b`'s frame starts at.
+async fn log_with_a_long_last_row(dir: &Path) -> (Vec<u8>, usize) {
+    let table = open(dir).await;
+    table.put(b"a".to_vec(), vec![1; 64]).await.unwrap();
+    let last_frame = std::fs::read(wal_path(dir)).unwrap().len();
+    table.put(b"b".to_vec(), vec![2; 16 * 1024]).await.unwrap();
+    (std::fs::read(wal_path(dir)).unwrap(), last_frame)
+}
+
+/// A power loss can persist the file's new size and only some of the pages of
+/// the write that grew it, and the others read back as zeros.
+#[tokio::test]
+async fn a_last_write_only_partly_on_disk_does_not_keep_the_table_from_opening() {
+    let whole = 4 + 24 + 1 + (1 + 4 + 1 + 4 + 16 * 1024) + 16;
+    for (name, missing) in [
+        ("all but the length", 4..whole),
+        ("its end", whole - 4096..whole),
+        ("a page in the middle", 8192..12288),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut raw, last_frame) = log_with_a_long_last_row(dir.path()).await;
+        assert_eq!(raw.len(), last_frame + whole);
+        let missing = match name {
+            // Pages are counted from the start of the file.
+            "a page in the middle" => missing,
+            _ => last_frame + missing.start..last_frame + missing.end,
+        };
+        raw[missing].fill(0);
+        std::fs::write(wal_path(dir.path()), &raw).unwrap();
+
+        let table = Table::open(config(bucket(dir.path()), dir.path()))
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        assert_eq!(table.get(b"b").await.unwrap(), None, "{name}");
+        table.put(b"c".to_vec(), vec![3; 64]).await.unwrap();
+        drop(table);
+        let table = open(dir.path()).await;
+        assert_eq!(table.get(b"a").await.unwrap(), Some(vec![1; 64]), "{name}");
+        assert_eq!(table.get(b"c").await.unwrap(), Some(vec![3; 64]), "{name}");
+    }
+}
+
+/// An interrupted write leaves whole sectors unwritten at the end of the log,
+/// not wrong bytes and not a gap with other rows after it.
+#[tokio::test]
+async fn damage_no_interrupted_write_explains_is_refused_and_the_log_left_alone() {
+    for name in ["a changed byte", "a few zeros", "zeros before another row"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut raw, last_frame) = log_with_a_long_last_row(dir.path()).await;
+        match name {
+            "a changed byte" => raw[last_frame + 5000] ^= 1,
+            "a few zeros" => raw[last_frame + 5000..last_frame + 5100].fill(0),
+            _ => {
+                let table = open(dir.path()).await;
+                table.put(b"c".to_vec(), vec![3; 64]).await.unwrap();
+                raw = std::fs::read(wal_path(dir.path())).unwrap();
+                raw[8192..12288].fill(0);
+            }
+        }
+        std::fs::write(wal_path(dir.path()), &raw).unwrap();
+
+        let opened = Table::open(config(bucket(dir.path()), dir.path())).await;
+        assert!(opened.is_err(), "{name}: opened without an acknowledged row");
+        assert_eq!(std::fs::read(wal_path(dir.path())).unwrap(), raw, "{name}");
+    }
+}
+
 #[tokio::test]
 async fn a_put_cancelled_halfway_does_not_corrupt_the_log_for_later_ones() {
     let dir = tempfile::tempdir().unwrap();
