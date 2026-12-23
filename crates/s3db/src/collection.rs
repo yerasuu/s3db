@@ -1297,7 +1297,7 @@ impl Collection {
         update_at_key(backend, cipher, &self.key(name)?, Some(name), mutate).await
     }
 
-    /// Every name currently stored.
+    /// Every name currently stored, in ascending name order.
     pub async fn list_names(&self, backend: &dyn Backend) -> Result<Vec<String>> {
         let scan_prefix = format!("{}/", self.prefix);
         // `name_from_key` drops this collection's own bookkeeping
@@ -1312,7 +1312,11 @@ impl Collection {
         Ok(names)
     }
 
-    /// One page of [`Self::list_names`], in ascending name order.
+    /// One page of [`Self::list_names`], in the order of the keys rather than of
+    /// the names, since a page can only be sorted as the backend lists it. The
+    /// two differ when a name starts with another (`a-b` comes before `a`,
+    /// because `a-b.json` sorts before `a.json`), and all over a collection with
+    /// a hash prefix. Going from page to page still gives every name once.
     ///
     /// Same cursor contract as [`Backend::list_page`] (`after` is a *name*
     /// here, not a key, since that's what a caller of this method holds),

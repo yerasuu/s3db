@@ -38,6 +38,9 @@
 - `s3db-inspect --local <dir>` also opens a directory of the `redb` engine. It
   took every directory for a `files` one and failed, asking for a setting that
   only `--config` has.
+- Documented on `Collection::list_names_page`: pages come in the order of the
+  keys, not of the names as it said. `a-b` comes before `a`, and a collection
+  with a hash prefix has no order to speak of. `list_names` does sort by name.
 
 ### Backups
 
