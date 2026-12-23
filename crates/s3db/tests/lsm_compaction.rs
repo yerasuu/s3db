@@ -3,13 +3,13 @@
 use anyhow::{Result, bail};
 use s3db::lsm::tick;
 use s3db::{
-    Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, LsmMaintenanceConfig, Table,
-    TableConfig,
+    Backend, CacheConfig, CachedBackend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams,
+    LsmMaintenanceConfig, Table, TableConfig,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn cipher() -> Cipher {
     Cipher::derive("lsm compaction passphrase", &[6u8; 16]).unwrap()
@@ -223,4 +223,34 @@ async fn a_flush_overtaken_by_a_compaction_does_not_list_what_it_uploaded_before
     for key in ["a", "b", "c"] {
         assert_eq!(table.get(key.as_bytes()).await.unwrap(), Some(b"v".to_vec()));
     }
+}
+
+/// Another process compacts, so nothing tells this one's cache that the
+/// manifest in it names SSTables that are gone.
+#[tokio::test]
+async fn a_table_behind_a_cache_survives_a_compaction_made_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = open(bucket(dir.path()), dir.path()).await;
+    flush_each(&writer, &["a", "b"]).await;
+
+    let cached = || -> Arc<dyn Backend> {
+        // Far longer than the test: only an eviction can refresh the manifest.
+        let config = CacheConfig {
+            ttl: Duration::from_secs(3600),
+            ..CacheConfig::default()
+        };
+        Arc::new(CachedBackend::new(bucket(dir.path()), config))
+    };
+    let reader = |name: &str| TableConfig::new(cached(), cipher(), "t", dir.path().join(name));
+    let gets = Table::open_read_only(reader("gets.wal")).await.unwrap();
+    let scans = Table::open_read_only(reader("scans.wal")).await.unwrap();
+    let compacts = Table::open(reader("compacts.wal")).await.unwrap();
+    for table in [&gets, &scans, &compacts] {
+        assert_eq!(table.scan(None, None).await.unwrap().len(), 2);
+    }
+
+    writer.compact().await.unwrap();
+    assert_eq!(gets.get(b"a").await.unwrap(), Some(b"v".to_vec()));
+    assert_eq!(scans.scan(None, None).await.unwrap().len(), 2);
+    assert_eq!(compacts.compact().await.unwrap().sstables_before, 1);
 }

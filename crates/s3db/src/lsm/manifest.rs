@@ -64,6 +64,13 @@ pub(crate) async fn load(backend: &dyn Backend, cipher: &Cipher, root: &str) -> 
     get_json(backend, &manifest_key(root), cipher).await
 }
 
+/// Has the next [`load`] ask the bucket, however fresh a cached manifest is.
+/// Another process may have compacted since, and then the one in the cache
+/// names SSTables that are gone.
+pub(crate) fn evict(backend: &dyn Backend, root: &str) {
+    backend.evict(&manifest_key(root));
+}
+
 /// The manifest has no room for one more SSTable. A type of its own so
 /// [`super::maintenance::tick`] can tell the one flush failure a compaction
 /// may cure from every other.

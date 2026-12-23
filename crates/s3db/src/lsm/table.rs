@@ -454,10 +454,14 @@ impl Table {
         // spurious "missing object" failure here. Reloading the manifest
         // (which `get_from_sstables` does fresh each call) and trying again
         // once resolves that -- a real, persistent failure still surfaces
-        // from the second attempt.
+        // from the second attempt. A cache would answer that reload with the
+        // same old manifest, hence the eviction.
         match self.get_from_sstables(key).await {
             Ok(result) => Ok(result),
-            Err(_) => self.get_from_sstables(key).await,
+            Err(_) => {
+                manifest::evict(self.backend.as_ref(), &self.root);
+                self.get_from_sstables(key).await
+            }
         }
     }
 
@@ -574,7 +578,10 @@ impl Table {
         // once more before treating it as a real failure.
         let mut merged = match self.scan_sstables_merged(start, end, predicates).await {
             Ok(merged) => merged,
-            Err(_) => self.scan_sstables_merged(start, end, predicates).await?,
+            Err(_) => {
+                manifest::evict(self.backend.as_ref(), &self.root);
+                self.scan_sstables_merged(start, end, predicates).await?
+            }
         };
 
         // Applied last so it overrides whatever any older SSTable had for the

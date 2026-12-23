@@ -86,6 +86,9 @@ pub async fn compact(
     schema: Option<&Schema>,
     rows_per_block: usize,
 ) -> Result<CompactionReport> {
+    // With a cached one, every compaction would fail on the SSTables another
+    // process's compaction deleted, until the cache expired.
+    manifest::evict(backend, root);
     let (manifest, etag) = manifest::load(backend, cipher, root).await?;
     let sstables_before = manifest.sstables.len();
     if sstables_before < 2 {
