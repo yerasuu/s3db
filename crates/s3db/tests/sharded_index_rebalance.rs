@@ -14,13 +14,14 @@ use std::sync::{Arc, Mutex};
 
 const EPOCH: &str = ".shard-epoch.json";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum At {
     AfterGet,
     BeforePut,
     AfterPut,
     /// Either kind of delete.
     BeforeDelete,
+    AfterDelete,
 }
 
 struct Hook {
@@ -96,14 +97,18 @@ impl Backend for Hooked {
     }
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         self.reach(At::BeforeDelete, key).await?;
-        self.inner.delete(key).await
+        let result = self.inner.delete(key).await?;
+        self.reach(At::AfterDelete, key).await?;
+        Ok(result)
     }
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         self.inner.delete_many(keys).await
     }
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         self.reach(At::BeforeDelete, key).await?;
-        self.inner.delete_cas(key, expected_etag).await
+        let result = self.inner.delete_cas(key, expected_etag).await?;
+        self.reach(At::AfterDelete, key).await?;
+        Ok(result)
     }
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
         self.inner.list_prefix(prefix).await
@@ -556,5 +561,138 @@ async fn a_claim_overtaken_by_several_rebalances_is_held_by_its_claimant_or_by_n
         // The next name starts from the unsharded layout again.
         index().release(&backend, &cipher(), &name).await.unwrap();
         inner.delete("ns/name/.shard-epoch.json").await.unwrap();
+    }
+}
+
+/// Wherever a rebalance stops, a claim released before or after that stays
+/// released, and one nobody released stays held.
+#[tokio::test]
+async fn a_rebalance_that_dies_neither_revives_nor_loses_a_claim() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Released {
+        Never,
+        /// Once the rebalance has read the entry.
+        AfterTheRead,
+        /// By the time it stops.
+        AtTheEnd,
+    }
+    let name = moving_names(1).await.remove(0);
+    let (old_key, new_key) = (format!("/0/{name}.json"), format!("/1/{name}.json"));
+    // The third is how many such requests go through before the one that fails.
+    let new_key_points = [At::BeforePut, At::AfterPut, At::AfterGet]
+        .into_iter()
+        .flat_map(|at| (0..3).map(move |earlier| (at, earlier)))
+        .map(|(at, earlier)| (at, &new_key, earlier));
+    let old_key_points = [
+        (At::AfterGet, &old_key, 1),
+        (At::BeforeDelete, &old_key, 0),
+        (At::AfterDelete, &old_key, 0),
+    ];
+    for (at, key, earlier) in new_key_points.chain(old_key_points) {
+        for released in [Released::Never, Released::AfterTheRead, Released::AtTheEnd] {
+            let context = format!("{at:?} {key} after {earlier}, released {released:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let inner = local(dir.path());
+            assert!(claim(inner.as_ref(), &name, "first").await);
+            index().begin_rebalance(inner.as_ref(), &cipher()).await.unwrap();
+
+            let backend = Hooked::new(inner.clone());
+            if released == Released::AfterTheRead {
+                let (other, name) = (inner.clone(), name.clone());
+                backend.once(At::AfterGet, &old_key, async move {
+                    index().release(other.as_ref(), &cipher(), &name).await
+                });
+            }
+            for _ in 0..earlier {
+                backend.once(at, key, async { Ok(()) });
+            }
+            let (other, freed) = (inner.clone(), name.clone());
+            backend.once(at, key, async move {
+                if released == Released::AtTheEnd {
+                    index().release(other.as_ref(), &cipher(), &freed).await?;
+                }
+                bail!("injected")
+            });
+            // It may be over before that failure.
+            let died = index().complete_rebalance(&backend, &cipher()).await.is_err();
+            if released == Released::AtTheEnd && !died {
+                index().release(inner.as_ref(), &cipher(), &name).await.unwrap();
+            }
+
+            let expected = (released == Released::Never).then(|| owner("first"));
+            assert_eq!(resolve(inner.as_ref(), &name).await, expected, "{context}: at once");
+            index().complete_rebalance(inner.as_ref(), &cipher()).await.unwrap();
+            assert_eq!(
+                resolve(inner.as_ref(), &name).await,
+                expected,
+                "{context}: once finished"
+            );
+            let free = claim(inner.as_ref(), &name, "second").await;
+            assert_eq!(free, expected.is_none(), "{context}: claimed again");
+            assert!(inner.list_prefix("ns/name/0/").await.unwrap().is_empty(), "{context}");
+        }
+    }
+}
+
+/// The claimant takes its write back while a rebalance is halfway through
+/// moving it, so that both look for the entry in the new layout. A rival that
+/// knows only the old one may write there in the meantime.
+#[tokio::test]
+async fn a_claim_withdrawn_while_it_is_being_moved_is_held_only_if_acknowledged() {
+    let name = moving_names(1).await.remove(0);
+    let (old_key, new_key) = (format!("/0/{name}.json"), format!("/1/{name}.json"));
+    let points = [
+        (At::BeforePut, &new_key),
+        (At::AfterPut, &new_key),
+        (At::AfterGet, &old_key),
+        (At::BeforeDelete, &old_key),
+    ];
+    // The number is how many such requests go through before that one.
+    for ((at, key), earlier, rival) in points
+        .into_iter()
+        .flat_map(|point| [(point, 0, false), (point, 0, true), (point, 1, false), (point, 1, true)])
+    {
+        let context = format!("{at:?} {key} after {earlier}, rival: {rival}");
+        let dir = tempfile::tempdir().unwrap();
+        let inner = local(dir.path());
+        let (claimant, mover) = (Hooked::new(inner.clone()), Hooked::new(inner.clone()));
+        let (landed, on_landed) = tokio::sync::oneshot::channel();
+        let (go, on_go) = tokio::sync::oneshot::channel::<()>();
+        claimant.once(At::AfterPut, &old_key, async move {
+            landed.send(()).unwrap();
+            on_go.await?;
+            Ok(())
+        });
+        if rival {
+            let (other, contested) = (inner.clone(), name.clone());
+            claimant.once(At::AfterDelete, &old_key, async move {
+                late_claim_on_the_old_key(other.as_ref(), &contested).await;
+                Ok(())
+            });
+        }
+        let claimed = name.clone();
+        let mut claiming = tokio::spawn(async move { claim(&claimant, &claimed, "first").await });
+        on_landed.await.unwrap();
+
+        index().begin_rebalance(&mover, &cipher()).await.unwrap();
+        let (result, on_result) = tokio::sync::oneshot::channel();
+        for _ in 0..earlier {
+            mover.once(at, key, async { Ok(()) });
+        }
+        mover.once(at, key, async move {
+            go.send(()).unwrap();
+            result.send((&mut claiming).await?).unwrap();
+            Ok(())
+        });
+        index().complete_rebalance(&mover, &cipher()).await.unwrap();
+        // With it goes a hook that never ran, which would keep the wait below open.
+        drop(mover);
+        let Ok(told) = on_result.await else {
+            continue; // the entry never took that many requests
+        };
+
+        let held = resolve(inner.as_ref(), &name).await;
+        assert_eq!(held == Some(owner("first")), told, "{context}: {held:?}");
+        assert!(told || rival, "{context}: nobody else wants it");
     }
 }

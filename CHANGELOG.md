@@ -49,6 +49,10 @@ Changes since v0.6.3.
   (`<prefix>/.expiry-at/<name>.json`) has a new `claim` field. v0.6.3 reads it
   and ignores the field; marks it left are still finished, on whatever entry the
   name holds.
+- A `ShardedIndex` rebalance marks the entries it is moving (first byte `0xc1`).
+  v0.6.3 can't read a marked entry and reports it as invalid. The mark goes when
+  the move is over, except on a few: those of a run that died, or of a claim
+  made while its entry was being moved. Unmarked entries are read as before.
 - `CacheBacking::Disk`/`Redb` now work in a private subdirectory of `dir`. The
   files older versions wrote as `dir/<key>` are not removed: delete them by
   hand once.
@@ -311,6 +315,10 @@ Changes since v0.6.3.
   miss: one more request per lookup, which a cache in the stack can answer.
 - A `ShardedIndex` claim overtaken by two rebalances was refused but stayed
   stored, keeping the value taken with no owner.
+- A `ShardedIndex` rebalance that failed or died could bring back a claim
+  released meanwhile, for good. What it copies is now provisional until it has
+  seen the old key again, and a claim takes the place of a copy left behind.
+  Moving an entry takes 8 requests instead of 3.
 - `ShardedIndex` claims, releases and rebalances no longer decide on cached
   reads. Behind a `CachedBackend`, a claim could be acknowledged on a layout
   another process had already abandoned, giving one value two owners.
