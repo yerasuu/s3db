@@ -347,6 +347,10 @@ Changes since v0.6.3.
   have the etag its earlier value is archived under. Deleting or overwriting it no
   longer leaves the current value out of the history, where `restore` brought back
   the earlier one. Both are kept: the earlier one becomes version `<etag>.2`.
+- `ReadSnapshot::get` no longer returns a value written while it was reading, nor
+  the one written after it when an earlier attempt to replace or delete the entry
+  had failed. `put_versioned` and `delete` change nothing and return an error when
+  the time the old version was archived can't be recorded.
 - `Blob::delete` keeps nested blobs, and the parts of a blob being created under
   the same name at the same time.
 - TTL: a later sweep finishes an expiry that failed halfway, and one failing

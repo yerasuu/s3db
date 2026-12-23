@@ -11,6 +11,7 @@ mod migrate_runners;
 mod names;
 mod release;
 mod request_cache;
+mod snapshots;
 mod spool_replay;
 mod ttl;
 mod uncached;

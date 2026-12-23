@@ -8,7 +8,7 @@ use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::naming::{ensure_creatable, validate_new_name, validate_path};
-use crate::payload::{delete_object, get_json, get_json_uncached, list_all_keys, put_json};
+use crate::payload::{delete_object, get_json, list_all_keys, put_json};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -439,30 +439,55 @@ impl Collection {
     /// Records when the `etag` version of `name` was archived, alongside
     /// the archive itself -- a companion object, not a field on the
     /// archive's own payload, so this stays entirely orthogonal to what `T`
-    /// is (both [`Self::put_versioned`]'s typed archiving and
-    /// [`Self::archive_for_delete`]'s raw-byte archiving can write one the
-    /// same way). Best-effort and create-only: same idempotency reasoning
-    /// as the archive write itself (the same `etag` always archives at
-    /// close to the same moment in practice; a lost race here just means
-    /// [`Self::version_timestamp`] returns `None` for this version, which
-    /// [`crate::snapshot::ReadSnapshot`] already treats as "can't place
-    /// this version in time, skip it"). `true` if this call wrote it.
+    /// is (both [`Self::put_versioned`]'s archiving and
+    /// [`Self::archive_for_delete`]'s can write one the same way).
+    ///
+    /// Written before the version is replaced or deleted, and an error keeps
+    /// that from happening: [`crate::snapshot::ReadSnapshot`] would answer with
+    /// the wrong version for want of this time. One no retry fixes is only
+    /// logged, since the name may be too long for this key and still fit the
+    /// others.
+    ///
+    /// `displaced` is what [`Self::displace_version`] returned, if it was needed.
     async fn archive_history_timestamp(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
         etag: &str,
-    ) -> Result<bool> {
+        displaced: Option<HistoryTimestamp>,
+    ) -> Result<()> {
         let record = HistoryTimestamp {
             archived_at_ms: now_ms(),
         };
-        let written = put_json(backend, &self.history_timestamp_key(name, etag)?, &record, None, cipher).await;
-        Ok(matches!(written, Ok(Cas::Ok)))
+        let written = match put_json(backend, &self.history_timestamp_key(name, etag)?, &record, None, cipher).await {
+            Ok(Cas::Ok) => Ok(()),
+            Ok(Cas::Conflict) => self.redate_archive(backend, cipher, name, etag, displaced).await,
+            Err(e) => Err(e),
+        };
+        self.dated(name, written)?;
+        Ok(())
+    }
+
+    /// `None` instead of an error no retry fixes: see
+    /// [`Self::archive_history_timestamp`].
+    fn dated<R>(&self, name: &str, done: Result<R>) -> Result<Option<R>> {
+        match done {
+            Err(e) if crate::backend::is_permanent(&e) => {
+                tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "couldn't record when a version was archived");
+                Ok(None)
+            }
+            done => done
+                .map(Some)
+                .with_context(|| format!("recording when this version of {name} was archived")),
+        }
     }
 
     /// Archives `plain`, the value `name` holds under `etag`, with the current
     /// time as its [`Self::version_timestamp`].
+    ///
+    /// The value goes first: under a reused etag, the time would otherwise date
+    /// the older value still archived there as if it were the live one.
     async fn archive_version(
         &self,
         backend: &dyn Backend,
@@ -471,16 +496,64 @@ impl Collection {
         etag: &str,
         plain: &[u8],
     ) -> Result<()> {
-        let (stored, timestamped) = tokio::join!(
-            self.store_version(backend, cipher, name, etag, plain),
-            self.archive_history_timestamp(backend, cipher, name, etag),
-        );
-        let timestamped = timestamped?;
-        if !stored? {
-            self.displace_version(backend, cipher, name, etag, plain, timestamped)
-                .await?;
+        let displaced = if self.store_version(backend, cipher, name, etag, plain).await? {
+            None
+        } else {
+            self.displace_version(backend, cipher, name, etag, plain).await?
+        };
+        self.archive_history_timestamp(backend, cipher, name, etag, displaced)
+            .await
+    }
+
+    /// The time recorded at `record_key` and the record's etag. One that doesn't
+    /// open places nothing in time, so it is as good as none.
+    async fn recorded_times(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        record_key: &str,
+    ) -> Result<(Option<HistoryTimestamp>, Option<String>)> {
+        let (sealed, record_etag) = backend.get_uncached(record_key).await?;
+        let plain = cipher.open(record_key, &sealed).ok();
+        let stored = plain.and_then(|plain| crate::msgpack::from_slice::<HistoryTimestamp>(&plain).ok());
+        Ok((stored, record_etag))
+    }
+
+    /// Moves the time recorded for the `etag` version up to now if it still is
+    /// the live one: what recorded it was an attempt to replace it that didn't
+    /// land, and since then the version has gone on living. Or it is
+    /// `displaced`, the record of another value that had the same etag.
+    ///
+    /// The order is what keeps the time from ending up later than the moment the
+    /// version really went. It is taken before the version is seen alive, and
+    /// written over the record read before that, which whoever did replace it
+    /// has been through too.
+    async fn redate_archive(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        etag: &str,
+        displaced: Option<HistoryTimestamp>,
+    ) -> Result<()> {
+        let record_key = self.history_timestamp_key(name, etag)?;
+        for attempt in 0..MAX_UPDATE_ATTEMPTS {
+            let (stored, record_etag) = self.recorded_times(backend, cipher, &record_key).await?;
+            let stored = stored.filter(|stored| Some(*stored) != displaced);
+            let record = HistoryTimestamp {
+                archived_at_ms: now_ms(),
+            };
+            if backend.get_uncached(&self.key(name)?).await?.1.as_deref() != Some(etag)
+                || stored.is_some_and(|stored| stored.archived_at_ms >= record.archived_at_ms)
+            {
+                return Ok(());
+            }
+            if put_json(backend, &record_key, &record, record_etag.as_deref(), cipher).await? == Cas::Ok {
+                return Ok(());
+            }
+            tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
         }
-        Ok(())
+        bail!("too many CAS conflicts on {record_key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
     }
 
     /// Creates the `version` archive of `name`. `false` if it already exists
@@ -512,10 +585,9 @@ impl Collection {
     /// [`Self::restore`], [`Self::retry_pending_purge`] and
     /// [`Self::get_version`]'s callers all know it by that.
     ///
-    /// The older value is copied before it is written over, and its timestamp
-    /// before that one is, so a run that dies halfway is finished by the next.
-    /// `timestamped` says that the timestamp there now is not the older
-    /// value's own.
+    /// The older value is copied, with its timestamp, before it is written over,
+    /// so a run that dies halfway is finished by the next. Returns the timestamp
+    /// it had, which is still in place and is the caller's to replace.
     async fn displace_version(
         &self,
         backend: &dyn Backend,
@@ -523,10 +595,10 @@ impl Collection {
         name: &str,
         etag: &str,
         plain: &[u8],
-        timestamped: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<HistoryTimestamp>> {
         let key = self.history_key(name, etag)?;
         let timestamp_key = self.history_timestamp_key(name, etag)?;
+        let mut displaced = None;
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
             let (sealed, archive_etag) = backend.get_uncached(&key).await?;
             if archive_etag.is_some() {
@@ -534,25 +606,19 @@ impl Collection {
                     format!("{key} already holds an archived version that can't be opened; it was not written over")
                 })?;
                 if older == plain {
-                    return Ok(());
+                    return Ok(displaced); // a concurrent call got here first
                 }
-                let (timestamp, timestamp_etag) =
-                    get_json_uncached::<HistoryTimestamp>(backend, &timestamp_key, cipher).await?;
-                let retired_at = (timestamp_etag.is_some() && !timestamped).then_some(timestamp.archived_at_ms);
+                let recorded = self.recorded_times(backend, cipher, &timestamp_key).await;
+                displaced = self.dated(name, recorded)?.and_then(|(stored, _)| stored);
                 let older = Archived {
                     plain: older,
-                    archived_at_ms: retired_at,
+                    archived_at_ms: displaced.map(|times| times.archived_at_ms),
                 };
                 self.archive_beside(backend, cipher, name, etag, 2, &older).await?;
-                let record = HistoryTimestamp {
-                    archived_at_ms: now_ms(),
-                };
-                // A `Conflict` is a concurrent call that got here first.
-                put_json(backend, &timestamp_key, &record, timestamp_etag.as_deref(), cipher).await?;
             }
             let resealed = cipher.seal(&key, plain, CompressionStrategy::None)?;
             if backend.put_cas(&key, resealed, archive_etag.as_deref()).await? == Cas::Ok {
-                return Ok(());
+                return Ok(displaced);
             }
             tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
         }
@@ -595,9 +661,9 @@ impl Collection {
     }
 
     /// When the `etag` version of `name` was archived, if that's known --
-    /// `None` if no companion timestamp was ever written (a lost race on
-    /// `Self::archive_history_timestamp`) or the version itself doesn't
-    /// exist. [`crate::snapshot::ReadSnapshot`] uses this to find the
+    /// `None` if no companion timestamp was ever written or the version itself
+    /// doesn't exist. For a version that is still live, the last attempt to
+    /// replace or delete it. [`crate::snapshot::ReadSnapshot`] uses this to find the
     /// version that was live as of a given moment.
     pub async fn version_timestamp(
         &self,
@@ -919,7 +985,14 @@ impl Collection {
         }
         // A failure here is one more attempt that didn't confirm, not a
         // reason to stop the sweep before the other tombstones.
-        let gone = match purge_generation(backend, &self.key(name)?, tombstone.restore_etag.as_deref()).await {
+        let purged = async {
+            if let Some(etag) = &tombstone.restore_etag {
+                // Archived by the attempt that failed, and live until now.
+                self.dated(name, self.redate_archive(backend, cipher, name, etag, None).await)?;
+            }
+            purge_generation(backend, &self.key(name)?, tombstone.restore_etag.as_deref()).await
+        };
+        let gone = match purged.await {
             Ok(gone) => gone,
             Err(e) => {
                 tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "couldn't retry a pending purge");

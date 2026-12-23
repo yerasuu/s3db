@@ -21,7 +21,7 @@ use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::Collection;
-use crate::payload::{delete_object, get_json, list_all_keys, put_json};
+use crate::payload::{delete_object, get_json, list_all_keys, open_json, put_json};
 use anyhow::Result;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -118,6 +118,11 @@ impl ReadSnapshot {
         collection: &Collection,
         name: &str,
     ) -> Result<Option<T>> {
+        // Before listing the versions: a value that replaces this one from here
+        // on archives it first, so it is in the listing. Not opened yet, since
+        // it may have another shape than the version wanted.
+        let live_key = collection.key(name)?;
+        let live = backend.get(&live_key).await?;
         let versions = collection.list_versions(backend, name).await?;
         let mut earliest_after: Option<(u64, String)> = None;
         for version in versions {
@@ -146,11 +151,8 @@ impl ReadSnapshot {
         // already existed by then or its creation time isn't known:
         // nothing has changed since, so the live value already is the
         // answer.
-        let (value, etag) = collection.get::<T>(backend, cipher, name).await?;
-        if etag.is_none() {
-            return Ok(None);
-        }
-        Ok(value)
+        let (value, etag) = open_json::<T>(&live_key, live, cipher)?;
+        Ok(etag.is_some().then_some(value))
     }
 }
 

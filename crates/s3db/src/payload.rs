@@ -43,7 +43,9 @@ pub(crate) async fn get_json_uncached<T: DeserializeOwned + Default>(
     open_json(key, backend.get_uncached(key).await?, cipher)
 }
 
-fn open_json<T: DeserializeOwned + Default>(
+/// The second half of [`get_json`], for a caller that may not need the value it
+/// read.
+pub(crate) fn open_json<T: DeserializeOwned + Default>(
     key: &str,
     (sealed, etag): (Vec<u8>, Option<String>),
     cipher: &Cipher,
