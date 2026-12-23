@@ -236,6 +236,21 @@ async fn a_failed_attempt_without_a_retry_is_still_rolled_back() {
     assert_eq!(keys(&backend, "").await, Vec::<String>::new());
 }
 
+/// Two unrelated writers of an index entry or a claim store equal values.
+#[tokio::test]
+async fn a_rollback_keeps_an_equal_value_written_by_somebody_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    backend.inject(Call::Put, "data/a", Fault::Fail);
+    assert!(txn::run(&*backend, &cipher(), batch()).await.is_err());
+    put(&backend, "data/a", 1).await;
+
+    assert_eq!(sweep(&backend).await, 1);
+    sweep(&backend).await;
+
+    assert_eq!(value(&backend, "data/a").await, Some(1));
+}
+
 /// The retry takes `a` over from the failed attempt, so undoing it is the
 /// retry's job: the failed attempt's record no longer recognizes it.
 #[tokio::test]
@@ -429,6 +444,40 @@ async fn an_old_record_of_a_half_applied_batch_is_rolled_back() {
 
     assert_eq!(value(&backend, "data/a").await, None);
     assert!(keys(&backend, ".conf/txn/").await.is_empty());
+}
+
+/// The old version created the keys in order and stopped at the first one it
+/// couldn't, so an equal value further on is somebody else's: an index entry
+/// or a claim, say, whose value anyone would write.
+#[tokio::test]
+async fn an_old_record_deletes_nothing_past_the_first_key_it_did_not_create() {
+    for first in [None, Some(99)] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Faulty::new(dir.path());
+        let record = serde_json::json!({
+            "txn_id": "old",
+            "status": "Preparing",
+            "started_at_ms": 1,
+            "ops": [
+                { "key": "data/a", "value": 1 },
+                { "key": "data/b", "value": 2 },
+                { "key": "data/c", "value": 3 },
+            ],
+        });
+        put_json(&*backend, ".conf/txn/old.json", &record, None, &cipher())
+            .await
+            .unwrap();
+        if let Some(other) = first {
+            put(&backend, "data/a", other).await;
+        }
+        put(&backend, "data/b", 2).await;
+
+        assert_eq!(sweep(&backend).await, 1);
+
+        assert_eq!(value(&backend, "data/a").await, first);
+        assert_eq!(value(&backend, "data/b").await, Some(2), "somebody else's");
+        assert!(keys(&backend, ".conf/txn/").await.is_empty());
+    }
 }
 
 /// An old record can't tell its own writes from a retry's. With every key

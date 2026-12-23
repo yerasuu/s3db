@@ -343,6 +343,10 @@ Changes since v0.6.3.
 - Recovery no longer reverts writes newer than a `run_update`, rolls back only
   what the transaction itself wrote, stops a swept transaction from
   committing, and frees leftover records and locks.
+- Recovery of a `txn::run` left unfinished by 0.6.3 or earlier no longer deletes
+  a key that such a version can't have created, because an earlier one of the
+  batch is missing or different. Before that point an equal value still counts
+  as the transaction's, since those records say nothing else.
 - `txn::recover_stale` and `recover_stale_updates` go on after a record they
   can't read or finish, and return the first error at the end. One damaged
   record kept every later transaction unfinished and its keys locked.

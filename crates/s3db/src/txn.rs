@@ -579,6 +579,11 @@ async fn rollback_own(backend: &dyn Backend, writes: impl IntoIterator<Item = Ow
 /// batch with a key missing was visibly left half-applied, so its matching
 /// keys go; one with every key present is left alone, since that is a valid
 /// outcome whoever wrote it and deleting it could destroy committed data.
+///
+/// Those versions created the keys in `ops` order and stopped at the first one
+/// they couldn't, so from the first missing or different key on nothing is the
+/// transaction's, however equal its value. Before it an equal value can still be
+/// somebody else's, and nothing stored can tell.
 async fn rollback_by_value(backend: &dyn Backend, cipher: &Cipher, record: &TxnRecord) -> Result<()> {
     // Such a batch never wrote anything: its ops are sorted, so the empty key
     // came first and failed. Whatever matches the others is somebody else's.
@@ -587,14 +592,17 @@ async fn rollback_by_value(backend: &dyn Backend, cipher: &Cipher, record: &TxnR
     }
     let mut matching = Vec::new();
     let mut incomplete = false;
+    let mut may_be_own = true;
     for op in &record.ops {
         let (sealed, etag) = backend.get_uncached(&op.key).await?;
         let Some(etag) = etag else {
             incomplete = true;
+            may_be_own = false;
             continue;
         };
         // Not necessarily readable as JSON, now that a key can hold any type.
-        if typed_value::is_stored(&cipher.open(&op.key, &sealed)?, &op.value, None) {
+        may_be_own = may_be_own && typed_value::is_stored(&cipher.open(&op.key, &sealed)?, &op.value, None);
+        if may_be_own {
             matching.push((&op.key, etag));
         }
     }
