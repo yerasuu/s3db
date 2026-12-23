@@ -249,6 +249,8 @@ const WRITES: &[Write] = &[
 
 impl Write {
     /// Writes `k` through `backend`, returning whether all of it was confirmed.
+    // Only the streaming write reads `source`.
+    #[cfg_attr(not(feature = "streaming"), allow(unused_variables))]
     async fn send(self, backend: &dyn Backend, etag: &str, source: &Path) -> bool {
         match self {
             Write::PutCas => backend.put_cas("k", b"v2".to_vec(), Some(etag)).await.is_ok(),
