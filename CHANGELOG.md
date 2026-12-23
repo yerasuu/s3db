@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- With `CacheConfig::max_bytes` set, reading an object larger than it no longer
+  empties the cache: that object is left uncached and the others stay.
 - `atomic::put_with_index` refuses a row or a pointer over `MAX_OBJECT_BYTES`
   (256 KiB), as every other write of an entry does. One already stored can still
   be read, but not written again at that size.

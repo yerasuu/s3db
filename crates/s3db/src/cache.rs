@@ -94,7 +94,8 @@ pub enum CacheBacking {
 
 /// Sizing for either cache. `max_entries` bounds the number of entries in both.
 /// `max_bytes` is an optional bound on the bytes [`CachedBackend`] holds,
-/// enforced on every insert; [`TypedCache`] ignores it. With the defaults (no
+/// enforced on every insert, and an object larger than it is not cached;
+/// [`TypedCache`] ignores it. With the defaults (no
 /// byte bound, 10,000 entries) and objects of up to
 /// [`crate::payload::MAX_OBJECT_BYTES`], a full cache can take about 2.5 GiB.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -211,6 +212,21 @@ impl<B: Clone> Index<B> {
                 .is_none_or(|current| current.read_at <= ticket.started)
     }
 
+    /// [`Self::accepts`] for an object of `size` bytes. One over `max_bytes`
+    /// would push every other entry out before going itself, so it is refused
+    /// here. It still supersedes what is cached, and the reads in flight that
+    /// could bring that older value back.
+    fn admits(&mut self, key: &str, ticket: &ReadTicket, size: usize, max_bytes: Option<usize>) -> bool {
+        if !self.accepts(key, ticket) {
+            return false;
+        }
+        if max_bytes.is_some_and(|max| size > max) {
+            self.invalidate(key);
+            return false;
+        }
+        true
+    }
+
     fn insert(
         &mut self,
         key: &str,
@@ -220,7 +236,7 @@ impl<B: Clone> Index<B> {
         etag: Option<String>,
         max_bytes: Option<usize>,
     ) {
-        if !self.accepts(key, ticket) {
+        if !self.admits(key, ticket, size, max_bytes) {
             self.dead.push(body);
             return;
         }
@@ -563,7 +579,8 @@ impl Store {
             }
             Store::Disk { index, dir } => {
                 let Some(dir) = dir else { return };
-                if !lock(index).accepts(key, &ticket) {
+                // Asked before writing too, so a refused object costs no I/O.
+                if !with_index(index, |index| index.admits(key, &ticket, size, max_bytes)) {
                     return;
                 }
                 let dir = dir.path().to_path_buf();
@@ -581,7 +598,7 @@ impl Store {
                 index, db, next_row, ..
             } => {
                 let Some(db) = db.clone() else { return };
-                if !lock(index).accepts(key, &ticket) {
+                if !lock(index).admits(key, &ticket, size, max_bytes) {
                     return;
                 }
                 let index = Arc::clone(index);

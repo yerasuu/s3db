@@ -491,3 +491,96 @@ fn a_typed_read_does_not_replace_the_result_of_a_later_one() {
     slow.insert(Arc::new("v1"), None);
     assert_eq!(typed(&cache), Some("v2"));
 }
+
+fn bounded_cache(driver: &Arc<Driver>, backing: CacheBacking, max_bytes: usize) -> Arc<CachedBackend> {
+    Arc::new(CachedBackend::new(
+        Arc::clone(driver) as Arc<dyn Backend>,
+        CacheConfig {
+            ttl: Duration::from_secs(3600),
+            max_bytes: Some(max_bytes),
+            backing,
+            ..CacheConfig::default()
+        },
+    ))
+}
+
+#[tokio::test]
+async fn an_object_over_max_bytes_leaves_the_other_entries_cached() {
+    let root = tempfile::tempdir().unwrap();
+    for (n, backing) in backings(root.path()).into_iter().enumerate() {
+        let driver = Driver::new(&root.path().join(n.to_string()));
+        driver.write_elsewhere("small", &[1; 40]).await;
+        driver.write_elsewhere("big", &[2; 101]).await;
+        let cached = bounded_cache(&driver, backing.clone(), 100);
+
+        body(cached.as_ref(), "small").await;
+        assert_eq!(body(cached.as_ref(), "big").await, [2; 101], "{backing:?}");
+        let before = driver.gets();
+        assert_eq!(body(cached.as_ref(), "small").await, [1; 40], "{backing:?}");
+        assert_eq!(driver.gets(), before, "evicted by the oversize object, {backing:?}");
+
+        body(cached.as_ref(), "big").await;
+        assert_eq!(driver.gets(), before + 1, "oversize object cached, {backing:?}");
+    }
+}
+
+#[tokio::test]
+async fn max_bytes_bounds_what_stays_cached() {
+    let root = tempfile::tempdir().unwrap();
+    for (n, backing) in backings(root.path()).into_iter().enumerate() {
+        let driver = Driver::new(&root.path().join(n.to_string()));
+        for key in ["a", "b", "c"] {
+            driver.write_elsewhere(key, &[0; 40]).await;
+        }
+        let cached = bounded_cache(&driver, backing.clone(), 80);
+        let driver_reads = async |key: &str| {
+            let before = driver.gets();
+            body(cached.as_ref(), key).await;
+            driver.gets() - before
+        };
+
+        // Two fill the limit exactly; the third pushes out the oldest.
+        for key in ["a", "b"] {
+            assert_eq!(driver_reads(key).await, 1, "{backing:?}");
+        }
+        for key in ["a", "b"] {
+            assert_eq!(driver_reads(key).await, 0, "{key} {backing:?}");
+        }
+        assert_eq!(driver_reads("c").await, 1, "{backing:?}");
+        assert_eq!(driver_reads("b").await, 0, "{backing:?}");
+        assert_eq!(driver_reads("a").await, 1, "over the limit, {backing:?}");
+    }
+}
+
+/// Not caching the new value must not leave the old one to be served, whether
+/// it is already cached or still on its way from a slow read.
+#[tokio::test]
+async fn an_oversize_object_leaves_no_older_value_behind() {
+    let root = tempfile::tempdir().unwrap();
+    for (n, backing) in backings(root.path()).into_iter().enumerate() {
+        for slow_read in [false, true] {
+            let driver = Driver::new(&root.path().join(format!("{n}-{slow_read}")));
+            driver.write_elsewhere("k", b"v1").await;
+            let cached = bounded_cache(&driver, backing.clone(), 100);
+
+            let slow = if slow_read {
+                driver.hold_next_get.store(true, Ordering::SeqCst);
+                let cached = Arc::clone(&cached);
+                let slow = tokio::spawn(async move { body(cached.as_ref(), "k").await });
+                driver.held.acquire().await.unwrap().forget();
+                Some(slow)
+            } else {
+                body(cached.as_ref(), "k").await;
+                None
+            };
+            driver.write_elsewhere("k", &[2; 101]).await;
+            assert_eq!(cached.get_uncached("k").await.unwrap().0, [2; 101], "{backing:?}");
+            if let Some(slow) = slow {
+                driver.release.add_permits(1);
+                assert_eq!(slow.await.unwrap(), b"v1", "{backing:?}");
+            }
+
+            assert_eq!(body(cached.as_ref(), "k").await, [2; 101], "{slow_read} {backing:?}");
+        }
+    }
+}
