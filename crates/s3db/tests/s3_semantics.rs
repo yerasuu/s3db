@@ -2,6 +2,7 @@
 //! answers AWS S3, R2 and broken endpoints give. Nothing here leaves the
 //! machine.
 
+use base64::Engine;
 use s3db::txn::{self, TxnOp};
 use s3db::{
     Backend, BackendConfig, Cas, Cipher, CipherAlgorithm, CircuitBreakerConfig, InMemoryMetrics, NoopMetrics,
@@ -233,9 +234,7 @@ impl Fake {
         let after = token
             .or(query.get("start-after").map(String::as_str))
             .unwrap_or_default();
-        let prefix = query
-            .get("prefix")
-            .map_or(String::new(), |prefix| prefix.replace("%2F", "/"));
+        let prefix = query.get("prefix").map(String::as_str).unwrap_or_default();
         let limit = query.get("max-keys").map_or(PAGE, |max| PAGE.min(max.parse().unwrap()));
         let page = match self.endpoint {
             Endpoint::EmptyFirstPage if token.is_none() => 0,
@@ -245,7 +244,7 @@ impl Fake {
         let keys = self.keys();
         let rest: Vec<&String> = keys
             .iter()
-            .filter(|key| key.as_str() > after && key.starts_with(&prefix))
+            .filter(|key| key.as_str() > after && key.starts_with(prefix))
             .collect();
         let listed = &rest[..page.min(rest.len())];
         let truncated = listed.len() < rest.len();
@@ -298,7 +297,7 @@ async fn read_request(socket: &mut TcpStream) -> Option<Request> {
     let query = query
         .split('&')
         .filter_map(|pair| pair.split_once('='))
-        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .map(|(name, value)| (name.to_string(), value.replace("%2F", "/")))
         .collect();
     let key = path.strip_prefix("/b/").unwrap_or_default().to_string();
     let headers: BTreeMap<String, String> = lines
@@ -625,6 +624,72 @@ async fn a_dead_update_whose_lock_key_is_too_long_for_s3_is_rolled_back() {
 
     assert_eq!(sweep_updates(&*s3).await, 1);
     assert_eq!(fake.keys(), Vec::<String>::new());
+}
+
+/// Found out while applying, it would be too late: the transaction is committed
+/// and other keys may be written already.
+#[tokio::test]
+async fn an_update_creating_a_key_a_listing_could_not_carry_writes_nothing() {
+    for key in ["data/b\u{fffe}", "data/b\u{ffff}", "data/b\u{1}"] {
+        let (fake, s3) = Fake::start(Endpoint::Aws).await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = ResilienceConfig {
+            local_dir: dir.path().into(),
+            ..ResilienceConfig::default()
+        };
+        let stack = build_resilient_backend(s3.clone(), config, Arc::new(NoopMetrics));
+        for backend in [&s3, &stack.backend] {
+            let ops = vec![
+                UpdateOp::create("data/a".into(), &1i64).unwrap(),
+                UpdateOp::create(key.into(), &2i64).unwrap(),
+            ];
+            assert!(run_update(&**backend, &cipher(), ops).await.is_err(), "{key:?}");
+            assert_eq!(fake.keys(), Vec::<String>::new(), "{key:?}");
+        }
+    }
+}
+
+/// One stored before such keys were refused can still be replaced.
+#[tokio::test]
+async fn an_update_of_a_stored_key_a_listing_could_not_carry_is_applied() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    let etag = fake.store("data/a%EF%BF%BF", b"old");
+    let ops = vec![UpdateOp::update("data/a\u{ffff}".into(), &2i64, &etag).unwrap()];
+    assert!(run_update(&*s3, &cipher(), ops).await.unwrap().applied);
+    assert_eq!(fake.keys(), ["data/a%EF%BF%BF"]);
+}
+
+/// What v0.7.0 left behind for such a key. Its other keys are still owed their
+/// values.
+#[tokio::test]
+async fn a_committed_update_with_a_key_that_can_not_be_created_is_finished_without_it() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    let keys = ["data/a\u{ffff}", "data/b"];
+    let record = serde_json::json!({
+        "txn_id": "00",
+        "status": "Committed",
+        "started_at_ms": 1,
+        "ops": keys.map(|key| serde_json::json!({ "key": key, "value": 1, "expected_etag": null })),
+    });
+    put_json(&*s3, ".conf/txn-update/00.json", &record, None, &cipher())
+        .await
+        .unwrap();
+    for key in keys {
+        let lock = serde_json::json!({ "txn_id": "00", "acquired_at_ms": 1 });
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
+        put_json(
+            &*s3,
+            &format!(".conf/txn-update/.locks/{encoded}.json"),
+            &lock,
+            None,
+            &cipher(),
+        )
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(sweep_updates(&*s3).await, 1);
+    assert_eq!(fake.keys(), ["data/b"]);
 }
 
 /// Keys of that kind stored before still go, and don't take the batch with

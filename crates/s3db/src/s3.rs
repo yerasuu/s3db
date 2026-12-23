@@ -422,7 +422,12 @@ impl Backend for S3Backend {
                     .into_bytes();
                 Ok((bytes.to_vec(), Some(etag)))
             }
-            Err(err) if is_not_found(&err) => Ok((Vec::new(), None)),
+            Err(err) if is_not_found(&err) => {
+                if crate::backend::is_before_creating() {
+                    ensure_listable(key)?;
+                }
+                Ok((Vec::new(), None))
+            }
             Err(err) => {
                 let permanent = status_is_permanent(&err);
                 // Asked all the same, in case the endpoint takes longer keys

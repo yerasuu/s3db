@@ -87,6 +87,8 @@ tokio::task_local! {
     static TRANSIENT_DELETE: RefCell<Vec<String>>;
     /// Set while a decorator that retries the call is calling into the driver.
     static RETRIED_ABOVE: ();
+    /// Set while a key is read by [`before_creating`].
+    static BEFORE_CREATING: ();
 }
 
 /// Tells the decorators above a driver that a delete it is reporting as
@@ -105,6 +107,21 @@ pub(crate) async fn retrying<F: Future>(call: F) -> F::Output {
 /// Whether the call being run is already retried by a decorator.
 pub(crate) fn is_retried_above() -> bool {
     RETRIED_ABOVE.try_with(|()| ()).is_ok()
+}
+
+/// Runs `read`, the read of a key about to be created, so that the driver
+/// answers an absent one it would refuse to create with that [`refused`] error.
+/// For a caller that can't turn back by the time it writes.
+///
+/// Not a method of [`Backend`]: a decorator from outside this crate wouldn't
+/// forward it, and the refusal would be lost without a sign.
+pub(crate) async fn before_creating<F: Future>(read: F) -> F::Output {
+    BEFORE_CREATING.scope((), read).await
+}
+
+/// Whether the read being run comes from [`before_creating`].
+pub(crate) fn is_before_creating() -> bool {
+    BEFORE_CREATING.try_with(|()| ()).is_ok()
 }
 
 /// Runs `delete` and returns the keys it gave [`report_transient_delete`],

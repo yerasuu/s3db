@@ -18,9 +18,9 @@
 //! 2. Take a lock object per key, create-only. Any key already locked ends the
 //!    attempt — nothing has been applied yet, so aborting is free.
 //! 3. Re-read every key and check its etag still matches what the caller
-//!    expected (and that a create-only op's key still doesn't exist). This is
-//!    the check the locks make meaningful: no other transaction can invalidate
-//!    it between here and step 5.
+//!    expected (and that a create-only op's key still doesn't exist, and is one
+//!    the store would take). This is the check the locks make meaningful: no
+//!    other transaction can invalidate it between here and step 5.
 //! 4. CAS the record to `Committed`. This is the point of no return: past it
 //!    the transaction *has happened* and any interruption is finished by
 //!    recovery, not undone.
@@ -75,7 +75,7 @@
 //! one made mid-transaction, and is overwritten like one.
 
 use crate::atomic::{BatchOp, BatchOutcome, as_atomic};
-use crate::backend::{Backend, Cas, is_refused};
+use crate::backend::{Backend, Cas, before_creating, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::index::Segment;
@@ -306,7 +306,20 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
 
     // Phase 3: the etags the caller expected must still hold.
     for op in &record.ops {
-        let (_body, current) = backend.get_uncached(&op.key).await?;
+        let read = backend.get_uncached(&op.key);
+        let read = match op.expected_etag {
+            Some(_) => read.await,
+            None => before_creating(read).await,
+        };
+        let (_body, current) = match read {
+            Ok(read) => read,
+            // Past the commit point it would be too late to find out.
+            Err(error) if is_refused(&error) => {
+                abandon(backend, cipher, &record, record.ops.len()).await;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         if current.as_deref() != op.expected_etag.as_deref() {
             abandon(backend, cipher, &record, record.ops.len()).await;
             return Ok(UpdateReport::default());
@@ -603,7 +616,22 @@ async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_a
     match record.status {
         UpdateStatus::Committed => {
             for op in &record.ops {
-                apply_if_locked(backend, cipher, &record.txn_id, op).await?;
+                match apply_if_locked(backend, cipher, &record.txn_id, op).await {
+                    Ok(_) => {}
+                    // Committed by a version that didn't check, or a key that
+                    // was deleted since. No sweep will ever get to write it,
+                    // and stopping here would keep the rest from being written.
+                    Err(error) if is_refused(&error) => {
+                        tracing::warn!(
+                            target: "s3db::txn_update",
+                            txn_id = record.txn_id,
+                            key = %crate::redact::key(&op.key),
+                            cause = %crate::redact::cause(error.as_ref()),
+                            "dropping a committed write that the store can never hold"
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             finish(backend, cipher, &record).await?;
         }

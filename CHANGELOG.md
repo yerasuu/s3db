@@ -98,6 +98,11 @@
 - `s3`/`r2`: `run_update` still refuses a key over 746 bytes, whose lock doesn't
   fit in S3's 1024, but no longer leaves the locks of the other keys and a record
   that `recover_stale_updates` can't resolve. Those already left are released.
+- `s3`/`r2`: a `run_update` that creates a key S3 can't list (one with a control
+  character, U+FFFE or U+FFFF) writes nothing. It used to commit, write some of
+  the other keys and return an error, with its locks and record left for good.
+  `recover_stale_updates` now finishes those already left: it writes the other
+  keys, and drops the value of the impossible one with a warning in the log.
 
 ## v0.7.0 - 2026-12-23
 
