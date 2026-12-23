@@ -10,5 +10,6 @@ mod migrate_runners;
 mod names;
 mod release;
 mod request_cache;
+mod spool_replay;
 mod ttl;
 mod update_locks;

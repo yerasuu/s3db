@@ -145,6 +145,10 @@ Changes since v0.6.3.
 
 ### Transactions, collections and maintenance
 
+- A transaction that failed and was rolled back no longer comes back through
+  the spool: `SpooledBackend::recover_pending` doesn't replay transaction
+  records, locks or the keys a `txn::run` batch creates. Other writes,
+  including those of an already committed `run_update`, are still replayed.
 - Recovery no longer reverts writes newer than a `run_update`, rolls back only
   what the transaction itself wrote, stops a swept transaction from
   committing, and frees leftover records and locks.

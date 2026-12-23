@@ -52,8 +52,8 @@
 //! back, or a `Committed` one forward — and releases the locks as part of that.
 //! Run it at startup and periodically, exactly like [`crate::txn::recover_stale`].
 //! It also frees a lock that outlived its record: a lock write that reported
-//! failure can still land later ([`crate::SpooledBackend`] replays it), after
-//! the record that would have led to it is gone.
+//! failure can still land later (a request already on its way), after the record
+//! that would have led to it is gone.
 //!
 //! **Rolling forward stops where the locks do.** A record can outlive its
 //! transaction (its final delete is best-effort), and by then its keys may hold
@@ -69,7 +69,8 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::index::Segment;
 use crate::naming::validate_segment;
-use crate::payload::{delete_confirmed, delete_object, get_json, list_all_keys, put_json};
+use crate::payload::{delete_confirmed, delete_object, get_json, list_all_keys};
+use crate::txn::put_state;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -224,7 +225,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
         ops,
     };
     let key = record_key(&txn_id);
-    if put_json(backend, &key, &record, None, cipher).await? == Cas::Conflict {
+    if put_state(backend, &key, &record, None, cipher).await? == Cas::Conflict {
         bail!("transaction id collision on {txn_id} (should never happen)");
     }
     let (stored, record_etag) = get_json::<UpdateRecord>(backend, &key, cipher).await?;
@@ -242,7 +243,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
             txn_id: txn_id.clone(),
             acquired_at_ms: now_ms(),
         };
-        match put_json(backend, &lock_key(&op.key), &lock, None, cipher).await? {
+        match put_state(backend, &lock_key(&op.key), &lock, None, cipher).await? {
             Cas::Ok => {}
             // Another transaction holds this key. Nothing is applied yet, so
             // giving up costs only the locks already taken. A stale lock is
@@ -268,7 +269,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
         status: UpdateStatus::Committed,
         ..record.clone()
     };
-    match put_json(backend, &key, &committed, record_etag.as_deref(), cipher).await? {
+    match put_state(backend, &key, &committed, record_etag.as_deref(), cipher).await? {
         Cas::Ok => {}
         // The only thing that moves this record's etag is a sweep flipping it
         // to `Aborting`, having decided this transaction was dead. It owns the
@@ -382,7 +383,7 @@ async fn mark_applied(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Resu
         };
         // A conflict means a concurrent sweep or the original caller got here
         // first, with the same mark or by deleting the record.
-        let _ = put_json(backend, key, &applied, etag.as_deref(), cipher).await?;
+        let _ = put_state(backend, key, &applied, etag.as_deref(), cipher).await?;
     }
     Ok(())
 }
@@ -531,7 +532,7 @@ pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_a
                 // Claiming the record first: past this CAS the original
                 // caller's own commit is guaranteed to lose, so it can't
                 // commit a transaction this sweep is dismantling.
-                match put_json(backend, &key, &aborting, Some(&etag), cipher).await? {
+                match put_state(backend, &key, &aborting, Some(&etag), cipher).await? {
                     Cas::Ok => {
                         release(backend, cipher, &aborting.txn_id, &aborting.ops).await?;
                         delete_object(backend, &key).await;

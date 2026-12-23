@@ -1,8 +1,6 @@
 use crate::faulty::{Fault, Faulty, Op};
 use base64::Engine;
-use s3db::{
-    Backend, Cipher, SpooledBackend, UpdateOp, get_json, list_all_keys, put_json, recover_stale_updates, run_update,
-};
+use s3db::{Backend, Cipher, UpdateOp, get_json, list_all_keys, put_json, recover_stale_updates, run_update};
 use serde::Serialize;
 use std::time::Duration;
 
@@ -27,34 +25,31 @@ async fn update_op(backend: &dyn Backend, cipher: &Cipher) -> UpdateOp {
     UpdateOp::update(KEY.into(), &2u32, &etag.unwrap()).unwrap()
 }
 
-/// The lock write fails, the sweep rolls the transaction back, and only then
-/// does the spool deliver the lock.
+/// The request that took the lock reports an error, and only gets to the
+/// storage once the sweep has rolled the transaction back.
 #[tokio::test]
-async fn a_lock_replayed_after_its_record_is_gone_is_freed() {
+async fn a_lock_landing_after_its_record_is_gone_is_freed() {
     let dir = tempfile::tempdir().unwrap();
-    let (faulty, cipher) = Faulty::new(&dir.path().join("bucket"));
-    let backend = SpooledBackend::new(faulty.clone(), dir.path().join("spool"));
-    let op = update_op(&backend, &cipher).await;
+    let (backend, cipher) = Faulty::new(dir.path());
+    let backend = backend.as_ref();
+    let op = update_op(backend, &cipher).await;
+    let late = Lock {
+        txn_id: "gone".to_string(),
+        acquired_at_ms: s3db::ttl::now_ms(),
+    };
+    put_json(backend, &lock_key(KEY), &late, None, &cipher).await.unwrap();
 
-    faulty.next(Op::Put, &lock_key(KEY), Fault::Fail);
-    assert!(run_update(&backend, &cipher, vec![op.clone()]).await.is_err());
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    let recovered = recover_stale_updates(&backend, &cipher, Duration::ZERO).await.unwrap();
-    assert_eq!(recovered, 1);
-    assert_eq!(backend.recover_pending().await.unwrap().resolved, 1);
-    assert_eq!(list_all_keys(&backend, BOOKKEEPING).await.unwrap(), [lock_key(KEY)]);
-
-    // It could still be a write in flight, until it is older than `max_age`.
-    recover_stale_updates(&backend, &cipher, Duration::from_secs(60))
+    // It could still belong to a running call, until it is older than `max_age`.
+    recover_stale_updates(backend, &cipher, Duration::from_secs(60))
         .await
         .unwrap();
-    assert!(!run_update(&backend, &cipher, vec![op.clone()]).await.unwrap().applied);
+    assert!(!run_update(backend, &cipher, vec![op.clone()]).await.unwrap().applied);
 
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let recovered = recover_stale_updates(&backend, &cipher, Duration::ZERO).await.unwrap();
+    let recovered = recover_stale_updates(backend, &cipher, Duration::ZERO).await.unwrap();
     assert_eq!(recovered, 0, "there was no record to finish");
-    assert!(run_update(&backend, &cipher, vec![op]).await.unwrap().applied);
-    assert_eq!(get_json::<u32>(&backend, KEY, &cipher).await.unwrap().0, 2);
+    assert!(run_update(backend, &cipher, vec![op]).await.unwrap().applied);
+    assert_eq!(get_json::<u32>(backend, KEY, &cipher).await.unwrap().0, 2);
 }
 
 /// However old a lock is, a record means its transaction is still to be

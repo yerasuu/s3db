@@ -35,6 +35,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::payload::{delete_object, get_json, list_all_keys, put_json};
+use crate::spool::without_replay;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -171,6 +172,19 @@ fn txn_key(txn_id: &str) -> String {
     format!("{TXN_PREFIX}/{txn_id}.json")
 }
 
+/// [`put_json`] for a transaction's own records and locks. Never replayed: once
+/// it reported an error, recovery decides what becomes of the transaction, and
+/// the write landing after that would contradict it.
+pub(crate) async fn put_state<T: Serialize>(
+    backend: &dyn Backend,
+    key: &str,
+    value: &T,
+    expected_etag: Option<&str>,
+    cipher: &Cipher,
+) -> Result<Cas> {
+    without_replay(put_json(backend, key, value, expected_etag, cipher)).await
+}
+
 /// Whether the object at `op.key` hashing to `hash` was left by an earlier
 /// attempt that can no longer commit, making it free to take over. An attempt
 /// still `Preparing` is moved to `Aborting` first: it may be slow rather than
@@ -212,7 +226,7 @@ async fn abort_earlier_attempt(
                 };
                 // A conflict means it just committed or someone else is
                 // resolving it; neither leaves its keys to this attempt.
-                Ok(put_json(backend, &record_key, &aborting, Some(&etag), cipher).await? == Cas::Ok)
+                Ok(put_state(backend, &record_key, &aborting, Some(&etag), cipher).await? == Cas::Ok)
             }
         };
     }
@@ -221,6 +235,9 @@ async fn abort_earlier_attempt(
 
 /// Creates `op.key`, or takes it over from an earlier attempt at the same
 /// write. `false` means somebody else owns the key.
+///
+/// Not replayed after an error: the attempt is rolled back then, and a replay
+/// would leave part of it behind.
 async fn create_or_take_over(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -229,7 +246,7 @@ async fn create_or_take_over(
     op: &TxnOp,
     sealed: Vec<u8>,
 ) -> Result<bool> {
-    if backend.put_cas(&op.key, sealed.clone(), None).await? == Cas::Ok {
+    if without_replay(backend.put_cas(&op.key, sealed.clone(), None)).await? == Cas::Ok {
         return Ok(true);
     }
     let (existing, etag) = backend.get(&op.key).await?;
@@ -239,7 +256,7 @@ async fn create_or_take_over(
     }
     // Rewritten even though the value is the same: from here on the aborted
     // attempt's rollback no longer recognizes the key as its own.
-    Ok(backend.put_cas(&op.key, sealed, Some(&etag)).await? == Cas::Ok)
+    Ok(without_replay(backend.put_cas(&op.key, sealed, Some(&etag))).await? == Cas::Ok)
 }
 
 /// 128 bits from the system RNG, lowercase hex -- same technique
@@ -331,7 +348,7 @@ pub async fn run_with_publisher(
         ops,
         sealed_hashes: sealed.iter().map(|body| sealed_hash(body)).collect(),
     };
-    match put_json(backend, &record_key, &record, None, cipher).await? {
+    match put_state(backend, &record_key, &record, None, cipher).await? {
         Cas::Ok => {}
         // A random 128-bit id colliding with another in-flight transaction
         // is astronomically unlikely -- not worth a retry-with-new-id loop.
@@ -372,7 +389,7 @@ pub async fn run_with_publisher(
         status: TxnStatus::Committed,
         ..record
     };
-    match put_json(backend, &record_key, &committed, record_etag.as_deref(), cipher).await? {
+    match put_state(backend, &record_key, &committed, record_etag.as_deref(), cipher).await? {
         Cas::Ok => {
             delete_object(backend, &record_key).await;
             for event in pending_events {
@@ -486,7 +503,7 @@ pub async fn recover_stale(backend: &dyn Backend, cipher: &Cipher, max_age: Dura
                 // conflict means someone else (the original caller
                 // mid-commit, a retry, or another sweep) already moved this
                 // record -- leave it alone.
-                if put_json(backend, &key, &aborting, Some(&etag), cipher).await? == Cas::Conflict {
+                if put_state(backend, &key, &aborting, Some(&etag), cipher).await? == Cas::Conflict {
                     continue;
                 }
                 if aborting.has_hashes() {

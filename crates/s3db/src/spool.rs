@@ -49,6 +49,13 @@
 //!   etag is a content hash) and delete a newer value. An `Err` from it leaves
 //!   its outcome to the caller, who re-reads.
 //!
+//! Not every write is spooled. A transaction ([`crate::txn`],
+//! [`crate::txn_update`]) keeps its own record of what to finish or undo, and
+//! its recovery may roll back a write that reported an error: replaying that
+//! write afterwards would bring back half a transaction, or a lock nobody
+//! holds. So its records, its locks and the keys [`crate::txn::run`] creates
+//! leave no intent here; they still get the read-back above.
+//!
 //! What it can't rule out: a write whose outcome stayed unknown (the remote
 //! call and the read-back both failed, or the process died or the call was
 //! cancelled mid-request) that did land, and whose key another process
@@ -376,6 +383,20 @@ async fn open_if_unlocked(path: PathBuf) -> Result<Option<Arc<Database>>> {
     .context("spool open task panicked")?
 }
 
+tokio::task_local! {
+    /// Set around a write that must not be replayed. Not a parameter of
+    /// [`Backend::put_cas`]: every decorator, those outside this crate
+    /// included, would have to pass it down, and one that didn't would
+    /// silently bring the replay back.
+    static NO_REPLAY: ();
+}
+
+/// Runs `write`, whose `put_cas` calls no [`SpooledBackend`] under it will
+/// ever replay.
+pub(crate) async fn without_replay<F: Future>(write: F) -> F::Output {
+    NO_REPLAY.scope((), write).await
+}
+
 /// Result of one [`SpooledBackend::recover_pending`] sweep.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
@@ -523,6 +544,15 @@ impl SpooledBackend {
         Ok(true)
     }
 
+    /// `put_cas` for a write that must not outlive its own call: no intent, only
+    /// the read-back that tells a lost reply from a failed write.
+    async fn put_unspooled(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        match self.inner.put_cas(key, body.clone(), expected_etag).await {
+            Err(_) if self.holds(key, &body).await.unwrap_or(false) => Ok(Cas::Ok),
+            outcome => outcome,
+        }
+    }
+
     /// Drops this instance's pending intents for every key `doomed` accepts.
     /// Waits out an intent another task holds, so a sweep's replay that is
     /// already under way lands before the delete that follows, not after it.
@@ -570,7 +600,11 @@ impl Backend for SpooledBackend {
     /// back first: a write that landed with its reply lost returns
     /// `Ok(Cas::Ok)`, and only one whose outcome is still unknown, or that
     /// didn't land, stays queued for [`SpooledBackend::recover_pending`].
+    /// Transaction state is never queued, see this module's doc comment.
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        if NO_REPLAY.try_with(|()| ()).is_ok() {
+            return self.put_unspooled(key, body, expected_etag).await;
+        }
         let op_id = random_op_id()?;
         // Before the intent exists, so no sweep ever sees it unowned while
         // this call can still act on it.
