@@ -5,7 +5,8 @@
 use s3db::txn::{self, TxnOp};
 use s3db::{
     Backend, BackendConfig, Cas, Cipher, CipherAlgorithm, CircuitBreakerConfig, InMemoryMetrics, NoopMetrics,
-    ResilienceConfig, ResilientBackend, RetryBackend, S3Params, build_backend, build_resilient_backend, put_json,
+    ResilienceConfig, ResilientBackend, RetryBackend, S3Params, UpdateOp, build_backend, build_resilient_backend,
+    put_json, recover_stale_updates, run_update,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -588,6 +589,42 @@ async fn a_dead_transaction_with_a_key_too_long_for_s3_does_not_fail_the_sweeps(
     assert_eq!(sweep(&*s3).await, 0);
     assert_eq!(fake.keys(), [".conf/txn-aborted/00.json"]);
     assert_eq!(sweep(&*s3).await, 0);
+}
+
+async fn sweep_updates(s3: &dyn Backend) -> usize {
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let swept = recover_stale_updates(s3, &cipher(), Duration::from_millis(1)).await;
+    swept.unwrap()
+}
+
+/// S3 takes this key, but not its lock's, which holds it in base64.
+#[tokio::test]
+async fn an_update_whose_lock_key_is_too_long_for_s3_leaves_nothing_behind() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    let ops = vec![
+        UpdateOp::create("data/a".into(), &1i64).unwrap(),
+        UpdateOp::create(format!("data/{}", "k".repeat(800)), &2i64).unwrap(),
+    ];
+    assert!(run_update(&*s3, &cipher(), ops).await.is_err());
+    assert_eq!(fake.keys(), Vec::<String>::new());
+}
+
+/// What v0.7.0 left behind for such a key.
+#[tokio::test]
+async fn a_dead_update_whose_lock_key_is_too_long_for_s3_is_rolled_back() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    let record = serde_json::json!({
+        "txn_id": "00",
+        "status": "Preparing",
+        "started_at_ms": 1,
+        "ops": [{ "key": "k".repeat(800), "value": 1, "expected_etag": null }],
+    });
+    put_json(&*s3, ".conf/txn-update/00.json", &record, None, &cipher())
+        .await
+        .unwrap();
+
+    assert_eq!(sweep_updates(&*s3).await, 1);
+    assert_eq!(fake.keys(), Vec::<String>::new());
 }
 
 /// Keys of that kind stored before still go, and don't take the batch with

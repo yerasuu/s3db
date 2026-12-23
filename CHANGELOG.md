@@ -95,6 +95,9 @@
 - `s3`/`r2`: a `txn::run` with a key over 1024 bytes fails, as before, but no
   longer leaves a record that `txn::recover_stale` can't roll back and that made
   every call return an error. Records already left like that go too.
+- `s3`/`r2`: `run_update` still refuses a key over 746 bytes, whose lock doesn't
+  fit in S3's 1024, but no longer leaves the locks of the other keys and a record
+  that `recover_stale_updates` can't resolve. Those already left are released.
 
 ## v0.7.0 - 2026-12-23
 

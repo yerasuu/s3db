@@ -75,7 +75,7 @@
 //! one made mid-transaction, and is overwritten like one.
 
 use crate::atomic::{BatchOp, BatchOutcome, as_atomic};
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::index::Segment;
@@ -83,7 +83,7 @@ use crate::naming::validate_segment;
 use crate::payload::{delete_confirmed, delete_object, ensure_storable, get_json_uncached, list_all_keys};
 use crate::txn::{put_state, warn_skipped};
 use crate::typed_value::{self, Packed};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -280,15 +280,27 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
             txn_id: txn_id.clone(),
             acquired_at_ms: now_ms(),
         };
-        match put_state(backend, &lock_key(&op.key)?, &lock, None, cipher).await? {
-            Cas::Ok => {}
+        match put_state(backend, &lock_key(&op.key)?, &lock, None, cipher).await {
+            Ok(Cas::Ok) => {}
             // Another transaction holds this key. Nothing is applied yet, so
             // giving up costs only the locks already taken. A stale lock is
             // deliberately not stolen here -- see the module doc.
-            Cas::Conflict => {
+            Ok(Cas::Conflict) => {
                 abandon(backend, cipher, &record, held).await;
                 return Ok(UpdateReport::default());
             }
+            // Never sent, so unlike after any other failure there is no lock
+            // that could still land and need the record to be found.
+            Err(error) if is_refused(&error) => {
+                abandon(backend, cipher, &record, held).await;
+                return Err(error).with_context(|| {
+                    format!(
+                        "run_update: {:?} can't be locked, its lock's key is a third longer than its own",
+                        op.key
+                    )
+                });
+            }
+            Err(error) => return Err(error),
         }
     }
 
@@ -460,7 +472,13 @@ async fn release(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, ops: &[Up
     for op in ops {
         // v0.6.3 stored records with an empty key, which it never locked.
         let Ok(key) = lock_key(&op.key) else { continue };
-        let (lock, etag) = get_json_uncached::<LockRecord>(backend, &key, cipher).await?;
+        let (lock, etag) = match get_json_uncached::<LockRecord>(backend, &key, cipher).await {
+            Ok(read) => read,
+            // A key the store can't hold (too long for S3), so the lock was
+            // turned down as well. Failing here would keep the record for good.
+            Err(error) if is_refused(&error) => continue,
+            Err(error) => return Err(error),
+        };
         let Some(etag) = etag else { continue };
         if lock.txn_id != txn_id {
             continue;
