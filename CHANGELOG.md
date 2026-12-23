@@ -1,5 +1,178 @@
 # Changelog
 
+## Unreleased
+
+Changes since v0.6.3.
+
+### Upgrading and compatibility
+
+- Don't run v0.6.3 and this code against the same bucket at once, a shard
+  rebalance included.
+- LSM tables: upgrade readers before writers. New SSTables carry a marked
+  bloom filter that v0.6.3 refuses, so rolling back after a flush or a
+  compaction leaves tables it can't read. Old SSTables stay readable; their
+  filter is ignored until a compaction rewrites them.
+- Migrations: `migrate_entries` and `migrate_history` refuse an unfinished
+  migration started by v0.6.3 or older while it still has entries left, since
+  some may be rewritten already. Finish migrations before upgrading. One that
+  died within its first 200 entries left no record and can't be detected.
+- The migration record (`<prefix>/.schema.json`) has new fields
+  (`history_applied`, `history_in_progress`, `in_progress.pending`).
+- A `Backend` implemented outside this crate needs `delete_cas` for
+  `Collection::delete`, `Blob::delete`, `ShardedIndex::complete_rebalance`,
+  `expire_due` and transaction rollback. Releasing a `WriterLease` or a
+  `run_update` lock works without it.
+- Transaction records left by v0.6.3: a stale `Preparing` one is rolled back
+  by value, and only if one of its keys is missing; a stale `Aborting` one is
+  left in place.
+- `CacheBacking::Disk`/`Redb` now work in a private subdirectory of `dir`. The
+  files older versions wrote as `dir/<key>` are not removed: delete them by
+  hand once.
+- `local` engines: a written key gets a clock-based (microseconds) etag, still
+  a `u64` that v0.6.3 reads.
+- Backups of a collection whose prefix contains `/` are stored under a new
+  layout. Older backups can still be restored; v0.6.3 doesn't find the new
+  ones.
+
+### Breaking changes
+
+- `InProgress` and `SchemaState` have new public fields, so code that builds
+  them field by field no longer compiles.
+- Empty index values are refused: claiming, resolving or releasing `""` fails,
+  including the generated `claim_x`/`release_x`. The typed API refuses to
+  claim an empty key; an existing one can still be resolved and released.
+  Generated `find_by_x` returns `None` if the entity no longer holds the value.
+- `gc::sweep` history pruning now covers deleted entries (keeping the version
+  a tombstone would restore). `gc::sweep` also deletes expired snapshot leases.
+- LSM compaction deletes SSTables over an hour old under `{root}/sst/` that no
+  manifest lists.
+- LSM tables refuse a second open handle on the same WAL (a `<wal>.lock` file
+  is created beside it), damage in the middle of a WAL, `rows_per_block = 0`,
+  and a `put` on a typed table whose bytes aren't a valid row.
+- `backup_collection` refuses a `backup_id` that already names a finished
+  backup of that collection, and an interrupted one holding entries that have
+  since been deleted.
+- `Collection::list_names_page` with `limit = 0` is an error.
+- The `local` files engine refuses to create keys that collide with its own
+  files (`*.s3dbrev`, `*.s3dblock`, its temporary files) or that are another
+  spelling of a path (`a//b`). Existing ones stay readable.
+- Empty passphrases are refused when creating, changing or rotating a key.
+  Opening a bucket that already has one still works.
+- `get_json` and the config readers report an existing, empty object as an
+  error instead of returning the default value.
+- The REST server answers `403` unless the request's host is `localhost` or a
+  loopback address (or the bound address; any IP address for a wildcard bind).
+- Index, sharded index and `Blob` removals now return an error when the
+  backend doesn't confirm the delete.
+
+### Security
+
+- REST server: closes DNS rebinding, over HTTP/1 and HTTP/2.
+- Object keys and entry names are kept out of log messages above `debug`
+  level (the `s3db::detail` target carries the full errors).
+- `s3db-inspect` escapes control and text-direction characters in what it
+  prints from the bucket.
+- Key rotation and passphrase changes verify the stored encryption config
+  before signing it again, and a stale `KeyRing` can't rotate or forget keys.
+- The data key unwrapped at bootstrap is wiped from memory.
+- R2 `account_id` is validated, so it can't redirect signed requests to
+  another host.
+- With encryption disabled, a forged blob manifest can no longer make
+  `Blob::get` allocate or panic on its declared sizes.
+- A failed or cancelled `Cipher::open_stream` deletes its partial plaintext.
+
+### New APIs
+
+- `migrate::migrate_history`: opt-in rewrite of archived versions, replacing
+  the originals. `PendingRewrite` is exported.
+- `backup::backup_blobs` / `restore_blobs`.
+- `Cipher::open_stream_to`, `open_stream_verified`, `opens_stream_start` and
+  `STREAM_START_LEN`.
+- `Backend::get_stream_to` (`streaming` feature) and `Backend::evict`, both
+  with default bodies. Custom decorators should forward them
+  (`ThrottledBackend` may still copy a download through a temporary file).
+- `TypedCache::begin_read` / `TypedRead`: fill a miss through it so a value
+  replaced during the read isn't cached.
+- `SecondaryIndex::try_release_typed`, `MultiIndex::try_remove`.
+- `SecondaryLsmIndex::open_read_only` and `table`.
+- `FilesBackend::etag_floor`, `RedbBackend::bulk_load_with_etags`.
+
+### Backend drivers
+
+- `s3`/`r2`: conditional writes and deletes are no longer retried by the SDK,
+  so a lost reply is an error rather than a conflict with your own write. Use
+  `RetryBackend`, or treat the error as "may have been applied".
+- `s3`/`r2`: requests now time out; an object with no `ETag` is an error
+  instead of "not found".
+- `local`: etags are never reissued after a delete.
+- `local` files engine: invalid keys are permanent errors, and listing a page
+  stops at its end.
+- `s3db-local-migrate` keeps etags and skips temporary and database files.
+
+### Resilience and caching
+
+- Caches no longer keep a value read before a concurrent write, delete or
+  `put_stream`, and on-disk caches sharing a `dir` no longer interfere.
+- `WriteCoalescer` keeps a write pending, and retries, until it is stored.
+- Circuit breaker: a cancelled trial call reopens it, permanent errors don't
+  open it, and a zero limit is treated as one.
+- A damaged spool file no longer blocks recovery of the others.
+- `BatchLoader` bounds the tasks it spawns, not only the fetches.
+
+### Transactions, collections and maintenance
+
+- Recovery no longer reverts writes newer than a `run_update`, rolls back only
+  what the transaction itself wrote, stops a swept transaction from
+  committing, and frees leftover records and locks.
+- `Collection::delete` and purge retries delete only the version they
+  archived; history listings leave out nested names.
+- `Blob::delete` keeps nested blobs and ones written again meanwhile.
+- TTL: a later sweep finishes an expiry that failed halfway, and one failing
+  entry no longer stops the sweep.
+- `ShardedIndex` claims stay unique across a rebalance.
+- `resolve_range` compares its bounds with the raw values; inverted bounds
+  return nothing.
+- `#[derive(Entity)]` works with raw identifier fields (`r#type`).
+
+### Migrations
+
+- A resumed migration neither skips nor transforms an entry twice, and starting
+  a second runner takes over from the first, which fails.
+- `migrate_history` refuses if an earlier migration's history pass was skipped
+  and archives from before it remain.
+- Don't re-encrypt between an interrupted migration and its resume.
+
+### LSM tables
+
+- Fixes for rows lost or unreadable: failed or in-progress flushes, torn or
+  partly written WAL tails, failed WAL writes, WAL directory sync, typed JSON
+  nulls, deeply nested rows, and filtered scans returning replaced values.
+- A full manifest is detected before uploading, and maintenance compacts and
+  flushes again.
+- Cached read-only tables keep working after a compaction.
+- Writer lease: an interrupted renewal no longer loses it, and a holder can't
+  adopt a lease taken over from it.
+
+### Encryption
+
+- Compression never produces an object that `open` would refuse.
+- Opening a keyring bucket as a single-key one, or the reverse, says so.
+- Rotation and passphrase changes that landed but reported a conflict are
+  recognised.
+- `scan_key_usage` counts stream-sealed objects.
+
+### Performance
+
+- LSM blocks are also cut at about 1 MiB, whatever `rows_per_block` says.
+- The empty-bucket check before initialising encryption lists one page only.
+
+### Tools and metrics
+
+- `s3db-inspect verify` checks SSTables block by block; large stream-sealed
+  objects are listed, not checked.
+- Prometheus output has one `# TYPE` line per metric and escaped label values.
+- A clock set before 1970 no longer panics.
+
 ## v0.6.3
 
 ### Backend drivers
