@@ -250,17 +250,21 @@ async fn a_sweep_that_lost_its_claim_spares_the_entry_created_since() {
 }
 
 /// A claim as v0.6.3 stores it: the deadline alone.
+async fn put_old_claim(backend: &Faulty, cipher: &Cipher) {
+    let (_, etag) = get_json::<ExpiryAt>(backend, DEADLINE, cipher).await.unwrap();
+    let claim = ExpiryAt {
+        expires_at_ms: u64::MAX,
+    };
+    put_json(backend, DEADLINE, &claim, etag.as_deref(), cipher)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_claim_in_the_old_format_is_finished() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = due_entry(dir.path()).await;
-    let (_, etag) = get_json::<ExpiryAt>(backend.as_ref(), DEADLINE, &cipher).await.unwrap();
-    let claim = ExpiryAt {
-        expires_at_ms: u64::MAX,
-    };
-    put_json(backend.as_ref(), DEADLINE, &claim, etag.as_deref(), &cipher)
-        .await
-        .unwrap();
+    put_old_claim(&backend, &cipher).await;
 
     assert_expires_now(&backend, &cipher, &HARD).await;
 }
@@ -369,4 +373,28 @@ async fn a_deadline_set_again_as_a_sweep_drops_its_marker_is_met() {
             assert_expires_now(&backend.sibling(), &cipher, &config).await;
         }
     }
+}
+
+#[tokio::test]
+async fn an_entry_that_never_expires_takes_a_new_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = due_entry(dir.path()).await;
+    for deadline in [u64::MAX, u64::MAX, 1_000] {
+        set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", deadline)
+            .await
+            .unwrap();
+    }
+    assert_expires_now(&backend, &cipher, &HARD).await;
+}
+
+#[tokio::test]
+async fn a_claim_in_the_old_format_is_not_taken_for_a_deadline_of_never() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = due_entry(dir.path()).await;
+    put_old_claim(&backend, &cipher).await;
+    for deadline in [u64::MAX, u64::MAX, 9_000] {
+        let renewed = set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", deadline).await;
+        assert!(renewed.unwrap_err().to_string().contains("purging"), "{deadline}");
+    }
+    assert_expires_now(&backend, &cipher, &HARD).await;
 }

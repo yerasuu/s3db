@@ -167,14 +167,7 @@ pub async fn set_expiry(
     let reverse_key = expiry_at_key(collection, name)?;
     let entry_key = collection.key(name)?;
 
-    // New due marker first: if this process dies before the reverse marker
-    // below lands, the worst case is a superseded marker that the sweep
-    // recognizes as stale, never an entry whose expiry was forgotten. A
-    // `Cas::Conflict` here just means an earlier attempt at the same deadline
-    // already created it -- fine either way.
     let new_due = due_key(collection, name, expires_at_ms)?;
-    put_due(backend, cipher, &new_due, None).await?;
-
     let (mut previous_value, mut reverse_etag) =
         get_json_uncached::<ReverseMarker>(backend, &reverse_key, cipher).await?;
     // CAS-with-reread, not a single blind attempt: a `Cas::Conflict` means a
@@ -195,11 +188,18 @@ pub async fn set_expiry(
         // this "success".
         // Unless what it is deleting is gone already: every delete of that
         // sweep is bound to the old entry, and it stops when its claim is.
-        if previous_value.expires_at_ms == CLAIMED_FOR_PURGE_MS
+        if is_claimed(backend, collection, name, &previous_value).await?
             && !is_over(backend, &entry_key, previous_value.claim.as_ref()).await?
         {
             anyhow::bail!("{name}: an expiry sweep is currently purging this entry; retry once it's gone");
         }
+        // Due marker before the reverse one: if this process dies in between, the
+        // worst case is a superseded marker that the sweep recognizes as stale,
+        // never an entry whose expiry was forgotten. A `Cas::Conflict` just means
+        // that an earlier attempt at the same deadline already created it. Not
+        // before the check above, which tells a claim of v0.6.3 from a deadline of
+        // `u64::MAX` by the marker this would create.
+        put_due(backend, cipher, &new_due, None).await?;
         // A claim doesn't say which due marker is its own; the next sweep finds
         // that one stale.
         let old_due = if reverse_etag.is_some()

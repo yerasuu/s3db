@@ -308,6 +308,8 @@ Changes since v0.6.3.
 - TTL: setting again a deadline that was just being replaced, cancelled or swept
   could lose its marker, and the entry never expired. `set_expiry` makes up to
   three more requests, and a sweep one more per due entry.
+- TTL: an entry whose deadline was set to `u64::MAX` ("never") can be given
+  another one. `set_expiry` took it for an expiry in progress and refused.
 - TTL: `clear_expiry` fails while a sweep is deleting the entry. It used to
   return `Ok`, and the entry was deleted all the same.
 - `ShardedIndex` claims stay unique across a rebalance.
