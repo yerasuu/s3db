@@ -4,8 +4,8 @@ use s3db::payload::get_json;
 use s3db::sharded_index::*;
 
 use crate::common;
-use s3db::LocalBackend;
 use s3db::metrics::NoopMetrics;
+use s3db::{Backend, LocalBackend};
 
 /// Where `ShardedIndex::new(".conf/index", "namespace", _)` keeps its epoch.
 const EPOCH_KEY: &str = ".conf/index/namespace/.shard-epoch.json";
@@ -147,4 +147,67 @@ async fn maybe_rebalance_stays_put_under_the_threshold() {
         .await
         .unwrap();
     assert!(!triggered);
+}
+
+/// Taken for an index that was never rebalanced, it would offer every claim
+/// outside shard 0 to the next claimant.
+#[tokio::test]
+async fn a_rebalanced_index_without_its_epoch_record_refuses_to_work() {
+    // Five bits is the first layout whose shards take two digits.
+    for bits in [1, 3, 5] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = test_backend_and_cipher(dir.path());
+        let old_handle = ShardedIndex::new(".conf/index", "namespace", Segment::Raw);
+        let names: Vec<String> = (0..40).map(|i| format!("user-{i}")).collect();
+        for name in &names {
+            assert!(old_handle.claim_once(&backend, &cipher, name, name).await.unwrap());
+        }
+        for _ in 0..bits {
+            old_handle.begin_rebalance(&backend, &cipher).await.unwrap();
+            old_handle.complete_rebalance(&backend, &cipher).await.unwrap();
+        }
+        let (record, _) = backend.get(EPOCH_KEY).await.unwrap();
+        backend.delete(EPOCH_KEY).await.unwrap();
+
+        let new_handle = ShardedIndex::new(".conf/index", "namespace", Segment::Raw);
+        for idx in [&old_handle, &new_handle] {
+            let errors = [
+                idx.claim_once(&backend, &cipher, "user-1", &"thief").await.err(),
+                idx.claim_once(&backend, &cipher, "new", &"new").await.err(),
+                idx.resolve::<String>(&backend, &cipher, "new").await.err(),
+                idx.release(&backend, &cipher, "user-1").await.err(),
+                idx.complete_rebalance(&backend, &cipher).await.err(),
+                idx.begin_rebalance(&backend, &cipher).await.err(),
+            ];
+            for (call, error) in errors.into_iter().enumerate() {
+                let error = error.unwrap_or_else(|| panic!("{bits} bits: call {call} went ahead"));
+                assert!(error.to_string().contains(EPOCH_KEY), "{error:#}");
+            }
+        }
+
+        backend.put_cas(EPOCH_KEY, record, None).await.unwrap();
+        for name in &names {
+            let (owner, _) = new_handle.resolve::<String>(&backend, &cipher, name).await.unwrap();
+            assert_eq!(owner.as_ref(), Some(name));
+        }
+        let (free, _) = new_handle.resolve::<String>(&backend, &cipher, "new").await.unwrap();
+        assert_eq!(free, None, "a refused claim leaves nothing behind");
+    }
+}
+
+/// None of these is a claim of the index, however much its key looks like one.
+#[tokio::test]
+async fn an_index_never_rebalanced_works_next_to_other_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher(dir.path());
+    let nested = ShardedIndex::new("ns/name", "1", Segment::Raw);
+    assert!(nested.claim_once(&backend, &cipher, "a", &"a").await.unwrap());
+    for key in ["ns/name/legacy.json", "ns/name/zz/a.json", "ns/name/7/notes.txt"] {
+        backend.put_cas(key, b"other".to_vec(), None).await.unwrap();
+    }
+    let idx = ShardedIndex::new("ns", "name", Segment::Raw);
+    assert!(idx.claim_once(&backend, &cipher, "a", &"b").await.unwrap());
+    let (owner, _) = idx.resolve::<String>(&backend, &cipher, "a").await.unwrap();
+    assert_eq!(owner.as_deref(), Some("b"));
+    idx.begin_rebalance(&backend, &cipher).await.unwrap();
 }

@@ -86,6 +86,10 @@ const MAX_PREFIX_BITS: u8 = 20;
 /// running out means the epoch record is misbehaving, not that load is high.
 const MAX_EPOCH_CHANGES: u32 = 8;
 
+/// How many keys past shard `0` are looked at for signs of a lost epoch record:
+/// one request's worth, enough to get past the odd object that isn't a claim.
+const LOST_EPOCH_SCAN_KEYS: usize = 1000;
+
 /// Durable rebalance state at `{root}/{kind}/.shard-epoch.json` -- see this
 /// module's doc comment for the two-phase protocol it drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -119,6 +123,8 @@ pub struct ShardedIndex {
     segment: Segment,
     epoch_cache_ttl: Duration,
     epoch_cache: Mutex<Option<(Instant, ShardEpoch)>>,
+    /// When a missing epoch record was last found to mean what it says.
+    unsharded_at: Mutex<Option<Instant>>,
 }
 
 impl ShardedIndex {
@@ -129,6 +135,7 @@ impl ShardedIndex {
             segment,
             epoch_cache_ttl: Duration::from_secs(5),
             epoch_cache: Mutex::new(None),
+            unsharded_at: Mutex::new(None),
         }
     }
 
@@ -197,9 +204,9 @@ impl ShardedIndex {
         Ok(epoch)
     }
 
-    /// The epoch record and its etag, checked: its bits decide how many shards
+    /// The epoch record as it is stored, checked: its bits decide how many shards
     /// get listed, up to 2^31 of them if a damaged record was believed.
-    async fn stored_epoch(
+    async fn read_epoch(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
@@ -218,6 +225,66 @@ impl ShardedIndex {
             );
         }
         Ok((epoch, etag))
+    }
+
+    /// The epoch record and its etag. No record means an index that was never
+    /// rebalanced, unless there are claims where only a rebalance puts them:
+    /// then it was lost, and going on without it would offer them all again.
+    ///
+    /// That takes a listing, so it is only looked into once per cache TTL.
+    async fn stored_epoch(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        read: Read,
+    ) -> Result<(ShardEpoch, Option<String>)> {
+        let mut found = self.read_epoch(backend, cipher, read).await?;
+        let checked = *self.unsharded_at.lock().unwrap();
+        if found.1.is_none() && checked.is_some_and(|at| at.elapsed() < self.epoch_cache_ttl) {
+            return Ok(found);
+        }
+        if found.1.is_none() && self.has_sharded_claims(backend).await? {
+            // The first rebalance may have begun since that read.
+            found = self.read_epoch(backend, cipher, Read::Uncached).await?;
+            if found.1.is_none() {
+                bail!(
+                    "{} is missing, and there are claims only a rebalanced index has: \
+                     without it they can't be found, restore it from a backup",
+                    self.epoch_key()
+                );
+            }
+        }
+        *self.unsharded_at.lock().unwrap() = found.1.is_none().then(Instant::now);
+        Ok(found)
+    }
+
+    /// Whether any claim lies outside shard `0` of the layout an index starts
+    /// with.
+    async fn has_sharded_claims(&self, backend: &dyn Backend) -> Result<bool> {
+        let root = format!("{}/{}/", self.root, self.kind);
+        // `/` is the character right before `0`, so everything in `0/` sorts
+        // before this and every other shard, `00/` included, after it.
+        let after = format!("{root}00");
+        let page = backend.list_page(&root, Some(&after), LOST_EPOCH_SCAN_KEYS).await?;
+        Ok(page
+            .entries
+            .iter()
+            .any(|(key, _size)| self.is_sharded_claim(key, &root)))
+    }
+
+    /// Whether `key` is where some rebalanced layout keeps the segment it names:
+    /// anything else under the index's prefix says nothing about its layout.
+    fn is_sharded_claim(&self, key: &str, root: &str) -> bool {
+        let Some((_shard, encoded)) = key.strip_prefix(root).and_then(|rest| rest.split_once('/')) else {
+            return false;
+        };
+        let Some(Ok(raw)) = encoded
+            .strip_suffix(".json")
+            .map(|segment| self.segment.decode(segment))
+        else {
+            return false;
+        };
+        (1..=MAX_PREFIX_BITS).any(|bits| self.key_for(&raw, bits).is_ok_and(|at| at == key))
     }
 
     fn epoch_kept_changing(&self) -> anyhow::Error {

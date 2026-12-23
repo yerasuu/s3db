@@ -377,6 +377,10 @@ Changes since v0.6.3.
 - TTL: `clear_expiry` fails while a sweep is deleting the entry. It used to
   return `Ok`, and the entry was deleted all the same.
 - `ShardedIndex` claims stay unique across a rebalance.
+- `ShardedIndex` returns an error when a rebalanced index has lost its
+  `.shard-epoch.json`, instead of offering its claims again: restore that object
+  from a backup. An index that was never rebalanced takes one more listing every
+  five seconds of use.
 - `ShardedIndex` reports a shard layout record with impossible values as an
   error. Rebalances and `occupancy` could list 2^31 shards because of one.
 - `ShardedIndex::release` no longer deletes a claim somebody else made after the
