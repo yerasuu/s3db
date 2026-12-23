@@ -21,6 +21,7 @@ fn redb_backend(root: &std::path::Path) -> RedbBackend {
 
 struct Output {
     stdout: String,
+    stderr: String,
     success: bool,
 }
 
@@ -32,6 +33,7 @@ fn run(root: &std::path::Path, args: &[&str]) -> Output {
         .expect("running s3db-local-migrate");
     Output {
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         success: out.status.success(),
     }
 }
@@ -139,4 +141,32 @@ async fn migrate_loads_only_keys() {
         .map(|(key, _)| key)
         .collect();
     assert_eq!(keys, ["nested/a"]);
+}
+
+/// Whoever can write to the directory chooses the names, and a terminal would
+/// obey what they spell, on either stream.
+#[tokio::test]
+async fn migrate_prints_names_escaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let hostile = "x\u{1b}[2J\u{9b}31m\u{202e}\nINJECTED";
+    // Listed, and so reported as left out, only when it carries a counter.
+    std::fs::write(dir.path().join(format!(".s3db-tmp-{hostile}")), b"half").unwrap();
+    std::fs::write(dir.path().join(format!(".s3db-tmp-{hostile}.s3dbrev")), b"1").unwrap();
+    let files = files_backend(dir.path());
+    files.put_cas("a", b"one".to_vec(), None).await.unwrap();
+    let raw = |c: char| (c.is_control() && c != '\n') || c == '\u{202e}';
+    let forged = |text: &str| text.lines().any(|line| line.starts_with("INJECTED"));
+
+    let out = run(dir.path(), &["--dry-run"]);
+    assert!(out.success, "{}", out.stderr);
+    assert!(!out.stdout.contains(raw) && !forged(&out.stdout), "{:?}", out.stdout);
+    assert!(out.stdout.contains("\\u{202e}"), "{:?}", out.stdout);
+
+    // A key that can't be read ends the run with its name in the error.
+    files.put_cas(hostile, b"two".to_vec(), None).await.unwrap();
+    std::fs::write(dir.path().join(format!("{hostile}.s3dbrev")), b"garbage").unwrap();
+    let out = run(dir.path(), &[]);
+    assert!(!out.success, "{}", out.stdout);
+    assert!(!out.stderr.contains(raw) && !forged(&out.stderr), "{:?}", out.stderr);
+    assert!(out.stderr.contains("\\u{202e}"), "{:?}", out.stderr);
 }

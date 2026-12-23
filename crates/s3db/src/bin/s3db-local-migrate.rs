@@ -21,8 +21,11 @@
 //! deletes anything, so a failed or aborted run leaves the bucket exactly
 //! as it found it.
 
-use anyhow::{Context, Result, bail};
+mod shared;
+
+use anyhow::{Context, Result, anyhow, bail};
 use s3db::{Backend, FilesBackend, LocalEngine, LocalParams, RedbBackend};
+use shared::printable;
 
 const USAGE: &str = "usage: s3db-local-migrate <bucket-directory> [--dry-run]";
 
@@ -36,17 +39,28 @@ async fn main() -> Result<()> {
         Some(other) => bail!("unrecognized argument {other:?}\n{USAGE}"),
     };
 
+    // An error names keys and paths found in the directory, in this file's
+    // messages and in the library's alike.
+    migrate(&root, dry_run)
+        .await
+        .map_err(|error| anyhow!(printable(&format!("{error:#}"))))
+}
+
+async fn migrate(root: &str, dry_run: bool) -> Result<()> {
     // This tool's whole job is reading the deprecated format to migrate off it.
     #[allow(deprecated)]
     let files = FilesBackend::new(&LocalParams {
-        bucket: root.clone(),
+        bucket: root.to_string(),
         engine: LocalEngine::Files,
     });
     let mut keys = files.list_prefix("").await.context("listing existing keys")?;
     keys.retain(|(key, _size)| {
         let leftover = is_local_leftover(key);
         if leftover {
-            println!("leaving out {key}: a database file or a temporary file, not a key");
+            println!(
+                "leaving out {}: a database file or a temporary file, not a key",
+                printable(key)
+            );
         }
         !leftover
     });
@@ -72,7 +86,7 @@ async fn main() -> Result<()> {
     let etag_floor = files.etag_floor().await.context("reading the etag floor")?;
 
     let redb = RedbBackend::new(&LocalParams {
-        bucket: root.clone(),
+        bucket: root.to_string(),
         engine: LocalEngine::Redb,
     });
     let migrated = redb

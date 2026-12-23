@@ -15,8 +15,11 @@
 //! The passphrase comes from `S3DB_PASSPHRASE` and never from an argument: an
 //! argument lands in shell history and in every `ps` listing on the machine.
 
+mod shared;
+
 use anyhow::{Context, Result, bail};
 use s3db::{Backend, BackendConfig, Cipher, Collection, build_backend};
+use shared::printable;
 use std::sync::Arc;
 
 const USAGE: &str = "\
@@ -116,24 +119,6 @@ fn operand<'a>(operands: &'a [String], index: usize, what: &str) -> Result<&'a s
         .get(index)
         .map(String::as_str)
         .with_context(|| format!("missing {what}\n{USAGE}"))
-}
-
-/// `text` from the bucket, fit for a terminal: whoever can write there could
-/// otherwise move the cursor, retitle the window or fake a line of output with
-/// the name of an object. The direction and line separators aren't control
-/// characters, but reorder or break what is shown just the same.
-fn printable(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        let reorders =
-            matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-        if c.is_control() || reorders {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// [`printable`] for a document whose own line breaks have to stay.
