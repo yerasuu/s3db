@@ -8,3 +8,4 @@ mod faulty;
 mod names;
 mod release;
 mod ttl;
+mod update_locks;

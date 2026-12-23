@@ -51,6 +51,9 @@
 //! [`recover_stale_updates`] resolves the owner — rolling a `Preparing` record
 //! back, or a `Committed` one forward — and releases the locks as part of that.
 //! Run it at startup and periodically, exactly like [`crate::txn::recover_stale`].
+//! It also frees a lock that outlived its record: a lock write that reported
+//! failure can still land later ([`crate::SpooledBackend`] replays it), after
+//! the record that would have led to it is gone.
 //!
 //! **Rolling forward stops where the locks do.** A record can outlive its
 //! transaction (its final delete is best-effort), and by then its keys may hold
@@ -65,6 +68,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::index::Segment;
+use crate::naming::validate_segment;
 use crate::payload::{delete_confirmed, delete_object, get_json, list_all_keys, put_json};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -424,15 +428,40 @@ async fn release(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, ops: &[Up
         if lock.txn_id != txn_id {
             continue;
         }
-        match backend.delete_cas(&key, &etag).await {
-            Ok(_) => {}
-            // A backend without conditional deletes. The lock was ours a
-            // moment ago, and one that is never released blocks its key for
-            // good.
-            Err(error) if crate::backend::is_permanent(&error) => delete_confirmed(backend, &key).await?,
-            Err(error) => return Err(error),
-        }
+        delete_lock(backend, &key, &etag).await?;
     }
+    Ok(())
+}
+
+/// Deletes the lock at `key` as it was when `etag` was read.
+async fn delete_lock(backend: &dyn Backend, key: &str, etag: &str) -> Result<()> {
+    match backend.delete_cas(key, etag).await {
+        Ok(_) => Ok(()),
+        // A backend without conditional deletes. The lock was the expected one
+        // a moment ago, and one that is never released blocks its key for good.
+        Err(error) if crate::backend::is_permanent(&error) => delete_confirmed(backend, key).await,
+        Err(error) => Err(error),
+    }
+}
+
+/// Deletes the lock at `key` if it is older than `max_age_ms` and its
+/// transaction has no record, so nothing else would ever release it.
+async fn free_orphan_lock(backend: &dyn Backend, cipher: &Cipher, key: &str, max_age_ms: u64) -> Result<()> {
+    // The lock before the record, never after: a record is written before its
+    // locks and outlives them, so one missing now was not there for this lock.
+    let (lock, etag) = get_json::<LockRecord>(backend, key, cipher).await?;
+    let Some(etag) = etag else { return Ok(()) };
+    if now_ms().saturating_sub(lock.acquired_at_ms) <= max_age_ms {
+        return Ok(());
+    }
+    // An id that can't name a record has none, and must not become a key.
+    if validate_segment(&lock.txn_id, "transaction id").is_ok()
+        && backend.get(&record_key(&lock.txn_id)).await?.1.is_some()
+    {
+        return Ok(());
+    }
+    delete_lock(backend, key, &etag).await?;
+    tracing::info!(target: "s3db::txn_update", txn_id = ?lock.txn_id, "released a lock whose transaction has no record");
     Ok(())
 }
 
@@ -453,16 +482,23 @@ fn first_duplicate_key(sorted: &[UpdateOp]) -> Option<&str> {
 /// doc. An `Applied` one only has its locks and record removed. Undoing a
 /// `Committed` record instead would turn a committed transaction into a
 /// partial one, which is the single thing the whole protocol exists to prevent.
+///
+/// Locks older than `max_age` whose transaction has no record are deleted too.
+/// Those aren't counted, and one that can't be read or deleted is logged and
+/// left for the next call.
 pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_age: Duration) -> Result<usize> {
     let cutoff_ms = max_age.as_millis() as u64;
     let now = now_ms();
     let mut recovered = 0;
 
-    for key in list_all_keys(backend, &format!("{TXN_PREFIX}/")).await? {
-        // The lock namespace shares this prefix; those are not records.
-        if key.starts_with(&format!("{TXN_PREFIX}/.locks/")) {
-            continue;
-        }
+    // The lock namespace shares this prefix; those are not records.
+    let locks_prefix = format!("{TXN_PREFIX}/.locks/");
+    let (locks, records): (Vec<_>, Vec<_>) = list_all_keys(backend, &format!("{TXN_PREFIX}/"))
+        .await?
+        .into_iter()
+        .partition(|key| key.starts_with(&locks_prefix));
+
+    for key in records {
         let (record, etag) = get_json::<UpdateRecord>(backend, &key, cipher).await?;
         let Some(etag) = etag else { continue };
         if now.saturating_sub(record.started_at_ms) <= cutoff_ms {
@@ -500,6 +536,18 @@ pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_a
                 delete_object(backend, &key).await;
                 recovered += 1;
             }
+        }
+    }
+
+    for key in locks {
+        // One unreadable lock must not keep every other key blocked.
+        if let Err(error) = free_orphan_lock(backend, cipher, &key, cutoff_ms).await {
+            tracing::warn!(
+                target: "s3db::txn_update",
+                key = %crate::redact::key(&key),
+                cause = %crate::redact::cause(error.as_ref()),
+                "couldn't check a transaction lock, leaving it to the next sweep"
+            );
         }
     }
     Ok(recovered)
