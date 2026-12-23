@@ -698,6 +698,49 @@ async fn the_record_of_an_update_with_an_empty_key_is_swept() {
     }
 }
 
+#[tokio::test]
+async fn a_batch_with_an_empty_key_is_refused_and_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    let ops = vec![
+        TxnOp::create("data/a".into(), &1i64).unwrap(),
+        TxnOp::create(String::new(), &2i64).unwrap(),
+    ];
+    assert!(txn::run(&*backend, &cipher(), ops).await.is_err());
+    assert!(keys(&backend, "").await.is_empty());
+}
+
+/// `run` used to store the record of such a batch before failing. The one with
+/// no hashes is v0.6.3's, where "data/a" may well be a retry's committed write.
+#[tokio::test]
+async fn the_record_of_a_batch_with_an_empty_key_is_swept() {
+    for hashes in [Some(["0", "0"]), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Faulty::new(dir.path());
+        put_json(&*backend, "data/a", &1i64, None, &cipher()).await.unwrap();
+        let mut record = serde_json::json!({
+            "txn_id": "00",
+            "status": "Preparing",
+            "started_at_ms": 1,
+            "ops": [{ "key": "", "value": 2 }, { "key": "data/a", "value": 1 }],
+        });
+        if let Some(hashes) = hashes {
+            record["sealed_hashes"] = serde_json::json!(hashes);
+        }
+        put_json(&*backend, ".conf/txn/00.json", &record, None, &cipher())
+            .await
+            .unwrap();
+
+        let swept = txn::recover_stale(&*backend, &cipher(), Duration::ZERO).await;
+        assert_eq!(swept.unwrap(), 1, "{hashes:?}");
+        // A record with hashes is looked at once more before it goes.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let again = txn::recover_stale(&*backend, &cipher(), Duration::ZERO).await;
+        assert_eq!(again.unwrap(), 0, "{hashes:?}");
+        assert_eq!(keys(&backend, "").await, ["data/a"], "{hashes:?}");
+    }
+}
+
 async fn put_damaged(backend: &Faulty, key: &str) {
     assert_eq!(backend.put_cas(key, b"damaged".to_vec(), None).await.unwrap(), Cas::Ok);
 }

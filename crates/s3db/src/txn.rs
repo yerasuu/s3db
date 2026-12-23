@@ -341,6 +341,12 @@ pub async fn run_with_publisher(
     mut ops: Vec<TxnOp>,
     publisher: &dyn ChangePublisher,
 ) -> Result<Cas> {
+    // Before the record is stored: no driver can read or delete such a key, so
+    // nothing could ever roll that record back.
+    if ops.iter().any(|op| op.key.is_empty()) {
+        bail!("txn::run: an op has an empty key");
+    }
+
     // A native transaction makes everything below unnecessary -- see
     // `as_atomic`'s doc for exactly which backends this applies to.
     if let Some(atomic) = as_atomic(backend) {
@@ -446,6 +452,10 @@ pub async fn run_with_publisher(
 /// the record, which is all a later sweep has to finish the job with.
 async fn rollback_own(backend: &dyn Backend, record: &TxnRecord, attempted: usize) -> Result<()> {
     for (op, hash) in record.ops.iter().zip(&record.sealed_hashes).take(attempted) {
+        // Records stored before `run` refused it: nothing was written there.
+        if op.key.is_empty() {
+            continue;
+        }
         let (sealed, etag) = backend.get_uncached(&op.key).await?;
         let Some(etag) = etag else { continue };
         if sealed_hash(&sealed) == *hash {
@@ -462,6 +472,11 @@ async fn rollback_own(backend: &dyn Backend, record: &TxnRecord, attempted: usiz
 /// keys go; one with every key present is left alone, since that is a valid
 /// outcome whoever wrote it and deleting it could destroy committed data.
 async fn rollback_by_value(backend: &dyn Backend, cipher: &Cipher, record: &TxnRecord) -> Result<()> {
+    // Such a batch never wrote anything: its ops are sorted, so the empty key
+    // came first and failed. Whatever matches the others is somebody else's.
+    if record.ops.iter().any(|op| op.key.is_empty()) {
+        return Ok(());
+    }
     let mut matching = Vec::new();
     let mut incomplete = false;
     for op in &record.ops {

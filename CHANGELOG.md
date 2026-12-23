@@ -337,6 +337,9 @@ Changes since v0.6.3.
 - `run_update` refuses an empty key. It used to panic after storing its record,
   and every later `recover_stale_updates` panicked on that record, leaving the
   ones after it unfinished; such records are now cleaned up.
+- `txn::run` refuses an empty key. It used to fail after storing its record,
+  which `recover_stale` could then never roll back; such records are now cleaned
+  up.
 - `txn::recover_stale` keeps the record of a transaction it rolled back until a
   call at least `max_age` later, which looks again. A stalled `txn::run` could
   create one more key after the sweep and die, leaving half a batch for good.
