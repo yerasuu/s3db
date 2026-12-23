@@ -687,7 +687,7 @@ impl Collection {
         name: &str,
     ) -> Result<()> {
         let tombstone_key = self.tombstone_key(name)?;
-        let (tombstone, _) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await?;
+        let (tombstone, tomb_etag) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await?;
         let etag = tombstone
             .restore_etag
             .context("nothing to restore: no archived version for this name")?;
@@ -699,7 +699,11 @@ impl Collection {
             .with_context(|| format!("couldn't open {history_key}"))?;
         rmp_serde::from_slice::<T>(&deleted).with_context(|| format!("{history_key} is invalid"))?;
         self.write_restored(backend, cipher, name, &deleted, &etag).await?;
-        delete_object(backend, &tombstone_key).await;
+        if let Some(tomb_etag) = tomb_etag {
+            // Only the tombstone read above: the entry may have been deleted
+            // again since, and that delete can only be undone through its own.
+            let _ = backend.delete_cas(&tombstone_key, &tomb_etag).await;
+        }
         Ok(())
     }
 
@@ -803,8 +807,12 @@ impl Collection {
     pub async fn forget_tombstone(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<()> {
         let tombstone_key = self.tombstone_key(name)?;
         let (tombstone, etag) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await?;
-        if etag.is_some() && tombstone.purge_state == PurgeState::Purged {
-            delete_object(backend, &tombstone_key).await;
+        if let Some(etag) = etag
+            && tombstone.purge_state == PurgeState::Purged
+        {
+            // By its etag because the entry may have been created and deleted
+            // again since: that tombstone is a new one, and still needed.
+            let _ = backend.delete_cas(&tombstone_key, &etag).await;
         }
         Ok(())
     }

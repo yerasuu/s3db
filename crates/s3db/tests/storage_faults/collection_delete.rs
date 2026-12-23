@@ -1,8 +1,10 @@
 use crate::faulty::{Fault, Faulty, Op};
 use s3db::cipher::SALT_LEN;
+use s3db::gc::sweep;
 use s3db::ttl::{expire_due, set_expiry};
-use s3db::{Backend, Cas, Cipher, Collection, ExpiryConfig, PurgeState, Tombstone};
+use s3db::{Backend, Cas, Cipher, Collection, ExpiryConfig, GcConfig, PurgeState, Tombstone};
 use std::sync::Arc;
+use std::time::Duration;
 
 const USERS: Collection = Collection::new("users");
 const ENTRY: &str = "users/a.json";
@@ -210,5 +212,51 @@ async fn restore_does_not_replace_an_entry_created_while_it_runs() {
 
     backend.next(Op::Put, ENTRY, update_to(&backend, &cipher, 2));
     assert!(USERS.restore::<u32>(backend.as_ref(), &cipher, "a").await.is_err());
+    assert_eq!(value(&backend, &cipher).await, Some(2));
+}
+
+/// Deletes the entry again right before its tombstone is, whichever way that
+/// one goes.
+fn delete_before_the_tombstone_goes(backend: &Arc<Faulty>, cipher: &Arc<Cipher>) {
+    for op in [Op::Delete, Op::DeleteCas] {
+        let (other, cipher) = (backend.sibling(), Arc::clone(cipher));
+        let delete = async move { USERS.delete(other.as_ref(), &cipher, "a").await.unwrap() };
+        backend.next(op, TOMBSTONE, Fault::After(Box::pin(delete)));
+    }
+}
+
+/// Without that tombstone, the second delete would be one nobody can undo.
+#[tokio::test]
+async fn restore_leaves_the_tombstone_of_a_later_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    write(&backend, &cipher, 1).await;
+    USERS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+
+    delete_before_the_tombstone_goes(&backend, &cipher);
+    USERS.restore::<u32>(backend.as_ref(), &cipher, "a").await.unwrap();
+    let backend = backend.sibling();
+    assert_eq!(value(&backend, &cipher).await, None);
+    USERS.restore::<u32>(backend.as_ref(), &cipher, "a").await.unwrap();
+    assert_eq!(value(&backend, &cipher).await, Some(1));
+}
+
+#[tokio::test]
+async fn the_sweep_leaves_the_tombstone_of_a_later_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    write(&backend, &cipher, 1).await;
+    USERS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+    write(&backend, &cipher, 2).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    delete_before_the_tombstone_goes(&backend, &cipher);
+    let config = GcConfig {
+        tombstone_purge_age: Duration::ZERO,
+        ..GcConfig::default()
+    };
+    sweep(backend.as_ref(), &cipher, &USERS, &config).await.unwrap();
+    let backend = backend.sibling();
+    USERS.restore::<u32>(backend.as_ref(), &cipher, "a").await.unwrap();
     assert_eq!(value(&backend, &cipher).await, Some(2));
 }
