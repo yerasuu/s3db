@@ -142,7 +142,16 @@ Changes since v0.6.3.
   a second runner takes over from the first, which fails.
 - `migrate_history` refuses if an earlier migration's history pass was skipped
   and archives from before it remain.
-- Don't re-encrypt between an interrupted migration and its resume.
+- An interrupted migration knows for certain whether its last rewrite landed: the
+  record keeps a digest of the new value (`PendingRewrite::new_digests`).
+  Re-encrypting before the resume, another writer replacing that entry, or a
+  write landing after the run gave up on it no longer skip an entry or transform
+  it twice.
+- Writers have to keep the old shape until the migration is recorded as applied:
+  a value in the new shape written over the entry an interrupted run stopped at
+  is transformed again.
+- A resume that keeps losing to a conflict on that entry reports it in
+  `conflicted` instead of returning an error.
 
 ### LSM tables
 

@@ -27,24 +27,28 @@
 //!
 //! **Why the cursor names the rewrite it is about to do.** An entry and the
 //! cursor are two objects, so a run can die between writing one and the
-//! other. [`InProgress::pending`] is stored first, with the etag the entry had
-//! then: a resume that finds that same etag knows the rewrite never landed,
-//! and one that finds another knows it did.
+//! other. [`InProgress::pending`] is stored first, with a digest of what is
+//! about to be written: a resume that finds that content knows the rewrite
+//! landed, and one that finds any other makes it. The digest is of the value,
+//! not of the stored bytes, so encrypting the entry again in between doesn't
+//! change the answer, as it would for an etag.
 //!
 //! **One runner at a time.** A run stores the cursor before it reads any entry,
 //! so starting one takes the migration over: a run still active on the same
 //! collection fails at its next checkpoint. The only write that one may still
-//! have on its way is the pending one, so the new run makes that rewrite itself
-//! against the recorded etag, and only one of the two can land.
+//! have on its way is the pending one, whose digest the new run keeps next to
+//! its own, so it recognizes that write whenever it lands.
 //!
 //! **Writers should be stopped.** This rewrites entries under CAS, so a
 //! concurrent writer's update is never silently clobbered — but an entry
 //! that keeps losing to one stops the pass there, unfinished, and lands in
 //! [`MigrationReport::conflicted`]. Migrating a live collection is possible
 //! (re-run until the report is clean); migrating a quiet one is what this is
-//! for. It also has a gap a quiet one doesn't: if a run dies and a writer
-//! replaces its pending entry before the resume has rewritten it, the etag moved
-//! without the rewrite landing, and the resume takes that entry for migrated.
+//! for. Whoever does write has to keep to the old shape until the migration is
+//! recorded as applied: an entry the pass still has to deal with is an `Old`
+//! unless it holds exactly what the pass wrote. That includes the one a run died
+//! on, even if its rewrite had landed: replaced since by a value in the new
+//! shape, it goes through the transform again.
 //!
 //! **Archived versions are a separate, explicit pass.** [`migrate_entries`]
 //! leaves everything under `.history/` as it was written, because an archive is
@@ -53,13 +57,14 @@
 //! cursor and its own record in [`SchemaState`].
 
 use crate::backend::{Backend, Cas};
-use crate::cipher::Cipher;
+use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::Collection;
-use crate::payload::{get_json, put_json, seal_json};
+use crate::payload::{encode, get_json, put_json};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 /// Entry names listed at a time, so a large collection's names are never all
@@ -86,9 +91,17 @@ pub struct AppliedMigration {
 pub struct PendingRewrite {
     /// Same naming as [`InProgress::last_name`].
     pub name: String,
-    /// The entry's etag before the rewrite. Still being there means the
-    /// rewrite didn't land.
+    /// The entry's etag before the last attempt at the rewrite. Only good for
+    /// noticing that something else wrote the entry since: encrypting it again
+    /// changes it too.
     pub old_etag: String,
+    /// SHA-256 of every value sent for this entry and not confirmed, in hex and
+    /// before encryption. The entry holding one of them means the rewrite landed.
+    ///
+    /// Several, because each attempt may send another value and any of them can
+    /// still land. No `#[serde(default)]`: without it nothing tells whether the
+    /// rewrite landed, and guessing would transform an entry twice or never.
+    pub new_digests: Vec<String>,
 }
 
 /// A migration that started and hasn't finished — the resume cursor.
@@ -339,9 +352,9 @@ pub async fn baseline(
 /// it must be a function of its argument rather than something that
 /// accumulates into captured state.
 ///
-/// Don't re-encrypt the collection between an interrupted run and its resume: a
-/// changed etag is how a resume knows that the entry the run died on was
-/// rewritten, so that one would be left in the old shape and recorded as done.
+/// Anything else that writes to the collection meanwhile, between an
+/// interrupted run and its resume included, has to write the old shape (see the
+/// module doc). Re-encrypting it is fine at any point.
 ///
 /// # Errors
 ///
@@ -429,9 +442,6 @@ where
 ///   entry overwritten or deleted in between is archived in the new shape.
 /// - If that can't be promised, `transform` has to recognise a value that isn't
 ///   an `Old` and answer [`Rewrite::Keep`], or fail.
-/// - Don't re-encrypt the bucket between an interrupted run and its resume: a
-///   changed etag is how a resume knows that the archive it died on was
-///   rewritten, so that one would be left in the old shape.
 ///
 /// Resumes and reports exactly as `migrate_entries` does, and is recorded in
 /// [`SchemaState::history_applied`]: once there, a further call returns
@@ -634,32 +644,24 @@ where
     // pending rewrite, so what it left in the record is all it can still write.
     progress.started_at_ms = now_ms().max(progress.started_at_ms.saturating_add(1));
     record.save_progress(&progress).await?;
-    settle_pending(record, collection, &mut progress, &mut report, transform).await?;
+
+    // First, because an entry created since may sort before it, and rewriting
+    // that one would replace what the record says about this one.
+    if let Some(pending) = &progress.pending {
+        let entry = pending.name.clone();
+        if !step(record, &mut progress, &mut report, collection, entry, transform).await? {
+            return Ok((report, None));
+        }
+    }
 
     let mut after = progress.last_name.clone();
     loop {
         let (names, next_after) = record.target.page(record.backend, collection, after.as_deref()).await?;
         let mut unsaved = false;
         for entry in names {
-            report.scanned += 1;
-            match rewrite_one::<Old, New, _>(record, &mut progress, collection, &entry, transform).await? {
-                EntryOutcome::Rewritten => {
-                    report.rewritten += 1;
-                    progress.entries_rewritten += 1;
-                }
-                EntryOutcome::Unchanged => report.unchanged += 1,
-                EntryOutcome::Vanished => report.vanished += 1,
-                EntryOutcome::Conflicted => {
-                    // The cursor is a single position, so going on would
-                    // either skip this entry for good or, on the re-run, put
-                    // everything rewritten after it through the transform
-                    // again. Stopping short of it is the only safe place.
-                    report.conflicted.push(entry);
-                    record.save_progress(&progress).await?;
-                    return Ok((report, None));
-                }
+            if !step(record, &mut progress, &mut report, collection, entry, transform).await? {
+                return Ok((report, None));
             }
-            progress.last_name = Some(entry);
             unsaved = true;
         }
         // Every rewrite already stored the cursor on its way in. This is for
@@ -683,64 +685,50 @@ where
     Ok((report, Some(applied)))
 }
 
-/// Moves a resumed cursor past the rewrite it was stored for, making it now if
-/// it hasn't landed.
-///
-/// Always against the etag in the record, never a fresh one: the run that
-/// stored it may be alive with its write still on its way, and reading again
-/// after that lands would put its output through `transform`.
-async fn settle_pending<Old, New, F>(
-    record: &Record<'_>,
-    collection: &Collection,
+/// Deals with one entry and moves the cursor past it. `false` means the pass has
+/// to stop here.
+async fn step<Old, New, F>(
+    record: &mut Record<'_>,
     progress: &mut InProgress,
     report: &mut MigrationReport,
+    collection: &Collection,
+    entry: String,
     transform: &F,
-) -> Result<()>
+) -> Result<bool>
 where
     Old: DeserializeOwned + Default,
     New: Serialize,
     F: Fn(Old) -> Result<Rewrite<New>>,
 {
-    let Some(pending) = progress.pending.take() else {
-        return Ok(());
-    };
-    let (backend, cipher) = (record.backend, record.cipher);
-    let entry_key = record.target.object_key(collection, &pending.name)?;
-    let (sealed, etag) = backend.get(&entry_key).await?;
-    // Deleted since. If it comes back, it is the next entry of the pass.
-    let Some(etag) = etag else { return Ok(()) };
-
-    let mut landed = true;
-    // Only decoded with that etag: with another it is already a `New`.
-    if etag == pending.old_etag {
-        let old = decode(cipher, &entry_key, &sealed)?;
+    let outcome = rewrite_one::<Old, New, _>(record, progress, collection, &entry, transform).await?;
+    if !matches!(outcome, EntryOutcome::RewrittenBefore) {
         report.scanned += 1;
-        match transform(old).with_context(|| format!("migrating {entry_key}"))? {
-            Rewrite::Write(new) => {
-                if put_json(backend, &entry_key, &new, Some(&etag), cipher).await? == Cas::Ok {
-                    report.rewritten += 1;
-                } else if backend.get(&entry_key).await?.1.as_ref() == Some(&etag) {
-                    // Usually a conflict is the other run's write landing
-                    // first. But S3 also answers one while a write is in
-                    // flight, and that one may still fail: moving on would
-                    // leave the entry in the old shape for good.
-                    bail!(
-                        "migrate: {entry_key} is being written by something else and hasn't changed yet -- run the \
-                         migration again to continue from it"
-                    );
-                }
-            }
-            Rewrite::Keep => {
-                report.unchanged += 1;
-                landed = false;
-            }
+    }
+    match outcome {
+        EntryOutcome::Rewritten => {
+            report.rewritten += 1;
+            progress.entries_rewritten += 1;
+        }
+        EntryOutcome::RewrittenBefore => progress.entries_rewritten += 1,
+        EntryOutcome::Unchanged => report.unchanged += 1,
+        EntryOutcome::Vanished => {
+            report.vanished += 1;
+            // The cursor stays: if the entry comes back, it is still to be done.
+            return Ok(true);
+        }
+        EntryOutcome::Conflicted => {
+            // The cursor is a single position, so going on would either skip
+            // this entry for good or, on the re-run, put everything rewritten
+            // after it through the transform again. Stopping short of it is the
+            // only safe place. `pending` stays in the record, because what this
+            // run sent may still land.
+            report.conflicted.push(entry);
+            record.save_progress(progress).await?;
+            return Ok(false);
         }
     }
-    if landed {
-        progress.entries_rewritten += 1;
-    }
-    progress.last_name = Some(pending.name);
-    Ok(())
+    progress.last_name = Some(entry);
+    Ok(true)
 }
 
 /// The bookkeeping object as this run last stored it.
@@ -785,18 +773,16 @@ impl Record<'_> {
 
 enum EntryOutcome {
     Rewritten,
+    /// By the run that left it pending, not by this one.
+    RewrittenBefore,
     Unchanged,
     Vanished,
+    /// The only one that leaves [`InProgress::pending`] set.
     Conflicted,
 }
 
-/// An entry read with [`Backend::get`], where [`get_json`] wouldn't let its
-/// bytes be compared first.
-fn decode<T: DeserializeOwned>(cipher: &Cipher, key: &str, sealed: &[u8]) -> Result<T> {
-    let plain = cipher
-        .open(key, sealed)
-        .with_context(|| format!("couldn't open {key}"))?;
-    rmp_serde::from_slice(&plain).with_context(|| format!("{key} is invalid"))
+fn digest(plain: &[u8]) -> String {
+    Sha256::digest(plain).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 async fn rewrite_one<Old, New, F>(
@@ -813,40 +799,55 @@ where
 {
     let (backend, cipher) = (record.backend, record.cipher);
     let entry_key = record.target.object_key(collection, name)?;
-    // A conflict doesn't prove that somebody else wrote: when a write's reply is
-    // lost, its retry meets what it stored, and the layer that retried may not
-    // manage to tell. So what every attempt sent is recognized here, or its
-    // `New` would go through `transform` as an `Old`.
-    let mut sent = Vec::new();
+    let resumed = progress.pending.take().filter(|pending| pending.name == name);
+    let mut pending = resumed.unwrap_or_else(|| PendingRewrite {
+        name: name.to_string(),
+        ..PendingRewrite::default()
+    });
+    let mut attempts = 0;
     loop {
-        let (stored, etag) = backend.get(&entry_key).await?;
+        let (sealed, etag) = backend.get(&entry_key).await?;
         let Some(etag) = etag else {
             return Ok(EntryOutcome::Vanished);
         };
-        if sent.contains(&stored) {
-            return Ok(EntryOutcome::Rewritten);
+        let stored = cipher
+            .open(&entry_key, &sealed)
+            .with_context(|| format!("couldn't open {entry_key}"))?;
+        // Before anything else, on every read: a conflict doesn't prove that
+        // somebody else wrote. When a write's reply is lost, its retry meets
+        // what it stored, and the layer that retried may not manage to tell.
+        // Unrecognized, that `New` would go through `transform` as an `Old`.
+        if pending.new_digests.contains(&digest(&stored)) {
+            return Ok(if attempts == 0 {
+                EntryOutcome::RewrittenBefore
+            } else {
+                EntryOutcome::Rewritten
+            });
         }
-        if sent.len() == MAX_ENTRY_ATTEMPTS {
+        if attempts == MAX_ENTRY_ATTEMPTS {
+            progress.pending = Some(pending);
             return Ok(EntryOutcome::Conflicted);
         }
-        let old = decode(cipher, &entry_key, &stored)?;
+        if attempts == 0 && !pending.new_digests.is_empty() && pending.old_etag != etag {
+            tracing::warn!(target: "s3db::migrate", collection = %collection.prefix, name = %crate::redact::name(name), "the entry an interrupted migration stopped at was written since, taking it for one in the old shape");
+        }
+        let old = rmp_serde::from_slice(&stored).with_context(|| format!("{entry_key} is invalid"))?;
         let new = match transform(old).with_context(|| format!("migrating {entry_key}"))? {
-            Rewrite::Write(new) => new,
+            Rewrite::Write(new) => encode(&entry_key, &new)?,
             Rewrite::Keep => return Ok(EntryOutcome::Unchanged),
         };
-        let sealed = seal_json(&entry_key, &new, cipher)?;
-        // Again on every attempt: after a lost race the entry has another
-        // etag, which a resume would take for this rewrite having landed.
-        progress.pending = Some(PendingRewrite {
-            name: name.to_string(),
-            old_etag: etag.clone(),
-        });
+        let new_digest = digest(&new);
+        if !pending.new_digests.contains(&new_digest) {
+            pending.new_digests.push(new_digest);
+        }
+        pending.old_etag = etag.clone();
+        progress.pending = Some(pending.clone());
         record.save_progress(progress).await?;
-        let written = backend.put_cas(&entry_key, sealed.clone(), Some(&etag)).await?;
         progress.pending = None;
-        if written == Cas::Ok {
+        let resealed = cipher.seal(&entry_key, &new, CompressionStrategy::None)?;
+        if backend.put_cas(&entry_key, resealed, Some(&etag)).await? == Cas::Ok {
             return Ok(EntryOutcome::Rewritten);
         }
-        sent.push(sealed);
+        attempts += 1;
     }
 }

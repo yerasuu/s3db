@@ -5,8 +5,8 @@
 use anyhow::{Result, bail};
 use s3db::migrate::{baseline, migrate_entries, migrate_history, schema_state};
 use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, LocalBackend, LocalEngine, LocalParams,
-    MigrationReport, Rewrite, SchemaState, get_json, list_all_keys, put_json,
+    Backend, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy, DeleteOutcome, LocalBackend, LocalEngine,
+    LocalParams, MigrationReport, Rewrite, SchemaState, get_json, list_all_keys, put_json,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -74,6 +74,13 @@ impl Faulty {
     /// Breaks the write that comes after `skipped` more, whatever its key.
     fn after_puts(&self, skipped: usize, fault: Fault) {
         *self.by_count.lock().unwrap() = Some((skipped, fault));
+    }
+
+    /// Lands the write [`Fault::ConflictLate`] is holding.
+    async fn land_late(&self) {
+        let LateWrite { key, body, etag } = self.late.lock().unwrap().take().unwrap();
+        let landed = self.inner.put_cas(&key, body, etag.as_deref()).await.unwrap();
+        assert_eq!(landed, Cas::Ok);
     }
 
     /// Disarms [`Self::after_puts`]; `true` if it never fired.
@@ -267,14 +274,120 @@ async fn a_resume_does_not_take_a_conflict_that_changed_nothing_for_a_landed_rew
     let dir = tempfile::tempdir().unwrap();
     let (faulty, backend, cipher) = people(dir.path()).await;
 
-    faulty.on_puts("people/c.json", &[Fault::Fail, Fault::Conflict]);
+    faulty.on_puts(
+        "people/c.json",
+        &[Fault::Fail, Fault::Conflict, Fault::Conflict, Fault::Conflict],
+    );
     assert!(rename(&backend, &cipher).await.is_err());
-    let err = rename(&backend, &cipher).await.unwrap_err().to_string();
-    assert!(err.contains("people/c.json"), "{err}");
+    assert_eq!(rename(&backend, &cipher).await.unwrap().conflicted, ["c"]);
 
     let report = rename(&backend, &cipher).await.unwrap();
     assert_eq!((report.scanned, report.rewritten), (2, 2), "c and d were left");
     assert_all_migrated_once(&backend, &cipher).await;
+}
+
+/// Encrypts every object of the collection again, under a new key.
+async fn reencrypt(backend: &Arc<dyn Backend>, cipher: &Cipher) -> Arc<Cipher> {
+    let next = Cipher::from_key(&[8u8; 32], CipherAlgorithm::default());
+    for key in list_all_keys(backend.as_ref(), "people/").await.unwrap() {
+        let (sealed, etag) = backend.get(&key).await.unwrap();
+        let plain = cipher.open(&key, &sealed).unwrap();
+        let sealed = next.seal(&key, &plain, CompressionStrategy::None).unwrap();
+        assert_eq!(backend.put_cas(&key, sealed, etag.as_deref()).await.unwrap(), Cas::Ok);
+    }
+    Arc::new(next)
+}
+
+/// Every etag changes, the one of the entry the run died on included, whether
+/// its rewrite had landed or not.
+#[tokio::test]
+async fn a_migration_resumes_after_its_entries_were_encrypted_again() {
+    for fault in [Fault::Fail, Fault::FailLanded] {
+        let dir = tempfile::tempdir().unwrap();
+        let (faulty, backend, cipher) = people(dir.path()).await;
+        faulty.on_put("people/c.json", 1, fault);
+        assert!(rename(&backend, &cipher).await.is_err());
+
+        let cipher = reencrypt(&backend, &cipher).await;
+        rename(&backend, &cipher).await.unwrap();
+        assert_all_migrated_once(&backend, &cipher).await;
+    }
+}
+
+#[tokio::test]
+async fn a_history_pass_resumes_after_its_archives_were_encrypted_again() {
+    for fault in [Fault::Fail, Fault::FailLanded] {
+        let dir = tempfile::tempdir().unwrap();
+        let (faulty, backend, cipher) = people_with_history(dir.path()).await;
+        faulty.on_put(&archives(&backend).await[1], 1, fault);
+        assert!(rename_history(&backend, &cipher, 1).await.is_err());
+
+        let cipher = reencrypt(&backend, &cipher).await;
+        rename_history(&backend, &cipher, 1).await.unwrap();
+        assert_history_migrated_once(&backend, &cipher).await;
+    }
+}
+
+#[tokio::test]
+async fn an_entry_replaced_between_a_dead_run_and_its_resume_is_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let (faulty, backend, cipher) = people(dir.path()).await;
+    faulty.on_put("people/c.json", 1, Fault::Fail);
+    assert!(rename(&backend, &cipher).await.is_err());
+
+    let (_, etag) = PEOPLE.get::<Old>(backend.as_ref(), &cipher, "c").await.unwrap();
+    let edited = Old {
+        full_name: "C2".to_string(),
+    };
+    PEOPLE
+        .put(backend.as_ref(), &cipher, "c", &edited, etag.as_deref())
+        .await
+        .unwrap();
+
+    assert_eq!(rename(&backend, &cipher).await.unwrap().rewritten, 2);
+    let (c, _) = PEOPLE.get::<New>(backend.as_ref(), &cipher, "c").await.unwrap();
+    assert_eq!(c.unwrap().display, "C2");
+}
+
+/// Every attempt was answered with a conflict, and the last one lands once the
+/// run has given up.
+#[tokio::test]
+async fn a_write_that_lands_after_the_run_gave_up_on_it_is_not_transformed_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (faulty, backend, cipher) = people(dir.path()).await;
+    faulty.on_puts(
+        "people/b.json",
+        &[Fault::Conflict, Fault::Conflict, Fault::ConflictLate],
+    );
+    assert_eq!(rename(&backend, &cipher).await.unwrap().conflicted, ["b"]);
+    faulty.land_late().await;
+
+    let report = rename(&backend, &cipher).await.unwrap();
+    assert_eq!((report.scanned, report.rewritten), (2, 2), "c and d were left");
+    assert_all_migrated_once(&backend, &cipher).await;
+}
+
+/// The same late write, landing under a resume whose own output is different.
+#[tokio::test]
+async fn a_resume_recognizes_what_the_run_before_it_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (faulty, backend, cipher) = people(dir.path()).await;
+    faulty.on_puts(
+        "people/b.json",
+        &[Fault::Conflict, Fault::Conflict, Fault::ConflictLate],
+    );
+    assert_eq!(rename(&backend, &cipher).await.unwrap().conflicted, ["b"]);
+
+    let report = migrate_entries::<Old, New, _>(&backend, &cipher, &PEOPLE, 1, "rename", |old| {
+        Ok(Rewrite::Write(New {
+            display: format!("{}!", old.full_name),
+        }))
+    })
+    .await
+    .unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    let (b, _) = PEOPLE.get::<New>(backend.as_ref(), &cipher, "b").await.unwrap();
+    assert_eq!(b.unwrap().display, "B");
 }
 
 /// The write that beat this run's changed the etag without migrating the
