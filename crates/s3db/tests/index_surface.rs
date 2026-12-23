@@ -2,7 +2,7 @@
 //! pass that the key layout has to survive.
 #![allow(deprecated)]
 
-use s3db::{Cipher, LocalBackend, LocalEngine, LocalParams, MultiIndex, SecondaryIndex, Segment};
+use s3db::{Cipher, LocalBackend, LocalEngine, LocalParams, MultiIndex, SecondaryIndex, Segment, put_json};
 
 fn backend(root: &std::path::Path, engine: LocalEngine) -> LocalBackend {
     LocalBackend::new(&LocalParams {
@@ -77,5 +77,29 @@ async fn a_range_is_over_the_raw_values_not_over_their_keys() {
             let want: Vec<&str> = raws.iter().copied().filter(|r| r >= start && r < end).collect();
             assert_eq!(got, want, "[{start:?}, {end:?})");
         }
+    }
+}
+
+/// Every entry without a value would otherwise compete for the same claim.
+#[tokio::test]
+async fn an_empty_typed_value_cannot_be_claimed_but_an_old_claim_can_be_released() {
+    for engine in [LocalEngine::Files, LocalEngine::Redb] {
+        let dir = tempfile::tempdir().unwrap();
+        let b = backend(dir.path(), engine);
+        let c = cipher();
+        let index = SecondaryIndex::new("works", "slug", Segment::Base64);
+
+        assert!(index.claim_once_typed(&b, &c, "", &1u8).await.is_err(), "{engine:?}");
+        let no_bytes: &[u8] = &[];
+        assert!(
+            index.claim_once_typed(&b, &c, no_bytes, &1u8).await.is_err(),
+            "{engine:?}"
+        );
+        assert!(index.claim_once_typed(&b, &c, &0u64, &1u8).await.unwrap(), "{engine:?}");
+
+        put_json(&b, &index.key_typed(""), &7u8, None, &c).await.unwrap();
+        assert_eq!(index.resolve_typed::<u8>(&b, &c, "").await.unwrap().0, Some(7));
+        index.try_release_typed(&b, "").await.unwrap();
+        assert_eq!(index.resolve_typed::<u8>(&b, &c, "").await.unwrap().0, None);
     }
 }

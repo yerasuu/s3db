@@ -277,6 +277,11 @@ impl SecondaryIndex {
     }
 
     /// [`Self::claim_once`], for an [`IndexKey`] `raw`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a `raw` with no bytes, as the `&str` methods do. One claimed by
+    /// an earlier version still resolves and can be released.
     pub async fn claim_once_typed<T: Serialize>(
         &self,
         backend: &dyn Backend,
@@ -284,6 +289,9 @@ impl SecondaryIndex {
         raw: &(impl IndexKey + ?Sized),
         value: &T,
     ) -> Result<bool> {
+        if raw.key_bytes().is_empty() {
+            bail!("invalid index key: must not be empty");
+        }
         match put_json(backend, &self.key_typed(raw), value, None, cipher).await? {
             Cas::Ok => Ok(true),
             Cas::Conflict => Ok(false),
