@@ -4,8 +4,8 @@
 use crate::faulty::{Fault, Faulty, Op};
 use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry};
 use s3db::{
-    Backend, Cipher, Collection, ExpiryConfig, NoopMetrics, RequestCache, ResilienceConfig, UpdateOp,
-    build_resilient_backend, get_json, put_json, run_update,
+    Backend, Cipher, Collection, ExpiryConfig, NoopMetrics, PurgeState, RequestCache, ResilienceConfig, Tombstone,
+    UpdateOp, build_resilient_backend, get_json, put_json, run_update,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -122,4 +122,59 @@ async fn an_expiry_set_by_another_process_is_cleared() {
     clear_expiry(&s.ours, &s.cipher, &SESSIONS, "a").await.unwrap();
     let left = expiry_of(s.theirs.as_ref(), &s.cipher, &SESSIONS, "a").await.unwrap();
     assert_eq!(left, None);
+}
+
+/// `a`, created by the other process after this one cached that it isn't there.
+async fn created_unseen(s: &Setup) {
+    let ours = async || SESSIONS.get::<u32>(&s.ours, &s.cipher, "a").await.unwrap().0;
+    assert_eq!(ours().await, None);
+    SESSIONS
+        .put(s.theirs.as_ref(), &s.cipher, "a", &1u32, None)
+        .await
+        .unwrap();
+    assert_eq!(ours().await, None, "the caches are in play");
+}
+
+async fn stored(s: &Setup) -> Option<u32> {
+    SESSIONS.get(s.theirs.as_ref(), &s.cipher, "a").await.unwrap().0
+}
+
+#[tokio::test]
+async fn an_entry_another_process_created_is_deleted() {
+    for keeps_a_copy in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = setup(dir.path());
+        created_unseen(&s).await;
+
+        if keeps_a_copy {
+            SESSIONS.delete(&s.ours, &s.cipher, "a").await.unwrap();
+        } else {
+            let deleted = SESSIONS.delete_without_archive(&s.ours, &s.cipher, "a").await;
+            deleted.unwrap();
+        }
+        assert_eq!(stored(&s).await, None, "keeps a copy: {keeps_a_copy}");
+
+        let restored = SESSIONS.restore::<u32>(&s.ours, &s.cipher, "a").await;
+        assert_eq!(restored.is_ok(), keeps_a_copy);
+    }
+}
+
+/// Its tombstone names no version, so all that says whether the delete is still
+/// owed is whether something is there.
+#[tokio::test]
+async fn a_pending_delete_is_not_settled_by_a_cached_absence() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    created_unseen(&s).await;
+    let pending = Tombstone {
+        deleted_at_ms: 1,
+        purge_state: PurgeState::Pending,
+        restore_etag: None,
+    };
+    put_json(s.theirs.as_ref(), "sessions/.deleted/a.json", &pending, None, &s.cipher)
+        .await
+        .unwrap();
+
+    assert!(!SESSIONS.retry_pending_purge(&s.ours, &s.cipher, "a").await.unwrap());
+    assert_eq!(stored(&s).await, Some(1));
 }

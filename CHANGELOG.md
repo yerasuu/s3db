@@ -11,6 +11,9 @@
   or more, instead of bringing back one that no read accepts. Flatten it first
   with `migrate::migrate_history`. Neither that check nor finishing an
   interrupted `run_update` over such a value can overflow the stack any more.
+- `Collection::delete`, `delete_without_archive` and `retry_pending_purge` no
+  longer trust a cached absence: an entry another process had just created was
+  reported as deleted and left in place.
 
 ## v0.7.0 - 2026-12-23
 

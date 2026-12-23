@@ -191,7 +191,7 @@ async fn purge_generation(backend: &dyn Backend, key: &str, etag: Option<&str>) 
     }
     // `Conflict` doesn't say whether the key is missing or holds something
     // else. Either settles it, except the same etag still being there.
-    let (_, current) = backend.get(key).await?;
+    let (_, current) = backend.get_uncached(key).await?;
     Ok(match (current, etag) {
         (None, _) => true,
         (Some(current), Some(etag)) => current != etag,
@@ -895,7 +895,9 @@ impl Collection {
             // documented "doesn't exist" sentinel) must not be treated the same
             // as "nothing to archive": a network blip would settle a tombstone
             // for an entry that is still there.
-            let (sealed, etag) = backend.get(&key).await.with_context(|| {
+            // Uncached, or an entry another process has created since it was
+            // last looked for would be reported as deleted and stay there.
+            let (sealed, etag) = backend.get_uncached(&key).await.with_context(|| {
                 format!("reading {name} before deleting it -- refusing to delete without a confirmed read")
             })?;
             let Some(etag) = etag else {
