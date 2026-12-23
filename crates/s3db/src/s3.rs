@@ -22,7 +22,10 @@
 //! attempt and report a lost response as an error, not as a conflict with
 //! their own write. Retrying those is [`crate::resilience::RetryBackend`]'s
 //! job; a caller using this driver without it has to treat such an error as
-//! "may have been applied".
+//! "may have been applied". Under it the SDK leaves plain deletes, buffered reads
+//! and listings to it as well, or the attempts of both would multiply; only the
+//! later pages of a listing keep the SDK's, since a retry from above starts the
+//! whole listing again.
 //!
 //! # What the bucket has to be
 //!
@@ -49,6 +52,7 @@ use crate::config::{R2Params, S3Params};
 use anyhow::bail;
 use anyhow::{Context, Result};
 use aws_sdk_s3::Client;
+use aws_sdk_s3::client::customize::CustomizableOperation;
 use aws_sdk_s3::config::{
     BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation, retry::RetryConfig,
     timeout::TimeoutConfig,
@@ -195,7 +199,14 @@ impl S3Backend {
     }
 
     async fn send_listing(&self, prefix: &str, req: ListObjectsV2FluentBuilder) -> Result<ListObjectsV2Output> {
-        req.encoding_type(EncodingType::Url).send().await.or_else(|err| {
+        let first_page = req.get_continuation_token().is_none();
+        let mut req = req.encoding_type(EncodingType::Url).customize();
+        // A retry from above starts again from the first page: without the
+        // SDK's own, a long listing would need every page to work first time.
+        if first_page {
+            req = Self::leave_retries_above(req);
+        }
+        req.send().await.or_else(|err| {
             let permanent = status_is_permanent(&err);
             tag_if(
                 permanent,
@@ -337,6 +348,16 @@ impl S3Backend {
             .retry_config(RetryConfig::disabled())
             .timeout_config(call_timeouts(body_len, 1))
     }
+
+    /// A single attempt for `req`, which has no body to speak of, when a
+    /// decorator retries it already.
+    fn leave_retries_above<T, E, B>(req: CustomizableOperation<T, E, B>) -> CustomizableOperation<T, E, B> {
+        if crate::backend::is_retried_above() {
+            req.config_override(Self::conditional_call(0))
+        } else {
+            req
+        }
+    }
 }
 
 /// [`S3Backend::spool_owner`]: a digest, since it goes into a file name.
@@ -376,8 +397,8 @@ impl Backend for S3Backend {
     }
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
-        let resp = self.client.get_object().bucket(&self.bucket).key(key).send().await;
-        match resp {
+        let req = self.client.get_object().bucket(&self.bucket).key(key).customize();
+        match Self::leave_retries_above(req).send().await {
             Ok(out) => {
                 // Returned as `None` it would read as "no such key", and a
                 // caller would create over, or default, an object that is
@@ -416,15 +437,14 @@ impl Backend for S3Backend {
             .and_then(|end| end.checked_sub(1))
             .with_context(|| format!("get_range: offset {offset} + len {len} overflows"))?;
         let range = format!("bytes={offset}-{end}");
-        let out = match self
+        let req = self
             .client
             .get_object()
             .bucket(&self.bucket)
             .key(key)
             .range(range)
-            .send()
-            .await
-        {
+            .customize();
+        let out = match Self::leave_retries_above(req).send().await {
             Ok(out) => out,
             Err(err) => {
                 let permanent = status_is_permanent(&err);
@@ -487,11 +507,8 @@ impl Backend for S3Backend {
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        let mut req = self.client.delete_object().bucket(&self.bucket).key(key).customize();
-        if crate::backend::delete_is_retried_above() {
-            req = req.config_override(Self::conditional_call(0));
-        }
-        match req.send().await {
+        let req = self.client.delete_object().bucket(&self.bucket).key(key).customize();
+        match Self::leave_retries_above(req).send().await {
             Ok(_) => Ok(DeleteOutcome {
                 attempted: 1,
                 confirmed: 1,
@@ -569,16 +586,13 @@ impl Backend for S3Backend {
                 .set_objects(Some(objects))
                 .build()
                 .context("building the delete request")?;
-            let mut req = self
+            let req = self
                 .client
                 .delete_objects()
                 .bucket(&self.bucket)
                 .delete(delete)
                 .customize();
-            if crate::backend::delete_is_retried_above() {
-                req = req.config_override(Self::conditional_call(0));
-            }
-            let out = match req.send().await {
+            let out = match Self::leave_retries_above(req).send().await {
                 Ok(out) => out,
                 Err(err) => {
                     let permanent = status_is_permanent(&err);

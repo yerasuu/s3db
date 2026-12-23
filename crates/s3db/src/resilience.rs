@@ -58,7 +58,7 @@
 //! [`build_resilient_backend`] returns -- its own invalidation needs to see
 //! the result of a write after retry/throttle have already run, not before.
 
-use crate::backend::{Backend, Cas, DeleteOutcome, retrying_delete, watch_delete};
+use crate::backend::{Backend, Cas, DeleteOutcome, retrying, watch_delete};
 use crate::cache::{CacheConfig, CachedBackend};
 use crate::metrics::SharedMetrics;
 use anyhow::Context as _;
@@ -419,7 +419,7 @@ impl RetryBackend {
     {
         let mut attempt = 0;
         loop {
-            match f().await {
+            match self.attempt(f()).await {
                 Ok(value) => return Ok(value),
                 // A driver already checked this error's status code and
                 // knows no amount of retrying will fix it (bad request,
@@ -436,16 +436,13 @@ impl RetryBackend {
         }
     }
 
-    /// Runs one attempt of a delete, telling the driver not to retry it as
-    /// well when this layer is going to.
-    async fn attempt_delete<F>(&self, delete: F) -> (Result<DeleteOutcome>, Vec<String>)
-    where
-        F: std::future::Future<Output = Result<DeleteOutcome>>,
-    {
+    /// Runs one attempt of a read, a listing or a delete, telling the driver
+    /// not to retry it as well when this layer is going to.
+    async fn attempt<F: Future>(&self, call: F) -> F::Output {
         if self.max_retries == 0 {
-            watch_delete(delete).await
+            call.await
         } else {
-            watch_delete(retrying_delete(delete)).await
+            retrying(call).await
         }
     }
 
@@ -459,7 +456,7 @@ impl RetryBackend {
     {
         let mut attempt = 0;
         loop {
-            let (result, transient) = self.attempt_delete(f()).await;
+            let (result, transient) = watch_delete(self.attempt(f())).await;
             let retry = match &result {
                 Ok(outcome) => !transient.is_empty() && !outcome.all_confirmed(),
                 Err(err) => !crate::backend::is_permanent(err),
@@ -482,7 +479,7 @@ impl RetryBackend {
         let mut confirmed = 0;
         let mut attempt = 0;
         loop {
-            let (result, transient) = self.attempt_delete(self.inner.delete_many(&pending)).await;
+            let (result, transient) = watch_delete(self.attempt(self.inner.delete_many(&pending))).await;
             match result {
                 Ok(outcome) => {
                     if transient.is_empty() || outcome.all_confirmed() || attempt >= self.max_retries {
@@ -579,7 +576,7 @@ impl RetryBackend {
     async fn confirm_absent(&self, key: &str) -> Result<bool> {
         let mut attempt = 0;
         loop {
-            match self.inner.get(key).await {
+            match self.attempt(self.inner.get(key)).await {
                 Ok((_, etag)) => return Ok(etag.is_none()),
                 Err(err) if crate::backend::is_permanent(&err) => return Err(err),
                 Err(err) if attempt >= self.max_retries => return Err(err),
@@ -601,7 +598,7 @@ impl RetryBackend {
     async fn confirm_own_write(&self, key: &str, body: &[u8]) -> Result<bool> {
         let mut attempt = 0;
         loop {
-            match self.inner.get(key).await {
+            match self.attempt(self.inner.get(key)).await {
                 Ok((current_body, _etag)) => return Ok(current_body == *body),
                 Err(err) if crate::backend::is_permanent(&err) => return Err(err),
                 Err(err) if attempt >= self.max_retries => return Err(err),

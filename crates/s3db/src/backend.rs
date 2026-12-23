@@ -84,7 +84,7 @@ tokio::task_local! {
     /// Not a field of [`DeleteOutcome`], which `Backend`s outside this crate
     /// build by hand.
     static TRANSIENT_DELETE: RefCell<Vec<String>>;
-    /// Set while a decorator that retries deletes is calling into the driver.
+    /// Set while a decorator that retries the call is calling into the driver.
     static RETRIED_ABOVE: ();
 }
 
@@ -95,14 +95,14 @@ pub(crate) fn report_transient_delete(key: &str) {
     let _ = TRANSIENT_DELETE.try_with(|reported| reported.borrow_mut().push(key.to_string()));
 }
 
-/// Runs `delete` on behalf of a decorator that will retry it, so that the
-/// driver below doesn't retry it too and multiply the attempts.
-pub(crate) async fn retrying_delete<F: Future>(delete: F) -> F::Output {
-    RETRIED_ABOVE.scope((), delete).await
+/// Runs `call` on behalf of a decorator that will retry it, so that the driver
+/// below doesn't retry it too and multiply the attempts.
+pub(crate) async fn retrying<F: Future>(call: F) -> F::Output {
+    RETRIED_ABOVE.scope((), call).await
 }
 
-/// Whether the delete being run is already retried by a decorator.
-pub(crate) fn delete_is_retried_above() -> bool {
+/// Whether the call being run is already retried by a decorator.
+pub(crate) fn is_retried_above() -> bool {
     RETRIED_ABOVE.try_with(|()| ()).is_ok()
 }
 

@@ -3,7 +3,7 @@
 
 use s3db::config::S3Params;
 use s3db::resilience::RetryBackend;
-use s3db::{Backend, DeleteOutcome, S3Backend};
+use s3db::{Backend, Cas, DeleteOutcome, S3Backend};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -94,6 +94,70 @@ async fn a_bare_driver_still_retries_a_delete() {
     let (backend, seen) = server(unavailable).await;
     backend.delete("k").await.unwrap();
     assert_eq!(seen.lock().unwrap().len(), 4);
+}
+
+/// Runs every kind of buffered read and listing against `backend`, which has to
+/// fail them all, and returns how many requests each took.
+async fn requests_per_read(backend: &dyn Backend, seen: &Seen) -> [usize; 4] {
+    let taken = || std::mem::take(&mut *seen.lock().unwrap()).len();
+    assert!(backend.get("k").await.is_err());
+    let get = taken();
+    assert!(backend.get_range("k", 0, 4).await.is_err());
+    let get_range = taken();
+    assert!(backend.list_prefix("p/").await.is_err());
+    let list_prefix = taken();
+    assert!(backend.list_page("p/", None, 10).await.is_err());
+    [get, get_range, list_prefix, taken()]
+}
+
+#[tokio::test]
+async fn a_read_the_retry_layer_retries_is_not_retried_by_the_driver_too() {
+    let (backend, seen) = server(unavailable).await;
+    assert_eq!(requests_per_read(&retrying(backend), &seen).await, [3; 4]);
+}
+
+#[tokio::test]
+async fn a_read_nobody_else_retries_is_still_retried_by_the_driver() {
+    let (backend, seen) = server(unavailable).await;
+    assert_eq!(requests_per_read(&backend, &seen).await, [4; 4]);
+    let not_retrying = RetryBackend::new(Arc::new(backend), 0, Duration::from_millis(1));
+    assert_eq!(requests_per_read(&not_retrying, &seen).await, [4; 4]);
+}
+
+/// The read that settles whether a write with a lost reply had landed.
+#[tokio::test]
+async fn the_read_confirming_a_write_is_not_retried_by_the_driver_too() {
+    let (backend, seen) = server(|n| match n {
+        0 => unavailable(n),
+        1 => (412, "<Error><Code>PreconditionFailed</Code></Error>".to_string()),
+        _ => unavailable(n),
+    })
+    .await;
+    let written = retrying(backend).put_cas("k", b"v".to_vec(), None).await.unwrap();
+    assert_eq!(written, Cas::Conflict);
+    // Two writes and three reads.
+    assert_eq!(seen.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn a_failed_later_page_does_not_start_the_listing_again() {
+    let (backend, seen) = server(|n| match n {
+        0 => (
+            200,
+            "<ListBucketResult><IsTruncated>true</IsTruncated>\
+             <NextContinuationToken>next</NextContinuationToken>\
+             <Contents><Key>p/a</Key><Size>3</Size></Contents></ListBucketResult>"
+                .to_string(),
+        ),
+        1 => unavailable(n),
+        _ => (200, listing("", "p/b")),
+    })
+    .await;
+    let listed = retrying(backend).list_prefix("p/").await.unwrap();
+    assert_eq!(listed, [("p/a".to_string(), 3), ("p/b".to_string(), 3)]);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[2].0.contains("continuation-token=next"), "{}", seen[2].0);
 }
 
 #[tokio::test]
