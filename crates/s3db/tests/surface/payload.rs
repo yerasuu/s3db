@@ -55,6 +55,73 @@ async fn put_json_rejects_an_object_over_the_size_limit() {
     assert!(put_json(&backend, "k", &big, None, &cipher).await.is_err());
 }
 
+/// What an entry may nest at most, counted as MessagePack arrays and maps.
+const DEEPEST: usize = 255;
+
+fn nested(depth: usize) -> serde_json::Value {
+    (0..depth).fold(serde_json::Value::Null, |inner, _| {
+        serde_json::Value::Array(vec![inner])
+    })
+}
+
+#[tokio::test]
+async fn a_value_nested_too_deeply_is_refused_when_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher(dir.path());
+
+    let deepest = nested(DEEPEST);
+    put_json(&backend, "k", &deepest, None, &cipher).await.unwrap();
+    let (stored, _): (serde_json::Value, _) = get_json(&backend, "k", &cipher).await.unwrap();
+    assert_eq!(stored, deepest);
+
+    let refused = put_json(&backend, "deeper", &nested(DEEPEST + 1), None, &cipher).await;
+    let error = refused.unwrap_err().to_string();
+    assert!(error.contains("nests"), "{error}");
+    assert_eq!(backend.get("deeper").await.unwrap().1, None);
+}
+
+async fn store_plain(backend: &LocalBackend, cipher: &Cipher, key: &str, plain: &[u8]) {
+    let sealed = cipher
+        .seal(key, plain, s3db::cipher::CompressionStrategy::None)
+        .unwrap();
+    assert_eq!(backend.put_cas(key, sealed, None).await.unwrap(), Cas::Ok);
+}
+
+#[tokio::test]
+async fn a_stored_value_nested_too_deeply_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher(dir.path());
+    let mut plain = vec![0x91; DEEPEST + 1];
+    plain.push(0xc0);
+    store_plain(&backend, &cipher, "k", &plain).await;
+
+    let read = get_json::<serde_json::Value>(&backend, "k", &cipher).await;
+    let error = read.unwrap_err().to_string();
+    assert!(error.contains("nests"), "{error}");
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+enum Chain {
+    #[default]
+    End,
+    Link(Box<Chain>),
+}
+
+/// The decoder's own limit doesn't count the levels of an enum.
+#[tokio::test]
+async fn a_stored_recursive_enum_nested_too_deeply_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher(dir.path());
+    let chain = |links| [b"\x81\xa4Link".repeat(links), b"\xa3End".to_vec()].concat();
+    store_plain(&backend, &cipher, "short", &chain(2)).await;
+    store_plain(&backend, &cipher, "long", &chain(DEEPEST + 1)).await;
+
+    let (short, _) = get_json::<Chain>(&backend, "short", &cipher).await.unwrap();
+    assert!(matches!(short, Chain::Link(inner) if matches!(*inner, Chain::Link(_))));
+    let error = get_json::<Chain>(&backend, "long", &cipher).await.unwrap_err();
+    assert!(error.to_string().contains("nests"), "{error}");
+}
+
 /// A backend whose deletes never land — the "backend is refusing these
 /// deletes" case `delete_prefix` must detect instead of burning its whole
 /// pass budget re-listing the same keys.

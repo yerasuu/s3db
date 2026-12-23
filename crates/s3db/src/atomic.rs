@@ -18,6 +18,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::Collection;
 use crate::index::SecondaryIndex;
 use crate::naming::ensure_creatable;
+use crate::payload::ensure_shallow;
 use anyhow::Result;
 use serde::Serialize;
 
@@ -123,10 +124,12 @@ pub async fn put_with_index<T: Serialize, P: Serialize>(
         ensure_creatable(backend, &row_key, name, "entity name").await?;
     }
     let row_plain = rmp_serde::to_vec_named(value)?;
+    ensure_shallow(&row_key, &row_plain)?;
     let row_sealed = cipher.seal(&row_key, &row_plain, CompressionStrategy::None)?;
 
     let index_key = index.key(index_raw)?;
     let index_plain = rmp_serde::to_vec_named(pointer)?;
+    ensure_shallow(&index_key, &index_plain)?;
     let index_sealed = cipher.seal(&index_key, &index_plain, CompressionStrategy::None)?;
 
     atomic

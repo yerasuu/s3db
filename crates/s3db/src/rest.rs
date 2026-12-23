@@ -55,12 +55,6 @@ use std::sync::Arc;
 /// path, and one constant is one fewer knob to document.
 const PAGE: usize = 500;
 
-/// Arrays and maps nested deeper than this aren't served. Decoding, converting
-/// and writing out a value all recurse, and the decoder's own limit of 1024
-/// lets a few hundred stored bytes overflow a worker's stack, which aborts the
-/// process. JSON parsers commonly stop at 128.
-const MAX_DEPTH: usize = 256;
-
 #[derive(Clone)]
 struct AppState {
     backend: Arc<dyn Backend>,
@@ -258,7 +252,7 @@ async fn get_entry(
     // field fail with "not JSON-representable": accurate, but useless for what
     // this endpoint is for (looking at the data), so it is converted
     // (`rmpv_to_json`) instead of requiring the whole value to be pure JSON.
-    let raw = crate::msgpack::from_slice_up_to(MAX_DEPTH, &plain)
+    let raw = crate::msgpack::from_slice_up_to(crate::payload::MAX_DEPTH, &plain)
         .with_context(|| format!("{key} is not a valid MessagePack value, or is nested too deeply"))
         .map_err(ApiError::Internal)?;
     Ok(Json(rmpv_to_json(raw)))

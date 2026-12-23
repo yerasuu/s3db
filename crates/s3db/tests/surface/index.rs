@@ -300,6 +300,26 @@ async fn resolve_range_on_redb_returns_the_bounded_slice_in_order() {
 }
 
 #[tokio::test]
+async fn resolve_range_refuses_a_stored_value_nested_too_deeply() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher_with(dir.path(), s3db::config::LocalEngine::Redb);
+    let idx = SecondaryIndex::new(".conf/index", "score", Segment::Raw);
+    let key = idx.key("03").unwrap();
+    let mut plain = vec![0x91; 300];
+    plain.push(0xc0);
+    let sealed = cipher
+        .seal(&key, &plain, s3db::cipher::CompressionStrategy::None)
+        .unwrap();
+    s3db::Backend::put_cas(&backend, &key, sealed, None).await.unwrap();
+
+    let found = idx
+        .resolve_range::<serde_json::Value>(&backend, &cipher, "01", "07")
+        .await;
+    let error = found.unwrap_err().to_string();
+    assert!(error.contains("nests"), "{error}");
+}
+
+#[tokio::test]
 async fn resolve_range_on_redb_is_empty_for_a_bound_with_no_matches() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher_with(dir.path(), s3db::config::LocalEngine::Redb);

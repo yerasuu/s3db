@@ -12,7 +12,7 @@
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::naming::validate_segment;
-use crate::payload::{delete_confirmed, get_json, put_json};
+use crate::payload::{decode, delete_confirmed, get_json, put_json};
 use crate::range::as_range;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -419,8 +419,7 @@ impl SecondaryIndex {
                 continue;
             }
             let plain = cipher.open(&key, &sealed)?;
-            let value: T = crate::msgpack::from_slice(&plain).with_context(|| format!("{key} is invalid"))?;
-            out.push((raw, value));
+            out.push((raw, decode::<T>(&key, &plain)?));
         }
         // Key order is not raw order, again because of the suffix.
         out.sort_by(|a, b| a.0.cmp(&b.0));

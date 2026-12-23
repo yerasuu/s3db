@@ -36,6 +36,21 @@ async fn claim_then_resolve_roundtrips_with_no_rebalance() {
 }
 
 #[tokio::test]
+async fn a_claim_nested_too_deeply_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher(dir.path());
+    let idx = ShardedIndex::new(".conf/index", "pubkey", Segment::Base64);
+    let deep = (0..300).fold(serde_json::Value::Null, |inner, _| {
+        serde_json::Value::Array(vec![inner])
+    });
+
+    let error = idx.claim_once(&backend, &cipher, "alice", &deep).await.unwrap_err();
+    assert!(error.to_string().contains("nests"), "{error}");
+    let (resolved, _) = idx.resolve::<Pointer>(&backend, &cipher, "alice").await.unwrap();
+    assert_eq!(resolved, None);
+}
+
+#[tokio::test]
 async fn rebalance_keeps_every_entry_resolvable_throughout() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());

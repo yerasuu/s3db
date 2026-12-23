@@ -82,11 +82,14 @@ Changes since v0.6.3.
   discarding its cursor. `migrate::abandon_migration` gives one up.
 - `SpooledBackend::recover_pending` counts a spool file that `redb` panics on
   while closing it as still pending, instead of panicking itself.
-- REST (`rest` feature): an entry nested more than 256 arrays or maps deep is
-  answered with an error instead of risking a stack overflow that aborts the
-  process, and a map key that is itself an array or map is shown as a numbered
-  placeholder instead of its JSON, which doubled the answer at every level. The
-  library reads such entries as before.
+- An entry, index value or transaction record that nests 256 arrays or maps or
+  more is refused, on writing and on reading, instead of risking a stack overflow
+  that aborts the process. One already stored has to be flattened with
+  `migrate::migrate_entries`, which still reads up to 1023 levels. LSM rows keep
+  their own limit.
+- REST (`rest` feature): such an entry is answered with an error, and a map key
+  that is itself an array or map is shown as a numbered placeholder instead of
+  its JSON, which doubled the answer at every level.
 - Each `local` engine refuses a directory holding the other's data: `redb` one
   with `files` objects and nothing of its own, `files` one with a used
   `s3db.redb`. After `s3db-local-migrate`, set `engine = "redb"`; to roll back,

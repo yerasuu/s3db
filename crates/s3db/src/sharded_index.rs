@@ -63,7 +63,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::MAX_UPDATE_ATTEMPTS;
 use crate::index::Segment;
 use crate::metrics::{MetricsRecorder, escape_label_value};
-use crate::payload::{MAX_OBJECT_BYTES, delete_confirmed, get_json, get_json_uncached, list_all_keys, put_json};
+use crate::payload::{decode, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, put_json};
 use crate::shard::shard_of;
 use crate::txn::sealed_hash;
 use anyhow::{Context, Result, anyhow, bail};
@@ -315,13 +315,7 @@ impl ShardedIndex {
         raw: &str,
         value: &T,
     ) -> Result<bool> {
-        let plain = rmp_serde::to_vec_named(value).with_context(|| format!("serializing the claim of {raw}"))?;
-        if plain.len() > MAX_OBJECT_BYTES {
-            bail!(
-                "{raw}: claim is {} bytes, over this crate's {MAX_OBJECT_BYTES}-byte limit for a single object",
-                plain.len()
-            );
-        }
+        let plain = encode(raw, value)?;
         let mut epoch = self.current_epoch(backend, cipher, Read::Uncached).await?;
         let mut own = OwnWrites {
             plain: &plain,
@@ -453,8 +447,7 @@ impl ShardedIndex {
             let Some(Entry { key, etag, claim, .. }) = found else {
                 return Ok((None, None));
             };
-            let value = crate::msgpack::from_slice(&claim?.value).with_context(|| format!("{key} is invalid"))?;
-            return Ok((Some(value), Some(etag)));
+            return Ok((Some(decode(&key, &claim?.value)?), Some(etag)));
         }
         Err(self.epoch_kept_changing())
     }

@@ -8,7 +8,7 @@ use crate::backend::{Backend, Cas, ListPage};
 use crate::cipher::{Cipher, CompressionStrategy};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 
 /// Hard ceiling on a single object's serialized-but-not-yet-sealed size.
 /// This crate's own default profile assumes small, uniformly-sized objects
@@ -21,11 +21,18 @@ use serde::de::DeserializeOwned;
 /// never has to be raised to accommodate one.
 pub const MAX_OBJECT_BYTES: usize = 256 * 1024;
 
+/// A stored value has to nest fewer arrays and maps than this. Decoding,
+/// converting and dropping one all recurse, and the decoder's own limit of 1024
+/// lets a few hundred stored bytes overflow a worker's stack, which aborts the
+/// process. JSON parsers commonly stop at 128.
+pub(crate) const MAX_DEPTH: usize = 256;
+
 /// Reads an object from the bucket and decrypts it with `cipher` (bound to
 /// `key` as AAD, see [`Cipher::open`]). Returns `(value, etag)`; if the key
 /// doesn't exist yet returns the `Default` and `None` as etag, which is
 /// exactly what [`put_json`] expects for a "create if not exists". A key that
-/// exists but holds no bytes is an error, not a default.
+/// exists but holds no bytes is an error, not a default, and so is a value that
+/// nests 256 arrays or maps or more, which [`put_json`] refuses to write.
 pub async fn get_json<T: DeserializeOwned + Default>(
     backend: &dyn Backend,
     key: &str,
@@ -59,8 +66,26 @@ pub(crate) fn open_json<T: DeserializeOwned + Default>(
     let plain = cipher
         .open(key, &sealed)
         .with_context(|| format!("couldn't open {key}"))?;
-    let value = crate::msgpack::from_slice(&plain).with_context(|| format!("{key} is invalid"))?;
-    Ok((value, etag))
+    Ok((decode(key, &plain)?, etag))
+}
+
+/// Reads back what [`encode`] made of a value.
+pub(crate) fn decode<T: DeserializeOwned>(key: &str, plain: &[u8]) -> Result<T> {
+    ensure_shallow(key, plain)?;
+    crate::msgpack::from_slice(plain).with_context(|| format!("{key} is invalid"))
+}
+
+/// Refuses a value that reaches [`MAX_DEPTH`]. A pass of its own because the
+/// decoder doesn't count the levels of an enum: a recursive one would go down as
+/// far as the stored bytes say, whatever its limit.
+pub(crate) fn ensure_shallow(key: &str, plain: &[u8]) -> Result<()> {
+    match crate::msgpack::from_slice_up_to::<IgnoredAny>(MAX_DEPTH, plain) {
+        Err(rmp_serde::decode::Error::DepthLimitExceeded) => {
+            bail!("{key}: the value nests {MAX_DEPTH} arrays or maps or more, too many to decode safely")
+        }
+        // Any other damage is for the caller's own decoding to report.
+        Ok(_) | Err(_) => Ok(()),
+    }
 }
 
 /// Compare-and-swap write of an object, encrypted before uploading.
@@ -91,6 +116,8 @@ pub(crate) fn encode<T: Serialize>(key: &str, value: &T) -> Result<Vec<u8>> {
             plain.len()
         );
     }
+    // The encoder has no limit, so the entry would be stored and never read.
+    ensure_shallow(key, &plain)?;
     Ok(plain)
 }
 
