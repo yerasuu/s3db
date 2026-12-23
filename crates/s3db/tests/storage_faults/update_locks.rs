@@ -105,3 +105,36 @@ async fn a_broken_lock_does_not_stop_the_sweep() {
         .unwrap();
     assert_eq!(list_all_keys(backend.as_ref(), BOOKKEEPING).await.unwrap(), [broken]);
 }
+
+/// A write that fails during the sweep keeps its key locked, whatever becomes
+/// of the others: its value is still owed.
+#[tokio::test]
+async fn a_write_failing_in_the_sweep_leaves_only_its_own_key_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let backend = backend.as_ref();
+    let others = ["data/0.json", "data/b.json"];
+    let mut ops = vec![update_op(backend, &cipher).await];
+    ops.extend(others.map(|key| UpdateOp::create(key.into(), &2u32).unwrap()));
+    // Dies with its record committed and nothing applied.
+    backend.next(Op::Put, others[0], Fault::Fail);
+    assert!(run_update(backend, &cipher, ops).await.is_err());
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    backend.next(Op::Put, KEY, Fault::Fail);
+    assert!(recover_stale_updates(backend, &cipher, Duration::ZERO).await.is_err());
+    assert_eq!(get_json::<u32>(backend, KEY, &cipher).await.unwrap().0, 1);
+    assert!(backend.get(&lock_key(KEY)).await.unwrap().1.is_some());
+    for key in others {
+        assert_eq!(get_json::<u32>(backend, key, &cipher).await.unwrap().0, 2, "{key}");
+        assert!(backend.get(&lock_key(key)).await.unwrap().1.is_none(), "{key}");
+        backend.delete(key).await.unwrap();
+    }
+
+    assert_eq!(
+        recover_stale_updates(backend, &cipher, Duration::ZERO).await.unwrap(),
+        1
+    );
+    assert_eq!(list_all_keys(backend, "").await.unwrap(), [KEY]);
+    assert_eq!(get_json::<u32>(backend, KEY, &cipher).await.unwrap().0, 2);
+}

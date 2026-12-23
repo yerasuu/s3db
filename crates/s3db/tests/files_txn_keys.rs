@@ -283,3 +283,44 @@ async fn a_committed_update_blocked_by_a_stored_key_keeps_its_value() {
     assert_eq!(keys(&*backend).await, ["data/a/b"]);
     assert_eq!(number(&*backend, "data/a/b").await, 1);
 }
+
+/// One key that can't be written yet holds up neither the others nor, on every
+/// later sweep, what is done with them afterwards.
+#[tokio::test]
+async fn a_blocked_key_does_not_hold_up_the_rest_of_its_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let backend = &*backend;
+    put_json(backend, "data/m", &7i64, None, &cipher()).await.unwrap();
+    leave_update(backend, "Committed", &["data/a", "data/b", "data/m/x", "data/z"]).await;
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(recover_stale_updates(backend, &cipher(), MAX_AGE).await.is_err());
+    for (key, value) in [("data/a", 1), ("data/b", 1), ("data/m", 7), ("data/z", 1)] {
+        assert_eq!(number(backend, key).await, value, "{key}");
+    }
+    let blocked = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("data/m/x");
+    let kept = [
+        format!(".conf/txn-update/.locks/{blocked}.json"),
+        ".conf/txn-update/00.json".to_string(),
+    ];
+    let left = backend.list_prefix(".conf/txn-update/").await.unwrap();
+    assert_eq!(left.into_iter().map(|(key, _)| key).collect::<Vec<_>>(), kept);
+
+    // A plain write, a delete and another transaction.
+    let etag = backend.get("data/a").await.unwrap().1;
+    let stored = put_json(backend, "data/a", &5i64, etag.as_deref(), &cipher()).await;
+    assert_eq!(stored.unwrap(), Cas::Ok);
+    backend.delete("data/b").await.unwrap();
+    let etag = backend.get("data/z").await.unwrap().1.unwrap();
+    let newer = vec![UpdateOp::update("data/z".into(), &6i64, &etag).unwrap()];
+    assert!(run_update(backend, &cipher(), newer).await.unwrap().applied);
+    assert!(recover_stale_updates(backend, &cipher(), MAX_AGE).await.is_err());
+
+    backend.delete("data/m").await.unwrap();
+    assert_eq!(sweep_updates(backend).await, 1);
+    assert_eq!(keys(backend).await, ["data/a", "data/m/x", "data/z"]);
+    for (key, value) in [("data/a", 5), ("data/m/x", 1), ("data/z", 6)] {
+        assert_eq!(number(backend, key).await, value, "{key}");
+    }
+}

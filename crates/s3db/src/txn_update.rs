@@ -68,9 +68,11 @@
 //!
 //! **Rolling forward stops where the locks do.** A record can outlive its
 //! transaction (its final delete is best-effort), and by then its keys may hold
-//! newer data. Locks are only released once every write has landed, so a
+//! newer data. A key's lock is only released once its write has landed, so a
 //! `Committed` record that no longer holds a key's lock has nothing left to
-//! write there. What remains is a crash after a write landed but before
+//! write there. That holds key by key: when the sweep can't write one of them, it
+//! writes and releases the others, and only that one waits, locked, for the next
+//! sweep. What remains is a crash after a write landed but before
 //! `Applied` did: a plain write to that key before the sweep looks the same as
 //! one made mid-transaction, and is overwritten like one.
 
@@ -402,8 +404,8 @@ async fn apply_if_locked(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, o
         let (current_sealed, current_etag) = read_target(backend, op).await?;
         let (lock, lock_etag) = get_json_uncached::<LockRecord>(backend, &lock_key(&op.key)?, cipher).await?;
         if lock_etag.is_none() || lock.txn_id != txn_id {
-            // Released, so every write of this transaction has landed, and
-            // what the key holds now is newer.
+            // Released, so this write has landed, and what the key holds now
+            // is newer.
             return Ok(false);
         }
         // Ciphertext equality would never match here: `Cipher::seal` issues a
@@ -584,7 +586,9 @@ fn first_duplicate_key(sorted: &[UpdateOp]) -> Option<&str> {
 ///
 /// A record that couldn't be read or finished doesn't stop the ones after it:
 /// the first failure is returned once the sweep is over, and the next call tries
-/// that record again.
+/// that record again. Neither does a key that a committed transaction couldn't
+/// write stop its other keys: they are written and unlocked, while that one
+/// keeps its lock, and its value in the record, until a later call writes it.
 pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_age: Duration) -> Result<usize> {
     let cutoff_ms = max_age.as_millis() as u64;
     let mut recovered = 0;
@@ -630,9 +634,11 @@ async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_a
     }
     match record.status {
         UpdateStatus::Committed => {
+            let mut written = Vec::with_capacity(record.ops.len());
+            let mut first_failure = None;
             for op in &record.ops {
                 match apply_if_locked(backend, cipher, &record.txn_id, op).await {
-                    Ok(_) => {}
+                    Ok(_) => written.push(op),
                     // Committed by a version that didn't check, or a key that
                     // was deleted since. No sweep will ever get to write it,
                     // and stopping here would keep the rest from being written.
@@ -645,8 +651,29 @@ async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_a
                             "dropping a committed write that the store can never hold"
                         );
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "s3db::txn_update",
+                            txn_id = record.txn_id,
+                            key = %crate::redact::key(&op.key),
+                            cause = %crate::redact::cause(error.as_ref()),
+                            "couldn't finish a committed write, its key stays locked until the next sweep"
+                        );
+                        first_failure.get_or_insert(error);
+                    }
                 }
+            }
+            if let Some(error) = first_failure {
+                // The record stays `Committed` for the keys still owed, and the
+                // next sweep goes through all of them again. Without its lock a
+                // written key is skipped there; with it, whatever replaced this
+                // value in the meantime would be overwritten.
+                for op in written {
+                    if let Err(error) = release(backend, cipher, &record.txn_id, std::slice::from_ref(op)).await {
+                        warn_unfinished(&record.txn_id, &error);
+                    }
+                }
+                return Err(error);
             }
             finish(backend, cipher, &record).await?;
         }

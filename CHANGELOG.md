@@ -151,6 +151,12 @@
   `a/b` is, still fails, but can be rolled back: every `txn::recover_stale`
   returned an error. Those already left are rolled back too. Reading such a key
   now says that it doesn't exist, as on the other engines, instead of failing.
+- `recover_stale_updates`: a key of a committed `run_update` that can't be written
+  yet (on the `files` engine, `a/b` while `a` is stored) no longer holds up the
+  others. The keys after it stayed unwritten and all of them locked, and every
+  sweep put back the old value of those before it over any newer `put`. Now the
+  others are written and unlocked; that one stays locked, with its value kept,
+  and is tried again by each sweep, which still returns an error until it lands.
 
 ## v0.7.0 - 2026-12-23
 
