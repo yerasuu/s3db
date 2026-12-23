@@ -248,7 +248,8 @@ const CONF_PREFIX: &str = ".conf/";
 /// When `prefix` is empty, since it would match every object in the bucket, and
 /// when it covers or lies inside `.conf/` (`"."`, `".conf"`, `".conf/txn/"`):
 /// `.conf/encryption.json` holds the only copy of the wrapped data key, and
-/// without it nothing in the bucket can be decrypted again.
+/// without it nothing in the bucket can be decrypted again. An old backup goes with
+/// [`crate::backup::delete_backup`].
 pub async fn delete_prefix(backend: &dyn Backend, prefix: &str) -> Result<SweepReport> {
     if prefix.is_empty() {
         bail!("delete_prefix: refusing an empty prefix (it would match every object in the bucket)");

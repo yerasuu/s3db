@@ -41,7 +41,7 @@ use crate::clock::now_ms;
 use crate::collection::{Archived, Collection, CreatedAt, Tombstone};
 use crate::index::Segment;
 use crate::naming::{validate_path, validate_segment};
-use crate::payload::{delete_confirmed, get_json, get_json_uncached, list_all_keys, open_json, put_json};
+use crate::payload::{delete_confirmed, get_json, get_json_uncached, list_all_keys, open_json, put_json, sweep_prefix};
 use crate::ttl::{self, ExpiryAt};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::de::DeserializeOwned;
@@ -123,9 +123,8 @@ pub struct BackupManifest {
 /// whose restore can't tell the two apart.
 fn backup_prefix(backup_id: &str, collection_prefix: &str) -> Result<String> {
     if collection_prefix.contains('/') {
-        validate_segment(backup_id, "backup id")?;
         let encoded = Segment::Base64.encode(collection_prefix)?;
-        Ok(format!(".conf/backups/{backup_id}/.nested/{encoded}"))
+        Ok(format!("{}.nested/{encoded}", id_prefix(backup_id)?))
     } else {
         verbatim_prefix(backup_id, collection_prefix)
     }
@@ -133,9 +132,18 @@ fn backup_prefix(backup_id: &str, collection_prefix: &str) -> Result<String> {
 
 /// [`backup_prefix`] as versions up to 0.6.3 built it for every collection.
 fn verbatim_prefix(backup_id: &str, collection_prefix: &str) -> Result<String> {
-    validate_segment(backup_id, "backup id")?;
-    Ok(format!(".conf/backups/{backup_id}/{collection_prefix}"))
+    Ok(format!("{}{collection_prefix}", id_prefix(backup_id)?))
 }
+
+/// What every object stored under `backup_id` begins with, whatever collection or
+/// blobs it is of.
+fn id_prefix(backup_id: &str) -> Result<String> {
+    validate_segment(backup_id, "backup id")?;
+    Ok(format!(".conf/backups/{backup_id}/"))
+}
+
+/// What [`manifest_key`] ends every manifest with.
+const MANIFEST_SUFFIX: &str = ".manifest.json";
 
 /// Deliberately a sibling of, not nested inside, the backup's own
 /// directory: the entities themselves are scanned via
@@ -144,7 +152,7 @@ fn verbatim_prefix(backup_id: &str, collection_prefix: &str) -> Result<String> {
 /// directory -- this stays out of that namespace entirely instead of being
 /// filtered out of it.
 fn manifest_key(prefix: &str) -> String {
-    format!("{prefix}.manifest.json")
+    format!("{prefix}{MANIFEST_SUFFIX}")
 }
 
 /// The manifest of a finished backup and the prefix its objects are under,
@@ -1049,14 +1057,52 @@ pub async fn abandon_restore(
     Ok(abandoned)
 }
 
+/// Deletes everything stored under `backup_id` in `backend`, for good: the backup
+/// of every collection and blobs that shares the id, finished or not.
+///
+/// The manifests go first, and nothing else until they are confirmed gone. So
+/// after a deletion cut off halfway, a backup under this id is either still whole
+/// or one that no restore accepts. Call this again to finish it.
+///
+/// Don't run it next to a backup under the same id, nor to a restore from it,
+/// which would be left unfinished (see [`abandon_restore`]).
+///
+/// # Errors
+///
+/// `backup_id` isn't a valid id, nothing is stored under it, or the backend didn't
+/// confirm every delete.
+pub async fn delete_backup(backend: &dyn Backend, backup_id: &str) -> Result<()> {
+    let prefix = id_prefix(backup_id)?;
+    let mut manifests = list_all_keys(backend, &prefix).await?;
+    if manifests.is_empty() {
+        bail!("delete_backup: nothing is stored under backup id {backup_id}");
+    }
+    // An entry named `x.manifest` passes for one, which does no harm: whatever
+    // backup loses it either loses its manifest too or no longer adds up to it.
+    manifests.retain(|key| key.ends_with(MANIFEST_SUFFIX));
+    if !manifests.is_empty() {
+        let outcome = backend.delete_many(&manifests).await?;
+        if !outcome.all_confirmed() {
+            bail!("delete_backup: {backup_id}: the backend didn't confirm the delete of every manifest, call it again");
+        }
+    }
+    let report = sweep_prefix(backend, &prefix).await?;
+    if !report.is_complete() {
+        bail!(
+            "delete_backup: {backup_id}: {} objects are still there, call it again",
+            report.remaining
+        );
+    }
+    Ok(())
+}
+
 /// `blobs` as its backup holds it. A namespace of its own keeps
 /// [`restore_collection`] from finding it: that would bring back manifests
 /// whose parts don't exist.
 fn backup_view_of(blobs: &Blob, backup_id: &str) -> Result<Blob> {
-    validate_segment(backup_id, "backup id")?;
     let encoded = Segment::Base64.encode(&blobs.prefix)?;
     Ok(Blob {
-        prefix: Cow::Owned(format!(".conf/backups/{backup_id}/.blobs/{encoded}")),
+        prefix: Cow::Owned(format!("{}.blobs/{encoded}", id_prefix(backup_id)?)),
         ..blobs.clone()
     })
 }

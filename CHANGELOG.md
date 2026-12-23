@@ -198,7 +198,7 @@ Changes since v0.6.3.
   `Blob::sweep_orphan_parts`; calling `delete` again doesn't remove them.
 - `delete_prefix` refuses a prefix that covers or lies inside `.conf/`: `"."` or
   `".conf"` deleted `.conf/encryption.json`, and with it access to all data.
-  Delete what is really meant to go there (an old backup) key by key.
+  An old backup goes with `backup::delete_backup`, anything else key by key.
 - `Collection::delete`, and a soft expiry, return an error and delete nothing when
   the copy `restore` needs can't be stored, or when the entry can't be decrypted
   (it may be sealed under another key). They used to delete it for good.
@@ -268,6 +268,8 @@ Changes since v0.6.3.
 - `backup::abandon_restore`: gives up an unfinished `restore_collection` whose
   backup is damaged or gone, so that another backup can be restored there. What it
   had restored stays. Needs `Backend::delete_cas`.
+- `backup::delete_backup`: deletes everything under one backup id. Cut off halfway,
+  it never leaves a backup that restores as if it were complete; run it again.
 - `Cipher::open_stream_to`, `open_stream_verified`, `opens_stream_start` and
   `STREAM_START_LEN`.
 - `key_rotation::reencrypt`: moves everything in the bucket to the active key
