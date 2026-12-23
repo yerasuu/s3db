@@ -118,6 +118,8 @@ impl SecondaryLsmIndex {
         &self.table
     }
 
+    /// Records that `primary` has `secondary`. Both together have to stay under
+    /// the limit [`Table::put`] sets for one key, 4 KiB with the separator.
     pub async fn put(&self, secondary: &[u8], primary: &[u8]) -> Result<()> {
         ensure_no_separator(secondary)?;
         self.table.put(compose_key(secondary, primary), Vec::new()).await

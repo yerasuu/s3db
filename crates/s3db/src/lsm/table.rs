@@ -35,6 +35,10 @@ const DEFAULT_FLUSH_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
 /// the block index and per-block framing overhead stay a small fraction of
 /// the object.
 const DEFAULT_ROWS_PER_BLOCK: usize = 500;
+/// Longest key a row can be written under. The manifest, a single object of
+/// limited size, records two keys per SSTable, and every block's index entry two
+/// more. A longer key an older version accepted can still be read and deleted.
+pub(super) const MAX_KEY_BYTES: usize = 4 * 1024;
 /// Bounded, not infinite: a flush losing to other manifest updates forever
 /// would mean something is fundamentally wrong (two writers on a table meant
 /// to have one), not a transient blip worth retrying forever.
@@ -367,11 +371,28 @@ impl Table {
     ///
     /// On a table with a declared [`TableConfig::schema`], `value` has to be
     /// an encoded row that matches it; [`Self::put_typed`] does the encoding.
+    ///
+    /// # Errors
+    ///
+    /// Besides a failed append, when `key` is longer than 4 KiB, whether or not
+    /// it is already stored: an older version took those, and they can still be
+    /// read and deleted.
     pub async fn put(&self, key: LsmKey, value: Vec<u8>) -> Result<()> {
+        self.ensure_key_fits(&key)?;
         if let Some(schema) = &self.schema {
             typed_block::decode_row(schema, &key, &value)?;
         }
         self.append_put(key, value).await
+    }
+
+    fn ensure_key_fits(&self, key: &[u8]) -> Result<()> {
+        anyhow::ensure!(
+            key.len() <= MAX_KEY_BYTES,
+            "{}: the key is {} bytes long, over the {MAX_KEY_BYTES}-byte limit",
+            self.root,
+            key.len()
+        );
+        Ok(())
     }
 
     /// [`Self::put`] once `value` is known to be something a flush can encode.
@@ -408,12 +429,14 @@ impl Table {
     /// a mismatch fails immediately with a clear error instead of only
     /// surfacing later at [`Self::flush`] time when the whole block it
     /// landed in fails to columnarize. So does an `Array` or `Json` value
-    /// nested too deep to be read back (around a thousand levels).
+    /// nested too deep to be read back (around a thousand levels). `key` has the
+    /// same limit as in [`Self::put`].
     pub async fn put_typed(&self, key: LsmKey, row: Vec<Value>) -> Result<()> {
         let schema = self
             .schema
             .as_ref()
             .context("put_typed needs a schema (see TableConfig::with_schema)")?;
+        self.ensure_key_fits(&key)?;
         let bytes = typed_block::encode_row(schema, &key, &row)?;
         self.append_put(key, bytes).await
     }
@@ -776,6 +799,7 @@ impl Table {
                 flushed_at_ms,
             };
             manifest.sstables.push(entry.clone());
+            manifest::shorten_bounds(&mut manifest.sstables);
             manifest::ensure_fits(&self.root, &manifest)?;
 
             match self.backend.put_cas(&key, object, None).await? {

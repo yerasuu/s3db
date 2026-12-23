@@ -69,6 +69,9 @@ Changes since v0.6.3.
   (`Collection::put`, `put_versioned` and `update`, `Blob::put`,
   `atomic::put_with_index`). One already stored can still be read, overwritten,
   deleted, restored and backed up.
+- LSM tables refuse a `put` or `put_typed` whose key is longer than 4 KiB
+  (`SecondaryLsmIndex::put`: both keys together). Longer keys already stored can
+  still be read, scanned and deleted, but not overwritten.
 - `Blob::delete` takes the cipher: `delete(backend, cipher, name)`. It deletes only
   the parts the manifest names. Those of an interrupted write under that name,
   or left by a delete that was itself interrupted, now wait for
@@ -168,6 +171,8 @@ Changes since v0.6.3.
 - Fixes for rows lost or unreadable: failed or in-progress flushes, torn or
   partly written WAL tails, failed WAL writes, WAL directory sync, typed JSON
   nulls, deeply nested rows, and filtered scans returning replaced values.
+- Keys over 4 KiB from an older version no longer block every flush: the manifest
+  records a shorter bound for them, which v0.6.3 reads too.
 - A full manifest is detected before uploading, and maintenance compacts and
   flushes again.
 - Cached read-only tables keep working after a compaction.

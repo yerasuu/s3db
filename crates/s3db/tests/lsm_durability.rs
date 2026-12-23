@@ -2,10 +2,10 @@
 //! restart, whatever happens to the WAL append or the flush around it.
 
 use anyhow::Result;
-use s3db::lsm::tick;
+use s3db::lsm::{Wal, sstable, tick};
 use s3db::{
-    Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, LsmMaintenanceConfig, Table,
-    TableConfig,
+    Backend, Cas, Cipher, ColumnDef, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, LsmMaintenanceConfig,
+    Manifest, ManifestEntry, MemValue, Schema, SecondaryLsmIndex, Table, TableConfig, Value, ValueKind, put_json,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +27,9 @@ fn bucket(dir: &Path) -> Arc<dyn Backend> {
         engine: LocalEngine::Files,
     }))
 }
+
+/// Longest key a `put` takes.
+const KEY_LIMIT: usize = 4 * 1024;
 
 fn wal_path(dir: &Path) -> PathBuf {
     dir.join("t.wal")
@@ -466,18 +469,23 @@ async fn writes_after_a_failed_flush_is_retried_reach_the_log() {
     assert_eq!(table.scan(None, None).await.unwrap().len(), 4);
 }
 
+/// The manifest records each SSTable's smallest and largest key, so keys at the
+/// limit fill it in a few flushes instead of over a thousand.
+fn longest_key(i: usize) -> Vec<u8> {
+    let mut key = format!("{i:03}").into_bytes();
+    key.resize(KEY_LIMIT, 0xC8); // takes two bytes in the manifest, like any above 0x7F
+    key
+}
+
 #[tokio::test]
 async fn a_full_manifest_is_reported_and_costs_no_row() {
     let dir = tempfile::tempdir().unwrap();
     let backend = bucket(dir.path());
     let table = Table::open(config(backend.clone(), dir.path())).await.unwrap();
-    // The manifest records each SSTable's smallest and largest key, so long
-    // ones fill it in a few flushes instead of over a thousand.
-    let key = |i: usize| format!("{i:03}{}", "k".repeat(20 * 1024)).into_bytes();
     let mut written = 0;
     let error = loop {
         assert!(written < 20, "the manifest never filled up");
-        table.put(key(written), b"v".to_vec()).await.unwrap();
+        table.put(longest_key(written), b"v".to_vec()).await.unwrap();
         written += 1;
         if let Err(error) = table.flush().await {
             break format!("{error:#}");
@@ -505,53 +513,138 @@ async fn a_full_manifest_is_reported_and_costs_no_row() {
     assert_eq!(table.scan(None, None).await.unwrap().len(), written);
 }
 
-/// Two SSTables are under the count that makes a compaction due, so nothing
-/// but the failed flush asks for one.
+/// The flush comes first in a tick and fails, so nothing but that failure can
+/// ask for the compaction in time.
 #[tokio::test]
 async fn a_tick_makes_room_in_a_full_manifest() {
     let dir = tempfile::tempdir().unwrap();
     let table = Table::open(config(bucket(dir.path()), dir.path()).with_flush_threshold_bytes(1))
         .await
         .unwrap();
-    let key = |i: usize| format!("{i:03}{}", "k".repeat(50 * 1024)).into_bytes();
     let no_compaction = LsmMaintenanceConfig {
         compact: false,
         ..Default::default()
     };
-    for i in 0..2 {
-        table.put(key(i), b"v".to_vec()).await.unwrap();
-        tick(&table, &no_compaction).await.unwrap();
+    let mut written = 0;
+    loop {
+        assert!(written < 20, "the manifest never filled up");
+        table.put(longest_key(written), b"v".to_vec()).await.unwrap();
+        written += 1;
+        if tick(&table, &no_compaction).await.is_err() {
+            break;
+        }
     }
-    table.put(key(2), b"v".to_vec()).await.unwrap();
-    assert!(tick(&table, &no_compaction).await.is_err(), "the manifest isn't full");
 
     let report = tick(&table, &LsmMaintenanceConfig::default()).await.unwrap();
-    assert_eq!(report.compaction.unwrap().sstables_before, 2);
+    assert_eq!(report.compaction.unwrap().sstables_before, written - 1);
     assert_eq!(report.flushed.unwrap().row_count, 1);
     assert!(table.is_empty().await);
-    assert_eq!(table.scan(None, None).await.unwrap().len(), 3);
+    assert_eq!(table.scan(None, None).await.unwrap().len(), written);
 }
 
 #[tokio::test]
-async fn keys_too_long_for_any_manifest_are_not_blamed_on_a_missing_compaction() {
+async fn a_key_over_the_limit_is_refused_and_leaves_no_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = open(dir.path()).await;
+    let error = table.put(vec![b'k'; KEY_LIMIT + 1], b"v".to_vec()).await.unwrap_err();
+    assert!(error.to_string().contains("4097 bytes"), "{error}");
+    assert!(table.is_empty().await);
+    table.put(vec![b'k'; KEY_LIMIT], b"v".to_vec()).await.unwrap();
+    table.flush().await.unwrap().unwrap();
+    drop(table);
+
+    let schema = Schema::new(vec![ColumnDef {
+        name: "at".to_string(),
+        kind: ValueKind::Timestamp,
+    }]);
+    let typed = TableConfig::new(bucket(dir.path()), cipher(), "typed", dir.path().join("typed.wal"));
+    let typed = Table::open(typed.with_schema(schema)).await.unwrap();
+    let row = vec![Value::Timestamp(1)];
+    assert!(typed.put_typed(vec![b'k'; KEY_LIMIT + 1], row.clone()).await.is_err());
+    typed.put_typed(vec![b'k'; KEY_LIMIT], row).await.unwrap();
+
+    let index = TableConfig::new(bucket(dir.path()), cipher(), "by", dir.path().join("by.wal"));
+    let index = SecondaryLsmIndex::open(index).await.unwrap();
+    // The separator between the two counts as well.
+    let half = vec![b'k'; KEY_LIMIT / 2];
+    assert!(index.put(&half, &half).await.is_err());
+    index.put(&half, &half[1..]).await.unwrap();
+}
+
+/// What a version without the limit left in the log: `n` rows whose keys start
+/// alike and are 200 KiB long, any of which is too much for the manifest.
+async fn log_long_keys(dir: &Path, n: u8) -> Vec<Vec<u8>> {
+    let mut wal = Wal::open(wal_path(dir), cipher(), "t\0lsm-wal".to_string())
+        .await
+        .unwrap();
+    let mut keys = Vec::new();
+    for i in 0..n {
+        let mut key = vec![b'k'; 200 * 1024];
+        key.push(i);
+        wal.append_put(&key, &[i]).await.unwrap();
+        keys.push(key);
+    }
+    keys
+}
+
+#[tokio::test]
+async fn keys_over_the_limit_from_an_older_version_do_not_block_a_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = log_long_keys(dir.path(), 3).await;
+    let table = open(dir.path()).await;
+    table.put(b"a".to_vec(), b"short".to_vec()).await.unwrap();
+    let flushed = table.flush().await.unwrap().unwrap();
+    assert_eq!((flushed.row_count, &flushed.max_key), (4, &keys[2]));
+    assert!(table.is_empty().await);
+
+    for (i, key) in keys.iter().enumerate() {
+        assert_eq!(table.get(key).await.unwrap(), Some(vec![i as u8]));
+    }
+    let past_the_last = [&keys[2][..], b"z"].concat();
+    assert_eq!(table.get(&past_the_last).await.unwrap(), None);
+    assert_eq!(table.scan(Some(&keys[1]), None).await.unwrap().len(), 2);
+    assert_eq!(table.scan(None, Some(&keys[1])).await.unwrap().len(), 2);
+
+    table.delete(keys[2].clone()).await.unwrap();
+    table.flush().await.unwrap().unwrap();
+    assert_eq!(table.get(&keys[2]).await.unwrap(), None);
+    assert_eq!(table.compact().await.unwrap().rows_after, 3);
+    assert_eq!(table.get(&keys[1]).await.unwrap(), Some(vec![1]));
+    assert_eq!(table.scan(None, None).await.unwrap().len(), 3);
+}
+
+/// An older version listed one SSTable with its keys whole. There is nothing to
+/// compact it with, so the next flush has to fit in what that leaves.
+#[tokio::test]
+async fn a_manifest_an_older_version_filled_with_one_entry_takes_another() {
     let dir = tempfile::tempdir().unwrap();
     let backend = bucket(dir.path());
-    let table = Table::open(config(backend.clone(), dir.path())).await.unwrap();
-    let key = vec![b'k'; 200 * 1024];
-    table.put(key.clone(), b"v".to_vec()).await.unwrap();
-
-    let error = format!("{:#}", table.flush().await.unwrap_err());
-    assert!(error.contains("keys are too long"), "{error}");
-    assert!(backend.list_prefix("t/").await.unwrap().is_empty());
-    assert_eq!(table.get(&key).await.unwrap(), Some(b"v".to_vec()));
-
-    // Nor does a tick claim to have cured it: there is nothing to compact.
-    let config = LsmMaintenanceConfig {
-        flush_even_if_small: true,
-        ..Default::default()
+    let long = [vec![b'j'; 130 * 1024], vec![b'k'; 120 * 1024]];
+    let rows = long.iter().map(|key| (key.clone(), MemValue::Put(b"v".to_vec())));
+    let key = "t/sst/1700000000000-0123456789abcdef.sst".to_string();
+    let (object, meta) = sstable::build(&cipher(), &key, None, &rows.collect(), 500).unwrap();
+    backend.put_cas(&key, object, None).await.unwrap();
+    let entry = ManifestEntry {
+        key,
+        min_key: meta.min_key,
+        max_key: meta.max_key,
+        byte_len: meta.byte_len,
+        footer_len: meta.footer_len,
+        level: 0,
+        flushed_at_ms: 1_700_000_000_000,
     };
-    let error = format!("{:#}", tick(&table, &config).await.unwrap_err());
-    assert!(error.contains("keys are too long"), "{error}");
+    let manifest = Manifest { sstables: vec![entry] };
+    put_json(backend.as_ref(), "t/MANIFEST.json", &manifest, None, &cipher())
+        .await
+        .unwrap();
+
+    let table = open(dir.path()).await;
+    table.put(longest_key(0), b"v".to_vec()).await.unwrap();
+    table.flush().await.unwrap().unwrap();
+    for key in &long {
+        assert_eq!(table.get(key).await.unwrap(), Some(b"v".to_vec()));
+    }
+    assert_eq!(table.scan(None, None).await.unwrap().len(), 3);
 }
 
 #[tokio::test]

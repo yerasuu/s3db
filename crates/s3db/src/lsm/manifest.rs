@@ -8,11 +8,11 @@
 //!
 //! One object, so it can't grow past [`MAX_OBJECT_BYTES`] (256 KiB). An entry
 //! takes about 200 bytes plus its SSTable's smallest and largest key (one or
-//! two bytes per key byte): over a thousand SSTables with short keys, a
-//! handful with keys of tens of KiB. A table compacted when
-//! [`super::should_compact`] says so only gets there with such keys. At the
-//! limit a flush fails before it uploads anything and its rows stay in the
-//! table's log; compacting makes room again.
+//! two bytes per key byte): over a thousand SSTables with short keys, about
+//! fifteen with the longest ones a put takes (4 KiB). Longer keys, which older
+//! versions accepted, are recorded shortened (see [`ManifestEntry::min_key`]),
+//! so they can't fill it on their own. At the limit a flush fails before it uploads anything and its rows stay in the table's
+//! log; compacting makes room again.
 //!
 //! An SSTable is uploaded only *after* loading the manifest that is going to
 //! list it, and gets listed by a CAS against that same version or not at all
@@ -22,6 +22,8 @@
 //! knowing whether whoever uploaded them is still running.
 
 use super::LsmKey;
+use super::secondary_index::prefix_successor;
+use super::table::MAX_KEY_BYTES;
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::payload::{MAX_OBJECT_BYTES, get_json, put_json};
@@ -38,7 +40,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManifestEntry {
     pub key: String,
+    /// No key in the SSTable sorts before this. It is the smallest one itself,
+    /// unless that is over 4 KiB: then a shorter key that sorts before it.
     pub min_key: LsmKey,
+    /// The same for the largest: no key in the SSTable sorts after this.
     pub max_key: LsmKey,
     pub byte_len: u64,
     pub footer_len: u64,
@@ -69,6 +74,22 @@ pub(crate) async fn load(backend: &dyn Backend, cipher: &Cipher, root: &str) -> 
 /// names SSTables that are gone.
 pub(crate) fn evict(backend: &dyn Backend, root: &str) {
     backend.evict(&manifest_key(root));
+}
+
+/// Replaces every recorded key over the limit with a shorter bound. Applied to
+/// the whole list and not only to what is being added, because one entry with
+/// such keys, written by an older version, could leave no room for a second.
+pub(crate) fn shorten_bounds(sstables: &mut [ManifestEntry]) {
+    for entry in sstables {
+        entry.min_key.truncate(MAX_KEY_BYTES);
+        if entry.max_key.len() > MAX_KEY_BYTES
+            // `None` when it starts with that many 0xFF: nothing short sorts
+            // after it, so it has to stay whole.
+            && let Some(bound) = prefix_successor(&entry.max_key[..MAX_KEY_BYTES])
+        {
+            entry.max_key = bound;
+        }
+    }
 }
 
 /// The manifest has no room for one more SSTable. A type of its own so
@@ -105,7 +126,7 @@ pub(crate) fn ensure_fits(root: &str, manifest: &Manifest) -> Result<()> {
     let remedy = if count > 2 {
         "compact the table, then flush again"
     } else {
-        "the table's keys are too long: each SSTable's smallest and largest one are recorded there"
+        "the largest key being flushed is too long to be recorded there"
     };
     Err(anyhow::Error::new(ManifestFull(format!(
         "{key} would take {size} bytes to list {count} SSTable(s), over the {MAX_OBJECT_BYTES}-byte limit for a \
@@ -124,9 +145,10 @@ pub(crate) async fn replace(
     backend: &dyn Backend,
     cipher: &Cipher,
     root: &str,
-    sstables: Vec<ManifestEntry>,
+    mut sstables: Vec<ManifestEntry>,
     expected_etag: Option<&str>,
 ) -> Result<Cas> {
+    shorten_bounds(&mut sstables);
     let manifest = Manifest { sstables };
     ensure_fits(root, &manifest)?;
     put_json(backend, &manifest_key(root), &manifest, expected_etag, cipher).await
