@@ -20,17 +20,21 @@ use tokio::io::AsyncWriteExt;
 /// tagging one this way never changes what a caller further up sees when
 /// it prints or logs it -- only [`is_permanent`] can tell the difference.
 #[derive(Debug)]
-struct Permanent(anyhow::Error);
+struct Permanent {
+    error: anyhow::Error,
+    /// The driver turned the write down before sending it.
+    refused: bool,
+}
 
 impl std::fmt::Display for Permanent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, f)
+        std::fmt::Display::fmt(&self.error, f)
     }
 }
 
 impl std::error::Error for Permanent {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.0.source()
+        self.error.source()
     }
 }
 
@@ -39,7 +43,24 @@ impl std::error::Error for Permanent {
 /// pointless, right before handing the error back up to
 /// `crate::resilience::RetryBackend`.
 pub(crate) fn permanent(err: anyhow::Error) -> anyhow::Error {
-    anyhow::Error::new(Permanent(err))
+    anyhow::Error::new(Permanent {
+        error: err,
+        refused: false,
+    })
+}
+
+/// [`permanent`], for a write the driver never sent because it could not be
+/// stored: nothing is left to find out about it, or to replay.
+pub(crate) fn refused(err: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(Permanent {
+        error: err,
+        refused: true,
+    })
+}
+
+/// `true` if `err` was tagged via [`refused`].
+pub(crate) fn is_refused(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Permanent>().is_some_and(|p| p.refused)
 }
 
 /// `true` if `err` was tagged via [`permanent`].
@@ -48,12 +69,13 @@ pub(crate) fn is_permanent(err: &anyhow::Error) -> bool {
 }
 
 /// `true` for an HTTP status a driver already checked that retrying will
-/// never fix: a malformed request, an auth failure, or a resource that
-/// genuinely doesn't exist -- as opposed to rate-limiting (429) or a
-/// server-side problem (5xx), both worth retrying, or no status at all (a
-/// network-level failure below the HTTP layer, also worth retrying).
+/// never fix: the request itself is at fault (4xx) or asks for something the
+/// server doesn't implement (501) -- as opposed to a timeout (408), a clash
+/// with another operation (409), rate-limiting (429) or a server-side problem
+/// (5xx), all worth retrying, or no status at all (a network-level failure
+/// below the HTTP layer, also worth retrying).
 pub(crate) fn is_permanent_status(status: u16) -> bool {
-    matches!(status, 400 | 401 | 403 | 404 | 405 | 501)
+    matches!(status, 400..=499 | 501) && !matches!(status, 408 | 409 | 429)
 }
 
 /// Result of a compare-and-swap write.

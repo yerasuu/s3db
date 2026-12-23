@@ -627,6 +627,11 @@ impl Backend for SpooledBackend {
                 self.spool.clear_intent(&op_id).await?;
                 Ok(cas)
             }
+            // Never sent, so a replay could only be turned down again.
+            Err(e) if crate::backend::is_refused(&e) => {
+                self.spool.clear_intent(&op_id).await?;
+                Err(e)
+            }
             Err(e) => match self.landed_despite_error(&op_id, key).await {
                 Ok(true) => Ok(Cas::Ok),
                 Ok(false) => Err(e),

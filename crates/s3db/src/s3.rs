@@ -23,6 +23,24 @@
 //! their own write. Retrying those is [`crate::resilience::RetryBackend`]'s
 //! job; a caller using this driver without it has to treat such an error as
 //! "may have been applied".
+//!
+//! # What the bucket has to be
+//!
+//! - A general purpose bucket. Directory buckets (S3 Express One Zone) don't
+//!   list in key order, which paging relies on, nor take path-style requests.
+//! - Unversioned. In a versioned one a delete only adds a marker: purged and
+//!   expired entries stay readable by version id, under a lifecycle rule for
+//!   noncurrent versions until it runs.
+//! - The credentials need `s3:ListBucket` besides read, write and delete.
+//!   Without it S3 answers `403` rather than `404` for a key that doesn't
+//!   exist, so every read of an absent entry fails.
+//! - R2 takes one write per second to the same key and answers `429` above
+//!   that, which [`crate::resilience::RetryBackend`] retries.
+//!
+//! An upload is a single `PutObject`, so [`Backend::put_stream`] stops at
+//! 5 GiB. A new key holding a character XML 1.0 can't carry (`U+FFFE`,
+//! `U+FFFF`, most control characters) is refused: every listing of its prefix
+//! would fail to parse.
 
 use crate::backend::{Backend, Cas, DeleteOutcome};
 use crate::config::{R2Params, S3Params};
@@ -69,6 +87,9 @@ const MIN_UPLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
 /// same limit explicit in one place instead of duplicated at each call
 /// site.
 const DELETE_BATCH_SIZE: usize = 1000;
+/// The most one `PutObject` carries, on S3 and on R2 alike.
+#[cfg(feature = "streaming")]
+const MAX_SINGLE_PUT_BYTES: u64 = 5 << 30;
 /// Where [`S3Backend::probe_conditional_delete`] puts its objects.
 const DELETE_PROBE_PREFIX: &str = ".conf/s3-delete-probe";
 /// Shaped like a real etag, so that an endpoint which validates the header
@@ -386,6 +407,10 @@ impl Backend for S3Backend {
     }
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        // Only a new key: one stored before this was checked stays writable.
+        if expected_etag.is_none() {
+            ensure_listable(key)?;
+        }
         let body_len = body.len() as u64;
         let req = self
             .client
@@ -466,14 +491,22 @@ impl Backend for S3Backend {
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        // The batch request names its keys in XML; one XML can't carry would
+        // get the whole batch rejected, so it goes on its own, in the URL.
+        let (batched, single): (Vec<&String>, Vec<&String>) = keys.iter().partition(|key| xml_can_carry(key));
         let mut outcome = DeleteOutcome::default();
-        for chunk in keys.chunks(DELETE_BATCH_SIZE) {
+        for key in single {
+            let one = self.delete(key).await?;
+            outcome.attempted += one.attempted;
+            outcome.confirmed += one.confirmed;
+        }
+        for chunk in batched.chunks(DELETE_BATCH_SIZE) {
             outcome.attempted += chunk.len();
             let objects: Vec<aws_sdk_s3::types::ObjectIdentifier> = chunk
                 .iter()
                 .map(|k| {
                     aws_sdk_s3::types::ObjectIdentifier::builder()
-                        .key(k)
+                        .key(k.as_str())
                         .build()
                         .expect("ObjectIdentifier with a non-empty key is always valid")
                 })
@@ -576,6 +609,13 @@ impl Backend for S3Backend {
             .await
             .with_context(|| format!("checking size of {}", source.display()))?
             .len();
+        ensure_listable(key)?;
+        if expected_len > MAX_SINGLE_PUT_BYTES {
+            return Err(crate::backend::refused(anyhow::anyhow!(
+                "{key}: {} is {expected_len} bytes, and one upload to S3 takes at most 5 GiB",
+                source.display()
+            )));
+        }
         // Streams the file straight off disk instead of reading it into a
         // `Vec` first — bounded memory regardless of `source`'s size.
         let body = ByteStream::from_path(source)
@@ -687,6 +727,22 @@ fn listed_entries(page: &ListObjectsV2Output) -> impl Iterator<Item = (String, u
     })
 }
 
+/// Whether `key` can appear in XML 1.0, which is how S3 lists keys and takes
+/// them for a batch delete.
+fn xml_can_carry(key: &str) -> bool {
+    key.chars()
+        .all(|c| matches!(c, '\t' | '\n' | '\r' | ' '..='\u{fffd}' | '\u{10000}'..))
+}
+
+fn ensure_listable(key: &str) -> Result<()> {
+    if xml_can_carry(key) {
+        return Ok(());
+    }
+    Err(crate::backend::refused(anyhow::anyhow!(
+        "{key:?}: S3 can't list a key holding a character XML 1.0 doesn't allow"
+    )))
+}
+
 /// The key doesn't exist. A missing bucket answers 404 as well, but says
 /// nothing about any key: taken for this, a mistyped bucket name would read as
 /// an empty database.
@@ -694,19 +750,30 @@ pub fn is_not_found<E: ProvideErrorMetadata>(err: &SdkError<E, HttpResponse>) ->
     raw_status(err) == Some(404) && err.code() != Some("NoSuchBucket")
 }
 
-/// CAS precondition failure. AWS returns 412; several S3-compatible
-/// implementations return 409 for `If-None-Match: *`, so we accept both or
-/// the CAS would look like a hard error instead of a retry.
-pub fn is_precondition_failed<E: std::error::Error + 'static>(err: &SdkError<E, HttpResponse>) -> bool {
-    matches!(raw_status(err), Some(412 | 409))
+/// CAS precondition failure. AWS returns 412, and 409 when conditional
+/// requests overlap; several S3-compatible implementations return 409 for
+/// `If-None-Match: *`, so we accept both or the CAS would look like a hard
+/// error instead of a retry. A 409 also means other things
+/// (`OperationAborted`, `InvalidBucketState`), and a caller that re-reads and
+/// retries on a conflict would never get out of those.
+pub fn is_precondition_failed<E: ProvideErrorMetadata>(err: &SdkError<E, HttpResponse>) -> bool {
+    match raw_status(err) {
+        Some(412) => true,
+        Some(409) => matches!(
+            err.code(),
+            None | Some("ConditionalRequestConflict" | "PreconditionFailed")
+        ),
+        _ => false,
+    }
 }
 
 /// `true` for an SdkError whose status code `crate::backend::is_permanent_status`
 /// says will never be fixed by retrying -- computed here, before the error
 /// is consumed into an `anyhow::Error` by `.with_context`/`.context`, since
 /// the status code only exists on the original `SdkError`.
-fn status_is_permanent<E: std::error::Error + 'static>(err: &SdkError<E, HttpResponse>) -> bool {
-    raw_status(err).is_some_and(crate::backend::is_permanent_status)
+fn status_is_permanent<E: ProvideErrorMetadata>(err: &SdkError<E, HttpResponse>) -> bool {
+    // A 400, but about how slowly the request arrived, not what it said.
+    err.code() != Some("RequestTimeout") && raw_status(err).is_some_and(crate::backend::is_permanent_status)
 }
 
 /// Tags `result`'s error as [`crate::backend::permanent`] when `permanent`

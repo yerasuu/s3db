@@ -2,7 +2,10 @@
 //! answers AWS S3, R2 and broken endpoints give. Nothing here leaves the
 //! machine.
 
-use s3db::{Backend, BackendConfig, Cas, RetryBackend, S3Params, build_backend};
+use s3db::{
+    Backend, BackendConfig, Cas, NoopMetrics, ResilienceConfig, RetryBackend, S3Params, build_backend,
+    build_resilient_backend,
+};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,6 +33,11 @@ enum Endpoint {
     RepeatedToken,
     /// A listing starts with a page that has a token and no keys.
     EmptyFirstPage,
+    /// Every request fails with this status and code.
+    Fails(u16, &'static str),
+    /// The first request fails with this status and code, the rest are
+    /// answered as AWS does.
+    FailsOnce(u16, &'static str),
 }
 
 /// Keys the fake puts in one page of a listing.
@@ -139,6 +147,15 @@ impl Fake {
         if self.endpoint == Endpoint::NoSuchBucket {
             return error(404, "NoSuchBucket");
         }
+        match self.endpoint {
+            Endpoint::Fails(status, code) => return error(status, code),
+            Endpoint::FailsOnce(status, code) if self.count("") == 1 => return error(status, code),
+            _ => {}
+        }
+        // `DeleteObjects`, the only `POST` the driver sends.
+        if request.method == "POST" {
+            return self.delete_batch(&request.body);
+        }
         if request.query.contains_key("list-type") {
             return self.list(&request.query);
         }
@@ -180,6 +197,21 @@ impl Fake {
                 }
             }
             other => panic!("unexpected {other}"),
+        }
+    }
+
+    fn delete_batch(&self, body: &[u8]) -> Response {
+        let body = String::from_utf8_lossy(body);
+        let mut deleted = String::new();
+        for part in body.split("<Key>").skip(1) {
+            let key = part.split("</Key>").next().unwrap();
+            self.objects.lock().unwrap().remove(key);
+            deleted.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
+        }
+        Response {
+            status: 200,
+            etag: None,
+            body: format!("<?xml version=\"1.0\"?><DeleteResult>{deleted}</DeleteResult>").into_bytes(),
         }
     }
 
@@ -427,4 +459,103 @@ async fn a_failed_probe_deletes_nothing_and_is_repeated() {
     assert_eq!(fake.keys(), ["k"]);
     assert_eq!(s3.delete_cas("k", &current).await.unwrap(), Cas::Ok);
     assert!(fake.keys().is_empty());
+}
+
+/// `RequestTimeout` is a 400 about a slow connection, and the conditional calls
+/// get no retry from the SDK.
+#[tokio::test]
+async fn a_request_timeout_on_a_conditional_write_is_retried() {
+    let (fake, s3) = Fake::start(Endpoint::FailsOnce(400, "RequestTimeout")).await;
+    assert_eq!(retrying(s3).put_cas("k", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
+    assert_eq!(fake.count("PUT k"), 2);
+}
+
+#[tokio::test]
+async fn a_request_at_fault_is_not_retried() {
+    for (status, code) in [
+        (411, "MissingContentLength"),
+        (416, "InvalidRange"),
+        (422, "Unprocessable"),
+    ] {
+        let (fake, s3) = Fake::start(Endpoint::Fails(status, code)).await;
+        assert!(retrying(s3).get_range("k", 10, 1).await.is_err());
+        assert_eq!(fake.count("GET k"), 1, "{status}");
+    }
+}
+
+/// A 409 is not always a lost race, and a caller retries those without end.
+#[tokio::test]
+async fn only_a_conditional_409_is_a_conflict() {
+    for code in ["ConditionalRequestConflict", "PreconditionFailed"] {
+        let (_fake, s3) = Fake::start(Endpoint::Fails(409, code)).await;
+        assert_eq!(s3.put_cas("k", b"v".to_vec(), None).await.unwrap(), Cas::Conflict);
+    }
+    for code in ["OperationAborted", "InvalidBucketState"] {
+        let (_fake, s3) = Fake::start(Endpoint::Fails(409, code)).await;
+        let result = s3.put_cas("k", b"v".to_vec(), None).await;
+        assert!(result.is_err(), "{code}: {result:?}");
+    }
+}
+
+/// XML 1.0, the form of a listing and of a batch delete, has no way to carry
+/// these: one stored key would make its whole prefix unlistable.
+#[tokio::test]
+async fn a_key_a_listing_could_not_carry_is_never_created() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    for key in ["a\u{fffe}", "a\u{ffff}", "a\u{1}"] {
+        let result = retrying(s3.clone()).put_cas(key, b"v".to_vec(), None).await;
+        assert!(result.is_err(), "{key:?}: {result:?}");
+    }
+    assert_eq!(fake.count(""), 0);
+    assert_eq!(s3.put_cas("a\u{fffd}", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
+}
+
+/// Refused before it was sent, so there is nothing for the spool to replay.
+#[tokio::test]
+async fn a_refused_key_leaves_nothing_in_the_spool() {
+    let (_fake, s3) = Fake::start(Endpoint::Aws).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = ResilienceConfig {
+        local_dir: dir.path().into(),
+        ..ResilienceConfig::default()
+    };
+    let stack = build_resilient_backend(s3, config, Arc::new(NoopMetrics));
+    assert!(stack.backend.put_cas("a\u{ffff}", b"v".to_vec(), None).await.is_err());
+    let report = stack.spool.unwrap().recover_pending().await.unwrap();
+    assert_eq!((report.resolved, report.still_pending), (0, 0));
+}
+
+/// Keys of that kind stored before still go, and don't take the batch with
+/// them.
+#[tokio::test]
+async fn a_batch_delete_sends_what_xml_cannot_carry_on_its_own() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    let keys = ["a\u{ffff}".to_string(), "b".to_string()];
+    let outcome = s3.delete_many(&keys).await.unwrap();
+    assert_eq!((outcome.attempted, outcome.confirmed), (2, 2));
+    assert_eq!(fake.count("DELETE a%EF%BF%BF"), 1);
+    assert_eq!(fake.count("POST"), 1);
+}
+
+/// One `PutObject` can't carry more, so sending it would only fail at the end.
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn an_upload_over_five_gibibytes_is_refused_before_it_is_sent() {
+    // Nothing listens there: an attempt to send it fails without the message.
+    let s3 = build_backend(&BackendConfig::S3(S3Params {
+        bucket: "b".to_string(),
+        region: None,
+        endpoint_url: Some("http://127.0.0.1:1".to_string()),
+        access_key_id: "AKIDEXAMPLE".to_string(),
+        secret_access_key: "secret".to_string().into(),
+        path_style: true,
+        allow_insecure_http: true,
+    }))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("big");
+    // Sparse: it takes no room on disk, and nothing reads it.
+    std::fs::File::create(&source).unwrap().set_len((5 << 30) + 1).unwrap();
+    let err = s3.put_stream("k", &source).await.unwrap_err();
+    assert!(format!("{err:#}").contains("5 GiB"), "{err:#}");
 }
