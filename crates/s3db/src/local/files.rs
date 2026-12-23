@@ -252,7 +252,7 @@ impl FilesBackend {
                     Ok(None)
                 }
             }
-            Err(e) => Err(e).with_context(|| format!("opening {}", lock_path.display())),
+            Err(e) => Err(path_error(e, &lock_path, "opening")),
         }
     }
 
@@ -331,15 +331,12 @@ async fn create_dir_private(dir: &Path) -> Result<()> {
     {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
-        return builder
-            .create(dir)
-            .await
-            .with_context(|| format!("creating {}", dir.display()));
+        return builder.create(dir).await.map_err(|e| path_error(e, dir, "creating"));
     }
     #[cfg(not(unix))]
     fs::create_dir_all(dir)
         .await
-        .with_context(|| format!("creating {}", dir.display()))
+        .map_err(|e| path_error(e, dir, "creating"))
 }
 
 /// Refused, because the key will be just as invalid on the next attempt:
@@ -413,9 +410,19 @@ fn ensure_creatable(key: &str) -> Result<()> {
 }
 
 async fn exists(path: &Path) -> Result<bool> {
-    fs::try_exists(path)
-        .await
-        .with_context(|| format!("checking {}", path.display()))
+    fs::try_exists(path).await.map_err(|e| path_error(e, path, "checking"))
+}
+
+/// The error of a call on `path`, refused if no file can have that name: one
+/// too long (255 bytes at most on nearly every file system, a sidecar's suffix
+/// included) or with a NUL. The limit is the file system's, so it is learnt from
+/// its answer. A key's lock file is the first of its files that is opened, and
+/// the one with the longest name, so nothing of the key is stored by then.
+fn path_error(error: std::io::Error, path: &Path, doing: &str) -> anyhow::Error {
+    let impossible =
+        error.kind() == std::io::ErrorKind::InvalidFilename || path.as_os_str().as_encoded_bytes().contains(&0);
+    let error = anyhow::Error::new(error).context(format!("{doing} {}", path.display()));
+    if impossible { refused(error) } else { error }
 }
 
 /// Reads the decimal counter in `path`, or `None` if it doesn't exist yet.
@@ -560,7 +567,7 @@ async fn lock_key(lock_path: &Path, exclusive: bool) -> Result<File> {
     let file = options
         .open(lock_path)
         .await
-        .with_context(|| format!("opening {}", lock_path.display()))?;
+        .map_err(|e| path_error(e, lock_path, "opening"))?;
     take_lock(file, lock_path, exclusive).await
 }
 

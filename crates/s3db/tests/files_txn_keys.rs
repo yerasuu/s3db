@@ -81,7 +81,8 @@ async fn assert_update_writes_nothing(key: &str) {
     }
 }
 
-/// What v0.7.0 leaves of a `run_update` creating `keys`, all of them locked.
+/// What v0.7.0 leaves of a `run_update` creating `keys`, all of them locked but
+/// those whose lock can't be stored.
 async fn leave_update(backend: &dyn Backend, status: &str, keys: &[&str]) {
     let ops: Vec<_> = keys
         .iter()
@@ -90,7 +91,7 @@ async fn leave_update(backend: &dyn Backend, status: &str, keys: &[&str]) {
     let record = serde_json::json!({ "txn_id": "00", "status": status, "started_at_ms": 1, "ops": ops });
     let stored = put_json(backend, ".conf/txn-update/00.json", &record, None, &cipher()).await;
     assert_eq!(stored.unwrap(), Cas::Ok);
-    for key in keys {
+    for key in keys.iter().filter(|key| key.len() <= 180) {
         let lock = serde_json::json!({ "txn_id": "00", "acquired_at_ms": 1 });
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
         let lock_key = format!(".conf/txn-update/.locks/{encoded}.json");
@@ -152,4 +153,43 @@ async fn an_update_of_a_key_stored_under_a_reserved_name_is_applied() {
     let ops = vec![UpdateOp::update("x.s3dblock".into(), &2i64, "7").unwrap()];
     assert!(run_update(&*backend, &cipher(), ops).await.unwrap().applied);
     assert_eq!(number(&*backend, "x.s3dblock").await, 2);
+}
+
+/// A file name takes 255 bytes, the lock file's suffix included.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_run_with_a_name_too_long_for_the_file_system_is_undone() {
+    let long = "k".repeat(247);
+    for key in [
+        long.clone(),
+        format!("{}/k", "d".repeat(256)),
+        format!("{}.s3dbrev", "k".repeat(240)),
+        "data/nul\0".to_string(),
+    ] {
+        assert_run_is_undone(&key).await;
+    }
+}
+
+/// The key itself fits, but not its lock's, which holds it in base64.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_update_whose_lock_has_a_name_too_long_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let longest = vec![UpdateOp::create("k".repeat(180), &1i64).unwrap()];
+    assert!(run_update(&*backend, &cipher(), longest).await.unwrap().applied);
+
+    assert_update_writes_nothing(&"k".repeat(181)).await;
+    assert_update_writes_nothing("data/nul\0").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dead_update_whose_lock_has_a_name_too_long_is_rolled_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    leave_update(&*backend, "Preparing", &["data/a", &"k".repeat(181)]).await;
+
+    assert_eq!(sweep_updates(&*backend).await, 1);
+    assert_eq!(keys(&*backend).await, [""; 0]);
 }
