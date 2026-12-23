@@ -262,3 +262,70 @@ async fn records_without_a_creation_time_per_version_still_work() {
         .unwrap();
     assert_eq!(reread.created_at_ms, created.created_at_ms);
 }
+
+/// An etag that already names another archived value, as v0.6.3 could leave it:
+/// that value and its times move aside, whatever step of it fails first.
+#[tokio::test]
+async fn a_value_archived_under_a_reused_etag_is_not_in_the_snapshot() {
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    struct Times {
+        archived_at_ms: u64,
+        created_at_ms: u64,
+    }
+
+    // Which write of which object fails, if any.
+    for failure in [
+        None,
+        Some((".2.json", 1)),
+        Some((".2.meta.json", 1)),
+        Some((".json", 2)),
+        Some((".meta.json", 1)),
+        Some((".meta.json", 2)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        let before = open(&backend, &cipher).await;
+        put(&backend, &cipher, 1).await;
+        let reused = etag(&backend).await.unwrap();
+        let archive = format!("users/.history/a/{reused}");
+        put_json(backend.as_ref(), &format!("{archive}.json"), &9u32, None, &cipher)
+            .await
+            .unwrap();
+        let times = Times {
+            archived_at_ms: 1000,
+            created_at_ms: 500,
+        };
+        put_json(backend.as_ref(), &format!("{archive}.meta.json"), &times, None, &cipher)
+            .await
+            .unwrap();
+        let snapshot = open(&backend, &cipher).await;
+
+        if let Some((object, nth)) = failure {
+            let key = format!("{archive}{object}");
+            for _ in 1..nth {
+                backend.next(Op::Put, &key, Fault::After(Box::pin(async {})));
+            }
+            backend.next(Op::Put, &key, Fault::Fail);
+            let failed = USERS
+                .put_versioned(backend.as_ref(), &cipher, "a", &2u32, Some(&reused))
+                .await;
+            assert!(failed.is_err(), "{failure:?}");
+            assert!(!backend.has_faults(), "{failure:?}");
+            assert_eq!(seen(&snapshot, &backend, &cipher).await, Some(1), "{failure:?}");
+            tick().await;
+        }
+        put(&backend, &cipher, 2).await;
+
+        assert_eq!(seen(&snapshot, &backend, &cipher).await, Some(1), "{failure:?}");
+        let older = format!("{reused}.2");
+        let value = USERS.get_version::<u32>(backend.as_ref(), &cipher, "a", &older).await;
+        assert_eq!(value.unwrap(), Some(9), "{failure:?}");
+        let (moved, _) = get_json::<Times>(backend.as_ref(), &format!("{archive}.2.meta.json"), &cipher)
+            .await
+            .unwrap();
+        assert_eq!((moved.archived_at_ms, moved.created_at_ms), (1000, 500), "{failure:?}");
+        if failure.is_none() {
+            assert_eq!(seen(&before, &backend, &cipher).await, None, "created since");
+        }
+    }
+}
