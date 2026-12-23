@@ -130,7 +130,8 @@ REMOTE
 clean() {
     local name=${1:-}
     case $name in
-    */* | .*) die "NAME is a single directory under $base" ;;
+    # The remote loop splits and globs the name, so only plain characters pass.
+    *[!A-Za-z0-9._-]* | .*) die "NAME is a single directory under $base" ;;
     esac
     remote bash -s -- "$base" "$name" <<'REMOTE'
 set -eu
