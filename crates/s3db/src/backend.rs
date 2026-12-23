@@ -103,6 +103,30 @@ impl DeleteOutcome {
     }
 }
 
+/// [`Backend::get_stream_to`] by way of a temporary file: the provided body,
+/// and what [`crate::ThrottledBackend`] does to keep a consumer's pace off its
+/// permits.
+#[cfg(feature = "streaming")]
+pub(crate) async fn get_stream_through_file<B: Backend + ?Sized>(
+    backend: &B,
+    key: &str,
+    dest: &mut (dyn AsyncWrite + Send + Unpin),
+) -> Result<()> {
+    let temp = tempfile::NamedTempFile::new().context("creating a temporary file for a download")?;
+    backend.get_stream(key, temp.path()).await?;
+    // By path, not through `temp`'s own handle: an implementation may have
+    // replaced the file rather than written into it.
+    let mut file = tokio::fs::File::open(temp.path())
+        .await
+        .with_context(|| format!("opening the downloaded copy of {key}"))?;
+    tokio::io::copy(&mut file, dest)
+        .await
+        .with_context(|| format!("passing on the body of {key}"))?;
+    dest.flush()
+        .await
+        .with_context(|| format!("passing on the body of {key}"))
+}
+
 /// One storage provider, bound to a single bucket/container/root at
 /// construction time — every method below takes just a `key`, never a
 /// bucket, because there's nothing left to disambiguate once a `Backend` is
@@ -230,23 +254,13 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// The provided body downloads to a temporary file (in
     /// [`std::env::temp_dir`]) with [`Self::get_stream`] and copies it from
     /// there: correct for any backend, at the cost of one copy of the object
-    /// on disk while it runs. The drivers in this crate override it to use
-    /// none; a decorator that doesn't forward it keeps that copy.
+    /// on disk while it runs. The drivers and decorators in this crate
+    /// override it to use none, except that [`crate::ThrottledBackend`] still
+    /// copies when it has no permit to spare; a decorator that doesn't forward
+    /// it keeps that copy.
     #[cfg(feature = "streaming")]
     async fn get_stream_to(&self, key: &str, dest: &mut (dyn AsyncWrite + Send + Unpin)) -> Result<()> {
-        let temp = tempfile::NamedTempFile::new().context("creating a temporary file for a download")?;
-        self.get_stream(key, temp.path()).await?;
-        // By path, not through `temp`'s own handle: an implementation may
-        // have replaced the file rather than written into it.
-        let mut file = tokio::fs::File::open(temp.path())
-            .await
-            .with_context(|| format!("opening the downloaded copy of {key}"))?;
-        tokio::io::copy(&mut file, dest)
-            .await
-            .with_context(|| format!("passing on the body of {key}"))?;
-        dest.flush()
-            .await
-            .with_context(|| format!("passing on the body of {key}"))
+        get_stream_through_file(self, key, dest).await
     }
     #[cfg(not(feature = "streaming"))]
     async fn get_stream_to(&self, _key: &str, _dest: &mut (dyn AsyncWrite + Send + Unpin)) -> Result<()> {

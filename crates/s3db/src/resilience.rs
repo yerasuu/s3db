@@ -65,9 +65,15 @@ use anyhow::Result;
 #[cfg(feature = "streaming")]
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(feature = "streaming")]
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "streaming")]
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+#[cfg(feature = "streaming")]
+use tokio::io::AsyncWrite;
 use tokio::sync::Semaphore;
 
 /// Sizing/policy for the whole stack. Connection-pool sizing for the
@@ -165,6 +171,46 @@ pub fn build_resilient_backend(
     ResilientBackend {
         backend: Arc::new(MeteredBackend::new(spooled, metrics)),
         spool,
+    }
+}
+
+/// Passes a download on to its consumer's writer, noting whether that writer
+/// is what failed it.
+#[cfg(feature = "streaming")]
+struct WatchedWriter<'a> {
+    dest: &'a mut (dyn AsyncWrite + Send + Unpin),
+    failed: bool,
+}
+
+#[cfg(feature = "streaming")]
+impl<'a> WatchedWriter<'a> {
+    fn new(dest: &'a mut (dyn AsyncWrite + Send + Unpin)) -> Self {
+        WatchedWriter { dest, failed: false }
+    }
+
+    fn note<T>(&mut self, poll: Poll<std::io::Result<T>>) -> Poll<std::io::Result<T>> {
+        self.failed |= matches!(poll, Poll::Ready(Err(_)));
+        poll
+    }
+}
+
+#[cfg(feature = "streaming")]
+impl AsyncWrite for WatchedWriter<'_> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let poll = Pin::new(&mut *self.dest).poll_write(cx, buf);
+        // A writer that takes nothing more fails the copy just the same.
+        self.failed |= !buf.is_empty() && matches!(poll, Poll::Ready(Ok(0)));
+        self.note(poll)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let poll = Pin::new(&mut *self.dest).poll_flush(cx);
+        self.note(poll)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let poll = Pin::new(&mut *self.dest).poll_shutdown(cx);
+        self.note(poll)
     }
 }
 
@@ -276,6 +322,17 @@ impl Backend for MeteredBackend {
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
         let result = self.inner.get_stream(key, dest).await;
         self.record("get_stream", &result);
+        result
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn get_stream_to(&self, key: &str, dest: &mut (dyn AsyncWrite + Send + Unpin)) -> Result<()> {
+        let mut dest = WatchedWriter::new(dest);
+        let result = self.inner.get_stream_to(key, &mut dest).await;
+        // Under `get_stream`'s name, which is what these downloads were counted
+        // as while they went through a file. As then, a writer that failed is
+        // not an error of the backend.
+        self.record("get_stream", if dest.failed { &Ok(()) } else { &result });
         result
     }
 }
@@ -533,6 +590,13 @@ impl Backend for RetryBackend {
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
         self.inner.get_stream(key, dest).await
     }
+
+    #[cfg(feature = "streaming")]
+    async fn get_stream_to(&self, key: &str, dest: &mut (dyn AsyncWrite + Send + Unpin)) -> Result<()> {
+        // One attempt, like `get_stream`: what `dest` already received can't
+        // be taken back.
+        self.inner.get_stream_to(key, dest).await
+    }
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -609,6 +673,17 @@ impl CircuitBreaker {
                 }
             }
         }
+    }
+
+    /// Admission only while nothing is wrong, never as the trial: for a call
+    /// that may last as long as its consumer likes, during which a trial would
+    /// keep every other call out.
+    #[cfg(feature = "streaming")]
+    fn admit_closed(&self) -> Option<Admission<'_>> {
+        (self.lock_state().0 == CircuitState::Closed).then_some(Admission {
+            breaker: self,
+            unsettled_trial: false,
+        })
     }
 
     /// The trial was dropped with no outcome: open again for a fresh
@@ -720,11 +795,19 @@ impl Lane {
 /// call -- acquired after entering this layer, released before returning --
 /// so it's `RetryBackend`'s job (outside this layer) to decide whether to
 /// call again, not this layer's.
+///
+/// [`Backend::get_stream_to`] is the one call whose length its consumer
+/// decides. At most half the read permits are held that way; past that, and
+/// whenever the read breaker isn't closed, the object is copied through a
+/// temporary file, so that the permit is released at the driver's pace.
 pub struct ThrottledBackend {
     inner: Arc<dyn Backend>,
     reads: Lane,
     writes: Lane,
     lists: Lane,
+    /// Downloads that may hold a read permit at their consumer's pace.
+    #[cfg(feature = "streaming")]
+    direct_streams: Semaphore,
 }
 
 impl std::fmt::Debug for ThrottledBackend {
@@ -742,6 +825,9 @@ impl ThrottledBackend {
             reads: Lane::new("reads", config.max_concurrent_get, config.circuit_breaker),
             writes: Lane::new("writes", config.max_concurrent_put, config.circuit_breaker),
             lists: Lane::new("listings", config.max_concurrent_list, config.circuit_breaker),
+            // Zero with a single permit, which is never left to a consumer.
+            #[cfg(feature = "streaming")]
+            direct_streams: Semaphore::new(config.max_concurrent_get.min(Semaphore::MAX_PERMITS) / 2),
         }
     }
 
@@ -823,6 +909,27 @@ impl Backend for ThrottledBackend {
     #[cfg(feature = "streaming")]
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
         self.guarded(&self.reads, self.inner.get_stream(key, dest)).await
+    }
+
+    #[cfg(feature = "streaming")]
+    async fn get_stream_to(&self, key: &str, dest: &mut (dyn AsyncWrite + Send + Unpin)) -> Result<()> {
+        let lane = &self.reads;
+        // All or nothing and without waiting, so no slot is held while queuing.
+        if let Ok(_slot) = self.direct_streams.try_acquire()
+            && let Ok(_permit) = lane.permits.try_acquire()
+            && let Some(admission) = lane.breaker.admit_closed()
+        {
+            let mut dest = WatchedWriter::new(dest);
+            let result = self.inner.get_stream_to(key, &mut dest).await;
+            // The writer's failure says nothing about the backend, and after a
+            // consumer's pace neither does an outcome that finds the breaker
+            // opened by newer calls.
+            if !dest.failed && lane.breaker.admit_closed().is_some() {
+                admission.settle(&result);
+            }
+            return result;
+        }
+        crate::backend::get_stream_through_file(self, key, dest).await
     }
 }
 
