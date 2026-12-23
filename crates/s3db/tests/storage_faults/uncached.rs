@@ -2,7 +2,7 @@
 //! `build_resilient_backend` composes with a request cache on top.
 
 use crate::faulty::{Fault, Faulty, Op};
-use s3db::backup::{backup_blobs, backup_collection, restore_blobs, restore_collection};
+use s3db::backup::{backup_blobs, backup_collection, delete_backup, restore_blobs, restore_collection};
 use s3db::gc::sweep;
 use s3db::migrate::migrate_entries;
 use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry};
@@ -549,4 +549,172 @@ async fn a_restore_resumes_from_where_another_process_left_it() {
 
     restore(dest.ours.as_ref()).await.unwrap();
     assert_eq!(stored(&dest).await, Some(2));
+}
+
+/// The source of a backup has to be read as it is, not as this process last saw it.
+#[tokio::test]
+async fn a_blob_backup_holds_what_another_process_wrote_last() {
+    // What is cached of the older state: the blob whole, its absence, or only its
+    // manifest, whose parts the newer write has swept.
+    for (existed, read_whole) in [(true, true), (false, false), (true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = setup(dir.path());
+        let c = &s.cipher;
+        let ours: Arc<dyn Backend> = s.ours.clone();
+        let theirs: Arc<dyn Backend> = s.theirs.clone();
+        if existed {
+            put_blob(theirs.as_ref(), c, b"v1").await;
+        }
+        if read_whole {
+            DOCS.get(&ours, c, "a").await.unwrap();
+        } else {
+            DOCS.head(ours.as_ref(), c, "a").await.unwrap();
+        }
+        put_blob(theirs.as_ref(), c, b"v2").await;
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        let dest = setup(elsewhere.path());
+        backup_blobs(&ours, c, theirs.as_ref(), c, &DOCS, "b1").await.unwrap();
+        restore_blobs(&theirs, c, dest.theirs.as_ref(), c, &DOCS, "b1")
+            .await
+            .unwrap();
+        assert_eq!(
+            blob(&dest).await.as_deref(),
+            Some(&b"v2"[..]),
+            "existed: {existed}, read whole: {read_whole}"
+        );
+    }
+}
+
+/// `delete_backup` frees an id, so what was cached under it may be of a backup
+/// that is gone.
+#[tokio::test]
+async fn a_blob_restore_reads_the_backup_that_has_the_id_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    let c = &s.cipher;
+    let source: Arc<dyn Backend> = s.theirs.clone();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let backup = setup(elsewhere.path());
+    let cached: Arc<dyn Backend> = backup.ours.clone();
+    let take = async || backup_blobs(&source, c, backup.theirs.as_ref(), c, &DOCS, "b1").await;
+
+    put_blob(source.as_ref(), c, b"v1").await;
+    take().await.unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let dest = setup(first.path());
+    restore_blobs(&cached, c, dest.theirs.as_ref(), c, &DOCS, "b1")
+        .await
+        .unwrap();
+
+    delete_backup(backup.theirs.as_ref(), "b1").await.unwrap();
+    put_blob(source.as_ref(), c, b"v2").await;
+    DOCS.put(source.as_ref(), c, "b", b"w", None).await.unwrap();
+    take().await.unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let dest = setup(second.path());
+    restore_blobs(&cached, c, dest.theirs.as_ref(), c, &DOCS, "b1")
+        .await
+        .unwrap();
+    assert_eq!(blob(&dest).await.as_deref(), Some(&b"v2"[..]));
+}
+
+async fn replace_record(backend: &dyn Backend, cipher: &Cipher, key: &str, record: serde_json::Value) {
+    let (_, etag) = get_json::<serde_json::Value>(backend, key, cipher).await.unwrap();
+    assert!(etag.is_some(), "{key} is not there to be replaced");
+    let cas = put_json(backend, key, &record, etag.as_deref(), cipher).await;
+    assert_eq!(cas.unwrap(), Cas::Ok);
+}
+
+/// As above, for everything a collection's backup holds. A resumed restore is the
+/// harder case: it doesn't read the whole backup first.
+#[tokio::test]
+async fn a_restore_reads_the_backup_that_has_the_id_now() {
+    const FIRST: u64 = 4_000_000_000_000;
+    const SECOND: u64 = 5_000_000_000_000;
+    for resumed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = setup(dir.path());
+        let c = &s.cipher;
+        let source = s.theirs.as_ref();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let backup = setup(elsewhere.path());
+        let take = async || {
+            backup_collection(source, c, backup.theirs.as_ref(), c, &SESSIONS, "b1", true)
+                .await
+                .unwrap();
+        };
+        let restore =
+            async |from: &dyn Backend, to: &dyn Backend| restore_collection(from, c, to, c, &SESSIONS, "b1").await;
+
+        // `a` lives, `b` and `d` are deleted; `d` leaves only a time and a deadline.
+        SESSIONS.put_versioned(source, c, "a", &1u32, None).await.unwrap();
+        let replaced = source.get("sessions/a.json").await.unwrap().1.unwrap();
+        SESSIONS
+            .put_versioned(source, c, "a", &2u32, Some(&replaced))
+            .await
+            .unwrap();
+        SESSIONS.put_versioned(source, c, "b", &1u32, None).await.unwrap();
+        SESSIONS.delete(source, c, "b").await.unwrap();
+        SESSIONS.put_versioned(source, c, "d", &1u32, None).await.unwrap();
+        set_expiry(source, c, &SESSIONS, "d", FIRST).await.unwrap();
+        SESSIONS.delete_without_archive(source, c, "d").await.unwrap();
+        set_expiry(source, c, &SESSIONS, "a", FIRST).await.unwrap();
+        let archived_key = format!("sessions/.history/a/{replaced}.meta.json");
+        let records = async |number: u64| {
+            replace_record(
+                source,
+                c,
+                &archived_key,
+                serde_json::json!({ "archived_at_ms": number }),
+            )
+            .await;
+            for name in ["a", "d"] {
+                let key = format!("sessions/.created/{name}.json");
+                replace_record(source, c, &key, serde_json::json!({ "created_at_ms": number })).await;
+            }
+        };
+        records(1).await;
+        take().await;
+        let first = tempfile::tempdir().unwrap();
+        restore(backup.ours.as_ref(), setup(first.path()).theirs.as_ref())
+            .await
+            .unwrap();
+
+        delete_backup(backup.theirs.as_ref(), "b1").await.unwrap();
+        let (_, etag) = SESSIONS.get::<u32>(source, c, "a").await.unwrap();
+        SESSIONS
+            .put_versioned(source, c, "a", &3u32, etag.as_deref())
+            .await
+            .unwrap();
+        SESSIONS.put_versioned(source, c, "b", &5u32, None).await.unwrap();
+        SESSIONS.delete(source, c, "b").await.unwrap();
+        for name in ["a", "d"] {
+            set_expiry(source, c, &SESSIONS, name, SECOND).await.unwrap();
+        }
+        records(2).await;
+        take().await;
+
+        let second = tempfile::tempdir().unwrap();
+        let dest = setup(second.path());
+        let to = dest.theirs.as_ref();
+        if resumed {
+            dest.theirs.next(Op::Get, "sessions/.expiry-at/a.json", Fault::Fail);
+            assert!(restore(backup.theirs.as_ref(), to).await.is_err());
+            assert!(!dest.theirs.has_faults());
+        }
+        restore(backup.ours.as_ref(), to).await.unwrap();
+
+        assert_eq!(SESSIONS.get::<u32>(to, c, "a").await.unwrap().0, Some(3), "{resumed}");
+        let archived = SESSIONS.version_timestamp(to, c, "a", &replaced).await;
+        assert_eq!(archived.unwrap(), Some(2), "{resumed}");
+        for name in ["a", "d"] {
+            let created = SESSIONS.created_at(to, c, name).await.unwrap();
+            assert_eq!(created, Some(2), "{name}, {resumed}");
+            let expiry = expiry_of(to, c, &SESSIONS, name).await.unwrap();
+            assert_eq!(expiry, Some(SECOND), "{name}, {resumed}");
+        }
+        SESSIONS.restore::<u32>(to, c, "b").await.unwrap();
+        assert_eq!(SESSIONS.get::<u32>(to, c, "b").await.unwrap().0, Some(5), "{resumed}");
+    }
 }

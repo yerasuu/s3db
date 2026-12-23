@@ -329,7 +329,32 @@ impl Blob {
         cipher: &Arc<Cipher>,
         name: &str,
     ) -> Result<(Option<Vec<u8>>, Option<String>)> {
-        let (manifest, etag) = self.head(backend.as_ref(), cipher, name).await?;
+        let head = self.head(backend.as_ref(), cipher, name).await?;
+        self.assemble(backend, cipher, name, head).await
+    }
+
+    /// [`Self::get`] by a manifest no cache answered, for a backup and its
+    /// restore. Parts need no such care: none is ever written twice.
+    pub(crate) async fn get_uncached(
+        &self,
+        backend: &Arc<dyn Backend>,
+        cipher: &Arc<Cipher>,
+        name: &str,
+    ) -> Result<(Option<Vec<u8>>, Option<String>)> {
+        let (manifest, etag) =
+            get_json_uncached::<BlobManifest>(backend.as_ref(), &self.manifest_key(name)?, cipher).await?;
+        let manifest = etag.is_some().then_some(manifest);
+        self.assemble(backend, cipher, name, (manifest, etag)).await
+    }
+
+    /// The value `head` names, from its parts.
+    async fn assemble(
+        &self,
+        backend: &Arc<dyn Backend>,
+        cipher: &Arc<Cipher>,
+        name: &str,
+        (manifest, etag): (Option<BlobManifest>, Option<String>),
+    ) -> Result<(Option<Vec<u8>>, Option<String>)> {
         let Some(manifest) = manifest else {
             return Ok((None, etag));
         };

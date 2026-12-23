@@ -6,7 +6,7 @@ use crate::blob::Blob;
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::index::Segment;
-use crate::payload::{get_json, put_json};
+use crate::payload::{get_json_uncached, put_json};
 use anyhow::{Context, Result, bail};
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -23,8 +23,9 @@ fn backup_view_of(blobs: &Blob, backup_id: &str) -> Result<Blob> {
     })
 }
 
-/// [`Blob::get`], again if it fails: a write that replaces the blob meanwhile
-/// sweeps the parts this read was promised.
+/// [`Blob::get`], uncached so that the backup holds what is stored now, and
+/// again if it fails: a write that replaces the blob meanwhile sweeps the parts
+/// this read was promised.
 async fn read_blob(
     blobs: &Blob,
     backend: &Arc<dyn Backend>,
@@ -32,11 +33,11 @@ async fn read_blob(
     name: &str,
 ) -> Result<Option<Vec<u8>>> {
     for _ in 0..2 {
-        if let Ok((body, _)) = blobs.get(backend, cipher, name).await {
+        if let Ok((body, _)) = blobs.get_uncached(backend, cipher, name).await {
             return Ok(body);
         }
     }
-    Ok(blobs.get(backend, cipher, name).await?.0)
+    Ok(blobs.get_uncached(backend, cipher, name).await?.0)
 }
 
 /// [`write_over`] for a blob.
@@ -123,8 +124,11 @@ pub async fn restore_blobs(
     backup_id: &str,
 ) -> Result<BackupManifest> {
     let view = backup_view_of(blobs, backup_id)?;
+    // Uncached, here and for each blob: `delete_backup` frees an id, so what is
+    // cached under it may belong to a backup that is gone.
     let (manifest, etag) =
-        get_json::<BackupManifest>(backup_backend.as_ref(), &manifest_key(&view.prefix), backup_cipher).await?;
+        get_json_uncached::<BackupManifest>(backup_backend.as_ref(), &manifest_key(&view.prefix), backup_cipher)
+            .await?;
     etag.with_context(|| format!("no backup {backup_id} found for blobs {}", blobs.prefix))?;
 
     let names = view.list_names(backup_backend.as_ref()).await?;
@@ -136,7 +140,7 @@ pub async fn restore_blobs(
         );
     }
     for name in names {
-        let body = view.get(backup_backend, backup_cipher, &name).await?.0;
+        let body = view.get_uncached(backup_backend, backup_cipher, &name).await?.0;
         let body = body.with_context(|| format!("blob {name}: vanished from backup {backup_id}"))?;
         write_blob_over(blobs, dest_backend, dest_cipher, &name, &body).await?;
     }

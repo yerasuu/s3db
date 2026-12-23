@@ -577,7 +577,7 @@ impl Collection {
         Ok(format!("{}/{etag}.json", self.history_prefix(name)?))
     }
 
-    fn history_timestamp_key(&self, name: &str, etag: &str) -> Result<String> {
+    pub(crate) fn history_timestamp_key(&self, name: &str, etag: &str) -> Result<String> {
         crate::naming::validate_segment(etag, "etag")?;
         Ok(format!("{}/{etag}.meta.json", self.history_prefix(name)?))
     }

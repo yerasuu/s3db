@@ -19,6 +19,12 @@
   another process has replaced, or misses what it has created, and
   `restore_collection` no longer resumes from an outdated cursor, which wrote a
   page of entries again over newer ones before failing.
+- With a cache in front of the source, `backup_blobs` no longer copies a blob
+  another process has replaced, misses one it has created, or fails on parts
+  already swept.
+- With a cache in front of the backup, `restore_collection` and `restore_blobs`
+  no longer read objects of a backup since removed with `delete_backup`, under an
+  id that was then used again.
 - With `CacheConfig::max_bytes` set, reading an object larger than it no longer
   empties the cache: that object is left uncached and the others stay.
 - `atomic::put_with_index` refuses a row or a pointer over `MAX_OBJECT_BYTES`

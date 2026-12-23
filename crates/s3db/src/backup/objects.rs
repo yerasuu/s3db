@@ -4,10 +4,10 @@ use super::{RestoreProgress, recorded_name, write_over};
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::collection::{Archived, Collection, Tombstone};
+use crate::collection::{Archived, Collection, CreatedAt, HistoryTimestamp, Tombstone};
 use crate::naming::validate_path;
-use crate::payload::{get_json, open_json, put_json};
-use crate::ttl;
+use crate::payload::{get_json_uncached, open_json, put_json};
+use crate::ttl::{self, ExpiryAt};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 
@@ -44,9 +44,8 @@ pub(super) async fn restore_one_entity(ctx: &RestoreCtx<'_>, name: &str) -> Resu
     let resealed = ctx.dest_cipher.seal(&dest_key, &plain, CompressionStrategy::None)?;
     let mut creation = None;
     if ctx.includes_times {
-        let (backend, cipher) = (ctx.backup_backend, ctx.backup_cipher);
-        creation = ctx.backup_view.creation(backend, cipher, name).await?;
-        let expiry = ttl::expiry_of(backend, cipher, ctx.backup_view, name).await?;
+        creation = backed_up_creation(ctx, name).await?;
+        let expiry = backed_up_expiry(ctx, name).await?;
         // Before the entry is written: a sweep going by the deadline of the one
         // there now would delete what the backup brings back.
         ttl::restore_expiry(ctx.dest_backend, ctx.dest_cipher, ctx.collection, name, expiry).await?;
@@ -89,9 +88,12 @@ async fn later_tombstone(ctx: &RestoreCtx<'_>, key: &str) -> Result<Option<Strin
     }
 }
 
+// The backup's own objects are read uncached: `delete_backup` frees an id, so
+// what is cached under it may belong to a backup that is gone.
+
 /// The content of one of the backup's objects.
 pub(super) async fn read_object(ctx: &RestoreCtx<'_>, key: &str) -> Result<Vec<u8>> {
-    let (sealed, backup_etag) = ctx.backup_backend.get(key).await?;
+    let (sealed, backup_etag) = ctx.backup_backend.get_uncached(key).await?;
     // Unlike `backup_collection`'s own scroll (where a vanished entity is
     // just a live write racing the backup), a backup is meant to be
     // immutable once taken -- so listed-but-unreadable here means the
@@ -115,7 +117,7 @@ pub(super) async fn read_object(ctx: &RestoreCtx<'_>, key: &str) -> Result<Vec<u
 /// it can be read back by, or `None` if the backup doesn't have it.
 async fn restore_version(ctx: &RestoreCtx<'_>, name: &str, version: &str) -> Result<Option<String>> {
     let key = ctx.backup_view.history_key(name, version)?;
-    let (sealed, found) = ctx.backup_backend.get(&key).await?;
+    let (sealed, found) = ctx.backup_backend.get_uncached(&key).await?;
     if found.is_none() {
         return Ok(None);
     }
@@ -124,10 +126,7 @@ async fn restore_version(ctx: &RestoreCtx<'_>, name: &str, version: &str) -> Res
             .backup_cipher
             .open(&key, &sealed)
             .with_context(|| format!("couldn't open {key}"))?,
-        times: ctx
-            .backup_view
-            .version_times(ctx.backup_backend, ctx.backup_cipher, name, version)
-            .await?,
+        times: backed_up::<HistoryTimestamp>(ctx, &ctx.backup_view.history_timestamp_key(name, version)?).await?,
     };
     let stored = ctx
         .collection
@@ -152,9 +151,7 @@ async fn restore_creation_of_absent(ctx: &RestoreCtx<'_>, key: &str, name: &str)
     if !is_free(ctx, &ctx.collection.key(name)?).await? {
         return Ok(());
     }
-    let creation = ctx
-        .backup_view
-        .creation(ctx.backup_backend, ctx.backup_cipher, name)
+    let creation = backed_up_creation(ctx, name)
         .await?
         .with_context(|| vanished(ctx, key))?;
     // A `Conflict` is a time the destination has already.
@@ -172,9 +169,7 @@ async fn restore_expiry_of_absent(ctx: &RestoreCtx<'_>, key: &str, name: &str) -
     {
         return Ok(());
     }
-    let expires_at_ms = ttl::expiry_of(ctx.backup_backend, ctx.backup_cipher, ctx.backup_view, name)
-        .await?
-        .with_context(|| vanished(ctx, key))?;
+    let expires_at_ms = backed_up_expiry(ctx, name).await?.with_context(|| vanished(ctx, key))?;
     if expires_at_ms > now_ms() {
         ttl::set_expiry(ctx.dest_backend, ctx.dest_cipher, ctx.collection, name, expires_at_ms).await?;
     }
@@ -269,12 +264,25 @@ pub(super) async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, key: &str, name:
 
 /// [`read_object`] for one that isn't the caller's data.
 pub(super) async fn read_record<T: DeserializeOwned + Default>(ctx: &RestoreCtx<'_>, key: &str) -> Result<T> {
-    let (record, backup_etag) = get_json::<T>(ctx.backup_backend, key, ctx.backup_cipher).await?;
-    backup_etag.with_context(|| {
+    backed_up::<T>(ctx, key).await?.with_context(|| {
         format!(
             "{key}: listed as part of backup {} but vanished before it could be read",
             ctx.backup_id
         )
-    })?;
-    Ok(record)
+    })
+}
+
+/// The record at `key` of the backup, `None` if it has none.
+async fn backed_up<T: DeserializeOwned + Default>(ctx: &RestoreCtx<'_>, key: &str) -> Result<Option<T>> {
+    let (record, etag) = get_json_uncached::<T>(ctx.backup_backend, key, ctx.backup_cipher).await?;
+    Ok(etag.map(|_| record))
+}
+
+async fn backed_up_creation(ctx: &RestoreCtx<'_>, name: &str) -> Result<Option<CreatedAt>> {
+    backed_up(ctx, &ctx.backup_view.created_at_key(name)?).await
+}
+
+async fn backed_up_expiry(ctx: &RestoreCtx<'_>, name: &str) -> Result<Option<u64>> {
+    let record = backed_up::<ExpiryAt>(ctx, &ttl::expiry_at_key(ctx.backup_view, name)?).await?;
+    Ok(record.map(|record| record.expires_at_ms))
 }
