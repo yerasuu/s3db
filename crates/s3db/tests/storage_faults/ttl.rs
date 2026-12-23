@@ -41,6 +41,55 @@ async fn assert_expires_now(backend: &Faulty, cipher: &Cipher, config: &ExpiryCo
     assert_eq!(left, Vec::<String>::new());
 }
 
+/// Such an entry used to fail every soft sweep and stay claimed by it.
+#[tokio::test]
+async fn an_entry_that_cannot_be_decrypted_is_reported_and_left_unclaimed() {
+    // Without a claim, and with the one a failed sweep used to leave behind.
+    for claimed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = due_entry(dir.path()).await;
+        let (sound, etag) = backend.get(ENTRY).await.unwrap();
+        backend
+            .put_cas(ENTRY, b"damaged".to_vec(), etag.as_deref())
+            .await
+            .unwrap();
+        if claimed {
+            let (_, damaged) = backend.get(ENTRY).await.unwrap();
+            let marker = serde_json::json!({
+                "expires_at_ms": u64::MAX,
+                "claim": { "entry_etag": damaged, "takeovers": 0 },
+            });
+            let (_, etag) = backend.get(DEADLINE).await.unwrap();
+            put_json(backend.as_ref(), DEADLINE, &marker, etag.as_deref(), &cipher)
+                .await
+                .unwrap();
+        }
+
+        for _ in 0..2 {
+            let report = sweep(&backend, &cipher, &SOFT).await.unwrap();
+            assert_eq!((report.expired, report.unarchivable), (0, 1), "{claimed}");
+        }
+        assert_eq!(
+            expiry_of(backend.as_ref(), &cipher, &SESSIONS, "a").await.unwrap(),
+            Some(1_000)
+        );
+        set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", 1_500)
+            .await
+            .unwrap();
+        clear_expiry(backend.as_ref(), &cipher, &SESSIONS, "a").await.unwrap();
+        assert_eq!(sweep(&backend, &cipher, &SOFT).await.unwrap(), ExpiryReport::default());
+
+        // Its deadline still applies once it can be read again.
+        set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", 1_000)
+            .await
+            .unwrap();
+        assert_eq!(sweep(&backend, &cipher, &SOFT).await.unwrap().unarchivable, 1);
+        let (_, damaged) = backend.get(ENTRY).await.unwrap();
+        backend.put_cas(ENTRY, sound, damaged.as_deref()).await.unwrap();
+        assert_expires_now(&backend, &cipher, &SOFT).await;
+    }
+}
+
 #[tokio::test]
 async fn an_expiry_that_failed_halfway_is_finished_by_the_next_sweep() {
     for config in [HARD, SOFT] {

@@ -127,6 +127,11 @@ pub struct ExpiryReport {
     /// re-scheduled to a later deadline, was already gone, or was written after
     /// an unfinished sweep began deleting the one before it.
     pub stale_markers: u64,
+    /// Due entries a soft expiry left in place because they can't be decrypted,
+    /// so no copy could be kept. Every sweep counts them again and expires them
+    /// once they can be read; [`Collection::delete_without_archive`] removes one
+    /// for good.
+    pub unarchivable: u64,
 }
 
 fn due_prefix(collection: &Collection) -> String {
@@ -379,7 +384,8 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
 ///
 /// An entry that couldn't be expired doesn't stop the ones after it: the first
 /// failure is returned once the sweep is over. Its markers stay in place, so
-/// the next sweep picks it up where this one left it.
+/// the next sweep picks it up where this one left it. An entry that can't be
+/// decrypted is not a failure, see [`ExpiryReport::unarchivable`].
 pub async fn expire_due(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -407,6 +413,10 @@ pub async fn expire_due(
                 Ok(DueMarker::Expired) => report.expired += 1,
                 Ok(DueMarker::Stale) => report.stale_markers += 1,
                 Ok(DueMarker::Kept) => {}
+                Ok(DueMarker::Unarchivable) => {
+                    report.unarchivable += 1;
+                    tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(&name), "a due entry can't be decrypted, so it can't be archived and was not expired");
+                }
                 Err(e) => {
                     tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(&name), cause = %crate::redact::cause(e.as_ref()), "couldn't expire an entry, the next sweep retries it");
                     first_failure.get_or_insert(e.context(format!("expiring {name}")));
@@ -430,6 +440,8 @@ enum DueMarker {
     Stale,
     /// Another sweep or a renewal got in between; the next sweep decides.
     Kept,
+    /// Left in place with its deadline and unclaimed.
+    Unarchivable,
 }
 
 async fn expire_one(
@@ -465,6 +477,7 @@ async fn expire_one(
         collection,
         name,
         due_marker,
+        deadline,
         reverse_key: &reverse_key,
         entry_key: &entry_key,
         resumed: claimed,
@@ -507,6 +520,8 @@ struct Purge<'a> {
     collection: &'a Collection,
     name: &'a str,
     due_marker: DueMarkerSeen,
+    /// The one `due_marker` is filed under.
+    deadline: u64,
     reverse_key: &'a str,
     entry_key: &'a str,
     /// The claim was started by an earlier sweep, which may have deleted the
@@ -555,6 +570,9 @@ impl Purge<'_> {
             }
             let gone = match entry_etag {
                 None => true,
+                Some(_) if config.soft && cipher.open(self.entry_key, &sealed).is_err() => {
+                    return self.unclaim(&claim_etag).await;
+                }
                 Some(etag) if config.soft => {
                     match self
                         .collection
@@ -578,6 +596,22 @@ impl Purge<'_> {
             "{}: too many CAS conflicts (gave up after {MAX_UPDATE_ATTEMPTS} attempts)",
             self.entry_key
         )
+    }
+
+    /// Gives the entry its deadline back without the claim. Nothing was deleted
+    /// under it, and left there it makes [`set_expiry`] and [`clear_expiry`]
+    /// refuse an entry that no sweep is going to remove.
+    async fn unclaim(&self, claim_etag: &str) -> Result<DueMarker> {
+        let marker = ExpiryAt {
+            expires_at_ms: self.deadline,
+        };
+        if put_json(self.backend, self.reverse_key, &marker, Some(claim_etag), self.cipher).await? == Cas::Conflict {
+            return Ok(DueMarker::Kept);
+        }
+        // As in `set_expiry`: a sweep that read another deadline before the
+        // claim may be about to drop this marker as stale.
+        renew_due(self.backend, self.cipher, &self.due_marker.key).await?;
+        Ok(DueMarker::Unarchivable)
     }
 
     /// Ends an earlier sweep's claim without touching the entry, which isn't

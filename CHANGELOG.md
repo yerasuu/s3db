@@ -72,6 +72,12 @@ Changes since v0.6.3.
 
 ### Breaking changes
 
+- `ExpiryReport` has a new field, `unarchivable`. A soft expiry of an entry that
+  can't be decrypted used to fail every sweep, which also kept
+  `MaintenanceScanner` from reaching GC and the collections after it, and left
+  `set_expiry` and `clear_expiry` refusing the entry. It is now counted there and
+  logged, and keeps its deadline.
+
 - `migrate::baseline` refuses while a migration is unfinished, instead of
   discarding its cursor. `migrate::abandon_migration` gives one up.
 - `SpooledBackend::recover_pending` counts a spool file that `redb` panics on
