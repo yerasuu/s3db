@@ -16,11 +16,23 @@ enum Endpoint {
     Aws,
     /// Every request is a `404 NoSuchBucket`.
     NoSuchBucket,
+    /// Listings are cut short with no `NextContinuationToken`.
+    TruncatedWithoutToken,
+    /// The same, with no keys either.
+    EmptyTruncatedWithoutToken,
+    /// Every page of a listing has the token of the page before it.
+    RepeatedToken,
+    /// A listing starts with a page that has a token and no keys.
+    EmptyFirstPage,
 }
+
+/// Keys the fake puts in one page of a listing.
+const PAGE: usize = 2;
 
 struct Request {
     method: String,
     key: String,
+    query: BTreeMap<String, String>,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
 }
@@ -121,6 +133,9 @@ impl Fake {
         if self.endpoint == Endpoint::NoSuchBucket {
             return error(404, "NoSuchBucket");
         }
+        if request.query.contains_key("list-type") {
+            return self.list(&request.query);
+        }
         let stored = self.objects.lock().unwrap().get(&request.key).cloned();
         let current = stored.as_ref().map(|(_, version)| etag(*version));
         let if_match = request.headers.get("if-match");
@@ -154,6 +169,44 @@ impl Fake {
             other => panic!("unexpected {other}"),
         }
     }
+
+    /// A continuation token is the key its page starts after, behind a `t`.
+    fn list(&self, query: &BTreeMap<String, String>) -> Response {
+        let token = query.get("continuation-token").map(|token| &token[1..]);
+        let after = token
+            .or(query.get("start-after").map(String::as_str))
+            .unwrap_or_default();
+        let limit = query.get("max-keys").map_or(PAGE, |max| PAGE.min(max.parse().unwrap()));
+        let page = match self.endpoint {
+            Endpoint::EmptyFirstPage if token.is_none() => 0,
+            Endpoint::EmptyTruncatedWithoutToken => 0,
+            _ => limit,
+        };
+        let keys = self.keys();
+        let rest: Vec<&String> = keys.iter().filter(|key| key.as_str() > after).collect();
+        let listed = &rest[..page.min(rest.len())];
+        let truncated = listed.len() < rest.len();
+        let contents: String = listed
+            .iter()
+            .map(|key| format!("<Contents><Key>{key}</Key><Size>1</Size></Contents>"))
+            .collect();
+        let next = match self.endpoint {
+            Endpoint::TruncatedWithoutToken | Endpoint::EmptyTruncatedWithoutToken => None,
+            Endpoint::RepeatedToken => Some(""),
+            _ => truncated.then(|| listed.last().map_or(after, |key| key.as_str())),
+        };
+        let next = next.map_or(String::new(), |key| {
+            format!("<NextContinuationToken>t{key}</NextContinuationToken>")
+        });
+        let body = format!(
+            "<?xml version=\"1.0\"?><ListBucketResult><IsTruncated>{truncated}</IsTruncated>{contents}{next}</ListBucketResult>"
+        );
+        Response {
+            status: 200,
+            etag: None,
+            body: body.into_bytes(),
+        }
+    }
 }
 
 fn etag(version: usize) -> String {
@@ -178,7 +231,12 @@ async fn read_request(socket: &mut TcpStream) -> Option<Request> {
     let mut request_line = lines.next().unwrap().split(' ');
     let method = request_line.next().unwrap().to_string();
     let target = request_line.next().unwrap();
-    let path = target.split('?').next().unwrap();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let query = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
     let key = path.strip_prefix("/b/").unwrap_or_default().to_string();
     let headers: BTreeMap<String, String> = lines
         .filter_map(|line| line.split_once(':'))
@@ -189,6 +247,7 @@ async fn read_request(socket: &mut TcpStream) -> Option<Request> {
     Some(Request {
         method,
         key,
+        query,
         headers,
         body,
     })
@@ -251,5 +310,60 @@ async fn overwriting_in_a_missing_bucket_is_an_error_not_a_conflict() {
     for expected in [Some("\"v1\""), None] {
         let err = s3.put_cas("k", b"v2".to_vec(), expected).await.unwrap_err();
         assert!(format!("{err:#}").contains("NoSuchBucket"), "{err:#}");
+    }
+}
+
+fn names(entries: &[(String, u64)]) -> Vec<&str> {
+    entries.iter().map(|(key, _)| key.as_str()).collect()
+}
+
+async fn five_keys(endpoint: Endpoint) -> (Arc<Fake>, Arc<dyn Backend>) {
+    let (fake, s3) = Fake::start(endpoint).await;
+    for key in ["a", "b", "c", "d", "e"] {
+        fake.store(key, b"v");
+    }
+    (fake, s3)
+}
+
+/// A listing is taken for everything there is: a backup built on a partial one
+/// is incomplete, and a sweep takes the keys it lacks for gone.
+#[tokio::test]
+async fn a_listing_that_cannot_be_continued_is_an_error() {
+    for endpoint in [
+        Endpoint::TruncatedWithoutToken,
+        Endpoint::EmptyTruncatedWithoutToken,
+        Endpoint::RepeatedToken,
+    ] {
+        let (_fake, s3) = five_keys(endpoint).await;
+        let listing = tokio::time::timeout(Duration::from_secs(10), s3.list_prefix("")).await;
+        let listing = listing.expect("still listing");
+        assert!(listing.is_err(), "{listing:?}");
+    }
+
+    let (_fake, s3) = five_keys(Endpoint::EmptyTruncatedWithoutToken).await;
+    let page = s3.list_page("", None, 10).await;
+    assert!(page.is_err(), "{page:?}");
+}
+
+/// The service may return fewer keys than asked for, down to none, and still
+/// have more.
+#[tokio::test]
+async fn short_and_empty_pages_do_not_end_a_listing() {
+    for endpoint in [Endpoint::Aws, Endpoint::EmptyFirstPage] {
+        let (_fake, s3) = five_keys(endpoint).await;
+        let all = s3.list_prefix("").await.unwrap();
+        assert_eq!(names(&all), ["a", "b", "c", "d", "e"]);
+
+        let mut paged = Vec::new();
+        let mut after = None;
+        loop {
+            let page = s3.list_page("", after.as_deref(), 10).await.unwrap();
+            paged.extend(page.entries);
+            after = page.next_after;
+            if after.is_none() {
+                break;
+            }
+        }
+        assert_eq!(names(&paged), ["a", "b", "c", "d", "e"]);
     }
 }

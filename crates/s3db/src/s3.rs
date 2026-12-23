@@ -31,6 +31,8 @@ use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, retry::RetryConfi
 use aws_sdk_s3::error::ProvideErrorMetadata;
 #[cfg(feature = "streaming")]
 use aws_sdk_s3::operation::get_object::GetObjectOutput;
+use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
+use aws_sdk_s3::operation::list_objects_v2::builders::ListObjectsV2FluentBuilder;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::result::SdkError;
@@ -119,6 +121,35 @@ impl S3Backend {
             Ok(object) => Ok(object),
             Err(err) if is_not_found(&err) => bail!("{key} doesn't exist in S3"),
             Err(err) => Err(err).with_context(|| format!("couldn't read {key} from S3")),
+        }
+    }
+
+    async fn send_listing(&self, prefix: &str, req: ListObjectsV2FluentBuilder) -> Result<ListObjectsV2Output> {
+        req.send().await.or_else(|err| {
+            let permanent = status_is_permanent(&err);
+            tag_if(
+                permanent,
+                Err(err).with_context(|| format!("listing {prefix} in {}", self.bucket)),
+            )
+        })
+    }
+
+    /// The token that continues a truncated listing, `sent` being the one that
+    /// asked for this page.
+    ///
+    /// # Errors
+    ///
+    /// When there is none, or it is `sent` again and would fetch the same page
+    /// forever. The caller must not return what it has so far: a listing is
+    /// taken for complete, and a key missing from it for one that is gone.
+    fn next_token(&self, prefix: &str, page: &ListObjectsV2Output, sent: Option<&str>) -> Result<String> {
+        match page.next_continuation_token() {
+            Some(token) if Some(token) != sent => Ok(token.to_string()),
+            _ => Err(crate::backend::permanent(anyhow::anyhow!(
+                "listing {prefix} in {}: S3 returned a truncated page with no way to continue it \
+                 (check the S3 endpoint/proxy)",
+                self.bucket
+            ))),
         }
     }
 
@@ -409,76 +440,57 @@ impl Backend for S3Backend {
     /// carries, so neither this process nor the wire moves more than one
     /// page.
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<crate::backend::ListPage> {
-        let mut req = self.client.list_objects_v2().bucket(&self.bucket).prefix(prefix);
-        if let Some(after) = after {
-            req = req.start_after(after);
-        }
-        // S3 caps `max-keys` at 1000 and silently clamps a larger value; ask
-        // for the clamped number rather than pretending a bigger page was
-        // honoured.
-        req = req.max_keys(limit.clamp(1, 1000) as i32);
-        let out = match req.send().await {
-            Ok(out) => out,
-            Err(err) => {
-                let permanent = status_is_permanent(&err);
-                return tag_if(
-                    permanent,
-                    Err(err).with_context(|| format!("listing {prefix} in {}", self.bucket)),
-                );
+        let mut continuation = None;
+        loop {
+            let req = self
+                .client
+                .list_objects_v2()
+                .bucket(&self.bucket)
+                .prefix(prefix)
+                .set_start_after(after.map(str::to_string))
+                .set_continuation_token(continuation.clone())
+                // S3 caps `max-keys` at 1000 and silently clamps a larger
+                // value; ask for the clamped number rather than pretending a
+                // bigger page was honoured.
+                .max_keys(limit.clamp(1, 1000) as i32);
+            let out = self.send_listing(prefix, req).await?;
+            let entries: Vec<(String, u64)> = listed_entries(&out).collect();
+            // `is_truncated` is S3's own answer to "is there more", which is
+            // more reliable than comparing the page's length against a
+            // `max_keys` the service may have clamped.
+            if !out.is_truncated().unwrap_or(false) {
+                return Ok(crate::backend::ListPage {
+                    entries,
+                    next_after: None,
+                });
             }
-        };
-        let entries: Vec<(String, u64)> = out
-            .contents()
-            .iter()
-            .filter_map(|o| {
-                let key = o.key()?.to_string();
-                let size = o.size().unwrap_or(0).max(0) as u64;
-                Some((key, size))
-            })
-            .collect();
-        // `is_truncated` is S3's own answer to "is there more", which is
-        // more reliable than comparing the page's length against a `max_keys`
-        // the service may have clamped.
-        let next_after = out
-            .is_truncated()
-            .unwrap_or(false)
-            .then(|| entries.last().map(|(key, _)| key.clone()))
-            .flatten();
-        Ok(crate::backend::ListPage { entries, next_after })
+            if let Some((last, _)) = entries.last() {
+                let next_after = Some(last.clone());
+                return Ok(crate::backend::ListPage { entries, next_after });
+            }
+            // With no key to resume after, returning this page would say the
+            // listing is exhausted.
+            continuation = Some(self.next_token(prefix, &out, continuation.as_deref())?);
+        }
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
         let mut objects = Vec::new();
-        let mut continuation: Option<String> = None;
+        let mut continuation = None;
         loop {
-            let mut req = self.client.list_objects_v2().bucket(&self.bucket).prefix(prefix);
-            if let Some(tok) = &continuation {
-                req = req.continuation_token(tok);
-            }
-            let out = match req.send().await {
-                Ok(out) => out,
-                Err(err) => {
-                    let permanent = status_is_permanent(&err);
-                    return tag_if(
-                        permanent,
-                        Err(err).with_context(|| format!("listing {prefix} in {}", self.bucket)),
-                    );
-                }
-            };
-            objects.extend(out.contents().iter().filter_map(|o| {
-                let key = o.key()?.to_string();
-                let size = o.size().unwrap_or(0).max(0) as u64;
-                Some((key, size))
-            }));
+            let req = self
+                .client
+                .list_objects_v2()
+                .bucket(&self.bucket)
+                .prefix(prefix)
+                .set_continuation_token(continuation.clone());
+            let out = self.send_listing(prefix, req).await?;
+            objects.extend(listed_entries(&out));
             if !out.is_truncated().unwrap_or(false) {
-                break;
+                return Ok(objects);
             }
-            continuation = out.next_continuation_token().map(str::to_string);
-            if continuation.is_none() {
-                break; // truncated response with no token: cut instead of looping
-            }
+            continuation = Some(self.next_token(prefix, &out, continuation.as_deref())?);
         }
-        Ok(objects)
     }
 
     #[cfg(feature = "streaming")]
@@ -588,6 +600,14 @@ async fn copy_body(
     // above can still be in flight when this returns, racing whatever reads
     // the file next (e.g. `Cipher::open_stream`).
     dest.flush().await.with_context(|| format!("writing {dest_name}"))
+}
+
+fn listed_entries(page: &ListObjectsV2Output) -> impl Iterator<Item = (String, u64)> {
+    page.contents().iter().filter_map(|object| {
+        let key = object.key()?.to_string();
+        let size = object.size().unwrap_or(0).max(0) as u64;
+        Some((key, size))
+    })
 }
 
 /// The key doesn't exist. A missing bucket answers 404 as well, but says

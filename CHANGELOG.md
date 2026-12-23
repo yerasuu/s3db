@@ -151,6 +151,9 @@ Changes since v0.6.3.
   empty one: every key absent and every `delete` confirmed.
 - `s3`/`r2`: `put_cas` over a key deleted since it was read is a
   `Cas::Conflict`, as in the `local` engines, not a permanent error.
+- `s3`/`r2`: a listing the endpoint cuts short without saying how to continue
+  is an error. `list_prefix` returned the part it had as if it were everything,
+  and `list_page` ended at an empty page that had more after it.
 - `local`: etags are never reissued after a delete.
 - `local` files engine: invalid keys are permanent errors, and listing a page
   stops at its end.
