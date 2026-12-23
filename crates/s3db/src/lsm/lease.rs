@@ -59,6 +59,10 @@ fn lease_key(root: &str) -> String {
 /// The stored lease. Deliberately in the table's own prefix rather than under
 /// `.conf/`: it belongs to this table the same way its `MANIFEST.json` does,
 /// and a table copied or backed up should carry it (or visibly not).
+///
+/// The default one, held by nobody and long expired, is what a released lease
+/// leaves behind where it can't be deleted. Versions that don't know that take
+/// it over like any expired lease.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseRecord {
     /// Whoever the caller says it is — a hostname, a pod name, a uuid. Only
@@ -229,18 +233,34 @@ an LSM table supports one writer; open it read-only to read it",
 
     /// Gives the lease up, so another writer doesn't have to wait out the TTL.
     /// Best-effort: a lease that outlives its holder is exactly what the TTL
-    /// is for.
+    /// is for, so a failure is only logged.
     pub async fn release(self, backend: &dyn Backend, cipher: &Cipher) {
+        if let Err(error) = self.try_release(backend, cipher).await {
+            tracing::warn!(
+                target: "s3db::lsm",
+                root = self.root,
+                cause = %crate::redact::cause(error.as_ref()),
+                "couldn't release a writer lease, the next writer has to wait until it expires"
+            );
+        }
+    }
+
+    async fn try_release(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         let key = lease_key(&self.root);
-        let Ok((current, Some(etag))) = get_json::<LeaseRecord>(backend, &key, cipher).await else {
-            return;
-        };
+        let (current, etag) = get_json::<LeaseRecord>(backend, &key, cipher).await?;
         // Never delete a lease that is no longer ours -- that would hand the
         // table to a third process while the current holder is mid-write. The
         // delete is conditional because it may stop being ours after this read.
-        if current.holder_id == self.holder_id {
-            let _ = backend.delete_cas(&key, &etag).await;
+        let Some(etag) = etag.filter(|_| current.holder_id == self.holder_id) else {
+            return Ok(());
+        };
+        if backend.delete_cas(&key, &etag).await.is_err() {
+            // A driver from before `delete_cas` existed has no conditional
+            // delete, but every one has a conditional write.
+            let released = seal(cipher, &key, &LeaseRecord::default())?;
+            backend.put_cas(&key, released, Some(&etag)).await?;
         }
+        Ok(())
     }
 
     /// Whether this holder still believes the lease is good, from the local
@@ -259,7 +279,7 @@ an LSM table supports one writer; open it read-only to read it",
     /// operator asking "who is writing this table?".
     pub async fn current(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<Option<LeaseRecord>> {
         let (record, etag) = get_json::<LeaseRecord>(backend, &lease_key(root), cipher).await?;
-        Ok(etag.is_some().then_some(record))
+        Ok(etag.filter(|_| record != LeaseRecord::default()).map(|_| record))
     }
 }
 

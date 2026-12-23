@@ -31,6 +31,8 @@ struct Overtaken {
     /// What becomes of the write after which the next read fails.
     next_write: Mutex<Option<Interrupted>>,
     fail_next_read: AtomicBool,
+    /// As in a driver from before `delete_cas` existed.
+    without_delete_cas: bool,
 }
 
 /// How a renewal can stop halfway without anybody else taking the lease.
@@ -59,6 +61,7 @@ impl Overtaken {
             after_next_read: AtomicBool::new(false),
             next_write: Mutex::new(None),
             fail_next_read: AtomicBool::new(false),
+            without_delete_cas: false,
         }
     }
 
@@ -124,6 +127,9 @@ impl Backend for Overtaken {
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        if self.without_delete_cas {
+            bail!("no conditional delete");
+        }
         self.inner.delete_cas(key, expected_etag).await
     }
 
@@ -237,4 +243,30 @@ async fn a_lease_taken_over_after_an_interrupted_renewal_is_lost() {
             assert_eq!(backend.holder().await.as_deref(), Some(taker), "{interrupted:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_backend_without_a_conditional_delete_releases_the_lease_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut backend = Overtaken::new(dir.path(), "second");
+    backend.without_delete_cas = true;
+    let lease = backend.acquire(TTL).await.unwrap();
+    lease.release(&backend, &cipher()).await;
+    assert_eq!(backend.holder().await, None);
+    WriterLease::acquire(&backend, &cipher(), "t", "other", TTL)
+        .await
+        .unwrap();
+    assert_eq!(backend.holder().await.as_deref(), Some("other"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut backend = Overtaken::new(dir.path(), "second");
+    backend.without_delete_cas = true;
+    let lease = backend.acquire(EXPIRED).await.unwrap();
+    backend.after_next_read.store(true, Ordering::SeqCst);
+    lease.release(&backend, &cipher()).await;
+    assert_eq!(
+        backend.holder().await.as_deref(),
+        Some("second"),
+        "released someone else's"
+    );
 }
