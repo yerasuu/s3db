@@ -406,6 +406,12 @@ fn refuse_alias(key: &str) -> Result<()> {
     Ok(())
 }
 
+/// The names a write that doesn't replace a known version may use.
+fn ensure_creatable(key: &str) -> Result<()> {
+    refuse_alias(key)?;
+    refuse_reserved(key)
+}
+
 async fn exists(path: &Path) -> Result<bool> {
     fs::try_exists(path)
         .await
@@ -586,6 +592,11 @@ impl Backend for FilesBackend {
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
         validate_key(key)?;
         self.check_directory().await?;
+        // Even if something is there: under an alias it is another key's object,
+        // which must not be taken for this one's.
+        if crate::backend::is_before_creating() {
+            ensure_creatable(key)?;
+        }
         let Some(lock_file) = self.lock_existing(key, false).await? else {
             return Ok((Vec::new(), None));
         };
@@ -638,8 +649,7 @@ impl Backend for FilesBackend {
         validate_key(key)?;
         self.check_directory().await?;
         if expected_etag.is_none() {
-            refuse_alias(key)?;
-            refuse_reserved(key)?;
+            ensure_creatable(key)?;
         } else if self.is_internal(key).await? {
             return Ok(Cas::Conflict);
         }
@@ -758,8 +768,7 @@ impl Backend for FilesBackend {
     async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
         validate_key(key)?;
         self.check_directory().await?;
-        refuse_alias(key)?;
-        refuse_reserved(key)?;
+        ensure_creatable(key)?;
         let lock_file = lock_key(&self.lock_path(key), true).await?;
         let rev_path = self.rev_path(key);
         let next = self.version_after(read_rev(&rev_path).await?).await?;

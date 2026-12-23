@@ -111,6 +111,9 @@
   `recover_stale_updates` return an error. Those already left are resolved: the
   other keys of the `run_update` are written, and the impossible one is dropped
   with a warning in the log.
+- `files` engine: a `run_update` that creates a key the engine reserves
+  (`x.s3dbrev`) or takes for another (`a//b`) writes nothing and returns an error.
+  It used to commit, write some of the other keys and only then fail.
 
 ## v0.7.0 - 2026-12-23
 

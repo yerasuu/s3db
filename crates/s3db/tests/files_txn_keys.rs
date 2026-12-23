@@ -5,7 +5,8 @@
 use base64::Engine;
 use s3db::txn::{self, TxnOp};
 use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, LocalBackend, LocalEngine, LocalParams, put_json, recover_stale_updates,
+    Backend, Cas, Cipher, CipherAlgorithm, LocalBackend, LocalEngine, LocalParams, NoopMetrics, ResilienceConfig,
+    UpdateOp, build_resilient_backend, get_json, put_json, recover_stale_updates, run_update,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -27,6 +28,10 @@ fn cipher() -> Cipher {
 async fn keys(backend: &dyn Backend) -> Vec<String> {
     let listed = backend.list_prefix("").await.unwrap();
     listed.into_iter().map(|(key, _)| key).collect()
+}
+
+async fn number(backend: &dyn Backend, key: &str) -> i64 {
+    get_json::<i64>(backend, key, &cipher()).await.unwrap().0
 }
 
 /// The sweeps only take records older than `MAX_AGE`, hence the wait.
@@ -53,6 +58,27 @@ async fn assert_run_is_undone(key: &str) {
     assert_eq!(sweep(&*backend).await, 1, "{key:?}");
     assert_eq!(sweep(&*backend).await, 0, "{key:?}");
     assert_eq!(keys(&*backend).await, [""; 0], "{key:?}");
+}
+
+/// A `run_update` creating `key` fails with nothing left, sweep or no sweep,
+/// both on the bare driver and through the decorators.
+async fn assert_update_writes_nothing(key: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let config = ResilienceConfig {
+        local_dir: spool.path().into(),
+        ..ResilienceConfig::default()
+    };
+    let stack = build_resilient_backend(backend.clone(), config, Arc::new(NoopMetrics));
+    for backend in [&backend, &stack.backend] {
+        let ops = vec![
+            UpdateOp::create("!first".into(), &1i64).unwrap(),
+            UpdateOp::create(key.into(), &2i64).unwrap(),
+        ];
+        assert!(run_update(&**backend, &cipher(), ops).await.is_err(), "{key:?}");
+        assert_eq!(keys(&**backend).await, [""; 0], "{key:?}");
+    }
 }
 
 /// What v0.7.0 leaves of a `run_update` creating `keys`, all of them locked.
@@ -85,6 +111,13 @@ async fn a_run_with_a_reserved_or_aliased_key_is_undone() {
     }
 }
 
+#[tokio::test]
+async fn an_update_creating_a_key_the_engine_refuses_writes_nothing() {
+    for key in ["../x", "data/x.s3dbrev", "x.s3dblock/y", ".s3db-etag-floor", "data//b"] {
+        assert_update_writes_nothing(key).await;
+    }
+}
+
 /// Its other keys are still owed their values.
 #[tokio::test]
 async fn a_committed_update_with_a_refused_key_is_finished_without_it() {
@@ -94,4 +127,16 @@ async fn a_committed_update_with_a_refused_key_is_finished_without_it() {
 
     assert_eq!(sweep_updates(&*backend).await, 1);
     assert_eq!(keys(&*backend).await, ["data/z"]);
+}
+
+/// Stored by a release that accepted the name: replacing it still works.
+#[tokio::test]
+async fn an_update_of_a_key_stored_under_a_reserved_name_is_applied() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("x.s3dblock"), b"old").unwrap();
+    std::fs::write(dir.path().join("x.s3dblock.s3dbrev"), "7").unwrap();
+    let backend = files(dir.path());
+    let ops = vec![UpdateOp::update("x.s3dblock".into(), &2i64, "7").unwrap()];
+    assert!(run_update(&*backend, &cipher(), ops).await.unwrap().applied);
+    assert_eq!(number(&*backend, "x.s3dblock").await, 2);
 }

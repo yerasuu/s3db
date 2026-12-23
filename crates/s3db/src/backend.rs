@@ -111,6 +111,7 @@ pub(crate) fn is_retried_above() -> bool {
 
 /// Runs `read`, the read of a key about to be created, so that the driver
 /// answers an absent one it would refuse to create with that [`refused`] error.
+/// It may do so for one that is there too, which can't be created either way.
 /// For a caller that can't turn back by the time it writes.
 ///
 /// Not a method of [`Backend`]: a decorator from outside this crate wouldn't
