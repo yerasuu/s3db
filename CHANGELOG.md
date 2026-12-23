@@ -33,7 +33,8 @@ Changes since v0.6.3.
   (`history_applied`, `history_in_progress`, `in_progress.pending`).
 - A `Backend` implemented outside this crate needs `delete_cas` for
   `Collection::delete`, `Blob::delete`, `ShardedIndex::complete_rebalance`,
-  `expire_due`, `clear_expiry` and transaction rollback. Releasing a `WriterLease` or a
+  `expire_due`, `clear_expiry`, transaction rollback and `restore_collection` over
+  an entry deleted since the backup. Releasing a `WriterLease` or a
   `run_update` lock works without it.
 - Transaction records left by v0.6.3: a stale `Preparing` one is rolled back
   by value, and only if one of its keys is missing; a stale `Aborting` one is
@@ -419,6 +420,9 @@ Changes since v0.6.3.
   restore of any other backup.
 - `restore_collection` no longer adds the backup's tombstone to an entry created
   again since, which left it live and deleted at once.
+- `restore_collection` removes the tombstone of an entry deleted after the backup
+  when it brings that entry back; it used to stay beside the live entry. The
+  deleted value is still among its archived versions.
 - Restoring a backup brings back the archived versions, so an entry deleted before
   the backup can be restored in a bucket that never had it. They are added to the
   history already there: one whose etag names another value becomes version

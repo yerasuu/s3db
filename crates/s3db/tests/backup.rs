@@ -10,6 +10,7 @@ use s3db::{
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 /// A backend that refuses every write once `writes_left` runs out.
 #[derive(Debug)]
@@ -225,6 +226,48 @@ async fn an_entry_created_again_after_the_backup_gets_no_tombstone() {
     let tombstones = USERS.list_tombstones(&live, &cipher()).await.unwrap();
     let names: Vec<_> = tombstones.into_iter().map(|(name, _)| name).collect();
     assert_eq!(names, ["gone"]);
+}
+
+/// Only the tombstone that contradicts the restore goes: one from before the
+/// backup was there next to the live entry already, and one that doesn't open
+/// can't be told from it, but doesn't stop the restore either.
+#[tokio::test]
+async fn a_restored_entry_loses_the_tombstone_of_a_later_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = local(dir.path());
+    put(&live, &USERS, "earlier", 1).await;
+    USERS.delete(&live, &cipher(), "earlier").await.unwrap();
+    for (name, value) in [("damaged", 1), ("earlier", 2), ("later", 3)] {
+        put(&live, &USERS, name, value).await;
+    }
+    // The times that tell them apart are in milliseconds.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    back_up(&live, &live, &USERS).await.unwrap();
+    put(&live, &USERS, "later", 4).await;
+    for name in ["damaged", "later"] {
+        USERS.delete(&live, &cipher(), name).await.unwrap();
+    }
+    let damaged = "users/.deleted/damaged.json";
+    let (_, etag) = live.get(damaged).await.unwrap();
+    live.put_cas(damaged, b"damaged".to_vec(), etag.as_deref())
+        .await
+        .unwrap();
+
+    restore_collection(&live, &cipher(), &live, &cipher(), &USERS, "daily")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        entries(&live, &USERS).await,
+        named(&[("damaged", 1), ("earlier", 2), ("later", 3)])
+    );
+    assert_eq!(
+        list_all_keys(&live, "users/.deleted/").await.unwrap(),
+        [damaged, "users/.deleted/earlier.json"]
+    );
+    let deleted = USERS.list_versions(&live, "later").await.unwrap().remove(0);
+    let deleted = USERS.get_version::<u32>(&live, &cipher(), "later", &deleted).await;
+    assert_eq!(deleted.unwrap(), Some(4));
 }
 
 /// `kept` overwritten twice and `gone` deleted, in a new bucket.

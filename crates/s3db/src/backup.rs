@@ -41,7 +41,7 @@ use crate::clock::now_ms;
 use crate::collection::{Archived, Collection, Tombstone};
 use crate::index::Segment;
 use crate::naming::{validate_path, validate_segment};
-use crate::payload::{delete_confirmed, get_json, list_all_keys, put_json};
+use crate::payload::{delete_confirmed, get_json, list_all_keys, open_json, put_json};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -375,17 +375,54 @@ struct RestoreCtx<'a> {
     /// The backup's own objects, seen as a collection.
     backup_view: &'a Collection,
     includes_history: bool,
+    /// When the backup was started.
+    started_at_ms: u64,
 }
 
 /// Restores one entity from the backup into `ctx.collection`, overwriting the
 /// destination key unconditionally *by intent*: a deliberate, caller-initiated
 /// overwrite, not a CAS-protected merge.
+///
+/// The tombstone of a delete made since the backup goes once the entry is back,
+/// in the order [`Collection::restore`] does it and for the same reason. It would
+/// call a live entry deleted, and undoing it would be refused. An older one was
+/// there when the backup was taken, next to the live entry, and stays.
 async fn restore_one_entity(ctx: &RestoreCtx<'_>, name: &str) -> Result<()> {
     let plain = read_object(ctx, &ctx.backup_view.key(name)?).await?;
     let dest_key = ctx.collection.key(name)?;
     let resealed = ctx.dest_cipher.seal(&dest_key, &plain, CompressionStrategy::None)?;
     let (_, current_etag) = ctx.dest_backend.get(&dest_key).await?;
-    write_over(ctx.dest_backend, &dest_key, &resealed, current_etag).await
+    // Read before the entry is written: only by this etag is it known not to be
+    // the tombstone of a delete made after that.
+    let tombstone_key = ctx.collection.tombstone_key(name)?;
+    let undone = later_tombstone(ctx, &tombstone_key).await?;
+    write_over(ctx.dest_backend, &dest_key, &resealed, current_etag).await?;
+    if let Some(etag) = undone {
+        // A `Conflict` is that later delete's.
+        ctx.dest_backend
+            .delete_cas(&tombstone_key, &etag)
+            .await
+            .with_context(|| format!("removing {tombstone_key}, whose entry was restored"))?;
+    }
+    Ok(())
+}
+
+/// The etag of the tombstone at `key` in the destination, if it is of a delete
+/// made since the backup was started.
+async fn later_tombstone(ctx: &RestoreCtx<'_>, key: &str) -> Result<Option<String>> {
+    let (sealed, etag) = ctx.dest_backend.get_uncached(key).await?;
+    if etag.is_none() {
+        return Ok(None);
+    }
+    match open_json::<Tombstone>(key, (sealed, etag), ctx.dest_cipher) {
+        Ok((tombstone, etag)) => Ok(etag.filter(|_| tombstone.deleted_at_ms >= ctx.started_at_ms)),
+        // Nothing says when that delete was. Failing would leave the restore
+        // unfinished for good, over an object it doesn't need.
+        Err(e) => {
+            tracing::warn!(target: "s3db::backup", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "couldn't read the tombstone of a restored entry, leaving it");
+            Ok(None)
+        }
+    }
 }
 
 /// The content of one of the backup's objects.
@@ -644,7 +681,8 @@ async fn restore_keys(
 /// doesn't get that tombstone. Archived versions are added to those already
 /// there; if one is under the same etag with another value, the backup's becomes
 /// `<etag>.2`, or the next free number. An entry deleted after the backup comes
-/// back, but the tombstone of that delete stays too.
+/// back and the tombstone of that delete goes; the value it deleted is still an
+/// archived version.
 pub async fn restore_collection(
     backup_backend: &dyn Backend,
     backup_cipher: &Cipher,
@@ -670,6 +708,7 @@ pub async fn restore_collection(
         backup_id,
         backup_view: &backup_view,
         includes_history: manifest.includes_history,
+        started_at_ms: manifest.started_at_ms,
     };
 
     let progress_key = restore_progress_key(collection);

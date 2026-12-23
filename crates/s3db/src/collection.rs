@@ -303,7 +303,7 @@ impl Collection {
     /// (not nested inside) `name`'s own [`Self::key`] and [`Self::history_prefix`],
     /// same reasoning as both: independent of whatever `suffix` this
     /// collection uses for its main entries.
-    fn tombstone_key(&self, name: &str) -> Result<String> {
+    pub(crate) fn tombstone_key(&self, name: &str) -> Result<String> {
         validate_path(name, "entity name")?;
         Ok(format!("{}/.deleted/{name}.json", self.prefix))
     }
