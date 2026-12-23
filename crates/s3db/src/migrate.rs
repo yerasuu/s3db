@@ -56,7 +56,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::Collection;
-use crate::payload::{get_json, put_json};
+use crate::payload::{get_json, put_json, seal_json};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -67,7 +67,7 @@ use std::sync::Arc;
 const MIGRATE_PAGE: usize = 200;
 
 /// CAS attempts per entry before it's recorded as conflicted.
-const MAX_ENTRY_ATTEMPTS: u32 = 3;
+const MAX_ENTRY_ATTEMPTS: usize = 3;
 
 /// How [`baseline`] marks the records that rewrote nothing.
 const BASELINE_NAME: &str = "baseline: ";
@@ -713,10 +713,7 @@ where
     let mut landed = true;
     // Only decoded with that etag: with another it is already a `New`.
     if etag == pending.old_etag {
-        let plain = cipher
-            .open(&entry_key, &sealed)
-            .with_context(|| format!("couldn't open {entry_key}"))?;
-        let old = rmp_serde::from_slice(&plain).with_context(|| format!("{entry_key} is invalid"))?;
+        let old = decode(cipher, &entry_key, &sealed)?;
         report.scanned += 1;
         match transform(old).with_context(|| format!("migrating {entry_key}"))? {
             Rewrite::Write(new) => {
@@ -793,6 +790,15 @@ enum EntryOutcome {
     Conflicted,
 }
 
+/// An entry read with [`Backend::get`], where [`get_json`] wouldn't let its
+/// bytes be compared first.
+fn decode<T: DeserializeOwned>(cipher: &Cipher, key: &str, sealed: &[u8]) -> Result<T> {
+    let plain = cipher
+        .open(key, sealed)
+        .with_context(|| format!("couldn't open {key}"))?;
+    rmp_serde::from_slice(&plain).with_context(|| format!("{key} is invalid"))
+}
+
 async fn rewrite_one<Old, New, F>(
     record: &mut Record<'_>,
     progress: &mut InProgress,
@@ -807,15 +813,28 @@ where
 {
     let (backend, cipher) = (record.backend, record.cipher);
     let entry_key = record.target.object_key(collection, name)?;
-    for _attempt in 0..MAX_ENTRY_ATTEMPTS {
-        let (old, etag) = get_json::<Old>(backend, &entry_key, cipher).await?;
+    // A conflict doesn't prove that somebody else wrote: when a write's reply is
+    // lost, its retry meets what it stored, and the layer that retried may not
+    // manage to tell. So what every attempt sent is recognized here, or its
+    // `New` would go through `transform` as an `Old`.
+    let mut sent = Vec::new();
+    loop {
+        let (stored, etag) = backend.get(&entry_key).await?;
         let Some(etag) = etag else {
             return Ok(EntryOutcome::Vanished);
         };
+        if sent.contains(&stored) {
+            return Ok(EntryOutcome::Rewritten);
+        }
+        if sent.len() == MAX_ENTRY_ATTEMPTS {
+            return Ok(EntryOutcome::Conflicted);
+        }
+        let old = decode(cipher, &entry_key, &stored)?;
         let new = match transform(old).with_context(|| format!("migrating {entry_key}"))? {
             Rewrite::Write(new) => new,
             Rewrite::Keep => return Ok(EntryOutcome::Unchanged),
         };
+        let sealed = seal_json(&entry_key, &new, cipher)?;
         // Again on every attempt: after a lost race the entry has another
         // etag, which a resume would take for this rewrite having landed.
         progress.pending = Some(PendingRewrite {
@@ -823,11 +842,11 @@ where
             old_etag: etag.clone(),
         });
         record.save_progress(progress).await?;
-        let written = put_json(backend, &entry_key, &new, Some(&etag), cipher).await?;
+        let written = backend.put_cas(&entry_key, sealed.clone(), Some(&etag)).await?;
         progress.pending = None;
         if written == Cas::Ok {
             return Ok(EntryOutcome::Rewritten);
         }
+        sent.push(sealed);
     }
-    Ok(EntryOutcome::Conflicted)
 }

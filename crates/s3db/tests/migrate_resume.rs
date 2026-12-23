@@ -36,10 +36,21 @@ enum Fault {
     /// The write lands but its reply is lost.
     FailLanded,
     Conflict,
+    /// The write lands, but what comes back is the conflict its own retry met.
+    ConflictLanded,
+    /// Reported as a conflict, and lands right before the next write to the key.
+    ConflictLate,
     /// A concurrent writer stores the same value first, under a new etag.
     Beaten,
     /// The write lands, then another runner's checkpoint replaces it.
     Overtaken,
+}
+
+#[derive(Debug)]
+struct LateWrite {
+    key: String,
+    body: Vec<u8>,
+    etag: Option<String>,
 }
 
 /// Breaks the next writes to one key, or one write counted over all of them.
@@ -48,6 +59,7 @@ struct Faulty {
     inner: Arc<dyn Backend>,
     by_key: Mutex<Option<(String, VecDeque<Fault>)>>,
     by_count: Mutex<Option<(usize, Fault)>>,
+    late: Mutex<Option<LateWrite>>,
 }
 
 impl Faulty {
@@ -91,6 +103,10 @@ impl Backend for Faulty {
         self.inner.get(key).await
     }
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        let late = self.late.lock().unwrap().take_if(|late| late.key == key);
+        if let Some(LateWrite { body, etag, .. }) = late {
+            assert_eq!(self.inner.put_cas(key, body, etag.as_deref()).await?, Cas::Ok);
+        }
         match self.next_fault(key) {
             Some(Fault::Fail) => bail!("injected failure writing {key}"),
             Some(Fault::FailLanded) => {
@@ -98,6 +114,18 @@ impl Backend for Faulty {
                 bail!("injected lost reply writing {key}")
             }
             Some(Fault::Conflict) => Ok(Cas::Conflict),
+            Some(Fault::ConflictLanded) => {
+                assert_eq!(self.inner.put_cas(key, body, expected_etag).await?, Cas::Ok);
+                Ok(Cas::Conflict)
+            }
+            Some(Fault::ConflictLate) => {
+                *self.late.lock().unwrap() = Some(LateWrite {
+                    key: key.to_string(),
+                    body,
+                    etag: expected_etag.map(str::to_string),
+                });
+                Ok(Cas::Conflict)
+            }
             Some(Fault::Beaten) => {
                 let (value, etag) = get_json::<Old>(self.inner.as_ref(), key, &cipher()).await?;
                 put_json(self.inner.as_ref(), key, &value, etag.as_deref(), &cipher()).await?;
@@ -152,6 +180,7 @@ async fn people(root: &Path) -> (Arc<Faulty>, Arc<dyn Backend>, Arc<Cipher>) {
         })),
         by_key: Mutex::new(None),
         by_count: Mutex::new(None),
+        late: Mutex::new(None),
     });
     let backend: Arc<dyn Backend> = faulty.clone();
     let cipher = Arc::new(cipher());
@@ -357,6 +386,25 @@ async fn a_history_pass_does_not_pass_an_old_cursor_off_as_a_new_one() {
     let err = rename_history(&backend, &cipher, 1).await.unwrap_err().to_string();
     assert!(err.contains("0.6.3"), "{err}");
     assert_eq!(raw_people(&backend).await, before);
+}
+
+/// On any attempt, the last one included, and even if it lands after the entry
+/// was read again.
+#[tokio::test]
+async fn a_conflict_with_this_runs_own_write_is_not_transformed_again() {
+    for faults in [
+        &[Fault::ConflictLanded][..],
+        &[Fault::Conflict, Fault::Conflict, Fault::ConflictLanded],
+        &[Fault::ConflictLate],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (faulty, backend, cipher) = people(dir.path()).await;
+        faulty.on_puts("people/b.json", faults);
+        let report = rename(&backend, &cipher).await.unwrap();
+        assert!(report.is_clean(), "{faults:?}: {report:?}");
+        assert_eq!((report.scanned, report.rewritten), (4, 4), "{faults:?}");
+        assert_all_migrated_once(&backend, &cipher).await;
+    }
 }
 
 #[tokio::test]

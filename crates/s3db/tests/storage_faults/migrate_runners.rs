@@ -4,9 +4,10 @@
 use crate::faulty::{Fault, Faulty, Op};
 use anyhow::Result;
 use s3db::migrate::{InProgress, migrate_entries, schema_state};
-use s3db::{Backend, Cipher, Collection, MigrationReport, Rewrite, SchemaState, put_json};
+use s3db::{Backend, Cipher, Collection, MigrationReport, RetryBackend, Rewrite, SchemaState, put_json};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Semaphore;
 
 const PEOPLE: Collection = Collection::new("people");
@@ -26,8 +27,7 @@ struct New {
     display: String,
 }
 
-async fn rename(backend: Arc<Faulty>, cipher: Arc<Cipher>) -> Result<MigrationReport> {
-    let backend: Arc<dyn Backend> = backend;
+async fn rename(backend: Arc<dyn Backend>, cipher: Arc<Cipher>) -> Result<MigrationReport> {
     migrate_entries::<Old, New, _>(&backend, &cipher, &PEOPLE, 1, "rename", |old| {
         Ok(Rewrite::Write(New { display: old.full_name }))
     })
@@ -97,6 +97,29 @@ async fn a_run_that_takes_over_never_transforms_what_the_other_wrote() {
         }
         let state = schema_state(one.as_ref(), &cipher, &PEOPLE).await.unwrap();
         assert_eq!((state.version, state.applied[0].entries_rewritten), (1, 2));
+    }
+}
+
+/// The rewrite of `a` lands and its reply is lost. The retry conflicts with it,
+/// and the reads that would tell whose write is there fail too.
+#[tokio::test]
+async fn a_rewrite_the_retrying_layer_takes_for_someone_elses_is_not_repeated() {
+    let dir = tempfile::tempdir().unwrap();
+    let (faulty, cipher) = people(dir.path()).await;
+    faulty.next(Op::Put, A, Fault::LandThenFail);
+    faulty.next(Op::Get, A, Fault::After(Box::pin(async {})));
+    for _ in 0..2 {
+        faulty.next(Op::Get, A, Fault::Fail);
+    }
+    let retrying: Arc<dyn Backend> = Arc::new(RetryBackend::new(faulty.clone(), 1, Duration::from_millis(1)));
+
+    let report = rename(retrying, cipher.clone()).await.unwrap();
+
+    assert!(!faulty.has_faults());
+    assert_eq!((report.is_clean(), report.rewritten), (true, 2));
+    for name in ["a", "b"] {
+        let (value, _) = PEOPLE.get::<New>(faulty.as_ref(), &cipher, name).await.unwrap();
+        assert_eq!(value.unwrap().display, name.to_uppercase());
     }
 }
 

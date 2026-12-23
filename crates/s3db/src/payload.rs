@@ -54,6 +54,13 @@ pub async fn put_json<T: Serialize>(
     expected_etag: Option<&str>,
     cipher: &Cipher,
 ) -> Result<Cas> {
+    let sealed = seal_json(key, value, cipher)?;
+    backend.put_cas(key, sealed, expected_etag).await
+}
+
+/// What [`put_json`] stores, for a caller that has to recognize its own write
+/// afterwards: sealing the same value again gives other bytes.
+pub(crate) fn seal_json<T: Serialize>(key: &str, value: &T, cipher: &Cipher) -> Result<Vec<u8>> {
     let plain = rmp_serde::to_vec_named(value).with_context(|| format!("serializing {key}"))?;
     if plain.len() > MAX_OBJECT_BYTES {
         bail!(
@@ -65,8 +72,7 @@ pub async fn put_json<T: Serialize>(
     // objects -- see `MAX_OBJECT_BYTES` above): the size check `Auto` would
     // otherwise run on every write essentially never trips at this scale, so
     // the branch is skipped entirely rather than evaluated per write.
-    let sealed = cipher.seal(key, &plain, CompressionStrategy::None)?;
-    backend.put_cas(key, sealed, expected_etag).await
+    cipher.seal(key, &plain, CompressionStrategy::None)
 }
 
 /// Same as [`get_json`] but WITHOUT encryption, and still plain JSON (not
