@@ -1259,6 +1259,13 @@ impl Collection {
     /// Deriving the new value from its `&mut T` argument alone is always
     /// safe; anything else is the caller's own hazard.
     ///
+    /// **One call can apply its change twice.** If a write lands but its reply is
+    /// lost, and another writer replaces the value before the retry looks, the
+    /// retry can only report [`Cas::Conflict`]. `mutate` then runs again on a
+    /// value that may already include the change: a counter goes up by two.
+    /// Where that matters, keep in the value something that tells a change
+    /// already made (an operation id, say) and answer [`Update::Keep`].
+    ///
     /// Returns the value as it now stands: the one written, or the stored
     /// one *as read* if `mutate` answered [`Update::Keep`] -- so a mutator
     /// that modified its buffer and then decided against writing it cannot
