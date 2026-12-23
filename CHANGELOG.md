@@ -309,6 +309,8 @@ Changes since v0.6.3.
 - `ShardedIndex::resolve` could return such a claim for up to 5 seconds after a
   rebalance began. It now reads the shard layout on a hit too, not only on a
   miss: one more request per lookup, which a cache in the stack can answer.
+- A `ShardedIndex` claim overtaken by two rebalances was refused but stayed
+  stored, keeping the value taken with no owner.
 - `ShardedIndex` claims, releases and rebalances no longer decide on cached
   reads. Behind a `CachedBackend`, a claim could be acknowledged on a layout
   another process had already abandoned, giving one value two owners.

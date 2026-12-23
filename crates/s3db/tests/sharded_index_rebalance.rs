@@ -522,3 +522,39 @@ async fn a_cached_backend_does_not_acknowledge_a_second_claim() {
         assert!(!claim(&cached, name, "second").await, "{name} was claimed twice");
     }
 }
+
+/// One rebalance begins between the claim's write and its check, and three more
+/// are over before the claimant gets to withdraw it.
+#[tokio::test]
+async fn a_claim_overtaken_by_several_rebalances_is_held_by_its_claimant_or_by_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = local(dir.path());
+    let backend = Hooked::new(inner.clone());
+    for name in moving_names(8).await {
+        let old_key = format!("/0/{name}.json");
+        let stale = index();
+        stale.resolve::<String>(&backend, &cipher(), "nobody").await.unwrap();
+        let other = inner.clone();
+        backend.once(At::AfterPut, &old_key, async move {
+            index().begin_rebalance(other.as_ref(), &cipher()).await
+        });
+        let other = inner.clone();
+        backend.once(At::BeforeDelete, &old_key, async move {
+            index().complete_rebalance(other.as_ref(), &cipher()).await?;
+            for _ in 0..3 {
+                rebalance(other.as_ref()).await?;
+            }
+            Ok(())
+        });
+        let told = stale
+            .claim_once(&backend, &cipher(), &name, &owner("first"))
+            .await
+            .unwrap();
+        backend.assert_hook_ran();
+        assert!(told, "{name}: nobody else wants it");
+        assert_eq!(resolve(&backend, &name).await, Some(owner("first")), "{name}");
+        // The next name starts from the unsharded layout again.
+        index().release(&backend, &cipher(), &name).await.unwrap();
+        inner.delete("ns/name/.shard-epoch.json").await.unwrap();
+    }
+}

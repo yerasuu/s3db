@@ -226,18 +226,32 @@ impl ShardedIndex {
             );
         }
         let mut epoch = self.current_epoch(backend, cipher, Read::Uncached).await?;
+        // Whether a rebalance took a write of this call before it could be
+        // withdrawn. It either moved it, and the entry in the current layout is
+        // this one, or dropped it for losing to another. Only the value can
+        // tell which, so two claimants storing the same one could both be told
+        // `true`: a value should name its owner.
+        let mut taken = false;
         for _ in 0..MAX_EPOCH_CHANGES {
-            if let Some(old_key) = self.old_key_for(raw, epoch)?
-                && backend.get_uncached(&old_key).await?.1.is_some()
-            {
-                return Ok(false);
-            }
             let key = self.key_for(raw, epoch.prefix_bits)?;
+            if let Some(old_key) = self.old_key_for(raw, epoch)?
+                && let Some(held) = read_entry(backend, cipher, &old_key).await?
+            {
+                if !(taken && held == plain) {
+                    return Ok(false);
+                }
+                // This call's own write, which one more rebalance has to move.
+                // It doesn't count before it has: somebody who looked at the old
+                // key before it got there may have claimed the new one.
+                move_entry(backend, cipher, &old_key, &key).await?;
+            }
             // Sealed here rather than through `put_json`: the ciphertext, with
             // its random nonce, is the only thing that tells this write apart
             // from another claimant's identical value.
             let sealed = cipher.seal(&key, &plain, CompressionStrategy::None)?;
             let written = backend.put_cas(&key, sealed.clone(), None).await?;
+            // Before the epoch, which then confirms that nothing had moved yet.
+            let held = written == Cas::Ok || taken && read_entry(backend, cipher, &key).await?.as_ref() == Some(&plain);
             let now = match self.fetch_epoch(backend, cipher, Read::Uncached).await {
                 Ok(now) => now,
                 Err(err) => {
@@ -250,21 +264,11 @@ impl ShardedIndex {
                 }
             };
             if self.key_for(raw, now.prefix_bits)? == key {
-                return Ok(written == Cas::Ok);
+                return Ok(held);
             }
             // The write went to a layout a rebalance has since started
-            // emptying, where it excludes nobody. If it can't be withdrawn,
-            // the rebalance took it first: either it moved it, and the entry
-            // now there is this one, or it dropped it for losing to another.
-            // Only the value can tell which, so two claimants storing the
-            // same one could both be told `true` here: a value should name
-            // its owner.
-            if written == Cas::Ok
-                && !withdraw(backend, &key, &sealed).await?
-                && let Some(current) = self.stored(backend, cipher, raw, now).await?
-            {
-                return Ok(current == plain);
-            }
+            // emptying, where it excludes nobody.
+            taken |= written == Cas::Ok && !withdraw(backend, &key, &sealed).await?;
             epoch = now;
         }
         Err(self.epoch_kept_changing())
@@ -556,6 +560,12 @@ struct Entry {
 /// stay releasable.
 fn comparable(cipher: &Cipher, key: &str, sealed: Vec<u8>) -> Vec<u8> {
     cipher.open(key, &sealed).unwrap_or(sealed)
+}
+
+/// The [`comparable`] plaintext stored at `key`, `None` if there is nothing.
+async fn read_entry(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Option<Vec<u8>>> {
+    let (sealed, etag) = backend.get_uncached(key).await?;
+    Ok(etag.map(|_| comparable(cipher, key, sealed)))
 }
 
 /// Deletes `key` for as long as it holds `releasing`. Each delete is bound to
