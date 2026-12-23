@@ -1,7 +1,7 @@
 //! The S3 driver against a loopback HTTP stub: what it does when a response
 //! is lost, never comes, or comes slowly. Nothing here leaves the machine.
 
-use s3db::{Backend, BackendConfig, Cas, RetryBackend, S3Params, build_backend};
+use s3db::{Backend, BackendConfig, Cas, DeleteOutcome, RetryBackend, S3Params, build_backend};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -207,25 +207,73 @@ async fn a_landed_delete_whose_reply_was_lost_is_ok_through_the_retry_layer() {
     assert_eq!(*stub.object.lock().unwrap(), None);
 }
 
+/// Runs the named call. A delete reports its failure in the outcome.
+async fn call(s3: &dyn Backend, name: &str) -> anyhow::Result<()> {
+    let confirmed = |outcome: DeleteOutcome| match outcome.confirmed {
+        1 => Ok(()),
+        _ => Err(anyhow::anyhow!("unconfirmed")),
+    };
+    match name {
+        "get" => s3.get("k").await.map(drop),
+        "get_range" => s3.get_range("k", 0, 1).await.map(drop),
+        "put_cas" => s3.put_cas("k", b"v2".to_vec(), Some(ETAG)).await.map(drop),
+        "delete" => confirmed(s3.delete("k").await?),
+        "delete_many" => confirmed(s3.delete_many(&["k".to_string()]).await?),
+        "delete_cas" => s3.delete_cas("k", ETAG).await.map(drop),
+        "list_prefix" => s3.list_prefix("").await.map(drop),
+        "list_page" => s3.list_page("", None, 1).await.map(drop),
+        #[cfg(feature = "streaming")]
+        "put_stream" => {
+            let source = tempfile::NamedTempFile::new()?;
+            std::fs::write(source.path(), b"v2")?;
+            s3.put_stream("k", source.path()).await
+        }
+        #[cfg(feature = "streaming")]
+        "get_stream_to" => s3.get_stream_to("k", &mut Vec::new()).await,
+        other => panic!("unexpected {other}"),
+    }
+}
+
 /// Time is paused once the request has reached the stub, so the driver's own
 /// timers are the only thing left to run and minutes pass at once.
 #[tokio::test]
 async fn a_server_that_never_answers_is_given_up_on() {
-    for write in [false, true] {
+    let calls = [
+        "get",
+        "get_range",
+        "put_cas",
+        "delete",
+        "delete_many",
+        "delete_cas",
+        "list_prefix",
+        "list_page",
+        #[cfg(feature = "streaming")]
+        "put_stream",
+        #[cfg(feature = "streaming")]
+        "get_stream_to",
+    ];
+    for name in calls {
         let (stub, s3) = Stub::start(Behaviour::NeverReply, Some(b"v")).await;
-        let call = tokio::spawn(async move {
-            match write {
-                true => s3.put_cas("k", b"v2".to_vec(), Some(ETAG)).await.map(drop),
-                false => s3.get("k").await.map(drop),
-            }
-        });
+        let call = tokio::spawn(async move { call(&*s3, name).await });
         stub.arrived.acquire().await.unwrap().forget();
         tokio::time::pause();
         let outcome = tokio::time::timeout(Duration::from_secs(3600), call).await;
         tokio::time::resume();
-        let result = outcome.expect("still waiting after an hour").unwrap();
-        assert!(result.is_err(), "write={write}: {result:?}");
+        let result = outcome
+            .unwrap_or_else(|_| panic!("{name}: still waiting after an hour"))
+            .unwrap();
+        assert!(result.is_err(), "{name}: {result:?}");
     }
+}
+
+/// In real time, a few seconds: the SDK measures the throughput of a body
+/// with the system's clock, which tokio can't skip.
+#[tokio::test]
+async fn a_download_that_stops_halfway_is_given_up_on() {
+    let (_stub, s3) = Stub::start(Behaviour::PauseInResponseBody, Some(&[7; 1000])).await;
+    let outcome = tokio::time::timeout(Duration::from_secs(120), s3.get("k")).await;
+    let result = outcome.expect("still waiting for the rest of the body");
+    assert!(result.is_err(), "{result:?}");
 }
 
 /// The timeouts bound the wait for an answer, not the transfer: a download

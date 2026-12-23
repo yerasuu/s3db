@@ -90,6 +90,8 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 /// one slow link. The price is that a hung upload of a large in-memory body
 /// takes as long to give up on: the SDK's stalled-stream protection doesn't
 /// notice it, because such a body is handed to the connection in one piece.
+/// Nor does it watch over the wait that follows a body sent whole, a streamed
+/// file's included.
 const MIN_UPLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
 /// `DeleteObjects` caps out at 1000 keys per request — chunking here used to
 /// fall out for free from deleting one `ListObjectsV2` page at a time (a
