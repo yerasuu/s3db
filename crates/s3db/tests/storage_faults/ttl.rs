@@ -1,5 +1,5 @@
 use crate::faulty::{Fault, Faulty, Op};
-use s3db::ttl::{expire_due, expiry_of, set_expiry};
+use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry};
 use s3db::{Backend, Cas, Cipher, Collection, ExpiryAt, ExpiryConfig, ExpiryReport, get_json, list_all_keys, put_json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -263,4 +263,37 @@ async fn a_claim_in_the_old_format_is_finished() {
         .unwrap();
 
     assert_expires_now(&backend, &cipher, &HARD).await;
+}
+
+#[tokio::test]
+async fn an_expiry_is_not_cancelled_once_a_sweep_is_deleting_the_entry() {
+    for config in [HARD, SOFT] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = due_entry(dir.path()).await;
+        let (other, other_cipher) = (backend.sibling(), Arc::clone(&cipher));
+        let cancels = async move {
+            let cancelled = clear_expiry(other.as_ref(), &other_cipher, &SESSIONS, "a").await;
+            assert!(cancelled.unwrap_err().to_string().contains("purging"));
+        };
+        backend.next(Op::DeleteCas, ENTRY, Fault::After(Box::pin(cancels)));
+
+        assert_expires_now(&backend, &cipher, &config).await;
+        assert!(!backend.has_faults());
+        clear_expiry(backend.as_ref(), &cipher, &SESSIONS, "a").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_half_done_expiry_can_be_cancelled_for_the_entry_created_after_it() {
+    for (op, key, fault) in deleted_but_unfinished() {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = due_entry(dir.path()).await;
+        backend.next(op, key, fault);
+        assert!(sweep(&backend, &cipher, &HARD).await.is_err());
+        put(&backend, &cipher, "a", 2).await;
+
+        clear_expiry(backend.as_ref(), &cipher, &SESSIONS, "a").await.unwrap();
+        assert_eq!(sweep(&backend, &cipher, &HARD).await.unwrap().expired, 0);
+        assert_eq!(value(&backend, &cipher, "a").await, Some(2));
+    }
 }

@@ -44,7 +44,7 @@ use crate::cipher::Cipher;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, SoftPurge, UPDATE_BASE_BACKOFF};
 use crate::naming::validate_path;
 use crate::ordinal;
-use crate::payload::{delete_confirmed, delete_object, get_json, get_json_uncached, put_json};
+use crate::payload::{delete_object, get_json, get_json_uncached, put_json};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -231,6 +231,23 @@ pub async fn set_expiry(
     anyhow::bail!("{name}: lost the race to set its expiry to {expires_at_ms}ms too many times, try again")
 }
 
+/// Whether a sweep has claimed the entry `marker` belongs to.
+///
+/// "Never expires" asked for as `u64::MAX` stores the same value as a claim of
+/// v0.6.3, but only a real deadline has a due marker of its own.
+async fn is_claimed(
+    backend: &dyn Backend,
+    collection: &Collection,
+    name: &str,
+    marker: &ReverseMarker,
+) -> Result<bool> {
+    if marker.claim.is_some() || marker.expires_at_ms != CLAIMED_FOR_PURGE_MS {
+        return Ok(marker.claim.is_some());
+    }
+    let never = due_key(collection, name, CLAIMED_FOR_PURGE_MS)?;
+    Ok(backend.get_uncached(&never).await?.1.is_none())
+}
+
 /// Whether the entry a claim covers is no longer stored, so that all the claim
 /// still has to do is go away.
 async fn is_over(backend: &dyn Backend, entry_key: &str, claim: Option<&Claim>) -> Result<bool> {
@@ -268,17 +285,32 @@ pub async fn expiry_of(
 ///
 /// # Errors
 ///
-/// `name` may still expire; call this again.
+/// `name` may still expire; call this again. It also fails once a sweep has
+/// begun deleting the entry, which is then past saving.
 pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &Collection, name: &str) -> Result<()> {
     let reverse_key = expiry_at_key(collection, name)?;
-    let (current, etag) = get_json_uncached::<ExpiryAt>(backend, &reverse_key, cipher).await?;
-    if etag.is_none() {
-        return Ok(());
+    let entry_key = collection.key(name)?;
+    for _ in 0..MAX_UPDATE_ATTEMPTS {
+        let (current, etag) = get_json_uncached::<ReverseMarker>(backend, &reverse_key, cipher).await?;
+        let Some(etag) = etag else { return Ok(()) };
+        // The sweep would go on and delete the entry after an `Ok` from here,
+        // unless what it is deleting is gone already.
+        if is_claimed(backend, collection, name, &current).await?
+            && !is_over(backend, &entry_key, current.claim.as_ref()).await?
+        {
+            anyhow::bail!("{name}: an expiry sweep is currently purging this entry, too late to cancel it");
+        }
+        // Conditional, so that a sweep claiming the entry since that read is
+        // noticed. Only this marker decides: without it, a due marker left
+        // behind is stale and the sweep drops it.
+        if backend.delete_cas(&reverse_key, &etag).await? == Cas::Ok {
+            if current.claim.is_none() {
+                delete_object(backend, &due_key(collection, name, current.expires_at_ms)?).await;
+            }
+            return Ok(());
+        }
     }
-    // Only the reverse marker decides: without it, a due marker left behind is
-    // stale and the sweep drops it.
-    delete_object(backend, &due_key(collection, name, current.expires_at_ms)?).await;
-    delete_confirmed(backend, &reverse_key).await
+    anyhow::bail!("{name}: its expiry kept changing while it was being cancelled, try again")
 }
 
 /// Removes every entry whose deadline has passed, and clears their markers.
@@ -367,16 +399,7 @@ async fn expire_one(
         delete_object(backend, due_marker).await;
         return Ok(DueMarker::Stale);
     };
-    // "Never expires" asked for as `u64::MAX` stores the same value as a claim
-    // of v0.6.3, but only a real deadline has a due marker of its own.
-    let claimed = current.claim.is_some()
-        || current.expires_at_ms == CLAIMED_FOR_PURGE_MS
-            && deadline != CLAIMED_FOR_PURGE_MS
-            && backend
-                .get_uncached(&due_key(collection, name, CLAIMED_FOR_PURGE_MS)?)
-                .await?
-                .1
-                .is_none();
+    let claimed = is_claimed(backend, collection, name, &current).await?;
     if !claimed && current.expires_at_ms != deadline {
         // Re-scheduled: this due marker is stale, and nothing else here has
         // been touched, so there's nothing to race.

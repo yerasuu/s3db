@@ -68,7 +68,7 @@ async fn an_expiry_that_is_still_there_was_not_cancelled() {
     let (backend, cipher) = Faulty::new(dir.path());
     let backend = backend.as_ref();
     set_expiry(backend, &cipher, &USERS, "a", 1_000).await.unwrap();
-    backend.next(Op::Delete, "users/.expiry-at/a.json", Fault::Fail);
+    backend.next(Op::DeleteCas, "users/.expiry-at/a.json", Fault::Fail);
 
     assert!(clear_expiry(backend, &cipher, &USERS, "a").await.is_err());
     clear_expiry(backend, &cipher, &USERS, "a").await.unwrap();

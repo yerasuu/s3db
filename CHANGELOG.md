@@ -33,7 +33,7 @@ Changes since v0.6.3.
   (`history_applied`, `history_in_progress`, `in_progress.pending`).
 - A `Backend` implemented outside this crate needs `delete_cas` for
   `Collection::delete`, `Blob::delete`, `ShardedIndex::complete_rebalance`,
-  `expire_due` and transaction rollback. Releasing a `WriterLease` or a
+  `expire_due`, `clear_expiry` and transaction rollback. Releasing a `WriterLease` or a
   `run_update` lock works without it.
 - Transaction records left by v0.6.3: a stale `Preparing` one is rolled back
   by value, and only if one of its keys is missing; a stale `Aborting` one is
@@ -305,6 +305,8 @@ Changes since v0.6.3.
 - TTL: reusing a name whose expiry was left half done no longer deletes the new
   entry, and `set_expiry` works on it at once. An entry rewritten after a sweep
   that died before deleting it is also kept, and needs a new deadline.
+- TTL: `clear_expiry` fails while a sweep is deleting the entry. It used to
+  return `Ok`, and the entry was deleted all the same.
 - `ShardedIndex` claims stay unique across a rebalance.
 - `ShardedIndex::release` no longer deletes a claim somebody else made after the
   one it was asked to release was already gone.
