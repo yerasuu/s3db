@@ -103,8 +103,11 @@ pub struct InProgress {
     pub last_name: Option<String>,
     /// Doesn't count [`Self::pending`].
     pub entries_rewritten: u64,
-    /// `None` between rewrites, and in a record stored before this field
-    /// existed.
+    /// `None` between rewrites.
+    ///
+    /// Always stored, `None` included: a record without it comes from a version
+    /// that moved the cursor once per page, and is refused for that reason (see
+    /// [`migrate_entries`]).
     #[serde(default)]
     pub pending: Option<PendingRewrite>,
 }
@@ -178,6 +181,61 @@ pub async fn schema_state(backend: &dyn Backend, cipher: &Cipher, collection: &C
     Ok(get_json::<SchemaState>(backend, &state_key(collection), cipher)
         .await?
         .0)
+}
+
+/// The bookkeeping object, checked for a cursor this version can't resume.
+struct Stored {
+    state: SchemaState,
+    etag: Option<String>,
+    /// [`SchemaState::in_progress`] was stored without [`InProgress::pending`].
+    page_cursor: bool,
+}
+
+impl Stored {
+    async fn read(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Self> {
+        let (stored, etag) = get_json::<serde_json::Value>(backend, key, cipher).await?;
+        if etag.is_none() {
+            return Ok(Stored {
+                state: SchemaState::default(),
+                etag,
+                page_cursor: false,
+            });
+        }
+        let page_cursor = stored
+            .get("in_progress")
+            .is_some_and(|cursor| cursor.is_object() && cursor.get("pending").is_none());
+        let state = serde_json::from_value(stored).with_context(|| format!("{key} is invalid"))?;
+        Ok(Stored {
+            state,
+            etag,
+            page_cursor,
+        })
+    }
+
+    /// Refuses a cursor that was moved once per page, unless no entry is left
+    /// after it: those may be rewritten already, and nothing says which.
+    ///
+    /// Both passes ask, whichever cursor they own, because saving the record
+    /// stores this one again in the current format.
+    async fn ensure_resumable(&self, backend: &dyn Backend, collection: &Collection) -> Result<()> {
+        let Some(progress) = self.state.in_progress.as_ref().filter(|_| self.page_cursor) else {
+            return Ok(());
+        };
+        let after = progress.last_name.as_deref();
+        let (left, _) = collection.list_names_page(backend, after, 1).await?;
+        let Some(next) = left.first() else {
+            return Ok(());
+        };
+        bail!(
+            "{}: the unfinished migration for version {} ({}) was started by s3db 0.6.3 or older, which doesn't record \
+             each rewrite: entries from {next:?} on may be migrated already, and resuming would transform them again. \
+             Nothing was changed. Finish it with the version that started it, after checking those entries, because \
+             that version transforms them again too",
+            state_key(collection),
+            progress.version,
+            progress.name,
+        )
+    }
 }
 
 /// Refuses if `collection`'s persisted migration version is higher than
@@ -277,6 +335,14 @@ pub async fn baseline(
 /// once per entry per attempt, so — like [`Collection::update`]'s mutator —
 /// it must be a function of its argument rather than something that
 /// accumulates into captured state.
+///
+/// # Errors
+///
+/// Refuses, with nothing rewritten, if a migration for another version is
+/// unfinished, or if one started by s3db 0.6.3 or older still has entries left.
+/// Those versions recorded progress once per 200 entries, so some of what is
+/// left may be rewritten already; and one that died within its first 200 left
+/// no record at all, which can't be told from a migration that never ran.
 pub async fn migrate_entries<Old, New, F>(
     backend: &Arc<dyn Backend>,
     cipher: &Arc<Cipher>,
@@ -294,10 +360,16 @@ where
         bail!("migrate_entries: version 0 is the never-migrated baseline, migrations start at 1");
     }
     let key = state_key(collection);
-    let (mut state, state_etag) = get_json::<SchemaState>(backend.as_ref(), &key, cipher).await?;
-    if state.version >= version {
+    let stored = Stored::read(backend.as_ref(), cipher, &key).await?;
+    if stored.state.version >= version {
         return Ok(MigrationReport::default());
     }
+    stored.ensure_resumable(backend.as_ref(), collection).await?;
+    let Stored {
+        mut state,
+        etag: state_etag,
+        ..
+    } = stored;
 
     // A cursor left by an interrupted run of *this* version is a resume
     // point; one left by a different version belongs to a migration that
@@ -360,7 +432,8 @@ where
 /// # Errors
 ///
 /// Refuses, with nothing rewritten, if the entries haven't reached `version`
-/// yet, if a history pass for another version is unfinished, or if one for a
+/// yet, if they are halfway through a migration `migrate_entries` refuses to
+/// resume, if a history pass for another version is unfinished, or if one for a
 /// later version already ran, since the archives are past `Old` by then.
 pub async fn migrate_history<Old, New, F>(
     backend: &Arc<dyn Backend>,
@@ -379,10 +452,17 @@ where
         bail!("migrate_history: version 0 is the never-migrated baseline, migrations start at 1");
     }
     let key = state_key(collection);
-    let (mut state, state_etag) = get_json::<SchemaState>(backend.as_ref(), &key, cipher).await?;
-    if state.history_applied.iter().any(|done| done.version == version) {
+    let stored = Stored::read(backend.as_ref(), cipher, &key).await?;
+    let applied = &stored.state.history_applied;
+    if applied.iter().any(|done| done.version == version) {
         return Ok(MigrationReport::default());
     }
+    stored.ensure_resumable(backend.as_ref(), collection).await?;
+    let Stored {
+        mut state,
+        etag: state_etag,
+        ..
+    } = stored;
     if let Some(later) = state.history_applied.iter().find(|done| done.version > version) {
         bail!(
             "migrate_history: {key} already had its history rewritten for version {} ({}), which is past version \

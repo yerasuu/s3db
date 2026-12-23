@@ -246,9 +246,9 @@ async fn an_entry_a_writer_changed_before_the_run_died_is_still_rewritten() {
     assert_all_migrated_once(&backend, &cipher).await;
 }
 
-/// The bookkeeping as versions without a `pending` field stored it.
-#[tokio::test]
-async fn a_cursor_stored_without_a_pending_rewrite_still_resumes() {
+/// The bookkeeping as 0.6.3 left it: a cursor moved once per page, with no
+/// `pending` field.
+async fn store_page_cursor(backend: &dyn Backend, cipher: &Cipher, version: u32, last_name: &str) {
     #[derive(Serialize)]
     struct StoredProgress {
         version: u32,
@@ -264,34 +264,82 @@ async fn a_cursor_stored_without_a_pending_rewrite_still_resumes() {
         in_progress: Option<StoredProgress>,
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    let (_faulty, backend, cipher) = people(dir.path()).await;
-    let (_, etag) = PEOPLE.get::<Old>(backend.as_ref(), &cipher, "a").await.unwrap();
-    let migrated = New {
-        display: "A".to_string(),
-    };
-    PEOPLE
-        .put(backend.as_ref(), &cipher, "a", &migrated, etag.as_deref())
-        .await
-        .unwrap();
     let stored = StoredState {
-        version: 0,
+        version: version - 1,
         applied: Vec::new(),
         in_progress: Some(StoredProgress {
-            version: 1,
+            version,
             name: "rename".to_string(),
             started_at_ms: 1,
-            last_name: Some("a".to_string()),
-            entries_rewritten: 1,
+            last_name: Some(last_name.to_string()),
+            entries_rewritten: 4,
         }),
     };
-    put_json(backend.as_ref(), STATE_KEY, &stored, None, &cipher)
+    put_json(backend, STATE_KEY, &stored, None, cipher).await.unwrap();
+}
+
+/// Every object of the collection, as stored.
+async fn raw_people(backend: &Arc<dyn Backend>) -> Vec<(String, Vec<u8>)> {
+    let mut objects = Vec::new();
+    for key in list_all_keys(backend.as_ref(), "people/").await.unwrap() {
+        let body = backend.get(&key).await.unwrap().0;
+        objects.push((key, body));
+    }
+    objects
+}
+
+/// The old run rewrote `b` after storing its cursor at `a`, and died.
+#[tokio::test]
+async fn a_cursor_that_may_be_behind_its_rewrites_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_faulty, backend, cipher) = people(dir.path()).await;
+    let (_, etag) = PEOPLE.get::<Old>(backend.as_ref(), &cipher, "b").await.unwrap();
+    let migrated = New {
+        display: "B".to_string(),
+    };
+    PEOPLE
+        .put(backend.as_ref(), &cipher, "b", &migrated, etag.as_deref())
         .await
         .unwrap();
+    store_page_cursor(backend.as_ref(), &cipher, 1, "a").await;
+    let before = raw_people(&backend).await;
+
+    let err = rename(&backend, &cipher).await.unwrap_err().to_string();
+    assert!(
+        err.contains("0.6.3") && err.contains("version that started it"),
+        "{err}"
+    );
+    assert_eq!(raw_people(&backend).await, before);
+}
+
+/// The old run died between its last page and recording itself as applied.
+#[tokio::test]
+async fn an_old_cursor_with_nothing_after_it_is_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_faulty, backend, cipher) = people(dir.path()).await;
+    rename(&backend, &cipher).await.unwrap();
+    let (_, etag) = backend.get(STATE_KEY).await.unwrap();
+    backend.delete_cas(STATE_KEY, &etag.unwrap()).await.unwrap();
+    store_page_cursor(backend.as_ref(), &cipher, 1, "d").await;
 
     let report = rename(&backend, &cipher).await.unwrap();
-    assert_eq!((report.scanned, report.rewritten), (3, 3));
+    assert_eq!((report.ran, report.scanned), (true, 0));
     assert_all_migrated_once(&backend, &cipher).await;
+}
+
+/// Saving the record for the history of version 1 would store the old cursor
+/// of version 2 in the current format, and the next run would trust it.
+#[tokio::test]
+async fn a_history_pass_does_not_pass_an_old_cursor_off_as_a_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_faulty, backend, cipher) = people(dir.path()).await;
+    PEOPLE.delete(backend.as_ref(), &cipher, "d").await.unwrap();
+    store_page_cursor(backend.as_ref(), &cipher, 2, "a").await;
+    let before = raw_people(&backend).await;
+
+    let err = rename_history(&backend, &cipher, 1).await.unwrap_err().to_string();
+    assert!(err.contains("0.6.3"), "{err}");
+    assert_eq!(raw_people(&backend).await, before);
 }
 
 #[tokio::test]
