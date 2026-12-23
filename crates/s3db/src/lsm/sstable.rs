@@ -307,7 +307,13 @@ fn parse_footer_plaintext(plain: &[u8]) -> Result<(Option<Bloom>, Vec<BlockIndex
 /// [`open_footer_bytes`] directly on that — this function's job is purely
 /// locating the footer within a full object and figuring out `blocks_end`,
 /// which only makes sense when the whole object is in hand.
-pub(crate) fn open_footer(cipher: &Cipher, sstable_key: &str, object: &[u8]) -> Result<Footer> {
+///
+/// `open` takes an AAD and the sealed bytes, like [`Cipher::open`].
+pub(crate) fn open_footer(
+    open: impl Fn(&str, &[u8]) -> Result<Vec<u8>>,
+    sstable_key: &str,
+    object: &[u8],
+) -> Result<Footer> {
     ensure!(object.len() >= 8, "SSTable object too short to contain a footer length");
     let (body, footer_len_bytes) = object.split_at(object.len() - 8);
     let footer_len = u64::from_le_bytes(footer_len_bytes.try_into().unwrap()) as usize;
@@ -318,9 +324,7 @@ pub(crate) fn open_footer(cipher: &Cipher, sstable_key: &str, object: &[u8]) -> 
     );
     let blocks_end = (body.len() - footer_len) as u64;
     let sealed_footer = &body[body.len() - footer_len..];
-    let plain = cipher
-        .open(&footer_aad(sstable_key), sealed_footer)
-        .context("opening SSTable footer")?;
+    let plain = open(&footer_aad(sstable_key), sealed_footer).context("opening SSTable footer")?;
     let (bloom, block_index) = parse_footer_plaintext(&plain)?;
     Ok(Footer {
         bloom,
@@ -361,8 +365,23 @@ pub(crate) fn decode_block(
     block_idx: usize,
     sealed: &[u8],
 ) -> Result<Vec<(LsmKey, MemValue)>> {
-    let plain = cipher
-        .open(&block_aad(sstable_key, block_idx), sealed)
+    decode_block_with(
+        |aad, sealed| cipher.open(aad, sealed),
+        sstable_key,
+        schema,
+        block_idx,
+        sealed,
+    )
+}
+
+fn decode_block_with(
+    open: impl Fn(&str, &[u8]) -> Result<Vec<u8>>,
+    sstable_key: &str,
+    schema: Option<&Schema>,
+    block_idx: usize,
+    sealed: &[u8],
+) -> Result<Vec<(LsmKey, MemValue)>> {
+    let plain = open(&block_aad(sstable_key, block_idx), sealed)
         .with_context(|| format!("opening block {block_idx} of {sstable_key}"))?;
     match schema {
         Some(schema) => typed_block::decode(schema, &plain),
@@ -385,7 +404,29 @@ pub(crate) fn read_all(
     schema: Option<&Schema>,
     object: &[u8],
 ) -> Result<Vec<(LsmKey, MemValue)>> {
-    let footer = open_footer(cipher, sstable_key, object)?;
+    read_all_with(|aad, sealed| cipher.open(aad, sealed), sstable_key, schema, object)
+}
+
+/// [`read_all`] for an SSTable with blocks, or a footer, that [`Cipher::open`]
+/// refuses for their size: each may expand to `max_unit_bytes`.
+pub(crate) fn read_all_oversized(
+    cipher: &Cipher,
+    sstable_key: &str,
+    schema: Option<&Schema>,
+    object: &[u8],
+    max_unit_bytes: usize,
+) -> Result<Vec<(LsmKey, MemValue)>> {
+    let open = |aad: &str, sealed: &[u8]| cipher.open_oversized(aad, sealed, max_unit_bytes);
+    read_all_with(open, sstable_key, schema, object)
+}
+
+fn read_all_with(
+    open: impl Fn(&str, &[u8]) -> Result<Vec<u8>>,
+    sstable_key: &str,
+    schema: Option<&Schema>,
+    object: &[u8],
+) -> Result<Vec<(LsmKey, MemValue)>> {
+    let footer = open_footer(&open, sstable_key, object)?;
     let mut out = Vec::new();
     let mut pos = 0usize;
     let mut block_idx = 0usize;
@@ -404,8 +445,8 @@ pub(crate) fn read_all(
                 .is_some_and(|block| block.offset == sealed_start as u64 && block.len as usize == sealed_len),
             "block {block_idx} of {sstable_key} is not where its footer says"
         );
-        out.extend(decode_block(
-            cipher,
+        out.extend(decode_block_with(
+            &open,
             sstable_key,
             schema,
             block_idx,

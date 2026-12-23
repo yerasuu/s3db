@@ -94,7 +94,7 @@ fn bloom_filter_in_the_footer_contains_every_key() {
     let cipher = test_cipher();
     let rows = rows(&[("a", "1"), ("b", "2"), ("c", "3")]);
     let (object, _) = build(&cipher, KEY, None, &rows, 10).unwrap();
-    let footer = open_footer(&cipher, KEY, &object).unwrap();
+    let footer = open_footer(|aad, sealed| cipher.open(aad, sealed), KEY, &object).unwrap();
     let bloom = footer.bloom.expect("written with a marker");
     for key in rows.keys() {
         assert!(bloom.contains(key));
@@ -106,7 +106,7 @@ fn open_footer_blocks_end_matches_where_the_footer_actually_starts() {
     let cipher = test_cipher();
     let rows = rows(&[("a", "1"), ("b", "2")]);
     let (object, _) = build(&cipher, KEY, None, &rows, 10).unwrap();
-    let footer = open_footer(&cipher, KEY, &object).unwrap();
+    let footer = open_footer(|aad, sealed| cipher.open(aad, sealed), KEY, &object).unwrap();
     // Everything from blocks_end onward, minus the trailing 8-byte length,
     // must be exactly the footer bytes open_footer parsed.
     let footer_len_bytes = &object[object.len() - 8..];

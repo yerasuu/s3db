@@ -253,6 +253,9 @@ Changes since v0.6.3.
 - `Cipher::open_oversized`: recovers objects that v0.6.3 and older compressed
   beyond what `open` agrees to decompress, up to a size you give. `open` keeps
   its limit.
+- `Table::recover_oversized`: the same for an LSM table. Merges its SSTables into
+  one that every read accepts, if any holds blocks v0.6.3 compressed beyond that
+  limit.
 - `Backend::get_stream_to` (`streaming` feature) and `Backend::evict`, both
   with default bodies. Custom decorators should forward them
   (`ThrottledBackend` may still copy a download through a temporary file).

@@ -99,12 +99,52 @@ pub(super) async fn compact_since(
     rows_per_block: usize,
     flushes: u64,
 ) -> Result<CompactionReport> {
+    merge(backend, cipher, root, schema, rows_per_block, flushes, Purpose::Compact).await
+}
+
+/// [`super::Table::recover_oversized`], given what [`compact_since`] is.
+pub(super) async fn recover_oversized(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    root: &str,
+    schema: Option<&Schema>,
+    rows_per_block: usize,
+    flushes: u64,
+    max_block_bytes: usize,
+) -> Result<CompactionReport> {
+    let purpose = Purpose::Recover { max_block_bytes };
+    merge(backend, cipher, root, schema, rows_per_block, flushes, purpose).await
+}
+
+#[derive(Clone, Copy)]
+enum Purpose {
+    Compact,
+    /// Merge only if some SSTable can't be read without raising the
+    /// decompression limit to this, and then even if it is the only one.
+    Recover {
+        max_block_bytes: usize,
+    },
+}
+
+async fn merge(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    root: &str,
+    schema: Option<&Schema>,
+    rows_per_block: usize,
+    flushes: u64,
+    purpose: Purpose,
+) -> Result<CompactionReport> {
     // With a cached one, every compaction would fail on the SSTables another
     // process's compaction deleted, until the cache expired.
     manifest::evict(backend, root);
     let (manifest, etag) = manifest::load_since(backend, cipher, root, flushes).await?;
     let sstables_before = manifest.sstables.len();
-    if sstables_before < 2 {
+    let fewest = match purpose {
+        Purpose::Compact => 2,
+        Purpose::Recover { .. } => 1,
+    };
+    if sstables_before < fewest {
         return Ok(CompactionReport {
             sstables_before,
             sstables_after: sstables_before,
@@ -118,6 +158,7 @@ pub(super) async fn compact_since(
     // an older one's, which is exactly the LSM "newest write wins" rule.
     let mut merged: BTreeMap<LsmKey, MemValue> = BTreeMap::new();
     let mut rows_read = 0;
+    let mut any_oversized = false;
     for old_entry in &manifest.sstables {
         let (object, object_etag) = backend.get(&old_entry.key).await?;
         if object_etag.is_none() {
@@ -135,9 +176,25 @@ pub(super) async fn compact_since(
             object.len(),
             old_entry.byte_len
         );
-        let rows = sstable::read_all(cipher, &old_entry.key, schema, &object)?;
+        let rows = match (sstable::read_all(cipher, &old_entry.key, schema, &object), purpose) {
+            // The limit is all that differs, so where this works it was the reason.
+            (Err(_), Purpose::Recover { max_block_bytes }) => {
+                let rows = sstable::read_all_oversized(cipher, &old_entry.key, schema, &object, max_block_bytes)?;
+                any_oversized = true;
+                rows
+            }
+            (rows, _) => rows?,
+        };
         rows_read += rows.len();
         merged.extend(rows);
+    }
+    if matches!(purpose, Purpose::Recover { .. }) && !any_oversized {
+        return Ok(CompactionReport {
+            sstables_before,
+            sstables_after: sstables_before,
+            rows_read,
+            rows_after: 0,
+        });
     }
 
     let live: BTreeMap<LsmKey, MemValue> = merged

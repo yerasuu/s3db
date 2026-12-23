@@ -967,6 +967,41 @@ impl Table {
         )
         .await
     }
+
+    /// Makes a table readable again whose SSTables hold blocks that every read
+    /// and [`Self::compact`] refuse with "expands past the decompression limit".
+    /// Up to v0.6.3 a flush or a compaction could write them, from rows that
+    /// compress very well (see [`Cipher::open_oversized`]); no row was lost.
+    ///
+    /// If there is any, all the SSTables are merged into one that reads as
+    /// usual, exactly as [`Self::compact`] does and with the same guarantees:
+    /// the old ones are deleted only once the new one is listed. Otherwise
+    /// nothing is written (`sstables_after == sstables_before`), so this can be
+    /// run on every table, though it reads them whole to find out.
+    ///
+    /// `max_block_bytes` is what one block may take up decompressed. v0.6.3 put
+    /// up to [`TableConfig::rows_per_block`] rows in a block whatever their size,
+    /// and each byte of an untyped row takes one or two. With encryption
+    /// disabled it is also how much memory a crafted block can make this use.
+    ///
+    /// # Errors
+    ///
+    /// Changing nothing, when a block needs more than `max_block_bytes`, or
+    /// can't be read for any other reason; and in the cases where
+    /// [`Self::compact`] fails.
+    pub async fn recover_oversized(&self, max_block_bytes: usize) -> Result<CompactionReport> {
+        self.ensure_writable().await?;
+        compactor::recover_oversized(
+            self.backend.as_ref(),
+            &self.cipher,
+            &self.root,
+            self.schema.as_ref(),
+            self.rows_per_block,
+            self.flushes.load(Ordering::Relaxed),
+            max_block_bytes,
+        )
+        .await
+    }
 }
 
 /// Refuses a log with rows the table has moved past, given the `published`
