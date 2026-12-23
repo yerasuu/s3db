@@ -48,6 +48,14 @@
 //! Every check here reads past the caches ([`Backend::get_uncached`]): what
 //! another process wrote is precisely what they are looking for.
 //!
+//! **A key deleted while its transaction is being finished elsewhere can come
+//! back.** If this process stalls in step 5 for so long that the sweep finishes
+//! the transaction in its place, and a key it *created* is then deleted, the
+//! stalled write finds the key absent, as it expects, and creates it again:
+//! nothing at the key tells "deleted" from "not written yet". An update isn't
+//! affected, since it is conditional on an etag that is gone. Calling the sweep
+//! with a `max_age` well above the longest pause a live process can have avoids it.
+//!
 //! **Liveness needs the sweep.** A crashed transaction leaves locks behind, and
 //! nothing steals them: a lock whose owner committed must not be taken by
 //! someone who would then race that owner's roll-forward. Instead
