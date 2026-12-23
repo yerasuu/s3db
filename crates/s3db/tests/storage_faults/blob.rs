@@ -1,5 +1,5 @@
 use crate::faulty::{Fault, Faulty, Op};
-use s3db::{Backend, Blob, Cas, Cipher, list_all_keys};
+use s3db::{Backend, Blob, BlobManifest, Cas, Cipher, list_all_keys, put_json};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
@@ -124,4 +124,50 @@ async fn the_orphan_sweep_reaches_nested_names_and_spares_live_ones() {
     for name in NESTED {
         assert_eq!(read(&backend, &cipher, name).await.as_deref(), Some(name.as_bytes()));
     }
+}
+
+/// Without encryption anyone who can write to the bucket can store any
+/// manifest, and one must not be able to take the reader down.
+#[tokio::test]
+async fn a_forged_manifest_is_an_error_whatever_sizes_it_declares() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, _) = Faulty::new(dir.path());
+    let backend: Arc<dyn Backend> = backend;
+    let cipher = Arc::new(Cipher::disabled());
+    DOCS.put(backend.as_ref(), &cipher, "a", b"real", None).await.unwrap();
+    let (real, _) = DOCS.head(backend.as_ref(), &cipher, "a").await.unwrap();
+    let real = real.unwrap();
+
+    let forgeries = [
+        (u64::MAX, 0),
+        (u64::MAX, 1),
+        (u64::MAX, u32::MAX),
+        (3, 1),
+        (0, 1),
+        (5, 1),
+    ];
+    for (total_len, parts) in forgeries {
+        let forged = BlobManifest {
+            total_len,
+            parts,
+            ..real.clone()
+        };
+        let (_, etag) = backend.get(MANIFEST).await.unwrap();
+        put_json(backend.as_ref(), MANIFEST, &forged, etag.as_deref(), &cipher)
+            .await
+            .unwrap();
+        let read = DOCS.get(&backend, &cipher, "a").await;
+        assert!(read.is_err(), "{total_len} bytes in {parts} parts");
+    }
+}
+
+/// More parts than are fetched at once, each with content that tells its place.
+#[tokio::test]
+async fn a_blob_of_many_parts_is_assembled_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let blob = DOCS.with_part_bytes(3);
+    let body: Vec<u8> = (0..100).collect();
+    blob.put(backend.as_ref(), &cipher, "a", &body, None).await.unwrap();
+    assert_eq!(read(&backend, &cipher, "a").await, Some(body));
 }

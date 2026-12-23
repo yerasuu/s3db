@@ -51,9 +51,8 @@ use crate::payload::{MAX_OBJECT_BYTES, SweepReport, delete_prefix, get_json, lis
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 /// Default ceiling on one blob's assembled size. A guard against an
@@ -293,33 +292,43 @@ impl Blob {
             return Ok((None, etag));
         };
 
-        let semaphore = Arc::new(Semaphore::new(PART_FETCH_CONCURRENCY));
+        // Without encryption nothing vouches for the manifest, so its `parts`
+        // and `total_len` only say when to stop: memory and tasks grow with the
+        // parts that really arrive, and the first one missing ends the read.
         let mut set = JoinSet::new();
-        for index in 0..manifest.parts {
-            let key = self.part_key(name, &manifest.generation, index)?;
-            let backend = Arc::clone(backend);
-            let cipher = Arc::clone(cipher);
-            let semaphore = Arc::clone(&semaphore);
-            set.spawn(async move {
-                let _permit = semaphore.acquire_owned().await.expect("semaphore is never closed");
-                let (sealed, found) = backend.get(&key).await?;
-                if found.is_none() {
-                    bail!("{key}: blob part is missing");
-                }
-                let plain = cipher.open(&key, &sealed)?;
-                Ok::<(u32, Vec<u8>), anyhow::Error>((index, plain))
-            });
-        }
-
-        let mut chunks: Vec<Option<Vec<u8>>> = vec![None; manifest.parts as usize];
-        while let Some(joined) = set.join_next().await {
+        let mut chunks = BTreeMap::new();
+        let mut received = 0u64;
+        let mut next = 0;
+        loop {
+            while next < manifest.parts && set.len() < PART_FETCH_CONCURRENCY {
+                let index = next;
+                let key = self.part_key(name, &manifest.generation, index)?;
+                let backend = Arc::clone(backend);
+                let cipher = Arc::clone(cipher);
+                set.spawn(async move {
+                    let (sealed, found) = backend.get(&key).await?;
+                    if found.is_none() {
+                        bail!("{key}: blob part is missing");
+                    }
+                    let plain = cipher.open(&key, &sealed)?;
+                    Ok::<(u32, Vec<u8>), anyhow::Error>((index, plain))
+                });
+                next += 1;
+            }
+            let Some(joined) = set.join_next().await else { break };
             let (index, plain) = joined.context("blob part fetch panicked")??;
-            chunks[index as usize] = Some(plain);
+            received += plain.len() as u64;
+            if received > manifest.total_len {
+                bail!(
+                    "blob {name}: its parts hold more than the {} bytes its manifest declares",
+                    manifest.total_len
+                );
+            }
+            chunks.insert(index, plain);
         }
 
-        let mut body = Vec::with_capacity(manifest.total_len as usize);
-        for (index, chunk) in chunks.into_iter().enumerate() {
-            let chunk = chunk.with_context(|| format!("blob {name}: part {index} never arrived"))?;
+        let mut body = Vec::with_capacity(chunks.values().map(Vec::len).sum());
+        for chunk in chunks.into_values() {
             body.extend_from_slice(&chunk);
         }
         if body.len() as u64 != manifest.total_len {
