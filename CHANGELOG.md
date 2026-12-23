@@ -305,6 +305,9 @@ Changes since v0.6.3.
 - TTL: reusing a name whose expiry was left half done no longer deletes the new
   entry, and `set_expiry` works on it at once. An entry rewritten after a sweep
   that died before deleting it is also kept, and needs a new deadline.
+- TTL: setting again a deadline that was just being replaced, cancelled or swept
+  could lose its marker, and the entry never expired. `set_expiry` makes up to
+  three more requests, and a sweep one more per due entry.
 - TTL: `clear_expiry` fails while a sweep is deleting the entry. It used to
   return `Ok`, and the entry was deleted all the same.
 - `ShardedIndex` claims stay unique across a rebalance.

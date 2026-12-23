@@ -44,7 +44,7 @@ use crate::cipher::Cipher;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, SoftPurge, UPDATE_BASE_BACKOFF};
 use crate::naming::validate_path;
 use crate::ordinal;
-use crate::payload::{delete_object, get_json, get_json_uncached, put_json};
+use crate::payload::{get_json, get_json_uncached, put_json};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -169,11 +169,11 @@ pub async fn set_expiry(
 
     // New due marker first: if this process dies before the reverse marker
     // below lands, the worst case is a superseded marker that the sweep
-    // recognizes as stale, never an entry whose expiry was forgotten. Its
-    // content is fixed (`()`), so a `Cas::Conflict` here just means an
-    // earlier, otherwise-identical attempt (this call's own retry below, or
-    // a resolved race) already created it -- fine either way.
-    put_json(backend, &due_key(collection, name, expires_at_ms)?, &(), None, cipher).await?;
+    // recognizes as stale, never an entry whose expiry was forgotten. A
+    // `Cas::Conflict` here just means an earlier attempt at the same deadline
+    // already created it -- fine either way.
+    let new_due = due_key(collection, name, expires_at_ms)?;
+    put_due(backend, cipher, &new_due, None).await?;
 
     let (mut previous_value, mut reverse_etag) =
         get_json_uncached::<ReverseMarker>(backend, &reverse_key, cipher).await?;
@@ -200,6 +200,16 @@ pub async fn set_expiry(
         {
             anyhow::bail!("{name}: an expiry sweep is currently purging this entry; retry once it's gone");
         }
+        // A claim doesn't say which due marker is its own; the next sweep finds
+        // that one stale.
+        let old_due = if reverse_etag.is_some()
+            && previous_value.claim.is_none()
+            && previous_value.expires_at_ms != expires_at_ms
+        {
+            Some(DueMarkerSeen::read(backend, due_key(collection, name, previous_value.expires_at_ms)?).await?)
+        } else {
+            None
+        };
         match put_json(
             backend,
             &reverse_key,
@@ -210,13 +220,9 @@ pub async fn set_expiry(
         .await?
         {
             Cas::Ok => {
-                // A claim doesn't say which due marker is its own; the next
-                // sweep finds that one stale.
-                if reverse_etag.is_some()
-                    && previous_value.claim.is_none()
-                    && previous_value.expires_at_ms != expires_at_ms
-                {
-                    delete_object(backend, &due_key(collection, name, previous_value.expires_at_ms)?).await;
+                renew_due(backend, cipher, &new_due).await?;
+                if let Some(old_due) = old_due {
+                    old_due.drop(backend).await;
                 }
                 return Ok(());
             }
@@ -229,6 +235,49 @@ pub async fn set_expiry(
         }
     }
     anyhow::bail!("{name}: lost the race to set its expiry to {expires_at_ms}ms too many times, try again")
+}
+
+/// Writes a due marker. Its content only has to differ from any other's: on a
+/// store whose etag is a hash of the content, with encryption off, a marker
+/// written again would otherwise be the same version as before.
+async fn put_due(backend: &dyn Backend, cipher: &Cipher, key: &str, expected_etag: Option<&str>) -> Result<Cas> {
+    let mut unique = [0u8; 8];
+    getrandom::fill(&mut unique).map_err(|e| anyhow::anyhow!("generating an expiry marker: {e}"))?;
+    put_json(backend, key, &u64::from_le_bytes(unique), expected_etag, cipher).await
+}
+
+/// Writes the due marker of a deadline that has just been set, whether it is
+/// there or not. Somebody may have found it stale before the deadline was set
+/// and be about to delete it; as a new version it survives that.
+async fn renew_due(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<()> {
+    for _ in 0..MAX_UPDATE_ATTEMPTS {
+        let etag = backend.get_uncached(key).await?.1;
+        if put_due(backend, cipher, key, etag.as_deref()).await? == Cas::Ok {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("{key}: kept changing while its deadline was being set, try again")
+}
+
+/// A due marker as it was before whatever decided that it can go. The same
+/// deadline may be set again after that, and its marker has to stay.
+struct DueMarkerSeen {
+    key: String,
+    etag: Option<String>,
+}
+
+impl DueMarkerSeen {
+    async fn read(backend: &dyn Backend, key: String) -> Result<Self> {
+        let etag = backend.get_uncached(&key).await?.1;
+        Ok(DueMarkerSeen { key, etag })
+    }
+
+    /// Best-effort: a stale marker left behind is dropped by the next sweep.
+    async fn drop(&self, backend: &dyn Backend) {
+        if let Some(etag) = &self.etag {
+            let _ = backend.delete_cas(&self.key, etag).await;
+        }
+    }
 }
 
 /// Whether a sweep has claimed the entry `marker` belongs to.
@@ -303,9 +352,10 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
         // Conditional, so that a sweep claiming the entry since that read is
         // noticed. Only this marker decides: without it, a due marker left
         // behind is stale and the sweep drops it.
+        let due = DueMarkerSeen::read(backend, due_key(collection, name, current.expires_at_ms)?).await?;
         if backend.delete_cas(&reverse_key, &etag).await? == Cas::Ok {
             if current.claim.is_none() {
-                delete_object(backend, &due_key(collection, name, current.expires_at_ms)?).await;
+                due.drop(backend).await;
             }
             return Ok(());
         }
@@ -393,17 +443,18 @@ async fn expire_one(
 ) -> Result<DueMarker> {
     let reverse_key = expiry_at_key(collection, name)?;
     let entry_key = collection.key(name)?;
+    let due_marker = DueMarkerSeen::read(backend, due_marker.to_string()).await?;
     let (current, etag) = get_json_uncached::<ReverseMarker>(backend, &reverse_key, cipher).await?;
     let Some(etag) = etag else {
         // Cleared, or never existed.
-        delete_object(backend, due_marker).await;
+        due_marker.drop(backend).await;
         return Ok(DueMarker::Stale);
     };
     let claimed = is_claimed(backend, collection, name, &current).await?;
     if !claimed && current.expires_at_ms != deadline {
         // Re-scheduled: this due marker is stale, and nothing else here has
         // been touched, so there's nothing to race.
-        delete_object(backend, due_marker).await;
+        due_marker.drop(backend).await;
         return Ok(DueMarker::Stale);
     }
 
@@ -445,7 +496,7 @@ async fn expire_one(
     if etag.is_some() && [CLAIMED_FOR_PURGE_MS, deadline].contains(&current.expires_at_ms) {
         return Ok(DueMarker::Kept);
     }
-    delete_object(backend, due_marker).await;
+    purge.due_marker.drop(backend).await;
     Ok(DueMarker::Stale)
 }
 
@@ -455,7 +506,7 @@ struct Purge<'a> {
     cipher: &'a Cipher,
     collection: &'a Collection,
     name: &'a str,
-    due_marker: &'a str,
+    due_marker: DueMarkerSeen,
     reverse_key: &'a str,
     entry_key: &'a str,
     /// The claim was started by an earlier sweep, which may have deleted the
@@ -547,7 +598,7 @@ impl Purge<'_> {
     async fn drop_markers(&self, claim_etag: &str) -> Result<bool> {
         let dropped = self.backend.delete_cas(self.reverse_key, claim_etag).await? == Cas::Ok;
         if dropped {
-            delete_object(self.backend, self.due_marker).await;
+            self.due_marker.drop(self.backend).await;
         }
         Ok(dropped)
     }

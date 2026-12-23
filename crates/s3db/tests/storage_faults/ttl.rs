@@ -297,3 +297,76 @@ async fn a_half_done_expiry_can_be_cancelled_for_the_entry_created_after_it() {
         assert_eq!(value(&backend, &cipher, "a").await, Some(2));
     }
 }
+
+/// Runs `set_expiry` for the deadline `due_marker` stands for just before that
+/// marker is deleted by whoever found it replaced or finished.
+fn set_again_before_its_marker_goes(backend: &Arc<Faulty>, cipher: &Arc<Cipher>, due_marker: &str) {
+    for op in [Op::Delete, Op::DeleteCas] {
+        let (other, other_cipher) = (backend.sibling(), Arc::clone(cipher));
+        let sets = async move {
+            if value(&other, &other_cipher, "a").await.is_none() {
+                put(&other, &other_cipher, "a", 2).await;
+            }
+            set_expiry(other.as_ref(), &other_cipher, &SESSIONS, "a", 1_000)
+                .await
+                .unwrap();
+        };
+        backend.next(op, due_marker, Fault::After(Box::pin(sets)));
+    }
+}
+
+async fn due_marker(backend: &Faulty) -> String {
+    list_all_keys(backend, "sessions/.expiry/").await.unwrap().remove(0)
+}
+
+#[tokio::test]
+async fn a_deadline_set_again_while_it_is_being_replaced_is_met() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = due_entry(dir.path()).await;
+    set_again_before_its_marker_goes(&backend, &cipher, &due_marker(&backend).await);
+    set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", 9_000)
+        .await
+        .unwrap();
+
+    let other = backend.sibling();
+    assert_eq!(
+        expiry_of(other.as_ref(), &cipher, &SESSIONS, "a").await.unwrap(),
+        Some(1_000)
+    );
+    assert_eq!(sweep(&other, &cipher, &HARD).await.unwrap().expired, 1);
+    assert_eq!(value(&other, &cipher, "a").await, None);
+}
+
+#[tokio::test]
+async fn a_deadline_set_again_while_it_is_being_cancelled_is_met() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = due_entry(dir.path()).await;
+    // Cancelling drops the reverse marker first, so the deadline comes back.
+    set_again_before_its_marker_goes(&backend, &cipher, &due_marker(&backend).await);
+    clear_expiry(backend.as_ref(), &cipher, &SESSIONS, "a").await.unwrap();
+
+    assert_expires_now(&backend.sibling(), &cipher, &HARD).await;
+}
+
+#[tokio::test]
+async fn a_deadline_set_again_as_a_sweep_drops_its_marker_is_met() {
+    for stale in [true, false] {
+        for config in [HARD, SOFT] {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher) = due_entry(dir.path()).await;
+            let due_marker = due_marker(&backend).await;
+            if stale {
+                let (body, _) = backend.get(&due_marker).await.unwrap();
+                set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", 9_000)
+                    .await
+                    .unwrap();
+                backend.put_cas(&due_marker, body, None).await.unwrap();
+            }
+            set_again_before_its_marker_goes(&backend, &cipher, &due_marker);
+            let report = sweep(&backend, &cipher, &config).await.unwrap();
+            assert_eq!(report.expired, u64::from(!stale));
+
+            assert_expires_now(&backend.sibling(), &cipher, &config).await;
+        }
+    }
+}
