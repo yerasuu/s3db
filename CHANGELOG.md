@@ -105,6 +105,12 @@
   the other keys and return an error, with its locks and record left for good.
   `recover_stale_updates` now finishes those already left: it writes the other
   keys, and drops the value of the impossible one with a warning in the log.
+- `files` engine: a transaction with a key it never accepts (`../x`, `x.s3dbrev`,
+  `a//b`) can always be recovered. A `txn::run` with `../x`, or a committed
+  `run_update` with any of them, made every `txn::recover_stale` or
+  `recover_stale_updates` return an error. Those already left are resolved: the
+  other keys of the `run_update` are written, and the impossible one is dropped
+  with a warning in the log.
 
 ## v0.7.0 - 2026-12-23
 

@@ -46,7 +46,7 @@
 //! and [`refuse_alias`].
 
 use super::{DB_FILENAME, next_version, redb_backend};
-use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, permanent};
+use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, permanent, refused};
 use crate::config::LocalParams;
 use anyhow::{Context, Result, bail};
 use redb::{DatabaseError, ReadOnlyDatabase};
@@ -121,7 +121,9 @@ fn refuse_redb_data(root: &Path) -> Result<()> {
         Err(DatabaseError::DatabaseAlreadyOpen) => "is open by the `redb` engine".to_string(),
         Err(e) => format!("can't be checked ({e})"),
     };
-    Err(invalid_key(format!(
+    // Not `refused`: changing the configuration fixes it, so what is queued or
+    // half done for these keys must be kept.
+    Err(permanent(anyhow::anyhow!(
         "{} {why}: engine = \"files\" would miss what is in it. Set engine = \"redb\", or move the file out of \
          the directory to go back to the files as they were before migrating",
         path.display()
@@ -340,11 +342,12 @@ async fn create_dir_private(dir: &Path) -> Result<()> {
         .with_context(|| format!("creating {}", dir.display()))
 }
 
-/// Permanent, because the key will be just as invalid on the next attempt:
+/// Refused, because the key will be just as invalid on the next attempt:
 /// retrying it, or counting it as storage failing, would let one caller's bad
-/// input slow down or cut off everybody else's requests.
+/// input slow down or cut off everybody else's requests, and a transaction
+/// naming it could never be recovered.
 fn invalid_key(message: String) -> anyhow::Error {
-    permanent(anyhow::anyhow!(message))
+    refused(anyhow::anyhow!(message))
 }
 
 /// Rejects a key/prefix that could escape `root` once joined onto it — an
