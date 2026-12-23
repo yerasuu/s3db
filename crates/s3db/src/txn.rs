@@ -33,10 +33,11 @@
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome, as_atomic};
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
+use crate::clock::now_ms;
 use crate::payload::{delete_object, get_json, list_all_keys, put_json};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// Where in-flight transaction records live -- deliberately under `.conf/`,
 /// alongside every other piece of server-side bookkeeping, never inside a
@@ -239,16 +240,6 @@ async fn create_or_take_over(
     // Rewritten even though the value is the same: from here on the aborted
     // attempt's rollback no longer recognizes the key as its own.
     Ok(backend.put_cas(&op.key, sealed, Some(&etag)).await? == Cas::Ok)
-}
-
-/// Real wall-clock time, not a deterministic-replay clock: this is only ever
-/// compared against `max_age` on this same process's later wall-clock time,
-/// never persisted anywhere that needs reproducibility.
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_millis() as u64
 }
 
 /// 128 bits from the system RNG, lowercase hex -- same technique

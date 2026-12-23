@@ -27,19 +27,13 @@
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
+use crate::clock::now_ms;
 use crate::payload::{delete_object, get_json, list_all_keys, put_json};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const WAL_PREFIX: &str = ".conf/wal";
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_millis() as u64
-}
 
 fn random_op_id() -> Result<String> {
     let mut bytes = [0u8; 16];

@@ -6,6 +6,7 @@
 use crate::backend::{Backend, Cas};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
+use crate::clock::now_ms;
 use crate::naming::validate_path;
 use crate::payload::{delete_object, get_json, list_all_keys, put_json};
 use anyhow::{Context, Result, bail};
@@ -14,17 +15,6 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-/// Real wall-clock time, not a deterministic-replay clock -- only ever
-/// stored for humans/audits to read later, same reasoning as
-/// `crate::txn::now_ms`.
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_millis() as u64
-}
 
 /// Soft-delete marker for one [`Collection`] entry, at
 /// `{prefix}/.deleted/{name}.json`. Decoupled on purpose from whether the

@@ -63,22 +63,16 @@
 use crate::atomic::{BatchOp, BatchOutcome, as_atomic};
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
+use crate::clock::now_ms;
 use crate::index::Segment;
 use crate::payload::{delete_confirmed, delete_object, get_json, list_all_keys, put_json};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// Records and locks live under `.conf/`, alongside every other piece of
 /// server-side bookkeeping, never inside a caller's own prefix.
 const TXN_PREFIX: &str = ".conf/txn-update";
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_millis() as u64
-}
 
 fn random_txn_id() -> Result<String> {
     let mut bytes = [0u8; 16];

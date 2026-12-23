@@ -15,17 +15,11 @@
 
 use crate::backend::Backend;
 use crate::cipher::Cipher;
+use crate::clock::now_ms;
 use crate::collection::{Collection, PurgeState};
 use crate::snapshot;
 use anyhow::Result;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_millis() as u64
-}
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(default)]

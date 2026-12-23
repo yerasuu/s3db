@@ -48,13 +48,13 @@
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
+use crate::clock::now_ms;
 use crate::collection::Collection;
 use crate::payload::{get_json, put_json};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Entry names listed at a time, so a large collection's names are never all
 /// in memory at once.
@@ -62,13 +62,6 @@ const MIGRATE_PAGE: usize = 200;
 
 /// CAS attempts per entry before it's recorded as conflicted.
 const MAX_ENTRY_ATTEMPTS: u32 = 3;
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_millis() as u64
-}
 
 /// One migration that ran to completion.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

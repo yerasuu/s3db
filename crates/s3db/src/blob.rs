@@ -44,6 +44,7 @@
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
+use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, UPDATE_BASE_BACKOFF};
 use crate::naming::validate_path;
 use crate::payload::{MAX_OBJECT_BYTES, SweepReport, delete_prefix, get_json, list_all_keys, put_json};
@@ -52,7 +53,6 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -74,13 +74,6 @@ pub const DEFAULT_PART_BYTES: usize = MAX_OBJECT_BYTES;
 /// [`crate::MemoryBudget`], expressed as a count because a part's size is
 /// already fixed by the manifest.
 const PART_FETCH_CONCURRENCY: usize = 8;
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_millis() as u64
-}
 
 /// A blob's identity: what its parts are and where they live. Sealed and
 /// CAS-written like any other entry, so a truncated or re-pointed blob is

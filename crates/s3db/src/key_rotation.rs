@@ -53,6 +53,7 @@
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CipherAlgorithm, CompressionStrategy, KDF_VERSION, KEY_LEN, SALT_LEN};
+use crate::clock::now_ms;
 use crate::encryption_conf::{
     BootstrapPolicy, authenticator, ensure_passphrase_not_empty, ensure_safe_to_initialize, verify,
 };
@@ -62,7 +63,6 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 const ENCRYPTION_CONFIG_KEY: &str = ".conf/encryption.json";
@@ -74,13 +74,6 @@ const WRAP_AAD: &str = ".conf/encryption.json#wrapped-key";
 const MAX_BOOTSTRAP_RETRIES: u32 = 5;
 /// What [`Cipher::is_stream_sealed`] needs to see of an object.
 const STREAM_PROBE_LEN: u64 = 8;
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_millis() as u64
-}
 
 fn random_key_id() -> Result<String> {
     let mut bytes = [0u8; 16];

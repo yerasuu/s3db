@@ -29,6 +29,7 @@
 use crate::backend::{Backend, Cas};
 use crate::blob::Blob;
 use crate::cipher::{Cipher, CompressionStrategy};
+use crate::clock::now_ms;
 use crate::collection::{Collection, Tombstone};
 use crate::index::Segment;
 use crate::naming::{validate_path, validate_segment};
@@ -38,20 +39,12 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Entities/tombstones restored per page, and per cursor checkpoint --
 /// same reasoning as [`crate::migrate`]'s `MIGRATE_PAGE`: a crash loses at
 /// most one page's worth of already-redone work, and the checkpoint write
 /// is noise next to the page it covers.
 const RESTORE_PAGE: usize = 200;
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_millis() as u64
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BackupConsistency {

@@ -25,7 +25,7 @@ pub enum Value {
     Text(String),
     Bytes(Vec<u8>),
     /// Milliseconds since the Unix epoch -- same convention every other
-    /// timestamp in this crate already uses (`crate::txn::now_ms`, etc.),
+    /// timestamp in this crate already uses (`crate::clock::now_ms`, etc.),
     /// so a caller never has to convert between two.
     Timestamp(i64),
     Bool(bool),

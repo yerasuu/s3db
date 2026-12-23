@@ -40,7 +40,6 @@ use crate::ordinal;
 use crate::payload::{delete_confirmed, delete_object, get_json, put_json};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Due markers examined per page. They carry no body, so a page is pure key
 /// listing.
@@ -67,11 +66,9 @@ const EXPIRY_PAGE: usize = 500;
 /// the job.
 const CLAIMED_FOR_PURGE_MS: u64 = u64::MAX;
 
+/// Milliseconds since the Unix epoch, `0` on a clock set before it.
 pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_millis() as u64
+    crate::clock::now_ms()
 }
 
 /// One entry's current deadline, at `<prefix>/.expiry-at/<name>.json`.

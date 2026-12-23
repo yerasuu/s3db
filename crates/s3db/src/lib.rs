@@ -26,6 +26,7 @@ pub mod blob;
 pub mod bootstrap;
 pub mod cache;
 pub mod cipher;
+mod clock;
 pub mod coalescer;
 pub mod collection;
 pub mod config;

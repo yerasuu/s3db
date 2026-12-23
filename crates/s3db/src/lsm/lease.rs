@@ -46,17 +46,11 @@
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
+use crate::clock::now_ms;
 use crate::payload::get_json;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_millis() as u64
-}
+use std::time::Duration;
 
 fn lease_key(root: &str) -> String {
     format!("{root}/WRITER-LEASE.json")

@@ -29,10 +29,10 @@ use super::value::Schema;
 use super::{LsmKey, manifest, sstable};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
+use crate::clock::now_ms;
 use crate::lsm::manifest::ManifestEntry;
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A table with fewer SSTables than this isn't worth compacting yet — the
 /// read amplification a point lookup pays (one footer fetch per candidate
@@ -198,14 +198,12 @@ async fn find_orphans(backend: &dyn Backend, root: &str, is_known: impl Fn(&Stri
         }
     };
     // A clock before 1970 makes everything look new, so nothing is deleted.
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    let now = now_ms();
     listed
         .into_iter()
         .map(|(key, _size)| key)
         .filter(|key| {
-            sstable::uploaded_at_ms(root, key).is_some_and(|at| now_ms.saturating_sub(at) > ORPHAN_GRACE_MS)
+            sstable::uploaded_at_ms(root, key).is_some_and(|at| now.saturating_sub(at) > ORPHAN_GRACE_MS)
                 && !is_known(key)
         })
         .collect()
