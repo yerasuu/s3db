@@ -41,6 +41,7 @@ async fn rerun_after_partial_crash_treats_the_already_applied_op_as_ours() {
         ops: ops.clone(),
         sealed_hashes: sealed.iter().map(|body| sealed_hash(body)).collect(),
         swept_at_ms: None,
+        ended: false,
     };
     assert_eq!(
         put_json(
@@ -88,6 +89,7 @@ async fn recover_stale_rolls_back_an_abandoned_transaction() {
         ops: vec![op.clone()],
         sealed_hashes: vec![sealed_hash(&sealed)],
         swept_at_ms: None,
+        ended: false,
     };
     put_json(&backend, &txn_key(&record.txn_id), &record, None, &cipher)
         .await

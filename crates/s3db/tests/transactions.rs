@@ -3,11 +3,13 @@
 //! and may not do to data that is already committed.
 
 use anyhow::{Result, bail};
+use s3db::key_rotation::{SkipReason, get_or_create_keyring, reencrypt, rotate};
 use s3db::txn::{self, TxnOp};
 use s3db::{
     Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, UpdateOp, get_json, put_json,
     recover_stale_updates, run_update,
 };
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -176,9 +178,13 @@ fn batch() -> Vec<TxnOp> {
 }
 
 async fn sweep(backend: &Faulty) -> usize {
+    sweep_with(backend, &cipher()).await
+}
+
+async fn sweep_with(backend: &Faulty, cipher: &Cipher) -> usize {
     // The sweep only takes records strictly older than `max_age`.
     tokio::time::sleep(Duration::from_millis(5)).await;
-    txn::recover_stale(backend, &cipher(), Duration::from_millis(1))
+    txn::recover_stale(backend, cipher, Duration::from_millis(1))
         .await
         .unwrap()
 }
@@ -227,7 +233,7 @@ async fn a_failed_attempt_without_a_retry_is_still_rolled_back() {
 
     assert_eq!(value(&backend, "data/a").await, None);
     assert_eq!(sweep(&backend).await, 0, "the second look isn't counted");
-    assert!(keys(&backend, ".conf/txn/").await.is_empty());
+    assert_eq!(keys(&backend, "").await, Vec::<String>::new());
 }
 
 /// The retry takes `a` over from the failed attempt, so undoing it is the
@@ -273,6 +279,92 @@ async fn a_key_created_after_the_sweep_by_an_attempt_that_dies_is_rolled_back() 
     assert_eq!(sweep(&backend).await, 0, "counted already");
     assert_eq!(value(&backend, "data/b").await, None);
     assert!(keys(&backend, ".conf/txn/").await.is_empty());
+}
+
+type Stalled = (tokio::task::JoinHandle<Result<Cas>>, Arc<Semaphore>);
+
+/// A batch whose attempt stalls before creating `data/b`, until two sweeps have
+/// given it up. The permit lets it go on.
+async fn stalled_past_two_sweeps(backend: &Arc<Faulty>, cipher: Cipher) -> Stalled {
+    let (reached, resume) = backend.stall(Call::Put, "data/b");
+    let slow = tokio::spawn({
+        let (backend, cipher) = (Arc::clone(backend), cipher.clone());
+        async move { txn::run(&*backend, &cipher, batch()).await }
+    });
+    reached.acquire().await.unwrap().forget();
+    assert_eq!(sweep_with(backend, &cipher).await, 1);
+    assert_eq!(sweep_with(backend, &cipher).await, 0, "counted already");
+    (slow, resume)
+}
+
+/// Lets the stalled attempt create `data/b`, and stops it for good right after.
+async fn dies_after_its_write(backend: &Faulty, (slow, resume): Stalled) {
+    let (dies, _never) = backend.stall(Call::Get, "data/a");
+    resume.add_permits(1);
+    dies.acquire().await.unwrap().forget();
+    slow.abort();
+    assert!(slow.await.unwrap_err().is_cancelled());
+    assert!(keys(backend, "data/b").await.len() == 1, "created after the sweeps");
+}
+
+#[tokio::test]
+async fn a_key_created_long_after_the_attempt_was_given_up_is_rolled_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    let stalled = stalled_past_two_sweeps(&backend, cipher()).await;
+    for _ in 0..3 {
+        sweep(&backend).await;
+    }
+    dies_after_its_write(&backend, stalled).await;
+
+    assert_eq!(sweep(&backend).await, 0, "counted already");
+
+    assert_eq!(value(&backend, "data/b").await, None, "half a batch");
+    assert_eq!(txn::run(&*backend, &cipher(), batch()).await.unwrap(), Cas::Ok);
+    sweep(&backend).await;
+    assert_eq!(value(&backend, "data/a").await, Some(1), "not the dead attempt's");
+    assert_eq!(value(&backend, "data/b").await, Some(2), "not the dead attempt's");
+}
+
+#[tokio::test]
+async fn an_attempt_that_outlives_its_sweeps_cleans_up_after_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    let (slow, resume) = stalled_past_two_sweeps(&backend, cipher()).await;
+
+    resume.add_permits(1);
+
+    assert_eq!(slow.await.unwrap().unwrap(), Cas::Conflict);
+    assert_eq!(keys(&backend, "").await, Vec::<String>::new());
+}
+
+/// What an abandoned attempt leaves for good must not keep a retired key in use,
+/// and its late write has to stay recognizable.
+#[tokio::test]
+async fn an_abandoned_attempt_does_not_block_a_key_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    let mut ring = get_or_create_keyring(&*backend, "p1", &HashMap::new()).await.unwrap();
+    let old = ring.cipher().unwrap();
+    let stalled = stalled_past_two_sweeps(&backend, old.clone()).await;
+    put_json(&*backend, "data/a", &7i64, None, &old).await.unwrap();
+    dies_after_its_write(&backend, stalled).await;
+    rotate(&*backend, &mut ring, "p2").await.unwrap();
+
+    let report = reencrypt(&*backend, &ring, u64::MAX).await.unwrap();
+    assert_eq!(report.skipped, [("data/b".to_string(), SkipReason::InTransaction)]);
+
+    let new = ring.cipher().unwrap();
+    assert_eq!(sweep_with(&backend, &new).await, 0);
+    assert_eq!(keys(&backend, "data/").await, ["data/a"]);
+    assert!(reencrypt(&*backend, &ring, u64::MAX).await.unwrap().is_complete());
+    assert_eq!(
+        get_json::<i64>(&*backend, "data/a", ring.active_only())
+            .await
+            .unwrap()
+            .0,
+        7
+    );
 }
 
 /// The first attempt isn't dead, only slow, and wakes up after its retry has

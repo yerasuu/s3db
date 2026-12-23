@@ -353,10 +353,13 @@ Changes since v0.6.3.
 - `txn::run` refuses an empty key. It used to fail after storing its record,
   which `recover_stale` could then never roll back; such records are now cleaned
   up.
-- `txn::recover_stale` keeps the record of a transaction it rolled back until a
-  call at least `max_age` later, which looks again. A stalled `txn::run` could
-  create one more key after the sweep and die, leaving half a batch for good.
-  One stalled for longer than that can still do it.
+- A `txn::run` stalled for longer than `max_age` could create one more key after
+  `txn::recover_stale` had rolled it back, and die, leaving half a batch for
+  good. The record of what a call rolled back now stays until one at least
+  `max_age` later, and if the `run` never returned, a small object with its keys
+  then stays under `.conf/txn-aborted/`. Every call checks those keys and
+  deletes what such a `run` created. Update every process that calls
+  `recover_stale`: an older one forgets the transactions it rolls back.
 - `Collection::delete` and purge retries delete only the version they
   archived; history listings leave out nested names.
 - `Collection::restore` and `gc::sweep` no longer remove the tombstone of a delete

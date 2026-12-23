@@ -19,6 +19,33 @@
 //! bytes, so every key belongs to one attempt at a time. Two identical batches
 //! running at once are resolved the same way: at most one of them commits.
 //!
+//! # Recovery
+//!
+//! The invariant: **while an attempt that didn't commit may still write, or
+//! something it wrote is still there, a stored object names every key of its
+//! batch and the hash of what it writes there.** Whatever it leaves behind, at
+//! any time, is then found and deleted by the next [`recover_stale`].
+//!
+//! It takes an object that outlives the rollback because a create can't be made
+//! conditional on the record: one sent by a process that was stalled lands
+//! however long ago its transaction was given up, and nothing in the bucket
+//! tells a stalled process from a dead one. So a trace is only removed when:
+//!
+//! - the attempt itself says that it is over. It deletes its record once it has
+//!   committed or undone its writes, and marks it `ended` when it fails;
+//! - or the attempt is known to have committed, which it does after its last
+//!   write.
+//!
+//! An attempt that did neither died, was cancelled or is stalled. A sweep rolls
+//! it back, and a later one replaces its record with an [`AbortedAttempt`]
+//! under `.conf/txn-aborted/`, without the values, which every sweep from then
+//! on checks. It is kept apart so that a contended [`run`], which reads all of
+//! `.conf/txn/`, doesn't pay for past crashes.
+//!
+//! What this relies on is that a write whose call has returned, with an error or
+//! not, doesn't land later on. For an attempt that failed there is a margin of
+//! at least `max_age`, since its record gets a second look before it goes.
+//!
 //! That protocol is a real transaction only in the sense that it recovers
 //! from a crash partway through — durable record, sweep, rollback. On a
 //! backend with a native transaction (see [`crate::atomic::AtomicBackend`],
@@ -45,6 +72,9 @@ use std::time::Duration;
 /// alongside every other piece of server-side bookkeeping, never inside a
 /// repo's own storage prefix.
 const TXN_PREFIX: &str = ".conf/txn";
+
+/// Where the [`AbortedAttempt`]s live, one per attempt under its transaction id.
+pub(crate) const ABORTED_PREFIX: &str = ".conf/txn-aborted/";
 
 /// One create-only write inside a [`run`] batch. `value` is already a
 /// `serde_json::Value` (not generic `T`) so a batch can freely mix ops for
@@ -139,6 +169,10 @@ struct TxnRecord {
     /// `max_age` after that, see [`recover_stale`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     swept_at_ms: Option<u64>,
+    /// Set by the attempt itself when it fails: it won't write anything else, so
+    /// nothing has to remember it once it is rolled back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ended: bool,
 }
 
 impl TxnRecord {
@@ -156,6 +190,27 @@ impl TxnRecord {
                 .zip(&self.sealed_hashes)
                 .any(|(own, own_hash)| own.key == op.key && own.value == op.value && own_hash == hash)
     }
+
+    fn writes(&self) -> impl Iterator<Item = OwnWrite> {
+        self.ops.iter().zip(&self.sealed_hashes).map(|(op, hash)| OwnWrite {
+            key: op.key.clone(),
+            sealed_hash: hash.clone(),
+        })
+    }
+}
+
+/// What is kept of an attempt that was rolled back but never seen to end: enough
+/// to recognize a write of its that lands later.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct AbortedAttempt {
+    pub(crate) writes: Vec<OwnWrite>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct OwnWrite {
+    pub(crate) key: String,
+    /// [`sealed_hash`] of the only bytes the attempt ever writes at `key`.
+    pub(crate) sealed_hash: String,
 }
 
 /// FNV-1a, 128-bit, lowercase hex. Every sealed object starts with a random
@@ -181,6 +236,40 @@ fn seal_op(cipher: &Cipher, op: &TxnOp) -> Result<Vec<u8>> {
 
 fn txn_key(txn_id: &str) -> String {
     format!("{TXN_PREFIX}/{txn_id}.json")
+}
+
+/// Where the [`AbortedAttempt`] that replaces the record at `record_key` goes.
+pub(crate) fn aborted_key(record_key: &str) -> Option<String> {
+    let name = record_key.strip_prefix(TXN_PREFIX)?.strip_prefix('/')?;
+    Some(format!("{ABORTED_PREFIX}{name}"))
+}
+
+/// Every trace of an attempt that is over and left nothing behind. In this
+/// order because a sweep writes the second before it deletes the first: one
+/// going on meanwhile leaves at worst a trace that names nothing.
+async fn forget_attempt(backend: &dyn Backend, txn_id: &str) {
+    let record_key = txn_key(txn_id);
+    delete_object(backend, &record_key).await;
+    if let Some(aborted_key) = aborted_key(&record_key) {
+        delete_object(backend, &aborted_key).await;
+    }
+}
+
+/// Best-effort: without the mark, the attempt is remembered as one that died.
+async fn mark_ended(backend: &dyn Backend, cipher: &Cipher, record_key: &str) {
+    let Ok((record, Some(etag))) = get_json_uncached::<TxnRecord>(backend, record_key, cipher).await else {
+        return;
+    };
+    // The status stays as it is, for the sweep to decide on.
+    let ended = TxnRecord { ended: true, ..record };
+    if let Err(error) = put_state(backend, record_key, &ended, Some(&etag), cipher).await {
+        tracing::debug!(
+            target: "s3db::txn",
+            record_key,
+            cause = %crate::redact::cause(error.as_ref()),
+            "couldn't mark a failed transaction as ended"
+        );
+    }
 }
 
 /// [`put_json`] for a transaction's own records and locks. Never replayed: once
@@ -379,13 +468,31 @@ pub async fn run_with_publisher(
         ops,
         sealed_hashes: sealed.iter().map(|body| sealed_hash(body)).collect(),
         swept_at_ms: None,
+        ended: false,
     };
-    match put_state(backend, &record_key, &record, None, cipher).await? {
-        Cas::Ok => {}
+    let outcome = match put_state(backend, &record_key, &record, None, cipher).await {
+        Ok(Cas::Ok) => apply_recorded(backend, cipher, record, sealed, publisher).await,
         // A random 128-bit id colliding with another in-flight transaction
         // is astronomically unlikely -- not worth a retry-with-new-id loop.
-        Cas::Conflict => bail!("transaction id collision on {txn_id} (should never happen)"),
+        Ok(Cas::Conflict) => bail!("transaction id collision on {txn_id} (should never happen)"),
+        Err(error) => Err(error),
+    };
+    if outcome.is_err() {
+        mark_ended(backend, cipher, &record_key).await;
     }
+    outcome
+}
+
+/// [`run_with_publisher`] once `record` is stored. On an error the record is
+/// still there, for a sweep to undo what this did.
+async fn apply_recorded(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    record: TxnRecord,
+    sealed: Vec<Vec<u8>>,
+    publisher: &dyn ChangePublisher,
+) -> Result<Cas> {
+    let record_key = txn_key(&record.txn_id);
     // `put_cas`/`put_json` only ever return `Cas`, never the etag of what
     // they just wrote -- this extra read is what step 4 below needs to
     // CAS the record from `Preparing` to `Committed`.
@@ -394,8 +501,9 @@ pub async fn run_with_publisher(
     // running ahead, or this attempt having stalled) may have claimed it, and
     // even deleted it, in between. Committing over the etag it left would
     // report success for keys that sweep is about to roll back. Nothing is
-    // written yet, so the record is all the sweep's to clean up.
+    // written yet nor will be, so there is nothing to remember either.
     if record_etag.is_none() || stored.status != TxnStatus::Preparing {
+        forget_attempt(backend, &record.txn_id).await;
         return Ok(Cas::Conflict);
     }
 
@@ -405,8 +513,8 @@ pub async fn run_with_publisher(
             // Somebody else's data is there -- undo what this attempt created
             // up to here and give up. This op is included in case its write
             // did land and only the reply was lost.
-            rollback_own(backend, &record, index + 1).await?;
-            delete_object(backend, &record_key).await;
+            rollback_own(backend, record.writes().take(index + 1)).await?;
+            forget_attempt(backend, &record.txn_id).await;
             return Ok(Cas::Conflict);
         }
         // An op taken over from an earlier attempt counts too: that attempt
@@ -436,31 +544,31 @@ pub async fn run_with_publisher(
         // wrote, never a key somebody else has rewritten. `pending_events` is
         // dropped, unpublished -- this transaction never reached Committed.
         Cas::Conflict => {
-            rollback_own(backend, &committed, committed.ops.len()).await?;
-            delete_object(backend, &record_key).await;
+            rollback_own(backend, committed.writes()).await?;
+            forget_attempt(backend, &committed.txn_id).await;
             Ok(Cas::Conflict)
         }
     }
 }
 
-/// Deletes whatever the first `attempted` ops of `record` created and nobody
-/// has rewritten since. Idempotent, and safe to run from several places at
-/// once: the hash ties each key to this one attempt, and the conditional
-/// delete covers a write landing between the read and the delete.
+/// Deletes whichever of an attempt's `writes` landed and nobody has rewritten
+/// since. Idempotent, and safe to run from several places at once: the hash ties
+/// each key to this one attempt, and the conditional delete covers a write
+/// landing between the read and the delete.
 ///
 /// A failed delete is an error, not something to skip: the caller must keep
 /// the record, which is all a later sweep has to finish the job with.
-async fn rollback_own(backend: &dyn Backend, record: &TxnRecord, attempted: usize) -> Result<()> {
-    for (op, hash) in record.ops.iter().zip(&record.sealed_hashes).take(attempted) {
+async fn rollback_own(backend: &dyn Backend, writes: impl IntoIterator<Item = OwnWrite>) -> Result<()> {
+    for write in writes {
         // Records stored before `run` refused it: nothing was written there.
-        if op.key.is_empty() {
+        if write.key.is_empty() {
             continue;
         }
-        let (sealed, etag) = backend.get_uncached(&op.key).await?;
+        let (sealed, etag) = backend.get_uncached(&write.key).await?;
         let Some(etag) = etag else { continue };
-        if sealed_hash(&sealed) == *hash {
+        if sealed_hash(&sealed) == write.sealed_hash {
             // A conflict means the key has just changed hands or is gone.
-            let _ = backend.delete_cas(&op.key, &etag).await?;
+            let _ = backend.delete_cas(&write.key, &etag).await?;
         }
     }
     Ok(())
@@ -513,11 +621,21 @@ async fn rollback_by_value(backend: &dyn Backend, cipher: &Cipher, record: &TxnR
 /// rolled back.
 ///
 /// The record of what it rolled back stays until a call at least `max_age`
-/// later. Nothing tells a dead process from a stalled one, and a stalled `run`
-/// can still create one key before it finds out: that later call deletes it, and
-/// doesn't count the transaction again. A `run` stalled for even longer than
-/// that, and that then dies before undoing its write, leaves that key behind:
-/// choose `max_age` well above the longest pause a live process can have.
+/// later, which looks at its keys again without counting the transaction again.
+/// Nothing tells a dead process from a stalled one, and a stalled `run` can
+/// still create one key, however late, before it finds out or dies. So unless
+/// the `run` returned, an object with the batch's keys and no values then stays
+/// under `.conf/txn-aborted/`, and every call checks those keys: whatever such a
+/// `run` creates is gone after the next call. Until then the key is taken, and
+/// even the same batch conflicts there.
+///
+/// That is one small object for good, and one more read plus one per key in
+/// each call, for every `run` that died or was cancelled halfway. If they ever
+/// add up, the ones older than every process that could still be running can be
+/// deleted by hand.
+///
+/// All the processes that sweep a bucket have to be on this version: an older
+/// one forgets the transactions it rolls back.
 ///
 /// # Errors
 ///
@@ -527,6 +645,13 @@ async fn rollback_by_value(backend: &dyn Backend, cipher: &Cipher, record: &TxnR
 pub async fn recover_stale(backend: &dyn Backend, cipher: &Cipher, max_age: Duration) -> Result<usize> {
     let mut recovered = 0;
     let mut first_failure = None;
+    // First, so that what this call adds below isn't looked at twice.
+    for key in list_all_keys(backend, ABORTED_PREFIX).await? {
+        if let Err(error) = recheck_aborted(backend, cipher, &key).await {
+            warn_skipped(&key, &error);
+            first_failure.get_or_insert(error.context(format!("checking {key}")));
+        }
+    }
     for key in list_all_keys(backend, &format!("{TXN_PREFIX}/")).await? {
         match recover_record(backend, cipher, &key, max_age).await {
             Ok(rolled_back) => recovered += usize::from(rolled_back),
@@ -547,6 +672,28 @@ pub(crate) fn warn_skipped(record_key: &str, error: &anyhow::Error) {
         cause = %crate::redact::cause(error.as_ref()),
         "couldn't process a transaction record, skipping it"
     );
+}
+
+/// Deletes what an attempt created after it had been given up.
+async fn recheck_aborted(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<()> {
+    let (attempt, _) = get_json_uncached::<AbortedAttempt>(backend, key, cipher).await?;
+    rollback_own(backend, attempt.writes).await
+}
+
+/// Leaves an [`AbortedAttempt`] in place of the record at `key`.
+async fn retire_record(backend: &dyn Backend, cipher: &Cipher, key: &str, record: &TxnRecord) -> Result<()> {
+    if !record.ended
+        && let Some(aborted_key) = aborted_key(key)
+    {
+        let attempt = AbortedAttempt {
+            writes: record.writes().collect(),
+        };
+        // A conflict means a sweep that didn't get to delete the record, or is
+        // about to, has already stored it.
+        let _ = put_state(backend, &aborted_key, &attempt, None, cipher).await?;
+    }
+    delete_object(backend, key).await;
+    Ok(())
 }
 
 /// [`recover_stale`] for one record. Returns whether it was rolled back.
@@ -571,8 +718,8 @@ async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_a
         TxnStatus::Aborting if !record.has_hashes() => Ok(false),
         TxnStatus::Aborting if let Some(swept_at_ms) = record.swept_at_ms => {
             if now.saturating_sub(swept_at_ms) > cutoff_ms {
-                rollback_own(backend, &record, record.ops.len()).await?;
-                delete_object(backend, key).await;
+                rollback_own(backend, record.writes()).await?;
+                retire_record(backend, cipher, key, &record).await?;
             }
             Ok(false)
         }
@@ -592,7 +739,7 @@ async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_a
                 return Ok(false);
             }
             if has_hashes {
-                rollback_own(backend, &aborting, aborting.ops.len()).await?;
+                rollback_own(backend, aborting.writes()).await?;
             } else {
                 // Not twice: by value, a second look could take a retry's
                 // committed write for this attempt's.

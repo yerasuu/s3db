@@ -6,9 +6,11 @@ use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone, UPDATE_BASE_BACKOFF};
 use crate::lsm::LeaseRecord;
+use crate::txn::{ABORTED_PREFIX, AbortedAttempt, aborted_key, sealed_hash};
 use anyhow::Result;
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 /// Where [`crate::txn`] and [`crate::txn_update`] keep their records and locks.
 const TXN_PREFIXES: [&str; 2] = [".conf/txn/", ".conf/txn-update/"];
@@ -158,6 +160,11 @@ async fn reencrypt_one(
 #[derive(Default)]
 struct Held {
     in_transaction: HashSet<String>,
+    /// By key, the hashes of what a transaction already given up may write
+    /// there. Unlike the above it isn't waited for, since it may be there for
+    /// good: only those exact bytes are left for the sweep, and anything else at
+    /// the key is somebody else's.
+    aborted: HashMap<String, Vec<String>>,
     pending_deletes: Vec<PendingDelete>,
 }
 
@@ -189,14 +196,24 @@ impl Held {
                 .split_once(TOMBSTONE_DIR)
                 .and_then(|(collection, name)| Some((collection, name.strip_suffix(".json")?)));
             let is_txn = TXN_PREFIXES.iter().any(|prefix| key.starts_with(prefix));
-            if tombstone_of.is_none() && !is_txn {
+            let mut is_aborted = key.starts_with(ABORTED_PREFIX);
+            if tombstone_of.is_none() && !is_txn && !is_aborted {
                 continue;
             }
             backend.evict(key);
-            let (sealed, etag) = backend.get(key).await?;
+            let (mut sealed, mut etag) = backend.get(key).await?;
+            let mut key = Cow::Borrowed(key);
+            // A sweep may have replaced the record since it was listed.
+            if etag.is_none()
+                && let Some(replacement) = aborted_key(&key)
+            {
+                (sealed, etag) = backend.get_uncached(&replacement).await?;
+                key = Cow::Owned(replacement);
+                is_aborted = true;
+            }
             // One that doesn't open is reported later, with everything else
             // that doesn't.
-            let (Some(_), Ok(plain)) = (etag, cipher.open(key, &sealed)) else {
+            let (Some(_), Ok(plain)) = (etag, cipher.open(&key, &sealed)) else {
                 continue;
             };
             if let Some((collection, name)) = tombstone_of {
@@ -212,6 +229,12 @@ impl Held {
                         etag,
                     });
                 }
+            } else if is_aborted {
+                if let Ok(attempt) = crate::msgpack::from_slice::<AbortedAttempt>(&plain) {
+                    for write in attempt.writes {
+                        held.aborted.entry(write.key).or_default().push(write.sealed_hash);
+                    }
+                }
             } else if let Ok(record) = crate::msgpack::from_slice::<TxnKeys>(&plain) {
                 held.in_transaction.extend(record.ops.into_iter().map(|op| op.key));
             }
@@ -221,6 +244,13 @@ impl Held {
 
     fn reason(&self, cipher: &Cipher, key: &str, sealed: &[u8], etag: &str) -> Option<SkipReason> {
         if TXN_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) || self.in_transaction.contains(key) {
+            return Some(SkipReason::InTransaction);
+        }
+        if self
+            .aborted
+            .get(key)
+            .is_some_and(|hashes| hashes.contains(&sealed_hash(sealed)))
+        {
             return Some(SkipReason::InTransaction);
         }
         // A tombstone doesn't say its entry's key: that takes the collection's
