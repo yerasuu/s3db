@@ -248,7 +248,7 @@ an LSM table supports one writer; open it read-only to read it",
     /// Gives the lease up, so another writer doesn't have to wait out the TTL.
     /// Best-effort: a lease that outlives its holder is exactly what the TTL
     /// is for, so a failure is only logged.
-    pub async fn release(self, backend: &dyn Backend, cipher: &Cipher) {
+    pub async fn release(mut self, backend: &dyn Backend, cipher: &Cipher) {
         if let Err(error) = self.try_release(backend, cipher).await {
             tracing::warn!(
                 target: "s3db::lsm",
@@ -259,23 +259,21 @@ an LSM table supports one writer; open it read-only to read it",
         }
     }
 
-    async fn try_release(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
+    /// Recognises its own record by etag, not by holder: a restarted process has
+    /// the id of the one it replaced, and deleting its lease would hand the table
+    /// to a third one while it writes.
+    async fn try_release(&mut self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         let key = lease_key(&self.root);
-        // Against an etag from before the last renewal the delete conflicts,
-        // which would look like someone else's lease and leave this one held.
-        backend.evict(&key);
-        let (current, etag) = get_json::<LeaseRecord>(backend, &key, cipher).await?;
-        // Never delete a lease that is no longer ours -- that would hand the
-        // table to a third process while the current holder is mid-write. The
-        // delete is conditional because it may stop being ours after this read.
-        let Some(etag) = etag.filter(|_| current.holder_id == self.holder_id) else {
+        self.settle_unconfirmed(backend, &key).await?;
+        let Some(etag) = self.etag.as_deref() else {
             return Ok(());
         };
-        if backend.delete_cas(&key, &etag).await.is_err() {
+        // A conflict, here or below, is someone else's lease.
+        if backend.delete_cas(&key, etag).await.is_err() {
             // A driver from before `delete_cas` existed has no conditional
             // delete, but every one has a conditional write.
             let released = seal(cipher, &key, &LeaseRecord::default())?;
-            backend.put_cas(&key, released, Some(&etag)).await?;
+            backend.put_cas(&key, released, Some(etag)).await?;
         }
         Ok(())
     }

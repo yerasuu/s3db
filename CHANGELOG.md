@@ -298,6 +298,8 @@ Changes since v0.6.3.
 - A table whose renewal finds its lease taken over stops writing at once, not
   when its last renewal expires, and doesn't publish a flush already under way.
   `Table::release_lease` waits for a flush under way.
+- Releasing a lease that another process took over under the same holder id no
+  longer frees that process's lease.
 
 ### Encryption
 

@@ -24,13 +24,12 @@ fn cipher() -> Cipher {
 }
 
 /// Has a process called `taker` take the lease over right after the next write
-/// or read of it.
+/// of it.
 #[derive(Debug)]
 struct Overtaken {
     inner: Arc<dyn Backend>,
     taker: &'static str,
     after_next_write: AtomicBool,
-    after_next_read: AtomicBool,
     /// What becomes of the write after which the next read fails.
     next_write: Mutex<Option<Interrupted>>,
     fail_next_read: AtomicBool,
@@ -65,7 +64,6 @@ impl Overtaken {
             })),
             taker,
             after_next_write: AtomicBool::new(false),
-            after_next_read: AtomicBool::new(false),
             next_write: Mutex::new(None),
             fail_next_read: AtomicBool::new(false),
             without_delete_cas: false,
@@ -103,11 +101,7 @@ impl Backend for Overtaken {
         if self.fail_next_read.swap(false, Ordering::SeqCst) {
             bail!("connection reset");
         }
-        let answer = self.inner.get(key).await;
-        if self.after_next_read.swap(false, Ordering::SeqCst) {
-            self.take_over().await;
-        }
-        answer
+        self.inner.get(key).await
     }
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
@@ -194,14 +188,38 @@ async fn a_lease_taken_over_while_being_renewed_is_lost_for_good() {
     }
 }
 
+/// Not even one with its own id, as a restarted process has: a third one would
+/// acquire it at once, next to a holder that is alive.
 #[tokio::test]
-async fn releasing_does_not_delete_a_lease_taken_over_meanwhile() {
-    let dir = tempfile::tempdir().unwrap();
-    let backend = Overtaken::new(dir.path(), "second");
-    let lease = backend.acquire(EXPIRED).await.unwrap();
-    backend.after_next_read.store(true, Ordering::SeqCst);
-    lease.release(&backend, &cipher()).await;
-    assert_eq!(backend.holder().await.as_deref(), Some("second"));
+async fn releasing_leaves_a_lease_someone_took_over() {
+    for taker in TAKERS {
+        for without_delete_cas in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut backend = Overtaken::new(dir.path(), taker);
+            backend.without_delete_cas = without_delete_cas;
+            let lease = backend.acquire(EXPIRED).await.unwrap();
+            backend.take_over().await;
+            lease.release(&backend, &cipher()).await;
+            assert_eq!(
+                backend.holder().await.as_deref(),
+                Some(taker),
+                "released someone else's"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn releasing_after_an_interrupted_renewal_frees_the_lease() {
+    for interrupted in [Interrupted::Unread, Interrupted::ReportedFailed, Interrupted::Lost] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Overtaken::new(dir.path(), "nobody");
+        let mut lease = backend.acquire(TTL).await.unwrap();
+        *backend.next_write.lock().unwrap() = Some(interrupted);
+        assert!(lease.renew(&backend, &cipher()).await.is_err());
+        lease.release(&backend, &cipher()).await;
+        assert_eq!(backend.holder().await, None, "{interrupted:?}");
+    }
 }
 
 /// The cache remembers the lease from before a renewal that went around it.
@@ -285,18 +303,6 @@ async fn a_backend_without_a_conditional_delete_releases_the_lease_too() {
         .await
         .unwrap();
     assert_eq!(backend.holder().await.as_deref(), Some("other"));
-
-    let dir = tempfile::tempdir().unwrap();
-    let mut backend = Overtaken::new(dir.path(), "second");
-    backend.without_delete_cas = true;
-    let lease = backend.acquire(EXPIRED).await.unwrap();
-    backend.after_next_read.store(true, Ordering::SeqCst);
-    lease.release(&backend, &cipher()).await;
-    assert_eq!(
-        backend.holder().await.as_deref(),
-        Some("second"),
-        "released someone else's"
-    );
 }
 
 /// It would leave the table unguarded while looking guarded.
