@@ -587,8 +587,11 @@ async fn copy_body(
     dest.flush().await.with_context(|| format!("writing {dest_name}"))
 }
 
-pub fn is_not_found<E: std::error::Error + 'static>(err: &SdkError<E, HttpResponse>) -> bool {
-    raw_status(err) == Some(404)
+/// The key doesn't exist. A missing bucket answers 404 as well, but says
+/// nothing about any key: taken for this, a mistyped bucket name would read as
+/// an empty database.
+pub fn is_not_found<E: ProvideErrorMetadata>(err: &SdkError<E, HttpResponse>) -> bool {
+    raw_status(err) == Some(404) && err.code() != Some("NoSuchBucket")
 }
 
 /// CAS precondition failure. AWS returns 412; several S3-compatible

@@ -1,0 +1,232 @@
+//! The S3 driver against a loopback fake of the service: how it reads the
+//! answers AWS S3, R2 and broken endpoints give. Nothing here leaves the
+//! machine.
+
+use s3db::{Backend, BackendConfig, Cas, RetryBackend, S3Params, build_backend};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Endpoint {
+    /// Answers as AWS documents it.
+    Aws,
+    /// Every request is a `404 NoSuchBucket`.
+    NoSuchBucket,
+}
+
+struct Request {
+    method: String,
+    key: String,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+struct Response {
+    status: u16,
+    etag: Option<String>,
+    body: Vec<u8>,
+}
+
+struct Fake {
+    endpoint: Endpoint,
+    /// Key to body and version, the version being its etag.
+    objects: Mutex<BTreeMap<String, (Vec<u8>, usize)>>,
+    writes: AtomicUsize,
+    /// `METHOD key` of every request, in order.
+    seen: Mutex<Vec<String>>,
+}
+
+impl Fake {
+    async fn start(endpoint: Endpoint) -> (Arc<Fake>, Arc<dyn Backend>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fake = Arc::new(Fake {
+            endpoint,
+            objects: Mutex::default(),
+            writes: AtomicUsize::new(1),
+            seen: Mutex::default(),
+        });
+        let accepting = Arc::clone(&fake);
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(Arc::clone(&accepting).serve(socket));
+            }
+        });
+        let backend = build_backend(&BackendConfig::S3(S3Params {
+            bucket: "b".to_string(),
+            region: None,
+            endpoint_url: Some(format!("http://{addr}")),
+            access_key_id: "AKIDEXAMPLE".to_string(),
+            secret_access_key: "secret".to_string().into(),
+            path_style: true,
+            allow_insecure_http: true,
+        }))
+        .unwrap();
+        (fake, backend)
+    }
+
+    /// Stores `body` as another writer would, and returns its etag.
+    fn store(&self, key: &str, body: &[u8]) -> String {
+        let version = self.writes.fetch_add(1, Ordering::Relaxed);
+        self.objects
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), (body.to_vec(), version));
+        etag(version)
+    }
+
+    fn keys(&self) -> Vec<String> {
+        self.objects.lock().unwrap().keys().cloned().collect()
+    }
+
+    fn count(&self, request: &str) -> usize {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with(request))
+            .count()
+    }
+
+    async fn serve(self: Arc<Self>, mut socket: TcpStream) {
+        while let Some(request) = read_request(&mut socket).await {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", request.method, request.key));
+            let response = self.answer(&request);
+            let mut out = format!("HTTP/1.1 {} X\r\n", response.status);
+            if let Some(etag) = response.etag {
+                out.push_str(&format!("ETag: {etag}\r\n"));
+            }
+            if response.status != 204 {
+                out.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
+            }
+            out.push_str("\r\n");
+            if socket
+                .write_all(&[out.as_bytes(), &response.body].concat())
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    fn answer(&self, request: &Request) -> Response {
+        if self.endpoint == Endpoint::NoSuchBucket {
+            return error(404, "NoSuchBucket");
+        }
+        let stored = self.objects.lock().unwrap().get(&request.key).cloned();
+        let current = stored.as_ref().map(|(_, version)| etag(*version));
+        let if_match = request.headers.get("if-match");
+        match request.method.as_str() {
+            "GET" => match stored {
+                Some((body, version)) => Response {
+                    status: 200,
+                    etag: Some(etag(version)),
+                    body,
+                },
+                None => error(404, "NoSuchKey"),
+            },
+            "PUT" | "DELETE" if if_match.is_some() && current.is_none() => error(404, "NoSuchKey"),
+            "PUT" | "DELETE" if if_match.is_some() && current.as_ref() != if_match => error(412, "PreconditionFailed"),
+            "PUT" if request.headers.contains_key("if-none-match") && current.is_some() => {
+                error(412, "PreconditionFailed")
+            }
+            "PUT" => Response {
+                status: 200,
+                etag: Some(self.store(&request.key, &request.body)),
+                body: Vec::new(),
+            },
+            "DELETE" => {
+                self.objects.lock().unwrap().remove(&request.key);
+                Response {
+                    status: 204,
+                    etag: None,
+                    body: Vec::new(),
+                }
+            }
+            other => panic!("unexpected {other}"),
+        }
+    }
+}
+
+fn etag(version: usize) -> String {
+    format!("\"v{version}\"")
+}
+
+fn error(status: u16, code: &str) -> Response {
+    Response {
+        status,
+        etag: None,
+        body: format!("<?xml version=\"1.0\"?><Error><Code>{code}</Code><Message>fake</Message></Error>").into_bytes(),
+    }
+}
+
+async fn read_request(socket: &mut TcpStream) -> Option<Request> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(socket.read_u8().await.ok()?);
+    }
+    let head = String::from_utf8(head).unwrap();
+    let mut lines = head.lines();
+    let mut request_line = lines.next().unwrap().split(' ');
+    let method = request_line.next().unwrap().to_string();
+    let target = request_line.next().unwrap();
+    let path = target.split('?').next().unwrap();
+    let key = path.strip_prefix("/b/").unwrap_or_default().to_string();
+    let headers: BTreeMap<String, String> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string()))
+        .collect();
+    let mut body = vec![0; headers.get("content-length").map_or(0, |len| len.parse().unwrap())];
+    socket.read_exact(&mut body).await.ok()?;
+    Some(Request {
+        method,
+        key,
+        headers,
+        body,
+    })
+}
+
+fn retrying(backend: Arc<dyn Backend>) -> RetryBackend {
+    RetryBackend::new(backend, 3, Duration::from_millis(1))
+}
+
+/// `NoSuchBucket` is a 404 too. Read as "no such key", a mistyped bucket name
+/// is an empty database whose deletes all succeed.
+#[tokio::test]
+async fn a_missing_bucket_is_an_error_not_an_absent_key() {
+    let (fake, s3) = Fake::start(Endpoint::NoSuchBucket).await;
+    let s3 = retrying(s3);
+
+    let err = s3.get("k").await.unwrap_err();
+    assert!(format!("{err:#}").contains("NoSuchBucket"), "{err:#}");
+    assert_eq!(fake.count("GET k"), 1, "no retry can make the bucket exist");
+    assert!(s3.delete_cas("k", "\"v1\"").await.is_err());
+
+    let outcome = s3.delete("k").await.unwrap();
+    assert_eq!((outcome.attempted, outcome.confirmed), (1, 0));
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn a_download_from_a_missing_bucket_does_not_blame_the_key() {
+    let (_fake, s3) = Fake::start(Endpoint::NoSuchBucket).await;
+    let err = s3.get_stream_to("k", &mut Vec::new()).await.unwrap_err();
+    assert!(format!("{err:#}").contains("NoSuchBucket"), "{err:#}");
+}
+
+#[tokio::test]
+async fn an_absent_key_in_an_existing_bucket_is_not_an_error() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    assert_eq!(s3.get("k").await.unwrap(), (Vec::new(), None));
+    assert_eq!(s3.delete_cas("k", "\"v1\"").await.unwrap(), Cas::Conflict);
+    assert_eq!(s3.delete("k").await.unwrap().confirmed, 1);
+    assert!(fake.keys().is_empty());
+}

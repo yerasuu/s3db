@@ -147,6 +147,8 @@ Changes since v0.6.3.
   `RetryBackend`, or treat the error as "may have been applied".
 - `s3`/`r2`: requests now time out; an object with no `ETag` is an error
   instead of "not found".
+- `s3`/`r2`: a bucket that doesn't exist is an error. It used to read as an
+  empty one: every key absent and every `delete` confirmed.
 - `local`: etags are never reissued after a delete.
 - `local` files engine: invalid keys are permanent errors, and listing a page
   stops at its end.
