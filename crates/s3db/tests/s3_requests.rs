@@ -273,10 +273,16 @@ async fn a_write_to_a_key_too_long_for_s3_does_not_stay_queued() {
 async fn a_queued_write_to_a_key_too_long_for_s3_is_dropped() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("spool");
-    let local = LocalBackend::new(&LocalParams {
+    let params = |engine| LocalParams {
         bucket: dir.path().join("data").to_string_lossy().into_owned(),
-        engine: LocalEngine::Files,
-    });
+        engine,
+    };
+    // Data of the other engine makes this one refuse whatever the key is, which
+    // queues the write without ever judging the key.
+    let redb = LocalBackend::new(&params(LocalEngine::Redb));
+    redb.put_cas("seed", b"v".to_vec(), None).await.unwrap();
+    drop(redb);
+    let local = LocalBackend::new(&params(LocalEngine::Files));
     let dead = SpooledBackend::new(Arc::new(local), &root);
     assert!(dead.put_cas(&too_long(), b"v".to_vec(), None).await.is_err());
     drop(dead);
