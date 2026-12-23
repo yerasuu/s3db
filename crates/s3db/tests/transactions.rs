@@ -438,6 +438,35 @@ async fn a_lock_that_could_not_be_released_is_released_by_the_sweep() {
     assert_eq!(value(&backend, "data/a").await, Some(1));
 }
 
+/// Two sweeps find the same orphan lock. The slower one, on a backend without
+/// conditional deletes, must not delete the lock taken once the other freed it.
+#[tokio::test]
+async fn a_slow_sweep_keeps_the_lock_of_a_new_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    let lock = format!("{UPDATES}.locks/a.json");
+    let orphan = serde_json::json!({ "txn_id": "gone", "acquired_at_ms": 1 });
+    put_json(&*backend, &lock, &orphan, None, &cipher()).await.unwrap();
+    backend.inject(Call::DeleteCas, ".locks/", Fault::Unsupported);
+    let (reached, resume) = backend.stall(Call::Get, "gone.json");
+    let slow = tokio::spawn({
+        let backend = Arc::clone(&backend);
+        async move { sweep_updates(&backend).await }
+    });
+    reached.acquire().await.unwrap().forget();
+    backend.inner.delete(&lock).await.unwrap();
+    let taken = serde_json::json!({ "txn_id": "new", "acquired_at_ms": 2 });
+    put_json(&backend.inner, &lock, &taken, None, &cipher()).await.unwrap();
+
+    resume.add_permits(1);
+    slow.await.unwrap();
+
+    let (left, _) = get_json::<serde_json::Value>(&*backend, &lock, &cipher())
+        .await
+        .unwrap();
+    assert_eq!(left, taken);
+}
+
 /// A record and its locks exactly as 0.6.3 and earlier wrote them.
 async fn put_old_update_record(backend: &Faulty, etags: [&str; 2], locked: &[&str]) {
     let record = serde_json::json!({

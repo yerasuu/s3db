@@ -434,12 +434,23 @@ async fn release(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, ops: &[Up
 }
 
 /// Deletes the lock at `key` as it was when `etag` was read.
+///
+/// On a backend without [`Backend::delete_cas`] that is only checked just
+/// before the delete: a lock released and taken again between those two
+/// requests is still deleted, and its owner loses its exclusion. Nothing short
+/// of a conditional delete closes that.
 async fn delete_lock(backend: &dyn Backend, key: &str, etag: &str) -> Result<()> {
     match backend.delete_cas(key, etag).await {
         Ok(_) => Ok(()),
-        // A backend without conditional deletes. The lock was the expected one
-        // a moment ago, and one that is never released blocks its key for good.
-        Err(error) if crate::backend::is_permanent(&error) => delete_confirmed(backend, key).await,
+        // A backend without conditional deletes. Not deleting at all isn't an
+        // option: a lock that is never released blocks its key for good.
+        Err(error) if crate::backend::is_permanent(&error) => {
+            backend.evict(key);
+            if backend.get(key).await?.1.as_deref() != Some(etag) {
+                return Ok(());
+            }
+            delete_confirmed(backend, key).await
+        }
         Err(error) => Err(error),
     }
 }
