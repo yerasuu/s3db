@@ -37,6 +37,11 @@
   or older, can hold such a row; it used to be returned with values of another
   type. The error names its key, and deleting that key clears it.
 
+### Encryption
+
+- Key derivation wipes Argon2id's 64 MiB of working memory before freeing it.
+  The key could be computed from what was left there.
+
 ## v0.7.0 - 2026-12-23
 
 ### Upgrading and compatibility

@@ -4,7 +4,7 @@
 //! anything in [`crate::stream`], only this file.
 
 use anyhow::{Context, Result};
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use zeroize::Zeroizing;
 
 pub const SALT_LEN: usize = 16;
@@ -53,6 +53,26 @@ fn argon2() -> Result<Argon2<'static>> {
     Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
 }
 
+/// Hashes with working memory of its own, wiped before it is freed: the key can
+/// be computed from its last block alone, without the passphrase or any of the
+/// work. `Argon2::hash_password_into` frees that memory as it is, whatever the
+/// crate's `zeroize` feature says.
+fn hash(argon2: &Argon2, passphrase: &str, salt: &[u8; SALT_LEN]) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    let blocks = argon2.params().block_count();
+    let mut memory = Zeroizing::new(Vec::new());
+    // Reserved apart so that a machine without this much memory gets an error
+    // instead of an abort.
+    memory
+        .try_reserve_exact(blocks)
+        .context("allocating Argon2id's working memory")?;
+    memory.resize(blocks, Block::new());
+    let mut key_bytes = Zeroizing::new([0u8; KEY_LEN]);
+    argon2
+        .hash_password_into_with_memory(passphrase.as_bytes(), salt, key_bytes.as_mut(), memory.as_mut_slice())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(key_bytes)
+}
+
 /// Derives raw AEAD key material from a passphrase + salt via Argon2id, at
 /// the parameters [`KDF_VERSION`] names.
 ///
@@ -62,11 +82,7 @@ fn argon2() -> Result<Argon2<'static>> {
 /// so the material is wiped once the caller has built its cipher, without
 /// this function having to guess when that is.
 pub(crate) fn derive(passphrase: &str, salt: &[u8; SALT_LEN]) -> Result<Zeroizing<[u8; KEY_LEN]>> {
-    let mut key_bytes = Zeroizing::new([0u8; KEY_LEN]);
-    argon2()?
-        .hash_password_into(passphrase.as_bytes(), salt, key_bytes.as_mut())
-        .map_err(|e| anyhow::anyhow!("deriving encryption key: {e}"))?;
-    Ok(key_bytes)
+    hash(&argon2()?, passphrase, salt).context("deriving encryption key")
 }
 
 /// Re-derives the key material a bucket bootstrapped **before**
@@ -78,11 +94,7 @@ pub(crate) fn derive(passphrase: &str, salt: &[u8; SALT_LEN]) -> Result<Zeroizin
 /// therefore has to reproduce that key byte-for-byte to wrap it. Nothing
 /// derives new keys this way: [`derive()`] is what every live path uses.
 pub(crate) fn derive_legacy_v0(passphrase: &str, salt: &[u8; SALT_LEN]) -> Result<Zeroizing<[u8; KEY_LEN]>> {
-    let mut key_bytes = Zeroizing::new([0u8; KEY_LEN]);
-    Argon2::default()
-        .hash_password_into(passphrase.as_bytes(), salt, key_bytes.as_mut())
-        .map_err(|e| anyhow::anyhow!("deriving the pre-{KDF_VERSION} encryption key: {e}"))?;
-    Ok(key_bytes)
+    hash(&Argon2::default(), passphrase, salt).with_context(|| format!("deriving the pre-{KDF_VERSION} encryption key"))
 }
 
 /// A fresh random 32-byte key, for a caller that wants a key nobody derived
