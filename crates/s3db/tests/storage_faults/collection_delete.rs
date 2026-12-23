@@ -260,3 +260,26 @@ async fn the_sweep_leaves_the_tombstone_of_a_later_delete() {
     USERS.restore::<u32>(backend.as_ref(), &cipher, "a").await.unwrap();
     assert_eq!(value(&backend, &cipher).await, Some(2));
 }
+
+/// While the first delete is still archiving, the entry is deleted, written
+/// again and deleted again. What `restore` owes is the last value.
+#[tokio::test]
+async fn a_slow_delete_does_not_take_over_the_tombstone_of_a_later_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    write(&backend, &cipher, 1).await;
+    let etag = backend.get(ENTRY).await.unwrap().1.unwrap();
+
+    let (other, other_cipher) = (backend.sibling(), Arc::clone(&cipher));
+    let meanwhile = async move {
+        USERS.delete(other.as_ref(), &other_cipher, "a").await.unwrap();
+        write(&other, &other_cipher, 2).await;
+        USERS.delete(other.as_ref(), &other_cipher, "a").await.unwrap();
+    };
+    let archive = format!("users/.history/a/{etag}.json");
+    backend.next(Op::Put, &archive, Fault::After(Box::pin(meanwhile)));
+    USERS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+
+    USERS.restore::<u32>(backend.as_ref(), &cipher, "a").await.unwrap();
+    assert_eq!(value(&backend, &cipher).await, Some(2));
+}

@@ -580,6 +580,14 @@ impl Collection {
         // Only its etag: a tombstone that doesn't open is no reason to keep the
         // entry, and may well be sealed under the same lost key.
         let (_, tomb_etag) = backend.get(&tombstone_key).await?;
+        // Asked again now that the tombstone's version is known. Were this
+        // generation already gone, that tombstone could be a later delete's,
+        // and pointing it back at this one would lose the newer value. From
+        // here on such a delete changes its etag, and the write below fails.
+        backend.evict(&key);
+        if backend.get(&key).await?.1.as_deref() != Some(etag) {
+            return Ok(SoftPurge::Raced);
+        }
         let pending = Tombstone {
             deleted_at_ms: now_ms(),
             purge_state: PurgeState::Pending,

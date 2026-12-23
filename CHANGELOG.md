@@ -222,7 +222,9 @@ Changes since v0.6.3.
 - `Collection::delete` and purge retries delete only the version they
   archived; history listings leave out nested names.
 - `Collection::restore` and `gc::sweep` no longer remove the tombstone of a delete
-  made while they run, which left that delete impossible to undo.
+  made while they run, which left that delete impossible to undo. A slow
+  `delete` no longer makes `restore` bring back a value older than the last one
+  deleted.
 - `Blob::delete` keeps nested blobs, and the parts of a blob being created under
   the same name at the same time.
 - TTL: a later sweep finishes an expiry that failed halfway, and one failing
