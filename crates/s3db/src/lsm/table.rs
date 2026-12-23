@@ -10,7 +10,7 @@
 
 use super::compactor::{self, CompactionReport};
 use super::lease::WriterLease;
-use super::manifest::{self, Generation, ManifestEntry};
+use super::manifest::{self, Generation, Manifest, ManifestEntry};
 use super::memtable::MemValue;
 use super::value::{Schema, Value};
 use super::wal::{RecoveredWal, WalLock};
@@ -238,7 +238,9 @@ impl Table {
     /// flush that isn't its own: another writer has published since, or the log
     /// was restored from a copy. They would replace newer rows, and nothing says
     /// which ones, so what to do with them is the caller's decision; with the log
-    /// moved away the table opens without them. Telling takes reading the
+    /// moved away the table opens without them. The same goes for a manifest older
+    /// than the one the log follows, rows or not: someone put it back, and going
+    /// on from it would drop what was flushed since. Telling takes reading the
     /// manifest, so opening needs the bucket to be reachable.
     pub async fn open(config: TableConfig) -> Result<Self> {
         // Here and not at the first flush, which would fail with rows already
@@ -530,8 +532,18 @@ impl Table {
         }
     }
 
+    /// Every read of the manifest but the first goes through here, so that a
+    /// writer never answers from, or builds on, one older than its own last. A
+    /// read-only table has no such knowledge and takes what it finds.
+    async fn load_manifest(&self) -> Result<(Manifest, Option<String>)> {
+        // Before the request: a flush that ends during it makes the answer look
+        // old when it isn't.
+        let flushes = self.flushes.load(Ordering::Relaxed);
+        manifest::load_since(self.backend.as_ref(), &self.cipher, &self.root, flushes).await
+    }
+
     async fn get_from_sstables(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let (manifest, _) = manifest::load(self.backend.as_ref(), &self.cipher, &self.root).await?;
+        let (manifest, _) = self.load_manifest().await?;
         for entry in manifest.sstables.iter().rev() {
             if key < entry.min_key.as_slice() || key > entry.max_key.as_slice() {
                 continue; // key can't possibly be in this SSTable's range
@@ -664,7 +676,7 @@ impl Table {
     ) -> Result<BTreeMap<LsmKey, MemValue>> {
         let mut merged: BTreeMap<LsmKey, MemValue> = BTreeMap::new();
 
-        let (manifest, _) = manifest::load(self.backend.as_ref(), &self.cipher, &self.root).await?;
+        let (manifest, _) = self.load_manifest().await?;
         for entry in &manifest.sstables {
             if let Some(end) = end
                 && entry.min_key.as_slice() >= end
@@ -820,7 +832,7 @@ impl Table {
     /// rare.
     async fn publish(&self, rows: &Memtable, generation: Generation) -> Result<(ManifestEntry, usize)> {
         for _ in 0..MAX_PUBLISH_ATTEMPTS {
-            let (mut manifest, etag) = manifest::load(self.backend.as_ref(), &self.cipher, &self.root).await?;
+            let (mut manifest, etag) = self.load_manifest().await?;
             // Decided before building: every block and the footer bind this
             // key into their own AAD (see `sstable`'s module doc), so `build`
             // needs to know it up front, not after sealing.
@@ -893,7 +905,7 @@ impl Table {
     /// periodic maintenance job) checks this on whatever schedule it likes;
     /// nothing here compacts on its own.
     pub async fn should_compact(&self) -> Result<bool> {
-        let (manifest, _) = manifest::load(self.backend.as_ref(), &self.cipher, &self.root).await?;
+        let (manifest, _) = self.load_manifest().await?;
         Ok(compactor::should_compact(manifest.sstables.len()))
     }
 
@@ -907,12 +919,13 @@ impl Table {
     /// this `Table` handle at all.
     pub async fn compact(&self) -> Result<CompactionReport> {
         self.ensure_writable().await?;
-        compactor::compact(
+        compactor::compact_since(
             self.backend.as_ref(),
             &self.cipher,
             &self.root,
             self.schema.as_ref(),
             self.rows_per_block,
+            self.flushes.load(Ordering::Relaxed),
         )
         .await
     }
@@ -927,20 +940,26 @@ async fn settle_generation(log: &mut RecoveredWal, published: &Generation) -> Re
     if known || (log.follows.is_empty() && *published == Generation::default()) {
         return Ok(());
     }
-    if log.rows.is_empty() {
-        log.wal.reset().await?;
-    } else if log
-        .follows
-        .first()
-        .is_some_and(|oldest| published.flushes > oldest.flushes)
-    {
-        anyhow::bail!(
+    if let Some(oldest) = log.follows.first() {
+        // The table was at `oldest` once, so a manifest that isn't past it and
+        // isn't one the log knows comes from before.
+        anyhow::ensure!(
+            published.flushes > oldest.flushes,
+            "it follows flush {} and the table has an older manifest, at flush {}: someone put that one back, or \
+             deleted the newer one. Going on would lose what was flushed since. If it was restored on purpose, move \
+             the file away to open the table as it is",
+            oldest.flushes,
+            published.flushes
+        );
+        anyhow::ensure!(
+            log.rows.is_empty(),
             "it holds {} row(s) written before a flush that didn't come from it (the table is at flush {}): another \
              writer has published since, or this is an old copy of the log. Replaying it would put them over newer \
              rows. Move the file away to open the table without them",
             log.rows.len(),
             published.flushes
         );
+        log.wal.reset().await?;
     }
     log.wal.append_mark(published).await
 }

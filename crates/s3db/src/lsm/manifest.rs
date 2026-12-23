@@ -103,6 +103,32 @@ pub(crate) async fn load(backend: &dyn Backend, cipher: &Cipher, root: &str) -> 
     get_json(backend, &manifest_key(root), cipher).await
 }
 
+/// [`load`] for a writer that knows the table has had `flushes` of them: fails on
+/// a manifest from before the last one. An earlier one put back still opens, and
+/// building on it would drop every row flushed since.
+pub(crate) async fn load_since(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    root: &str,
+    flushes: u64,
+) -> Result<(Manifest, Option<String>)> {
+    let loaded = load(backend, cipher, root).await?;
+    if loaded.0.generation.flushes >= flushes {
+        return Ok(loaded);
+    }
+    // A cache may have kept one from before a write that went around it.
+    evict(backend, root);
+    let loaded = load(backend, cipher, root).await?;
+    let found = loaded.0.generation.flushes;
+    anyhow::ensure!(
+        found >= flushes,
+        "{} is an older manifest: it is at flush {found} and this table got to {flushes}. Someone put it back or \
+         deleted the newer one -- refusing to lose what was flushed since",
+        manifest_key(root)
+    );
+    Ok(loaded)
+}
+
 /// Has the next [`load`] ask the bucket, however fresh a cached manifest is.
 /// Another process may have compacted since, and then the one in the cache
 /// names SSTables that are gone.

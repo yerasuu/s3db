@@ -125,6 +125,11 @@ Changes since v0.6.3.
   own: another writer has published since, or the log is an old copy. They used
   to replace the newer rows. Move the log away to open the table without them.
   Opening for writing now reads the manifest, so it needs the bucket.
+- A writer refuses a manifest older than the one it last wrote or its log
+  follows, so an old copy put back in the bucket (or the manifest deleted) no
+  longer drops what was flushed since. After restoring or deleting a table on
+  purpose, move its log away too, even an empty one. Read-only tables and
+  `lsm::compact` can't tell.
 - `lsm::Manifest` has a new public field, `generation`.
 - LSM tables refuse a `put` or `put_typed` whose key is longer than 4 KiB
   (`SecondaryLsmIndex::put`: both keys together). Longer keys already stored can

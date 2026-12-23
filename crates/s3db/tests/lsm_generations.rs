@@ -300,3 +300,66 @@ async fn the_log_of_an_older_version_is_replayed_until_the_table_moves_on() {
     publish(&table, "k", "v2").await;
     b.refusal().await;
 }
+
+async fn stored_manifest(bucket: &Bucket) -> Vec<u8> {
+    bucket.inner.get(MANIFEST).await.unwrap().0
+}
+
+/// What anyone who can write to the bucket can do, without the key.
+async fn put_back(bucket: &Bucket, manifest: Vec<u8>) {
+    let (_, etag) = bucket.inner.get(MANIFEST).await.unwrap();
+    let stored = bucket.inner.put_cas(MANIFEST, manifest, etag.as_deref()).await.unwrap();
+    assert_eq!(stored, Cas::Ok);
+}
+
+#[tokio::test]
+async fn a_writer_refuses_a_manifest_older_than_the_one_it_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path());
+    let host = Host::new(&bucket, dir.path(), "a");
+    let table = host.open().await;
+    publish(&table, "a", "1").await;
+    publish(&table, "a", "2").await;
+    let old = stored_manifest(&bucket).await;
+    table.delete(b"a".to_vec()).await.unwrap();
+    publish(&table, "b", "1").await;
+    let current = stored_manifest(&bucket).await;
+
+    put_back(&bucket, old.clone()).await;
+    put(&table, "c", "1").await;
+    let error = format!("{:#}", table.flush().await.unwrap_err());
+    assert!(error.contains("older manifest"), "{error}");
+    assert!(table.get(b"a").await.is_err());
+    assert!(table.scan(None, None).await.is_err());
+    assert!(table.compact().await.is_err());
+    assert_eq!(stored_manifest(&bucket).await, old, "built on it");
+
+    // Not after a restart either, and the acknowledged row is still in the log.
+    drop(table);
+    assert!(host.refusal().await.contains("older manifest"));
+    put_back(&bucket, current).await;
+    let table = host.open().await;
+    table.flush().await.unwrap().unwrap();
+    assert_eq!(get(&table, "a").await, None);
+    assert_eq!(get(&table, "b").await.as_deref(), Some("1"));
+    assert_eq!(get(&table, "c").await.as_deref(), Some("1"));
+}
+
+/// With no row left in it the log still knows how far the table had got.
+#[tokio::test]
+async fn an_older_manifest_is_refused_with_an_empty_log_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path());
+    let host = Host::new(&bucket, dir.path(), "a");
+    let table = host.open().await;
+    publish(&table, "a", "1").await;
+    let old = stored_manifest(&bucket).await;
+    publish(&table, "a", "2").await;
+    drop(table);
+
+    put_back(&bucket, old).await;
+    assert!(host.refusal().await.contains("older manifest"));
+    // For whoever restored that manifest on purpose.
+    std::fs::remove_file(&host.wal).unwrap();
+    assert_eq!(get(&host.open().await, "a").await.as_deref(), Some("1"));
+}

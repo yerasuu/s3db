@@ -86,10 +86,23 @@ pub async fn compact(
     schema: Option<&Schema>,
     rows_per_block: usize,
 ) -> Result<CompactionReport> {
+    compact_since(backend, cipher, root, schema, rows_per_block, 0).await
+}
+
+/// [`compact`] for a writer that knows the table has had `flushes` of them, and
+/// so can tell an older manifest put back (see [`manifest::load_since`]).
+pub(super) async fn compact_since(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    root: &str,
+    schema: Option<&Schema>,
+    rows_per_block: usize,
+    flushes: u64,
+) -> Result<CompactionReport> {
     // With a cached one, every compaction would fail on the SSTables another
     // process's compaction deleted, until the cache expired.
     manifest::evict(backend, root);
-    let (manifest, etag) = manifest::load(backend, cipher, root).await?;
+    let (manifest, etag) = manifest::load_since(backend, cipher, root, flushes).await?;
     let sstables_before = manifest.sstables.len();
     if sstables_before < 2 {
         return Ok(CompactionReport {
