@@ -31,7 +31,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::lsm::manifest::ManifestEntry;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 
 /// A table with fewer SSTables than this isn't worth compacting yet — the
@@ -114,6 +114,14 @@ pub async fn compact(
                 old_entry.key
             );
         }
+        // The last chance to notice: the merge replaces this object.
+        ensure!(
+            object.len() as u64 == old_entry.byte_len,
+            "{} is {} bytes long but the manifest at {root} says {} -- refusing to compact a damaged SSTable",
+            old_entry.key,
+            object.len(),
+            old_entry.byte_len
+        );
         let rows = sstable::read_all(cipher, &old_entry.key, schema, &object)?;
         rows_read += rows.len();
         merged.extend(rows);

@@ -272,12 +272,11 @@ fn write_block(
 /// index, plus where the footer itself starts (== the byte length of
 /// everything that came before it, i.e. all the sealed blocks).
 ///
-/// `bloom`/`block_index` aren't read by [`read_all`], [`open_footer`]'s only
-/// non-test caller -- a full linear scan has no use for either (it reads
-/// every block regardless, in order, needing only `blocks_end` to know
-/// where to stop). This module's own tests do read both, checking that a
-/// full-object open agrees with [`open_footer_bytes`]'s ranged-fetch
-/// equivalent -- kept here rather than duplicated onto a test-only type.
+/// `bloom` isn't read by [`read_all`], [`open_footer`]'s only non-test caller
+/// -- a full linear scan has no use for it. This module's own tests do read
+/// it, checking that a full-object open agrees with [`open_footer_bytes`]'s
+/// ranged-fetch equivalent -- kept here rather than duplicated onto a
+/// test-only type.
 #[allow(dead_code)]
 pub(crate) struct Footer {
     pub(crate) bloom: Option<Bloom>,
@@ -376,6 +375,10 @@ pub(crate) fn decode_block(
 /// prunes via the bloom filter and block index instead of reading a whole
 /// object; this path is what the phase-3 compactor uses to merge whole
 /// tables, where every row has to be read anyway.
+///
+/// Fails unless the blocks are exactly the ones the footer lists. Each block and
+/// the footer authenticate on their own, so an object with its last blocks cut
+/// out opens fine, and the compactor would drop their rows for good.
 pub(crate) fn read_all(
     cipher: &Cipher,
     sstable_key: &str,
@@ -394,6 +397,13 @@ pub(crate) fn read_all(
             sealed_start + sealed_len <= object.len(),
             "SSTable truncated mid block payload"
         );
+        ensure!(
+            footer
+                .block_index
+                .get(block_idx)
+                .is_some_and(|block| block.offset == sealed_start as u64 && block.len as usize == sealed_len),
+            "block {block_idx} of {sstable_key} is not where its footer says"
+        );
         out.extend(decode_block(
             cipher,
             sstable_key,
@@ -404,6 +414,11 @@ pub(crate) fn read_all(
         pos = sealed_start + sealed_len;
         block_idx += 1;
     }
+    ensure!(
+        block_idx == footer.block_index.len(),
+        "{sstable_key} holds {block_idx} blocks but its footer lists {}",
+        footer.block_index.len()
+    );
     Ok(out)
 }
 

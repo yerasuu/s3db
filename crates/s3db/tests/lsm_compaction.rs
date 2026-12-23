@@ -254,3 +254,52 @@ async fn a_table_behind_a_cache_survives_a_compaction_made_elsewhere() {
     assert_eq!(scans.scan(None, None).await.unwrap().len(), 2);
     assert_eq!(compacts.compact().await.unwrap().sstables_before, 1);
 }
+
+/// `object` without its blocks from `keep` on, which takes no key to do.
+fn without_blocks_from(object: &[u8], keep: usize) -> Vec<u8> {
+    let (body, footer_len) = object.split_last_chunk::<8>().unwrap();
+    let footer = &body[body.len() - u64::from_le_bytes(*footer_len) as usize..];
+    let mut end = 0;
+    for _ in 0..keep {
+        end += 4 + u32::from_le_bytes(object[end..end + 4].try_into().unwrap()) as usize;
+    }
+    [&object[..end], footer, footer_len].concat()
+}
+
+/// The merge would lose the rows of the missing blocks, bring back what their
+/// tombstones deleted, and then delete the objects that can still prove it.
+#[tokio::test]
+async fn an_sstable_with_blocks_cut_out_stops_the_compaction() {
+    for keep in [0, 1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = bucket(dir.path());
+        let config = TableConfig::new(backend.clone(), cipher(), "t", dir.path().join("t.wal")).with_rows_per_block(1);
+        let table = Table::open(config).await.unwrap();
+        for key in ["a", "b"] {
+            table.put(key.into(), b"old".to_vec()).await.unwrap();
+        }
+        table.flush().await.unwrap().unwrap();
+        table.put(b"a".to_vec(), b"new".to_vec()).await.unwrap();
+        table.delete(b"b".to_vec()).await.unwrap();
+        table.put(b"c".to_vec(), b"new".to_vec()).await.unwrap();
+        let newer = table.flush().await.unwrap().unwrap().key;
+
+        let (whole, etag) = backend.get(&newer).await.unwrap();
+        let cut = without_blocks_from(&whole, keep);
+        backend.put_cas(&newer, cut, etag.as_deref()).await.unwrap();
+        let before = stored(backend.as_ref()).await;
+        let error = table.compact().await.expect_err("merged what was left of it");
+        assert!(format!("{error:#}").contains(&newer), "{error:#}");
+        assert_eq!(stored(backend.as_ref()).await, before, "{keep} blocks left");
+
+        // Nothing was given up: the original object back in place is enough.
+        let (_, etag) = backend.get(&newer).await.unwrap();
+        backend.put_cas(&newer, whole, etag.as_deref()).await.unwrap();
+        assert_eq!(table.compact().await.unwrap().rows_read, 5);
+        let rows = table.scan(None, None).await.unwrap();
+        assert_eq!(
+            rows,
+            [(b"a".to_vec(), b"new".to_vec()), (b"c".to_vec(), b"new".to_vec())]
+        );
+    }
+}

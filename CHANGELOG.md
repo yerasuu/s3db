@@ -169,6 +169,9 @@ Changes since v0.6.3.
 - `Cipher::seal_stream` binds every chunk to its stream with a random id, so
   chunks from two versions of the same object can no longer be combined into
   one that opens. With encryption disabled this only catches accidental mixes.
+- LSM compaction refuses an SSTable with blocks cut out, which takes no key to
+  do. It used to drop their rows, bring deleted ones back and delete the
+  original.
 
 ### New APIs
 
