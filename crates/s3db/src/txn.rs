@@ -63,7 +63,7 @@ use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome, as_atomic};
 use crate::backend::{Backend, Cas, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::payload::{delete_object, get_json_uncached, list_all_keys, put_json};
+use crate::payload::{delete_object, ensure_storable, get_json_uncached, list_all_keys, put_json};
 use crate::spool::without_replay;
 use crate::typed_value::{self, Packed};
 use anyhow::{Result, bail};
@@ -234,6 +234,9 @@ fn seal_op(cipher: &Cipher, op: &TxnOp) -> Result<Vec<u8>> {
     // since a `Collection`/entity elsewhere in the app reads this exact key
     // back through `get_json`/`Collection::get`.
     let plain = typed_value::plaintext(&op.value, op.packed.as_ref())?;
+    // The record's own limits aren't enough: a native transaction stores none,
+    // and it doesn't hold `packed`, which can be larger than `value`.
+    ensure_storable(&op.key, &plain)?;
     cipher.seal(&op.key, &plain, CompressionStrategy::None)
 }
 
@@ -412,6 +415,10 @@ async fn run_atomic(
 }
 
 /// Applies `ops` atomically: every key ends up created, or none do.
+///
+/// Each value has the limits of [`crate::put_json`],
+/// [`crate::MAX_OBJECT_BYTES`] among them. Without a native transaction the
+/// batch as a whole has them too, since it is recorded in one object.
 pub async fn run(backend: &dyn Backend, cipher: &Cipher, ops: Vec<TxnOp>) -> Result<Cas> {
     run_with_publisher(backend, cipher, ops, &NoopChangePublisher).await
 }

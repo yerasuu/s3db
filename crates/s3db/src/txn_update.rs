@@ -80,7 +80,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::index::Segment;
 use crate::naming::validate_segment;
-use crate::payload::{delete_confirmed, delete_object, get_json_uncached, list_all_keys};
+use crate::payload::{delete_confirmed, delete_object, ensure_storable, get_json_uncached, list_all_keys};
 use crate::txn::{put_state, warn_skipped};
 use crate::typed_value::{self, Packed};
 use anyhow::{Result, bail};
@@ -209,6 +209,10 @@ fn lock_key(data_key: &str) -> Result<String> {
 ///
 /// Read the module doc before relying on this: the guarantee is atomicity
 /// against other transactions, not isolation against plain writes.
+///
+/// Each value has the limits of [`crate::put_json`],
+/// [`crate::MAX_OBJECT_BYTES`] among them. Without a native transaction the
+/// batch as a whole has them too, since it is recorded in one object.
 pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<UpdateOp>) -> Result<UpdateReport> {
     if ops.is_empty() {
         return Ok(UpdateReport {
@@ -219,6 +223,11 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     // Before the record is stored: it would name a key that can't be locked.
     if ops.iter().any(|op| op.key.is_empty()) {
         bail!("run_update: an op has an empty key");
+    }
+    // Here and not in `seal_op`, which also finishes batches already committed:
+    // refusing one of those would leave it half applied for good.
+    for op in &ops {
+        ensure_storable(&op.key, &typed_value::plaintext(&op.value, op.packed.as_ref())?)?;
     }
     if let Some(atomic) = as_atomic(backend) {
         let mut batch = Vec::with_capacity(ops.len());

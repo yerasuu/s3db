@@ -2,7 +2,7 @@ use s3db::LocalBackend;
 use s3db::backend::Backend;
 use s3db::cipher::Cipher;
 use s3db::config::{LocalEngine, LocalParams};
-use s3db::payload::{get_json, list_all_keys, put_json};
+use s3db::payload::{MAX_OBJECT_BYTES, get_json, list_all_keys, put_json};
 use s3db::txn_update::*;
 
 fn backend_and_cipher(root: &std::path::Path, engine: LocalEngine) -> (LocalBackend, Cipher) {
@@ -230,4 +230,31 @@ async fn only_one_of_two_overlapping_transactions_applies() {
     assert_eq!(a, b, "both keys must carry the same winner's value, never a mix");
     assert!(locks(&backend).await.is_empty(), "no lock may be left behind");
     assert!(records(&backend).await.is_empty());
+}
+
+/// `levels` arrays, one inside the other.
+fn nested(levels: usize) -> serde_json::Value {
+    (0..levels).fold(serde_json::Value::Null, |inner, _| {
+        serde_json::Value::Array(vec![inner])
+    })
+}
+
+/// Stored, the first couldn't be written again and the second couldn't be read.
+#[tokio::test]
+async fn a_value_put_json_refuses_is_refused_on_every_engine() {
+    for engine in [LocalEngine::Files, LocalEngine::Redb] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = backend_and_cipher(dir.path(), engine);
+        put_json(&backend, "a", &1i64, None, &cipher).await.unwrap();
+        let etag = etag_of(&backend, "a").await.unwrap();
+        for refused in ["x".repeat(MAX_OBJECT_BYTES).into(), nested(256)] {
+            let ops = vec![
+                UpdateOp::create("b".into(), &1i64).unwrap(),
+                UpdateOp::update("a".into(), &refused, &etag).unwrap(),
+            ];
+            assert!(run_update(&backend, &cipher, ops).await.is_err(), "{engine:?}");
+        }
+        assert_eq!(value_at(&backend, &cipher, "a").await, Some(1), "{engine:?}");
+        assert_eq!(list_all_keys(&backend, "").await.unwrap(), ["a"], "{engine:?}");
+    }
 }

@@ -1,7 +1,7 @@
 use s3db::LocalBackend;
 use s3db::backend::{Backend, Cas};
 use s3db::cipher::Cipher;
-use s3db::payload::{get_json, list_all_keys, put_json};
+use s3db::payload::{MAX_OBJECT_BYTES, get_json, list_all_keys, put_json};
 use s3db::txn::*;
 use serde::{Deserialize, Serialize};
 
@@ -267,4 +267,40 @@ async fn two_independent_transactions_with_identical_low_entropy_values_do_not_c
         Cas::Conflict,
         "an unrelated transaction must not be able to mistake someone else's identical-content claim for its own"
     );
+}
+
+/// `levels` arrays, one inside the other.
+fn nested(levels: usize) -> serde_json::Value {
+    (0..levels).fold(serde_json::Value::Null, |inner, _| {
+        serde_json::Value::Array(vec![inner])
+    })
+}
+
+/// Stored, the first couldn't be written again and the second couldn't be read.
+#[tokio::test]
+async fn a_value_put_json_refuses_is_refused_on_every_engine() {
+    for engine in [s3db::config::LocalEngine::Files, s3db::config::LocalEngine::Redb] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = test_backend_and_cipher_with(dir.path(), engine);
+        for refused in ["x".repeat(MAX_OBJECT_BYTES).into(), nested(256)] {
+            let ops = vec![
+                TxnOp::create("a.json".to_string(), &1u32).unwrap(),
+                TxnOp::create("b.json".to_string(), &refused).unwrap(),
+            ];
+            assert!(run(&backend, &cipher, ops).await.is_err(), "{engine:?}");
+        }
+        assert_eq!(list_all_keys(&backend, "").await.unwrap(), [""; 0], "{engine:?}");
+    }
+}
+
+/// As JSON each NaN is a one-byte null, so the record of the batch fits.
+#[tokio::test]
+async fn the_size_that_counts_is_that_of_what_is_stored() {
+    let nans = vec![f64::NAN; MAX_OBJECT_BYTES / 8];
+    for engine in [s3db::config::LocalEngine::Files, s3db::config::LocalEngine::Redb] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = test_backend_and_cipher_with(dir.path(), engine);
+        let ops = vec![TxnOp::create("a.json".to_string(), &nans).unwrap()];
+        assert!(run(&backend, &cipher, ops).await.is_err(), "{engine:?}");
+    }
 }

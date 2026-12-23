@@ -110,6 +110,12 @@ pub async fn put_json<T: Serialize>(
 /// `HashMap` has no fixed order).
 pub(crate) fn encode<T: Serialize>(key: &str, value: &T) -> Result<Vec<u8>> {
     let plain = rmp_serde::to_vec_named(value).with_context(|| format!("serializing {key}"))?;
+    ensure_storable(key, &plain)?;
+    Ok(plain)
+}
+
+/// The limits of [`encode`], for a caller that serialized the value itself.
+pub(crate) fn ensure_storable(key: &str, plain: &[u8]) -> Result<()> {
     if plain.len() > MAX_OBJECT_BYTES {
         bail!(
             "{key}: object is {} bytes, over this crate's {MAX_OBJECT_BYTES}-byte limit for a single object",
@@ -117,8 +123,7 @@ pub(crate) fn encode<T: Serialize>(key: &str, value: &T) -> Result<Vec<u8>> {
         );
     }
     // The encoder has no limit, so the entry would be stored and never read.
-    ensure_shallow(key, &plain)?;
-    Ok(plain)
+    ensure_shallow(key, plain)
 }
 
 /// Same as [`get_json`] but WITHOUT encryption, and still plain JSON (not

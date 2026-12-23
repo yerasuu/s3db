@@ -7,6 +7,10 @@
 - `atomic::put_with_index` refuses a row or a pointer over `MAX_OBJECT_BYTES`
   (256 KiB), as every other write of an entry does. One already stored can still
   be read, but not written again at that size.
+- `txn::run`, `run_with_publisher` and `run_update` refuse a value over
+  `MAX_OBJECT_BYTES` or one that nests 256 arrays or maps or more on every
+  backend. `local` buckets on redb stored them, and the nested ones could not be
+  read again.
 - `Collection::restore` refuses an archived entry that nests 256 arrays or maps
   or more, instead of bringing back one that no read accepts. Flatten it first
   with `migrate::migrate_history`. Neither that check nor finishing an
