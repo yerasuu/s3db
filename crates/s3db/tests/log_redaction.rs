@@ -134,12 +134,18 @@ async fn a_queued_write_that_retrying_will_not_fix_is_a_warning() {
     let capture = Capture::default();
     let _guard = tracing::subscriber::set_default(capture.clone());
     let dir = tempfile::tempdir().unwrap();
-    let local = LocalBackend::new(&LocalParams {
+    let params = |engine| LocalParams {
         bucket: dir.path().join("data").to_string_lossy().into_owned(),
-        engine: LocalEngine::Files,
-    });
+        engine,
+    };
+    // Data of the other engine makes this one refuse until the configuration
+    // changes, which keeps the write queued: a key it could never hold is dropped.
+    let redb = LocalBackend::new(&params(LocalEngine::Redb));
+    redb.put_cas("seed", b"v".to_vec(), None).await.unwrap();
+    drop(redb);
+    let local = LocalBackend::new(&params(LocalEngine::Files));
     let spooled = SpooledBackend::new(Arc::new(local), dir.path().join("spool"));
-    assert!(spooled.put_cas("people/../alice", b"v".to_vec(), None).await.is_err());
+    assert!(spooled.put_cas("people/alice", b"v".to_vec(), None).await.is_err());
 
     assert_eq!(spooled.recover_pending().await.unwrap().still_pending, 1);
 
