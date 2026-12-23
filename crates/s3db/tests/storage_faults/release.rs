@@ -40,9 +40,9 @@ async fn a_member_that_is_still_there_was_not_removed() {
     backend.next(Op::Delete, "idx/genre/action/work.json", Fault::Fail);
 
     assert!(BY_GENRE.try_remove(backend, "action", "work").await.is_err());
-    assert!(BY_GENRE.contains(backend, "action", "work").await.unwrap());
+    assert!(BY_GENRE.contains(backend, &cipher, "action", "work").await.unwrap());
     BY_GENRE.try_remove(backend, "action", "work").await.unwrap();
-    assert!(!BY_GENRE.contains(backend, "action", "work").await.unwrap());
+    assert!(!BY_GENRE.contains(backend, &cipher, "action", "work").await.unwrap());
 
     assert!(BY_GENRE.try_remove(backend, "action", "../work").await.is_err());
 }

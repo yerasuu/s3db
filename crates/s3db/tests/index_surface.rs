@@ -27,14 +27,14 @@ async fn an_empty_value_is_refused_instead_of_naming_the_whole_index() {
             let index = MultiIndex::new("works", "genre", segment);
             index.add_member(&b, &c, "fantasy", "w1").await.unwrap();
 
-            assert!(index.members(&b, "").await.is_err(), "{engine:?} {segment:?}");
-            assert!(index.count(&b, "").await.is_err(), "{engine:?} {segment:?}");
+            assert!(index.members(&b, &c, "").await.is_err(), "{engine:?} {segment:?}");
+            assert!(index.count(&b, &c, "").await.is_err(), "{engine:?} {segment:?}");
             assert!(index.clear(&b, "").await.is_err(), "{engine:?} {segment:?}");
             assert!(
                 index.add_member(&b, &c, "", "w2").await.is_err(),
                 "{engine:?} {segment:?}"
             );
-            assert_eq!(index.members(&b, "fantasy").await.unwrap(), ["w1"]);
+            assert_eq!(index.members(&b, &c, "fantasy").await.unwrap(), ["w1"]);
 
             let unique = SecondaryIndex::new("works", "slug", segment);
             assert!(unique.key("").is_err(), "{engine:?} {segment:?}");

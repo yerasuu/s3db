@@ -105,6 +105,11 @@ Changes since v0.6.3.
 - Index, sharded index and `Blob` removals now return an error when the
   backend doesn't confirm the delete.
 
+- `MultiIndex::contains`, `members` and `count` take the cipher and open every
+  entry they count, one request each: anyone who could write to the bucket
+  could add a member (to a group of administrators, say) by creating an object
+  with the right name. An entry that doesn't open is an error.
+  `members_unverified` and `count_unverified` still answer from the listing.
 - Creating an entry or a blob whose name is longer than 512 bytes is an error
   (`Collection::put`, `put_versioned` and `update`, `Blob::put`,
   `atomic::put_with_index`). One already stored can still be read, overwritten,

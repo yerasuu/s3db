@@ -20,9 +20,17 @@
 //! members; every add and remove serializes on one key, so a crawler writing
 //! chapters would spend its life losing CAS races; and it can't be read
 //! without fetching and decrypting the whole list. With the member in the
-//! key, adds are independent writes, size is unbounded, and
-//! [`MultiIndex::members`] answers from a listing alone — no object is read,
-//! nothing is decrypted, because the answer was already in the key names.
+//! key, adds are independent writes and size is unbounded.
+//!
+//! **A key name proves nothing on its own.** Anyone who can write to the bucket
+//! can create an object with any name, without holding the encryption key: that
+//! would put a user in a group of administrators. So [`MultiIndex::contains`],
+//! [`MultiIndex::members`] and [`MultiIndex::count`] open every entry they
+//! count, which only the key's holder can have sealed, for that value and that
+//! member. [`MultiIndex::members_unverified`] and
+//! [`MultiIndex::count_unverified`] answer from a listing alone: far cheaper,
+//! and only for what no decision depends on. None of them can notice an entry
+//! that was deleted, or an old one that was put back.
 //!
 //! The per-entry payload is therefore optional in spirit: pass `&()` when the
 //! member name is the whole answer, or a small denormalized struct when a
@@ -36,7 +44,8 @@ use crate::cipher::Cipher;
 use crate::index::Segment;
 use crate::naming::validate_path;
 use crate::payload::{SweepReport, delete_confirmed, get_json, put_json, sweep_prefix};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use futures::stream::{StreamExt, TryStreamExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::borrow::Cow;
@@ -46,6 +55,10 @@ use std::sync::Arc;
 /// asking for "every member of this value" wants them all, so this is about
 /// bounding one request's response, not the answer.
 const MEMBER_PAGE: usize = 1000;
+
+/// Entries [`MultiIndex::members`] has in flight at once. They are small unless
+/// their payload isn't, and at the limit for one these add up to 8 MiB.
+const VERIFY_CONCURRENCY: usize = 32;
 
 /// How many times [`MultiIndex::add`] retries a lost CAS race before giving
 /// up. Two writers adding the *same* member to the same value is the only
@@ -155,12 +168,34 @@ impl MultiIndex {
         delete_confirmed(backend, &self.entry_key(raw, member)?).await
     }
 
-    /// Every member of `raw`, in ascending name order.
+    /// Every member of `raw`, in key order, each one's entry opened with
+    /// `cipher` (one request per member).
     ///
-    /// Listings only — no object is fetched and nothing is decrypted, because
-    /// the member names are the key names. Paged, so a value with a very
-    /// large membership costs one page of keys at a time on the wire.
-    pub async fn members(&self, backend: &dyn Backend, raw: &str) -> Result<Vec<String>> {
+    /// # Errors
+    ///
+    /// When an entry can't be read or doesn't open, as one written without the
+    /// key doesn't. It is an error rather than one member less because the
+    /// answer would look complete either way.
+    pub async fn members(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str) -> Result<Vec<String>> {
+        let members = self.members_unverified(backend, raw).await?;
+        futures::stream::iter(members)
+            .map(|member| async move {
+                let found = self.contains(backend, cipher, raw, &member).await?;
+                anyhow::Ok(found.then_some(member)) // `None`: removed since the listing
+            })
+            .buffered(VERIFY_CONCURRENCY)
+            .try_filter_map(|member| async move { Ok(member) })
+            .try_collect()
+            .await
+    }
+
+    /// The members of `raw` going by key names alone, in key order.
+    ///
+    /// **Not authenticated**: whoever can write to the bucket can add names
+    /// here without the encryption key. Never decide on this who may do what;
+    /// [`Self::members`] is for that. No object is fetched, and the listing is
+    /// paged, so a very large membership costs one page of keys at a time.
+    pub async fn members_unverified(&self, backend: &dyn Backend, raw: &str) -> Result<Vec<String>> {
         let prefix = self.members_prefix(raw)?;
         let mut members = Vec::new();
         let mut after: Option<String> = None;
@@ -182,9 +217,8 @@ impl MultiIndex {
     /// under `budget`. For an index whose payload is a denormalized copy the
     /// reader needs (a title, a status) rather than `()`.
     ///
-    /// A member whose payload fails to fetch or decode is dropped, same
-    /// tolerance as [`crate::Collection::list_all`]: a membership can vanish
-    /// between the listing and the read.
+    /// Members whose payload fails to open are dropped, like
+    /// [`crate::Collection::list_all`].
     pub async fn members_with<T>(
         &self,
         backend: &Arc<dyn Backend>,
@@ -196,7 +230,7 @@ impl MultiIndex {
         T: DeserializeOwned + Default + Send + 'static,
     {
         let prefix = self.members_prefix(raw)?;
-        let members = self.members(backend.as_ref(), raw).await?;
+        let members = self.members_unverified(backend.as_ref(), raw).await?;
         let keys: Vec<String> = members.iter().map(|member| format!("{prefix}{member}.json")).collect();
         let mut loaded = BatchLoader::new(budget).load_many::<T>(backend, cipher, keys).await;
         let mut out = Vec::with_capacity(members.len());
@@ -209,18 +243,36 @@ impl MultiIndex {
         Ok(out)
     }
 
-    /// How many members `raw` has, from listings alone.
-    pub async fn count(&self, backend: &dyn Backend, raw: &str) -> Result<u64> {
+    /// How many members `raw` has, each one verified: the length of
+    /// [`Self::members`], at the same cost and failing the same way.
+    pub async fn count(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str) -> Result<u64> {
+        Ok(self.members(backend, cipher, raw).await?.len() as u64)
+    }
+
+    /// How many members `raw` has going by listings alone. **Not
+    /// authenticated**, see [`Self::members_unverified`].
+    pub async fn count_unverified(&self, backend: &dyn Backend, raw: &str) -> Result<u64> {
         Ok(crate::payload::count_prefix(backend, &self.members_prefix(raw)?)
             .await?
             .0)
     }
 
-    /// Whether `member` has `raw`. One `get` of a key whose body is
-    /// irrelevant — the existence of the object *is* the answer.
-    pub async fn contains(&self, backend: &dyn Backend, raw: &str, member: &str) -> Result<bool> {
-        let (_body, etag) = backend.get(&self.entry_key(raw, member)?).await?;
-        Ok(etag.is_some())
+    /// Whether `member` has `raw`, going by an entry sealed with `cipher`'s key
+    /// for exactly these two.
+    ///
+    /// # Errors
+    ///
+    /// When the entry can't be read, or is there but doesn't open.
+    pub async fn contains(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str, member: &str) -> Result<bool> {
+        let key = self.entry_key(raw, member)?;
+        let (sealed, etag) = backend.get(&key).await?;
+        if etag.is_none() {
+            return Ok(false);
+        }
+        cipher
+            .open(&key, &sealed)
+            .with_context(|| format!("couldn't open {key}"))?;
+        Ok(true)
     }
 
     /// Drops every membership of `raw`. Resumable, like every prefix sweep —
