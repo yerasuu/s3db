@@ -339,6 +339,10 @@ pub async fn baseline(
 /// it must be a function of its argument rather than something that
 /// accumulates into captured state.
 ///
+/// Don't re-encrypt the collection between an interrupted run and its resume: a
+/// changed etag is how a resume knows that the entry the run died on was
+/// rewritten, so that one would be left in the old shape and recorded as done.
+///
 /// # Errors
 ///
 /// Refuses, with nothing rewritten, if a migration for another version is
