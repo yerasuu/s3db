@@ -182,9 +182,9 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     ///
     /// Per driver: `local` (both engines) checks and removes under the same
     /// lock/transaction as [`Self::put_cas`]. `s3`/`r2` send `DeleteObject`
-    /// with `If-Match`; an S3-compatible endpoint that ignores that header on
-    /// `DELETE` deletes unconditionally, and the client can't tell from the
-    /// response -- see `S3Backend`'s own doc.
+    /// with `If-Match`, after checking once that the endpoint honours it: on
+    /// one that doesn't, which R2 isn't documented to, this is the same
+    /// permanent error as the provided body.
     ///
     /// # Errors
     ///

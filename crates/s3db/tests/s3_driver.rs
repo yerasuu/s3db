@@ -87,6 +87,16 @@ impl Stub {
 
     async fn serve(self: Arc<Self>, mut socket: TcpStream) {
         while let Some(request) = self.read_request(&mut socket).await {
+            // The driver's check for conditional deletes, on an object of its
+            // own: passed, and left out of what the tests count.
+            if request.head.contains("/b/.conf/s3-delete-probe/") {
+                let reply = match request.head.contains("\nif-match:") {
+                    true => status(412, "Precondition Failed", "PreconditionFailed"),
+                    false => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_string(),
+                };
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                continue;
+            }
             let earlier_writes = self.count("PUT") + self.count("DELETE");
             self.seen.lock().unwrap().push(request.clone());
             if self.behaviour == Behaviour::NeverReply {

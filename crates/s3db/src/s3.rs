@@ -1,18 +1,21 @@
 //! [`Backend`] over real S3 (or any S3-compatible endpoint reachable via
 //! `endpoint_url`/`path_style` — MinIO, etc). Also serves the `r2` driver
 //! ([`S3Backend::new_r2`]): Cloudflare R2 speaks the same S3 API and
-//! documents the same conditional-write (`If-Match`/`If-None-Match`)
-//! guarantee real S3 gives, so it only needs its endpoint/region derived
+//! documents the same conditional-write (`If-Match`/`If-None-Match` on
+//! `PutObject`) guarantee real S3 gives, so it only needs its endpoint/region derived
 //! from an account id instead of typed in by hand — same `aws-sdk-s3`
 //! client either way.
 //!
 //! [`Backend::delete_cas`] is `DeleteObject` with `If-Match`, which AWS S3
-//! honours on general-purpose buckets. An S3-compatible endpoint that
-//! predates conditional deletes ignores the header and deletes
-//! unconditionally, answering `204` exactly as if the etag had matched, so
-//! the client cannot detect it: on such an endpoint `delete_cas` is only as
-//! safe as a read followed by [`Backend::delete`]. Check the endpoint before
-//! relying on it (send a `DELETE` with a wrong `If-Match` and expect `412`).
+//! honours on general-purpose buckets. Other endpoints ignore the header,
+//! delete whatever is there and answer `204` exactly as if the etag had
+//! matched; R2 doesn't list it among the conditions it supports. So the first
+//! `delete_cas` of each [`S3Backend`] finds out: it writes a small object under
+//! `.conf/s3-delete-probe/`, sends a `DELETE` with a wrong `If-Match` for it,
+//! and removes it. If the endpoint doesn't refuse that, every `delete_cas`
+//! fails with a permanent error and deletes nothing. The credentials need
+//! write and delete access to that prefix, and a process that dies halfway
+//! leaves the object behind, which is safe to delete.
 //!
 //! The SDK retries transient failures on its own, except for the conditional
 //! calls ([`Backend::put_cas`], [`Backend::delete_cas`]), which get a single
@@ -38,6 +41,7 @@ use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::result::SdkError;
 #[cfg(feature = "streaming")]
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 #[cfg(feature = "streaming")]
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -65,11 +69,18 @@ const MIN_UPLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
 /// same limit explicit in one place instead of duplicated at each call
 /// site.
 const DELETE_BATCH_SIZE: usize = 1000;
+/// Where [`S3Backend::probe_conditional_delete`] puts its objects.
+const DELETE_PROBE_PREFIX: &str = ".conf/s3-delete-probe";
+/// Shaped like a real etag, so that an endpoint which validates the header
+/// still has to compare it, and matching none.
+const WRONG_ETAG: &str = "\"00000000000000000000000000000000\"";
 
 #[derive(Debug)]
 pub struct S3Backend {
     client: Client,
     bucket: String,
+    /// Whether `DELETE` honours `If-Match` here, once a probe has told.
+    conditional_delete: OnceLock<bool>,
 }
 
 impl S3Backend {
@@ -192,7 +203,67 @@ impl S3Backend {
         Ok(S3Backend {
             client: Client::from_conf(builder.build()),
             bucket: bucket.to_string(),
+            conditional_delete: OnceLock::new(),
         })
+    }
+
+    /// Whether [`Backend::delete_cas`] can be trusted on this endpoint. A
+    /// failed probe is an error and isn't remembered.
+    ///
+    /// Concurrent first calls each run their own probe: waiting for one another
+    /// would add up their timeouts while the endpoint is down.
+    async fn has_conditional_delete(&self) -> Result<bool> {
+        if let Some(&known) = self.conditional_delete.get() {
+            return Ok(known);
+        }
+        let mut id = [0u8; 16];
+        getrandom::fill(&mut id).context("generating a probe id")?;
+        let key = format!("{DELETE_PROBE_PREFIX}/{:032x}", u128::from_be_bytes(id));
+        let supported = self.probe_conditional_delete(&key).await?;
+        if self.conditional_delete.set(supported).is_ok() && !supported {
+            tracing::warn!(
+                target: "s3db::s3",
+                "this S3 endpoint has no conditional delete, so every delete_cas will fail"
+            );
+        }
+        Ok(supported)
+    }
+
+    /// Asks for `key`, which nobody else uses, to be deleted under an etag it
+    /// doesn't have. Unlike in the conditional calls proper, the SDK may retry
+    /// this: only a lost race against itself makes that unsafe, and here no
+    /// attempt is meant to delete anything.
+    async fn probe_conditional_delete(&self, key: &str) -> Result<bool> {
+        let put = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .body(ByteStream::from_static(b"s3db conditional delete probe"));
+        if let Err(err) = put.send().await {
+            let permanent = status_is_permanent(&err);
+            return tag_if(
+                permanent,
+                Err(err).with_context(|| format!("couldn't write {key} to S3")),
+            );
+        }
+        let delete = self.client.delete_object().bucket(&self.bucket).key(key);
+        let supported = match delete.if_match(WRONG_ETAG).send().await {
+            Ok(_) => Ok(false),
+            // Only the status that means the etag was compared counts as a yes.
+            Err(err) if raw_status(&err) == Some(412) => Ok(true),
+            Err(err) if raw_status(&err) == Some(501) => Ok(false),
+            Err(err) => {
+                let permanent = status_is_permanent(&err);
+                tag_if(
+                    permanent,
+                    Err(err).with_context(|| format!("couldn't check for conditional deletes with {key}")),
+                )
+            }
+        };
+        // Best-effort, and logged by `delete` itself if it fails.
+        self.delete(key).await?;
+        supported
     }
 
     /// Overrides for a conditional request sending `body_len` bytes: one
@@ -367,6 +438,12 @@ impl Backend for S3Backend {
     /// `Conflict` like a mismatched etag: the version the caller meant to
     /// delete is not there either way.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        if !self.has_conditional_delete().await? {
+            return Err(crate::backend::permanent(anyhow::anyhow!(
+                "{key}: this S3 endpoint has no conditional delete (it doesn't honour If-Match on DELETE), \
+                 so nothing was deleted"
+            )));
+        }
         let req = self
             .client
             .delete_object()

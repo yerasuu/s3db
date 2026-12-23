@@ -54,6 +54,14 @@ Changes since v0.6.3.
 - `TxnOp` and `UpdateOp` have a private field: build them with
   `TxnOp::create`, `UpdateOp::create` or `UpdateOp::update`, which also take a
   `serde_json::Value`.
+- `s3`/`r2`: `Backend::delete_cas` is a permanent error on an endpoint that
+  ignores `If-Match` on `DELETE`, where it used to delete whatever was there,
+  a newer version included. Cloudflare doesn't list that condition as supported
+  on R2. `Collection::delete`, `Blob::delete`,
+  `ShardedIndex::complete_rebalance`, `expire_due` and transaction rollback
+  fail there too; releasing a `WriterLease` or a `run_update` lock still works.
+  To find out, the first `delete_cas` of each backend writes and removes an
+  object under `.conf/s3-delete-probe/`, which the credentials must allow.
 - `InProgress` and `SchemaState` have new public fields, so code that builds
   them field by field no longer compiles.
 - Empty index values are refused: claiming, resolving or releasing `""` fails,

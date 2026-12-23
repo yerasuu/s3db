@@ -16,6 +16,12 @@ enum Endpoint {
     Aws,
     /// Every request is a `404 NoSuchBucket`.
     NoSuchBucket,
+    /// `If-Match` on `DELETE` is ignored: R2 doesn't list it as supported.
+    DeletesAnyway,
+    /// `If-Match` on `DELETE` is a `501 NotImplemented`.
+    RefusesConditionalDelete,
+    /// The first request is a `403`, the rest are answered as AWS does.
+    DeniesFirstRequest,
     /// Listings are cut short with no `NextContinuationToken`.
     TruncatedWithoutToken,
     /// The same, with no keys either.
@@ -138,8 +144,15 @@ impl Fake {
         }
         let stored = self.objects.lock().unwrap().get(&request.key).cloned();
         let current = stored.as_ref().map(|(_, version)| etag(*version));
-        let if_match = request.headers.get("if-match");
+        let if_match = match (self.endpoint, request.method.as_str()) {
+            (Endpoint::DeletesAnyway, "DELETE") => None,
+            _ => request.headers.get("if-match"),
+        };
         match request.method.as_str() {
+            _ if self.endpoint == Endpoint::DeniesFirstRequest && self.count("") == 1 => error(403, "AccessDenied"),
+            "DELETE" if self.endpoint == Endpoint::RefusesConditionalDelete && if_match.is_some() => {
+                error(501, "NotImplemented")
+            }
             "GET" => match stored {
                 Some((body, version)) => Response {
                     status: 200,
@@ -366,4 +379,52 @@ async fn short_and_empty_pages_do_not_end_a_listing() {
         }
         assert_eq!(names(&paged), ["a", "b", "c", "d", "e"]);
     }
+}
+
+/// Without conditional deletes a `204` says nothing about the etag, and the
+/// newer version of the object would go with it.
+#[tokio::test]
+async fn delete_cas_is_refused_where_the_endpoint_cannot_check_the_etag() {
+    for endpoint in [Endpoint::DeletesAnyway, Endpoint::RefusesConditionalDelete] {
+        let (fake, s3) = Fake::start(endpoint).await;
+        let s3 = retrying(s3);
+        let stale = fake.store("k", b"old");
+        let current = fake.store("k", b"newer");
+        for expected in [&stale, &current] {
+            let err = s3.delete_cas("k", expected).await.unwrap_err();
+            assert!(format!("{err:#}").contains("no conditional delete"), "{err:#}");
+        }
+        assert_eq!(fake.keys(), ["k"], "the object stays and the probe's is cleaned up");
+        assert_eq!(fake.count("DELETE k"), 0);
+        assert_eq!(fake.count("PUT"), 1, "probed once, and the error isn't retried");
+
+        assert_eq!(s3.delete("k").await.unwrap().confirmed, 1);
+        assert!(fake.keys().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn delete_cas_checks_the_etag_and_probes_the_endpoint_once() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    let stale = fake.store("k", b"old");
+    let current = fake.store("k", b"newer");
+    assert_eq!(fake.count(""), 0, "nothing is written before the first delete_cas");
+    assert_eq!(s3.delete_cas("k", &stale).await.unwrap(), Cas::Conflict);
+    assert_eq!(fake.keys(), ["k"]);
+    assert_eq!(s3.delete_cas("k", &current).await.unwrap(), Cas::Ok);
+    assert!(fake.keys().is_empty());
+    assert_eq!(fake.count("PUT"), 1);
+}
+
+/// A probe that failed proved nothing either way: the delete isn't sent, and
+/// the next one asks again.
+#[tokio::test]
+async fn a_failed_probe_deletes_nothing_and_is_repeated() {
+    let (fake, s3) = Fake::start(Endpoint::DeniesFirstRequest).await;
+    let current = fake.store("k", b"v");
+    let err = s3.delete_cas("k", &current).await.unwrap_err();
+    assert!(format!("{err:#}").contains("AccessDenied"), "{err:#}");
+    assert_eq!(fake.keys(), ["k"]);
+    assert_eq!(s3.delete_cas("k", &current).await.unwrap(), Cas::Ok);
+    assert!(fake.keys().is_empty());
 }
