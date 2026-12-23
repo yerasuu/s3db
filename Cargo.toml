@@ -17,3 +17,10 @@ edition = "2024"
 # moves deliberately and all at once -- never one crate at a time.
 rust-version = "1.97"
 license = "AGPL-3.0-or-later"
+
+# A published crate can't depend on a bare path, so each carries the version
+# too. Exact, because the three are released as one unit; cargo refuses to
+# resolve if a bump of the version above forgets these.
+[workspace.dependencies]
+s3db-crypto = { path = "crates/s3db-crypto", version = "=0.6.3" }
+s3db-macros = { path = "crates/s3db-macros", version = "=0.6.3" }
