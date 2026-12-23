@@ -3,7 +3,7 @@
 
 use anyhow::{Result, bail};
 use s3db::lsm::WriterLease;
-use s3db::{Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams};
+use s3db::{Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, RequestCache};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -188,6 +188,20 @@ async fn releasing_does_not_delete_a_lease_taken_over_meanwhile() {
     backend.after_next_read.store(true, Ordering::SeqCst);
     lease.release(&backend, &cipher()).await;
     assert_eq!(backend.holder().await.as_deref(), Some("second"));
+}
+
+/// The cache remembers the lease from before a renewal that went around it.
+#[tokio::test]
+async fn a_lease_is_released_through_a_cache_that_holds_an_older_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(Overtaken::new(dir.path(), "nobody"));
+    let cache = RequestCache::new(backend.clone());
+    let mut lease = WriterLease::acquire(&cache, &cipher(), "t", "first", TTL)
+        .await
+        .unwrap();
+    lease.renew(backend.as_ref(), &cipher()).await.unwrap();
+    lease.release(&cache, &cipher()).await;
+    assert_eq!(backend.holder().await, None);
 }
 
 #[tokio::test]

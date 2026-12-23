@@ -247,6 +247,9 @@ an LSM table supports one writer; open it read-only to read it",
 
     async fn try_release(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         let key = lease_key(&self.root);
+        // Against an etag from before the last renewal the delete conflicts,
+        // which would look like someone else's lease and leave this one held.
+        backend.evict(&key);
         let (current, etag) = get_json::<LeaseRecord>(backend, &key, cipher).await?;
         // Never delete a lease that is no longer ours -- that would hand the
         // table to a third process while the current holder is mid-write. The
