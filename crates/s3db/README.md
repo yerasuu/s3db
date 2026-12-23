@@ -163,7 +163,7 @@ do not treat `delete` as erasure.
 
 `lsm::Table` — WAL + memtable + SSTables + compaction, for rows instead of one-object-per-entity. A table has one writer, and rows not yet flushed exist only on its local disk. To have a second one refused across machines, opt in with `TableConfig::with_writer_lease` and renew the `WriterLease` on your own timer; it is not a fence, since a holder whose lease expired can still write until it notices. Every other process reads through `Table::open_read_only`. Drive `lsm::maintenance::tick` from your own timer.
 
-Flush before handing a table over to another machine. A log left with unflushed rows is refused at `Table::open` once another writer has published, because replaying it would put those rows over newer ones; move the file away to open the table without them.
+Flush before handing a table over to another machine. A log left with unflushed rows is refused at `Table::open` once another writer has published or, with a lease, opened the table, because replaying it would put those rows over newer ones; move the file away to open the table without them.
 
 The WAL takes one writable handle at a time: a second `Table::open` on the same `wal_path`, in this process or another, fails until the first is dropped. The lock is an advisory one on a `<wal_path>.lock` file, which is left in place on purpose; do not delete it while the table is open. On a filesystem without file locks the table opens anyway, with a warning and without this check.
 

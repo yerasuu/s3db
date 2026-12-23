@@ -18,8 +18,8 @@
 //! Each frame is one AEAD-sealed record, and the record inside it is
 //! `[tag: u8][key_len: u32 LE][key][value_len: u32 LE][value]`
 //! (`value_len`/`value` omitted for a delete tag). A third kind,
-//! `[tag: u8][flushes: u64 LE][flush_id: 16 bytes]`, holds no row but a
-//! [`Generation`]: the records after it follow that flush, and the ones before
+//! `[tag: u8][flushes: u64 LE][flush_id: 16 bytes][writer: u64 LE]`, holds
+//! no row but a [`Generation`]: the records after it follow that flush, and the ones before
 //! it, if any are still there, are what that flush publishes. That is how
 //! [`super::Table::open`] tells a log that still has something to add from one
 //! the table has moved past. Records ahead of the first mark come from a table
@@ -83,6 +83,8 @@ use tokio::io::AsyncWriteExt;
 const TAG_PUT: u8 = 0;
 const TAG_DELETE: u8 = 1;
 const TAG_MARK: u8 = 2;
+/// Of a whole mark record: its tag, two counters and a flush id.
+const MARK_LEN: usize = 1 + 8 + 16 + 8;
 
 /// The one fixed sibling name [`Wal::rotate`] hands the current file off
 /// to. A single fixed name (not a generation counter) is enough because
@@ -378,10 +380,11 @@ impl Wal {
 
     /// Says that what is appended from here on follows `generation`.
     pub(super) async fn append_mark(&mut self, generation: &Generation) -> Result<()> {
-        let mut record = Vec::with_capacity(1 + 8 + 16);
+        let mut record = Vec::with_capacity(MARK_LEN);
         record.push(TAG_MARK);
         record.extend_from_slice(&generation.flushes.to_le_bytes());
         record.extend_from_slice(&generation.flush_id);
+        record.extend_from_slice(&generation.writer.to_le_bytes());
         self.append_record(&record).await
     }
 
@@ -732,11 +735,13 @@ fn parse_record(buf: &[u8]) -> Option<(usize, Record)> {
     let (&tag, rest) = buf.split_first()?;
     if tag == TAG_MARK {
         let (flushes, rest) = rest.split_first_chunk::<8>()?;
+        let (flush_id, rest) = rest.split_first_chunk::<16>()?;
         let generation = Generation {
             flushes: u64::from_le_bytes(*flushes),
-            flush_id: *rest.first_chunk::<16>()?,
+            flush_id: *flush_id,
+            writer: u64::from_le_bytes(*rest.first_chunk::<8>()?),
         };
-        return Some((1 + 8 + 16, Record::Mark(generation)));
+        return Some((MARK_LEN, Record::Mark(generation)));
     }
     let key_len = u32::from_le_bytes(rest.get(0..4)?.try_into().ok()?) as usize;
     let rest = &rest[4..];

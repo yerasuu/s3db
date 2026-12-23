@@ -64,16 +64,20 @@ pub struct Generation {
     /// Drawn for each flush: two writers that start from the same manifest both
     /// count theirs as the next one. All zeros in the default.
     pub flush_id: [u8; 16],
+    /// [`super::LeaseRecord::generation`] of whoever wrote it, zero without a
+    /// lease. In a manifest, the highest there has been.
+    pub writer: u64,
 }
 
 impl Generation {
-    /// The one a flush leaves on top of a manifest with `flushes`.
-    pub(crate) fn next(flushes: u64) -> Result<Self> {
+    /// The one a flush by `writer` leaves on top of a manifest with `flushes`.
+    pub(crate) fn next(flushes: u64, writer: u64) -> Result<Self> {
         let mut flush_id = [0; 16];
         getrandom::fill(&mut flush_id).context("generating a flush id")?;
         Ok(Generation {
             flushes: flushes + 1,
             flush_id,
+            writer,
         })
     }
 

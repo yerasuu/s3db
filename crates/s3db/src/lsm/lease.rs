@@ -43,6 +43,19 @@
 //! single write. So `ttl` should be comfortably longer than a flush takes, and
 //! a taken-over lease should be treated as "the old writer may still be
 //! finishing", not "the old writer is definitely gone".
+//!
+//! # What a writer that comes back finds
+//!
+//! Each acquisition is a new *generation*, and a table opened under one says so
+//! in its log, in the lease, and in the manifest of every flush. So once another
+//! holder has opened the table:
+//!
+//! - rows left unflushed in an earlier one's log are refused when it opens the
+//!   table again, whether the other one flushed or not: they would replace newer
+//!   ones. Flush before releasing.
+//! - an earlier one that is still running, unaware, can't publish on top of a
+//!   flush of the later one. That much is a fence, since the manifest is written
+//!   by CAS; only a flush that lands before the later one's first is not caught.
 
 use crate::backend::Backend;
 use crate::cipher::{Cipher, CompressionStrategy};
@@ -60,9 +73,9 @@ fn lease_key(root: &str) -> String {
 /// `.conf/`: it belongs to this table the same way its `MANIFEST.json` does,
 /// and a table copied or backed up should carry it (or visibly not).
 ///
-/// The default one, held by nobody and long expired, is what a released lease
-/// leaves behind where it can't be deleted. Versions that don't know that take
-/// it over like any expired lease.
+/// A released one stays, held by nobody and long expired, because the next
+/// holder needs its generation. Versions that don't know that take it over like
+/// any expired lease, and start the generations over.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseRecord {
     /// Whoever the caller says it is — a hostname, a pod name, a uuid. Only
@@ -73,9 +86,27 @@ pub struct LeaseRecord {
     pub acquired_at_ms: u64,
     pub renewed_at_ms: u64,
     pub ttl_ms: u64,
+    /// Which acquisition of the lease this is: one more than the previous one,
+    /// whoever had it, or more if the table remembers later ones. Survives the
+    /// release.
+    #[serde(default)]
+    pub generation: u64,
+    /// The last [`Self::generation`] whose holder opened the table to write. Rows
+    /// logged under an earlier one are older than whatever that holder wrote.
+    #[serde(default)]
+    pub last_opened: u64,
 }
 
 impl LeaseRecord {
+    /// What a lease leaves behind when it is given up.
+    fn released(generation: u64, last_opened: u64) -> Self {
+        LeaseRecord {
+            generation,
+            last_opened,
+            ..LeaseRecord::default()
+        }
+    }
+
     /// Whether this lease has gone unrenewed for longer than its own TTL,
     /// judged against `now`.
     pub fn is_expired(&self, now: u64) -> bool {
@@ -129,6 +160,9 @@ pub struct WriterLease {
     /// Set once a renewal found someone else's record. Final: whatever this
     /// holder stores after that would be over theirs.
     lost: bool,
+    /// See [`LeaseRecord`], for this and the next.
+    generation: u64,
+    last_opened: u64,
 }
 
 impl WriterLease {
@@ -169,6 +203,8 @@ an LSM table supports one writer; open it read-only to read it",
             acquired_at_ms: now,
             renewed_at_ms: now,
             ttl_ms: ttl.as_millis() as u64,
+            generation: existing.generation + 1,
+            last_opened: existing.last_opened,
         };
         let sealed = seal(cipher, &key, &record)?;
         // CAS against exactly what was read: if another process acquired in
@@ -186,6 +222,8 @@ an LSM table supports one writer; open it read-only to read it",
             unconfirmed: None,
             renewed_at_ms: now,
             lost: false,
+            generation: record.generation,
+            last_opened: record.last_opened,
         })
     }
 
@@ -200,14 +238,45 @@ an LSM table supports one writer; open it read-only to read it",
         if self.lost {
             bail!("{}: writer lease lost earlier -- stop writing this table", self.root);
         }
+        let now = now_ms();
+        self.write_record(backend, cipher, now).await?;
+        self.renewed_at_ms = now;
+        Ok(())
+    }
+
+    /// Moves this lease past every generation the table remembers, up to
+    /// `latest`, and returns its own. They are ahead of the stored lease when
+    /// someone deleted it, or a version without generations rewrote it.
+    pub(super) fn outrank(&mut self, latest: u64) -> u64 {
+        self.generation = self.generation.max(latest + 1);
+        self.generation
+    }
+
+    /// The last generation under which the table was opened to write, before
+    /// this lease's own.
+    pub(super) fn last_opened(&self) -> u64 {
+        self.last_opened
+    }
+
+    /// Records that the table is now open to write under this lease. Fails if it
+    /// was taken over. Doesn't extend it, so that opening a table is no
+    /// substitute for renewing.
+    pub(super) async fn record_opened(&mut self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
+        self.last_opened = self.generation;
+        self.write_record(backend, cipher, self.renewed_at_ms).await
+    }
+
+    /// Replaces this holder's own record.
+    async fn write_record(&mut self, backend: &dyn Backend, cipher: &Cipher, renewed_at_ms: u64) -> Result<()> {
         let key = lease_key(&self.root);
         self.settle_unconfirmed(backend, &key).await?;
-        let now = now_ms();
         let record = LeaseRecord {
             holder_id: self.holder_id.clone(),
             acquired_at_ms: self.acquired_at_ms,
-            renewed_at_ms: now,
+            renewed_at_ms,
             ttl_ms: self.ttl.as_millis() as u64,
+            generation: self.generation,
+            last_opened: self.last_opened,
         };
         let sealed = seal(cipher, &key, &record)?;
         // Before the request, so it is kept if this future is dropped too.
@@ -224,7 +293,6 @@ an LSM table supports one writer; open it read-only to read it",
         };
         self.etag = Some(etag);
         self.unconfirmed = None;
-        self.renewed_at_ms = now;
         Ok(())
     }
 
@@ -260,28 +328,28 @@ an LSM table supports one writer; open it read-only to read it",
     }
 
     /// Recognises its own record by etag, not by holder: a restarted process has
-    /// the id of the one it replaced, and deleting its lease would hand the table
+    /// the id of the one it replaced, and freeing its lease would hand the table
     /// to a third one while it writes.
+    ///
+    /// Conditional on that etag, so a conflict is someone else's lease. Written
+    /// over and not deleted: see [`LeaseRecord`].
     async fn try_release(&mut self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         let key = lease_key(&self.root);
         self.settle_unconfirmed(backend, &key).await?;
         let Some(etag) = self.etag.as_deref() else {
             return Ok(());
         };
-        // A conflict, here or below, is someone else's lease.
-        if backend.delete_cas(&key, etag).await.is_err() {
-            // A driver from before `delete_cas` existed has no conditional
-            // delete, but every one has a conditional write.
-            let released = seal(cipher, &key, &LeaseRecord::default())?;
-            backend.put_cas(&key, released, Some(etag)).await?;
-        }
+        let released = LeaseRecord::released(self.generation, self.last_opened);
+        backend
+            .put_cas(&key, seal(cipher, &key, &released)?, Some(etag))
+            .await?;
         Ok(())
     }
 
     /// Whether this holder still believes the lease is good, from the local
-    /// clock and what its last renewal found — no request. What [`Table`](super::Table) checks before
-    /// accepting a write, since consulting the bucket per write would undo
-    /// the entire reason the WAL is local.
+    /// clock and what its last renewal found — no request. What
+    /// [`Table`](super::Table) checks before accepting a write, since consulting
+    /// the bucket per write would undo the entire reason the WAL is local.
     pub fn looks_valid(&self) -> bool {
         !self.lost && now_ms().saturating_sub(self.renewed_at_ms) <= self.ttl.as_millis() as u64
     }
@@ -297,6 +365,11 @@ an LSM table supports one writer; open it read-only to read it",
         &self.root
     }
 
+    /// For when the table itself shows that a later holder has written it.
+    pub(super) fn lose(&mut self) {
+        self.lost = true;
+    }
+
     pub fn holder_id(&self) -> &str {
         &self.holder_id
     }
@@ -305,7 +378,9 @@ an LSM table supports one writer; open it read-only to read it",
     /// operator asking "who is writing this table?".
     pub async fn current(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<Option<LeaseRecord>> {
         let (record, etag) = get_json::<LeaseRecord>(backend, &lease_key(root), cipher).await?;
-        Ok(etag.filter(|_| record != LeaseRecord::default()).map(|_| record))
+        Ok(etag
+            .filter(|_| record != LeaseRecord::released(record.generation, record.last_opened))
+            .map(|_| record))
     }
 }
 

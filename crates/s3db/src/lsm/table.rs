@@ -205,6 +205,8 @@ pub struct Table {
     /// [`Generation::flushes`] of the manifest as this handle last left it, or
     /// found it when it opened.
     flushes: AtomicU64,
+    /// [`Generation::writer`] of what this handle writes.
+    writer: u64,
 }
 
 /// This handle's relationship to a [`WriterLease`].
@@ -242,7 +244,12 @@ impl Table {
     /// than the one the log follows, rows or not: someone put it back, and going
     /// on from it would drop what was flushed since. Telling takes reading the
     /// manifest, so opening needs the bucket to be reachable.
-    pub async fn open(config: TableConfig) -> Result<Self> {
+    ///
+    /// With a [`TableConfig::lease`], a write to it records that the table was
+    /// opened, and rows logged under an earlier lease are refused too once another
+    /// holder has opened it (see [`super::lease`]). Fails if the lease was taken
+    /// over.
+    pub async fn open(mut config: TableConfig) -> Result<Self> {
         // Here and not at the first flush, which would fail with rows already
         // acknowledged.
         anyhow::ensure!(
@@ -269,9 +276,18 @@ impl Table {
         let (manifest, _) = manifest::load(config.backend.as_ref(), &config.cipher, &config.root).await?;
         super::wal::heal_rotating_wal(&config.wal_path, &config.cipher, &aad).await?;
         let mut recovered = Wal::recover(lock, config.wal_path.clone(), config.cipher.clone(), aad).await?;
-        settle_generation(&mut recovered, &manifest.generation)
+        settle_generation(&mut recovered, &manifest.generation, config.lease.as_mut())
             .await
             .with_context(|| format!("{}: opening the log {}", config.root, config.wal_path.display()))?;
+        // After the log says it: dying in between, the other way round, would
+        // leave this writer's own rows looking like someone else's leftovers.
+        let writer = match &mut config.lease {
+            Some(lease) => {
+                lease.record_opened(config.backend.as_ref(), &config.cipher).await?;
+                lease.last_opened()
+            }
+            None => 0,
+        };
         let mut memtable = Memtable::default();
         for (key, value) in recovered.rows {
             match value {
@@ -298,6 +314,7 @@ impl Table {
             }),
             flush_lock: Mutex::new(()),
             flushes: AtomicU64::new(manifest.generation.flushes),
+            writer,
         })
     }
 
@@ -329,6 +346,7 @@ impl Table {
             lease: Mutex::new(LeaseState::Unleased),
             flush_lock: Mutex::new(()),
             flushes: AtomicU64::new(0),
+            writer: 0,
         })
     }
 
@@ -389,7 +407,9 @@ impl Table {
 
     /// Gives up this table's writer lease so the next writer doesn't have to
     /// wait out its TTL. Writes are refused afterwards — the handle keeps its
-    /// data, it just no longer holds the right to publish it.
+    /// data, it just no longer holds the right to publish it. Flush first: once
+    /// another holder opens the table, rows still in this one's log can't be
+    /// recovered by opening it again.
     ///
     /// Waits for a flush under way: one that landed after the next writer opened
     /// the table would put older rows on top of its own.
@@ -780,7 +800,7 @@ impl Table {
         // see the field doc on `flush_lock` for why a second concurrent
         // flush racing this one is the actual bug being closed here.
         let _flush_guard = self.flush_lock.lock().await;
-        let generation = Generation::next(self.flushes.load(Ordering::Relaxed))?;
+        let generation = Generation::next(self.flushes.load(Ordering::Relaxed), self.writer)?;
         let (flushing, rotating_path) = {
             let mut state = self.state.lock().await;
             if state.memtable.is_empty() && state.flushing.is_none() {
@@ -857,7 +877,21 @@ impl Table {
             // Another writer's flush may have come in between, or one of this
             // handle's own that it was told had failed.
             let flushes = manifest.generation.flushes + 1;
-            manifest.generation = Generation { flushes, ..generation };
+            let last_writer = manifest.generation.writer;
+            if self.writer != 0 && last_writer > self.writer {
+                if let LeaseState::Held(lease) = &mut *self.lease.lock().await {
+                    lease.lose();
+                }
+                anyhow::bail!(
+                    "{}: writer lease lost -- a later holder has already published, and these rows are older",
+                    self.root
+                );
+            }
+            manifest.generation = Generation {
+                flushes,
+                writer: self.writer.max(last_writer),
+                ..generation
+            };
             manifest::shorten_bounds(&mut manifest.sstables);
             manifest::ensure_fits(&self.root, &manifest)?;
 
@@ -933,14 +967,35 @@ impl Table {
 
 /// Refuses a log with rows the table has moved past, given the `published`
 /// generation its manifest is at, and leaves one it accepts saying what its next
-/// rows follow.
-async fn settle_generation(log: &mut RecoveredWal, published: &Generation) -> Result<()> {
+/// rows follow. Gives `lease` its generation, which goes into the log first and
+/// is for the caller to record in the bucket.
+async fn settle_generation(
+    log: &mut RecoveredWal,
+    published: &Generation,
+    lease: Option<&mut WriterLease>,
+) -> Result<()> {
+    if log.follows.is_empty() {
+        // What a log without marks follows anyway.
+        log.follows.push(Generation::default());
+    } else {
+        ensure_current(log, published, lease.as_deref())?;
+    }
     let known = log.follows.iter().any(|generation| generation.is_same_flush(published));
-    // A table that never flushed is what a log without marks follows anyway.
-    if known || (log.follows.is_empty() && *published == Generation::default()) {
+    if known && lease.is_none() {
         return Ok(());
     }
-    if let Some(oldest) = log.follows.first() {
+    let last_writer = log.follows.last().map_or(0, |generation| generation.writer);
+    let writer = lease.map_or(0, |lease| lease.outrank(last_writer.max(published.writer)));
+    if log.rows.is_empty() {
+        log.wal.reset().await?;
+    }
+    log.wal.append_mark(&Generation { writer, ..*published }).await
+}
+
+fn ensure_current(log: &RecoveredWal, published: &Generation, lease: Option<&WriterLease>) -> Result<()> {
+    let known = log.follows.iter().any(|generation| generation.is_same_flush(published));
+    let last_writer = log.follows.last().map_or(0, |generation| generation.writer);
+    if let Some(oldest) = log.follows.first().filter(|_| !known) {
         // The table was at `oldest` once, so a manifest that isn't past it and
         // isn't one the log knows comes from before.
         anyhow::ensure!(
@@ -951,17 +1006,31 @@ async fn settle_generation(log: &mut RecoveredWal, published: &Generation) -> Re
             oldest.flushes,
             published.flushes
         );
+        // By a holder this log's writer had already replaced: a flush that was
+        // under way then, or before that one noticed. Its rows are the older ones.
+        let by_an_earlier_writer = published.writer != 0 && published.writer < last_writer;
         anyhow::ensure!(
-            log.rows.is_empty(),
+            log.rows.is_empty() || by_an_earlier_writer,
             "it holds {} row(s) written before a flush that didn't come from it (the table is at flush {}): another \
              writer has published since, or this is an old copy of the log. Replaying it would put them over newer \
              rows. Move the file away to open the table without them",
             log.rows.len(),
             published.flushes
         );
-        log.wal.reset().await?;
     }
-    log.wal.append_mark(published).await
+    // Zero is a log written without a lease, or by a version that didn't say:
+    // nothing to compare.
+    if let Some(lease) = lease.filter(|_| last_writer != 0 && !log.rows.is_empty()) {
+        anyhow::ensure!(
+            lease.last_opened() <= last_writer,
+            "it holds {} row(s) written under lease generation {last_writer}, and another writer has had the table \
+             since, under {}. Replaying it would put them over that one's rows. Move the file away to open the table \
+             without them",
+            log.rows.len(),
+            lease.last_opened()
+        );
+    }
+    Ok(())
 }
 
 fn mem_value_to_get_result(value: MemValue) -> Option<Vec<u8>> {

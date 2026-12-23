@@ -33,8 +33,6 @@ struct Overtaken {
     /// What becomes of the write after which the next read fails.
     next_write: Mutex<Option<Interrupted>>,
     fail_next_read: AtomicBool,
-    /// As in a driver from before `delete_cas` existed.
-    without_delete_cas: bool,
     /// SSTable uploads say they arrived and wait to be let go.
     hold_uploads: AtomicBool,
     arrived: Semaphore,
@@ -66,7 +64,6 @@ impl Overtaken {
             after_next_write: AtomicBool::new(false),
             next_write: Mutex::new(None),
             fail_next_read: AtomicBool::new(false),
-            without_delete_cas: false,
             hold_uploads: AtomicBool::new(false),
             arrived: Semaphore::new(0),
             let_go: Semaphore::new(0),
@@ -135,9 +132,6 @@ impl Backend for Overtaken {
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
-        if self.without_delete_cas {
-            bail!("no conditional delete");
-        }
         self.inner.delete_cas(key, expected_etag).await
     }
 
@@ -193,19 +187,16 @@ async fn a_lease_taken_over_while_being_renewed_is_lost_for_good() {
 #[tokio::test]
 async fn releasing_leaves_a_lease_someone_took_over() {
     for taker in TAKERS {
-        for without_delete_cas in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut backend = Overtaken::new(dir.path(), taker);
-            backend.without_delete_cas = without_delete_cas;
-            let lease = backend.acquire(EXPIRED).await.unwrap();
-            backend.take_over().await;
-            lease.release(&backend, &cipher()).await;
-            assert_eq!(
-                backend.holder().await.as_deref(),
-                Some(taker),
-                "released someone else's"
-            );
-        }
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Overtaken::new(dir.path(), taker);
+        let lease = backend.acquire(EXPIRED).await.unwrap();
+        backend.take_over().await;
+        lease.release(&backend, &cipher()).await;
+        assert_eq!(
+            backend.holder().await.as_deref(),
+            Some(taker),
+            "released someone else's"
+        );
     }
 }
 
@@ -289,20 +280,6 @@ async fn a_lease_taken_over_after_an_interrupted_renewal_is_lost() {
             assert_eq!(backend.holder().await.as_deref(), Some(taker), "{interrupted:?}");
         }
     }
-}
-
-#[tokio::test]
-async fn a_backend_without_a_conditional_delete_releases_the_lease_too() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut backend = Overtaken::new(dir.path(), "second");
-    backend.without_delete_cas = true;
-    let lease = backend.acquire(TTL).await.unwrap();
-    lease.release(&backend, &cipher()).await;
-    assert_eq!(backend.holder().await, None);
-    WriterLease::acquire(&backend, &cipher(), "t", "other", TTL)
-        .await
-        .unwrap();
-    assert_eq!(backend.holder().await.as_deref(), Some("other"));
 }
 
 /// It would leave the table unguarded while looking guarded.

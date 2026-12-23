@@ -59,6 +59,7 @@ async fn an_expired_lease_can_be_taken_over() {
         acquired_at_ms: 1,
         renewed_at_ms: 1,
         ttl_ms: 10,
+        ..LeaseRecord::default()
     };
     s3db::payload::put_json(backend.as_ref(), "rows/WRITER-LEASE.json", &stale, None, &cipher)
         .await
@@ -105,6 +106,7 @@ async fn renewing_a_lease_that_was_taken_over_fails() {
             acquired_at_ms: 2,
             renewed_at_ms: 2,
             ttl_ms: 30_000,
+            ..LeaseRecord::default()
         },
         etag.as_deref(),
         &cipher,
@@ -159,6 +161,7 @@ async fn releasing_a_lease_someone_else_now_holds_does_nothing() {
             acquired_at_ms: 2,
             renewed_at_ms: common::now_ms(),
             ttl_ms: 30_000,
+            ..LeaseRecord::default()
         },
         etag.as_deref(),
         &cipher,
@@ -185,6 +188,7 @@ async fn expiry_is_measured_from_the_last_renewal() {
         acquired_at_ms: 0,
         renewed_at_ms: 1_000,
         ttl_ms: 100,
+        ..LeaseRecord::default()
     };
     assert!(!record.is_expired(1_050));
     assert!(!record.is_expired(1_100), "the boundary itself is still valid");

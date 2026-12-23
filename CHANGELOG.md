@@ -125,6 +125,13 @@ Changes since v0.6.3.
   own: another writer has published since, or the log is an old copy. They used
   to replace the newer rows. Move the log away to open the table without them.
   Opening for writing now reads the manifest, so it needs the bucket.
+- With a `WriterLease`, `Table::open` also refuses rows logged under an earlier
+  lease once another holder has opened the table, even if that one never
+  flushed: flush before `release_lease`. Opening takes two more requests, and a
+  clone of the lease kept outside the table can no longer renew it. A writer
+  whose lease was taken over can't publish over a flush of the new holder.
+- Releasing a lease leaves `{root}/WRITER-LEASE.json` in place, held by nobody.
+- `lsm::LeaseRecord` has two new public fields, `generation` and `last_opened`.
 - A writer refuses a manifest older than the one it last wrote or its log
   follows, so an old copy put back in the bucket (or the manifest deleted) no
   longer drops what was flushed since. After restoring or deleting a table on

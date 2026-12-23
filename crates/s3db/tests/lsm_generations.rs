@@ -2,10 +2,11 @@
 //! published since, and never less than what it still owes after a crash.
 
 use anyhow::{Result, bail};
-use s3db::lsm::Wal;
+use s3db::lsm::{Wal, WriterLease};
 use s3db::{Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, Table, TableConfig};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 const MANIFEST: &str = "t/MANIFEST.json";
 
@@ -214,6 +215,12 @@ async fn a_log_with_nothing_left_to_publish_goes_on_after_another_writer() {
 /// The manifest moved on, but it was this log that moved it.
 #[tokio::test]
 async fn a_process_that_dies_around_its_flush_gets_every_row_back() {
+    for leased in [false, true] {
+        dies_around_its_flush(leased).await;
+    }
+}
+
+async fn dies_around_its_flush(leased: bool) {
     for faults in [
         vec![Fault::Refused],
         vec![Fault::ReplyLost],
@@ -225,7 +232,11 @@ async fn a_process_that_dies_around_its_flush_gets_every_row_back() {
         let dir = tempfile::tempdir().unwrap();
         let bucket = Bucket::new(dir.path());
         let host = Host::new(&bucket, dir.path(), "a");
-        let table = host.open().await;
+        let open = async || match leased {
+            true => host.open_as("a").await.unwrap(),
+            false => host.open().await,
+        };
+        let table = open().await;
         publish(&table, "first", "published").await;
         put(&table, "k", "v0").await;
         for (i, fault) in faults.iter().enumerate() {
@@ -237,14 +248,14 @@ async fn a_process_that_dies_around_its_flush_gets_every_row_back() {
 
         let newest = format!("v{}", faults.len());
         for _ in 0..2 {
-            let table = host.open().await;
+            let table = open().await;
             assert_eq!(get(&table, "k").await.as_deref(), Some(newest.as_str()), "{faults:?}");
             assert_eq!(get(&table, "first").await.as_deref(), Some("published"), "{faults:?}");
         }
-        let table = host.open().await;
+        let table = open().await;
         publish(&table, "last", "v").await;
         drop(table);
-        assert_eq!(get(&host.open().await, "k").await, Some(newest), "{faults:?}");
+        assert_eq!(get(&open().await, "k").await, Some(newest), "{faults:?}");
     }
 }
 
@@ -362,4 +373,135 @@ async fn an_older_manifest_is_refused_with_an_empty_log_too() {
     // For whoever restored that manifest on purpose.
     std::fs::remove_file(&host.wal).unwrap();
     assert_eq!(get(&host.open().await, "a").await.as_deref(), Some("1"));
+}
+
+const TTL: Duration = Duration::from_secs(600);
+
+impl Host {
+    async fn lease(&self, holder: &str) -> WriterLease {
+        WriterLease::acquire(self.bucket.as_ref(), &cipher(), "t", holder, TTL)
+            .await
+            .unwrap()
+    }
+
+    async fn open_as(&self, holder: &str) -> Result<Table> {
+        Table::open(self.config().with_writer_lease(self.lease(holder).await)).await
+    }
+}
+
+/// Nothing in the bucket shows the second writer's rows if it never flushed:
+/// only that it had the table.
+#[tokio::test]
+async fn a_log_from_before_another_leaseholder_is_refused() {
+    for flushed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = Bucket::new(dir.path());
+        let (a, b) = (Host::new(&bucket, dir.path(), "a"), Host::new(&bucket, dir.path(), "b"));
+        let table = a.open_as("a").await.unwrap();
+        put(&table, "k", "old").await;
+        table.release_lease().await;
+        drop(table);
+
+        let table = b.open_as("b").await.unwrap();
+        put(&table, "k", "new").await;
+        if flushed {
+            table.flush().await.unwrap().unwrap();
+        }
+        table.release_lease().await;
+        drop(table);
+
+        let refused = a.lease("a").await;
+        let answer = Table::open(a.config().with_writer_lease(refused.clone())).await;
+        let error = format!("{:#}", answer.err().expect("replayed over the next writer's rows"));
+        assert!(error.contains("a.wal"), "{error}");
+        refused.release(bucket.as_ref(), &cipher()).await;
+
+        // Having been refused, it doesn't count as a writer in between.
+        let table = b.open_as("b").await.unwrap();
+        assert_eq!(get(&table, "k").await.as_deref(), Some("new"), "flushed: {flushed}");
+    }
+}
+
+#[tokio::test]
+async fn a_leaseholder_that_restarts_keeps_its_unflushed_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new(&Bucket::new(dir.path()), dir.path(), "a");
+    let table = host.open_as("a").await.unwrap();
+    put(&table, "k", "v").await;
+    drop(table);
+    // Dies between acquiring the lease and opening the table.
+    host.lease("a").await;
+    for _ in 0..3 {
+        let table = host.open_as("a").await.unwrap();
+        assert_eq!(get(&table, "k").await.as_deref(), Some("v"));
+        table.renew_lease().await.unwrap();
+    }
+    let table = host.open_as("a").await.unwrap();
+    table.flush().await.unwrap().unwrap();
+    assert_eq!(get(&table, "k").await.as_deref(), Some("v"));
+}
+
+/// Its lease was taken over by a process with the same id, and its next renewal,
+/// which would tell it, hasn't come yet.
+#[tokio::test]
+async fn a_flush_does_not_go_over_that_of_a_later_leaseholder() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path());
+    let (a, b) = (Host::new(&bucket, dir.path(), "a"), Host::new(&bucket, dir.path(), "b"));
+    let first = a.open_as("same").await.unwrap();
+    put(&first, "k", "old").await;
+    let second = b.open_as("same").await.unwrap();
+    publish(&second, "k", "new").await;
+
+    let error = format!("{:#}", first.flush().await.unwrap_err());
+    assert!(error.contains("lost"), "{error}");
+    assert_eq!(get(&second, "k").await.as_deref(), Some("new"));
+    assert!(first.put(b"k".to_vec(), b"older".to_vec()).await.is_err());
+    publish(&second, "k", "newer").await;
+}
+
+/// Whoever deletes a stuck lease, or a version that doesn't know about
+/// generations, starts them over. The log and the manifest remember.
+#[tokio::test]
+async fn a_lease_that_starts_over_does_not_lock_the_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path());
+    let (a, b) = (Host::new(&bucket, dir.path(), "a"), Host::new(&bucket, dir.path(), "b"));
+    for _ in 0..3 {
+        publish(&a.open_as("a").await.unwrap(), "k", "v1").await;
+    }
+    bucket.delete("t/WRITER-LEASE.json").await.unwrap();
+    let table = b.open_as("b").await.unwrap();
+    publish(&table, "k", "v2").await;
+    drop(table);
+    bucket.delete("t/WRITER-LEASE.json").await.unwrap();
+    let table = b.open_as("b").await.unwrap();
+    put(&table, "k", "v3").await;
+    table.release_lease().await;
+    drop(table);
+    let table = a.open_as("a").await.unwrap();
+    put(&table, "k", "v4").await;
+    drop(table);
+    b.lease("a").await.release(bucket.as_ref(), &cipher()).await;
+    assert!(b.open_as("b").await.is_err(), "its v3 is older than v4");
+}
+
+/// The one flush of a replaced holder that nothing can stop is older than every
+/// row of the new one, whose log is not to blame for it.
+#[tokio::test]
+async fn a_late_flush_of_the_previous_leaseholder_does_not_condemn_the_next_ones_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path());
+    let (a, b) = (Host::new(&bucket, dir.path(), "a"), Host::new(&bucket, dir.path(), "b"));
+    let first = a.open_as("same").await.unwrap();
+    put(&first, "k", "old").await;
+    let second = b.open_as("same").await.unwrap();
+    put(&second, "k", "new").await;
+    first.flush().await.unwrap().unwrap();
+    drop(second);
+
+    let second = b.open_as("same").await.unwrap();
+    assert_eq!(get(&second, "k").await.as_deref(), Some("new"));
+    second.flush().await.unwrap().unwrap();
+    assert_eq!(get(&second, "k").await.as_deref(), Some("new"));
 }
