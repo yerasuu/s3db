@@ -363,3 +363,70 @@ async fn a_snapshot_of_a_deleted_entry_does_not_show_what_a_backup_brought_back(
         assert_eq!(USERS.created_at(bucket, &cipher, "a").await.unwrap(), created_at);
     }
 }
+
+/// `a` holding 2 under an etag that already names the 1 it held in an earlier
+/// life, as 0.6.3 left them, and a snapshot taken between the two.
+async fn reused_etag(backend: &Faulty, cipher: &Cipher) -> (String, ReadSnapshot) {
+    #[derive(Serialize)]
+    struct Times {
+        archived_at_ms: u64,
+        created_at_ms: u64,
+    }
+    let snapshot = open(backend, cipher).await;
+    put(backend, cipher, 2).await;
+    let etag = etag(backend).await.unwrap();
+    let archive = format!("users/.history/a/{etag}");
+    let times = Times {
+        archived_at_ms: 1_000,
+        created_at_ms: 500,
+    };
+    put_json(backend, &format!("{archive}.json"), &1u32, None, cipher)
+        .await
+        .unwrap();
+    put_json(backend, &format!("{archive}.meta.json"), &times, None, cipher)
+        .await
+        .unwrap();
+    (etag, snapshot)
+}
+
+/// Once the older value has made way for the live one, nothing but its record
+/// is left to say that the times in it aren't the live one's.
+#[tokio::test]
+async fn a_value_under_a_reused_etag_keeps_its_own_creation_time_after_a_cut_off_archive() {
+    for deletes in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        let (etag, snapshot) = reused_etag(&backend, &cipher).await;
+        let archive = format!("users/.history/a/{etag}.json");
+        // The first write finds the older value there and the second replaces it.
+        backend.next(Op::Put, &archive, Fault::After(Box::pin(async {})));
+        backend.next(Op::Put, &archive, Fault::LandThenFail);
+        let cut_off = if deletes {
+            USERS.delete(backend.as_ref(), &cipher, "a").await
+        } else {
+            USERS
+                .put_versioned(backend.as_ref(), &cipher, "a", &3u32, Some(&etag))
+                .await
+                .map(|_| ())
+        };
+        assert!(cut_off.is_err());
+        assert!(!backend.has_faults(), "it was never cut off");
+        let archived = USERS.get_version::<u32>(backend.as_ref(), &cipher, "a", &etag).await;
+        assert_eq!(archived.unwrap(), Some(2));
+        assert_eq!(seen(&snapshot, &backend, &cipher).await, None, "deletes: {deletes}");
+        tick().await;
+        let later = open(&backend, &cipher).await;
+
+        if deletes {
+            delete(&backend, &cipher).await;
+        } else {
+            put(&backend, &cipher, 3).await;
+        }
+
+        assert_eq!(seen(&snapshot, &backend, &cipher).await, None, "deletes: {deletes}");
+        assert_eq!(seen(&later, &backend, &cipher).await, Some(2), "deletes: {deletes}");
+        let older = format!("{etag}.2");
+        let retired_at = USERS.version_timestamp(backend.as_ref(), &cipher, "a", &older).await;
+        assert_eq!(retired_at.unwrap(), Some(1_000));
+    }
+}

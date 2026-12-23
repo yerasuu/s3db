@@ -65,6 +65,15 @@ pub(crate) struct HistoryTimestamp {
     pub(crate) created_at_ms: Option<u64>,
 }
 
+impl HistoryTimestamp {
+    /// What stands in for the times of a value about to be written over. It is
+    /// earlier than any snapshot, so none picks the version by it.
+    const UNKNOWN: HistoryTimestamp = HistoryTimestamp {
+        archived_at_ms: 0,
+        created_at_ms: None,
+    };
+}
+
 /// One archived value, on its way to an archive.
 pub(crate) struct Archived {
     pub(crate) plain: Vec<u8>,
@@ -583,8 +592,7 @@ impl Collection {
     /// logged, since the name may be too long for this key and still fit the
     /// others.
     ///
-    /// `created_at_ms` is from [`Self::creation_of_live`], and `displaced` is what
-    /// [`Self::displace_version`] returned, if it was needed.
+    /// `created_at_ms` is from [`Self::creation_of_live`].
     async fn archive_history_timestamp(
         &self,
         backend: &dyn Backend,
@@ -592,7 +600,6 @@ impl Collection {
         name: &str,
         etag: &str,
         created_at_ms: Option<u64>,
-        displaced: Option<HistoryTimestamp>,
     ) -> Result<()> {
         let archived_at_ms = now_ms();
         let record = HistoryTimestamp {
@@ -603,7 +610,7 @@ impl Collection {
         };
         let written = match put_json(backend, &self.history_timestamp_key(name, etag)?, &record, None, cipher).await {
             Ok(Cas::Ok) => Ok(()),
-            Ok(Cas::Conflict) => self.redate_archive(backend, cipher, name, etag, displaced).await,
+            Ok(Cas::Conflict) => self.redate_archive(backend, cipher, name, etag).await,
             Err(e) => Err(e),
         };
         self.dated(name, written)?;
@@ -641,12 +648,10 @@ impl Collection {
             self.store_version(backend, cipher, name, etag, plain),
             self.creation_of_live(backend, cipher, name),
         );
-        let displaced = if stored? {
-            None
-        } else {
-            self.displace_version(backend, cipher, name, etag, plain).await?
-        };
-        self.archive_history_timestamp(backend, cipher, name, etag, created_at_ms?, displaced)
+        if !stored? {
+            self.displace_version(backend, cipher, name, etag, plain).await?;
+        }
+        self.archive_history_timestamp(backend, cipher, name, etag, created_at_ms?)
             .await
     }
 
@@ -666,26 +671,18 @@ impl Collection {
 
     /// Moves the time recorded for the `etag` version up to now if it still is
     /// the live one: what recorded it was an attempt to replace it that didn't
-    /// land, and since then the version has gone on living. Or it is
-    /// `displaced`, the record of another value that had the same etag.
+    /// land, and since then the version has gone on living. Or it is what
+    /// [`Self::displace_version`] left there.
     ///
     /// The order is what keeps the time from ending up later than the moment the
     /// version really went. It is taken before the version is seen alive, and
     /// written over the record read before that, which whoever did replace it
     /// has been through too. The creation time is read before as well, or it
     /// could be that of an entry created since.
-    async fn redate_archive(
-        &self,
-        backend: &dyn Backend,
-        cipher: &Cipher,
-        name: &str,
-        etag: &str,
-        displaced: Option<HistoryTimestamp>,
-    ) -> Result<()> {
+    async fn redate_archive(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, etag: &str) -> Result<()> {
         let record_key = self.history_timestamp_key(name, etag)?;
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
             let (stored, record_etag) = self.recorded_times(backend, cipher, &record_key).await?;
-            let stored = stored.filter(|stored| Some(*stored) != displaced);
             let created_at_ms = self.creation_of_live(backend, cipher, name).await?;
             let record = HistoryTimestamp {
                 archived_at_ms: now_ms(),
@@ -741,8 +738,9 @@ impl Collection {
     /// [`Self::get_version`]'s callers all know it by that.
     ///
     /// The older value is copied, with its timestamp, before it is written over,
-    /// so a run that dies halfway is finished by the next. Returns the timestamp
-    /// it had, which is still in place and is the caller's to replace.
+    /// so a run that dies halfway is finished by the next. The timestamp goes
+    /// first, replaced with [`HistoryTimestamp::UNKNOWN`]: next to the live value
+    /// the next run would take it for that one's, creation time included.
     async fn displace_version(
         &self,
         backend: &dyn Backend,
@@ -750,30 +748,35 @@ impl Collection {
         name: &str,
         etag: &str,
         plain: &[u8],
-    ) -> Result<Option<HistoryTimestamp>> {
+    ) -> Result<()> {
         let key = self.history_key(name, etag)?;
         let timestamp_key = self.history_timestamp_key(name, etag)?;
-        let mut displaced = None;
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
+            // Before the value: a concurrent call replaces that one first, so with
+            // the older value still there this can't be the time of the live one.
+            let recorded = self.recorded_times(backend, cipher, &timestamp_key).await;
+            let (times, times_etag) = self.dated(name, recorded)?.unwrap_or_default();
             let (sealed, archive_etag) = backend.get_uncached(&key).await?;
             if archive_etag.is_some() {
                 let older = cipher.open(&key, &sealed).with_context(|| {
                     format!("{key} already holds an archived version that can't be opened; it was not written over")
                 })?;
                 if older == plain {
-                    return Ok(displaced); // a concurrent call got here first
+                    return Ok(()); // a concurrent call got here first
                 }
-                let recorded = self.recorded_times(backend, cipher, &timestamp_key).await;
-                displaced = self.dated(name, recorded)?.and_then(|(stored, _)| stored);
-                let older = Archived {
-                    plain: older,
-                    times: displaced,
-                };
+                let older = Archived { plain: older, times };
                 self.archive_beside(backend, cipher, name, etag, 2, &older).await?;
+                if times.is_some_and(|times| times != HistoryTimestamp::UNKNOWN) {
+                    let unknown = &HistoryTimestamp::UNKNOWN;
+                    let cleared = put_json(backend, &timestamp_key, unknown, times_etag.as_deref(), cipher).await;
+                    if self.dated(name, cleared)? == Some(Cas::Conflict) {
+                        continue; // a concurrent call changed it, and maybe the value
+                    }
+                }
             }
             let resealed = cipher.seal(&key, plain, CompressionStrategy::None)?;
             if backend.put_cas(&key, resealed, archive_etag.as_deref()).await? == Cas::Ok {
-                return Ok(displaced);
+                return Ok(());
             }
             tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
         }
@@ -1180,7 +1183,7 @@ impl Collection {
         let purged = async {
             if let Some(etag) = &tombstone.restore_etag {
                 // Archived by the attempt that failed, and live until now.
-                self.dated(name, self.redate_archive(backend, cipher, name, etag, None).await)?;
+                self.dated(name, self.redate_archive(backend, cipher, name, etag).await)?;
             }
             purge_generation(backend, &self.key(name)?, tombstone.restore_etag.as_deref()).await
         };
