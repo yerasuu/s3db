@@ -391,7 +391,9 @@ Changes since v0.6.3.
   partly written WAL tails, failed WAL writes, WAL directory sync, typed JSON
   nulls, deeply nested rows, and filtered scans returning replaced values.
 - A damaged end of the log an interrupted flush left (`<wal>.rotating`) is
-  reported as a warning. The rows in it were dropped silently.
+  reported as a warning. The rows in it were dropped silently. The damaged file
+  is kept as `<wal>.damaged-<n>`, which the warning names, instead of being
+  deleted; nothing reads it again, so remove it by hand once examined.
 - Keys over 4 KiB from an older version no longer block every flush: the manifest
   records a shorter bound for them, which v0.6.3 reads too.
 - A full manifest is detected before uploading, and maintenance compacts and

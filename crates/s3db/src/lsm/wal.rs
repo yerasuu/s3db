@@ -59,6 +59,11 @@
 //! or, if the process died, before [`super::Table::open`] replays anything --
 //! from then on it's exactly as if that flush had never started.
 //!
+//! The rotated file was synced whole before it got that name, so unlike the
+//! live log's, a torn tail in it is no crash's doing: it held acknowledged
+//! writes. What can be read is folded back all the same, and the file is kept
+//! as `<path>.damaged-<n>`, which nothing here reads or removes again.
+//!
 //! The renames and removals of those two files are plain blocking calls, not
 //! `tokio::fs` ones: a `tokio::fs` operation still runs after its future is
 //! dropped, so one from a cancelled flush could land on a *later* rotation's
@@ -98,6 +103,24 @@ fn rotating_path(path: &Path) -> PathBuf {
     let mut p = path.as_os_str().to_owned();
     p.push(".rotating");
     PathBuf::from(p)
+}
+
+/// The first `<path>.damaged-<n>` nothing has yet. It stays free until used
+/// because whoever folds a log holds its [`WalLock`].
+fn unused_damaged_path(path: &Path) -> Result<PathBuf> {
+    let mut n = 1u64;
+    loop {
+        let mut candidate = path.as_os_str().to_owned();
+        candidate.push(format!(".damaged-{n}"));
+        let candidate = PathBuf::from(candidate);
+        // Not `exists`, which misses a dangling link and hides errors: either
+        // way the rename could replace something.
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => n += 1,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(candidate),
+            Err(e) => return Err(e).with_context(|| format!("looking for {}", candidate.display())),
+        }
+    }
 }
 
 /// The directory `path` is in, as something that can be opened.
@@ -201,21 +224,63 @@ impl Drop for WalLock {
 /// failed, was cancelled, or died with its process) into `path`, in the
 /// correct oldest-first order -- see this module's own doc comment. `None`
 /// if there's no such file, which is by far the common case (most flushes
-/// complete normally).
+/// complete normally). A file damaged at its end is kept under another name,
+/// which a warning gives.
 pub async fn heal_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Option<(fs::File, u64)>> {
-    let healed = fold_rotating_wal(path, cipher, aad).await?;
-    if healed.is_some() {
-        sync_dir(dir_of(path)).await?;
-        discard_folded(path);
-    }
-    Ok(healed)
+    let Some(folded) = fold_rotating_wal(path, cipher, aad).await? else {
+        return Ok(None);
+    };
+    sync_dir(dir_of(path)).await?;
+    retire_folded(path, folded.dropped_bytes).await?;
+    Ok(Some((folded.file, folded.len)))
 }
 
-/// Removes the rotated file once [`fold_rotating_wal`]'s result is durable.
-/// Best-effort: folding it in again changes nothing, since its records go
-/// before the ones already folded.
-fn discard_folded(path: &Path) {
-    let _ = std::fs::remove_file(rotating_path(path));
+/// Gets the rotated file out of the way once [`fold_rotating_wal`]'s result is
+/// durable: removed, or kept under a name of its own if `dropped_bytes` of it
+/// couldn't be read.
+///
+/// Removing is best-effort: folding it in again changes nothing, since its
+/// records go before the ones already folded. Keeping is not, because the next
+/// rotation would replace a damaged file still there. A rename and not a copy,
+/// so that it needs no room and dying at any point leaves exactly one of them.
+async fn retire_folded(path: &Path, dropped_bytes: usize) -> Result<()> {
+    let rotating = rotating_path(path);
+    if dropped_bytes == 0 {
+        let _ = std::fs::remove_file(&rotating);
+        return Ok(());
+    }
+    // Whatever damaged it may also have left it unsynced, a restore for one.
+    OpenOptions::new()
+        .read(true)
+        // Windows only syncs a file open for writing.
+        .write(cfg!(windows))
+        .open(&rotating)
+        .await
+        .with_context(|| format!("opening {} to sync it", rotating.display()))?
+        .sync_all()
+        .await
+        .with_context(|| format!("syncing {}", rotating.display()))?;
+    let kept = unused_damaged_path(path)?;
+    std::fs::rename(&rotating, &kept)
+        .with_context(|| format!("keeping {} as {}", rotating.display(), kept.display()))?;
+    tracing::warn!(
+        target: "s3db::lsm",
+        path = %rotating.display(),
+        kept = %kept.display(),
+        dropped_bytes,
+        "the log an unfinished flush left is damaged at its end, dropping acknowledged writes that can't be read; \
+         the damaged file is kept"
+    );
+    // Before anything else takes the rotated name.
+    sync_dir(dir_of(path)).await
+}
+
+/// What [`fold_rotating_wal`] put at the log's path.
+struct FoldedLog {
+    file: fs::File,
+    len: u64,
+    /// How much of the rotated file's end couldn't be read, and isn't in `file`.
+    dropped_bytes: usize,
 }
 
 /// [`heal_rotating_wal`] up to where `path` has everything but isn't durable
@@ -225,7 +290,7 @@ fn discard_folded(path: &Path) {
 /// Otherwise `path` is a new file, so a [`Wal`] already open on it has to
 /// continue on the handle and length returned here. Nothing is awaited after
 /// `path` is replaced, so a caller can't be cancelled before it gets them.
-async fn fold_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Option<(fs::File, u64)>> {
+async fn fold_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Option<FoldedLog>> {
     let rotating = rotating_path(path);
     let old_bytes = match fs::read(&rotating).await {
         Ok(bytes) => bytes,
@@ -240,15 +305,7 @@ async fn fold_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Op
     // A torn tail is only harmless at the very end of a log: `path`'s frames
     // are about to follow this one, and it would swallow them.
     let intact_len = decode_log(&rotating, &old_bytes, cipher, aad)?.intact_len;
-    if intact_len < old_bytes.len() {
-        // Not what a crash leaves: a log is synced whole before it is set aside.
-        tracing::warn!(
-            target: "s3db::lsm",
-            path = %rotating.display(),
-            dropped_bytes = old_bytes.len() - intact_len,
-            "the log an unfinished flush left is damaged at its end, dropping acknowledged writes that can't be read"
-        );
-    }
+    let dropped_bytes = old_bytes.len() - intact_len;
     let mut combined = old_bytes;
     combined.truncate(intact_len);
     combined.extend_from_slice(&current_bytes);
@@ -277,7 +334,11 @@ async fn fold_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Op
         .persist(path)
         .with_context(|| format!("healing WAL -> {}", path.display()))?;
 
-    Ok(Some((file, combined.len() as u64)))
+    Ok(Some(FoldedLog {
+        file,
+        len: combined.len() as u64,
+        dropped_bytes,
+    }))
 }
 
 /// Ceiling on one frame's sealed length, so a corrupt or hostile length
@@ -497,12 +558,12 @@ impl Wal {
     /// append: its handle follows its file wherever a rename took it.
     pub async fn rotate(&mut self) -> Result<PathBuf> {
         self.discard_unfinished_append().await?;
-        if let Some((file, len)) = fold_rotating_wal(&self.path, &self.cipher, &self.aad).await? {
-            self.file = file;
-            self.intact_len = len;
+        if let Some(folded) = fold_rotating_wal(&self.path, &self.cipher, &self.aad).await? {
+            self.file = folded.file;
+            self.intact_len = folded.len;
             self.dir_unsynced = true;
             self.ensure_dir_synced().await?;
-            discard_folded(&self.path);
+            retire_folded(&self.path, folded.dropped_bytes).await?;
         }
         let rotating = rotating_path(&self.path);
         self.dir_unsynced = true;
