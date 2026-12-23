@@ -26,7 +26,7 @@ pub enum Fault {
 }
 
 pub struct Faulty {
-    inner: LocalBackend,
+    inner: Arc<LocalBackend>,
     faults: Mutex<Vec<(Op, String, Fault)>>,
 }
 
@@ -43,11 +43,19 @@ impl Faulty {
             engine: LocalEngine::Redb,
         });
         let backend = Faulty {
-            inner,
+            inner: Arc::new(inner),
             faults: Mutex::new(Vec::new()),
         };
         let cipher = Cipher::derive("test passphrase", &[29u8; SALT_LEN]).unwrap();
         (Arc::new(backend), Arc::new(cipher))
+    }
+
+    /// Another process on the same storage, with faults of its own.
+    pub fn sibling(&self) -> Arc<Self> {
+        Arc::new(Faulty {
+            inner: self.inner.clone(),
+            faults: Mutex::new(Vec::new()),
+        })
     }
 
     /// Applies `fault` to the next `op` on `key`, once.

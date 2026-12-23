@@ -5,6 +5,7 @@ mod blob;
 mod coalescer;
 mod collection_delete;
 mod faulty;
+mod migrate_runners;
 mod names;
 mod release;
 mod request_cache;
