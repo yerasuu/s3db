@@ -341,45 +341,87 @@ impl Blob {
         Ok((Some(body), etag))
     }
 
-    /// Removes the manifest and every generation of parts.
+    /// Removes the blob: its manifest, then the parts it names.
     ///
     /// A hard delete, unlike [`crate::Collection::delete`]'s tombstone: a
     /// soft-deleted blob would keep its parts around to be restorable, which
     /// for values this size is a storage decision a caller should make
     /// explicitly (copy it elsewhere first) rather than inherit by default.
     /// The manifest goes first, so a partial delete leaves unreferenced
-    /// parts rather than a blob that reads as present but broken; the
-    /// returned [`SweepReport`] says whether the parts are actually gone.
+    /// parts rather than a blob that reads as present but broken.
     ///
-    /// If the name is written again before the parts are swept, they are left
-    /// for [`Self::sweep_orphan_parts`]: which of them the new blob uses is
-    /// only in its manifest, sealed with a key this method doesn't take.
+    /// Any other part under the name is left alone, since it may belong to a
+    /// write in progress, which looks just like one that died: its manifest
+    /// isn't there yet. [`Self::sweep_orphan_parts`] tells them apart by age. It
+    /// also finishes the job when the returned [`SweepReport`] isn't complete or
+    /// this call was interrupted: once the manifest is gone, calling this again
+    /// finds nothing to delete.
+    ///
+    /// A manifest that can't be read (damaged, or sealed with another key) is
+    /// removed all the same, and its parts are left for that sweep.
     ///
     /// # Errors
     ///
     /// When the manifest's removal isn't confirmed. No part was deleted then,
     /// and calling this again picks up from there.
-    pub async fn delete(&self, backend: &dyn Backend, name: &str) -> Result<SweepReport> {
+    pub async fn delete(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<SweepReport> {
         let manifest_key = self.manifest_key(name)?;
+        // Of every manifest this call found and that is no longer there. A
+        // generation is only ever published once, so nothing can name them
+        // again.
+        let mut retired = BTreeSet::new();
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
-            let (_, etag) = backend.get(&manifest_key).await?;
-            // Listed before the manifest goes, so nothing a later write stores
-            // is on the list.
-            let generations = self.generations(backend, name).await?;
-            if let Some(etag) = etag
-                && backend.delete_cas(&manifest_key, &etag).await? == Cas::Conflict
-            {
-                tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
-                continue;
+            let (sealed, etag) = backend.get(&manifest_key).await?;
+            let Some(etag) = etag else {
+                return self.sweep_retired(backend, name, retired).await;
+            };
+            let manifest = cipher
+                .open(&manifest_key, &sealed)
+                .and_then(|plain| Ok(rmp_serde::from_slice::<BlobManifest>(&plain)?));
+            let generation = match manifest {
+                Ok(manifest) => Some(manifest.generation),
+                Err(e) => {
+                    tracing::warn!(target: "s3db::blob", prefix = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "deleting a blob whose manifest can't be read, its parts are left for the orphan sweep");
+                    None
+                }
+            };
+            match backend.delete_cas(&manifest_key, &etag).await {
+                Ok(Cas::Ok) => {
+                    retired.extend(generation);
+                    return self.sweep_retired(backend, name, retired).await;
+                }
+                // Replaced or gone, perhaps by this very request if it was
+                // retried. Either way that manifest is no longer the blob's.
+                Ok(Cas::Conflict) => retired.extend(generation),
+                // The request may have landed and only its reply been lost.
+                Err(e) => match backend.get(&manifest_key).await {
+                    Ok((_, current)) if current.as_ref() != Some(&etag) => {
+                        retired.extend(generation);
+                        return self.sweep_retired(backend, name, retired).await;
+                    }
+                    _ => return Err(e),
+                },
             }
-            // A write that had its parts on the list may have published them
-            // the moment the old manifest was gone.
-            if backend.get(&manifest_key).await?.1.is_some() {
-                return Ok(SweepReport::default());
-            }
-            return self.sweep_generations(backend, name, generations).await;
+            tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
         }
         bail!("{manifest_key}: too many CAS conflicts (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
+    }
+
+    /// Sweeps `retired`, which come from stored manifests: only what is a
+    /// generation of `name` is touched. Without encryption anyone can write a
+    /// manifest whose generation is really the name of a nested blob.
+    async fn sweep_retired(
+        &self,
+        backend: &dyn Backend,
+        name: &str,
+        mut retired: BTreeSet<String>,
+    ) -> Result<SweepReport> {
+        if retired.is_empty() {
+            return Ok(SweepReport::default());
+        }
+        let stored = self.generations(backend, name).await?;
+        retired.retain(|generation| stored.contains(generation));
+        self.sweep_generations(backend, name, retired).await
     }
 
     /// Every generation with parts of `name` itself. The same listing carries

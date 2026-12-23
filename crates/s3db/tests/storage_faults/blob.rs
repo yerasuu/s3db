@@ -34,7 +34,7 @@ async fn deleting_a_blob_leaves_the_ones_nested_under_its_name() {
         put(&backend, &cipher, name).await;
     }
 
-    assert!(DOCS.delete(backend.as_ref(), "a").await.unwrap().is_complete());
+    assert!(DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap().is_complete());
 
     assert_eq!(read(&backend, &cipher, "a").await, None);
     for name in NESTED {
@@ -51,29 +51,29 @@ async fn a_blob_whose_manifest_was_not_deleted_keeps_its_parts() {
     put(&backend, &cipher, "a").await;
 
     backend.next(Op::DeleteCas, MANIFEST, Fault::Fail);
-    assert!(DOCS.delete(backend.as_ref(), "a").await.is_err());
+    assert!(DOCS.delete(backend.as_ref(), &cipher, "a").await.is_err());
     assert_eq!(read(&backend, &cipher, "a").await.as_deref(), Some(&b"a"[..]));
 
-    // The manifest went and the reply didn't: the next call finishes.
+    // The manifest went and the reply didn't: nothing names the parts any more.
     backend.next(Op::DeleteCas, MANIFEST, Fault::LandThenFail);
-    assert!(DOCS.delete(backend.as_ref(), "a").await.is_err());
-    assert!(DOCS.delete(backend.as_ref(), "a").await.unwrap().is_complete());
+    assert!(DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap().is_complete());
     assert_eq!(
         list_all_keys(backend.as_ref(), "docs/").await.unwrap(),
         Vec::<String>::new()
     );
 }
 
-/// The put has its parts stored when the delete starts and publishes its
-/// manifest as soon as the old one is gone.
+/// The put has its parts stored when the delete starts, and publishes its
+/// manifest once the delete is over: until then nothing shows they are in use.
 #[tokio::test]
-async fn a_put_that_lands_during_the_delete_keeps_its_parts() {
+async fn a_put_that_publishes_after_the_delete_keeps_its_parts() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
     put(&backend, &cipher, "a").await;
+    let (old, _) = DOCS.head(backend.as_ref(), &cipher, "a").await.unwrap();
 
     let (parts_stored, wait_for_parts) = oneshot::channel();
-    let (manifest_deleted, wait_for_delete) = oneshot::channel();
+    let (deleted, wait_for_delete) = oneshot::channel();
     let publish = async move {
         parts_stored.send(()).unwrap();
         wait_for_delete.await.unwrap();
@@ -83,16 +83,58 @@ async fn a_put_that_lands_during_the_delete_keeps_its_parts() {
     let writer = tokio::spawn(async move { DOCS.put(writer.as_ref(), &writer_cipher, "a", b"new", None).await });
     wait_for_parts.await.unwrap();
 
-    // The delete reads the manifest once before removing it and once after.
-    backend.next(Op::Get, MANIFEST, Fault::After(Box::pin(async {})));
-    let land = async move {
-        manifest_deleted.send(()).unwrap();
-        assert_eq!(writer.await.unwrap().unwrap(), Cas::Ok);
-    };
-    backend.next(Op::Get, MANIFEST, Fault::After(Box::pin(land)));
+    let report = DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+    assert!(report.is_complete() && report.confirmed == 1, "{report:?}");
+    let old_parts = format!("docs/.parts/a/{}/", old.unwrap().generation);
+    assert!(list_all_keys(backend.as_ref(), &old_parts).await.unwrap().is_empty());
 
-    DOCS.delete(backend.as_ref(), "a").await.unwrap();
+    deleted.send(()).unwrap();
+    assert_eq!(writer.await.unwrap().unwrap(), Cas::Ok);
     assert_eq!(read(&backend, &cipher, "a").await.as_deref(), Some(&b"new"[..]));
+}
+
+/// The delete meets a newer blob than the one it read, and takes that one.
+#[tokio::test]
+async fn a_delete_that_loses_to_an_overwrite_deletes_what_that_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    put(&backend, &cipher, "a").await;
+
+    let (writer, writer_cipher) = (backend.sibling(), cipher.clone());
+    let overwrite = async move {
+        let (_, etag) = DOCS.head(writer.as_ref(), &writer_cipher, "a").await.unwrap();
+        let cas = DOCS
+            .put(writer.as_ref(), &writer_cipher, "a", b"new", etag.as_deref())
+            .await;
+        assert_eq!(cas.unwrap(), Cas::Ok);
+    };
+    backend.next(Op::DeleteCas, MANIFEST, Fault::After(Box::pin(overwrite)));
+
+    assert!(DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap().is_complete());
+    assert!(list_all_keys(backend.as_ref(), "docs/").await.unwrap().is_empty());
+}
+
+/// A damaged manifest must not make its blob undeletable, and one naming a
+/// nested blob as its generation must not take that blob's parts along.
+#[tokio::test]
+async fn a_blob_with_a_broken_or_forged_manifest_is_deleted_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, _) = Faulty::new(dir.path());
+    let cipher = Arc::new(Cipher::disabled());
+    put(&backend, &cipher, "a/b").await;
+    let forged = BlobManifest {
+        generation: "b".to_string(),
+        ..BlobManifest::default()
+    };
+    put_json(backend.as_ref(), MANIFEST, &forged, None, &cipher)
+        .await
+        .unwrap();
+    DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+    backend.put_cas(MANIFEST, b"damaged".to_vec(), None).await.unwrap();
+    DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+
+    assert_eq!(DOCS.list_names(backend.as_ref()).await.unwrap(), ["a/b"]);
+    assert_eq!(read(&backend, &cipher, "a/b").await.as_deref(), Some(&b"a/b"[..]));
 }
 
 #[tokio::test]

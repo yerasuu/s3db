@@ -65,6 +65,11 @@ Changes since v0.6.3.
 - Index, sharded index and `Blob` removals now return an error when the
   backend doesn't confirm the delete.
 
+- `Blob::delete` takes the cipher: `delete(backend, cipher, name)`. It deletes only
+  the parts the manifest names. Those of an interrupted write under that name,
+  or left by a delete that was itself interrupted, now wait for
+  `Blob::sweep_orphan_parts`; calling `delete` again doesn't remove them.
+
 ### Security
 
 - REST server: closes DNS rebinding, over HTTP/1 and HTTP/2.
@@ -128,7 +133,8 @@ Changes since v0.6.3.
   committing, and frees leftover records and locks.
 - `Collection::delete` and purge retries delete only the version they
   archived; history listings leave out nested names.
-- `Blob::delete` keeps nested blobs and ones written again meanwhile.
+- `Blob::delete` keeps nested blobs, and the parts of a blob being created under
+  the same name at the same time.
 - TTL: a later sweep finishes an expiry that failed halfway, and one failing
   entry no longer stops the sweep.
 - `ShardedIndex` claims stay unique across a rebalance.

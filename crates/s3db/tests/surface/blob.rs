@@ -200,7 +200,7 @@ async fn delete_removes_the_manifest_and_every_part() {
         .await
         .unwrap();
 
-    let report = blob.delete(backend.as_ref(), "k").await.unwrap();
+    let report = blob.delete(backend.as_ref(), &cipher, "k").await.unwrap();
 
     assert!(report.is_complete(), "{report:?}");
     let (read, _etag) = blob.get(&backend, &cipher, "k").await.unwrap();
