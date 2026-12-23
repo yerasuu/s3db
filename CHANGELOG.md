@@ -184,6 +184,12 @@ Changes since v0.6.3.
 - `KeyUsageReport` has a new field, `unreadable`, and is no longer `Copy`.
   `scan_key_usage` now counts LSM SSTables and objects over the decompression
   limit, which it used to take for not needing the key.
+- A stored value with bytes left over after it is an error wherever this crate
+  decodes one: entries, indexes, LSM manifests and blocks, spools, migrations,
+  REST. They used to be ignored, so with encryption disabled one flipped bit
+  could make an LSM manifest read as an empty table, and the next flush dropped
+  its SSTables for good. `Table::put` on a table with a schema refuses such a
+  row too.
 
 ### Security
 

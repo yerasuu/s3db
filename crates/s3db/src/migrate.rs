@@ -870,7 +870,7 @@ where
         if attempts == 0 && !pending.new_digests.is_empty() && pending.old_etag != etag {
             tracing::warn!(target: "s3db::migrate", collection = %collection.prefix, name = %crate::redact::name(name), "the entry an interrupted migration stopped at was written since, taking it for one in the old shape");
         }
-        let old = rmp_serde::from_slice(&stored).with_context(|| format!("{entry_key} is invalid"))?;
+        let old = crate::msgpack::from_slice(&stored).with_context(|| format!("{entry_key} is invalid"))?;
         let new = match transform(old).with_context(|| format!("migrating {entry_key}"))? {
             Rewrite::Write(new) => encode(&entry_key, &new)?,
             Rewrite::Keep => return Ok(EntryOutcome::Unchanged),

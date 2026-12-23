@@ -514,7 +514,7 @@ impl Table {
         let Some(bytes) = self.get(key).await? else {
             return Ok(None);
         };
-        let row = rmp_serde::from_slice(&bytes).context("decoding a typed row")?;
+        let row = crate::msgpack::from_slice(&bytes).context("decoding a typed row")?;
         Ok(Some(row))
     }
 
@@ -609,7 +609,7 @@ impl Table {
             .await?
             .into_iter()
             .map(|(key, bytes)| {
-                let row = rmp_serde::from_slice(&bytes).context("decoding a typed row")?;
+                let row = crate::msgpack::from_slice(&bytes).context("decoding a typed row")?;
                 Ok((key, row))
             })
             .collect()
@@ -642,7 +642,7 @@ impl Table {
             let Some(bytes) = mem_value_to_get_result(value) else {
                 continue;
             };
-            let row: Vec<Value> = rmp_serde::from_slice(&bytes).context("decoding a typed row")?;
+            let row: Vec<Value> = crate::msgpack::from_slice(&bytes).context("decoding a typed row")?;
             if predicates.iter().all(|p| p.matches(&row)) {
                 out.push((key, row));
             }

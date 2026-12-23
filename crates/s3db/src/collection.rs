@@ -705,7 +705,7 @@ impl Collection {
         let deleted = cipher
             .open(&history_key, &sealed)
             .with_context(|| format!("couldn't open {history_key}"))?;
-        rmp_serde::from_slice::<T>(&deleted).with_context(|| format!("{history_key} is invalid"))?;
+        crate::msgpack::from_slice::<T>(&deleted).with_context(|| format!("{history_key} is invalid"))?;
         self.write_restored(backend, cipher, name, &deleted, &etag).await?;
         if let Some(tomb_etag) = tomb_etag {
             // Only the tombstone read above: the entry may have been deleted

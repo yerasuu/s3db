@@ -367,7 +367,7 @@ async fn pending_in(db: Arc<Database>) -> Result<Scan> {
         for entry in table.iter().context("scanning spool")? {
             let (op_id, value) = entry.context("reading spool entry")?;
             let op_id = op_id.value();
-            match rmp_serde::from_slice(value.value()) {
+            match crate::msgpack::from_slice(value.value()) {
                 Ok(pending) => scan.pending.push((op_id.to_string(), pending)),
                 Err(e) => {
                     tracing::warn!(target: "s3db::spool", op_id, cause = %crate::redact::cause(&e), "skipping an undecodable pending write");
@@ -392,7 +392,7 @@ async fn pending_one(db: Arc<Database>, op_id: String) -> Result<Option<PendingW
         let Some(value) = table.get(op_id.as_str()).context("reading spool entry")? else {
             return Ok(None);
         };
-        rmp_serde::from_slice(value.value())
+        crate::msgpack::from_slice(value.value())
             .map(Some)
             .context("deserializing pending write")
     })

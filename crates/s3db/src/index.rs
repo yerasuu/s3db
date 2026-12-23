@@ -419,7 +419,7 @@ impl SecondaryIndex {
                 continue;
             }
             let plain = cipher.open(&key, &sealed)?;
-            let value: T = rmp_serde::from_slice(&plain).with_context(|| format!("{key} is invalid"))?;
+            let value: T = crate::msgpack::from_slice(&plain).with_context(|| format!("{key} is invalid"))?;
             out.push((raw, value));
         }
         // Key order is not raw order, again because of the suffix.

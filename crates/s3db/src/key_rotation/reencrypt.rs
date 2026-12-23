@@ -204,7 +204,7 @@ impl Held {
                     purge_state: PurgeState::Pending,
                     restore_etag: Some(etag),
                     ..
-                }) = rmp_serde::from_slice(&plain)
+                }) = crate::msgpack::from_slice(&plain)
                 {
                     held.pending_deletes.push(PendingDelete {
                         collection: format!("{collection}/"),
@@ -212,7 +212,7 @@ impl Held {
                         etag,
                     });
                 }
-            } else if let Ok(record) = rmp_serde::from_slice::<TxnKeys>(&plain) {
+            } else if let Ok(record) = crate::msgpack::from_slice::<TxnKeys>(&plain) {
                 held.in_transaction.extend(record.ops.into_iter().map(|op| op.key));
             }
         }
@@ -238,7 +238,7 @@ impl Held {
             && cipher
                 .open(key, sealed)
                 .ok()
-                .and_then(|plain| rmp_serde::from_slice::<LeaseRecord>(&plain).ok())
+                .and_then(|plain| crate::msgpack::from_slice::<LeaseRecord>(&plain).ok())
                 .is_some_and(|lease| !lease.is_expired(now_ms()));
         lease_in_use.then_some(SkipReason::HeldLease)
     }

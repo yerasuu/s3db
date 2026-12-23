@@ -49,7 +49,7 @@ pub(crate) fn is_stored(plain: &[u8], json: &Value, packed: Option<&Packed>) -> 
     match (packed, plaintext(json, packed)) {
         (Some(_), Ok(expected)) => plain == expected,
         // By value: a map may have been written with its keys in another order.
-        _ => rmp_serde::from_slice::<Value>(plain).is_ok_and(|stored| stored == *json),
+        _ => crate::msgpack::from_slice::<Value>(plain).is_ok_and(|stored| stored == *json),
     }
 }
 
@@ -57,7 +57,7 @@ pub(crate) fn is_stored(plain: &[u8], json: &Value, packed: Option<&Packed>) -> 
 /// has a size limit, for the many types that don't need it.
 fn survives_as_json(bytes: &[u8], json: &Value) -> bool {
     // A null may stand for a NaN, which decodes into one as well.
-    !has_null(json) && rmp_serde::from_slice::<Value>(bytes).is_ok_and(|decoded| decoded == *json)
+    !has_null(json) && crate::msgpack::from_slice::<Value>(bytes).is_ok_and(|decoded| decoded == *json)
 }
 
 fn has_null(json: &Value) -> bool {

@@ -242,7 +242,7 @@ const BLOCK_EXTRA_DEPTH: usize = 2;
 /// The row `bytes` hold, checked against `schema`. [`super::Table::put`] runs
 /// it too: a row [`encode`] can't take would fail every flush from then on.
 pub(crate) fn decode_row(schema: &Schema, key: &[u8], bytes: &[u8]) -> Result<Vec<Value>> {
-    rmp_serde::from_slice(bytes)
+    crate::msgpack::from_slice(bytes)
         .map_err(anyhow::Error::from)
         .and_then(|row: Vec<Value>| schema.validate(&row).map(|()| row))
         .with_context(|| format!("row at key {key:?} isn't valid for a typed table"))
@@ -317,11 +317,10 @@ pub(crate) fn encode(schema: &Schema, rows: &[(LsmKey, MemValue)]) -> Result<(Ve
 /// everything above the block layer (point lookups, `read_all`, the
 /// compactor) works identically regardless of which format a table uses.
 pub(crate) fn decode(schema: &Schema, plain: &[u8]) -> Result<Vec<(LsmKey, MemValue)>> {
-    let mut decoder = rmp_serde::Deserializer::from_read_ref(plain);
     // With the default limit, one row nested as deep as `decode_row` allows
     // would make its whole block unreadable.
-    decoder.set_max_depth(MAX_ROW_DEPTH + BLOCK_EXTRA_DEPTH);
-    let block = TypedBlock::deserialize(&mut decoder).context("decoding typed block")?;
+    let block: TypedBlock =
+        crate::msgpack::from_slice_up_to(MAX_ROW_DEPTH + BLOCK_EXTRA_DEPTH, plain).context("decoding typed block")?;
     let row_count = block.keys.len();
     bail_unless_consistent(&block, schema, row_count)?;
 

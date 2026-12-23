@@ -251,9 +251,7 @@ async fn get_entry(
     // field fail with "not JSON-representable": accurate, but useless for what
     // this endpoint is for (looking at the data), so it is converted
     // (`rmpv_to_json`) instead of requiring the whole value to be pure JSON.
-    let mut decoder = rmp_serde::Deserializer::from_read_ref(&plain);
-    decoder.set_max_depth(MAX_DEPTH);
-    let raw = rmpv::Value::deserialize(&mut decoder)
+    let raw = crate::msgpack::from_slice_up_to(MAX_DEPTH, &plain)
         .with_context(|| format!("{key} is not a valid MessagePack value, or is nested too deeply"))
         .map_err(ApiError::Internal)?;
     Ok(Json(rmpv_to_json(raw)))

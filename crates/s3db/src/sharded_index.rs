@@ -386,7 +386,7 @@ impl ShardedIndex {
             let Some(Entry { key, etag, claim, .. }) = found else {
                 return Ok((None, None));
             };
-            let value = rmp_serde::from_slice(&claim?.value).with_context(|| format!("{key} is invalid"))?;
+            let value = crate::msgpack::from_slice(&claim?.value).with_context(|| format!("{key} is invalid"))?;
             return Ok((Some(value), Some(etag)));
         }
         Err(self.epoch_kept_changing())

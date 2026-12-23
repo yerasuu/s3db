@@ -57,7 +57,7 @@ fn open_json<T: DeserializeOwned + Default>(
     let plain = cipher
         .open(key, &sealed)
         .with_context(|| format!("couldn't open {key}"))?;
-    let value = rmp_serde::from_slice(&plain).with_context(|| format!("{key} is invalid"))?;
+    let value = crate::msgpack::from_slice(&plain).with_context(|| format!("{key} is invalid"))?;
     Ok((value, etag))
 }
 

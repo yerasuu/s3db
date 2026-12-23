@@ -40,6 +40,7 @@ pub mod lsm;
 pub mod maintenance;
 pub mod metrics;
 pub mod migrate;
+mod msgpack;
 pub mod multi_index;
 mod naming;
 pub mod ordinal;

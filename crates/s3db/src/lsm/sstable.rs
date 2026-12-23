@@ -297,7 +297,7 @@ fn parse_footer_plaintext(plain: &[u8]) -> Result<(Option<Bloom>, Vec<BlockIndex
     );
     let bloom = Bloom::from_bytes(&plain[4..4 + bloom_len]).context("parsing SSTable bloom filter")?;
     let block_index: Vec<BlockIndexEntry> =
-        rmp_serde::from_slice(&plain[4 + bloom_len..]).context("parsing SSTable block index")?;
+        crate::msgpack::from_slice(&plain[4 + bloom_len..]).context("parsing SSTable block index")?;
     Ok((bloom, block_index))
 }
 
@@ -366,7 +366,7 @@ pub(crate) fn decode_block(
         .with_context(|| format!("opening block {block_idx} of {sstable_key}"))?;
     match schema {
         Some(schema) => typed_block::decode(schema, &plain),
-        None => rmp_serde::from_slice(&plain).context("decoding SSTable block"),
+        None => crate::msgpack::from_slice(&plain).context("decoding SSTable block"),
     }
 }
 

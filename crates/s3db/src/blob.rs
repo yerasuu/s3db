@@ -399,7 +399,7 @@ impl Blob {
             };
             let manifest = cipher
                 .open(&manifest_key, &sealed)
-                .and_then(|plain| Ok(rmp_serde::from_slice::<BlobManifest>(&plain)?));
+                .and_then(|plain| Ok(crate::msgpack::from_slice::<BlobManifest>(&plain)?));
             let generation = match manifest {
                 Ok(manifest) => Some(manifest.generation),
                 Err(e) => {
