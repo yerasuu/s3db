@@ -96,3 +96,67 @@ async fn a_json_null_reads_back_and_does_not_hide_the_rest_of_its_block() {
     table.compact().await.unwrap();
     assert_eq!(table.scan_typed(None, None).await.unwrap(), live);
 }
+
+fn nested_json(depth: usize) -> Value {
+    Value::Json((0..depth).fold(serde_json::Value::Null, |inner, _| {
+        serde_json::Value::Array(vec![inner])
+    }))
+}
+
+fn nested_array(depth: usize) -> Value {
+    (0..depth).fold(Value::Int64(1), |inner, _| Value::Array(vec![inner]))
+}
+
+/// MessagePack is only decoded down to a certain depth, and a row sits deeper
+/// in a block than on its own.
+#[test]
+fn a_nested_row_is_either_refused_or_flushed_readable() {
+    // Decoding a thousand levels in an unoptimized build takes more stack than
+    // a test thread has.
+    let run = || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+        runtime.unwrap().block_on(nested_rows());
+    };
+    let thread = std::thread::Builder::new().stack_size(64 * 1024 * 1024);
+    thread.spawn(run).unwrap().join().unwrap();
+}
+
+async fn nested_rows() {
+    type Nested = fn(usize) -> Value;
+    let cases: [(ValueKind, Nested); 2] = [(ValueKind::Json, nested_json), (ValueKind::Array, nested_array)];
+    for (kind, nested) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema::new(vec![ColumnDef { name: "v".into(), kind }]);
+        let table = Table::open(config(dir.path()).with_schema(schema)).await.unwrap();
+        let (mut accepted, mut refused) = (0, 0);
+        for depth in 1010..1030usize {
+            let key = depth.to_be_bytes().to_vec();
+            let row = vec![nested(depth)];
+            let bytes = rmp_serde::to_vec_named(&row).unwrap();
+            let typed = table.put_typed(key.clone(), row.clone()).await;
+            assert_eq!(
+                typed.is_ok(),
+                table.put(key.clone(), bytes).await.is_ok(),
+                "{kind:?} {depth}"
+            );
+            if typed.is_err() {
+                refused += 1;
+                continue;
+            }
+            accepted += 1;
+            table
+                .flush()
+                .await
+                .unwrap_or_else(|e| panic!("{kind:?} {depth}: {e:#}"));
+            let read = table.get_typed(&key).await;
+            let read = read.unwrap_or_else(|e| panic!("{kind:?} {depth}: {e:#}"));
+            assert!(read == Some(row), "{kind:?} {depth}");
+        }
+        assert!(
+            accepted > 0 && refused > 0,
+            "{kind:?}: {accepted} accepted, {refused} refused"
+        );
+        table.compact().await.unwrap();
+        assert_eq!(table.scan(None, None).await.unwrap().len(), accepted, "{kind:?}");
+    }
+}

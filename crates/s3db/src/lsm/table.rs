@@ -407,14 +407,14 @@ impl Table {
     /// `row` must match it exactly (`Schema::validate`), checked here so
     /// a mismatch fails immediately with a clear error instead of only
     /// surfacing later at [`Self::flush`] time when the whole block it
-    /// landed in fails to columnarize.
+    /// landed in fails to columnarize. So does an `Array` or `Json` value
+    /// nested too deep to be read back (around a thousand levels).
     pub async fn put_typed(&self, key: LsmKey, row: Vec<Value>) -> Result<()> {
         let schema = self
             .schema
             .as_ref()
             .context("put_typed needs a schema (see TableConfig::with_schema)")?;
-        schema.validate(&row)?;
-        let bytes = rmp_serde::to_vec_named(&row).context("serializing a typed row never fails")?;
+        let bytes = typed_block::encode_row(schema, &key, &row)?;
         self.append_put(key, bytes).await
     }
 

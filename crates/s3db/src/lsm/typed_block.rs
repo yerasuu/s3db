@@ -23,7 +23,7 @@
 
 use super::LsmKey;
 use super::memtable::MemValue;
-use super::value::{Schema, Value, ValueKind};
+use super::value::{ColumnDef, Schema, Value, ValueKind};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -232,6 +232,13 @@ fn compute_column_stats(kind: ValueKind, column: &ColumnData, row_count: usize) 
     ColumnStats { min, max }
 }
 
+/// How deep a row on its own may nest: MessagePack's decoder gives up at this
+/// depth, its default, rather than let nested data exhaust the stack.
+const MAX_ROW_DEPTH: usize = 1024;
+
+/// How much deeper a value sits in a [`TypedBlock`] than in its row.
+const BLOCK_EXTRA_DEPTH: usize = 2;
+
 /// The row `bytes` hold, checked against `schema`. [`super::Table::put`] runs
 /// it too: a row [`encode`] can't take would fail every flush from then on.
 pub(crate) fn decode_row(schema: &Schema, key: &[u8], bytes: &[u8]) -> Result<Vec<Value>> {
@@ -239,6 +246,19 @@ pub(crate) fn decode_row(schema: &Schema, key: &[u8], bytes: &[u8]) -> Result<Ve
         .map_err(anyhow::Error::from)
         .and_then(|row: Vec<Value>| schema.validate(&row).map(|()| row))
         .with_context(|| format!("row at key {key:?} isn't valid for a typed table"))
+}
+
+/// The bytes of `row`, once it is known to match `schema` and that
+/// [`decode_row`] takes them back: the encoder nests without limit and the
+/// decoder doesn't, so a row could be acknowledged that no flush can encode.
+pub(crate) fn encode_row(schema: &Schema, key: &[u8], row: &[Value]) -> Result<Vec<u8>> {
+    schema.validate(row)?;
+    let bytes = rmp_serde::to_vec_named(row).context("serializing a typed row never fails")?;
+    let can_nest = |column: &ColumnDef| matches!(column.kind, ValueKind::Array | ValueKind::Json);
+    if schema.columns.iter().any(can_nest) {
+        decode_row(schema, key, &bytes)?;
+    }
+    Ok(bytes)
 }
 
 /// Columnarizes `rows` (each already-sealed-then-opened as plain
@@ -297,7 +317,11 @@ pub(crate) fn encode(schema: &Schema, rows: &[(LsmKey, MemValue)]) -> Result<(Ve
 /// everything above the block layer (point lookups, `read_all`, the
 /// compactor) works identically regardless of which format a table uses.
 pub(crate) fn decode(schema: &Schema, plain: &[u8]) -> Result<Vec<(LsmKey, MemValue)>> {
-    let block: TypedBlock = rmp_serde::from_slice(plain).context("decoding typed block")?;
+    let mut decoder = rmp_serde::Deserializer::from_read_ref(plain);
+    // With the default limit, one row nested as deep as `decode_row` allows
+    // would make its whole block unreadable.
+    decoder.set_max_depth(MAX_ROW_DEPTH + BLOCK_EXTRA_DEPTH);
+    let block = TypedBlock::deserialize(&mut decoder).context("decoding typed block")?;
     let row_count = block.keys.len();
     bail_unless_consistent(&block, schema, row_count)?;
 
