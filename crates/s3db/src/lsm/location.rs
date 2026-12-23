@@ -1,5 +1,5 @@
 //! Multi-backend routing at the manifest level — `docs/s3db-fulldb-roadmap.md`
-//! phase 6. Every [`Table`] already IS a manifest plus its own set of
+//! phase 6. Every [`super::Table`] already IS a manifest plus its own set of
 //! SSTables under one `root` prefix in one [`Backend`]; [`TableLocation`]
 //! just names *which* backend a given table lives in, and
 //! [`BackendRegistry`] is the lookup from that name to the actual

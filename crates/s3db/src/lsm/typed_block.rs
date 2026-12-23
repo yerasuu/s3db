@@ -3,7 +3,7 @@
 //! uses — `docs/s3db-fulldb-roadmap.md` phase 4. Struct-of-arrays, one
 //! [`ColumnData`] per [`Schema`] column, each holding every row's value for
 //! that column contiguously (`Option<T>`, `None` marking a tombstoned
-//! row's slot). That's what lets [`column_stats`] compute a real per-column
+//! row's slot). That's what lets [`compute_column_stats`] compute a real per-column
 //! min/max in one pass over one homogeneously-typed vector, instead of
 //! branching on a mixed-type enum per row the way a row-oriented layout
 //! would need to.

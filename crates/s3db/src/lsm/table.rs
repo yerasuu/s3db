@@ -896,7 +896,7 @@ async fn lookup_in_sstable(
     Ok(rows.into_iter().find(|(k, _)| k.as_slice() == key).map(|(_, v)| v))
 }
 
-/// [`Self::scan`]'s per-SSTable half: fetches the footer (one `get_range`,
+/// [`Table::scan`]'s per-SSTable half: fetches the footer (one `get_range`,
 /// same as [`lookup_in_sstable`]), then fetches and decodes only the blocks
 /// whose `[min_key, max_key]` could contain something in `[start, end)` --
 /// blocks are non-overlapping and sorted (see `sstable`'s module doc), so

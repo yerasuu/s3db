@@ -35,7 +35,7 @@ pub enum Predicate {
     Gte(usize, Value),
 }
 
-/// Same rule [`super::typed_block::compare_orderable`] enforces at the
+/// Same rule `super::typed_block::compare_orderable` enforces at the
 /// storage layer, but total instead of panicking: two values of different
 /// kinds (or a kind stats/predicates were never meant to order, like
 /// `Bytes`/`Array`/`Json`) simply aren't comparable here -- `None`, not a
