@@ -23,7 +23,7 @@ use tokio::io::AsyncWriteExt;
 #[derive(Debug)]
 struct Permanent {
     error: anyhow::Error,
-    /// The driver turned the write down before sending it.
+    /// See [`refused`].
     refused: bool,
 }
 
@@ -50,8 +50,9 @@ pub(crate) fn permanent(err: anyhow::Error) -> anyhow::Error {
     })
 }
 
-/// [`permanent`], for a write the driver never sent because it could not be
-/// stored: nothing is left to find out about it, or to replay.
+/// [`permanent`], for a key or a value the store can never hold: a write the
+/// driver didn't send, or a read the store turned down for that. Nothing is
+/// left to find out about it, or to replay.
 pub(crate) fn refused(err: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(Permanent {
         error: err,

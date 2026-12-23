@@ -60,7 +60,7 @@
 //! calls [`crate::atomic::AtomicBackend::commit_batch`] directly.
 
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome, as_atomic};
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::payload::{delete_object, get_json_uncached, list_all_keys, put_json};
@@ -567,7 +567,13 @@ async fn rollback_own(backend: &dyn Backend, writes: impl IntoIterator<Item = Ow
         if write.key.is_empty() {
             continue;
         }
-        let (sealed, etag) = backend.get_uncached(&write.key).await?;
+        let (sealed, etag) = match backend.get_uncached(&write.key).await {
+            Ok(read) => read,
+            // A key the store can't hold (too long for S3), so the write was
+            // turned down as well. Failing here would keep the record for good.
+            Err(error) if is_refused(&error) => continue,
+            Err(error) => return Err(error),
+        };
         let Some(etag) = etag else { continue };
         if sealed_hash(&sealed) == write.sealed_hash {
             // A conflict means the key has just changed hands or is gone.

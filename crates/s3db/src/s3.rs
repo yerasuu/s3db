@@ -423,10 +423,14 @@ impl Backend for S3Backend {
             Err(err) if is_not_found(&err) => Ok((Vec::new(), None)),
             Err(err) => {
                 let permanent = status_is_permanent(&err);
-                tag_if(
-                    permanent,
-                    Err(err).with_context(|| format!("couldn't read {key} from S3")),
-                )
+                // Asked all the same, in case the endpoint takes longer keys
+                // and an earlier version stored one.
+                let never_stored = permanent && !fits(key) && matches!(raw_status(&err), Some(400 | 414));
+                let err = anyhow::Error::new(err).context(format!("couldn't read {key} from S3"));
+                if never_stored {
+                    return Err(crate::backend::refused(err));
+                }
+                tag_if(permanent, Err(err))
             }
         }
     }
@@ -855,11 +859,15 @@ fn xml_can_carry(key: &str) -> bool {
         .all(|c| matches!(c, '\t' | '\n' | '\r' | ' '..='\u{fffd}' | '\u{10000}'..))
 }
 
+fn fits(key: &str) -> bool {
+    key.len() <= MAX_KEY_BYTES
+}
+
 /// Checked here because S3's own answer is a 400, which doesn't tell the spool
 /// that the write is not worth keeping: other 400s, a wrong clock's or a wrong
 /// region's, can be put right.
 fn ensure_fits(key: &str) -> Result<()> {
-    if key.len() <= MAX_KEY_BYTES {
+    if fits(key) {
         return Ok(());
     }
     Err(crate::backend::refused(anyhow::anyhow!(

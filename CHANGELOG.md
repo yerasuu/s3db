@@ -52,6 +52,12 @@
   `Collection::update` can apply a change twice. Store an operation id with the
   value where that matters.
 
+### Transactions
+
+- `s3`/`r2`: a `txn::run` with a key over 1024 bytes fails, as before, but no
+  longer leaves a record that `txn::recover_stale` can't roll back and that made
+  every call return an error. Records already left like that go too.
+
 ## v0.7.0 - 2026-12-23
 
 ### Upgrading and compatibility

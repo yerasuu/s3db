@@ -2,9 +2,10 @@
 //! answers AWS S3, R2 and broken endpoints give. Nothing here leaves the
 //! machine.
 
+use s3db::txn::{self, TxnOp};
 use s3db::{
-    Backend, BackendConfig, Cas, CircuitBreakerConfig, InMemoryMetrics, NoopMetrics, ResilienceConfig,
-    ResilientBackend, RetryBackend, S3Params, build_backend, build_resilient_backend,
+    Backend, BackendConfig, Cas, Cipher, CipherAlgorithm, CircuitBreakerConfig, InMemoryMetrics, NoopMetrics,
+    ResilienceConfig, ResilientBackend, RetryBackend, S3Params, build_backend, build_resilient_backend, put_json,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -155,6 +156,9 @@ impl Fake {
             Endpoint::FailsOnce(status, code) if self.count("") == 1 => return error(status, code),
             _ => {}
         }
+        if request.key.len() > 1024 {
+            return error(400, "KeyTooLongError");
+        }
         // `DeleteObjects`, the only `POST` the driver sends.
         if request.method == "POST" {
             return self.delete_batch(&request.body);
@@ -228,6 +232,9 @@ impl Fake {
         let after = token
             .or(query.get("start-after").map(String::as_str))
             .unwrap_or_default();
+        let prefix = query
+            .get("prefix")
+            .map_or(String::new(), |prefix| prefix.replace("%2F", "/"));
         let limit = query.get("max-keys").map_or(PAGE, |max| PAGE.min(max.parse().unwrap()));
         let page = match self.endpoint {
             Endpoint::EmptyFirstPage if token.is_none() => 0,
@@ -235,7 +242,10 @@ impl Fake {
             _ => limit,
         };
         let keys = self.keys();
-        let rest: Vec<&String> = keys.iter().filter(|key| key.as_str() > after).collect();
+        let rest: Vec<&String> = keys
+            .iter()
+            .filter(|key| key.as_str() > after && key.starts_with(&prefix))
+            .collect();
         let listed = &rest[..page.min(rest.len())];
         let truncated = listed.len() < rest.len();
         let contents: String = listed
@@ -530,6 +540,54 @@ async fn a_refused_key_leaves_nothing_in_the_spool() {
     assert!(stack.backend.put_cas("a\u{ffff}", b"v".to_vec(), None).await.is_err());
     let report = stack.spool.unwrap().recover_pending().await.unwrap();
     assert_eq!((report.resolved, report.still_pending), (0, 0));
+}
+
+fn cipher() -> Cipher {
+    Cipher::from_key(&[7; 32], CipherAlgorithm::default())
+}
+
+/// The sweep only takes records older than `max_age`, hence the wait.
+async fn sweep(s3: &dyn Backend) -> usize {
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let swept = txn::recover_stale(s3, &cipher(), Duration::from_millis(1)).await;
+    swept.unwrap()
+}
+
+/// S3 rejects even the read of such a key, and the rollback starts with one.
+#[tokio::test]
+async fn a_transaction_with_a_key_too_long_for_s3_is_rolled_back() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    let ops = vec![
+        TxnOp::create("data/a".into(), &1i64).unwrap(),
+        TxnOp::create(format!("data/{}", "k".repeat(1024)), &2i64).unwrap(),
+    ];
+    assert!(txn::run(&*s3, &cipher(), ops).await.is_err());
+
+    assert_eq!(sweep(&*s3).await, 1);
+    // The record is looked at once more before it goes.
+    assert_eq!(sweep(&*s3).await, 0);
+    assert_eq!(fake.keys(), Vec::<String>::new());
+}
+
+/// The same for a `run` that died: its keys are checked by every later sweep.
+#[tokio::test]
+async fn a_dead_transaction_with_a_key_too_long_for_s3_does_not_fail_the_sweeps() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    let record = serde_json::json!({
+        "txn_id": "00",
+        "status": "Preparing",
+        "started_at_ms": 1,
+        "ops": [{ "key": "k".repeat(1025), "value": 1 }],
+        "sealed_hashes": ["0"],
+    });
+    put_json(&*s3, ".conf/txn/00.json", &record, None, &cipher())
+        .await
+        .unwrap();
+
+    assert_eq!(sweep(&*s3).await, 1);
+    assert_eq!(sweep(&*s3).await, 0);
+    assert_eq!(fake.keys(), [".conf/txn-aborted/00.json"]);
+    assert_eq!(sweep(&*s3).await, 0);
 }
 
 /// Keys of that kind stored before still go, and don't take the batch with
