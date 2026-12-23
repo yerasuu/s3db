@@ -60,10 +60,18 @@ struct HistoryTimestamp {
 }
 
 /// One archived value, on its way to an archive.
-struct Archived {
-    plain: Vec<u8>,
+pub(crate) struct Archived {
+    pub(crate) plain: Vec<u8>,
     /// `None` if when it was archived isn't known.
-    archived_at_ms: Option<u64>,
+    pub(crate) archived_at_ms: Option<u64>,
+}
+
+/// What an object under `.history/` belongs to.
+pub(crate) struct HistoryObject<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) version: &'a str,
+    /// It is the version's timestamp, not its value.
+    pub(crate) is_timestamp: bool,
 }
 
 /// Companion record at `{prefix}/.created/{name}.json` -- see
@@ -418,7 +426,7 @@ impl Collection {
     /// provider answering with a weak validator (`W/"abc"`) or anything
     /// else carrying a `/` would otherwise relocate the archive out of this
     /// collection's history namespace instead of failing.
-    fn history_key(&self, name: &str, etag: &str) -> Result<String> {
+    pub(crate) fn history_key(&self, name: &str, etag: &str) -> Result<String> {
         crate::naming::validate_segment(etag, "etag")?;
         Ok(format!("{}/{etag}.json", self.history_prefix(name)?))
     }
@@ -535,7 +543,7 @@ impl Collection {
                     plain: older,
                     archived_at_ms: retired_at,
                 };
-                self.archive_beside(backend, cipher, name, etag, &older).await?;
+                self.archive_beside(backend, cipher, name, etag, 2, &older).await?;
                 let record = HistoryTimestamp {
                     archived_at_ms: now_ms(),
                 };
@@ -551,19 +559,25 @@ impl Collection {
         bail!("too many CAS conflicts on {key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
     }
 
-    /// Archives a value under the first of `{etag}.2`, `{etag}.3`, ... that is
-    /// free or already holds that very value. Nothing is ever written over, and
-    /// repeating the call ends at the same version.
-    async fn archive_beside(
+    /// Archives a value under the first of `{etag}`, `{etag}.2`, `{etag}.3`, ...
+    /// (from number `first` on) that is free or already holds that very value,
+    /// and returns which one. Nothing is ever written over, and repeating the
+    /// call ends at the same version.
+    pub(crate) async fn archive_beside(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
         etag: &str,
+        first: u32,
         archived: &Archived,
-    ) -> Result<()> {
-        for number in 2..=MAX_VALUES_PER_ETAG {
-            let version = format!("{etag}.{number}");
+    ) -> Result<String> {
+        for number in first..=MAX_VALUES_PER_ETAG {
+            let version = if number == 1 {
+                etag.to_string()
+            } else {
+                format!("{etag}.{number}")
+            };
             if !self
                 .store_version(backend, cipher, name, &version, &archived.plain)
                 .await?
@@ -575,7 +589,7 @@ impl Collection {
                 let key = self.history_timestamp_key(name, &version)?;
                 put_json(backend, &key, &record, None, cipher).await?;
             }
-            return Ok(());
+            return Ok(version);
         }
         bail!("{name}: its history already holds {MAX_VALUES_PER_ETAG} different values under etag {etag}")
     }
@@ -1125,6 +1139,23 @@ impl Collection {
                 name_and_suffix.strip_suffix(self.suffix).map(str::to_string)
             }
         }
+    }
+
+    /// Reads a [`Self::history_key`], or its timestamp's, back. `None` for a key
+    /// this crate didn't write.
+    pub(crate) fn history_object<'a>(&self, key: &'a str) -> Option<HistoryObject<'a>> {
+        let rest = key.strip_prefix(self.prefix.as_ref())?.strip_prefix("/.history/")?;
+        let (name, file) = rest.rsplit_once('/')?;
+        validate_path(name, "entity name").ok()?;
+        let (version, is_timestamp) = match file.strip_suffix(".meta.json") {
+            Some(version) => (version, true),
+            None => (file.strip_suffix(".json")?, false),
+        };
+        Some(HistoryObject {
+            name,
+            version,
+            is_timestamp,
+        })
     }
 
     /// Every name with archived versions, deleted ones included -- unlike

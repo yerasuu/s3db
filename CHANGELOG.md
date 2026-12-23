@@ -61,6 +61,9 @@ Changes since v0.6.3.
 - Backups of a collection whose prefix contains `/` are stored under a new
   layout. Older backups can still be restored; v0.6.3 doesn't find the new
   ones.
+- v0.6.3 restores a new backup without its archived versions, and can't go on with
+  a restore that this version left unfinished among them. This version finishes
+  one that v0.6.3 started.
 
 ### Breaking changes
 
@@ -104,6 +107,9 @@ Changes since v0.6.3.
 - LSM tables refuse a second open handle on the same WAL (a `<wal>.lock` file
   is created beside it), damage in the middle of a WAL, `rows_per_block = 0`,
   and a `put` on a typed table whose bytes aren't a valid row.
+- `backup_collection` includes archived versions and fails if one can't be opened
+  (`Collection::forget_history_version` removes it). `BackupManifest` and
+  `RestoreProgress` have new public fields, and `RestorePhase` a new variant.
 - `backup_collection` refuses a `backup_id` that already names a finished
   backup of that collection, and an interrupted one holding entries that have
   since been deleted.
@@ -385,6 +391,10 @@ Changes since v0.6.3.
   restore of any other backup.
 - `restore_collection` no longer adds the backup's tombstone to an entry created
   again since, which left it live and deleted at once.
+- Restoring a backup brings back the archived versions, so an entry deleted before
+  the backup can be restored in a bucket that never had it. They are added to the
+  history already there: one whose etag names another value becomes version
+  `<etag>.2`.
 
 ### Migrations
 

@@ -196,6 +196,7 @@ async fn restore_resumes_from_a_checkpoint_instead_of_redoing_completed_work() {
         last_key: None,
         entities_restored: 1,
         tombstones_restored: 0,
+        history_restored: 0,
     };
     put_json(&backend, "widgets/.restore.json", &progress, None, &cipher)
         .await

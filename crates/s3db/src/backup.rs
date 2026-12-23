@@ -17,10 +17,11 @@
 //! same manifest, so a caller restoring from a backup sees the identical
 //! caveat rather than assuming more precision than the mechanism gives.
 //!
-//! **Not everything around an entity.** Archived versions (`.history/`),
-//! creation times (`.created/`) and expiry deadlines stay behind, so a restored
-//! tombstone records that an entry was deleted without being able to bring it
-//! back anywhere its archive isn't.
+//! **Not everything around an entity.** Archived versions (`.history/`) come
+//! along, so a deleted entry can still be brought back after a restore. Creation
+//! times (`.created/`) and expiry deadlines stay behind. So do archived versions
+//! in a backup taken by 0.6.3 or earlier, whose tombstones only lead somewhere
+//! if the destination has the archives itself.
 //!
 //! **One backup id, one backup.** A finished backup is never written to again;
 //! only one that was interrupted before its manifest can be run again under
@@ -37,7 +38,7 @@ use crate::backend::{Backend, Cas};
 use crate::blob::Blob;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::collection::{Collection, Tombstone};
+use crate::collection::{Archived, Collection, Tombstone};
 use crate::index::Segment;
 use crate::naming::{validate_path, validate_segment};
 use crate::payload::{delete_confirmed, get_json, list_all_keys, put_json};
@@ -89,6 +90,14 @@ pub struct BackupManifest {
     pub entity_conflicts: usize,
     #[serde(default)]
     pub tombstone_conflicts: usize,
+    /// `false` in a backup taken by 0.6.3 or earlier, and in one of blobs, which
+    /// have no history.
+    #[serde(default)]
+    pub includes_history: bool,
+    /// Objects the backup holds under `.history/`: archived versions, and the
+    /// time each was archived where that is known.
+    #[serde(default)]
+    pub history_objects: usize,
 }
 
 /// Where a backup's objects go. `backup_id` is interpolated straight into an
@@ -163,8 +172,28 @@ async fn write_over(backend: &dyn Backend, key: &str, sealed: &[u8], mut expecte
     bail!("{key}: too many CAS conflicts writing it (giving up after 3 attempts)")
 }
 
-/// Backs up every live entity (and, by default, every tombstone) in
-/// `collection` from `(src_backend, src_cipher)` to `(dest_backend,
+/// Copies the object at `key` to `dest_key`, sealed for its new place. `false`
+/// if it is gone: something listed may be deleted before it is read.
+async fn copy_object(
+    (src_backend, src_cipher): (&dyn Backend, &Cipher),
+    key: &str,
+    (dest_backend, dest_cipher): (&dyn Backend, &Cipher),
+    dest_key: &str,
+) -> Result<bool> {
+    let (sealed, etag) = src_backend.get(key).await?;
+    if etag.is_none() {
+        return Ok(false);
+    }
+    let plain = src_cipher
+        .open(key, &sealed)
+        .with_context(|| format!("couldn't open {key}"))?;
+    let resealed = dest_cipher.seal(dest_key, &plain, CompressionStrategy::None)?;
+    write_over(dest_backend, dest_key, &resealed, None).await?;
+    Ok(true)
+}
+
+/// Backs up every live entity, every archived version (and, by default, every
+/// tombstone) in `collection` from `(src_backend, src_cipher)` to `(dest_backend,
 /// dest_cipher)` -- the two can be the same backend/cipher (a backup
 /// alongside the live data) or genuinely different ones (a separate bucket,
 /// a different encryption key); either way each entity is decrypted under
@@ -178,6 +207,9 @@ async fn write_over(backend: &dyn Backend, key: &str, sealed: &[u8], mut expecte
 /// from the collection by now: a restore would bring those back, and they are
 /// not deleted here because nothing proves that nobody else needs them. Both
 /// need another id.
+///
+/// Also when an entity or an archived version can't be opened. A damaged version
+/// nobody needs goes with [`Collection::forget_history_version`].
 pub async fn backup_collection(
     src_backend: &dyn Backend,
     src_cipher: &Cipher,
@@ -196,20 +228,17 @@ pub async fn backup_collection(
         return Err(already_used(backup_id, &collection.prefix));
     }
 
+    let src = (src_backend, src_cipher);
+    let dest = (dest_backend, dest_cipher);
     let mut written = HashSet::new();
     let mut entity_count = 0;
     for name in collection.list_names(src_backend).await? {
         let key = collection.key(&name)?;
-        let (sealed, etag) = src_backend.get(&key).await?;
-        if etag.is_none() {
-            continue; // vanished between list_names and this read -- skip, not an error
-        }
-        let plain = src_cipher.open(&key, &sealed)?;
         let dest_key = format!("{prefix}/{name}.json");
-        let resealed = dest_cipher.seal(&dest_key, &plain, CompressionStrategy::None)?;
-        write_over(dest_backend, &dest_key, &resealed, None).await?;
-        written.insert(dest_key);
-        entity_count += 1;
+        if copy_object(src, &key, dest, &dest_key).await? {
+            written.insert(dest_key);
+            entity_count += 1;
+        }
     }
 
     let mut tombstone_count = 0;
@@ -221,6 +250,20 @@ pub async fn backup_collection(
             write_over(dest_backend, &dest_key, &sealed, None).await?;
             written.insert(dest_key);
             tombstone_count += 1;
+        }
+    }
+
+    // After the tombstones: each one is written once the version it names is
+    // archived, so every version named by one copied above is listed here.
+    let mut history_objects = 0;
+    for key in list_all_keys(src_backend, &format!("{}/.history/", collection.prefix)).await? {
+        if collection.history_object(&key).is_none() {
+            continue; // not this crate's
+        }
+        let dest_key = format!("{prefix}{}", &key[collection.prefix.len()..]);
+        if copy_object(src, &key, dest, &dest_key).await? {
+            written.insert(dest_key);
+            history_objects += 1;
         }
     }
 
@@ -245,6 +288,8 @@ pub async fn backup_collection(
         tombstone_count,
         entity_conflicts: 0,
         tombstone_conflicts: 0,
+        includes_history: true,
+        history_objects,
     };
     if put_json(dest_backend, &manifest_key(&prefix), &manifest, None, dest_cipher).await? == Cas::Conflict {
         return Err(already_used(backup_id, &collection.prefix));
@@ -252,15 +297,16 @@ pub async fn backup_collection(
     Ok(manifest)
 }
 
-/// Which half of a restore a [`RestoreProgress`] cursor belongs to.
-/// Entities restore before tombstones (the same order [`backup_collection`]
-/// itself writes them in), so a crash during entities never has to also
-/// redo tombstones that hadn't started yet.
+/// Which part of a restore a [`RestoreProgress`] cursor belongs to, in the
+/// order they run (the same [`backup_collection`] itself writes them in), so a
+/// crash during entities never has to also redo tombstones that hadn't started
+/// yet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RestorePhase {
     #[default]
     Entities,
     Tombstones,
+    History,
 }
 
 /// [`restore_collection`]'s own resume cursor, mirroring
@@ -280,12 +326,16 @@ pub struct RestoreProgress {
     /// Last entity name restored, for [`RestorePhase::Entities`]. A resume
     /// continues strictly after this one via [`Collection::list_names_page`].
     pub last_name: Option<String>,
-    /// Last tombstone *key* restored, for [`RestorePhase::Tombstones`] --
-    /// a raw backend key, not a bare name, since that phase resumes via
-    /// [`Backend::list_page`] directly rather than a `Collection` view.
+    /// Last *key* restored, for [`RestorePhase::Tombstones`] and
+    /// [`RestorePhase::History`] -- a raw backend key, not a bare name, since
+    /// those phases resume via [`Backend::list_page`] directly rather than a
+    /// `Collection` view.
     pub last_key: Option<String>,
     pub entities_restored: u64,
     pub tombstones_restored: u64,
+    /// Counts what [`BackupManifest::history_objects`] does.
+    #[serde(default)]
+    pub history_restored: u64,
 }
 
 fn restore_progress_key(collection: &Collection) -> String {
@@ -322,23 +372,25 @@ struct RestoreCtx<'a> {
     dest_cipher: &'a Cipher,
     collection: &'a Collection,
     backup_id: &'a str,
+    /// The backup's own objects, seen as a collection.
+    backup_view: &'a Collection,
+    includes_history: bool,
 }
 
 /// Restores one entity from the backup into `ctx.collection`, overwriting the
 /// destination key unconditionally *by intent*: a deliberate, caller-initiated
 /// overwrite, not a CAS-protected merge.
-async fn restore_one_entity(ctx: &RestoreCtx<'_>, backup_view: &Collection, name: &str) -> Result<()> {
-    let plain = read_entity(ctx, backup_view, name).await?;
+async fn restore_one_entity(ctx: &RestoreCtx<'_>, name: &str) -> Result<()> {
+    let plain = read_object(ctx, &ctx.backup_view.key(name)?).await?;
     let dest_key = ctx.collection.key(name)?;
     let resealed = ctx.dest_cipher.seal(&dest_key, &plain, CompressionStrategy::None)?;
     let (_, current_etag) = ctx.dest_backend.get(&dest_key).await?;
     write_over(ctx.dest_backend, &dest_key, &resealed, current_etag).await
 }
 
-/// One entity's content, out of the backup.
-async fn read_entity(ctx: &RestoreCtx<'_>, backup_view: &Collection, name: &str) -> Result<Vec<u8>> {
-    let key = backup_view.key(name)?;
-    let (sealed, backup_etag) = ctx.backup_backend.get(&key).await?;
+/// The content of one of the backup's objects.
+async fn read_object(ctx: &RestoreCtx<'_>, key: &str) -> Result<Vec<u8>> {
+    let (sealed, backup_etag) = ctx.backup_backend.get(key).await?;
     // Unlike `backup_collection`'s own scroll (where a vanished entity is
     // just a live write racing the backup), a backup is meant to be
     // immutable once taken -- so listed-but-unreadable here means the
@@ -351,7 +403,66 @@ async fn read_entity(ctx: &RestoreCtx<'_>, backup_view: &Collection, name: &str)
             ctx.backup_id
         )
     })?;
-    ctx.backup_cipher.open(&key, &sealed)
+    ctx.backup_cipher
+        .open(key, &sealed)
+        .with_context(|| format!("couldn't open {key}"))
+}
+
+/// Puts one archived version into the collection's history, next to whatever is
+/// there already: an etag is only unique within the bucket it comes from, so
+/// the destination may have archived another value under it. Returns the version
+/// it can be read back by, or `None` if the backup doesn't have it.
+async fn restore_version(ctx: &RestoreCtx<'_>, name: &str, version: &str) -> Result<Option<String>> {
+    let key = ctx.backup_view.history_key(name, version)?;
+    let (sealed, found) = ctx.backup_backend.get(&key).await?;
+    if found.is_none() {
+        return Ok(None);
+    }
+    let archived = Archived {
+        plain: ctx
+            .backup_cipher
+            .open(&key, &sealed)
+            .with_context(|| format!("couldn't open {key}"))?,
+        archived_at_ms: ctx
+            .backup_view
+            .version_timestamp(ctx.backup_backend, ctx.backup_cipher, name, version)
+            .await?,
+    };
+    let stored = ctx
+        .collection
+        .archive_beside(ctx.dest_backend, ctx.dest_cipher, name, version, 1, &archived)
+        .await?;
+    Ok(Some(stored))
+}
+
+/// Restores the tombstone or the archived version at `key`, one of the backup's.
+async fn restore_one_key(ctx: &RestoreCtx<'_>, key: &str, progress: &mut RestoreProgress) -> Result<()> {
+    let tombstones_prefix = tombstones_prefix(ctx.backup_view);
+    if let Some(name) = key
+        .strip_prefix(&tombstones_prefix)
+        .and_then(|s| s.strip_suffix(".json"))
+    {
+        restore_one_tombstone(ctx, key, name).await?;
+        progress.tombstones_restored = progress.tombstones_restored.saturating_add(1);
+    } else if let Some(object) = ctx.backup_view.history_object(key) {
+        // A timestamp goes with its version, which decides where it belongs.
+        if !object.is_timestamp {
+            restore_version(ctx, object.name, object.version)
+                .await?
+                .with_context(|| format!("{key}: vanished from backup {}", ctx.backup_id))?;
+        }
+        progress.history_restored = progress.history_restored.saturating_add(1);
+    }
+    // Anything else is a foreign key -- left alone, not guessed at.
+    Ok(())
+}
+
+fn tombstones_prefix(backup_view: &Collection) -> String {
+    format!("{}/.deleted/", backup_view.prefix)
+}
+
+fn history_prefix(backup_view: &Collection) -> String {
+    format!("{}/.history/", backup_view.prefix)
 }
 
 /// [`restore_one_entity`]'s tombstone counterpart -- same immutable-backup
@@ -365,13 +476,21 @@ async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, key: &str, name: &str) -> R
     // relocate the restored object into a sibling namespace on `dest_backend`
     // instead of refusing it outright.
     validate_path(name, "entity name")?;
-    let tombstone = read_tombstone(ctx, key).await?;
+    let mut tombstone = read_tombstone(ctx, key).await?;
     // Created again since the backup, or deleted while it was being taken. The
     // tombstone would call a live entry deleted, and keep naming an older
     // archived version as the way back to it.
     let entry_key = ctx.collection.key(name)?;
     if ctx.dest_backend.get_uncached(&entry_key).await?.1.is_some() {
         return Ok(());
+    }
+    // Its version goes first, since what the tombstone has to name is where that
+    // one ends up. If the backup has none, one under that etag here is another
+    // value.
+    if ctx.includes_history
+        && let Some(version) = tombstone.restore_etag.take()
+    {
+        tombstone.restore_etag = restore_version(ctx, name, &version).await?;
     }
     let dest_tombstone_key = format!("{}/.deleted/{name}.json", ctx.collection.prefix);
     let (_, mut current_etag) = ctx.dest_backend.get(&dest_tombstone_key).await?;
@@ -403,6 +522,9 @@ async fn read_tombstone(ctx: &RestoreCtx<'_>, key: &str) -> Result<Tombstone> {
     Ok(tombstone)
 }
 
+/// What [`check_count`] calls [`BackupManifest::history_objects`].
+const HISTORY_OBJECTS: &str = "history objects";
+
 fn check_count(backup_id: &str, what: &str, expected: u64, found: u64) -> Result<()> {
     if found != expected {
         bail!("restore: backup {backup_id}'s manifest accounts for {expected} {what} but {found} were found");
@@ -426,13 +548,9 @@ fn expected_tombstones(manifest: &BackupManifest) -> u64 {
 /// the destination is still untouched. Found out halfway, a missing or damaged
 /// object would leave the collection half overwritten and closed to every other
 /// backup, by a restore that can never finish.
-async fn check_backup(
-    ctx: &RestoreCtx<'_>,
-    backup_view: &Collection,
-    manifest: &BackupManifest,
-    tombstones_prefix: &str,
-) -> Result<()> {
-    let names = backup_view.list_names(ctx.backup_backend).await?;
+async fn check_backup(ctx: &RestoreCtx<'_>, manifest: &BackupManifest) -> Result<()> {
+    let view = ctx.backup_view;
+    let names = view.list_names(ctx.backup_backend).await?;
     check_count(
         ctx.backup_id,
         "entities",
@@ -441,22 +559,69 @@ async fn check_backup(
     )?;
     let mut tombstones = Vec::new();
     if manifest.includes_tombstones {
-        tombstones = list_all_keys(ctx.backup_backend, tombstones_prefix).await?;
+        tombstones = list_all_keys(ctx.backup_backend, &tombstones_prefix(view)).await?;
         tombstones.retain(|key| key.ends_with(".json"));
         let found = tombstones.len() as u64;
         check_count(ctx.backup_id, "tombstones", expected_tombstones(manifest), found)?;
     }
+    let mut history = Vec::new();
+    if manifest.includes_history {
+        history = list_all_keys(ctx.backup_backend, &history_prefix(view)).await?;
+        history.retain(|key| view.history_object(key).is_some());
+        let found = history.len() as u64;
+        check_count(ctx.backup_id, HISTORY_OBJECTS, manifest.history_objects as u64, found)?;
+    }
     for name in &names {
-        read_entity(ctx, backup_view, name).await?;
+        read_object(ctx, &view.key(name)?).await?;
     }
     for key in &tombstones {
         read_tombstone(ctx, key).await?;
     }
+    for key in &history {
+        read_object(ctx, key).await?;
+    }
     Ok(())
 }
 
-/// Restores every entity (and tombstone, if the backup has any) from a
-/// prior [`backup_collection`] call back into `collection` at
+/// [`restore_one_key`] for every key under `keys_prefix` past the cursor,
+/// with a checkpoint per page.
+async fn restore_keys(
+    ctx: &RestoreCtx<'_>,
+    keys_prefix: &str,
+    progress_key: &str,
+    progress: &mut RestoreProgress,
+    progress_etag: &mut Option<String>,
+) -> Result<()> {
+    let mut after = progress.last_key.clone();
+    loop {
+        let page = ctx
+            .backup_backend
+            .list_page(keys_prefix, after.as_deref(), RESTORE_PAGE)
+            .await?;
+        let Some((last_key, _size)) = page.entries.last() else {
+            return Ok(());
+        };
+        for (key, _size) in &page.entries {
+            restore_one_key(ctx, key, progress).await?;
+        }
+        progress.last_key = Some(last_key.clone());
+        *progress_etag = checkpoint_restore(
+            ctx.dest_backend,
+            ctx.dest_cipher,
+            progress_key,
+            progress,
+            progress_etag.as_deref(),
+        )
+        .await?;
+        match page.next_after {
+            Some(next) => after = Some(next),
+            None => return Ok(()),
+        }
+    }
+}
+
+/// Restores every entity, tombstone and archived version (whichever the backup
+/// has) from a prior [`backup_collection`] call back into `collection` at
 /// `(dest_backend, dest_cipher)`. Returns the original manifest, unchanged
 /// -- a caller restoring from this inherits the exact same
 /// `BackupConsistency::FuzzySnapshot` caveat the backup itself was taken
@@ -476,8 +641,10 @@ async fn check_backup(
 ///
 /// Over a collection that isn't empty, entries the backup doesn't have are left
 /// alone: one created again after the delete the backup recorded stays, and
-/// doesn't get that tombstone. An entry deleted after the backup comes back, but
-/// the tombstone of that delete stays too.
+/// doesn't get that tombstone. Archived versions are added to those already
+/// there; if one is under the same etag with another value, the backup's becomes
+/// `<etag>.2`, or the next free number. An entry deleted after the backup comes
+/// back, but the tombstone of that delete stays too.
 pub async fn restore_collection(
     backup_backend: &dyn Backend,
     backup_cipher: &Cipher,
@@ -493,7 +660,7 @@ pub async fn restore_collection(
     // always writes `{prefix}/{name}.json`, flat, whatever suffix or key
     // entropy the live collection has, so this must not inherit either: with
     // them, no backup key matched and restore found nothing, without error.
-    let backup_view = Collection::new_owned(prefix.clone());
+    let backup_view = Collection::new_owned(prefix);
     let ctx = RestoreCtx {
         backup_backend,
         backup_cipher,
@@ -501,9 +668,9 @@ pub async fn restore_collection(
         dest_cipher,
         collection,
         backup_id,
+        backup_view: &backup_view,
+        includes_history: manifest.includes_history,
     };
-
-    let tombstones_prefix = format!("{prefix}/.deleted/");
 
     let progress_key = restore_progress_key(collection);
     let (existing, existing_etag) = get_json::<RestoreProgress>(dest_backend, &progress_key, dest_cipher).await?;
@@ -519,7 +686,7 @@ pub async fn restore_collection(
         progress_etag = existing_etag;
         existing
     } else {
-        check_backup(&ctx, &backup_view, &manifest, &tombstones_prefix).await?;
+        check_backup(&ctx, &manifest).await?;
         let fresh = RestoreProgress {
             backup_id: backup_id.to_string(),
             started_at_ms: now_ms(),
@@ -536,7 +703,7 @@ pub async fn restore_collection(
                 .list_names_page(backup_backend, after.as_deref(), RESTORE_PAGE)
                 .await?;
             for name in &names {
-                restore_one_entity(&ctx, &backup_view, name).await?;
+                restore_one_entity(&ctx, name).await?;
                 progress.entities_restored += 1;
             }
             progress.last_name = names.last().cloned().or(progress.last_name);
@@ -564,26 +731,14 @@ pub async fn restore_collection(
         .await?;
     }
 
-    if manifest.includes_tombstones {
-        let mut after = progress.last_key.clone();
-        loop {
-            let page = backup_backend
-                .list_page(&tombstones_prefix, after.as_deref(), RESTORE_PAGE)
-                .await?;
-            if page.entries.is_empty() {
-                break;
-            }
-            for (key, _size) in &page.entries {
-                let Some(name) = key
-                    .strip_prefix(&tombstones_prefix)
-                    .and_then(|s| s.strip_suffix(".json"))
-                else {
-                    continue; // a foreign key under this namespace -- left alone, not guessed at
-                };
-                restore_one_tombstone(&ctx, key, name).await?;
-                progress.tombstones_restored += 1;
-            }
-            progress.last_key = page.entries.last().map(|(key, _)| key.clone()).or(progress.last_key);
+    if progress.phase == RestorePhase::Tombstones {
+        if manifest.includes_tombstones {
+            let tombstones = tombstones_prefix(&backup_view);
+            restore_keys(&ctx, &tombstones, &progress_key, &mut progress, &mut progress_etag).await?;
+        }
+        if manifest.includes_history {
+            progress.phase = RestorePhase::History;
+            progress.last_key = None;
             progress_etag = checkpoint_restore(
                 dest_backend,
                 dest_cipher,
@@ -592,11 +747,11 @@ pub async fn restore_collection(
                 progress_etag.as_deref(),
             )
             .await?;
-            match page.next_after {
-                Some(next) => after = Some(next),
-                None => break,
-            }
         }
+    }
+    if progress.phase == RestorePhase::History {
+        let history = history_prefix(&backup_view);
+        restore_keys(&ctx, &history, &progress_key, &mut progress, &mut progress_etag).await?;
     }
 
     // Checked again: a resumed restore didn't go through `check_backup`, and
@@ -614,6 +769,10 @@ pub async fn restore_collection(
             expected_tombstones(&manifest),
             progress.tombstones_restored,
         )?;
+    }
+    if manifest.includes_history {
+        let expected = manifest.history_objects as u64;
+        check_count(backup_id, HISTORY_OBJECTS, expected, progress.history_restored)?;
     }
 
     // Left behind, it would make the next restore of this backup resume from the

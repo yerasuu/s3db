@@ -4,8 +4,8 @@
 use anyhow::{Result, bail};
 use s3db::backup::{backup_blobs, backup_collection, restore_blobs, restore_collection};
 use s3db::{
-    Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, LocalBackend, LocalEngine, LocalParams,
-    get_json, list_all_keys, put_json,
+    Backend, BackupConsistency, Blob, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, LocalBackend,
+    LocalEngine, LocalParams, RestorePhase, get_json, list_all_keys, put_json,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -164,7 +164,11 @@ async fn an_interrupted_backup_holding_a_deleted_entry_is_not_finished() {
 #[tokio::test]
 async fn an_unusable_backup_changes_nothing_and_blocks_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    for (case, object) in [("entity", "b.json"), ("tombstone", ".deleted/gone.json")] {
+    for (case, object) in [
+        ("entity", "users/b.json"),
+        ("tombstone", "users/.deleted/"),
+        ("history", "users/.history/"),
+    ] {
         for damaged in [false, true] {
             let live = local(&dir.path().join(format!("{case}-{damaged}")));
             for name in ["a", "b", "gone"] {
@@ -176,7 +180,8 @@ async fn an_unusable_backup_changes_nothing_and_blocks_nothing() {
                     .await
                     .unwrap();
             }
-            let object = format!(".conf/backups/bad/users/{object}");
+            let found = list_all_keys(&live, &format!(".conf/backups/bad/{object}")).await;
+            let object = found.unwrap().remove(0);
             let (mut body, etag) = live.get(&object).await.unwrap();
             if damaged {
                 *body.last_mut().unwrap() ^= 1;
@@ -220,6 +225,205 @@ async fn an_entry_created_again_after_the_backup_gets_no_tombstone() {
     let tombstones = USERS.list_tombstones(&live, &cipher()).await.unwrap();
     let names: Vec<_> = tombstones.into_iter().map(|(name, _)| name).collect();
     assert_eq!(names, ["gone"]);
+}
+
+/// `kept` overwritten twice and `gone` deleted, in a new bucket.
+async fn with_history(root: &Path) -> LocalBackend {
+    let backend = local(root);
+    for (name, values) in [("kept", 1..=3u32), ("gone", 4..=5)] {
+        for value in values {
+            let (_, etag) = backend.get(&USERS.key(name).unwrap()).await.unwrap();
+            let cas = USERS
+                .put_versioned(&backend, &cipher(), name, &value, etag.as_deref())
+                .await;
+            assert_eq!(cas.unwrap(), Cas::Ok);
+        }
+    }
+    USERS.delete(&backend, &cipher(), "gone").await.unwrap();
+    backend
+}
+
+/// Every archived version of `with_history`'s entries: name, version, value and
+/// when it was archived.
+async fn history(backend: &dyn Backend) -> Vec<(&'static str, String, u32, Option<u64>)> {
+    let mut history = Vec::new();
+    for name in ["gone", "kept"] {
+        for version in USERS.list_versions(backend, name).await.unwrap() {
+            let value = USERS.get_version(backend, &cipher(), name, &version).await.unwrap();
+            let archived_at = USERS.version_timestamp(backend, &cipher(), name, &version).await;
+            history.push((name, version, value.unwrap(), archived_at.unwrap()));
+        }
+    }
+    history
+}
+
+#[tokio::test]
+async fn archived_versions_come_back_in_a_bucket_that_never_had_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = with_history(&dir.path().join("live")).await;
+    let expected = history(&live).await;
+    assert_eq!(expected.len(), 4);
+    let backup = local(&dir.path().join("backup"));
+    let backup_cipher = Cipher::from_key(&[8; 32], CipherAlgorithm::default());
+    let manifest = backup_collection(&live, &cipher(), &backup, &backup_cipher, &USERS, "daily", true)
+        .await
+        .unwrap();
+    assert!(manifest.includes_history);
+    assert_eq!(manifest.history_objects, 8, "four versions and their timestamps");
+
+    let fresh = local(&dir.path().join("fresh"));
+    // The second time there is nothing left to add.
+    for _ in 0..2 {
+        restore_collection(&backup, &backup_cipher, &fresh, &cipher(), &USERS, "daily")
+            .await
+            .unwrap();
+        assert_eq!(history(&fresh).await, expected);
+    }
+    USERS.restore::<u32>(&fresh, &cipher(), "gone").await.unwrap();
+    assert_eq!(entries(&fresh, &USERS).await, named(&[("gone", 5), ("kept", 3)]));
+}
+
+/// Etags of two buckets can be the same: up to 0.6.3 the `local` engines
+/// counted from 1.
+#[tokio::test]
+async fn a_restored_version_does_not_replace_another_with_its_etag() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = with_history(&dir.path().join("live")).await;
+    let backup = local(&dir.path().join("backup"));
+    back_up(&live, &backup, &USERS).await.unwrap();
+    let deleted = USERS.list_tombstones(&live, &cipher()).await.unwrap().remove(0).1;
+    let etag = deleted.restore_etag.unwrap();
+    let other = local(&dir.path().join("other"));
+    let archive = format!("users/.history/gone/{etag}.json");
+    put_json(&other, &archive, &77u32, None, &cipher()).await.unwrap();
+
+    restore_collection(&backup, &cipher(), &other, &cipher(), &USERS, "daily")
+        .await
+        .unwrap();
+
+    let version = async |version: &str| {
+        USERS
+            .get_version::<u32>(&other, &cipher(), "gone", version)
+            .await
+            .unwrap()
+    };
+    assert_eq!(version(&etag).await, Some(77));
+    assert_eq!(version(&format!("{etag}.2")).await, Some(5));
+    USERS.restore::<u32>(&other, &cipher(), "gone").await.unwrap();
+    assert_eq!(entries(&other, &USERS).await, named(&[("gone", 5), ("kept", 3)]));
+}
+
+/// Cut off after every possible number of writes, then run again.
+#[tokio::test]
+async fn an_interrupted_restore_run_again_brings_everything_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = with_history(&dir.path().join("live")).await;
+    let expected = history(&live).await;
+    let backup = local(&dir.path().join("backup"));
+    back_up(&live, &backup, &USERS).await.unwrap();
+
+    let mut writes = 0;
+    loop {
+        let fresh = Dying {
+            inner: local(&dir.path().join(format!("fresh-{writes}"))),
+            writes_left: AtomicUsize::new(writes),
+        };
+        let (cipher, users) = (cipher(), USERS);
+        let restore = || restore_collection(&backup, &cipher, &fresh, &cipher, &users, "daily");
+        let finished = restore().await.is_ok();
+        if !finished {
+            fresh.writes_left.store(usize::MAX, Ordering::SeqCst);
+            restore().await.unwrap();
+        }
+        assert_eq!(history(&fresh).await, expected, "after {writes} writes");
+        assert_eq!(entries(&fresh, &USERS).await, named(&[("kept", 3)]));
+        assert_eq!(USERS.list_tombstones(&fresh, &cipher).await.unwrap().len(), 1);
+        if finished {
+            break;
+        }
+        writes += 1;
+    }
+    assert!(writes > 8, "a write per version and timestamp at least");
+}
+
+/// The manifest and the restore progress as 0.6.3 stored them.
+#[tokio::test]
+async fn an_older_versions_unfinished_restore_is_finished() {
+    #[derive(serde::Serialize)]
+    struct OldManifest {
+        backup_id: &'static str,
+        collection_prefix: &'static str,
+        started_at_ms: u64,
+        finished_at_ms: u64,
+        consistency: BackupConsistency,
+        includes_tombstones: bool,
+        entity_count: usize,
+        tombstone_count: usize,
+        entity_conflicts: usize,
+        tombstone_conflicts: usize,
+    }
+    #[derive(serde::Serialize)]
+    struct OldProgress {
+        backup_id: &'static str,
+        started_at_ms: u64,
+        phase: RestorePhase,
+        last_name: Option<&'static str>,
+        last_key: Option<&'static str>,
+        entities_restored: u64,
+        tombstones_restored: u64,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let live = with_history(&dir.path().join("live")).await;
+    let (_, tombstone) = USERS.list_tombstones(&live, &cipher()).await.unwrap().remove(0);
+    let backup = local(&dir.path().join("backup"));
+    let manifest = OldManifest {
+        backup_id: "daily",
+        collection_prefix: "users",
+        started_at_ms: 1,
+        finished_at_ms: 2,
+        consistency: BackupConsistency::FuzzySnapshot,
+        includes_tombstones: true,
+        entity_count: 1,
+        tombstone_count: 1,
+        entity_conflicts: 0,
+        tombstone_conflicts: 0,
+    };
+    let at = ".conf/backups/daily/users";
+    put_json(&backup, &format!("{at}/kept.json"), &3u32, None, &cipher())
+        .await
+        .unwrap();
+    put_json(
+        &backup,
+        &format!("{at}/.deleted/gone.json"),
+        &tombstone,
+        None,
+        &cipher(),
+    )
+    .await
+    .unwrap();
+    put_json(&backup, &format!("{at}.manifest.json"), &manifest, None, &cipher())
+        .await
+        .unwrap();
+
+    // Entities done, tombstones not: into the bucket that has the archives.
+    let progress = OldProgress {
+        backup_id: "daily",
+        started_at_ms: 1,
+        phase: RestorePhase::Tombstones,
+        last_name: Some("kept"),
+        last_key: None,
+        entities_restored: 1,
+        tombstones_restored: 0,
+    };
+    USERS.forget_tombstone(&live, &cipher(), "gone").await.unwrap();
+    put_json(&live, "users/.restore.json", &progress, None, &cipher())
+        .await
+        .unwrap();
+    let restored = restore_collection(&backup, &cipher(), &live, &cipher(), &USERS, "daily").await;
+    assert!(!restored.unwrap().includes_history);
+
+    USERS.restore::<u32>(&live, &cipher(), "gone").await.unwrap();
+    assert_eq!(entries(&live, &USERS).await, named(&[("gone", 5), ("kept", 3)]));
 }
 
 /// Live keys of the two never meet: one's entries end in `/meta.json`.

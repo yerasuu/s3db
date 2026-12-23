@@ -63,6 +63,8 @@ async fn restore_one_tombstone_refuses_a_name_that_would_escape_the_deleted_name
         dest_cipher: &cipher,
         collection: &coll,
         backup_id: "backup1",
+        backup_view: &Collection::new(".conf/backups/backup1/widgets"),
+        includes_history: true,
     };
     let err = restore_one_tombstone(&ctx, key, "../../evil").await.unwrap_err();
     assert!(err.to_string().contains("entity name"), "unexpected error: {err}");
