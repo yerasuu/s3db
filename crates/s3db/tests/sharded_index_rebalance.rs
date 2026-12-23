@@ -6,7 +6,8 @@
 use anyhow::{Result, bail};
 use futures::future::BoxFuture;
 use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, Segment, ShardedIndex,
+    Backend, Cas, Cipher, CipherAlgorithm, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, Segment,
+    ShardedIndex, put_json,
 };
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -418,4 +419,45 @@ async fn a_slow_release_does_not_free_the_next_claim() {
 
     backend.assert_hook_ran();
     assert_eq!(resolve(&backend, "name").await, Some(owner("second")));
+}
+
+/// Sets up a reader that looks at the new key before its entry is moved there,
+/// and at the old one after a claimant that knows only the old layout wrote to
+/// it. That claimant is about to be refused.
+async fn overtaken_by_a_move_and_a_late_claim(backend: &Hooked, inner: Arc<dyn Backend>) -> String {
+    let name = moving_names(1).await.remove(0);
+    assert!(claim(backend, &name, "first").await);
+    index().begin_rebalance(backend, &cipher()).await.unwrap();
+    let old_key = format!("ns/name/0/{name}.json");
+    backend.once(At::AfterGet, &format!("/1/{name}.json"), async move {
+        index().complete_rebalance(inner.as_ref(), &cipher()).await?;
+        let late = put_json(inner.as_ref(), &old_key, &owner("late"), None, &cipher()).await?;
+        assert_eq!(late, Cas::Ok);
+        Ok(())
+    });
+    name
+}
+
+#[tokio::test]
+async fn a_moved_entry_is_resolved_instead_of_a_late_claim_on_its_old_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = local(dir.path());
+    let backend = Hooked::new(inner.clone());
+    let name = overtaken_by_a_move_and_a_late_claim(&backend, inner).await;
+
+    assert_eq!(resolve(&backend, &name).await, Some(owner("first")));
+    backend.assert_hook_ran();
+}
+
+#[tokio::test]
+async fn a_moved_entry_is_released_instead_of_a_late_claim_on_its_old_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = local(dir.path());
+    let backend = Hooked::new(inner.clone());
+    let name = overtaken_by_a_move_and_a_late_claim(&backend, inner).await;
+
+    index().release(&backend, &cipher(), &name).await.unwrap();
+    backend.assert_hook_ran();
+    assert_eq!(resolve(&backend, &name).await, None);
+    assert!(claim(&backend, &name, "second").await);
 }

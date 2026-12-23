@@ -31,7 +31,9 @@
 //!   back**, because that key was released (or withdrawn) in the meantime.
 //!
 //! Reads check new, old, then new again while a rebalance is in flight, so
-//! an entry moving between two of those reads is still found.
+//! an entry moving between two of those reads is still found. What the new key
+//! holds wins: the old one may hold a claim made with an old epoch after the
+//! real entry was moved, about to be withdrawn.
 //!
 //! The re-read has to reach storage: two processes that each put a
 //! [`crate::CachedBackend`] in front of the same bucket can see each other's
@@ -246,6 +248,23 @@ impl ShardedIndex {
         Err(self.epoch_kept_changing())
     }
 
+    /// The entry `raw` currently points at in `epoch`'s layouts.
+    async fn find(&self, backend: &dyn Backend, raw: &str, epoch: ShardEpoch) -> Result<Option<Entry>> {
+        let current = self.key_for(raw, epoch.prefix_bits)?;
+        let mut on_old_key = None;
+        for key in self.lookup_keys(raw, epoch)? {
+            let (sealed, Some(etag)) = backend.get(&key).await? else {
+                continue;
+            };
+            let entry = Entry { key, sealed, etag };
+            if entry.key == current {
+                return Ok(Some(entry));
+            }
+            on_old_key = Some(entry);
+        }
+        Ok(on_old_key)
+    }
+
     /// The plaintext `raw` currently points at in `epoch`'s layouts.
     async fn stored(
         &self,
@@ -254,12 +273,8 @@ impl ShardedIndex {
         raw: &str,
         epoch: ShardEpoch,
     ) -> Result<Option<Vec<u8>>> {
-        for key in self.lookup_keys(raw, epoch)? {
-            if let Some(entry) = read_entry(backend, cipher, &key).await? {
-                return Ok(Some(entry));
-            }
-        }
-        Ok(None)
+        let entry = self.find(backend, raw, epoch).await?;
+        Ok(entry.map(|entry| comparable(cipher, &entry.key, entry.sealed)))
     }
 
     /// Resolves `raw` in whichever layout holds it. A miss is only reported
@@ -273,11 +288,12 @@ impl ShardedIndex {
     ) -> Result<(Option<T>, Option<String>)> {
         let mut epoch = self.current_epoch(backend, cipher).await?;
         for _ in 0..MAX_EPOCH_CHANGES {
-            for key in self.lookup_keys(raw, epoch)? {
-                let (value, etag) = get_json::<T>(backend, &key, cipher).await?;
-                if etag.is_some() {
-                    return Ok((Some(value), etag));
-                }
+            if let Some(Entry { key, sealed, etag }) = self.find(backend, raw, epoch).await? {
+                let plain = cipher
+                    .open(&key, &sealed)
+                    .with_context(|| format!("couldn't open {key}"))?;
+                let value = rmp_serde::from_slice(&plain).with_context(|| format!("{key} is invalid"))?;
+                return Ok((Some(value), Some(etag)));
             }
             let now = self.fetch_epoch(backend, cipher).await?;
             if now.prefix_bits == epoch.prefix_bits {
@@ -492,13 +508,18 @@ impl ShardedIndex {
     }
 }
 
-/// The plaintext stored at `key`, or `None` if there is nothing there.
-///
-/// Only ever compared, never decoded, so an entry that doesn't open stands
-/// for itself as raw bytes: a corrupt entry must stay releasable.
-async fn read_entry(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Option<Vec<u8>>> {
-    let (sealed, etag) = backend.get(key).await?;
-    Ok(etag.map(|_| cipher.open(key, &sealed).unwrap_or(sealed)))
+/// One stored index entry, still sealed.
+struct Entry {
+    key: String,
+    sealed: Vec<u8>,
+    etag: String,
+}
+
+/// The plaintext of an entry that is only going to be compared, never decoded.
+/// One that doesn't open stands for itself as raw bytes: a corrupt entry must
+/// stay releasable.
+fn comparable(cipher: &Cipher, key: &str, sealed: Vec<u8>) -> Vec<u8> {
+    cipher.open(key, &sealed).unwrap_or(sealed)
 }
 
 /// Deletes `key` for as long as it holds `releasing`. Each delete is bound to
@@ -510,7 +531,7 @@ async fn release_entry(backend: &dyn Backend, cipher: &Cipher, key: &str, releas
         let (sealed, Some(etag)) = backend.get_uncached(key).await? else {
             return Ok(());
         };
-        if cipher.open(key, &sealed).unwrap_or(sealed) != releasing {
+        if comparable(cipher, key, sealed) != releasing {
             return Ok(());
         }
         match backend.delete_cas(key, &etag).await {

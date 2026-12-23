@@ -304,6 +304,8 @@ Changes since v0.6.3.
 - `ShardedIndex` claims stay unique across a rebalance.
 - `ShardedIndex::release` no longer deletes a claim somebody else made after the
   one it was asked to release was already gone.
+- `ShardedIndex`: during a rebalance, `resolve` and `release` could take a claim
+  that was about to be refused for the entry really held.
 - `resolve_range` compares its bounds with the raw values; inverted bounds
   return nothing.
 - `#[derive(Entity)]` works with raw identifier fields (`r#type`).
