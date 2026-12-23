@@ -136,3 +136,15 @@ Limits:
 `kb help agents` has the rest (workflow, subagents, notes, decisions, tags, documentation, project, waiting,
 dependencies, archive, attachments, people); `context` points to the one that applies.
 <!-- kanbrain:end -->
+
+## Validation flow
+
+Development doesn't wait for the heavy tests.
+
+1. On the branch: `cargo fmt`, check, clippy and the test files the change touches. Merge into `develop` with that.
+2. The board task stays open, tagged `rtx`, with a comment naming the commit.
+3. `scripts/rtx.sh test` runs `scripts/rtx-gate.sh` on `develop` on the `rtx` machine and tags the commit
+   `rtx-ok/<sha>` or `rtx-fail/<sha>` (local tags, never pushed). `scripts/rtx.sh pending` lists what is unvalidated.
+4. Green: close the `rtx` tasks it covers. Red: each failure gets its own task and a fix on a new branch, forward
+   on `develop`; validate again.
+5. Release tags only from a commit tagged `rtx-ok/`. Stress runs: `scripts/rtx.sh stress`.
