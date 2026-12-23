@@ -14,6 +14,9 @@
 - `Collection::delete`, `delete_without_archive` and `retry_pending_purge` no
   longer trust a cached absence: an entry another process had just created was
   reported as deleted and left in place.
+- `Collection::put_versioned` archives the value it replaces even if another
+  process wrote it after this one cached the entry. The write went through
+  and that value was lost.
 - An overwrite or a delete interrupted while it archives a value whose etag
   already names an older one (as `local` buckets from 0.6.3 have) no longer
   leaves the newer value with the older one's creation time. `ReadSnapshot`

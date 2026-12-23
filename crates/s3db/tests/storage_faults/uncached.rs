@@ -4,7 +4,7 @@
 use crate::faulty::{Fault, Faulty, Op};
 use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry};
 use s3db::{
-    Backend, Cipher, Collection, ExpiryConfig, NoopMetrics, PurgeState, RequestCache, ResilienceConfig, Tombstone,
+    Backend, Cas, Cipher, Collection, ExpiryConfig, NoopMetrics, PurgeState, RequestCache, ResilienceConfig, Tombstone,
     UpdateOp, build_resilient_backend, get_json, put_json, run_update,
 };
 use std::path::Path;
@@ -177,4 +177,37 @@ async fn a_pending_delete_is_not_settled_by_a_cached_absence() {
 
     assert!(!SESSIONS.retry_pending_purge(&s.ours, &s.cipher, "a").await.unwrap());
     assert_eq!(stored(&s).await, Some(1));
+}
+
+/// Stores `value` in `a` from the other process, and returns its etag.
+async fn overwrite(s: &Setup, value: u32) -> String {
+    let theirs = s.theirs.as_ref();
+    let (_, etag) = SESSIONS.get::<u32>(theirs, &s.cipher, "a").await.unwrap();
+    let cas = SESSIONS.put(theirs, &s.cipher, "a", &value, etag.as_deref()).await;
+    assert_eq!(cas.unwrap(), Cas::Ok);
+    theirs.get("sessions/a.json").await.unwrap().1.unwrap()
+}
+
+/// The etag may come from anywhere, a client's `If-Match` say, so it can be
+/// newer than what this process has cached.
+#[tokio::test]
+async fn an_overwrite_archives_the_value_another_process_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    overwrite(&s, 1).await;
+    SESSIONS.get::<u32>(&s.ours, &s.cipher, "a").await.unwrap();
+    let etag = overwrite(&s, 2).await;
+    let cached = SESSIONS.get::<u32>(&s.ours, &s.cipher, "a").await.unwrap().0;
+    assert_eq!(cached, Some(1), "the caches are in play");
+
+    let cas = SESSIONS
+        .put_versioned(&s.ours, &s.cipher, "a", &3u32, Some(&etag))
+        .await
+        .unwrap();
+    assert_eq!(cas, Cas::Ok);
+    assert_eq!(stored(&s).await, Some(3));
+    let replaced = SESSIONS
+        .get_version::<u32>(s.theirs.as_ref(), &s.cipher, "a", &etag)
+        .await;
+    assert_eq!(replaced.unwrap(), Some(2));
 }

@@ -382,7 +382,9 @@ impl Collection {
     ) -> Result<Cas> {
         if let Some(etag) = expected_etag {
             let key = self.key(name)?;
-            let (sealed, current_etag) = backend.get(&key).await?;
+            // Uncached: against an older cached etag this would skip the archive,
+            // and the write below, checked by the store, would go through.
+            let (sealed, current_etag) = backend.get_uncached(&key).await?;
             if current_etag.as_deref() == Some(etag) {
                 // Archived as bytes -- opened under the entry's key, resealed
                 // under the archive's -- not by deserializing into `T`. `T`
