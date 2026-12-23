@@ -19,7 +19,12 @@
 //! the key has moved past `expected_etag`: this write landed and was then
 //! overwritten, or another writer won the race under the usual CAS rules.
 //! Either way there's nothing left to redo, so both `Ok` and `Conflict` clear
-//! the intent; only a hard `Err` leaves it for the next sweep.
+//! the intent. An `Err` leaves it for the next sweep, also one that retrying
+//! alone won't fix (a `403`, say), which is logged as a warning: credentials or a
+//! clock can be put right, and the write is still owed then. The exception is a
+//! write the driver refuses to send because the store can never hold it, such as
+//! one to a key too long for S3: it doesn't stay queued, and one that an earlier
+//! version queued is dropped with a warning.
 //!
 //! What keeps a replay from applying a write twice:
 //!
@@ -445,6 +450,9 @@ pub struct RecoveryReport {
     /// entries that can't be decoded, and a spool file that can't be read
     /// counts as one: it may hold more, or none. Those don't resolve by
     /// themselves, the log names them.
+    ///
+    /// A write dropped because the store can never hold it is in neither count,
+    /// only in the log.
     pub still_pending: usize,
 }
 
@@ -544,10 +552,20 @@ impl SpooledBackend {
             let Some(pending) = pending_one(Arc::clone(&db), op_id.clone()).await? else {
                 continue;
             };
+            let key = crate::redact::key(&pending.key);
             match self.redo(pending).await {
                 Ok(()) => {
                     clear_intent_in(Arc::clone(&db), op_id).await?;
                     report.resolved += 1;
+                }
+                // Queued by a version that sent it all the same.
+                Err(e) if crate::backend::is_refused(&e) => {
+                    tracing::warn!(target: "s3db::spool", op_id, key, cause = %crate::redact::cause(e.as_ref()), "dropping a pending write that the store can never hold");
+                    clear_intent_in(Arc::clone(&db), op_id).await?;
+                }
+                Err(e) if crate::backend::is_permanent(&e) => {
+                    tracing::warn!(target: "s3db::spool", op_id, key, cause = %crate::redact::cause(e.as_ref()), "pending write rejected: it stays queued, but retrying alone won't fix it");
+                    still_pending += 1;
                 }
                 Err(e) => {
                     tracing::debug!(target: "s3db::spool", op_id, error = %e, "pending write still unresolved");
@@ -560,8 +578,13 @@ impl SpooledBackend {
     }
 
     async fn redo(&self, pending: PendingWrite) -> Result<()> {
-        if self.holds(&pending.key, &pending.body).await? {
-            return Ok(());
+        match self.holds(&pending.key, &pending.body).await {
+            Ok(true) => return Ok(()),
+            // S3 rejects even the read of a key it can't hold, and only the
+            // write tells that from a rejection that can be put right. Being
+            // conditional, it is safe without this check.
+            Err(e) if !crate::backend::is_permanent(&e) => return Err(e),
+            Ok(false) | Err(_) => {}
         }
         self.inner
             .put_cas(&pending.key, pending.body, pending.expected_etag.as_deref())

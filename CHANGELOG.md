@@ -311,6 +311,13 @@ Changes since v0.6.3.
 - `s3`/`r2`: a new key XML 1.0 can't carry (`U+FFFE`, `U+FFFF`, control
   characters) is refused, and `put_stream` refuses a file over 5 GiB before
   sending it.
+- `s3`/`r2`: a write to a key over 1024 bytes, which S3 never takes, is refused
+  before sending it. Such a write used to stay in the spool for good, retried
+  by every `SpooledBackend::recover_pending`; one already there is now dropped
+  with a warning, and is in neither count of the `RecoveryReport`.
+- `SpooledBackend::recover_pending` logs a warning for a queued write the store
+  rejects in a way retrying won't fix, such as a `403`. It stays queued, for
+  when the credentials or the clock are put right.
 - `r2`: the SDK's CRC32 checksums are only sent where an operation requires
   them, instead of on every upload.
 - `s3`/`r2`: a failed delete, reported as unconfirmed, is no longer a

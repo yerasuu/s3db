@@ -41,8 +41,9 @@
 //!   that, which [`crate::resilience::RetryBackend`] retries.
 //!
 //! An upload is a single `PutObject`, so [`Backend::put_stream`] stops at
-//! 5 GiB. A new key holding a character XML 1.0 can't carry (`U+FFFE`,
-//! `U+FFFF`, most control characters) is refused: an endpoint that ignores
+//! 5 GiB. A write to a key over 1024 bytes, the most S3 and R2 take, is refused
+//! without being sent. So is a new key holding a character XML 1.0 can't carry
+//! (`U+FFFE`, `U+FFFF`, most control characters): an endpoint that ignores
 //! `encoding-type=url` couldn't list its prefix, and no batch delete can name
 //! it.
 
@@ -100,6 +101,8 @@ const DELETE_BATCH_SIZE: usize = 1000;
 /// The most one `PutObject` carries, on S3 and on R2 alike.
 #[cfg(feature = "streaming")]
 const MAX_SINGLE_PUT_BYTES: u64 = 5 << 30;
+/// The longest key S3 and R2 take, in bytes of UTF-8.
+const MAX_KEY_BYTES: usize = 1024;
 /// Where [`S3Backend::probe_conditional_delete`] puts its objects.
 const DELETE_PROBE_PREFIX: &str = ".conf/s3-delete-probe";
 /// Shaped like a real etag, so that an endpoint which validates the header
@@ -474,6 +477,7 @@ impl Backend for S3Backend {
     }
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        ensure_fits(key)?;
         // Only a new key: one stored before this was checked stays writable.
         if expected_etag.is_none() {
             ensure_listable(key)?;
@@ -683,6 +687,7 @@ impl Backend for S3Backend {
             .await
             .with_context(|| format!("checking size of {}", source.display()))?
             .len();
+        ensure_fits(key)?;
         ensure_listable(key)?;
         if expected_len > MAX_SINGLE_PUT_BYTES {
             return Err(crate::backend::refused(anyhow::anyhow!(
@@ -848,6 +853,19 @@ fn is_transient_key_error(code: &str) -> bool {
 fn xml_can_carry(key: &str) -> bool {
     key.chars()
         .all(|c| matches!(c, '\t' | '\n' | '\r' | ' '..='\u{fffd}' | '\u{10000}'..))
+}
+
+/// Checked here because S3's own answer is a 400, which doesn't tell the spool
+/// that the write is not worth keeping: other 400s, a wrong clock's or a wrong
+/// region's, can be put right.
+fn ensure_fits(key: &str) -> Result<()> {
+    if key.len() <= MAX_KEY_BYTES {
+        return Ok(());
+    }
+    Err(crate::backend::refused(anyhow::anyhow!(
+        "{key}: the key is {} bytes long, and S3 takes at most {MAX_KEY_BYTES}",
+        key.len()
+    )))
 }
 
 fn ensure_listable(key: &str) -> Result<()> {

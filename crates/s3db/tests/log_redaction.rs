@@ -4,7 +4,7 @@
 #![allow(deprecated)]
 
 use anyhow::Result;
-use s3db::{Backend, Cas, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, WriteCoalescer};
+use s3db::{Backend, Cas, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, SpooledBackend, WriteCoalescer};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -124,4 +124,30 @@ async fn warnings_name_the_area_of_a_key_but_never_the_key() {
             .any(|(level, line)| *level == Level::DEBUG && line.contains("writing people/alice@example.com")),
         "the full error must still be available at debug level"
     );
+}
+
+/// Nobody finds out otherwise that a queued write waits for somebody to act.
+#[tokio::test]
+async fn a_queued_write_that_retrying_will_not_fix_is_a_warning() {
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let local = LocalBackend::new(&LocalParams {
+        bucket: dir.path().join("data").to_string_lossy().into_owned(),
+        engine: LocalEngine::Files,
+    });
+    let spooled = SpooledBackend::new(Arc::new(local), dir.path().join("spool"));
+    assert!(spooled.put_cas("people/../alice", b"v".to_vec(), None).await.is_err());
+
+    assert_eq!(spooled.recover_pending().await.unwrap().still_pending, 1);
+
+    let events = capture.0.lock().unwrap();
+    let warnings: Vec<_> = events.iter().filter(|(level, _)| *level == Level::WARN).collect();
+    assert!(
+        warnings
+            .iter()
+            .any(|(_, line)| line.contains("pending write rejected") && line.contains("people/#")),
+        "{warnings:?}"
+    );
+    assert!(!warnings.iter().any(|(_, line)| line.contains("alice")), "{warnings:?}");
 }
