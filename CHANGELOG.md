@@ -337,6 +337,10 @@ Changes since v0.6.3.
   made while they run, which left that delete impossible to undo. A slow
   `delete` no longer makes `restore` bring back a value older than the last one
   deleted.
+- An entry that v0.6.3 or older deleted and created again on a `local` engine can
+  have the etag its earlier value is archived under. Deleting or overwriting it no
+  longer leaves the current value out of the history, where `restore` brought back
+  the earlier one. Both are kept: the earlier one becomes version `<etag>.2`.
 - `Blob::delete` keeps nested blobs, and the parts of a blob being created under
   the same name at the same time.
 - TTL: a later sweep finishes an expiry that failed halfway, and one failing

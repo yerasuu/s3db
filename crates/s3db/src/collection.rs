@@ -8,7 +8,7 @@ use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::naming::{ensure_creatable, validate_new_name, validate_path};
-use crate::payload::{delete_object, get_json, list_all_keys, put_json};
+use crate::payload::{delete_object, get_json, get_json_uncached, list_all_keys, put_json};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,13 @@ pub enum PurgeState {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 struct HistoryTimestamp {
     archived_at_ms: u64,
+}
+
+/// One archived value, on its way to an archive.
+struct Archived {
+    plain: Vec<u8>,
+    /// `None` if when it was archived isn't known.
+    archived_at_ms: Option<u64>,
 }
 
 /// Companion record at `{prefix}/.created/{name}.json` -- see
@@ -108,6 +115,10 @@ pub const MAX_UPDATE_ATTEMPTS: u32 = 8;
 /// so the value to re-read is already there -- there's nothing to wait out
 /// except the other writers in the same herd.
 pub(crate) const UPDATE_BASE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// How many different values [`Collection`]'s history can keep under one etag.
+/// Two is already an accident; this only bounds the search for a free name.
+const MAX_VALUES_PER_ETAG: u32 = 100;
 
 /// What [`Collection::update`]'s mutator decided, after seeing the current
 /// value.
@@ -348,27 +359,12 @@ impl Collection {
                 // exactly the write that most needs its predecessor kept.
                 // `Self::delete` already archived this way; this now matches it.
                 let plaintext = cipher.open(&key, &sealed)?;
-                let history_key = self.history_key(name, etag)?;
-                let resealed = cipher.seal(&history_key, &plaintext, CompressionStrategy::None)?;
-                // Idempotent: the same etag always archives the same content,
-                // so `Cas::Conflict` here just means someone else already
-                // wrote this exact archive entry — fine. Only a genuine `Err`
-                // (backend/crypto failure) needs to propagate.
-                //
-                // Run concurrently with its own timestamp write: both derive
-                // entirely from the *old* value already read above, so
-                // neither depends on the other's completion. The main `put`
-                // below stays strictly sequential after both, though --
-                // `ReadSnapshot::get` falls back to the live value whenever
-                // it finds no archived version retired after its `as_of_ms`,
-                // so a racing snapshot read must never observe the new
-                // value live before this archive has actually landed.
-                let (archive, timestamp) = tokio::join!(
-                    backend.put_cas(&history_key, resealed, None),
-                    self.archive_history_timestamp(backend, cipher, name, etag),
-                );
-                archive?;
-                timestamp?;
+                // The `put` below waits for this: `ReadSnapshot::get` falls
+                // back to the live value whenever it finds no archived version
+                // retired after its `as_of_ms`, so a racing snapshot read must
+                // never observe the new value live before this archive has
+                // actually landed.
+                self.archive_version(backend, cipher, name, etag, &plaintext).await?;
             }
         }
         let cas = self.put(backend, cipher, name, value, expected_etag).await?;
@@ -442,19 +438,146 @@ impl Collection {
     /// close to the same moment in practice; a lost race here just means
     /// [`Self::version_timestamp`] returns `None` for this version, which
     /// [`crate::snapshot::ReadSnapshot`] already treats as "can't place
-    /// this version in time, skip it").
+    /// this version in time, skip it"). `true` if this call wrote it.
     async fn archive_history_timestamp(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
         etag: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let record = HistoryTimestamp {
             archived_at_ms: now_ms(),
         };
-        let _ = put_json(backend, &self.history_timestamp_key(name, etag)?, &record, None, cipher).await;
+        let written = put_json(backend, &self.history_timestamp_key(name, etag)?, &record, None, cipher).await;
+        Ok(matches!(written, Ok(Cas::Ok)))
+    }
+
+    /// Archives `plain`, the value `name` holds under `etag`, with the current
+    /// time as its [`Self::version_timestamp`].
+    async fn archive_version(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        etag: &str,
+        plain: &[u8],
+    ) -> Result<()> {
+        let (stored, timestamped) = tokio::join!(
+            self.store_version(backend, cipher, name, etag, plain),
+            self.archive_history_timestamp(backend, cipher, name, etag),
+        );
+        let timestamped = timestamped?;
+        if !stored? {
+            self.displace_version(backend, cipher, name, etag, plain, timestamped)
+                .await?;
+        }
         Ok(())
+    }
+
+    /// Creates the `version` archive of `name`. `false` if it already exists
+    /// with something other than `plain` in it; finding the same value there is
+    /// what a repeated or concurrent call sees.
+    async fn store_version(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        version: &str,
+        plain: &[u8],
+    ) -> Result<bool> {
+        let key = self.history_key(name, version)?;
+        let sealed = cipher.seal(&key, plain, CompressionStrategy::None)?;
+        if backend.put_cas(&key, sealed, None).await? == Cas::Ok {
+            return Ok(true);
+        }
+        let (existing, _) = backend.get_uncached(&key).await?;
+        Ok(cipher.open(&key, &existing).is_ok_and(|existing| existing == plain))
+    }
+
+    /// Makes `etag`'s archive hold `plain`, moving what it holds now to
+    /// `{etag}.2` or the first free number after it.
+    ///
+    /// Up to 0.6.3 the `local` engines numbered every entry from 1, so one
+    /// created again after a delete was stored under an etag its predecessor is
+    /// already archived by. The etag has to go to the live value:
+    /// [`Self::restore`], [`Self::retry_pending_purge`] and
+    /// [`Self::get_version`]'s callers all know it by that.
+    ///
+    /// The older value is copied before it is written over, and its timestamp
+    /// before that one is, so a run that dies halfway is finished by the next.
+    /// `timestamped` says that the timestamp there now is not the older
+    /// value's own.
+    async fn displace_version(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        etag: &str,
+        plain: &[u8],
+        timestamped: bool,
+    ) -> Result<()> {
+        let key = self.history_key(name, etag)?;
+        let timestamp_key = self.history_timestamp_key(name, etag)?;
+        for attempt in 0..MAX_UPDATE_ATTEMPTS {
+            let (sealed, archive_etag) = backend.get_uncached(&key).await?;
+            if archive_etag.is_some() {
+                let older = cipher.open(&key, &sealed).with_context(|| {
+                    format!("{key} already holds an archived version that can't be opened; it was not written over")
+                })?;
+                if older == plain {
+                    return Ok(());
+                }
+                let (timestamp, timestamp_etag) =
+                    get_json_uncached::<HistoryTimestamp>(backend, &timestamp_key, cipher).await?;
+                let retired_at = (timestamp_etag.is_some() && !timestamped).then_some(timestamp.archived_at_ms);
+                let older = Archived {
+                    plain: older,
+                    archived_at_ms: retired_at,
+                };
+                self.archive_beside(backend, cipher, name, etag, &older).await?;
+                let record = HistoryTimestamp {
+                    archived_at_ms: now_ms(),
+                };
+                // A `Conflict` is a concurrent call that got here first.
+                put_json(backend, &timestamp_key, &record, timestamp_etag.as_deref(), cipher).await?;
+            }
+            let resealed = cipher.seal(&key, plain, CompressionStrategy::None)?;
+            if backend.put_cas(&key, resealed, archive_etag.as_deref()).await? == Cas::Ok {
+                return Ok(());
+            }
+            tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
+        }
+        bail!("too many CAS conflicts on {key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
+    }
+
+    /// Archives a value under the first of `{etag}.2`, `{etag}.3`, ... that is
+    /// free or already holds that very value. Nothing is ever written over, and
+    /// repeating the call ends at the same version.
+    async fn archive_beside(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        etag: &str,
+        archived: &Archived,
+    ) -> Result<()> {
+        for number in 2..=MAX_VALUES_PER_ETAG {
+            let version = format!("{etag}.{number}");
+            if !self
+                .store_version(backend, cipher, name, &version, &archived.plain)
+                .await?
+            {
+                continue;
+            }
+            if let Some(archived_at_ms) = archived.archived_at_ms {
+                let record = HistoryTimestamp { archived_at_ms };
+                let key = self.history_timestamp_key(name, &version)?;
+                put_json(backend, &key, &record, None, cipher).await?;
+            }
+            return Ok(());
+        }
+        bail!("{name}: its history already holds {MAX_VALUES_PER_ETAG} different values under etag {etag}")
     }
 
     /// When the `etag` version of `name` was archived, if that's known --
@@ -659,17 +782,9 @@ impl Collection {
                  delete_without_archive removes it for good"
             )
         })?;
-        let history_key = self.history_key(name, etag)?;
-        let resealed = cipher.seal(&history_key, &plaintext, CompressionStrategy::None)?;
-        // Create-only, but idempotent in practice: the same etag always
-        // archives the same content, so a `Cas::Conflict` here just means
-        // this exact archive entry already exists (a prior delete attempt
-        // that got this far but failed later) -- fine either way.
-        backend
-            .put_cas(&history_key, resealed, None)
+        self.archive_version(backend, cipher, name, etag, &plaintext)
             .await
-            .with_context(|| format!("archiving {name} before deleting it; it was not deleted"))?;
-        self.archive_history_timestamp(backend, cipher, name, etag).await
+            .with_context(|| format!("archiving {name} before deleting it; it was not deleted"))
     }
 
     /// Undoes a [`Self::delete`]: re-writes `name` from the archived version
@@ -1037,7 +1152,8 @@ impl Collection {
         Ok(etag.map(|_| tombstone))
     }
 
-    /// Every archived etag for `name`, sorted. There is deliberately no
+    /// Every archived etag for `name`, sorted. One ending in `.2`, `.3` and so
+    /// on is an older value that had the same etag as a later one. There is deliberately no
     /// "rollback" method — restoring an old version is just [`Self::get_version`]
     /// followed by [`Self::put_versioned`], composed by the caller.
     pub async fn list_versions(&self, backend: &dyn Backend, name: &str) -> Result<Vec<String>> {
