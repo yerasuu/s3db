@@ -243,7 +243,7 @@ async fn create_or_take_over(
 }
 
 /// 128 bits from the system RNG, lowercase hex -- same technique
-/// [`crate::bootstrap::random_salt`] already uses for the encryption salt.
+/// `bootstrap::random_salt` already uses for the encryption salt.
 fn random_txn_id() -> Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("generating transaction id: {e}"))?;

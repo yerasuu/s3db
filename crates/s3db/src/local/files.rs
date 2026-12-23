@@ -348,7 +348,7 @@ async fn remove_if_present(path: &Path) -> Result<()> {
 
 /// fsyncs a directory itself -- the rename that lands a new name in it is
 /// only as durable as the directory entry that points at it; without this,
-/// power loss right after a successful [`write_atomic`]/[`put_cas`] can
+/// power loss right after a successful [`write_atomic`]/[`Backend::put_cas`] can
 /// still lose the rename on some filesystems even though the file's own
 /// bytes were fsynced first.
 async fn fsync_dir(dir: &Path) -> Result<()> {

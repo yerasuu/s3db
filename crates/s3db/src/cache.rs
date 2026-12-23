@@ -384,7 +384,7 @@ fn abandoned_instances(parent: &Path) -> Vec<(PathBuf, Option<File>)> {
 }
 
 /// Writes one body to a new file in `dir`. No fsync, unlike
-/// [`crate::local::files::write_atomic`]: that driver IS the source of truth,
+/// `local::files::write_atomic`: that driver IS the source of truth,
 /// this is a cache and starts empty anyway, so there is nothing a power cut
 /// could lose.
 fn write_body(dir: &Path, bytes: &[u8]) -> Result<TempPath> {

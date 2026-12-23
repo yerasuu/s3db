@@ -37,7 +37,7 @@ const MEMORY_KIB: u32 = 64 * 1024;
 const ITERATIONS: u32 = 3;
 const LANES: u32 = 1;
 
-/// Identifies the parameter set [`derive`] used, for a caller to record next
+/// Identifies the parameter set `derive` used, for a caller to record next
 /// to the salt. Bump this whenever any of the constants above change, so a
 /// bucket derived under the old parameters can be recognised (and migrated)
 /// instead of just failing to open with a confusing "wrong passphrase".
@@ -76,7 +76,7 @@ pub(crate) fn derive(passphrase: &str, salt: &[u8; SALT_LEN]) -> Result<Zeroizin
 /// Exists for exactly one caller, `s3db::bootstrap`'s migration of a bucket
 /// whose data key was derived straight from the passphrase, and which
 /// therefore has to reproduce that key byte-for-byte to wrap it. Nothing
-/// derives new keys this way: [`derive`] is what every live path uses.
+/// derives new keys this way: [`derive()`] is what every live path uses.
 pub(crate) fn derive_legacy_v0(passphrase: &str, salt: &[u8; SALT_LEN]) -> Result<Zeroizing<[u8; KEY_LEN]>> {
     let mut key_bytes = Zeroizing::new([0u8; KEY_LEN]);
     Argon2::default()
@@ -88,7 +88,7 @@ pub(crate) fn derive_legacy_v0(passphrase: &str, salt: &[u8; SALT_LEN]) -> Resul
 /// A fresh random 32-byte key, for a caller that wants a key nobody derived
 /// from a passphrase — the data key in a wrap-a-data-key-under-the-
 /// passphrase-key scheme (see `s3db::bootstrap`). Wiped on drop, same as
-/// [`derive`]'s output.
+/// [`derive()`]'s output.
 pub(crate) fn random_key() -> Result<Zeroizing<[u8; KEY_LEN]>> {
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     getrandom::fill(key.as_mut()).context("couldn't generate a key (system RNG)")?;

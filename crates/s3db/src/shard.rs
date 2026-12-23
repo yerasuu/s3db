@@ -1,5 +1,5 @@
-//! The one hashing primitive [`crate::index::ShardedIndex`] and
-//! [`crate::collection::CollectionKeyStrategy::HashPrefix`] both build their
+//! The one hashing primitive [`crate::sharded_index::ShardedIndex`] and
+//! [`crate::collection::KeyEntropy::HashPrefix`] both build their
 //! key-spreading on. Deliberately not `std`'s default hasher: that's
 //! randomized per-process on purpose (DoS resistance for `HashMap`), which
 //! is exactly wrong here -- two processes (or the same process across a

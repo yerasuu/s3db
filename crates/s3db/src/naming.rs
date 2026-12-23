@@ -13,7 +13,7 @@
 //! filters `.history/`/`.deleted/`/`.created/` out of its listing precisely
 //! because those namespaces are supposed to be unreachable by name.
 //!
-//! [`crate::lsm::secondary_index`] has enforced the equivalent invariant on
+//! [`crate::lsm::SecondaryLsmIndex`] has enforced the equivalent invariant on
 //! its own composite keys (`ensure_no_separator`) from the start; this is
 //! that same discipline applied to the object-key layer, which had been
 //! documenting the requirement without checking it.

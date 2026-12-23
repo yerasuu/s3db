@@ -368,7 +368,7 @@ pub(crate) async fn open_stream_verified(
 
 /// Reverses [`seal_stream`]. Fails the same ways [`crate::Cipher::open`]
 /// does (wrong key, tampered content), plus explicitly on:
-/// - a missing/wrong [`STREAM_MAGIC`] (not a stream blob at all, or a plain
+/// - a missing/wrong [`STREAM_MAGIC_PREFIX`] (not a stream blob at all, or a plain
 ///   [`crate::Cipher::seal`]-format one);
 /// - a truncated stream (fewer than the header's declared chunk count, or
 ///   a chunk frame cut off mid-way) — reaching EOF early always surfaces
