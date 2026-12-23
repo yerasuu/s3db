@@ -10,6 +10,7 @@
 //! only shipped recorder was [`NoopMetrics`], so metering a backend produced
 //! numbers nobody could read.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Where [`crate::resilience::MeteredBackend`] reports what it observes.
@@ -47,6 +48,24 @@ impl MetricsRecorder for NoopMetrics {
 /// however many decorator layers/backends reference it.
 pub type SharedMetrics = Arc<dyn MetricsRecorder>;
 
+/// Writes `samples` grouped by metric: `# TYPE` takes the bare metric name,
+/// and the format wants every series of a metric together under it, which
+/// sorting whole names doesn't give (`a`, `a_b`, `a{..}`).
+fn render_family(out: &mut String, kind: &str, samples: impl Iterator<Item = (String, String)>) {
+    use std::fmt::Write;
+    let mut metrics: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (name, value) in samples {
+        let metric = name.split('{').next().unwrap_or_default().to_string();
+        metrics.entry(metric).or_default().push((name, value));
+    }
+    for (metric, series) in metrics {
+        let _ = writeln!(out, "# TYPE {metric} {kind}");
+        for (name, value) in series {
+            let _ = writeln!(out, "{name} {value}");
+        }
+    }
+}
+
 /// Accumulates every counter and gauge in memory and renders them in the
 /// Prometheus text exposition format.
 ///
@@ -78,8 +97,8 @@ pub type SharedMetrics = Arc<dyn MetricsRecorder>;
 /// bound.
 #[derive(Debug, Default)]
 pub struct InMemoryMetrics {
-    counters: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
-    gauges: std::sync::Mutex<std::collections::BTreeMap<String, f64>>,
+    counters: std::sync::Mutex<BTreeMap<String, u64>>,
+    gauges: std::sync::Mutex<BTreeMap<String, f64>>,
 }
 
 impl InMemoryMetrics {
@@ -116,33 +135,38 @@ impl InMemoryMetrics {
     }
 
     /// The Prometheus text exposition format: one `# TYPE` line per metric
-    /// followed by its sample, sorted by name so a diff between two scrapes
-    /// is readable.
+    /// followed by all its samples, sorted by metric and then by labels so a
+    /// diff between two scrapes is readable.
     ///
     /// No `# HELP` lines: this type never learns what a metric means, since
     /// [`MetricsRecorder`] passes a name and a value and nothing else, and
     /// inventing help text here would be documentation that lies. `# TYPE` it
     /// can state truthfully, because which method was called *is* the type.
     pub fn render_prometheus(&self) -> String {
-        use std::fmt::Write;
         let mut out = String::new();
-        for (name, value) in self.counters() {
-            let _ = writeln!(out, "# TYPE {name} counter");
-            let _ = writeln!(out, "{name} {value}");
-        }
-        for (name, value) in self.gauges() {
-            let _ = writeln!(out, "# TYPE {name} gauge");
-            // Prometheus wants `Inf`/`-Inf`/`NaN` spelled exactly that way,
-            // which is not what Rust's float formatting produces.
-            let rendered = if value.is_nan() {
-                "NaN".to_string()
-            } else if value.is_infinite() {
-                if value.is_sign_negative() { "-Inf" } else { "+Inf" }.to_string()
-            } else {
-                value.to_string()
-            };
-            let _ = writeln!(out, "{name} {rendered}");
-        }
+        let counters = self.counters().into_iter();
+        render_family(
+            &mut out,
+            "counter",
+            counters.map(|(name, value)| (name, value.to_string())),
+        );
+        let gauges = self.gauges().into_iter();
+        render_family(
+            &mut out,
+            "gauge",
+            gauges.map(|(name, value)| {
+                // Prometheus wants `Inf`/`-Inf`/`NaN` spelled exactly that way,
+                // which is not what Rust's float formatting produces.
+                let rendered = if value.is_nan() {
+                    "NaN".to_string()
+                } else if value.is_infinite() {
+                    if value.is_sign_negative() { "-Inf" } else { "+Inf" }.to_string()
+                } else {
+                    value.to_string()
+                };
+                (name, rendered)
+            }),
+        );
         out
     }
 
