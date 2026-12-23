@@ -426,7 +426,7 @@ impl Collection {
     /// `at_ms` is taken before the entry is written, so no version of it is
     /// older than that. Best-effort, since the entry is stored by now: without
     /// this record `ReadSnapshot::get` takes the entry for the one before it.
-    async fn record_created_at(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, at_ms: u64) {
+    pub(crate) async fn record_created_at(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, at_ms: u64) {
         let recorded = async {
             let key = self.created_at_key(name)?;
             for attempt in 0..MAX_UPDATE_ATTEMPTS {

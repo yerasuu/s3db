@@ -463,6 +463,9 @@ Changes since v0.6.3.
 - `restore_collection` removes the tombstone of an entry deleted after the backup
   when it brings that entry back; it used to stay beside the live entry. The
   deleted value is still among its archived versions.
+- `restore_collection` records when it brought a deleted entry back, as
+  `Collection::restore` does, so `ReadSnapshot::get` no longer returns it for a
+  moment when it was deleted.
 - Restoring a backup brings back the archived versions, so an entry deleted before
   the backup can be restored in a bucket that never had it. They are added to the
   history already there: one whose etag names another value becomes version

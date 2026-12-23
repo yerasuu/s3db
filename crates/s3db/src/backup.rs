@@ -391,7 +391,15 @@ async fn restore_one_entity(ctx: &RestoreCtx<'_>, name: &str) -> Result<()> {
     let plain = read_object(ctx, &ctx.backup_view.key(name)?).await?;
     let dest_key = ctx.collection.key(name)?;
     let resealed = ctx.dest_cipher.seal(&dest_key, &plain, CompressionStrategy::None)?;
-    let (_, current_etag) = ctx.dest_backend.get(&dest_key).await?;
+    let (_, current_etag) = ctx.dest_backend.get_uncached(&dest_key).await?;
+    if current_etag.is_none() {
+        // As in `Collection::restore`: a snapshot opened while the entry was gone
+        // must not see it. Before the entry is written, because a restore cut off
+        // in between finds it there next time and can't tell that it came back.
+        ctx.collection
+            .record_created_at(ctx.dest_backend, ctx.dest_cipher, name, now_ms())
+            .await;
+    }
     // Read before the entry is written: only by this etag is it known not to be
     // the tombstone of a delete made after that.
     let tombstone_key = ctx.collection.tombstone_key(name)?;

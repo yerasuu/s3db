@@ -1,4 +1,5 @@
 use crate::faulty::{Fault, Faulty, Op};
+use s3db::backup::{backup_collection, restore_collection};
 use s3db::gc::{GcConfig, sweep};
 use s3db::{Backend, Cas, Cipher, Collection, ReadSnapshot, get_json, put_json};
 use serde::{Deserialize, Serialize};
@@ -328,5 +329,37 @@ async fn a_value_archived_under_a_reused_etag_is_not_in_the_snapshot() {
         if failure.is_none() {
             assert_eq!(seen(&before, &backend, &cipher).await, None, "created since");
         }
+    }
+}
+
+/// Also when the restore is cut off right after the entry came back, and the run
+/// that finishes it finds the entry there.
+#[tokio::test]
+async fn a_snapshot_of_a_deleted_entry_does_not_show_what_a_backup_brought_back() {
+    for interrupted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        let bucket = backend.as_ref();
+        let users = USERS;
+        let run = || restore_collection(bucket, &cipher, bucket, &cipher, &users, "daily");
+        put(&backend, &cipher, 1).await;
+        let created_at = USERS.created_at(bucket, &cipher, "a").await.unwrap();
+        backup_collection(bucket, &cipher, bucket, &cipher, &USERS, "daily", true)
+            .await
+            .unwrap();
+        delete(&backend, &cipher).await;
+        let between = open(&backend, &cipher).await;
+
+        if interrupted {
+            backend.next(Op::Put, ENTRY, Fault::LandThenFail);
+            assert!(run().await.is_err());
+        }
+        run().await.unwrap();
+        tick().await;
+        let restored = open(&backend, &cipher).await;
+
+        assert_eq!(seen(&between, &backend, &cipher).await, None, "{interrupted}");
+        assert_eq!(seen(&restored, &backend, &cipher).await, Some(1), "{interrupted}");
+        assert_eq!(USERS.created_at(bucket, &cipher, "a").await.unwrap(), created_at);
     }
 }
