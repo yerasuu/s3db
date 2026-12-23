@@ -471,8 +471,13 @@ impl SpooledBackend {
         let Some(db) = open_if_unlocked(path.to_path_buf()).await? else {
             return Ok(());
         };
-        if self.replay(Arc::clone(&db), report).await? == 0 {
-            drop(db);
+        let replayed = self.replay(Arc::clone(&db), report).await;
+        // `redb` can panic while closing a damaged file, so the last handle is
+        // dropped where that turns into an error for this file alone.
+        tokio::task::spawn_blocking(move || drop(db))
+            .await
+            .context("closing the spool file panicked, it is damaged")?;
+        if replayed? == 0 {
             tokio::fs::remove_file(path)
                 .await
                 .with_context(|| format!("removing drained spool {}", path.display()))?;

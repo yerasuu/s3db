@@ -420,3 +420,39 @@ async fn an_undecodable_entry_does_not_stop_the_rest_of_its_file() {
     assert_eq!(store.get("a").await.unwrap().0, b"value");
     assert_eq!(spool_files(&root), [file], "a file with an undelivered entry is kept");
 }
+
+/// A flipped bit can pass `redb`'s opening and only blow up when the database
+/// is closed; that is one bad file in the report, not a panic in the caller.
+#[tokio::test]
+async fn a_damaged_spool_file_is_counted_instead_of_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local(&dir.path().join("data"));
+    let model = dir.path().join("model");
+    {
+        let flaky = Flaky::new(Arc::clone(&store), FirstPut::Fail);
+        flaky.down.store(true, Ordering::SeqCst);
+        let dead = SpooledBackend::new(flaky as Arc<dyn Backend>, &model);
+        for n in 0..5u8 {
+            assert!(dead.put_cas(&format!("k{n}"), vec![n; 150], None).await.is_err());
+        }
+    }
+    let healthy = std::fs::read(spool_files(&model).remove(0)).unwrap();
+
+    // Where `redb` 5 keeps the page allocator's state in a file this small.
+    let mut failed = 0;
+    for bit in 0..32 * 8 {
+        let mut damaged = healthy.clone();
+        damaged[32912 + bit / 8] ^= 1 << (bit % 8);
+        let root = dir.path().join(format!("run{bit}"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("damaged.redb"), damaged).unwrap();
+        age_all(&root);
+
+        let report = SpooledBackend::new(Arc::clone(&store), &root)
+            .recover_pending()
+            .await
+            .unwrap();
+        failed += usize::from(report.still_pending > 0);
+    }
+    assert!(failed > 0, "none of the flips damaged anything");
+}

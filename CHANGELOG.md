@@ -53,6 +53,8 @@ Changes since v0.6.3.
 
 - `migrate::baseline` refuses while a migration is unfinished, instead of
   discarding its cursor. `migrate::abandon_migration` gives one up.
+- `SpooledBackend::recover_pending` counts a spool file that `redb` panics on
+  while closing it as still pending, instead of panicking itself.
 - REST (`rest` feature): an entry nested more than 256 arrays or maps deep is
   answered with an error instead of risking a stack overflow that aborts the
   process, and a map key that is itself an array or map is shown as a numbered
