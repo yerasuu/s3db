@@ -111,7 +111,12 @@ pub async fn sweep(
         for name in collection.list_history_names(backend).await? {
             let mut live_etag = None;
             for version in collection.list_versions(backend, &name).await? {
-                let Some(archived_at_ms) = collection.version_timestamp(backend, cipher, &name, &version).await? else {
+                // Every read that a version is pruned by is uncached: another
+                // process may have archived or deleted the entry since.
+                let Some(archived_at_ms) = collection
+                    .version_timestamp_uncached(backend, cipher, &name, &version)
+                    .await?
+                else {
                     continue; // no companion timestamp -- can't safely judge its age, leave it
                 };
                 if now.saturating_sub(archived_at_ms) <= max_age_ms {
@@ -133,7 +138,7 @@ pub async fn sweep(
                 // deleted it has already stored the tombstone.
                 let live_etag = match &live_etag {
                     Some(etag) => etag,
-                    None => live_etag.insert(backend.get(&collection.key(&name)?).await?.1),
+                    None => live_etag.insert(backend.get_uncached(&collection.key(&name)?).await?.1),
                 };
                 if live_etag.as_ref() == Some(&version) {
                     continue;

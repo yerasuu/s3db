@@ -2,20 +2,25 @@
 //! `build_resilient_backend` composes with a request cache on top.
 
 use crate::faulty::{Fault, Faulty, Op};
+use s3db::backup::{backup_blobs, restore_blobs};
+use s3db::gc::sweep;
+use s3db::migrate::migrate_entries;
 use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry};
 use s3db::{
-    Backend, Cas, Cipher, Collection, ExpiryConfig, NoopMetrics, PurgeState, RequestCache, ResilienceConfig, Tombstone,
-    UpdateOp, build_resilient_backend, get_json, put_json, run_update,
+    Backend, Blob, Cas, Cipher, Collection, ExpiryConfig, GcConfig, NoopMetrics, PurgeState, RequestCache,
+    ResilienceConfig, Rewrite, Tombstone, UpdateOp, build_resilient_backend, get_json, list_all_keys, put_json,
+    run_update,
 };
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 const SESSIONS: Collection = Collection::new("sessions");
 
 struct Setup {
     /// The driver under `ours`.
     faulty: Arc<Faulty>,
-    ours: RequestCache,
+    ours: Arc<RequestCache>,
     theirs: Arc<Faulty>,
     cipher: Arc<Cipher>,
 }
@@ -28,7 +33,7 @@ fn setup(root: &Path) -> Setup {
     };
     let stack = build_resilient_backend(faulty.clone(), config, Arc::new(NoopMetrics)).backend;
     Setup {
-        ours: RequestCache::new(stack),
+        ours: Arc::new(RequestCache::new(stack)),
         theirs: faulty.sibling(),
         faulty,
         cipher,
@@ -73,13 +78,13 @@ async fn an_update_with_an_outdated_etag_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(dir.path());
     put_json(s.theirs.as_ref(), "a", &1u32, None, &s.cipher).await.unwrap();
-    let (_, outdated) = get_json::<u32>(&s.ours, "a", &s.cipher).await.unwrap();
+    let (_, outdated) = get_json::<u32>(s.ours.as_ref(), "a", &s.cipher).await.unwrap();
     put_json(s.theirs.as_ref(), "a", &2u32, outdated.as_deref(), &s.cipher)
         .await
         .unwrap();
 
     let op = UpdateOp::update("a".into(), &3u32, &outdated.unwrap()).unwrap();
-    assert!(!run_update(&s.ours, &s.cipher, vec![op]).await.unwrap().applied);
+    assert!(!run_update(s.ours.as_ref(), &s.cipher, vec![op]).await.unwrap().applied);
     assert_eq!(
         get_json::<u32>(s.theirs.as_ref(), "a", &s.cipher).await.unwrap().0,
         2,
@@ -97,16 +102,18 @@ async fn an_entry_another_process_made_expire_sooner_expires() {
         .put(s.theirs.as_ref(), &s.cipher, "a", &1u32, None)
         .await
         .unwrap();
-    set_expiry(&s.ours, &s.cipher, &SESSIONS, "a", 9_000).await.unwrap();
+    set_expiry(s.ours.as_ref(), &s.cipher, &SESSIONS, "a", 9_000)
+        .await
+        .unwrap();
     assert_eq!(
-        expiry_of(&s.ours, &s.cipher, &SESSIONS, "a").await.unwrap(),
+        expiry_of(s.ours.as_ref(), &s.cipher, &SESSIONS, "a").await.unwrap(),
         Some(9_000)
     );
     set_expiry(s.theirs.as_ref(), &s.cipher, &SESSIONS, "a", 1_000)
         .await
         .unwrap();
 
-    let report = expire_due(&s.ours, &s.cipher, &SESSIONS, 2_000, &ExpiryConfig::default()).await;
+    let report = expire_due(s.ours.as_ref(), &s.cipher, &SESSIONS, 2_000, &ExpiryConfig::default()).await;
     assert_eq!(report.unwrap().expired, 1);
 }
 
@@ -114,19 +121,22 @@ async fn an_entry_another_process_made_expire_sooner_expires() {
 async fn an_expiry_set_by_another_process_is_cleared() {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(dir.path());
-    assert_eq!(expiry_of(&s.ours, &s.cipher, &SESSIONS, "a").await.unwrap(), None);
+    assert_eq!(
+        expiry_of(s.ours.as_ref(), &s.cipher, &SESSIONS, "a").await.unwrap(),
+        None
+    );
     set_expiry(s.theirs.as_ref(), &s.cipher, &SESSIONS, "a", 1_000)
         .await
         .unwrap();
 
-    clear_expiry(&s.ours, &s.cipher, &SESSIONS, "a").await.unwrap();
+    clear_expiry(s.ours.as_ref(), &s.cipher, &SESSIONS, "a").await.unwrap();
     let left = expiry_of(s.theirs.as_ref(), &s.cipher, &SESSIONS, "a").await.unwrap();
     assert_eq!(left, None);
 }
 
 /// `a`, created by the other process after this one cached that it isn't there.
 async fn created_unseen(s: &Setup) {
-    let ours = async || SESSIONS.get::<u32>(&s.ours, &s.cipher, "a").await.unwrap().0;
+    let ours = async || SESSIONS.get::<u32>(s.ours.as_ref(), &s.cipher, "a").await.unwrap().0;
     assert_eq!(ours().await, None);
     SESSIONS
         .put(s.theirs.as_ref(), &s.cipher, "a", &1u32, None)
@@ -147,14 +157,14 @@ async fn an_entry_another_process_created_is_deleted() {
         created_unseen(&s).await;
 
         if keeps_a_copy {
-            SESSIONS.delete(&s.ours, &s.cipher, "a").await.unwrap();
+            SESSIONS.delete(s.ours.as_ref(), &s.cipher, "a").await.unwrap();
         } else {
-            let deleted = SESSIONS.delete_without_archive(&s.ours, &s.cipher, "a").await;
+            let deleted = SESSIONS.delete_without_archive(s.ours.as_ref(), &s.cipher, "a").await;
             deleted.unwrap();
         }
         assert_eq!(stored(&s).await, None, "keeps a copy: {keeps_a_copy}");
 
-        let restored = SESSIONS.restore::<u32>(&s.ours, &s.cipher, "a").await;
+        let restored = SESSIONS.restore::<u32>(s.ours.as_ref(), &s.cipher, "a").await;
         assert_eq!(restored.is_ok(), keeps_a_copy);
     }
 }
@@ -175,7 +185,12 @@ async fn a_pending_delete_is_not_settled_by_a_cached_absence() {
         .await
         .unwrap();
 
-    assert!(!SESSIONS.retry_pending_purge(&s.ours, &s.cipher, "a").await.unwrap());
+    assert!(
+        !SESSIONS
+            .retry_pending_purge(s.ours.as_ref(), &s.cipher, "a")
+            .await
+            .unwrap()
+    );
     assert_eq!(stored(&s).await, Some(1));
 }
 
@@ -195,13 +210,13 @@ async fn an_overwrite_archives_the_value_another_process_wrote() {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(dir.path());
     overwrite(&s, 1).await;
-    SESSIONS.get::<u32>(&s.ours, &s.cipher, "a").await.unwrap();
+    SESSIONS.get::<u32>(s.ours.as_ref(), &s.cipher, "a").await.unwrap();
     let etag = overwrite(&s, 2).await;
-    let cached = SESSIONS.get::<u32>(&s.ours, &s.cipher, "a").await.unwrap().0;
+    let cached = SESSIONS.get::<u32>(s.ours.as_ref(), &s.cipher, "a").await.unwrap().0;
     assert_eq!(cached, Some(1), "the caches are in play");
 
     let cas = SESSIONS
-        .put_versioned(&s.ours, &s.cipher, "a", &3u32, Some(&etag))
+        .put_versioned(s.ours.as_ref(), &s.cipher, "a", &3u32, Some(&etag))
         .await
         .unwrap();
     assert_eq!(cas, Cas::Ok);
@@ -210,4 +225,219 @@ async fn an_overwrite_archives_the_value_another_process_wrote() {
         .get_version::<u32>(s.theirs.as_ref(), &s.cipher, "a", &etag)
         .await;
     assert_eq!(replaced.unwrap(), Some(2));
+}
+
+const DOCS: Blob = Blob::new("docs");
+
+async fn put_blob(backend: &dyn Backend, cipher: &Cipher, body: &[u8]) {
+    let (_, etag) = DOCS.head(backend, cipher, "a").await.unwrap();
+    let cas = DOCS.put(backend, cipher, "a", body, etag.as_deref()).await.unwrap();
+    assert_eq!(cas, Cas::Ok);
+}
+
+async fn blob(s: &Setup) -> Option<Vec<u8>> {
+    let theirs: Arc<dyn Backend> = s.theirs.clone();
+    DOCS.get(&theirs, &s.cipher, "a").await.unwrap().0
+}
+
+#[tokio::test]
+async fn a_blob_another_process_created_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    assert!(DOCS.head(s.ours.as_ref(), &s.cipher, "a").await.unwrap().0.is_none());
+    put_blob(s.theirs.as_ref(), &s.cipher, b"v1").await;
+
+    DOCS.delete(s.ours.as_ref(), &s.cipher, "a").await.unwrap();
+    assert_eq!(list_all_keys(s.theirs.as_ref(), "docs/").await.unwrap(), [""; 0]);
+}
+
+/// Whether the manifest is cached as absent or as an older one, the parts of the
+/// blob now stored look like nobody's.
+#[tokio::test]
+async fn the_orphan_sweep_keeps_the_parts_another_process_published() {
+    for replaces_one in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = setup(dir.path());
+        if replaces_one {
+            put_blob(s.theirs.as_ref(), &s.cipher, b"v1").await;
+        }
+        DOCS.head(s.ours.as_ref(), &s.cipher, "a").await.unwrap();
+        put_blob(s.theirs.as_ref(), &s.cipher, b"v2").await;
+
+        DOCS.sweep_orphan_parts(s.ours.as_ref(), &s.cipher, "a", 0)
+            .await
+            .unwrap();
+        assert_eq!(blob(&s).await.as_deref(), Some(&b"v2"[..]), "{replaces_one}");
+    }
+}
+
+#[tokio::test]
+async fn an_overwritten_blob_leaves_no_parts_of_the_one_another_process_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    put_blob(s.theirs.as_ref(), &s.cipher, b"v1").await;
+    DOCS.head(s.ours.as_ref(), &s.cipher, "a").await.unwrap();
+    put_blob(s.theirs.as_ref(), &s.cipher, b"v2").await;
+    let (_, etag) = DOCS.head(s.theirs.as_ref(), &s.cipher, "a").await.unwrap();
+
+    let cas = DOCS.put(s.ours.as_ref(), &s.cipher, "a", b"v3", etag.as_deref()).await;
+    assert_eq!(cas.unwrap(), Cas::Ok);
+    assert_eq!(blob(&s).await.as_deref(), Some(&b"v3"[..]));
+    let parts = list_all_keys(s.theirs.as_ref(), "docs/.parts/").await.unwrap();
+    assert_eq!(parts.len(), 1, "{parts:?}");
+}
+
+async fn prune_history(s: &Setup, max_age: Duration) {
+    // An archive has to be older than `max_age`, in whole milliseconds.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let config = GcConfig {
+        history_max_age: Some(max_age),
+        ..GcConfig::default()
+    };
+    sweep(s.ours.as_ref(), &s.cipher, &SESSIONS, &config).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_history_sweep_keeps_what_another_process_deleted_restorable() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    let theirs = s.theirs.as_ref();
+    overwrite(&s, 1).await;
+    // Caches that there is no tombstone.
+    assert!(SESSIONS.restore::<u32>(s.ours.as_ref(), &s.cipher, "a").await.is_err());
+    SESSIONS.delete(theirs, &s.cipher, "a").await.unwrap();
+
+    prune_history(&s, Duration::ZERO).await;
+    SESSIONS.restore::<u32>(theirs, &s.cipher, "a").await.unwrap();
+    assert_eq!(stored(&s).await, Some(1));
+}
+
+/// The live value is archived by an overwrite that failed, and the entry is
+/// deleted, counting on that archive, just before the sweep would remove it.
+#[tokio::test]
+async fn the_history_sweep_keeps_the_archive_of_a_live_value_it_had_not_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    let theirs = s.theirs.clone();
+    overwrite(&s, 1).await;
+    SESSIONS.get::<u32>(s.ours.as_ref(), &s.cipher, "a").await.unwrap();
+    let etag = overwrite(&s, 2).await;
+    theirs.next(Op::Put, "sessions/a.json", Fault::Fail);
+    let failed = SESSIONS
+        .put_versioned(theirs.as_ref(), &s.cipher, "a", &3u32, Some(&etag))
+        .await;
+    assert!(failed.is_err());
+
+    let (other, cipher) = (theirs.clone(), s.cipher.clone());
+    let delete = async move { SESSIONS.delete(other.as_ref(), &cipher, "a").await.unwrap() };
+    let archive = format!("sessions/.history/a/{etag}.json");
+    s.faulty.next(Op::Delete, &archive, Fault::After(Box::pin(delete)));
+    prune_history(&s, Duration::ZERO).await;
+
+    assert!(s.faulty.has_faults(), "the archive was left alone");
+}
+
+/// A version archived by an attempt that failed gets a later time once it is
+/// really replaced.
+#[tokio::test]
+async fn the_history_sweep_goes_by_the_time_another_process_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    let theirs = s.theirs.as_ref();
+    let etag = overwrite(&s, 1).await;
+    let cas = SESSIONS.put_versioned(theirs, &s.cipher, "a", &2u32, Some(&etag)).await;
+    assert_eq!(cas.unwrap(), Cas::Ok);
+    let time_key = format!("sessions/.history/a/{etag}.meta.json");
+    let (recorded, time_etag) = get_json::<serde_json::Value>(theirs, &time_key, &s.cipher)
+        .await
+        .unwrap();
+    let old = serde_json::json!({ "archived_at_ms": 1 });
+    put_json(theirs, &time_key, &old, time_etag.as_deref(), &s.cipher)
+        .await
+        .unwrap();
+    let cached = SESSIONS.version_timestamp(s.ours.as_ref(), &s.cipher, "a", &etag).await;
+    assert_eq!(cached.unwrap(), Some(1));
+    let time_etag = theirs.get(&time_key).await.unwrap().1;
+    put_json(theirs, &time_key, &recorded, time_etag.as_deref(), &s.cipher)
+        .await
+        .unwrap();
+
+    prune_history(&s, Duration::from_secs(3600)).await;
+    let kept = SESSIONS.get_version::<u32>(theirs, &s.cipher, "a", &etag).await;
+    assert_eq!(kept.unwrap(), Some(1));
+}
+
+#[tokio::test]
+async fn a_restore_brings_back_what_another_process_deleted_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    let theirs = s.theirs.as_ref();
+    overwrite(&s, 1).await;
+    SESSIONS.delete(theirs, &s.cipher, "a").await.unwrap();
+    SESSIONS.list_tombstones(s.ours.as_ref(), &s.cipher).await.unwrap();
+    overwrite(&s, 2).await;
+    SESSIONS.get::<u32>(s.ours.as_ref(), &s.cipher, "a").await.unwrap();
+    overwrite(&s, 3).await;
+    SESSIONS.delete(theirs, &s.cipher, "a").await.unwrap();
+
+    SESSIONS.restore::<u32>(s.ours.as_ref(), &s.cipher, "a").await.unwrap();
+    assert_eq!(stored(&s).await, Some(3));
+}
+
+#[tokio::test]
+async fn a_pending_delete_another_process_left_is_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    let theirs = s.theirs.clone();
+    overwrite(&s, 1).await;
+    SESSIONS.delete(theirs.as_ref(), &s.cipher, "a").await.unwrap();
+    SESSIONS.list_tombstones(s.ours.as_ref(), &s.cipher).await.unwrap();
+    overwrite(&s, 2).await;
+    theirs.next(Op::DeleteCas, "sessions/a.json", Fault::Fail);
+    assert!(SESSIONS.delete(theirs.as_ref(), &s.cipher, "a").await.is_err());
+
+    assert!(
+        SESSIONS
+            .retry_pending_purge(s.ours.as_ref(), &s.cipher, "a")
+            .await
+            .unwrap()
+    );
+    assert_eq!(stored(&s).await, None);
+}
+
+#[tokio::test]
+async fn a_backup_another_process_finished_is_not_written_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    let ours: Arc<dyn Backend> = s.ours.clone();
+    let theirs: Arc<dyn Backend> = s.theirs.clone();
+    let c = &s.cipher;
+    // Caches that neither backup exists.
+    assert!(restore_blobs(&ours, c, theirs.as_ref(), c, &DOCS, "b1").await.is_err());
+    put_blob(theirs.as_ref(), c, b"v1").await;
+    backup_blobs(&theirs, c, theirs.as_ref(), c, &DOCS, "b1").await.unwrap();
+    put_blob(theirs.as_ref(), c, b"v2").await;
+
+    assert!(backup_blobs(&theirs, c, ours.as_ref(), c, &DOCS, "b1").await.is_err());
+    restore_blobs(&theirs, c, theirs.as_ref(), c, &DOCS, "b1")
+        .await
+        .unwrap();
+    assert_eq!(blob(&s).await.as_deref(), Some(&b"v1"[..]));
+}
+
+/// Skipped, it would keep the old shape for good: the version says the whole
+/// collection has the new one.
+#[tokio::test]
+async fn a_migration_rewrites_an_entry_another_process_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    created_unseen(&s).await;
+    let ours: Arc<dyn Backend> = s.ours.clone();
+
+    let report = migrate_entries(&ours, &s.cipher, &SESSIONS, 1, "add ten", |old: u32| {
+        Ok(Rewrite::Write(old + 10))
+    })
+    .await;
+    assert!(report.unwrap().is_clean());
+    assert_eq!(stored(&s).await, Some(11));
 }

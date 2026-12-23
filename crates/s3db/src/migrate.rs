@@ -845,7 +845,9 @@ where
     });
     let mut attempts = 0;
     loop {
-        let (sealed, etag) = backend.get(&entry_key).await?;
+        // Uncached, or an entry another process has created since it was last
+        // looked for would be passed over, and keep the old shape for good.
+        let (sealed, etag) = backend.get_uncached(&entry_key).await?;
         let Some(etag) = etag else {
             return Ok(EntryOutcome::Vanished);
         };

@@ -835,6 +835,20 @@ impl Collection {
         Ok(times.map(|times| times.archived_at_ms))
     }
 
+    /// [`Self::version_timestamp`] for deciding whether to prune that version: a
+    /// failed attempt to replace it leaves an earlier time than the real one.
+    pub(crate) async fn version_timestamp_uncached(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        etag: &str,
+    ) -> Result<Option<u64>> {
+        let key = self.history_timestamp_key(name, etag)?;
+        let (times, found) = get_json_uncached::<HistoryTimestamp>(backend, &key, cipher).await?;
+        Ok(found.map(|_| times.archived_at_ms))
+    }
+
     /// [`Self::version_timestamp`], with the creation time next to it.
     pub(crate) async fn version_times(
         &self,
@@ -1062,12 +1076,14 @@ impl Collection {
         name: &str,
     ) -> Result<()> {
         let tombstone_key = self.tombstone_key(name)?;
-        let (tombstone, tomb_etag) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await?;
+        // Uncached, or this could bring back an older value than the one another
+        // process deleted last.
+        let (tombstone, tomb_etag) = get_json_uncached::<Tombstone>(backend, &tombstone_key, cipher).await?;
         let etag = tombstone
             .restore_etag
             .context("nothing to restore: no archived version for this name")?;
         let history_key = self.history_key(name, &etag)?;
-        let (sealed, archived) = backend.get(&history_key).await?;
+        let (sealed, archived) = backend.get_uncached(&history_key).await?;
         archived.context("archived version vanished mid-restore")?;
         let deleted = cipher
             .open(&history_key, &sealed)
@@ -1094,7 +1110,7 @@ impl Collection {
     ) -> Result<()> {
         let key = self.key(name)?;
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
-            let (sealed, live_etag) = backend.get(&key).await?;
+            let (sealed, live_etag) = backend.get_uncached(&key).await?;
             // The deleted version itself means that the delete never landed
             // (see [`PurgeState::Pending`]). It is written again even so: a
             // purge of it may still be under way, and only a new etag stops it.
@@ -1173,7 +1189,7 @@ impl Collection {
     /// again is what removes that.
     pub async fn retry_pending_purge(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<bool> {
         let tombstone_key = self.tombstone_key(name)?;
-        let (tombstone, tomb_etag) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await?;
+        let (tombstone, tomb_etag) = get_json_uncached::<Tombstone>(backend, &tombstone_key, cipher).await?;
         if tomb_etag.is_none() {
             return Ok(false); // nothing to retry
         }
@@ -1449,14 +1465,15 @@ impl Collection {
             .collect())
     }
 
-    /// `name`'s tombstone, if it has one.
+    /// `name`'s tombstone, if it has one. Uncached, since a version it doesn't
+    /// name may be pruned.
     pub(crate) async fn tombstone(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
     ) -> Result<Option<Tombstone>> {
-        let (tombstone, etag) = get_json::<Tombstone>(backend, &self.tombstone_key(name)?, cipher).await?;
+        let (tombstone, etag) = get_json_uncached::<Tombstone>(backend, &self.tombstone_key(name)?, cipher).await?;
         Ok(etag.map(|_| tombstone))
     }
 

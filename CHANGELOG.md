@@ -17,6 +17,20 @@
 - `Collection::put_versioned` archives the value it replaces even if another
   process wrote it after this one cached the entry. The write went through
   and that value was lost.
+- With a cache in front of the bucket, these no longer act on what another
+  process has replaced since:
+  - `Blob::sweep_orphan_parts` and `sweep_all_orphan_parts` could delete the
+    parts of a blob in use.
+  - `gc::sweep` could prune the archived version a tombstone needs for
+    `Collection::restore`, or one younger than `history_max_age`.
+  - `backup_collection` and `backup_blobs` could write over a finished backup
+    under the same id before refusing it.
+  - `migrate_entries` could pass over an entry, which then kept the old shape.
+  - `Collection::restore` could bring back an older value than the last one
+    deleted, or refuse to.
+  - `Blob::delete` could report as deleted a blob that stayed in place,
+    `retry_pending_purge` a delete still pending, and `Blob::put` left behind
+    the parts of the blob it replaced.
 - An overwrite or a delete interrupted while it archives a value whose etag
   already names an older one (as `local` buckets from 0.6.3 have) no longer
   leaves the newer value with the older one's creation time. `ReadSnapshot`

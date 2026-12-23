@@ -161,7 +161,8 @@ fn manifest_key(prefix: &str) -> String {
 }
 
 /// The manifest of a finished backup and the prefix its objects are under,
-/// wherever the version that took it put them.
+/// wherever the version that took it put them. Uncached: a backup taken as
+/// missing is written over.
 async fn find_backup(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -172,7 +173,7 @@ async fn find_backup(
     let older = verbatim_prefix(backup_id, collection_prefix)?;
     let older = (older != current).then_some(older);
     for prefix in [current].into_iter().chain(older) {
-        let (manifest, etag) = get_json::<BackupManifest>(backend, &manifest_key(&prefix), cipher).await?;
+        let (manifest, etag) = get_json_uncached::<BackupManifest>(backend, &manifest_key(&prefix), cipher).await?;
         if etag.is_some() {
             return Ok(Some((manifest, prefix)));
         }
@@ -1160,7 +1161,8 @@ pub async fn backup_blobs(
     let started_at_ms = now_ms();
     let view = backup_view_of(blobs, backup_id)?;
     let manifest_key = manifest_key(&view.prefix);
-    if dest_backend.get(&manifest_key).await?.1.is_some() {
+    // Uncached, or one another process has finished since would be written over.
+    if dest_backend.get_uncached(&manifest_key).await?.1.is_some() {
         return Err(already_used(backup_id, &blobs.prefix));
     }
 

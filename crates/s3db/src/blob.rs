@@ -234,7 +234,9 @@ impl Blob {
         }
         let part_bytes = self.effective_part_bytes();
         let generation = Self::new_generation()?;
-        let previous = get_json::<BlobManifest>(backend, &self.manifest_key(name)?, cipher)
+        // Uncached, or the parts of a blob another process stored since would be
+        // left behind once this write replaces it.
+        let previous = get_json_uncached::<BlobManifest>(backend, &self.manifest_key(name)?, cipher)
             .await?
             .0;
 
@@ -411,7 +413,9 @@ impl Blob {
         // again.
         let mut retired = BTreeSet::new();
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
-            let (sealed, etag) = backend.get(&manifest_key).await?;
+            // Uncached, or a blob another process has created since it was last
+            // looked for would be reported as deleted and stay there.
+            let (sealed, etag) = backend.get_uncached(&manifest_key).await?;
             let Some(etag) = etag else {
                 return self.sweep_retired(backend, name, retired).await;
             };
@@ -434,7 +438,7 @@ impl Blob {
                 // retried. Either way that manifest is no longer the blob's.
                 Ok(Cas::Conflict) => retired.extend(generation),
                 // The request may have landed and only its reply been lost.
-                Err(e) => match backend.get(&manifest_key).await {
+                Err(e) => match backend.get_uncached(&manifest_key).await {
                     Ok((_, current)) if current.as_ref() != Some(&etag) => {
                         retired.extend(generation);
                         return self.sweep_retired(backend, name, retired).await;
@@ -532,10 +536,12 @@ impl Blob {
         name: &str,
         min_age_ms: u64,
     ) -> Result<SweepReport> {
-        let live = match self.head(backend, cipher, name).await? {
-            (Some(manifest), _etag) => manifest.generation,
-            (None, _etag) => String::new(),
-        };
+        // Uncached: next to an older manifest, the parts of the blob stored now
+        // look like orphans. Empty if there is no blob, which no generation is.
+        let live = get_json_uncached::<BlobManifest>(backend, &self.manifest_key(name)?, cipher)
+            .await?
+            .0
+            .generation;
         let now = now_ms();
         let orphans = self
             .generations(backend, name)
