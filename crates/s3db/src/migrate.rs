@@ -295,7 +295,9 @@ pub async fn require_max_known_version(
 /// Declares a collection to already be at `version` without rewriting
 /// anything — for adopting this mechanism on data that predates it. Refuses
 /// to lower a recorded version, since that would re-run migrations over
-/// already-migrated entries.
+/// already-migrated entries, and refuses while a migration is unfinished, since
+/// forgetting its cursor would transform the entries it already rewrote again:
+/// finish it, or give it up with [`abandon_migration`].
 ///
 /// # Errors
 ///
@@ -316,6 +318,14 @@ pub async fn baseline(
             state.version
         );
     }
+    if let Some(unfinished) = &state.in_progress {
+        bail!(
+            "baseline: {key} has an unfinished migration for version {} ({}), finish it with migrate_entries or give \
+             it up with abandon_migration",
+            unfinished.version,
+            unfinished.name
+        );
+    }
     state.version = version;
     state.applied.push(AppliedMigration {
         version,
@@ -323,11 +333,40 @@ pub async fn baseline(
         applied_at_ms: now_ms(),
         entries_rewritten: 0,
     });
-    state.in_progress = None;
     if put_json(backend, &key, &state, etag.as_deref(), cipher).await? == Cas::Conflict {
         bail!("baseline: {key} changed underneath this call, nothing was recorded -- read it again before retrying");
     }
     Ok(state)
+}
+
+/// Gives up the unfinished migration for `version`: forgets its cursor and
+/// returns it. No entry is touched and the recorded version doesn't move.
+///
+/// The entries up to the cursor stay in the new shape and the rest in the old
+/// one, and nothing stored says so afterwards. A later run for this version
+/// starts from the first entry, so bring the collection to one shape first (by
+/// restoring a backup, say) unless its transform recognises a migrated value and
+/// answers [`Rewrite::Keep`]. A run still active fails at its next save.
+///
+/// # Errors
+///
+/// No migration for `version` is unfinished, or the bookkeeping changed while
+/// this ran; nothing was changed either way.
+pub async fn abandon_migration(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    version: u32,
+) -> Result<InProgress> {
+    let key = state_key(collection);
+    let (mut state, etag) = get_json::<SchemaState>(backend, &key, cipher).await?;
+    let Some(abandoned) = state.in_progress.take_if(|progress| progress.version == version) else {
+        bail!("abandon_migration: {key} has no unfinished migration for version {version}");
+    };
+    if put_json(backend, &key, &state, etag.as_deref(), cipher).await? == Cas::Conflict {
+        bail!("abandon_migration: {key} changed underneath this call, nothing was abandoned");
+    }
+    Ok(abandoned)
 }
 
 /// Rewrites every entry of `collection` from `Old` to `New`, once.
@@ -398,7 +437,7 @@ where
     let resumed = state.in_progress.take_if(|progress| progress.version == version);
     if let Some(other) = &state.in_progress {
         bail!(
-            "migrate_entries: {key} has an unfinished migration for version {} ({}), finish or clear it first",
+            "migrate_entries: {key} has an unfinished migration for version {} ({}), finish it or give it up with abandon_migration",
             other.version,
             other.name
         );

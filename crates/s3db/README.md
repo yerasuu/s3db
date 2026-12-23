@@ -148,7 +148,7 @@ Object keys sort as bytes — `ordinal::encode_u64`/`encode_i64` give fixed-widt
 
 ## Maintenance (all opt-in)
 
-- `migrate` — versioned schema rewrites per collection, resumable from a stored cursor. Stop writers while one runs. Archived versions keep the old shape unless `migrate_history` rewrites them too, which destroys the originals.
+- `migrate` — versioned schema rewrites per collection, resumable from a stored cursor. Stop writers while one runs. `baseline` refuses while a migration is unfinished; `abandon_migration` gives one up, leaving the collection half rewritten. Archived versions keep the old shape unless `migrate_history` rewrites them too, which destroys the originals.
 - `gc::sweep` / `MaintenanceScanner` — tombstone purge, history pruning, expiry, run together across every registered collection.
 - `ttl` — deadline-in-the-key expiry, identical on every driver.
 - `backup::backup_collection`/`restore_collection` — logical backup/restore, fuzzy-snapshot consistency. `backup_blobs`/`restore_blobs` do the same for a `Blob`. Archived versions, indexes, LSM tables and the encryption config are not included: keep `.conf/encryption.json` safe separately.

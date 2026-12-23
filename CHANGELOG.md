@@ -51,6 +51,8 @@ Changes since v0.6.3.
 
 ### Breaking changes
 
+- `migrate::baseline` refuses while a migration is unfinished, instead of
+  discarding its cursor. `migrate::abandon_migration` gives one up.
 - `TxnOp` and `UpdateOp` have a private field: build them with
   `TxnOp::create`, `UpdateOp::create` or `UpdateOp::update`, which also take a
   `serde_json::Value`.

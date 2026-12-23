@@ -3,7 +3,7 @@
 //! shape. Same for the opt-in pass over archived versions.
 
 use anyhow::{Result, bail};
-use s3db::migrate::{baseline, migrate_entries, migrate_history, schema_state};
+use s3db::migrate::{abandon_migration, baseline, migrate_entries, migrate_history, schema_state};
 use s3db::{
     Backend, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy, DeleteOutcome, LocalBackend, LocalEngine,
     LocalParams, MigrationReport, Rewrite, SchemaState, get_json, list_all_keys, put_json,
@@ -852,4 +852,33 @@ async fn an_unfinished_history_pass_survives_the_next_migration() {
     let state = schema_state(backend.as_ref(), &cipher, &PEOPLE).await.unwrap();
     assert_eq!((state.version, state.history_applied[0].version), (2, 1));
     assert_eq!(state.history_applied[0].entries_rewritten, 4);
+}
+
+/// Forgetting the cursor would make the next run transform `a` and `b` again,
+/// so only asking for that by name does it.
+#[tokio::test]
+async fn an_unfinished_migration_is_only_dropped_by_abandoning_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (faulty, backend, cipher) = people(dir.path()).await;
+    faulty.on_put("people/c.json", 1, Fault::Fail);
+    rename(&backend, &cipher).await.unwrap_err();
+    let before = schema_state(backend.as_ref(), &cipher, &PEOPLE).await.unwrap();
+
+    let err = baseline(backend.as_ref(), &cipher, &PEOPLE, 3, "adopted")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("abandon_migration"), "{err:#}");
+    assert_eq!(schema_state(backend.as_ref(), &cipher, &PEOPLE).await.unwrap(), before);
+
+    abandon_migration(backend.as_ref(), &cipher, &PEOPLE, 2)
+        .await
+        .unwrap_err();
+    let abandoned = abandon_migration(backend.as_ref(), &cipher, &PEOPLE, 1).await.unwrap();
+    assert_eq!(Some(abandoned), before.in_progress);
+    let state = schema_state(backend.as_ref(), &cipher, &PEOPLE).await.unwrap();
+    assert_eq!((state.version, state.in_progress), (0, None));
+
+    baseline(backend.as_ref(), &cipher, &PEOPLE, 3, "adopted")
+        .await
+        .unwrap();
 }
