@@ -58,9 +58,10 @@
 //! [`build_resilient_backend`] returns -- its own invalidation needs to see
 //! the result of a write after retry/throttle have already run, not before.
 
-use crate::backend::{Backend, Cas, DeleteOutcome};
+use crate::backend::{Backend, Cas, DeleteOutcome, watch_delete};
 use crate::cache::{CacheConfig, CachedBackend};
 use crate::metrics::SharedMetrics;
+use anyhow::Context as _;
 use anyhow::Result;
 #[cfg(feature = "streaming")]
 use std::path::Path;
@@ -215,7 +216,8 @@ impl AsyncWrite for WatchedWriter<'_> {
 }
 
 /// Records a counter per call (`s3db_backend_<op>_total`) and per outcome
-/// (`s3db_backend_<op>_errors_total` on `Err`) -- the outermost layer, so
+/// (`s3db_backend_<op>_errors_total` on `Err`, or on a delete left
+/// unconfirmed) -- the outermost layer, so
 /// what it counts already reflects every retry/throttle decision below it,
 /// not raw per-attempt noise.
 pub struct MeteredBackend {
@@ -235,8 +237,16 @@ impl MeteredBackend {
     }
 
     fn record<T>(&self, op: &str, result: &Result<T>) {
+        self.count(op, result.is_err());
+    }
+
+    fn record_delete(&self, op: &str, result: &Result<DeleteOutcome>) {
+        self.count(op, !result.as_ref().is_ok_and(DeleteOutcome::all_confirmed));
+    }
+
+    fn count(&self, op: &str, failed: bool) {
         self.metrics.counter(&format!("s3db_backend_{op}_total"), 1);
-        if result.is_err() {
+        if failed {
             self.metrics.counter(&format!("s3db_backend_{op}_errors_total"), 1);
         }
     }
@@ -284,13 +294,13 @@ impl Backend for MeteredBackend {
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         let result = self.inner.delete(key).await;
-        self.record("delete", &result);
+        self.record_delete("delete", &result);
         result
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         let result = self.inner.delete_many(keys).await;
-        self.record("delete_many", &result);
+        self.record_delete("delete_many", &result);
         result
     }
 
@@ -418,6 +428,30 @@ impl RetryBackend {
                     attempt += 1;
                 }
             }
+        }
+    }
+
+    /// [`Self::run`] for a delete, which reports most failures in its
+    /// outcome rather than as an `Err`. Those are retried only when the driver
+    /// says another attempt may work; the whole batch is sent again, deleting
+    /// being idempotent.
+    async fn run_delete<F, Fut>(&self, f: F) -> Result<DeleteOutcome>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<DeleteOutcome>>,
+    {
+        let mut attempt = 0;
+        loop {
+            let (result, transient) = watch_delete(f()).await;
+            let retry = match &result {
+                Ok(outcome) => transient && !outcome.all_confirmed(),
+                Err(err) => !crate::backend::is_permanent(err),
+            };
+            if !retry || attempt >= self.max_retries {
+                return result;
+            }
+            tokio::time::sleep(self.backoff_for(attempt)).await;
+            attempt += 1;
         }
     }
 
@@ -565,11 +599,11 @@ impl Backend for RetryBackend {
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        self.run(|| self.inner.delete(key)).await
+        self.run_delete(|| self.inner.delete(key)).await
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
-        self.run(|| self.inner.delete_many(keys)).await
+        self.run_delete(|| self.inner.delete_many(keys)).await
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
@@ -769,6 +803,24 @@ impl Drop for Admission<'_> {
     }
 }
 
+impl Admission<'_> {
+    /// [`Self::settle`] for a delete. Keys left unconfirmed are never a
+    /// success: a failure if another attempt may work, and otherwise, like a
+    /// request the driver knows can't succeed, neither.
+    fn settle_delete(mut self, result: &Result<DeleteOutcome>, transient: bool) {
+        match result {
+            Ok(outcome) if !outcome.all_confirmed() => {
+                self.unsettled_trial = false;
+                match transient {
+                    true => self.breaker.record_failure(),
+                    false => self.breaker.record_rejection(),
+                }
+            }
+            _ => self.settle(result),
+        }
+    }
+}
+
 /// One independent path through [`ThrottledBackend`]: its own concurrency
 /// budget *and* its own circuit breaker.
 ///
@@ -796,6 +848,16 @@ impl Lane {
             permits: Semaphore::new(max_concurrent.clamp(1, Semaphore::MAX_PERMITS)),
             breaker: CircuitBreaker::new(breaker),
         }
+    }
+
+    /// [`CircuitBreaker::admit`], with the error an open breaker fails with.
+    fn admit(&self) -> Result<Admission<'_>> {
+        self.breaker.admit().with_context(|| {
+            format!(
+                "circuit breaker open for {}: too many recent failures, failing fast",
+                self.name
+            )
+        })
     }
 }
 
@@ -841,13 +903,20 @@ impl ThrottledBackend {
         }
     }
 
+    async fn guarded_delete(
+        &self,
+        call: impl std::future::Future<Output = Result<DeleteOutcome>>,
+    ) -> Result<DeleteOutcome> {
+        let lane = &self.writes;
+        let admission = lane.admit()?;
+        let _permit = lane.permits.acquire().await.expect("semaphore is never closed");
+        let (result, transient) = watch_delete(call).await;
+        admission.settle_delete(&result, transient);
+        result
+    }
+
     async fn guarded<T>(&self, lane: &Lane, call: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-        let Some(admission) = lane.breaker.admit() else {
-            anyhow::bail!(
-                "circuit breaker open for {}: too many recent failures, failing fast",
-                lane.name
-            );
-        };
+        let admission = lane.admit()?;
         let _permit = lane.permits.acquire().await.expect("semaphore is never closed");
         let result = call.await;
         admission.settle(&result);
@@ -891,11 +960,11 @@ impl Backend for ThrottledBackend {
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        self.guarded(&self.writes, self.inner.delete(key)).await
+        self.guarded_delete(self.inner.delete(key)).await
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
-        self.guarded(&self.writes, self.inner.delete_many(keys)).await
+        self.guarded_delete(self.inner.delete_many(keys)).await
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {

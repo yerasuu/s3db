@@ -474,6 +474,9 @@ impl Backend for S3Backend {
                 confirmed: 1,
             }),
             Err(err) => {
+                if !status_is_permanent(&err) {
+                    crate::backend::report_transient_delete();
+                }
                 tracing::warn!(target: "s3db::s3", key = %crate::redact::key(key), code = err.code().unwrap_or("none"), cause = %crate::redact::cause(&err), "couldn't delete object from S3");
                 Ok(DeleteOutcome {
                     attempted: 1,
@@ -555,6 +558,9 @@ impl Backend for S3Backend {
             };
             outcome.confirmed += out.deleted().len();
             for err in out.errors() {
+                if err.code().is_some_and(is_transient_key_error) {
+                    crate::backend::report_transient_delete();
+                }
                 // The service's message may quote the key.
                 tracing::debug!(target: "s3db::detail", error = err.message(), "full error of the next report");
                 tracing::warn!(
@@ -749,6 +755,15 @@ fn listed_entries(page: &ListObjectsV2Output) -> impl Iterator<Item = (String, u
         let size = object.size().unwrap_or(0).max(0) as u64;
         Some((key, size))
     })
+}
+
+/// The codes a `DeleteObjects` reply gives a single key, which come with no
+/// status of their own, that another attempt can get past.
+fn is_transient_key_error(code: &str) -> bool {
+    matches!(
+        code,
+        "InternalError" | "SlowDown" | "ServiceUnavailable" | "RequestTimeout" | "OperationAborted"
+    )
 }
 
 /// Whether `key` can appear in XML 1.0, which is how S3 lists keys and takes

@@ -4,6 +4,7 @@ use anyhow::Context;
 use anyhow::Result;
 #[cfg(not(feature = "streaming"))]
 use anyhow::bail;
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::io::AsyncWrite;
@@ -76,6 +77,35 @@ pub(crate) fn is_permanent(err: &anyhow::Error) -> bool {
 /// below the HTTP layer, also worth retrying).
 pub(crate) fn is_permanent_status(status: u16) -> bool {
     matches!(status, 400..=499 | 501) && !matches!(status, 408 | 409 | 429)
+}
+
+tokio::task_local! {
+    /// Set by a driver whose delete failed for a reason a retry might fix.
+    /// Not a field of [`DeleteOutcome`], which `Backend`s outside this crate
+    /// build by hand.
+    static TRANSIENT_DELETE: Cell<bool>;
+}
+
+/// Tells the decorators above a driver that a delete it is reporting as
+/// unconfirmed is worth another attempt.
+pub(crate) fn report_transient_delete() {
+    // Nobody is listening when the driver is used bare.
+    let _ = TRANSIENT_DELETE.try_with(|reported| reported.set(true));
+}
+
+/// Runs `delete` and says whether it called [`report_transient_delete`], which
+/// it also passes on to whoever is watching from further out.
+pub(crate) async fn watch_delete<F: Future>(delete: F) -> (F::Output, bool) {
+    let (output, transient) = TRANSIENT_DELETE
+        .scope(Cell::new(false), async {
+            let output = delete.await;
+            (output, TRANSIENT_DELETE.with(Cell::get))
+        })
+        .await;
+    if transient {
+        report_transient_delete();
+    }
+    (output, transient)
 }
 
 /// Result of a compare-and-swap write.
@@ -180,7 +210,8 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// delete failure never aborts the call — never used for anything a
     /// caller actually depends on succeeding, that's what [`Self::put_cas`]
     /// is for. The returned [`DeleteOutcome`] is that "best-effort" made
-    /// legible instead of silently swallowed.
+    /// legible instead of silently swallowed: the decorators in this crate
+    /// count an unconfirmed key as an error, never as a success.
     async fn delete(&self, key: &str) -> Result<DeleteOutcome>;
     /// Same as [`Self::delete`], batched — each driver chunks internally to
     /// its own provider-side limit (S3's `DeleteObjects` caps at 1000, for

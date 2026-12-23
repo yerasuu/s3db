@@ -3,8 +3,8 @@
 //! machine.
 
 use s3db::{
-    Backend, BackendConfig, Cas, NoopMetrics, ResilienceConfig, RetryBackend, S3Params, build_backend,
-    build_resilient_backend,
+    Backend, BackendConfig, Cas, CircuitBreakerConfig, InMemoryMetrics, NoopMetrics, ResilienceConfig, RetryBackend,
+    S3Params, build_backend, build_resilient_backend,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -38,6 +38,8 @@ enum Endpoint {
     /// The first request fails with this status and code, the rest are
     /// answered as AWS does.
     FailsOnce(u16, &'static str),
+    /// Every key of a batch delete fails with this code.
+    KeyErrors(&'static str),
 }
 
 /// Keys the fake puts in one page of a listing.
@@ -205,6 +207,10 @@ impl Fake {
         let mut deleted = String::new();
         for part in body.split("<Key>").skip(1) {
             let key = part.split("</Key>").next().unwrap();
+            if let Endpoint::KeyErrors(code) = self.endpoint {
+                deleted.push_str(&format!("<Error><Key>{key}</Key><Code>{code}</Code></Error>"));
+                continue;
+            }
             self.objects.lock().unwrap().remove(key);
             deleted.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
         }
@@ -558,4 +564,67 @@ async fn an_upload_over_five_gibibytes_is_refused_before_it_is_sent() {
     std::fs::File::create(&source).unwrap().set_len((5 << 30) + 1).unwrap();
     let err = s3.put_stream("k", &source).await.unwrap_err();
     assert!(format!("{err:#}").contains("5 GiB"), "{err:#}");
+}
+
+/// A delete says it failed in its outcome, not with an `Err`.
+/// `409 OperationAborted` is a failure the SDK doesn't retry by itself.
+#[tokio::test]
+async fn an_unconfirmed_delete_is_retried_when_that_may_help() {
+    for (status, code, attempts) in [(409, "OperationAborted", 4), (403, "AccessDenied", 1)] {
+        let (fake, s3) = Fake::start(Endpoint::Fails(status, code)).await;
+        let outcome = retrying(s3).delete("k").await.unwrap();
+        assert_eq!((outcome.attempted, outcome.confirmed), (1, 0));
+        assert_eq!(fake.count("DELETE k"), attempts, "{code}");
+    }
+}
+
+#[tokio::test]
+async fn a_key_a_batch_delete_could_not_remove_is_retried_when_that_may_help() {
+    for (code, attempts) in [("InternalError", 4), ("AccessDenied", 1)] {
+        let (fake, s3) = Fake::start(Endpoint::KeyErrors(code)).await;
+        let outcome = retrying(s3).delete_many(&["k".to_string()]).await.unwrap();
+        assert_eq!((outcome.attempted, outcome.confirmed), (1, 0));
+        assert_eq!(fake.count("POST"), attempts, "{code}");
+    }
+}
+
+/// Deletes three keys through the whole stack, then writes: returns the delete
+/// errors counted and what the write failed with.
+async fn write_after_failed_deletes(endpoint: Endpoint) -> (u64, String) {
+    let (_fake, s3) = Fake::start(endpoint).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = ResilienceConfig {
+        local_dir: dir.path().into(),
+        max_retries: 0,
+        circuit_breaker: CircuitBreakerConfig {
+            failure_threshold: 2,
+            open_duration: Duration::from_secs(60),
+        },
+        ..ResilienceConfig::default()
+    };
+    let metrics = Arc::new(InMemoryMetrics::default());
+    let stack = build_resilient_backend(s3, config, metrics.clone()).backend;
+    for _ in 0..3 {
+        // Once the breaker is open this is an `Err`, counted like the rest.
+        let _ = stack.delete("k").await;
+    }
+    let errors = metrics.counter_value("s3db_backend_delete_errors_total").unwrap_or(0);
+    let err = stack.put_cas("other", b"v".to_vec(), None).await.unwrap_err();
+    (errors, format!("{err:#}"))
+}
+
+#[tokio::test]
+async fn failed_deletes_are_counted_and_open_the_breaker() {
+    let (errors, write) = write_after_failed_deletes(Endpoint::Fails(409, "OperationAborted")).await;
+    assert_eq!(errors, 3);
+    assert!(write.contains("circuit breaker open"), "{write}");
+}
+
+/// As with any request the service turns down, one caller's denied deletes
+/// must not cut the writes off for everybody.
+#[tokio::test]
+async fn denied_deletes_are_counted_without_opening_the_breaker() {
+    let (errors, write) = write_after_failed_deletes(Endpoint::Fails(403, "AccessDenied")).await;
+    assert_eq!(errors, 3);
+    assert!(!write.contains("circuit breaker open"), "{write}");
 }

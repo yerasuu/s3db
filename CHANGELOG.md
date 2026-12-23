@@ -267,6 +267,9 @@ Changes since v0.6.3.
   sending it.
 - `r2`: the SDK's CRC32 checksums are only sent where an operation requires
   them, instead of on every upload.
+- `s3`/`r2`: a failed delete, reported as unconfirmed, is no longer a
+  success to the resilience stack: it counts in `..._errors_total` and, unless
+  the request was at fault, is retried and counts against the circuit breaker.
 - `local`: etags are never reissued after a delete.
 - `local` files engine: invalid keys are permanent errors, and listing a page
   stops at its end.
