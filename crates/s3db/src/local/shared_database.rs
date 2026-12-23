@@ -14,9 +14,11 @@ use anyhow::{Context, Result, bail};
 use redb::backends::FileBackend;
 use redb::{ConcurrencyMode, Database, DatabaseError, StorageBackend, StorageError};
 use std::fs::{File, TryLockError};
+use std::io::ErrorKind;
 use std::ops::{Bound, Deref};
 use std::path::Path;
 use std::time::Duration;
+use tempfile::NamedTempFile;
 
 /// One refusal doesn't prove there is a process that keeps the file to itself:
 /// an exclusive open by redb 5 takes and drops an exclusive `flock` to look for
@@ -50,24 +52,34 @@ impl SharedDatabase {
     /// Opens the database at `path`, creating it if it's missing or empty.
     /// Blocks while another process is in a write transaction.
     pub(super) fn create(path: &Path) -> Result<Self> {
-        let old_versions_out = SharedFlock::acquire(path)?;
+        let old_versions_out = match SharedFlock::acquire(path)? {
+            Guard::Held(flock) => Some(flock),
+            Guard::NotNeeded => None,
+            Guard::Unknown => return Self::create_exclusive(path),
+        };
         match open(path, ConcurrencyMode::MultiWriter) {
             Ok(db) => Ok(SharedDatabase {
                 db,
                 _old_versions_out: old_versions_out,
             }),
-            // No byte-range locks on this platform or filesystem: one process
-            // at a time, under the whole-file lock redb falls back to -- a
-            // `flock` that ours would refuse.
+            // No byte-range locks on this platform or filesystem: the
+            // whole-file lock redb falls back to is a `flock` that ours would
+            // refuse.
             Err(DatabaseError::Storage(StorageError::Unsupported)) => {
                 drop(old_versions_out);
-                Ok(SharedDatabase {
-                    db: open(path, ConcurrencyMode::ExclusiveWriter).map_err(explain)?,
-                    _old_versions_out: None,
-                })
+                Self::create_exclusive(path)
             }
             Err(e) => Err(explain(e)),
         }
+    }
+
+    /// One process at a time, which needs no guard: redb looks for old
+    /// versions itself in this mode.
+    fn create_exclusive(path: &Path) -> Result<Self> {
+        Ok(SharedDatabase {
+            db: open(path, ConcurrencyMode::ExclusiveWriter).map_err(explain)?,
+            _old_versions_out: None,
+        })
     }
 }
 
@@ -95,18 +107,40 @@ fn explain(error: DatabaseError) -> anyhow::Error {
 
 struct SharedFlock(File);
 
-impl SharedFlock {
-    /// `None` where the lock isn't needed, because an old version's `flock`
-    /// already conflicts with redb's byte ranges. It would do harm there: it
+/// What keeps an old version from opening the file beside this process.
+enum Guard {
+    Held(SharedFlock),
+    /// An old version's `flock` already conflicts with redb's byte ranges, or
+    /// the filesystem has no `flock`. In the first case ours would do harm: it
     /// would conflict with our own writes too, and they would wait for it
     /// forever.
-    fn acquire(path: &Path) -> Result<Option<Self>> {
+    NotNeeded,
+    /// The directory takes no new file, so there is no telling which.
+    Unknown,
+}
+
+impl SharedFlock {
+    fn acquire(path: &Path) -> Result<Guard> {
         if !cfg!(target_os = "linux") {
-            return Ok(None);
+            return Ok(Guard::NotNeeded);
         }
         let dir = path.parent().context("a database file has a parent directory")?;
-        if flock_conflicts_with_byte_ranges(dir)? {
-            return Ok(None);
+        let scratch = match NamedTempFile::new_in(dir) {
+            Ok(scratch) => scratch,
+            Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
+                tracing::warn!(target: "s3db::local::redb", dir = %dir.display(), "can't create files in the bucket directory, so no other process can share it");
+                return Ok(Guard::Unknown);
+            }
+            Err(e) => return Err(e).context("creating a file to test locks on"),
+        };
+        match scratch.as_file().try_lock_shared() {
+            Ok(()) => {}
+            // Nor could an old version lock the file.
+            Err(TryLockError::Error(e)) if e.kind() == ErrorKind::Unsupported => return Ok(Guard::NotNeeded),
+            Err(e) => return Err(e).context("testing locks"),
+        }
+        if flock_conflicts_with_byte_ranges(&scratch)? {
+            return Ok(Guard::NotNeeded);
         }
         let file = File::options()
             .read(true)
@@ -116,7 +150,7 @@ impl SharedFlock {
             .open(path)?;
         for attempt in 1..=LOCK_ATTEMPTS {
             match file.try_lock_shared() {
-                Ok(()) => return Ok(Some(SharedFlock(file))),
+                Ok(()) => return Ok(Guard::Held(SharedFlock(file))),
                 Err(TryLockError::WouldBlock) if attempt < LOCK_ATTEMPTS => std::thread::sleep(LOCK_RETRY),
                 Err(TryLockError::WouldBlock) => break,
                 Err(TryLockError::Error(e)) => return Err(e).context("locking against older versions"),
@@ -134,14 +168,11 @@ impl Drop for SharedFlock {
     }
 }
 
-/// Whether `dir`'s filesystem implements `flock` as a byte-range lock over
-/// the whole file, as NFS and SMB do. Tried on a scratch file, because on the
-/// database itself another process's locks would look the same.
-fn flock_conflicts_with_byte_ranges(dir: &Path) -> Result<bool> {
-    let scratch = tempfile::NamedTempFile::new_in(dir).context("creating a file to test locks on")?;
-    if let Err(TryLockError::Error(e)) = scratch.as_file().try_lock_shared() {
-        return Err(e).context("testing locks");
-    }
+/// Whether the filesystem of `scratch`, which the caller holds a `flock` on,
+/// implements that as a byte-range lock over the whole file, as NFS and SMB do.
+/// Tried on a scratch file, because on the database itself another process's
+/// locks would look the same.
+fn flock_conflicts_with_byte_ranges(scratch: &NamedTempFile) -> Result<bool> {
     let other_handle = FileBackend::new(scratch.reopen().context("reopening the lock test file")?);
     let first_byte = Bound::Included(0);
     match other_handle.query_lock_range(first_byte, first_byte) {

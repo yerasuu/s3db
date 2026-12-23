@@ -200,6 +200,25 @@ async fn opening_waits_for_a_files_backend_checking_the_directory() {
     checks.abort();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_bucket_in_a_directory_that_is_not_writable_still_opens() {
+    use std::os::unix::fs::PermissionsExt;
+    let set_mode = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    increment(&bucket(dir.path())).await;
+    set_mode(dir.path(), 0o500);
+    if std::fs::File::create(dir.path().join("probe")).is_ok() {
+        return; // root ignores the mode
+    }
+
+    let backend = bucket(dir.path());
+    increment(&backend).await;
+    let count = counter(&backend).await;
+    set_mode(dir.path(), 0o700);
+    assert_eq!(count, "2");
+}
+
 /// redb 4.2 and earlier, in s3db up to 0.5.0, lock the file with an exclusive
 /// `flock` and nothing else, which redb 5's shared mode doesn't look at.
 #[cfg(target_os = "linux")]

@@ -318,7 +318,8 @@ Changes since v0.6.3.
 - `local` `redb` engine: several processes, and several backends in one process,
   can have the same directory open and write to it; a second one used to get an
   error. v0.6.3 and older still need it to themselves: whichever comes second,
-  an old process or a new one, is refused.
+  an old process or a new one, is refused. Where the filesystem has no byte-range
+  locks, or the directory isn't writable, it is still one process at a time.
 - `local`: etags are never reissued after a delete.
 - `local` files engine: invalid keys are permanent errors, and listing a page
   stops at its end.
