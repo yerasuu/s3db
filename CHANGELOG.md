@@ -256,6 +256,9 @@ Changes since v0.6.3.
 
 ### Backend drivers
 
+- `s3`/`r2`: listings ask for URL-encoded keys, so a key already stored with a
+  character XML can't carry (`U+FFFF`, `U+FFFE`) no longer breaks the listing
+  of its prefix.
 - `s3`/`r2`: conditional writes and deletes are no longer retried by the SDK,
   so a lost reply is an error rather than a conflict with your own write. Use
   `RetryBackend`, or treat the error as "may have been applied".

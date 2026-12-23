@@ -39,8 +39,9 @@
 //!
 //! An upload is a single `PutObject`, so [`Backend::put_stream`] stops at
 //! 5 GiB. A new key holding a character XML 1.0 can't carry (`U+FFFE`,
-//! `U+FFFF`, most control characters) is refused: every listing of its prefix
-//! would fail to parse.
+//! `U+FFFF`, most control characters) is refused: an endpoint that ignores
+//! `encoding-type=url` couldn't list its prefix, and no batch delete can name
+//! it.
 
 use crate::backend::{Backend, Cas, DeleteOutcome};
 use crate::config::{R2Params, S3Params};
@@ -58,6 +59,7 @@ use aws_sdk_s3::operation::get_object::GetObjectOutput;
 use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
 use aws_sdk_s3::operation::list_objects_v2::builders::ListObjectsV2FluentBuilder;
 use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::types::EncodingType;
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::result::SdkError;
 use sha2::{Digest, Sha256};
@@ -193,7 +195,7 @@ impl S3Backend {
     }
 
     async fn send_listing(&self, prefix: &str, req: ListObjectsV2FluentBuilder) -> Result<ListObjectsV2Output> {
-        req.send().await.or_else(|err| {
+        req.encoding_type(EncodingType::Url).send().await.or_else(|err| {
             let permanent = status_is_permanent(&err);
             tag_if(
                 permanent,
@@ -615,7 +617,7 @@ impl Backend for S3Backend {
                 // bigger page was honoured.
                 .max_keys(limit.clamp(1, 1000) as i32);
             let out = self.send_listing(prefix, req).await?;
-            let entries: Vec<(String, u64)> = listed_entries(&out).collect();
+            let entries = listed_entries(&out)?;
             // `is_truncated` is S3's own answer to "is there more", which is
             // more reliable than comparing the page's length against a
             // `max_keys` the service may have clamped.
@@ -646,7 +648,7 @@ impl Backend for S3Backend {
                 .prefix(prefix)
                 .set_continuation_token(continuation.clone());
             let out = self.send_listing(prefix, req).await?;
-            objects.extend(listed_entries(&out));
+            objects.extend(listed_entries(&out)?);
             if !out.is_truncated().unwrap_or(false) {
                 return Ok(objects);
             }
@@ -770,12 +772,45 @@ async fn copy_body(
     dest.flush().await.with_context(|| format!("writing {dest_name}"))
 }
 
-fn listed_entries(page: &ListObjectsV2Output) -> impl Iterator<Item = (String, u64)> {
-    page.contents().iter().filter_map(|object| {
-        let key = object.key()?.to_string();
-        let size = object.size().unwrap_or(0).max(0) as u64;
-        Some((key, size))
-    })
+/// The keys and sizes of a page. They are decoded only when the response says
+/// they are encoded: an endpoint that ignores the request sends them as they
+/// are, `%` and `+` included.
+fn listed_entries(page: &ListObjectsV2Output) -> Result<Vec<(String, u64)>> {
+    let encoded = page.encoding_type() == Some(&EncodingType::Url);
+    page.contents()
+        .iter()
+        .filter_map(|object| Some((object.key()?, object.size().unwrap_or(0).max(0) as u64)))
+        .map(|(key, size)| {
+            let key = if encoded { url_decode(key)? } else { key.to_string() };
+            Ok((key, size))
+        })
+        .collect()
+}
+
+/// Undoes S3's `encoding-type=url`, which writes a space as `+`.
+fn url_decode(key: &str) -> Result<String> {
+    let mut bytes = Vec::with_capacity(key.len());
+    let mut rest = key.bytes();
+    while let Some(byte) = rest.next() {
+        bytes.push(match byte {
+            b'+' => b' ',
+            b'%' => {
+                let digit = |b: Option<u8>| b.and_then(|b| (b as char).to_digit(16));
+                match (digit(rest.next()), digit(rest.next())) {
+                    (Some(high), Some(low)) => (high * 16 + low) as u8,
+                    _ => return Err(bad_listed_key()),
+                }
+            }
+            other => other,
+        });
+    }
+    String::from_utf8(bytes).map_err(|_| bad_listed_key())
+}
+
+fn bad_listed_key() -> anyhow::Error {
+    crate::backend::permanent(anyhow::anyhow!(
+        "S3 listed a key that isn't valid URL encoding (check the S3 endpoint/proxy)"
+    ))
 }
 
 /// The codes a `DeleteObjects` reply gives a single key, which come with no
