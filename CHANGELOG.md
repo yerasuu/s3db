@@ -265,6 +265,8 @@ Changes since v0.6.3.
 - `s3`/`r2`: a new key XML 1.0 can't carry (`U+FFFE`, `U+FFFF`, control
   characters) is refused, and `put_stream` refuses a file over 5 GiB before
   sending it.
+- `r2`: the SDK's CRC32 checksums are only sent where an operation requires
+  them, instead of on every upload.
 - `local`: etags are never reissued after a delete.
 - `local` files engine: invalid keys are permanent errors, and listing a page
   stops at its end.

@@ -31,3 +31,13 @@ fn hex_and_jurisdiction_account_ids_are_accepted() {
         assert!(S3Backend::new_r2(&params(good)).is_ok(), "{good:?} should be accepted");
     }
 }
+
+/// The SDK's default is to checksum every upload, in an encoding R2 doesn't
+/// list as supported. Its endpoint is fixed to Cloudflare's, so what the client
+/// was configured with is all that can be checked without a live account.
+#[test]
+fn r2_sends_checksums_only_where_an_operation_requires_them() {
+    let r2 = format!("{:?}", S3Backend::new_r2(&params("0123456789abcdef")).unwrap());
+    assert!(r2.contains("request_checksum_calculation: Some(WhenRequired)"), "{r2}");
+    assert!(r2.contains("response_checksum_validation: Some(WhenRequired)"), "{r2}");
+}

@@ -48,7 +48,10 @@ use crate::config::{R2Params, S3Params};
 use anyhow::bail;
 use anyhow::{Context, Result};
 use aws_sdk_s3::Client;
-use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, retry::RetryConfig, timeout::TimeoutConfig};
+use aws_sdk_s3::config::{
+    BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation, retry::RetryConfig,
+    timeout::TimeoutConfig,
+};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 #[cfg(feature = "streaming")]
 use aws_sdk_s3::operation::get_object::GetObjectOutput;
@@ -96,7 +99,6 @@ const DELETE_PROBE_PREFIX: &str = ".conf/s3-delete-probe";
 /// still has to compare it, and matching none.
 const WRONG_ETAG: &str = "\"00000000000000000000000000000000\"";
 
-#[derive(Debug)]
 pub struct S3Backend {
     client: Client,
     bucket: String,
@@ -104,14 +106,29 @@ pub struct S3Backend {
     conditional_delete: OnceLock<bool>,
 }
 
+/// Written out rather than derived: the client's own `Debug` is pages of SDK
+/// internals and leaves out the checksum settings, which are what tells an `r2`
+/// backend's requests apart.
+impl std::fmt::Debug for S3Backend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let config = self.client.config();
+        f.debug_struct("S3Backend")
+            .field("bucket", &self.bucket)
+            .field("request_checksum_calculation", &config.request_checksum_calculation())
+            .field("response_checksum_validation", &config.response_checksum_validation())
+            .field("conditional_delete", &self.conditional_delete)
+            .finish_non_exhaustive()
+    }
+}
+
 impl S3Backend {
     pub fn new(cfg: &S3Params) -> Result<Self> {
         let region = cfg.region.clone().unwrap_or_else(|| DEFAULT_REGION.to_string());
         Self::from_parts(
+            aws_sdk_s3::Config::builder().region(Region::new(region)),
             &cfg.bucket,
             &cfg.access_key_id,
             &cfg.secret_access_key,
-            &region,
             cfg.endpoint_url.as_deref(),
             cfg.path_style,
             cfg.allow_insecure_http,
@@ -134,11 +151,19 @@ impl S3Backend {
             "R2 account_id {id:?} may only hold ASCII letters, digits, \"-\" and \".\""
         );
         let endpoint = format!("https://{id}.r2.cloudflarestorage.com");
+        // The SDK's default is a CRC32 on every call that can carry one,
+        // `aws-chunked` trailers on streamed uploads included. R2 lists no
+        // per-request CRC32 as supported and has been reported to reject
+        // uploads with one, so only what demands it (`DeleteObjects`) gets it.
+        let base = aws_sdk_s3::Config::builder()
+            .region(Region::new("auto"))
+            .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+            .response_checksum_validation(ResponseChecksumValidation::WhenRequired);
         Self::from_parts(
+            base,
             &cfg.bucket,
             &cfg.access_key_id,
             &cfg.secret_access_key,
-            "auto",
             Some(&endpoint),
             true,
             false,
@@ -186,10 +211,10 @@ impl S3Backend {
     }
 
     fn from_parts(
+        base: aws_sdk_s3::config::Builder,
         bucket: &str,
         access_key_id: &str,
         secret_access_key: &str,
-        region: &str,
         endpoint_url: Option<&str>,
         path_style: bool,
         allow_insecure_http: bool,
@@ -209,10 +234,9 @@ impl S3Backend {
 
         let creds = Credentials::new(access_key_id, secret_access_key, None, None, "s3db");
 
-        let mut builder = aws_sdk_s3::Config::builder()
+        let mut builder = base
             .behavior_version(BehaviorVersion::latest())
             .credentials_provider(creds)
-            .region(Region::new(region.to_string()))
             .force_path_style(path_style)
             .retry_config(RetryConfig::standard().with_max_attempts(MAX_RETRY_ATTEMPTS))
             .timeout_config(call_timeouts(0, MAX_RETRY_ATTEMPTS));
