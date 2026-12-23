@@ -36,6 +36,10 @@ Changes since v0.6.3.
   carry it, though v0.6.3 leaves in place such a value of a batch it rolls back,
   and its sweep fails if the value holds raw bytes. Old records are read as
   before.
+- The mark an expiry sweep leaves while it deletes an entry
+  (`<prefix>/.expiry-at/<name>.json`) has a new `claim` field. v0.6.3 reads it
+  and ignores the field; marks it left are still finished, on whatever entry the
+  name holds.
 - `CacheBacking::Disk`/`Redb` now work in a private subdirectory of `dir`. The
   files older versions wrote as `dir/<key>` are not removed: delete them by
   hand once.
@@ -177,6 +181,9 @@ Changes since v0.6.3.
   the same name at the same time.
 - TTL: a later sweep finishes an expiry that failed halfway, and one failing
   entry no longer stops the sweep.
+- TTL: reusing a name whose expiry was left half done no longer deletes the new
+  entry, and `set_expiry` works on it at once. An entry rewritten after a sweep
+  that died before deleting it is also kept, and needs a new deadline.
 - `ShardedIndex` claims stay unique across a rebalance.
 - `resolve_range` compares its bounds with the raw values; inverted bounds
   return nothing.

@@ -1,6 +1,6 @@
 use crate::faulty::{Fault, Faulty, Op};
 use s3db::ttl::{expire_due, expiry_of, set_expiry};
-use s3db::{Backend, Cas, Cipher, Collection, ExpiryConfig, ExpiryReport, list_all_keys};
+use s3db::{Backend, Cas, Cipher, Collection, ExpiryAt, ExpiryConfig, ExpiryReport, get_json, list_all_keys, put_json};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -141,4 +141,126 @@ async fn a_deadline_of_never_is_not_taken_for_an_unfinished_expiry() {
     let report = sweep(&backend, &cipher, &HARD).await.unwrap();
     assert_eq!((report.expired, report.stale_markers), (0, 1));
     assert_eq!(value(&backend, &cipher, "a").await, Some(1));
+}
+
+/// The ways a sweep can delete the entry and not get to its markers.
+fn deleted_but_unfinished() -> [(Op, &'static str, Fault); 2] {
+    [
+        (Op::DeleteCas, ENTRY, Fault::LandThenFail),
+        (Op::DeleteCas, DEADLINE, Fault::Fail),
+    ]
+}
+
+#[tokio::test]
+async fn a_name_reused_after_a_half_done_expiry_keeps_its_new_entry() {
+    for config in [HARD, SOFT] {
+        for (op, key, fault) in deleted_but_unfinished() {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher) = due_entry(dir.path()).await;
+            backend.next(op, key, fault);
+            assert!(sweep(&backend, &cipher, &config).await.is_err());
+            put(&backend, &cipher, "a", 2).await;
+
+            let report = sweep(&backend, &cipher, &config).await.unwrap();
+            assert_eq!((report.expired, report.stale_markers), (0, 1), "{op:?} {key}");
+            assert_eq!(value(&backend, &cipher, "a").await, Some(2));
+            assert_eq!(
+                expiry_of(backend.as_ref(), &cipher, &SESSIONS, "a").await.unwrap(),
+                None
+            );
+            let left = list_all_keys(backend.as_ref(), "sessions/.expiry/").await.unwrap();
+            assert_eq!(left, Vec::<String>::new());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_name_reused_after_a_half_done_expiry_takes_a_new_deadline() {
+    for (op, key, fault) in deleted_but_unfinished() {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = due_entry(dir.path()).await;
+        backend.next(op, key, fault);
+        assert!(sweep(&backend, &cipher, &HARD).await.is_err());
+        put(&backend, &cipher, "a", 2).await;
+        set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", 3_000)
+            .await
+            .unwrap();
+
+        assert_eq!(sweep(&backend, &cipher, &HARD).await.unwrap().expired, 0);
+        assert_eq!(value(&backend, &cipher, "a").await, Some(2));
+        let later = expire_due(backend.as_ref(), &cipher, &SESSIONS, 3_000, &HARD).await;
+        assert_eq!(later.unwrap().expired, 1);
+        assert_eq!(value(&backend, &cipher, "a").await, None);
+    }
+}
+
+#[tokio::test]
+async fn an_entry_still_to_be_deleted_takes_no_new_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = due_entry(dir.path()).await;
+    backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
+    assert!(sweep(&backend, &cipher, &HARD).await.is_err());
+
+    let renewed = set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", 9_000).await;
+    assert!(renewed.unwrap_err().to_string().contains("purging"));
+    assert_eq!(sweep(&backend, &cipher, &HARD).await.unwrap().expired, 1);
+    assert_eq!(value(&backend, &cipher, "a").await, None);
+}
+
+/// Rewriting an entry doesn't move its deadline, not even mid-sweep.
+#[tokio::test]
+async fn an_entry_rewritten_while_it_expires_still_expires() {
+    for config in [HARD, SOFT] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = due_entry(dir.path()).await;
+        let (other, other_cipher) = (backend.sibling(), Arc::clone(&cipher));
+        let rewrites = async move {
+            let (_, etag) = other.get(ENTRY).await.unwrap();
+            let cas = SESSIONS
+                .put(other.as_ref(), &other_cipher, "a", &2u32, etag.as_deref())
+                .await;
+            assert_eq!(cas.unwrap(), Cas::Ok);
+        };
+        backend.next(Op::DeleteCas, ENTRY, Fault::After(Box::pin(rewrites)));
+
+        assert_expires_now(&backend, &cipher, &config).await;
+    }
+}
+
+/// The slower sweep started the claim, so it takes an entry that changed for the
+/// same one rewritten, unless it notices that another sweep took over.
+#[tokio::test]
+async fn a_sweep_that_lost_its_claim_spares_the_entry_created_since() {
+    for config in [HARD, SOFT] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = due_entry(dir.path()).await;
+        let (other, other_cipher) = (backend.sibling(), Arc::clone(&cipher));
+        let half_finishes = async move {
+            other.next(Op::DeleteCas, DEADLINE, Fault::Fail);
+            assert!(sweep(&other, &other_cipher, &config).await.is_err());
+            put(&other, &other_cipher, "a", 2).await;
+        };
+        backend.next(Op::DeleteCas, ENTRY, Fault::After(Box::pin(half_finishes)));
+
+        assert_eq!(sweep(&backend, &cipher, &config).await.unwrap().expired, 0);
+        assert_eq!(value(&backend, &cipher, "a").await, Some(2));
+        assert_eq!(sweep(&backend, &cipher, &config).await.unwrap().expired, 0);
+        assert_eq!(value(&backend, &cipher, "a").await, Some(2));
+    }
+}
+
+/// A claim as v0.6.3 stores it: the deadline alone.
+#[tokio::test]
+async fn a_claim_in_the_old_format_is_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = due_entry(dir.path()).await;
+    let (_, etag) = get_json::<ExpiryAt>(backend.as_ref(), DEADLINE, &cipher).await.unwrap();
+    let claim = ExpiryAt {
+        expires_at_ms: u64::MAX,
+    };
+    put_json(backend.as_ref(), DEADLINE, &claim, etag.as_deref(), &cipher)
+        .await
+        .unwrap();
+
+    assert_expires_now(&backend, &cipher, &HARD).await;
 }
