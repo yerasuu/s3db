@@ -697,3 +697,52 @@ async fn the_record_of_an_update_with_an_empty_key_is_swept() {
         assert!(keys(&backend, "").await.is_empty(), "{status}");
     }
 }
+
+async fn put_damaged(backend: &Faulty, key: &str) {
+    assert_eq!(backend.put_cas(key, b"damaged".to_vec(), None).await.unwrap(), Cas::Ok);
+}
+
+#[tokio::test]
+async fn an_unreadable_record_does_not_keep_later_transactions_from_being_rolled_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    // Record names are lowercase hex, so this one is listed first.
+    put_damaged(&backend, ".conf/txn/!.json").await;
+    backend.inject(Call::Put, "data/b", Fault::Fail);
+    assert!(txn::run(&*backend, &cipher(), batch()).await.is_err());
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let swept = txn::recover_stale(&*backend, &cipher(), Duration::from_millis(1)).await;
+    assert!(format!("{:#}", swept.unwrap_err()).contains(".conf/txn/!.json"));
+    assert_eq!(value(&backend, "data/a").await, None);
+}
+
+#[tokio::test]
+async fn an_unreadable_record_does_not_keep_later_updates_from_being_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    put(&backend, "data/a", 1).await;
+    put(&backend, "data/b", 2).await;
+    let (a, b) = (etag(&backend, "data/a").await, etag(&backend, "data/b").await);
+    put_old_update_record(&backend, [&a, &b], &["ZGF0YS9h", "ZGF0YS9i"]).await;
+    put_damaged(&backend, ".conf/txn-update/!.json").await;
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let swept = recover_stale_updates(&*backend, &cipher(), Duration::from_millis(1)).await;
+    assert!(format!("{:#}", swept.unwrap_err()).contains(".conf/txn-update/!.json"));
+    assert_eq!(value(&backend, "data/a").await, Some(10));
+    assert_eq!(value(&backend, "data/b").await, Some(20));
+    let left = keys(&backend, ".conf/txn-update/").await;
+    assert_eq!(left, [".conf/txn-update/!.json"], "record and locks are gone");
+}
+
+#[tokio::test]
+async fn an_unreadable_record_does_not_turn_a_conflict_into_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    put_damaged(&backend, ".conf/txn/!.json").await;
+    put(&backend, "data/b", 99).await;
+
+    assert_eq!(txn::run(&*backend, &cipher(), batch()).await.unwrap(), Cas::Conflict);
+    assert_eq!(value(&backend, "data/a").await, None);
+}

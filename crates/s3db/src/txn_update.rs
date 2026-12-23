@@ -81,7 +81,7 @@ use crate::clock::now_ms;
 use crate::index::Segment;
 use crate::naming::validate_segment;
 use crate::payload::{delete_confirmed, delete_object, get_json_uncached, list_all_keys};
-use crate::txn::put_state;
+use crate::txn::{put_state, warn_skipped};
 use crate::typed_value::{self, Packed};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -524,10 +524,16 @@ fn first_duplicate_key(sorted: &[UpdateOp]) -> Option<&str> {
 /// Locks older than `max_age` whose transaction has no record are deleted too.
 /// Those aren't counted, and one that can't be read or deleted is logged and
 /// left for the next call.
+///
+/// # Errors
+///
+/// A record that couldn't be read or finished doesn't stop the ones after it:
+/// the first failure is returned once the sweep is over, and the next call tries
+/// that record again.
 pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_age: Duration) -> Result<usize> {
     let cutoff_ms = max_age.as_millis() as u64;
-    let now = now_ms();
     let mut recovered = 0;
+    let mut first_failure = None;
 
     // The lock namespace shares this prefix; those are not records.
     let locks_prefix = format!("{TXN_PREFIX}/.locks/");
@@ -537,42 +543,11 @@ pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_a
         .partition(|key| key.starts_with(&locks_prefix));
 
     for key in records {
-        let (record, etag) = get_json_uncached::<UpdateRecord>(backend, &key, cipher).await?;
-        let Some(etag) = etag else { continue };
-        if now.saturating_sub(record.started_at_ms) <= cutoff_ms {
-            continue;
-        }
-        match record.status {
-            UpdateStatus::Committed => {
-                for op in &record.ops {
-                    apply_if_locked(backend, cipher, &record.txn_id, op).await?;
-                }
-                finish(backend, cipher, &record).await?;
-                recovered += 1;
-            }
-            UpdateStatus::Preparing => {
-                let aborting = UpdateRecord {
-                    status: UpdateStatus::Aborting,
-                    ..record
-                };
-                // Claiming the record first: past this CAS the original
-                // caller's own commit is guaranteed to lose, so it can't
-                // commit a transaction this sweep is dismantling.
-                match put_state(backend, &key, &aborting, Some(&etag), cipher).await? {
-                    Cas::Ok => {
-                        release(backend, cipher, &aborting.txn_id, &aborting.ops).await?;
-                        delete_object(backend, &key).await;
-                        recovered += 1;
-                    }
-                    Cas::Conflict => continue,
-                }
-            }
-            // Already applied, or a previous sweep claimed it and died before
-            // finishing: either way only the cleanup is missing.
-            UpdateStatus::Applied | UpdateStatus::Aborting => {
-                release(backend, cipher, &record.txn_id, &record.ops).await?;
-                delete_object(backend, &key).await;
-                recovered += 1;
+        match recover_record(backend, cipher, &key, cutoff_ms).await {
+            Ok(finished) => recovered += usize::from(finished),
+            Err(error) => {
+                warn_skipped(&key, &error);
+                first_failure.get_or_insert(error.context(format!("recovering {key}")));
             }
         }
     }
@@ -588,7 +563,45 @@ pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_a
             );
         }
     }
-    Ok(recovered)
+    first_failure.map_or(Ok(recovered), Err)
+}
+
+/// [`recover_stale_updates`] for one record. Returns whether it was finished.
+async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_age_ms: u64) -> Result<bool> {
+    let (record, etag) = get_json_uncached::<UpdateRecord>(backend, key, cipher).await?;
+    let Some(etag) = etag else { return Ok(false) };
+    if now_ms().saturating_sub(record.started_at_ms) <= max_age_ms {
+        return Ok(false);
+    }
+    match record.status {
+        UpdateStatus::Committed => {
+            for op in &record.ops {
+                apply_if_locked(backend, cipher, &record.txn_id, op).await?;
+            }
+            finish(backend, cipher, &record).await?;
+        }
+        UpdateStatus::Preparing => {
+            let aborting = UpdateRecord {
+                status: UpdateStatus::Aborting,
+                ..record
+            };
+            // Claiming the record first: past this CAS the original
+            // caller's own commit is guaranteed to lose, so it can't
+            // commit a transaction this sweep is dismantling.
+            if put_state(backend, key, &aborting, Some(&etag), cipher).await? == Cas::Conflict {
+                return Ok(false);
+            }
+            release(backend, cipher, &aborting.txn_id, &aborting.ops).await?;
+            delete_object(backend, key).await;
+        }
+        // Already applied, or a previous sweep claimed it and died before
+        // finishing: either way only the cleanup is missing.
+        UpdateStatus::Applied | UpdateStatus::Aborting => {
+            release(backend, cipher, &record.txn_id, &record.ops).await?;
+            delete_object(backend, key).await;
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

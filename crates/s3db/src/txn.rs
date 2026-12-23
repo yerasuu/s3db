@@ -216,7 +216,15 @@ async fn abort_earlier_attempt(
         if record_key == own_key {
             continue;
         }
-        let (record, etag) = get_json_uncached::<TxnRecord>(backend, &record_key, cipher).await?;
+        // One that can't be read can't be aborted either, whether it wrote this
+        // key or not: the key stays somebody else's, unless a later record did.
+        let (record, etag) = match get_json_uncached::<TxnRecord>(backend, &record_key, cipher).await {
+            Ok(read) => read,
+            Err(error) => {
+                warn_skipped(&record_key, &error);
+                continue;
+            }
+        };
         let Some(etag) = etag else { continue };
         if !record.wrote(op, hash) {
             continue;
@@ -495,63 +503,90 @@ async fn rollback_by_value(backend: &dyn Backend, cipher: &Cipher, record: &TxnR
 /// doesn't count the transaction again. A `run` stalled for even longer than
 /// that, and that then dies before undoing its write, leaves that key behind:
 /// choose `max_age` well above the longest pause a live process can have.
+///
+/// # Errors
+///
+/// A record that couldn't be read or rolled back doesn't stop the ones after it:
+/// the first failure is returned once the sweep is over, and the next call tries
+/// that record again.
 pub async fn recover_stale(backend: &dyn Backend, cipher: &Cipher, max_age: Duration) -> Result<usize> {
-    let keys = list_all_keys(backend, &format!("{TXN_PREFIX}/")).await?;
+    let mut recovered = 0;
+    let mut first_failure = None;
+    for key in list_all_keys(backend, &format!("{TXN_PREFIX}/")).await? {
+        match recover_record(backend, cipher, &key, max_age).await {
+            Ok(rolled_back) => recovered += usize::from(rolled_back),
+            Err(error) => {
+                warn_skipped(&key, &error);
+                first_failure.get_or_insert(error.context(format!("recovering {key}")));
+            }
+        }
+    }
+    first_failure.map_or(Ok(recovered), Err)
+}
+
+/// Record keys are random ids, never a caller's names, so they can be logged.
+pub(crate) fn warn_skipped(record_key: &str, error: &anyhow::Error) {
+    tracing::warn!(
+        target: "s3db::txn",
+        record_key,
+        cause = %crate::redact::cause(error.as_ref()),
+        "couldn't process a transaction record, skipping it"
+    );
+}
+
+/// [`recover_stale`] for one record. Returns whether it was rolled back.
+async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_age: Duration) -> Result<bool> {
     let cutoff_ms = max_age.as_millis() as u64;
     let now = now_ms();
-    let mut recovered = 0;
-    for key in keys {
-        let (record, etag) = get_json_uncached::<TxnRecord>(backend, &key, cipher).await?;
-        let Some(etag) = etag else { continue };
-        if now.saturating_sub(record.started_at_ms) <= cutoff_ms {
-            continue;
-        }
-        match record.status {
-            // Every write landed and stays. The record only outlived its own
-            // best-effort delete, and left here every later sweep and every
-            // contended create would read it again.
-            TxnStatus::Committed => {
-                delete_object(backend, &key).await;
-                continue;
-            }
-            // Without hashes there is no telling what was written at these
-            // keys since the sweep that claimed this record died.
-            TxnStatus::Aborting if !record.has_hashes() => continue,
-            TxnStatus::Aborting if let Some(swept_at_ms) = record.swept_at_ms => {
-                if now.saturating_sub(swept_at_ms) > cutoff_ms {
-                    rollback_own(backend, &record, record.ops.len()).await?;
-                    delete_object(backend, &key).await;
-                }
-                continue;
-            }
-            TxnStatus::Aborting | TxnStatus::Preparing => {
-                let has_hashes = record.has_hashes();
-                let aborting = TxnRecord {
-                    status: TxnStatus::Aborting,
-                    swept_at_ms: has_hashes.then_some(now),
-                    ..record
-                };
-                // Past this CAS the original `run` call's own step-4 CAS is
-                // guaranteed to lose, since the record's etag just changed. A
-                // conflict means someone else (the original caller
-                // mid-commit, a retry, or another sweep) already moved this
-                // record -- leave it alone.
-                if put_state(backend, &key, &aborting, Some(&etag), cipher).await? == Cas::Conflict {
-                    continue;
-                }
-                if has_hashes {
-                    rollback_own(backend, &aborting, aborting.ops.len()).await?;
-                } else {
-                    // Not twice: by value, a second look could take a retry's
-                    // committed write for this attempt's.
-                    rollback_by_value(backend, cipher, &aborting).await?;
-                    delete_object(backend, &key).await;
-                }
-            }
-        }
-        recovered += 1;
+    let (record, etag) = get_json_uncached::<TxnRecord>(backend, key, cipher).await?;
+    let Some(etag) = etag else { return Ok(false) };
+    if now.saturating_sub(record.started_at_ms) <= cutoff_ms {
+        return Ok(false);
     }
-    Ok(recovered)
+    match record.status {
+        // Every write landed and stays. The record only outlived its own
+        // best-effort delete, and left here every later sweep and every
+        // contended create would read it again.
+        TxnStatus::Committed => {
+            delete_object(backend, key).await;
+            Ok(false)
+        }
+        // Without hashes there is no telling what was written at these
+        // keys since the sweep that claimed this record died.
+        TxnStatus::Aborting if !record.has_hashes() => Ok(false),
+        TxnStatus::Aborting if let Some(swept_at_ms) = record.swept_at_ms => {
+            if now.saturating_sub(swept_at_ms) > cutoff_ms {
+                rollback_own(backend, &record, record.ops.len()).await?;
+                delete_object(backend, key).await;
+            }
+            Ok(false)
+        }
+        TxnStatus::Aborting | TxnStatus::Preparing => {
+            let has_hashes = record.has_hashes();
+            let aborting = TxnRecord {
+                status: TxnStatus::Aborting,
+                swept_at_ms: has_hashes.then_some(now),
+                ..record
+            };
+            // Past this CAS the original `run` call's own step-4 CAS is
+            // guaranteed to lose, since the record's etag just changed. A
+            // conflict means someone else (the original caller
+            // mid-commit, a retry, or another sweep) already moved this
+            // record -- leave it alone.
+            if put_state(backend, key, &aborting, Some(&etag), cipher).await? == Cas::Conflict {
+                return Ok(false);
+            }
+            if has_hashes {
+                rollback_own(backend, &aborting, aborting.ops.len()).await?;
+            } else {
+                // Not twice: by value, a second look could take a retry's
+                // committed write for this attempt's.
+                rollback_by_value(backend, cipher, &aborting).await?;
+                delete_object(backend, key).await;
+            }
+            Ok(true)
+        }
+    }
 }
 
 #[cfg(test)]

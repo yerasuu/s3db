@@ -292,6 +292,10 @@ Changes since v0.6.3.
 - Recovery no longer reverts writes newer than a `run_update`, rolls back only
   what the transaction itself wrote, stops a swept transaction from
   committing, and frees leftover records and locks.
+- `txn::recover_stale` and `recover_stale_updates` go on after a record they
+  can't read or finish, and return the first error at the end. One damaged
+  record kept every later transaction unfinished and its keys locked.
+  `txn::run` no longer turns a conflict into an error because of such a record.
 - `run_update` refuses an empty key. It used to panic after storing its record,
   and every later `recover_stale_updates` panicked on that record, leaving the
   ones after it unfinished; such records are now cleaned up.
