@@ -3,13 +3,14 @@
 //! machine.
 
 use s3db::{
-    Backend, BackendConfig, Cas, CircuitBreakerConfig, InMemoryMetrics, NoopMetrics, ResilienceConfig, RetryBackend,
-    S3Params, build_backend, build_resilient_backend,
+    Backend, BackendConfig, Cas, CircuitBreakerConfig, InMemoryMetrics, NoopMetrics, ResilienceConfig,
+    ResilientBackend, RetryBackend, S3Params, build_backend, build_resilient_backend,
 };
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -627,4 +628,65 @@ async fn denied_deletes_are_counted_without_opening_the_breaker() {
     let (errors, write) = write_after_failed_deletes(Endpoint::Fails(403, "AccessDenied")).await;
     assert_eq!(errors, 3);
     assert!(!write.contains("circuit breaker open"), "{write}");
+}
+
+/// A stack over `s3` with its spool under `dir`, which reports a failed write at
+/// once.
+fn spooling(s3: Arc<dyn Backend>, dir: &Path) -> ResilientBackend {
+    let config = ResilienceConfig {
+        local_dir: dir.into(),
+        max_retries: 0,
+        ..ResilienceConfig::default()
+    };
+    build_resilient_backend(s3, config, Arc::new(NoopMetrics))
+}
+
+/// Leaves a write that failed in the spool under `dir`, as a process that died
+/// a while ago would have, and returns its file.
+async fn leave_a_pending_write(s3: Arc<dyn Backend>, dir: &Path) -> PathBuf {
+    let stack = spooling(s3, dir);
+    assert!(stack.backend.put_cas("k", b"v".to_vec(), None).await.is_err());
+    drop(stack);
+    let mut files = std::fs::read_dir(dir.join("spool")).unwrap();
+    let file = files.next().unwrap().unwrap().path();
+    let old = SystemTime::now() - Duration::from_secs(120);
+    let handle = std::fs::File::options().write(true).open(&file).unwrap();
+    handle.set_modified(old).unwrap();
+    file
+}
+
+async fn recover(s3: Arc<dyn Backend>, dir: &Path) -> (usize, usize) {
+    let report = spooling(s3, dir).spool.unwrap().recover_pending().await.unwrap();
+    (report.resolved, report.still_pending)
+}
+
+/// `local_dir` has a default, so two buckets easily share a spool directory:
+/// one replaying the other's writes puts them in the wrong bucket.
+#[tokio::test]
+async fn a_backend_replays_only_the_spooled_writes_meant_for_its_store() {
+    let (first, first_s3) = Fake::start(Endpoint::FailsOnce(500, "InternalError")).await;
+    let (second, second_s3) = Fake::start(Endpoint::Aws).await;
+    let dir = tempfile::tempdir().unwrap();
+    leave_a_pending_write(first_s3.clone(), dir.path()).await;
+
+    assert_eq!(recover(second_s3, dir.path()).await, (0, 0));
+    assert!(second.keys().is_empty());
+    assert_eq!(recover(first_s3, dir.path()).await, (1, 0));
+    assert_eq!(first.keys(), ["k"]);
+}
+
+/// Files of earlier versions say nothing about their store, and the writes in
+/// them are still owed.
+#[tokio::test]
+async fn a_spool_file_that_names_no_store_is_still_replayed() {
+    let (_first, first_s3) = Fake::start(Endpoint::FailsOnce(500, "InternalError")).await;
+    let (second, second_s3) = Fake::start(Endpoint::Aws).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = leave_a_pending_write(first_s3, dir.path()).await;
+    let name = file.file_name().unwrap().to_str().unwrap();
+    let unnamed = name.rsplit('-').next().unwrap();
+    std::fs::rename(&file, file.with_file_name(unnamed)).unwrap();
+
+    assert_eq!(recover(second_s3, dir.path()).await, (1, 0));
+    assert_eq!(second.keys(), ["k"]);
 }

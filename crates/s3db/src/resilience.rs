@@ -101,10 +101,10 @@ pub struct ResilienceConfig {
     /// fully configurable — a config file overrides it like any other field
     /// here, this just removes the option to end up with nothing set.
     ///
-    /// One directory per backend: several processes may share it (each
-    /// spools to its own file), but two *different* backends must not, since
-    /// recovery replays every orphaned file under it onto its own `inner` —
-    /// see [`crate::spool`].
+    /// Several processes may share it (each spools to its own file), and so
+    /// may different `s3`/`r2` backends. A driver from outside this crate needs
+    /// one to itself, since recovery replays orphaned files onto its own
+    /// `inner` — see [`crate::spool`].
     pub local_dir: PathBuf,
     /// This and the next two are each lane's limit; zero is taken as one.
     pub max_concurrent_get: usize,
@@ -157,15 +157,18 @@ pub fn build_resilient_backend(
     metrics: SharedMetrics,
 ) -> ResilientBackend {
     let is_local = inner.as_any().downcast_ref::<crate::local::LocalBackend>().is_some();
+    // Asked here, while the driver is still in hand.
+    let spool_owner = crate::spool::owner_of(inner.as_ref());
     let throttled: Arc<dyn Backend> = Arc::new(ThrottledBackend::new(inner, &config));
     let retried: Arc<dyn Backend> = Arc::new(RetryBackend::new(throttled, config.max_retries, config.base_backoff));
     let cached: Arc<dyn Backend> = Arc::new(CachedBackend::new(retried, config.cache.clone()));
     let (spooled, spool): (Arc<dyn Backend>, Option<Arc<crate::spool::SpooledBackend>>) = if is_local {
         (cached, None)
     } else {
-        let spool = Arc::new(crate::spool::SpooledBackend::new(
+        let spool = Arc::new(crate::spool::SpooledBackend::with_owner(
             cached,
             config.local_dir.join("spool"),
+            spool_owner,
         ));
         (Arc::clone(&spool) as Arc<dyn Backend>, Some(spool))
     };

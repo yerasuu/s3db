@@ -60,6 +60,7 @@ use aws_sdk_s3::operation::list_objects_v2::builders::ListObjectsV2FluentBuilder
 use aws_sdk_s3::primitives::ByteStream;
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::result::SdkError;
+use sha2::{Digest, Sha256};
 #[cfg(feature = "streaming")]
 use std::path::Path;
 use std::sync::OnceLock;
@@ -102,6 +103,8 @@ const WRONG_ETAG: &str = "\"00000000000000000000000000000000\"";
 pub struct S3Backend {
     client: Client,
     bucket: String,
+    /// See [`S3Backend::spool_owner`].
+    spool_owner: String,
     /// Whether `DELETE` honours `If-Match` here, once a probe has told.
     conditional_delete: OnceLock<bool>,
 }
@@ -168,6 +171,14 @@ impl S3Backend {
             true,
             false,
         )
+    }
+
+    /// Names the store behind this backend, the same from one run to the next,
+    /// so that [`crate::spool`] doesn't replay writes meant for another one
+    /// that shares its directory. Credentials and region stay out of it: they
+    /// change without the store changing.
+    pub(crate) fn spool_owner(&self) -> &str {
+        &self.spool_owner
     }
 
     /// Sends the `GET` of a streaming download and returns once its headers are
@@ -248,6 +259,7 @@ impl S3Backend {
         Ok(S3Backend {
             client: Client::from_conf(builder.build()),
             bucket: bucket.to_string(),
+            spool_owner: spool_owner(endpoint_url, bucket),
             conditional_delete: OnceLock::new(),
         })
     }
@@ -323,6 +335,15 @@ impl S3Backend {
             .retry_config(RetryConfig::disabled())
             .timeout_config(call_timeouts(body_len, 1))
     }
+}
+
+/// [`S3Backend::spool_owner`]: a digest, since it goes into a file name.
+/// Without an endpoint the store is AWS, where bucket names are unique.
+fn spool_owner(endpoint_url: Option<&str>, bucket: &str) -> String {
+    let endpoint = endpoint_url.unwrap_or_default().trim_end_matches('/');
+    let digest = Sha256::digest(format!("{endpoint}\0{bucket}"));
+    let short: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("s3-{short}")
 }
 
 /// Time limits for a call whose request carries `body_len` bytes and that the

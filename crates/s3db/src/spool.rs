@@ -86,9 +86,15 @@
 //! be decoded is logged, left where it is and counted as still pending, and
 //! the sweep goes on. The writes in the other files are owed all the same.
 //!
-//! The spool directory belongs to exactly one backend: recovery replays a
-//! sibling's intents onto *this* instance's `inner`, so two backends sharing
-//! a directory would replay each other's writes onto the wrong store.
+//! `s3`/`r2` backends may share a spool directory: each file is named after the
+//! endpoint and bucket its writes are for, and only a backend for the same ones
+//! adopts it. Writes left under an endpoint or bucket that the configuration no
+//! longer names wait there until it does again.
+//!
+//! Otherwise the directory belongs to exactly one backend: recovery replays a
+//! sibling's intents onto *this* instance's `inner`. That goes for a driver
+//! from outside this crate, for an `s3`/`r2` one wrapped before it gets here,
+//! and for files written before owners were named, which any backend adopts.
 
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage};
 use anyhow::{Context, Result};
@@ -127,6 +133,9 @@ fn random_op_id() -> Result<String> {
 /// writes are destined for.
 struct WriteSpool {
     root: PathBuf,
+    /// The store the writes are for, when the backend can name it. It leads
+    /// this instance's file name, and recovery leaves other owners' files be.
+    owner: Option<String>,
     own: OnceCell<(PathBuf, Arc<Database>)>,
     /// Op ids a task of this process is acting on — see [`Claim`]. A plain
     /// lock over a set: held only for one insert or remove, never across an
@@ -156,9 +165,10 @@ impl Drop for Claim<'_> {
 }
 
 impl WriteSpool {
-    fn new(root: impl Into<PathBuf>) -> Self {
+    fn new(root: impl Into<PathBuf>, owner: Option<String>) -> Self {
         WriteSpool {
             root: root.into(),
+            owner,
             own: OnceCell::new(),
             claimed: Mutex::new(HashSet::new()),
             released: Notify::new(),
@@ -196,7 +206,12 @@ impl WriteSpool {
         let (_, db) = self
             .own
             .get_or_try_init(|| async {
-                let path = self.root.join(format!("{}.{DB_EXTENSION}", random_op_id()?));
+                let id = random_op_id()?;
+                let stem = match &self.owner {
+                    Some(owner) => format!("{owner}-{id}"),
+                    None => id,
+                };
+                let path = self.root.join(format!("{stem}.{DB_EXTENSION}"));
                 let root = self.root.clone();
                 tokio::task::spawn_blocking(move || -> Result<(PathBuf, Arc<Database>)> {
                     std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
@@ -245,6 +260,17 @@ impl WriteSpool {
         clear_intent_in(Arc::clone(self.database().await?), op_id.to_string()).await
     }
 
+    /// A file with no owner in its name may be anyone's: it was written by
+    /// an earlier version, or by a backend that can't name its store. Those
+    /// are replayed as they always were.
+    fn may_adopt(&self, path: &Path) -> bool {
+        let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
+        match stem.rsplit_once('-') {
+            Some((owner, _)) => self.owner.as_deref() == Some(owner),
+            None => true,
+        }
+    }
+
     /// Sibling spool files under `root` old enough to be adopted — see
     /// [`MIN_ORPHAN_AGE`]. Whether one is actually abandoned is only known
     /// once opening it succeeds.
@@ -262,7 +288,10 @@ impl WriteSpool {
             .with_context(|| format!("listing {}", self.root.display()))?
         {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some(DB_EXTENSION) || Some(&path) == own.as_ref() {
+            if path.extension().and_then(|e| e.to_str()) != Some(DB_EXTENSION)
+                || Some(&path) == own.as_ref()
+                || !self.may_adopt(&path)
+            {
                 continue;
             }
             let old_enough = entry
@@ -383,6 +412,14 @@ async fn open_if_unlocked(path: PathBuf) -> Result<Option<Arc<Database>>> {
     .context("spool open task panicked")?
 }
 
+/// The store `driver` writes to, if it is one that can tell.
+pub(crate) fn owner_of(driver: &dyn Backend) -> Option<String> {
+    driver
+        .as_any()
+        .downcast_ref::<crate::s3::S3Backend>()
+        .map(|s3| s3.spool_owner().to_string())
+}
+
 tokio::task_local! {
     /// Set around a write that must not be replayed. Not a parameter of
     /// [`Backend::put_cas`]: every decorator, those outside this crate
@@ -437,12 +474,20 @@ impl std::fmt::Debug for SpooledBackend {
 }
 
 impl SpooledBackend {
-    /// `spool_root` must belong to this backend alone — see this module's
-    /// doc comment for what recovery does with every file under it.
+    /// `spool_root` may be shared by `s3`/`r2` backends, each replaying only
+    /// its own writes. Any other `inner` needs a directory to itself — see this
+    /// module's doc comment.
     pub fn new(inner: Arc<dyn Backend>, spool_root: impl Into<PathBuf>) -> Self {
+        let owner = owner_of(inner.as_ref());
+        Self::with_owner(inner, spool_root, owner)
+    }
+
+    /// [`Self::new`] for an `inner` that wraps the driver, which then can't be
+    /// asked for the owner.
+    pub(crate) fn with_owner(inner: Arc<dyn Backend>, spool_root: impl Into<PathBuf>, owner: Option<String>) -> Self {
         SpooledBackend {
             inner,
-            spool: WriteSpool::new(spool_root),
+            spool: WriteSpool::new(spool_root, owner),
         }
     }
 
