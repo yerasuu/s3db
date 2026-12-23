@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 use futures::future::BoxFuture;
 use s3db::{
     Backend, CacheConfig, CachedBackend, Cas, Cipher, CipherAlgorithm, DeleteOutcome, LocalBackend, LocalEngine,
-    LocalParams, Segment, ShardedIndex, put_json,
+    LocalParams, NoopMetrics, Segment, ShardEpoch, ShardedIndex, put_json,
 };
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -694,5 +694,43 @@ async fn a_claim_withdrawn_while_it_is_being_moved_is_held_only_if_acknowledged(
         let held = resolve(inner.as_ref(), &name).await;
         assert_eq!(held == Some(owner("first")), told, "{context}: {held:?}");
         assert!(told || rival, "{context}: nobody else wants it");
+    }
+}
+
+/// Layouts no rebalance writes. Taken at their word, some mean listing
+/// billions of shards.
+#[tokio::test]
+async fn an_impossible_shard_layout_is_an_error() {
+    for (prefix_bits, prev_prefix_bits) in [(31, None), (21, Some(20)), (2, Some(31)), (2, Some(2)), (0, Some(0))] {
+        let context = format!("{prefix_bits} {prev_prefix_bits:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let backend = local(dir.path());
+        let backend = backend.as_ref();
+        let epoch = ShardEpoch {
+            epoch: 1,
+            prefix_bits,
+            prev_prefix_bits,
+        };
+        put_json(backend, &format!("ns/name/{EPOCH}"), &epoch, None, &cipher())
+            .await
+            .unwrap();
+        let (idx, cipher) = (index(), cipher());
+
+        let all = async {
+            [
+                idx.occupancy(backend, &cipher, &NoopMetrics).await.err(),
+                idx.maybe_rebalance(backend, &cipher, &NoopMetrics, 1).await.err(),
+                idx.complete_rebalance(backend, &cipher).await.err(),
+                idx.begin_rebalance(backend, &cipher).await.err(),
+                idx.claim_once(backend, &cipher, "a", &owner("a")).await.err(),
+                idx.resolve::<String>(backend, &cipher, "a").await.err(),
+                idx.release(backend, &cipher, "a").await.err(),
+            ]
+        };
+        let errors = tokio::time::timeout(std::time::Duration::from_secs(20), all).await;
+        for (call, error) in errors.expect(&context).into_iter().enumerate() {
+            let error = error.unwrap_or_else(|| panic!("{context}: call {call} went ahead"));
+            assert!(error.to_string().contains("shard layout"), "{context}: {error:#}");
+        }
     }
 }

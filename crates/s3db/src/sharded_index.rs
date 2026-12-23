@@ -192,13 +192,32 @@ impl ShardedIndex {
 
     /// The epoch as stored right now, refreshing this handle's cache on the way.
     async fn fetch_epoch(&self, backend: &dyn Backend, cipher: &Cipher, read: Read) -> Result<ShardEpoch> {
+        let (epoch, _etag) = self.stored_epoch(backend, cipher, read).await?;
+        *self.epoch_cache.lock().unwrap() = Some((Instant::now(), epoch));
+        Ok(epoch)
+    }
+
+    /// The epoch record and its etag, checked: its bits decide how many shards
+    /// get listed, up to 2^31 of them if a damaged record was believed.
+    async fn stored_epoch(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        read: Read,
+    ) -> Result<(ShardEpoch, Option<String>)> {
         let key = self.epoch_key();
-        let (epoch, _etag) = match read {
+        let (epoch, etag) = match read {
             Read::Cached => get_json::<ShardEpoch>(backend, &key, cipher).await?,
             Read::Uncached => get_json_uncached::<ShardEpoch>(backend, &key, cipher).await?,
         };
-        *self.epoch_cache.lock().unwrap() = Some((Instant::now(), epoch));
-        Ok(epoch)
+        if epoch.prefix_bits > MAX_PREFIX_BITS || epoch.prev_prefix_bits.is_some_and(|prev| prev >= epoch.prefix_bits) {
+            bail!(
+                "{key} holds an impossible shard layout: {} bits, {:?} before",
+                epoch.prefix_bits,
+                epoch.prev_prefix_bits
+            );
+        }
+        Ok((epoch, etag))
     }
 
     fn epoch_kept_changing(&self) -> anyhow::Error {
@@ -423,7 +442,7 @@ impl ShardedIndex {
     /// Refuses if a rebalance is already in flight -- callers should check
     /// [`Self::occupancy`]/retry, not stack rebalances.
     pub async fn begin_rebalance(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
-        let (mut epoch, etag) = get_json_uncached::<ShardEpoch>(backend, &self.epoch_key(), cipher).await?;
+        let (mut epoch, etag) = self.stored_epoch(backend, cipher, Read::Uncached).await?;
         if epoch.prev_prefix_bits.is_some() {
             bail!("a rebalance is already in progress for {}/{}", self.root, self.kind);
         }
@@ -461,11 +480,11 @@ impl ShardedIndex {
     /// that landed since the entry was read. On a backend without it this
     /// fails and the rebalance stays in flight, with every entry reachable.
     pub async fn complete_rebalance(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
-        let (epoch, etag) = get_json_uncached::<ShardEpoch>(backend, &self.epoch_key(), cipher).await?;
+        let (epoch, etag) = self.stored_epoch(backend, cipher, Read::Uncached).await?;
         let Some(prev_bits) = epoch.prev_prefix_bits else {
             return Ok(());
         };
-        let old_shard_count = 1u32 << prev_bits.min(31);
+        let old_shard_count = 1u32 << prev_bits;
 
         // Copy in passes rather than once: a claimant that read the epoch
         // before this rebalance began can still land a write on the old
@@ -547,7 +566,7 @@ impl ShardedIndex {
         metrics: &dyn MetricsRecorder,
     ) -> Result<Vec<usize>> {
         let epoch = self.current_epoch(backend, cipher, Read::Cached).await?;
-        let shard_count = 1u32 << epoch.prefix_bits.min(31);
+        let shard_count = 1u32 << epoch.prefix_bits;
         let mut counts = Vec::with_capacity(shard_count as usize);
         let kind = escape_label_value(&self.kind);
         for shard in 0..shard_count {
