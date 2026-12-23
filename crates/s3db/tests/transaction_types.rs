@@ -170,12 +170,10 @@ struct Lock {
     acquired_at_ms: u64,
 }
 
-#[tokio::test]
-#[allow(deprecated)]
-async fn a_record_without_the_new_field_is_still_finished() {
+/// Leaves behind what a process that died right after committing a write of 5 to
+/// `a` does.
+async fn commit_unapplied(backend: &dyn Backend, cipher: &Cipher) {
     use base64::Engine;
-    let dir = tempfile::tempdir().unwrap();
-    let (backend, cipher) = open(dir.path(), LocalEngine::Files);
     let record = OldRecord {
         txn_id: "old".into(),
         status: "Committed",
@@ -191,15 +189,41 @@ async fn a_record_without_the_new_field_is_still_finished() {
         acquired_at_ms: 1,
     };
     let lock_name = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("a");
-    put_json(&backend, ".conf/txn-update/old.json", &record, None, &cipher)
+    put_json(backend, ".conf/txn-update/old.json", &record, None, cipher)
         .await
         .unwrap();
-    put_json(&backend, &format!("{LOCKS}{lock_name}.json"), &lock, None, &cipher)
+    put_json(backend, &format!("{LOCKS}{lock_name}.json"), &lock, None, cipher)
         .await
         .unwrap();
+}
 
-    let recovered = recover_stale_updates(&backend, &cipher, Duration::ZERO).await.unwrap();
+async fn assert_recovered(backend: &dyn Backend, cipher: &Cipher) {
+    let recovered = recover_stale_updates(backend, cipher, Duration::ZERO).await.unwrap();
     assert_eq!(recovered, 1);
-    assert_eq!(s3db::get_json::<u32>(&backend, "a", &cipher).await.unwrap().0, 5);
-    assert!(list_all_keys(&backend, ".conf/").await.unwrap().is_empty());
+    assert_eq!(s3db::get_json::<u32>(backend, "a", cipher).await.unwrap().0, 5);
+    assert!(list_all_keys(backend, ".conf/").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn a_record_without_the_new_field_is_still_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = open(dir.path(), LocalEngine::Files);
+    commit_unapplied(&backend, &cipher).await;
+    assert_recovered(&backend, &cipher).await;
+}
+
+/// Comparing it with the value to write must not overflow the stack, which
+/// aborts the process.
+#[tokio::test]
+#[allow(deprecated)]
+async fn a_record_is_finished_over_a_value_nested_too_deeply() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = open(dir.path(), LocalEngine::Files);
+    let mut plain = vec![0x91; 1000];
+    plain.push(0xc0);
+    let sealed = cipher.seal("a", &plain, s3db::cipher::CompressionStrategy::None);
+    backend.put_cas("a", sealed.unwrap(), None).await.unwrap();
+    commit_unapplied(&backend, &cipher).await;
+    assert_recovered(&backend, &cipher).await;
 }

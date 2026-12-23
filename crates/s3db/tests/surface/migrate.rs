@@ -382,3 +382,39 @@ async fn the_schema_object_is_not_itself_migrated() {
     assert_eq!(report.scanned, 2, "only the two real entries: {report:?}");
     assert_eq!(WORKS.list_names(backend.as_ref()).await.unwrap().len(), 2);
 }
+
+/// Entries stored before nesting had a limit: a migration is the only thing that
+/// still reads them.
+#[tokio::test]
+async fn entries_nested_too_deeply_to_read_are_flattened_by_a_migration() {
+    use serde_json::Value;
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher(dir.path());
+    let mut plain = vec![0x91; 300];
+    plain.push(0xc0);
+    for name in ["kept", "deleted"] {
+        let key = WORKS.key(name).unwrap();
+        let sealed = cipher.seal(&key, &plain, s3db::cipher::CompressionStrategy::None);
+        backend.put_cas(&key, sealed.unwrap(), None).await.unwrap();
+    }
+    WORKS.delete(backend.as_ref(), &cipher, "deleted").await.unwrap();
+
+    let restored = WORKS.restore::<Value>(backend.as_ref(), &cipher, "deleted").await;
+    let error = format!("{:#}", restored.unwrap_err());
+    assert!(error.contains("nests"), "{error}");
+    assert_eq!(backend.get("works/deleted.json").await.unwrap().1, None);
+
+    let flatten = |_: Value| Ok(Rewrite::Write("flat"));
+    let entries = migrate_entries(&backend, &cipher, &WORKS, 1, "flatten", flatten).await;
+    assert_eq!(entries.unwrap().rewritten, 1);
+    let archives = migrate_history(&backend, &cipher, &WORKS, 1, "flatten", flatten).await;
+    assert_eq!(archives.unwrap().rewritten, 1);
+    WORKS
+        .restore::<Value>(backend.as_ref(), &cipher, "deleted")
+        .await
+        .unwrap();
+    for name in ["kept", "deleted"] {
+        let (value, _) = WORKS.get::<Value>(backend.as_ref(), &cipher, name).await.unwrap();
+        assert_eq!(value, Some("flat".into()));
+    }
+}

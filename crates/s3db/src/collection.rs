@@ -8,7 +8,7 @@ use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::naming::{ensure_creatable, validate_new_name, validate_path};
-use crate::payload::{delete_object, get_json, get_json_uncached, list_all_keys, put_json};
+use crate::payload::{decode, delete_object, get_json, get_json_uncached, list_all_keys, put_json};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1046,7 +1046,8 @@ impl Collection {
     /// again since, and writing over it would lose that value. Nothing changes
     /// then. Delete or move the new one first, or read the old one with
     /// [`Self::get_version`]. Also when there is nothing to restore, or the
-    /// archived version can't be read as a `T`.
+    /// archived version can't be read as a `T`. One that nests 256 arrays or maps
+    /// or more can't, until [`crate::migrate::migrate_history`] flattens it.
     pub async fn restore<T: Serialize + DeserializeOwned + Default>(
         &self,
         backend: &dyn Backend,
@@ -1064,7 +1065,7 @@ impl Collection {
         let deleted = cipher
             .open(&history_key, &sealed)
             .with_context(|| format!("couldn't open {history_key}"))?;
-        crate::msgpack::from_slice::<T>(&deleted).with_context(|| format!("{history_key} is invalid"))?;
+        decode::<T>(&history_key, &deleted)?;
         self.write_restored(backend, cipher, name, &deleted, &etag).await?;
         if let Some(tomb_etag) = tomb_etag {
             // Only the tombstone read above: the entry may have been deleted

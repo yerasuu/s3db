@@ -7,6 +7,10 @@
 - `atomic::put_with_index` refuses a row or a pointer over `MAX_OBJECT_BYTES`
   (256 KiB), as every other write of an entry does. One already stored can still
   be read, but not written again at that size.
+- `Collection::restore` refuses an archived entry that nests 256 arrays or maps
+  or more, instead of bringing back one that no read accepts. Flatten it first
+  with `migrate::migrate_history`. Neither that check nor finishing an
+  interrupted `run_update` over such a value can overflow the stack any more.
 
 ## v0.7.0 - 2026-12-23
 

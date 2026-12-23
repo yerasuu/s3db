@@ -6,6 +6,7 @@
 //! one and binary in the other), and JSON has no NaN. Such a value goes along in
 //! MessagePack as well.
 
+use crate::payload::MAX_DEPTH;
 use crate::txn::sealed_hash;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -49,7 +50,8 @@ pub(crate) fn is_stored(plain: &[u8], json: &Value, packed: Option<&Packed>) -> 
     match (packed, plaintext(json, packed)) {
         (Some(_), Ok(expected)) => plain == expected,
         // By value: a map may have been written with its keys in another order.
-        _ => crate::msgpack::from_slice::<Value>(plain).is_ok_and(|stored| stored == *json),
+        // One that nests deeper isn't ours: the record it came from can't hold it.
+        _ => crate::msgpack::from_slice_up_to::<Value>(MAX_DEPTH, plain).is_ok_and(|stored| stored == *json),
     }
 }
 
