@@ -110,6 +110,10 @@ Changes since v0.6.3.
   could add a member (to a group of administrators, say) by creating an object
   with the right name. An entry that doesn't open is an error.
   `members_unverified` and `count_unverified` still answer from the listing.
+- `Collection::list_all`, `find_all` and `MultiIndex::members_with` return an
+  error when an entry can't be read, opened or parsed. They used to leave it
+  out, so a wrong key looked like an empty collection. An entry deleted while
+  listing is still left out.
 - Creating an entry or a blob whose name is longer than 512 bytes is an error
   (`Collection::put`, `put_versioned` and `update`, `Blob::put`,
   `atomic::put_with_index`). One already stored can still be read, overwritten,

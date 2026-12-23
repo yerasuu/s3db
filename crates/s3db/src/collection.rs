@@ -1075,10 +1075,16 @@ impl Collection {
         Ok(found_etag.is_some().then_some(value))
     }
 
-    /// Every stored value, fetched concurrently. Missing/failed fetches are
-    /// dropped rather than propagated (a name can vanish between the list
-    /// and the get); unordered — sort by whatever field matters to the
-    /// caller.
+    /// Every stored value, fetched concurrently; unordered — sort by whatever
+    /// field matters to the caller. An entry deleted between the list and its
+    /// get is left out.
+    ///
+    /// # Errors
+    ///
+    /// When any other entry can't be read, opened or parsed: without it the
+    /// answer would look complete, down to an empty collection under the wrong
+    /// key. To get at the rest, load [`Self::list_names`] one by one, or with
+    /// [`BatchLoader`], which gives a result per key.
     ///
     /// Concurrency is bounded by [`MemoryBudget::default`]. Use
     /// [`Self::list_all_with_budget`] to size it for the memory the calling
@@ -1117,14 +1123,8 @@ impl Collection {
         for name in &names {
             keys.push(self.key(name)?);
         }
-        let loaded = BatchLoader::new(budget).load_many::<T>(backend, cipher, keys).await;
-        // Same tolerance as before: a name that vanished between the list
-        // and the get (`Ok(None)`), or a fetch that genuinely failed
-        // (`Err`), is dropped rather than failing the whole listing.
-        Ok(loaded
-            .into_values()
-            .filter_map(|result| result.ok().flatten())
-            .collect())
+        let loaded = BatchLoader::new(budget).load_listed::<T>(backend, cipher, keys).await?;
+        Ok(loaded.into_iter().flatten().collect())
     }
 
     /// [`Self::list_all`] plus an in-memory filter. **O(n) in the
@@ -1133,7 +1133,8 @@ impl Collection {
     /// filter, only appropriate for admin/debug tooling or genuinely small
     /// collections. A field that needs fast lookup by value belongs behind
     /// a [`crate::SecondaryIndex`] instead, maintained on write, not
-    /// scanned on read.
+    /// scanned on read. Fails like [`Self::list_all`], whatever the predicate
+    /// would have said of the entry.
     pub async fn find_all<T>(
         &self,
         backend: &Arc<dyn Backend>,

@@ -217,8 +217,8 @@ impl MultiIndex {
     /// under `budget`. For an index whose payload is a denormalized copy the
     /// reader needs (a title, a status) rather than `()`.
     ///
-    /// Members whose payload fails to open are dropped, like
-    /// [`crate::Collection::list_all`].
+    /// Fails like [`Self::members`], and also when a payload isn't a `T`. A
+    /// membership removed between the listing and its read is left out.
     pub async fn members_with<T>(
         &self,
         backend: &Arc<dyn Backend>,
@@ -232,15 +232,12 @@ impl MultiIndex {
         let prefix = self.members_prefix(raw)?;
         let members = self.members_unverified(backend.as_ref(), raw).await?;
         let keys: Vec<String> = members.iter().map(|member| format!("{prefix}{member}.json")).collect();
-        let mut loaded = BatchLoader::new(budget).load_many::<T>(backend, cipher, keys).await;
-        let mut out = Vec::with_capacity(members.len());
-        for member in members {
-            let key = format!("{prefix}{member}.json");
-            if let Some(Ok(Some(payload))) = loaded.remove(&key) {
-                out.push((member, payload));
-            }
-        }
-        Ok(out)
+        let loaded = BatchLoader::new(budget).load_listed::<T>(backend, cipher, keys).await?;
+        Ok(members
+            .into_iter()
+            .zip(loaded)
+            .filter_map(|(member, payload)| Some((member, payload?)))
+            .collect())
     }
 
     /// How many members `raw` has, each one verified: the length of

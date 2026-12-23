@@ -9,7 +9,7 @@
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::payload::{MAX_OBJECT_BYTES, get_json};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -103,5 +103,28 @@ impl BatchLoader {
             }
         }
         out
+    }
+
+    /// [`Self::load_many`] for keys that came from a listing: one value per
+    /// key, in their order, `None` for one deleted since. Anything else is an
+    /// error, because the caller's own caller couldn't tell a short answer from
+    /// a complete one.
+    pub(crate) async fn load_listed<T>(
+        &self,
+        backend: &Arc<dyn Backend>,
+        cipher: &Arc<Cipher>,
+        keys: Vec<String>,
+    ) -> Result<Vec<Option<T>>>
+    where
+        T: DeserializeOwned + Default + Send + 'static,
+    {
+        let mut loaded = self.load_many::<T>(backend, cipher, keys.iter().cloned()).await;
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            // No result at all is a fetch task that panicked, not a missing key.
+            let result = loaded.remove(&key).context("its fetch died");
+            out.push(result.flatten().with_context(|| format!("couldn't load {key}"))?);
+        }
+        Ok(out)
     }
 }
