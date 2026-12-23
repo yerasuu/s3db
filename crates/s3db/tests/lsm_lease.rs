@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 /// Gone by the time anyone else looks, as it is for a process whose clock runs
 /// ahead of the holder's.
@@ -35,6 +36,10 @@ struct Overtaken {
     fail_next_read: AtomicBool,
     /// As in a driver from before `delete_cas` existed.
     without_delete_cas: bool,
+    /// SSTable uploads say they arrived and wait to be let go.
+    hold_uploads: AtomicBool,
+    arrived: Semaphore,
+    let_go: Semaphore,
 }
 
 /// How a renewal can stop halfway without anybody else taking the lease.
@@ -64,6 +69,9 @@ impl Overtaken {
             next_write: Mutex::new(None),
             fail_next_read: AtomicBool::new(false),
             without_delete_cas: false,
+            hold_uploads: AtomicBool::new(false),
+            arrived: Semaphore::new(0),
+            let_go: Semaphore::new(0),
         }
     }
 
@@ -103,6 +111,10 @@ impl Backend for Overtaken {
     }
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        if key.ends_with(".sst") && self.hold_uploads.load(Ordering::SeqCst) {
+            self.arrived.add_permits(1);
+            self.let_go.acquire().await.unwrap().forget();
+        }
         let interrupted = self.next_write.lock().unwrap().take();
         if matches!(interrupted, Some(Interrupted::Lost)) {
             bail!("connection reset");
@@ -322,4 +334,83 @@ async fn renewing_a_lease_keeps_the_time_it_was_acquired_at() {
     let renewed = stored().await;
     assert_eq!(renewed.acquired_at_ms, acquired.acquired_at_ms);
     assert!(renewed.renewed_at_ms > acquired.renewed_at_ms);
+}
+
+async fn leased_table(backend: &Arc<Overtaken>, dir: &Path) -> Table {
+    let lease = backend.acquire(TTL).await.unwrap();
+    let config = TableConfig::new(backend.clone(), cipher(), "t", dir.join("t.wal")).with_writer_lease(lease);
+    Table::open(config).await.unwrap()
+}
+
+/// Its last renewal is still recent by its own clock, which is no reason to go
+/// on once the bucket said that the table is someone else's. The taker has the
+/// same id: that one gets a live lease at once.
+#[tokio::test]
+async fn a_table_told_its_lease_is_lost_stops_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(Overtaken::new(dir.path(), "first"));
+    let table = leased_table(&backend, dir.path()).await;
+    table.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
+    backend.take_over().await;
+
+    let error = table.renew_lease().await.unwrap_err().to_string();
+    assert!(error.contains("lease lost"), "{error}");
+    let refused = [
+        table.put(b"k".to_vec(), b"w".to_vec()).await,
+        table.delete(b"k".to_vec()).await,
+        table.flush().await.map(|_| ()),
+        table.compact().await.map(|_| ()),
+        table.renew_lease().await,
+    ];
+    for answer in refused {
+        let error = answer.unwrap_err().to_string();
+        assert!(error.contains("lost"), "{error}");
+    }
+    assert!(backend.list_prefix("t/sst/").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_flush_does_not_publish_once_its_lease_is_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(Overtaken::new(dir.path(), "second"));
+    let table = leased_table(&backend, dir.path()).await;
+    table.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
+    backend.hold_uploads.store(true, Ordering::SeqCst);
+
+    let losing_the_lease = async {
+        backend.arrived.acquire().await.unwrap().forget();
+        backend.inner.delete("t/WRITER-LEASE.json").await.unwrap();
+        backend.take_over().await;
+        table.renew_lease().await.unwrap_err();
+        backend.let_go.add_permits(1);
+    };
+    let (flushed, ()) = tokio::join!(table.flush(), losing_the_lease);
+    assert!(flushed.is_err(), "published after losing the lease");
+    assert!(backend.get("t/MANIFEST.json").await.unwrap().1.is_none());
+    // The row is still where the next writer of this log can find it.
+    assert_eq!(table.get(b"k").await.unwrap(), Some(b"v".to_vec()));
+}
+
+/// Whoever comes next would load a manifest from before that flush.
+#[tokio::test]
+async fn releasing_waits_for_a_flush_under_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(Overtaken::new(dir.path(), "second"));
+    let table = leased_table(&backend, dir.path()).await;
+    table.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
+    backend.hold_uploads.store(true, Ordering::SeqCst);
+
+    let releasing = async {
+        backend.arrived.acquire().await.unwrap().forget();
+        let release = table.release_lease();
+        tokio::pin!(release);
+        let early = tokio::time::timeout(Duration::from_millis(100), &mut release).await;
+        assert!(early.is_err(), "released in the middle of a flush");
+        assert_eq!(backend.holder().await.as_deref(), Some("first"));
+        backend.let_go.add_permits(1);
+        release.await;
+    };
+    let (flushed, ()) = tokio::join!(table.flush(), releasing);
+    assert!(flushed.unwrap().is_some());
+    assert_eq!(backend.holder().await, None);
 }

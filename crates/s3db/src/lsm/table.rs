@@ -332,6 +332,11 @@ impl Table {
         match &*self.lease.lock().await {
             LeaseState::Unleased => Ok(()),
             LeaseState::Held(lease) if lease.looks_valid() => Ok(()),
+            LeaseState::Held(lease) if lease.is_lost() => anyhow::bail!(
+                "{}: the writer lease of {:?} was lost to another holder -- this handle may no longer write",
+                self.root,
+                lease.holder_id()
+            ),
             LeaseState::Held(lease) => anyhow::bail!(
                 "{}: writer lease held by {:?} has expired locally -- renew it before writing again",
                 self.root,
@@ -347,8 +352,8 @@ impl Table {
     /// Extends this table's writer lease, if it has one. No-op otherwise, so a
     /// caller's renewal timer doesn't have to know whether a lease is in play.
     ///
-    /// Errors if the lease was taken over, which is the signal to stop writing:
-    /// another process now believes it owns this table.
+    /// Errors if the lease was taken over: another process now believes it owns
+    /// this table, so this handle refuses to write from then on.
     pub async fn renew_lease(&self) -> Result<()> {
         match &mut *self.lease.lock().await {
             LeaseState::Held(lease) => lease.renew(self.backend.as_ref(), &self.cipher).await,
@@ -365,7 +370,11 @@ impl Table {
     /// Gives up this table's writer lease so the next writer doesn't have to
     /// wait out its TTL. Writes are refused afterwards — the handle keeps its
     /// data, it just no longer holds the right to publish it.
+    ///
+    /// Waits for a flush under way: one that landed after the next writer opened
+    /// the table would put older rows on top of its own.
     pub async fn release_lease(&self) {
+        let _flush_guard = self.flush_lock.lock().await;
         let mut state = self.lease.lock().await;
         if let LeaseState::Held(lease) = std::mem::replace(&mut *state, LeaseState::Released) {
             lease.release(self.backend.as_ref(), &self.cipher).await;
@@ -827,6 +836,9 @@ impl Table {
                 Cas::Conflict => anyhow::bail!("SSTable key collision at {key} (should never happen)"),
             }
 
+            // The upload may have outlasted the lease, and whoever took it over
+            // may have published newer rows since.
+            self.ensure_writable().await?;
             // If this fails, the object stays in the bucket unreferenced
             // until a compaction sweeps it. Not deleted here: an error leaves
             // open whether the manifest was written after all.

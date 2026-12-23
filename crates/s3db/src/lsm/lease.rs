@@ -33,8 +33,8 @@
 //!
 //! It prevents the failure that actually happens: two instances of a service
 //! started against the same table. The holder renews on a timer and stops
-//! writing when renewal fails, so a process that loses its lease learns so
-//! within one renewal interval.
+//! writing when a renewal finds the lease taken over, so a process that loses
+//! its lease learns so within one renewal interval.
 //!
 //! It is **not a fence**. Between the moment a lease expires and the moment
 //! its holder notices, that holder can still write, and S3 has no way to
@@ -126,6 +126,9 @@ pub struct WriterLease {
     /// [`Self::looks_valid`] answers from, since asking the bucket on every
     /// write is exactly the cost a local WAL exists to avoid.
     renewed_at_ms: u64,
+    /// Set once a renewal found someone else's record. Final: whatever this
+    /// holder stores after that would be over theirs.
+    lost: bool,
 }
 
 impl WriterLease {
@@ -182,16 +185,21 @@ an LSM table supports one writer; open it read-only to read it",
             etag: Some(new_etag),
             unconfirmed: None,
             renewed_at_ms: now,
+            lost: false,
         })
     }
 
     /// Extends the lease. Errors if it was taken over — at which point the
     /// caller must stop writing, since another process now believes it owns
-    /// this table.
+    /// this table. That is final: [`Self::looks_valid`] is `false` from then on
+    /// and every later renewal fails too.
     ///
     /// Any other error (its message doesn't say "lease lost") leaves open
     /// whether the lease was extended. Calling this again settles it.
     pub async fn renew(&mut self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
+        if self.lost {
+            bail!("{}: writer lease lost earlier -- stop writing this table", self.root);
+        }
         let key = lease_key(&self.root);
         self.settle_unconfirmed(backend, &key).await?;
         let now = now_ms();
@@ -205,6 +213,8 @@ an LSM table supports one writer; open it read-only to read it",
         // Before the request, so it is kept if this future is dropped too.
         self.unconfirmed = Some(sealed.clone());
         let Some(etag) = store(backend, &key, &sealed, self.etag.as_deref()).await? else {
+            // Before asking who has it, which can fail.
+            self.lost = true;
             let (current, _etag) = get_json::<LeaseRecord>(backend, &key, cipher).await?;
             bail!(
                 "{}: writer lease lost to {:?} -- stop writing this table",
@@ -271,11 +281,17 @@ an LSM table supports one writer; open it read-only to read it",
     }
 
     /// Whether this holder still believes the lease is good, from the local
-    /// clock alone — no request. What [`Table`](super::Table) checks before
+    /// clock and what its last renewal found — no request. What [`Table`](super::Table) checks before
     /// accepting a write, since consulting the bucket per write would undo
     /// the entire reason the WAL is local.
     pub fn looks_valid(&self) -> bool {
-        now_ms().saturating_sub(self.renewed_at_ms) <= self.ttl.as_millis() as u64
+        !self.lost && now_ms().saturating_sub(self.renewed_at_ms) <= self.ttl.as_millis() as u64
+    }
+
+    /// Whether a renewal found the lease taken over, as opposed to this holder
+    /// just being late to renew it.
+    pub(super) fn is_lost(&self) -> bool {
+        self.lost
     }
 
     /// The table it was acquired for.
