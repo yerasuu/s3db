@@ -664,13 +664,22 @@ impl Collection {
         self.archive_history_timestamp(backend, cipher, name, etag).await
     }
 
-    /// Undoes a [`Self::delete`]: re-writes `name` from the archived
-    /// version its tombstone points at, then removes the tombstone that's
-    /// been hiding it. In that order deliberately -- if the tombstone
-    /// removal (best-effort, same as everywhere else) doesn't land, the
-    /// worst case is "restored but still hidden" (recoverable by retrying
-    /// just the tombstone delete); the reverse order could lose the object
-    /// being restored.
+    /// Undoes a [`Self::delete`]: re-writes `name` from the archived version
+    /// its tombstone points at, then removes the tombstone. In that order
+    /// deliberately -- the tombstone hides nothing, it is only the way back to
+    /// that version, so losing it first could lose the entry with it. If its
+    /// removal doesn't land, calling this again finishes it.
+    ///
+    /// The entry comes back byte for byte: `T` only has to be able to read it,
+    /// and fields it doesn't have are kept.
+    ///
+    /// # Errors
+    ///
+    /// When `name` holds a value other than the deleted one: it was created
+    /// again since, and writing over it would lose that value. Nothing changes
+    /// then. Delete or move the new one first, or read the old one with
+    /// [`Self::get_version`]. Also when there is nothing to restore, or the
+    /// archived version can't be read as a `T`.
     pub async fn restore<T: Serialize + DeserializeOwned + Default>(
         &self,
         backend: &dyn Backend,
@@ -682,41 +691,47 @@ impl Collection {
         let etag = tombstone
             .restore_etag
             .context("nothing to restore: no archived version for this name")?;
-        let value: T = self
-            .get_version(backend, cipher, name, &etag)
-            .await?
-            .context("archived version vanished mid-restore")?;
-        self.write_object_for_restore(backend, cipher, name, &value).await?;
+        let history_key = self.history_key(name, &etag)?;
+        let (sealed, archived) = backend.get(&history_key).await?;
+        archived.context("archived version vanished mid-restore")?;
+        let deleted = cipher
+            .open(&history_key, &sealed)
+            .with_context(|| format!("couldn't open {history_key}"))?;
+        rmp_serde::from_slice::<T>(&deleted).with_context(|| format!("{history_key} is invalid"))?;
+        self.write_restored(backend, cipher, name, &deleted, &etag).await?;
         delete_object(backend, &tombstone_key).await;
         Ok(())
     }
 
-    /// CAS-with-reread instead of a blind create-only write: the key
-    /// `name` restores to may still be occupied by an orphaned object a
-    /// failed [`Backend::delete_cas`] never actually cleared (see
-    /// [`PurgeState::Pending`]) -- in that case the restored value should
-    /// win, not bounce off a CAS conflict against bytes that were already
-    /// supposed to be gone. Also makes a repeated [`Self::restore`] call
-    /// idempotent instead of failing the second time on "already exists".
-    async fn write_object_for_restore<T: Serialize>(
+    /// Writes `deleted` back to `name` unless someone else's value is there.
+    /// `deleted_etag` is the version the delete was for.
+    async fn write_restored(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
-        value: &T,
+        deleted: &[u8],
+        deleted_etag: &str,
     ) -> Result<()> {
         let key = self.key(name)?;
-        let (_, mut expected_etag) = backend.get(&key).await?;
-        for _ in 0..3 {
-            match put_json(backend, &key, value, expected_etag.as_deref(), cipher).await? {
-                Cas::Ok => return Ok(()),
-                Cas::Conflict => {
-                    let (_, etag) = backend.get(&key).await?;
-                    expected_etag = etag;
+        for attempt in 0..MAX_UPDATE_ATTEMPTS {
+            let (sealed, live_etag) = backend.get(&key).await?;
+            // The deleted version itself means that the delete never landed
+            // (see [`PurgeState::Pending`]). It is written again even so: a
+            // purge of it may still be under way, and only a new etag stops it.
+            if live_etag.as_deref().is_some_and(|live| live != deleted_etag) {
+                if cipher.open(&key, &sealed).is_ok_and(|live| live == deleted) {
+                    return Ok(()); // by an earlier call that got this far
                 }
+                bail!("restore: {name} holds a different value, written after the delete; it was left as it is");
             }
+            let resealed = cipher.seal(&key, deleted, CompressionStrategy::None)?;
+            if backend.put_cas(&key, resealed, live_etag.as_deref()).await? == Cas::Ok {
+                return Ok(());
+            }
+            tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
         }
-        bail!("restore: too many CAS conflicts writing {name} (giving up after 3 attempts)")
+        bail!("restore: too many CAS conflicts writing {name} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
     }
 
     /// Every tombstone this collection currently has, with the name it

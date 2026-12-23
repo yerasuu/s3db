@@ -128,6 +128,9 @@ Changes since v0.6.3.
   the copy `restore` needs can't be stored, or when the entry can't be decrypted
   (it may be sealed under another key). They used to delete it for good.
   `Collection::delete_without_archive` removes such an entry on purpose.
+- `Collection::restore` refuses when the name holds a different value, written
+  after the delete, instead of replacing it. It also brings back fields the type
+  doesn't have.
 
 ### Security
 

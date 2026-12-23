@@ -183,3 +183,32 @@ async fn an_unconfirmed_delete_without_archive_is_an_error() {
         .unwrap();
     assert_eq!(value(&backend, &cipher).await, None);
 }
+
+/// The entry is still the very version the tombstone names. Restoring has to
+/// write it again: a purge still under way deletes by etag, and must not find
+/// the one it is looking for.
+#[tokio::test]
+async fn restore_calls_off_a_delete_that_never_landed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    write(&backend, &cipher, 1).await;
+    backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
+    USERS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+    let purging = tombstone(&backend, &cipher).await.unwrap().restore_etag.unwrap();
+
+    USERS.restore::<u32>(backend.as_ref(), &cipher, "a").await.unwrap();
+    assert_eq!(backend.delete_cas(ENTRY, &purging).await.unwrap(), Cas::Conflict);
+    assert_eq!(value(&backend, &cipher).await, Some(1));
+}
+
+#[tokio::test]
+async fn restore_does_not_replace_an_entry_created_while_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    write(&backend, &cipher, 1).await;
+    USERS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+
+    backend.next(Op::Put, ENTRY, update_to(&backend, &cipher, 2));
+    assert!(USERS.restore::<u32>(backend.as_ref(), &cipher, "a").await.is_err());
+    assert_eq!(value(&backend, &cipher).await, Some(2));
+}

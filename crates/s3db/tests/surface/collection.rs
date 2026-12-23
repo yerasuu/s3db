@@ -261,7 +261,7 @@ async fn restore_brings_back_the_deleted_value_and_clears_the_tombstone() {
 }
 
 #[tokio::test]
-async fn restore_overwrites_whatever_object_currently_occupies_the_key() {
+async fn restore_refuses_to_replace_an_entry_created_after_the_delete() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
@@ -269,16 +269,66 @@ async fn restore_overwrites_whatever_object_currently_occupies_the_key() {
         .await
         .unwrap();
     coll.delete(&backend, &cipher, "a").await.unwrap();
-    // Something re-occupies the now-empty key before the restore runs
-    // -- `write_object_for_restore`'s CAS-with-reread must still win,
-    // not bounce off a stale-etag conflict against it.
     coll.put(&backend, &cipher, "a", &Widget { count: 99 }, None)
         .await
         .unwrap();
 
+    let err = coll.restore::<Widget>(&backend, &cipher, "a").await.unwrap_err();
+    assert!(format!("{err:#}").contains("holds a different value"), "{err:#}");
+    let (value, _) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
+    assert_eq!(value, Some(Widget { count: 99 }));
+
+    // Refusing gave nothing up: the deleted value is still there to restore
+    // once the caller has decided what to do with the new one.
+    let (tombstone, _) = get_json::<Tombstone>(&backend, "widgets/.deleted/a.json", &cipher)
+        .await
+        .unwrap();
+    let archived = tombstone.restore_etag.unwrap();
+    assert_eq!(
+        coll.get_version::<Widget>(&backend, &cipher, "a", &archived)
+            .await
+            .unwrap(),
+        Some(Widget { count: 1 })
+    );
+}
+
+/// A restore whose last step failed is finished by calling it again.
+#[tokio::test]
+async fn restoring_twice_is_not_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher(dir.path());
+    let coll = Collection::new("widgets");
+    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+        .await
+        .unwrap();
+    coll.delete(&backend, &cipher, "a").await.unwrap();
+    let (tombstone, _) = backend.get("widgets/.deleted/a.json").await.unwrap();
     coll.restore::<Widget>(&backend, &cipher, "a").await.unwrap();
-    let (value, _etag) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
-    assert_eq!(value, Some(Widget { count: 1 }));
+    backend
+        .put_cas("widgets/.deleted/a.json", tombstone, None)
+        .await
+        .unwrap();
+
+    coll.restore::<Widget>(&backend, &cipher, "a").await.unwrap();
+    assert_eq!(backend.get("widgets/.deleted/a.json").await.unwrap().1, None);
+}
+
+/// What is restored is what was deleted, fields `T` doesn't know included.
+#[tokio::test]
+async fn restore_keeps_fields_the_type_does_not_have() {
+    #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+    struct Narrower {}
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher(dir.path());
+    let coll = Collection::new("widgets");
+    coll.put(&backend, &cipher, "a", &Widget { count: 7 }, None)
+        .await
+        .unwrap();
+    coll.delete(&backend, &cipher, "a").await.unwrap();
+
+    coll.restore::<Narrower>(&backend, &cipher, "a").await.unwrap();
+    let (value, _) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
+    assert_eq!(value, Some(Widget { count: 7 }));
 }
 
 #[tokio::test]
