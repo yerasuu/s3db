@@ -11,7 +11,7 @@ resolver = "2"
 # and bumping three files by hand is three chances to forget one.
 # `description` stays per-crate, being the field that genuinely differs.
 [workspace.package]
-version = "0.6.3"
+version = "0.7.0"
 edition = "2024"
 # Raising this is a breaking change for anyone building from source, so it
 # moves deliberately and all at once -- never one crate at a time.
@@ -23,5 +23,5 @@ repository = "https://github.com/yerasuu/s3db"
 # too. Exact, because the three are released as one unit; cargo refuses to
 # resolve if a bump of the version above forgets these.
 [workspace.dependencies]
-s3db-crypto = { path = "crates/s3db-crypto", version = "=0.6.3" }
-s3db-macros = { path = "crates/s3db-macros", version = "=0.6.3" }
+s3db-crypto = { path = "crates/s3db-crypto", version = "=0.7.0" }
+s3db-macros = { path = "crates/s3db-macros", version = "=0.7.0" }
