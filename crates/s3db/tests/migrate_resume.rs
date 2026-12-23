@@ -587,16 +587,73 @@ async fn a_history_pass_out_of_order_is_refused_with_nothing_rewritten() {
         .await
         .unwrap();
     faulty.on_put(&archives(&backend).await[0], 1, Fault::Fail);
-    assert!(rename_history(&backend, &cipher, 2).await.is_err());
+    assert!(rename_history(&backend, &cipher, 1).await.is_err());
     let err = rename_history(&backend, &cipher, 3).await.unwrap_err();
     assert!(err.to_string().contains("unfinished history pass"), "{err}");
     assert_eq!(raw_history(&backend).await, before);
 
-    rename_history(&backend, &cipher, 2).await.unwrap();
+    rename_history(&backend, &cipher, 1).await.unwrap();
+    label_history(&backend, &cipher, 3).await.unwrap();
     let before = raw_history(&backend).await;
-    let err = rename_history(&backend, &cipher, 1).await.unwrap_err();
-    assert!(err.to_string().contains("past version 1"), "{err}");
+    let err = label_history(&backend, &cipher, 2).await.unwrap_err();
+    assert!(err.to_string().contains("past version 2"), "{err}");
     assert_eq!(raw_history(&backend).await, before);
+}
+
+/// `display` renamed again.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Newer {
+    label: String,
+}
+
+fn label(new: New) -> Result<Rewrite<Newer>> {
+    Ok(Rewrite::Write(Newer { label: new.display }))
+}
+
+async fn label_history(backend: &Arc<dyn Backend>, cipher: &Arc<Cipher>, version: u32) -> Result<MigrationReport> {
+    migrate_history::<New, Newer, _>(backend, cipher, &PEOPLE, version, "label", label).await
+}
+
+async fn restored_label(backend: &Arc<dyn Backend>, cipher: &Arc<Cipher>, name: &str) -> String {
+    PEOPLE.restore::<Newer>(backend.as_ref(), cipher, name).await.unwrap();
+    let (value, _) = PEOPLE.get::<Newer>(backend.as_ref(), cipher, name).await.unwrap();
+    value.unwrap().label
+}
+
+/// What was archived before version 1 is in neither shape version 2 knows.
+#[tokio::test]
+async fn a_history_pass_over_archives_an_earlier_one_skipped_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_faulty, backend, cipher) = people_with_history(dir.path()).await;
+    migrate_entries::<New, Newer, _>(&backend, &cipher, &PEOPLE, 2, "label", label)
+        .await
+        .unwrap();
+    let before = raw_history(&backend).await;
+
+    let err = label_history(&backend, &cipher, 2).await.unwrap_err().to_string();
+    assert!(err.contains("Run migrate_history for version 1 first"), "{err}");
+    assert_eq!(raw_history(&backend).await, before);
+
+    rename_history(&backend, &cipher, 1).await.unwrap();
+    assert_eq!(label_history(&backend, &cipher, 2).await.unwrap().rewritten, 4);
+    assert_eq!(restored_label(&backend, &cipher, "d").await, "D");
+}
+
+/// With nothing archived before version 1, its history pass had nothing to do.
+#[tokio::test]
+async fn an_earlier_migration_without_a_history_pass_only_matters_to_older_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_faulty, backend, cipher) = people(dir.path()).await;
+    rename(&backend, &cipher).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    PEOPLE.delete(backend.as_ref(), &cipher, "d").await.unwrap();
+    migrate_entries::<New, Newer, _>(&backend, &cipher, &PEOPLE, 2, "label", label)
+        .await
+        .unwrap();
+
+    assert_eq!(label_history(&backend, &cipher, 2).await.unwrap().rewritten, 1);
+    assert_eq!(restored_label(&backend, &cipher, "d").await, "D");
 }
 
 /// An unfinished history pass and a later migration of the entries share the

@@ -69,6 +69,9 @@ const MIGRATE_PAGE: usize = 200;
 /// CAS attempts per entry before it's recorded as conflicted.
 const MAX_ENTRY_ATTEMPTS: u32 = 3;
 
+/// How [`baseline`] marks the records that rewrote nothing.
+const BASELINE_NAME: &str = "baseline: ";
+
 /// One migration that ran to completion.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedMigration {
@@ -303,7 +306,7 @@ pub async fn baseline(
     state.version = version;
     state.applied.push(AppliedMigration {
         version,
-        name: format!("baseline: {note}"),
+        name: format!("{BASELINE_NAME}{note}"),
         applied_at_ms: now_ms(),
         entries_rewritten: 0,
     });
@@ -413,8 +416,9 @@ where
 ///
 /// **The caller vouches for the shape.** An archive carries no schema version,
 /// so nothing here can check that it holds an `Old`, and one that doesn't goes
-/// through `transform` all the same, usually as an `Old` with empty fields.
-/// Concretely:
+/// through `transform` all the same, usually as an `Old` with empty fields. The
+/// one case that shows is an archive from before an earlier migration that had
+/// no history pass, and that is refused (see below). Concretely:
 ///
 /// - Writers have to be stopped from before `migrate_entries` until this
 ///   reports [`MigrationReport::is_clean`], across any interrupted run. An
@@ -435,6 +439,12 @@ where
 /// yet, if they are halfway through a migration `migrate_entries` refuses to
 /// resume, if a history pass for another version is unfinished, or if one for a
 /// later version already ran, since the archives are past `Old` by then.
+///
+/// Also refuses if an earlier migration was never followed by its history pass
+/// and some archive is as old as it, or has no date: that one is still in the
+/// shape before `Old`. Run the earlier version's history pass first. If there
+/// are archives from after that migration too, its `transform` has to answer
+/// [`Rewrite::Keep`] for those.
 pub async fn migrate_history<Old, New, F>(
     backend: &Arc<dyn Backend>,
     cipher: &Arc<Cipher>,
@@ -489,6 +499,7 @@ where
             other.name
         );
     }
+    ensure_no_older_archives(backend.as_ref(), cipher, collection, &state, version).await?;
     let progress = resumed.unwrap_or_else(|| InProgress::start(version, name));
     let mut record = Record {
         backend: backend.as_ref(),
@@ -505,6 +516,43 @@ where
         record.save().await?;
     }
     Ok(report)
+}
+
+/// Refuses if an archive may date from before a migration below `version` whose
+/// history pass never ran, and so be in a shape older than the caller's.
+async fn ensure_no_older_archives(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    state: &SchemaState,
+    version: u32,
+) -> Result<()> {
+    let skipped = state
+        .applied
+        .iter()
+        .filter(|done| done.version < version && !done.name.starts_with(BASELINE_NAME))
+        .filter(|done| !state.history_applied.iter().any(|pass| pass.version == done.version))
+        .max_by_key(|done| done.applied_at_ms);
+    let Some(skipped) = skipped else {
+        return Ok(());
+    };
+    for name in collection.list_history_names(backend).await? {
+        for etag in collection.list_versions(backend, &name).await? {
+            let archived_at = collection.version_timestamp(backend, cipher, &name, &etag).await?;
+            if archived_at.is_none_or(|at| at <= skipped.applied_at_ms) {
+                bail!(
+                    "migrate_history: {} has archived versions of {name:?} from before version {} ({}), whose history \
+                     pass never ran, so they are not in the shape version {version} starts from. Run migrate_history \
+                     for version {} first",
+                    collection.prefix,
+                    skipped.version,
+                    skipped.name,
+                    skipped.version,
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Which objects a pass goes over, and so which cursor it owns.
