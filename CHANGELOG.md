@@ -44,6 +44,9 @@
 - Documented on `SecondaryLsmIndex`: integers go in as `ordinal::encode_u64` or
   `encode_i64`. The big-endian bytes it recommended nearly always contain a
   `0x00`, which the index refuses.
+- Documented on `ReadSnapshot`: it only sees the past of entries replaced with
+  `put_versioned` or removed with `delete`. After a `put`, an `update` or a
+  transaction it returns the newer value.
 
 ### Backups
 

@@ -7,6 +7,12 @@
 //! for a full-bucket backup, just at the single-entity scale a snapshot
 //! actually operates at.
 //!
+//! It only sees the past of what was replaced with
+//! [`Collection::put_versioned`] or removed with [`Collection::delete`], the
+//! two that archive. [`Collection::put`], [`Collection::update`], transactions
+//! and [`Collection::delete_without_archive`] keep no history: a snapshot
+//! opened before one of them answers with the newer value, or with none.
+//!
 //! A [`ReadSnapshot`] only works for as long as the versions it needs stay
 //! in `.history/` -- nothing here prevents pruning by itself.
 //! [`SnapshotLease`] is the durable, hard-capped record that
@@ -97,8 +103,8 @@ impl ReadSnapshot {
     /// **earliest** retirement timestamp that's still *after* `as_of_ms`
     /// (it was overwritten sometime after our snapshot point, so it must
     /// have still been live at that point). If no version was retired
-    /// after `as_of_ms`, nothing has changed since the snapshot was taken,
-    /// so the current live value already is the answer -- *unless* the version
+    /// after `as_of_ms`, nothing that archives has changed it since the
+    /// snapshot was taken, so the current live value is the answer -- *unless* the version
     /// found, archived or live, belongs to an entry that didn't exist yet at
     /// `as_of_ms`: created after it, or created again after a delete. The
     /// creation time [`Collection::put_versioned`] and [`Collection::restore`]
@@ -152,8 +158,8 @@ impl ReadSnapshot {
 
         // No version was retired after `as_of_ms`, and `name` either
         // already existed by then or its creation time isn't known:
-        // nothing has changed since, so the live value already is the
-        // answer.
+        // nothing that archives has changed it since, so the live value is
+        // the best answer there is.
         let (value, etag) = open_json::<T>(&live_key, live, cipher)?;
         Ok(etag.is_some().then_some(value))
     }
