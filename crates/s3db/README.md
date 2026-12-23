@@ -153,7 +153,7 @@ Object keys sort as bytes — `ordinal::encode_u64`/`encode_i64` give fixed-widt
 - `ttl` — deadline-in-the-key expiry, identical on every driver.
 - `backup::backup_collection`/`restore_collection` — logical backup/restore, fuzzy-snapshot consistency. `backup_blobs`/`restore_blobs` do the same for a `Blob`. Archived versions, indexes, LSM tables and the encryption config are not included: keep `.conf/encryption.json` safe separately.
 - `snapshot::ReadSnapshot` — best-effort, time-bounded point-in-time reads over a collection's history.
-- `key_rotation` — rotate the data key and its passphrase without losing access to what's already encrypted. It is chosen when the bucket is created: a keyring bucket is not interchangeable with a `bootstrap` one, and `bootstrap::change_passphrase` does not work on it.
+- `key_rotation` — rotate the data key and its passphrase without losing access to what's already encrypted: pass `KeyRing::cipher()` to everything, and take a new one after `rotate`. `reencrypt` then moves the whole bucket to the new key and `forget_key` drops the old one, refusing while any object may still need it. Flush LSM tables and drain spools first; their local files aren't covered. It is chosen when the bucket is created: a keyring bucket is not interchangeable with a `bootstrap` one, and `bootstrap::change_passphrase` does not work on it.
 - `spool` — local write-intent journal, already wired in by `build_resilient_backend` for non-local drivers; replaying what a crash left is your call (`SpooledBackend::recover_pending`). It replaces the deprecated `wal::put_cas_with_wal`.
 
 Deleted entries stay restorable until garbage collection purges them, and archived versions can outlive them:

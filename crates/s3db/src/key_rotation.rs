@@ -1,16 +1,17 @@
 //! Multi-key encryption rotation, additive to (never required by)
 //! [`crate::bootstrap`]'s single-`Cipher` bootstrap. An app that never
 //! rotates keys keeps using `bootstrap::get_or_create_cipher`
-//! and a bare [`Cipher`] everywhere, untouched -- `Collection`/`SecondaryIndex`/
-//! `txn::run`/`payload` all still take `&Cipher`, not `&KeyRing`, so adding
-//! this module changes nothing for a caller that doesn't opt in.
+//! and a bare [`Cipher`] everywhere, untouched. `Collection`, the indexes,
+//! blobs, transactions, LSM tables and backups take a `&Cipher` either way:
+//! [`KeyRing::cipher`] gives one that seals with the active key and opens with
+//! the retired ones too, so everything stays readable after a rotation.
 //!
 //! An app that *does* rotate encryption keys (a suspected passphrase leak,
 //! a compliance-driven schedule, ...) uses this module's
 //! [`get_or_create_keyring`]/[`rotate`] instead of `bootstrap`'s: a
 //! [`KeyRing`] holds one *active* key (what every new write seals under)
 //! plus zero or more *retired* keys still needed to open objects nobody has
-//! re-encrypted yet. [`KeyRing::open`] tries the active key first, then
+//! re-encrypted yet. Reads try the active key first, then
 //! retired keys most-recently-retired first -- cheap AEAD verification, no
 //! KDF, so trying several costs nothing like repeating Argon2id per attempt
 //! would (see [`KeyRing`]'s own doc comment for why that matters).
@@ -27,10 +28,21 @@
 //!   `change_passphrase` refuses one.
 //! - **Rotating the key** ([`rotate`]) mints a whole new generation with a
 //!   new data key, so anything sealed under the old one genuinely stops
-//!   being readable with the new key. That's what a suspected key
-//!   compromise calls for, and it's the expensive one -- old objects stay
-//!   readable only through [`KeyRing::open`]'s dual-read until something
-//!   re-encrypts them.
+//!   being readable with the new key alone. That's what a suspected key
+//!   compromise calls for, and it's the expensive one.
+//!
+//! A rotation is complete once nothing needs the old key, and that takes these
+//! steps, in this order:
+//!
+//! 1. [`rotate`].
+//! 2. Every other process loads the ring again and builds its [`Cipher`] from
+//!    it. Until then it can't read what is written under the new key, and
+//!    whatever it writes still needs the old one.
+//! 3. Flush every LSM table and let every spool drain: both hold data on local
+//!    disk under the old key, where the next step doesn't see it.
+//! 4. [`reencrypt`], again if its report isn't complete.
+//! 5. [`forget_key`]. Up to here, whoever holds the old key can still forge
+//!    objects that the ring accepts.
 //!
 //! What this module deliberately does NOT solve: surviving a process
 //! restart during a rotation's grace window still requires the caller to
@@ -39,11 +51,9 @@
 //! unwrapping a retired generation needs the passphrase it was wrapped under.
 //! `retired_passphrases` below is an explicit, honest `key_id -> passphrase`
 //! map the caller manages (alongside its own `passphrase` config field), not
-//! persisted anywhere in the bucket. Once a caller's own GC confirms zero
-//! objects still reference a retired key, it drops that entry from both its
-//! own config and (via [`KeyRing::forget_retired`]) from this process's
-//! memory, and eventually calls [`forget_key`] to remove it from
-//! `EncryptionConfig` for good.
+//! persisted anywhere in the bucket. Once [`forget_key`] has removed a key from
+//! `EncryptionConfig` the caller can drop that entry from its own config, and
+//! [`KeyRing::forget_retired`] drops the key from this process's memory.
 //!
 //! `EncryptionConfig` itself is authenticated under the active generation's
 //! wrapping key -- see [`crate::encryption_conf`] -- so repointing
@@ -64,6 +74,11 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use zeroize::Zeroizing;
+
+mod reencrypt;
+mod stored;
+
+pub use reencrypt::{ReencryptReport, SkipReason, reencrypt};
 
 const ENCRYPTION_CONFIG_KEY: &str = ".conf/encryption.json";
 const VERIFIER_PLAINTEXT: &[u8] = b"gits3bridge-verifier-v1";
@@ -162,8 +177,8 @@ async fn read_config(backend: &dyn Backend) -> Result<(EncryptionConfig, Option<
 
 /// Every key this process currently has derived, active or retired.
 /// Argon2id only ever runs once per key, at [`get_or_create_keyring`]/
-/// [`rotate`] time -- not once per [`Self::open`] attempt, which is what
-/// makes trying several retired keys in a dual-read cheap instead of a
+/// [`rotate`] time -- not once per object opened, which is what
+/// makes trying several retired keys on a read cheap instead of a
 /// latency cliff that gets worse the further a caller falls behind on
 /// re-encrypting old objects under the active key.
 pub struct KeyRing {
@@ -242,36 +257,57 @@ impl KeyRing {
         self.retired.insert(0, (old_id, old_cipher));
     }
 
-    /// The key every new write seals under.
-    pub fn active(&self) -> &Cipher {
+    /// The cipher to hand to everything else in this crate: it seals with the
+    /// active key and opens with the retired ones too, active first and then
+    /// most recently retired first.
+    ///
+    /// It holds the keys the ring has now. After a [`rotate`] or a
+    /// [`Self::forget_retired`], ask for another and replace the old one
+    /// wherever it went: that one goes on sealing with the key it had.
+    ///
+    /// # Errors
+    ///
+    /// None in practice, since no ring holds a cipher with encryption disabled;
+    /// see [`Cipher::with_retired_keys`].
+    pub fn cipher(&self) -> Result<Cipher> {
+        self.active_cipher
+            .with_retired_keys(self.retired.iter().map(|(_, cipher)| cipher))
+    }
+
+    /// The active key alone. It does **not** open what a retired key sealed, so
+    /// it is only good for telling whether something was sealed under this one;
+    /// for everything else use [`Self::cipher`].
+    pub fn active_only(&self) -> &Cipher {
         &self.active_cipher
     }
 
-    /// Dual-read: the active key first, then retired keys most-recently-
-    /// retired first. A single generic error if none of them open it --
-    /// same reasoning as [`Cipher::open`]'s own single error, to avoid
-    /// leaking which key (if any) came close.
+    /// [`Cipher::open`] of [`Self::cipher`], for a single object. One generic
+    /// error if no key opens it, to avoid leaking which key (if any) came close.
     pub fn open(&self, aad: &str, sealed: &[u8]) -> Result<Vec<u8>> {
-        if let Ok(plain) = self.active_cipher.open(aad, sealed) {
-            return Ok(plain);
-        }
-        for (_, cipher) in &self.retired {
-            if let Ok(plain) = cipher.open(aad, sealed) {
-                return Ok(plain);
-            }
-        }
-        bail!("couldn't decrypt (wrong passphrase, or data was modified/moved from a different key)")
+        self.cipher()?.open(aad, sealed)
+    }
+
+    /// The cipher with every key but `key_id`, and that key's own if this ring
+    /// has it: what an object needs `key_id` for is decided by both.
+    fn split_off(&self, key_id: &str) -> Result<(Cipher, Option<&Cipher>)> {
+        let others = self.active_cipher.with_retired_keys(
+            self.retired
+                .iter()
+                .filter(|(id, _)| id != key_id)
+                .map(|(_, cipher)| cipher),
+        )?;
+        let own = self
+            .retired
+            .iter()
+            .find(|(id, _)| id == key_id)
+            .map(|(_, cipher)| cipher);
+        Ok((others, own))
     }
 
     /// Aggressive memory purge: drops a retired key's already-derived
-    /// material from this process as soon as a caller (its own GC sweep,
-    /// once it confirms zero objects still reference this key) decides
-    /// it's safe -- independent of, and can run well before, that key's
-    /// removal from `EncryptionConfig` on disk via [`forget_key`]. Widens
-    /// the exposure window of derived key material in memory to close a
-    /// latency problem (§11); this narrows that window back down as
-    /// soon as it's known to be safe, rather than waiting for the slower
-    /// on-disk cleanup.
+    /// material from this process as soon as a caller decides it's safe --
+    /// independent of that key's removal from `EncryptionConfig` on disk via
+    /// [`forget_key`]. A [`Self::cipher`] taken before still holds it.
     pub fn forget_retired(&mut self, key_id: &str) {
         self.retired.retain(|(id, _)| id != key_id);
     }
@@ -465,9 +501,8 @@ pub async fn get_or_create_keyring_with_policy(
 
 /// Promotes a brand-new key (derived from `new_passphrase`) to active and
 /// retires the current one. Existing objects sealed under the old key stay
-/// readable via `ring.open`'s dual-read until something re-encrypts them
-/// (or forever, if nothing ever does -- `open` doesn't need to know or care
-/// which key it used). Returns the new key's id. Fails, changing nothing, if
+/// readable through a new [`KeyRing::cipher`], which has to replace the one in
+/// use; [`reencrypt`] moves them to the new key. Returns the new key's id. Fails, changing nothing, if
 /// another process rotated since `ring` was loaded (reload it first) or if the
 /// stored config doesn't authenticate.
 pub async fn rotate(backend: &dyn Backend, ring: &mut KeyRing, new_passphrase: &str) -> Result<String> {
@@ -518,39 +553,37 @@ pub async fn rotate(backend: &dyn Backend, ring: &mut KeyRing, new_passphrase: &
     bail!("couldn't rotate the encryption key after several attempts (high contention)")
 }
 
-/// One [`scan_key_usage`] result: how many of the objects it actually
-/// checked under a given prefix still open under the key being scanned for
-/// -- i.e. still need re-encryption before [`forget_key`] would be safe
-/// for *that prefix*.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What [`scan_key_usage`] found out about one key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyUsageReport {
     pub checked: u64,
+    /// Objects this key sealed, whether or not their content can be read:
+    /// one over the decompression limit counts.
     pub still_encrypted_under_this_key: u64,
+    /// The keys of the objects that no key in the ring opens, so there is no
+    /// telling what they need: damaged, never sealed by this crate, or sealed
+    /// with an AAD other than their own key.
+    pub unreadable: Vec<String>,
 }
 
-/// Scans every object under `prefix`, reporting how many still open under
-/// `key_id` -- this module's answer to "how do I know it's safe to call
-/// [`forget_key`]", since forgetting a key that objects still need is
-/// permanent, unrecoverable data loss, and this crate has no way to check
-/// that automatically (see [`forget_key`]'s own doc comment). It's on the
-/// caller to point this at every prefix that key could ever have sealed
-/// something under -- every collection, every blob namespace, everything
-/// [`crate::snapshot`]/[`crate::ttl`] wrote for it -- so a `0` here is only
-/// as trustworthy as the prefixes actually scanned.
+impl KeyUsageReport {
+    /// `true` when every object checked is known not to need the key. That says
+    /// nothing about prefixes that weren't scanned.
+    pub fn is_unused(&self) -> bool {
+        self.still_encrypted_under_this_key == 0 && self.unreadable.is_empty()
+    }
+}
+
+/// Scans every object under `prefix` (`""` for the whole bucket), reporting how
+/// many still need the retired key `key_id`. [`forget_key`] does this itself;
+/// it is for finding out beforehand, or how far along [`reencrypt`] is.
 ///
-/// **Does not cover LSM SSTable data.** This checks each object by trying
-/// to open it with the object's own key/path as AAD -- the convention
-/// every [`crate::payload::put_json`]-based object in this crate follows
-/// (`Collection` entries and tombstones, TTL markers, snapshot leases,
-/// secondary index entries, blob metadata, ...). An object written with
-/// [`Cipher::seal_stream`] is recognised too, provided its AAD was its own key.
-/// An LSM SSTable's blocks
-/// and footer are sealed under a different, structured AAD (see
-/// `crate::lsm::sstable`'s module doc), so this scan will get a spurious
-/// "doesn't open" for them regardless of which key actually sealed them --
-/// a false negative, not a true "not this key". Never point this at an LSM
-/// table's root expecting a trustworthy answer; that data needs its own,
-/// format-aware check.
+/// Each object is opened with its own key as AAD, the way everything in this
+/// crate is sealed: entries and all the records around them, indexes, blobs,
+/// backups, [`Cipher::seal_stream`] objects and LSM SSTables, whose blocks and
+/// footer are checked one by one. `.conf/encryption.json` isn't encrypted and
+/// isn't counted. Data that isn't in the bucket isn't seen: the local log of an
+/// [`crate::lsm::Table`] and writes waiting in a spool.
 ///
 /// Genuinely expensive: unlike a metadata lookup, there is no stored
 /// marker of which key sealed a given object (AEAD ciphertext carries no
@@ -559,43 +592,52 @@ pub struct KeyUsageReport {
 /// own listing costs. Only a large stream is spared the full download: its
 /// first chunk (4 MiB) is enough, at the cost of a small extra range request
 /// for every object longer than that. Meant for an occasional, deliberate
-/// check before a `forget_key` call, not a hot path.
+/// check, not a hot path.
 pub async fn scan_key_usage(
     backend: &dyn Backend,
     ring: &KeyRing,
     key_id: &str,
     prefix: &str,
 ) -> Result<KeyUsageReport> {
-    let cipher = ring
-        .retired
-        .iter()
-        .find(|(id, _)| id == key_id)
-        .map(|(_, cipher)| cipher)
-        .with_context(|| format!("{key_id} isn't a retired key this KeyRing knows about"))?;
+    if !ring.retired.iter().any(|(id, _)| id == key_id) {
+        bail!("{key_id} isn't a retired key this KeyRing knows about");
+    }
+    usage(backend, ring, key_id, prefix).await
+}
 
+/// [`scan_key_usage`], also for a key this ring no longer holds. What needs it
+/// can't be told from what is damaged then, and is counted as unreadable.
+async fn usage(backend: &dyn Backend, ring: &KeyRing, key_id: &str, prefix: &str) -> Result<KeyUsageReport> {
+    let (others, own) = ring.split_off(key_id)?;
     let mut report = KeyUsageReport::default();
     for (key, size) in backend.list_prefix(prefix).await? {
-        if size > Cipher::STREAM_START_LEN as u64
-            && let Some(start) = stream_start(backend, &key).await
-        {
-            report.checked += 1;
-            if cipher.opens_stream_start(&key, &start).await {
-                report.still_encrypted_under_this_key += 1;
-            }
+        if key == ENCRYPTION_CONFIG_KEY {
             continue;
         }
-        let (sealed, etag) = backend.get(&key).await?;
-        if etag.is_none() {
-            continue; // vanished between listing and reading
-        }
-        report.checked += 1;
-        let opens = if Cipher::is_stream_sealed(&sealed) {
-            cipher.opens_stream_start(&key, &sealed).await
+        // A cached copy could hide what another process wrote since.
+        backend.evict(&key);
+        let start = if size > Cipher::STREAM_START_LEN as u64 {
+            stream_start(backend, &key).await
         } else {
-            cipher.open(&key, &sealed).is_ok()
+            None
         };
-        if opens {
+        let object = match start {
+            Some(start) => start,
+            None => {
+                let (sealed, etag) = backend.get(&key).await?;
+                if etag.is_none() {
+                    continue; // vanished between listing and reading
+                }
+                sealed
+            }
+        };
+        report.checked += 1;
+        if let Some(own) = own
+            && stored::needs(own, &key, &object).await
+        {
             report.still_encrypted_under_this_key += 1;
+        } else if !stored::opens(&others, &key, &object).await {
+            report.unreadable.push(key);
         }
     }
     Ok(report)
@@ -617,29 +659,54 @@ async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec<u8>> {
     Cipher::is_stream_sealed(&start).then_some(start)
 }
 
-/// Removes a retired key from `EncryptionConfig` for good -- call only once
-/// a caller's own accounting (a GC/maintenance sweep, informed by
-/// [`scan_key_usage`] over every prefix that could matter) has confirmed
-/// zero objects in the bucket still reference `key_id`; this crate has no
-/// way to verify that itself. Doesn't touch the in-memory `KeyRing`
-/// ([`KeyRing::forget_retired`] is separate, and should usually run first,
-/// well before this on-disk cleanup -- see this module's doc comment). A
-/// no-op (`Ok(())`) if `key_id` is already gone or was never retired. Fails,
-/// changing nothing, if another process rotated since `ring` was loaded or if
-/// the stored config doesn't authenticate.
+/// Removes a retired key from `EncryptionConfig` for good, after checking the
+/// whole bucket as [`scan_key_usage`] does: forgetting a key that an object
+/// still needs is permanent, unrecoverable data loss.
+///
+/// **Have every process load the ring again first**, and flush LSM tables and
+/// spools: this can't see what another process is about to write with the old
+/// key, nor what is only on local disk. See the module doc for the whole order.
+///
+/// A no-op (`Ok(())`) if `key_id` is already gone or was never retired. Doesn't
+/// touch the in-memory `KeyRing`: [`KeyRing::forget_retired`] is separate, and
+/// works before or after this.
+///
+/// # Errors
+///
+/// Changing nothing: when an object needs the key, or can't be opened with any
+/// other ([`reencrypt`] takes care of the former, [`forget_key_unchecked`] is
+/// for when the latter are known not to matter), when another process rotated
+/// since `ring` was loaded, or when the stored config doesn't authenticate.
 pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> Result<()> {
+    let (config, etag) = read_config(backend).await?;
+    if etag.is_none() || without_key(ring, config, key_id)?.is_none() {
+        return Ok(());
+    }
+    let report = usage(backend, ring, key_id, "").await?;
+    if !report.is_unused() {
+        let example = report.unreadable.first();
+        bail!(
+            "refusing to forget {key_id}: of {} objects, {} are still encrypted under it (run reencrypt) and {} \
+             can't be opened with any other key{}. forget_key_unchecked skips this check",
+            report.checked,
+            report.still_encrypted_under_this_key,
+            report.unreadable.len(),
+            example.map(|key| format!(" ({key}, for one)")).unwrap_or_default(),
+        );
+    }
+    forget_key_unchecked(backend, ring, key_id).await
+}
+
+/// [`forget_key`] without looking at a single object. **Whatever still needs
+/// the key is lost for good.** For a bucket with objects that no key opens and
+/// that are known not to matter, or when a leaked key has to go at any price.
+pub async fn forget_key_unchecked(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> Result<()> {
     for _ in 0..MAX_BOOTSTRAP_RETRIES {
-        let (mut config, etag) = read_config(backend).await?;
+        let (config, etag) = read_config(backend).await?;
         let Some(etag) = etag else { return Ok(()) };
-        ring.ensure_current(&config)?;
-        if key_id == config.active_key_id {
-            bail!("refusing to forget {key_id}: it's still the active key");
-        }
-        let before = config.keys.len();
-        config.keys.retain(|k| k.key_id != key_id || k.retired_at_ms.is_none());
-        if config.keys.len() == before {
-            return Ok(()); // already gone, or never retired
-        }
+        let Some(mut config) = without_key(ring, config, key_id)? else {
+            return Ok(());
+        };
         // Re-signed under the active key's wrapper -- `ring` is taken for
         // exactly this: rewriting the key list requires holding the
         // passphrase, not merely write access to the bucket.
@@ -651,4 +718,16 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
         }
     }
     bail!("couldn't forget key {key_id} after several attempts (high contention)")
+}
+
+/// `config`, once checked, without the retired key `key_id`. `None` if it isn't
+/// there, or was never retired.
+fn without_key(ring: &KeyRing, mut config: EncryptionConfig, key_id: &str) -> Result<Option<EncryptionConfig>> {
+    ring.ensure_current(&config)?;
+    if key_id == config.active_key_id {
+        bail!("refusing to forget {key_id}: it's still the active key");
+    }
+    let before = config.keys.len();
+    config.keys.retain(|k| k.key_id != key_id || k.retired_at_ms.is_none());
+    Ok((config.keys.len() < before).then_some(config))
 }

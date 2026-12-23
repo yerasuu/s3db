@@ -65,6 +65,26 @@ fn an_object_over_the_absolute_cap_is_recovered() {
     assert!(cipher().open_oversized("k", &sealed, 32 * MIB).unwrap() == plain);
 }
 
+/// Its key is still needed, whatever `open` says, and changing it doesn't take
+/// decompressing anything.
+#[test]
+fn an_object_over_the_limit_can_change_keys() {
+    let plain = vec![7; 3 * MIB];
+    let sealed = seal_oversized(&plain);
+    let new = Cipher::from_key(&[2; 32], CipherAlgorithm::default());
+    assert!(cipher().authenticates("k", &sealed));
+    assert!(!new.authenticates("k", &sealed));
+
+    let resealed = new
+        .with_retired_keys([&cipher()])
+        .unwrap()
+        .reseal("k", &sealed)
+        .unwrap();
+    assert!(!cipher().authenticates("k", &resealed));
+    assert!(new.open("k", &resealed).is_err(), "`open` stays as strict");
+    assert!(new.open_oversized("k", &resealed, plain.len()).unwrap() == plain);
+}
+
 #[test]
 fn the_limit_is_exactly_the_one_given() {
     let sealed = seal_oversized(&vec![7; 3 * MIB]);

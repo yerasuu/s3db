@@ -63,6 +63,9 @@ enum Inner {
         /// budget belongs to the *key*, and a per-clone counter would be
         /// trivially defeated by a caller that clones per request.
         nonces_issued: Arc<AtomicU64>,
+        /// Keys [`Cipher::open`] tries after `keyed`, and that nothing is ever
+        /// sealed with -- see [`Cipher::with_retired_keys`].
+        retired: Vec<Arc<[Keyed; CipherAlgorithm::ALL.len()]>>,
     },
     /// [`EncryptionMode::Disabled`]: no key was ever derived.
     Plaintext,
@@ -128,6 +131,7 @@ impl Cipher {
             keyed: Arc::new(CipherAlgorithm::ALL.map(|a| Keyed::new(a, &key))),
             active: algorithm,
             nonces_issued: Arc::new(AtomicU64::new(0)),
+            retired: Vec::new(),
         }))
     }
 
@@ -151,7 +155,41 @@ impl Cipher {
             keyed: Arc::new(CipherAlgorithm::ALL.map(|a| Keyed::new(a, key))),
             active: algorithm,
             nonces_issued: Arc::new(AtomicU64::new(0)),
+            retired: Vec::new(),
         })
+    }
+
+    /// This cipher, also able to open what each of `retired` sealed. It keeps
+    /// sealing with its own key only, so it can take the place of the original
+    /// everywhere: whatever it writes moves on to the current key, and what
+    /// nobody has written since stays readable.
+    ///
+    /// Its own key is tried first and then the others in order, which only
+    /// costs the authentication check of each miss. It accepts whatever any of
+    /// those keys authenticates, so a key that leaked keeps its power to forge
+    /// objects until it is left out here.
+    ///
+    /// # Errors
+    ///
+    /// If any of them has encryption disabled: there is no key to add, and
+    /// accepting unencrypted objects too would let anyone who can write to the
+    /// storage replace encrypted ones.
+    pub fn with_retired_keys<'a>(&self, retired: impl IntoIterator<Item = &'a Cipher>) -> Result<Self> {
+        let mut cipher = self.clone();
+        for other in retired {
+            let (
+                Inner::Encrypting { retired, .. },
+                Inner::Encrypting {
+                    keyed, retired: older, ..
+                },
+            ) = (&mut cipher.0, &other.0)
+            else {
+                bail!("a cipher with encryption disabled can't be combined with other keys");
+            };
+            retired.push(Arc::clone(keyed));
+            retired.extend(older.iter().cloned());
+        }
+        Ok(cipher)
     }
 
     /// A fresh random key for [`Self::from_key`], wiped on drop.
@@ -320,13 +358,14 @@ impl Cipher {
     ) -> Result<Vec<u8>> {
         self.accept(sealer)?;
         match (&self.0, sealer) {
-            (Inner::Encrypting { keyed, .. }, Sealer::Algorithm(algorithm)) => {
-                keyed[algorithm.index()].decrypt(nonce_field, msg, aad).ok_or_else(|| {
+            (Inner::Encrypting { keyed, retired, .. }, Sealer::Algorithm(algorithm)) => std::iter::once(keyed)
+                .chain(retired)
+                .find_map(|keyed| keyed[algorithm.index()].decrypt(nonce_field, msg, aad))
+                .ok_or_else(|| {
                     anyhow::anyhow!(
                         "couldn't decrypt (wrong passphrase, or data was modified/moved from a different key)"
                     )
-                })
-            }
+                }),
             // `accept` above already rejected every other pairing.
             _ => Ok(msg.to_vec()),
         }
@@ -349,10 +388,15 @@ impl Cipher {
     /// fail at any size this format allows.
     pub fn seal(&self, aad: &str, plaintext: &[u8], compression: CompressionStrategy) -> Result<Vec<u8>> {
         let (compression_code, payload) = compression::compress_for_seal(plaintext, compression);
+        self.seal_payload(aad, compression_code, &payload)
+    }
+
+    /// Seals an already compressed (or not) payload, as `compression_code` says.
+    fn seal_payload(&self, aad: &str, compression_code: u8, payload: &[u8]) -> Result<Vec<u8>> {
         let nonce_field = self.issue_nonce()?;
         let header = algorithm::pack_header(self.sealer().code(), compression_code);
         let combined_aad = header_bound_aad(aad, header);
-        let mut ciphertext = self.seal_chunk(&nonce_field, &payload, &combined_aad);
+        let mut ciphertext = self.seal_chunk(&nonce_field, payload, &combined_aad);
         let mut sealed = nonce_field.to_vec();
         sealed.push(header);
         sealed.append(&mut ciphertext);
@@ -386,6 +430,38 @@ impl Cipher {
     pub fn open_oversized(&self, aad: &str, sealed: &[u8], max_decompressed_bytes: usize) -> Result<Vec<u8>> {
         let (compression_code, payload) = self.open_payload(aad, sealed)?;
         compression::decompress_up_to(compression_code, payload, max_decompressed_bytes)
+    }
+
+    /// Whether this cipher holds the key that sealed `sealed` under `aad`.
+    ///
+    /// Not the same as [`Self::open`] succeeding: that one also decompresses,
+    /// and refuses what expands past its limit. Such an object is still
+    /// encrypted under this key and needs it, which is what this answers.
+    pub fn authenticates(&self, aad: &str, sealed: &[u8]) -> bool {
+        self.open_payload(aad, sealed).is_ok()
+    }
+
+    /// Seals a [`Self::seal`] object again under this cipher's current key,
+    /// whichever of its keys opened it (see [`Self::with_retired_keys`]).
+    ///
+    /// The payload is never decompressed, so this also takes an object that
+    /// [`Self::open`] refuses for its size, and both have the same length.
+    pub fn reseal(&self, aad: &str, sealed: &[u8]) -> Result<Vec<u8>> {
+        let (compression_code, payload) = self.open_payload(aad, sealed)?;
+        self.seal_payload(aad, compression_code, &payload)
+    }
+
+    /// [`Self::reseal`] for a [`Self::seal_stream`] object, one chunk at a time.
+    /// The result is a new stream in the current format. Returns the plaintext
+    /// length; on any error, what was written to `resealed` is incomplete and
+    /// has to be discarded.
+    pub async fn reseal_stream(
+        &self,
+        aad: &str,
+        sealed: &mut (impl AsyncRead + Unpin + ?Sized),
+        resealed: &mut (impl AsyncWrite + Unpin + ?Sized),
+    ) -> Result<u64> {
+        stream::reseal_stream(self, aad, sealed, resealed).await
     }
 
     /// Authenticates and decrypts a [`Self::seal`] object, leaving its payload

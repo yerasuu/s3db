@@ -177,7 +177,7 @@ async fn rotate_recognises_its_own_write_reported_as_a_conflict() {
         let mut ring = get_or_create_keyring(&backend, "p1", &HashMap::new()).await.unwrap();
         let k1 = ring.active_key_id().to_string();
         let old = ring
-            .active()
+            .active_only()
             .seal("k", b"old data", s3db::CompressionStrategy::None)
             .unwrap();
 
@@ -187,7 +187,7 @@ async fn rotate_recognises_its_own_write_reported_as_a_conflict() {
         assert_eq!(ring.active_key_id(), k2);
         assert_eq!(ring.open("k", &old).unwrap(), b"old data");
         let new = ring
-            .active()
+            .active_only()
             .seal("k", b"new data", s3db::CompressionStrategy::None)
             .unwrap();
         let reloaded = get_or_create_keyring(&backend, "p2", &passphrases(&[(&k1, "p1")]))
@@ -241,16 +241,16 @@ async fn scan_key_usage_counts_stream_sealed_objects() {
     let mut ring = get_or_create_keyring(&backend, "p1", &HashMap::new()).await.unwrap();
     let k1 = ring.active_key_id().to_string();
 
-    put_stream_sealed(&backend, ring.active(), "packs/empty", b"").await;
+    put_stream_sealed(&backend, ring.active_only(), "packs/empty", b"").await;
     put_stream_sealed(
         &backend,
-        ring.active(),
+        ring.active_only(),
         "packs/two-chunks",
         &vec![7; 4 * 1024 * 1024 + 1],
     )
     .await;
     rotate(&backend, &mut ring, "p2").await.unwrap();
-    put_stream_sealed(&backend, ring.active(), "packs/new", b"new").await;
+    put_stream_sealed(&backend, ring.active_only(), "packs/new", b"new").await;
 
     let report = scan_key_usage(&backend, &ring, &k1, "packs/").await.unwrap();
     assert_eq!(report.checked, 3);
@@ -325,21 +325,22 @@ async fn scan_key_usage_reads_only_the_start_of_a_large_stream() {
     let mut ring = get_or_create_keyring(&backend, "p1", &HashMap::new()).await.unwrap();
     let k1 = ring.active_key_id().to_string();
 
-    put_stream_sealed(&backend, ring.active(), "data/old-stream", &vec![7; 3 * CHUNK]).await;
-    put_stream_sealed(&backend, ring.active(), "data/one-chunk", &vec![7; CHUNK]).await;
+    put_stream_sealed(&backend, ring.active_only(), "data/old-stream", &vec![7; 3 * CHUNK]).await;
+    put_stream_sealed(&backend, ring.active_only(), "data/one-chunk", &vec![7; CHUNK]).await;
     // As large as a stream, but only readable whole.
     let old = ring
-        .active()
+        .active_only()
         .seal("data/old-object", &vec![7; 2 * CHUNK], s3db::CompressionStrategy::None)
         .unwrap();
     let object_len = old.len();
     assert_eq!(backend.put_cas("data/old-object", old, None).await.unwrap(), Cas::Ok);
     rotate(&backend, &mut ring, "p2").await.unwrap();
-    put_stream_sealed(&backend, ring.active(), "data/new-stream", &vec![7; 3 * CHUNK]).await;
+    put_stream_sealed(&backend, ring.active_only(), "data/new-stream", &vec![7; 3 * CHUNK]).await;
 
     let expected = KeyUsageReport {
         checked: 4,
         still_encrypted_under_this_key: 3,
+        ..KeyUsageReport::default()
     };
     assert_eq!(scan_key_usage(&backend, &ring, &k1, "data/").await.unwrap(), expected);
     let read = std::mem::take(&mut *backend.read.lock().unwrap());

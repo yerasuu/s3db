@@ -1,0 +1,478 @@
+//! After a rotation everything stays readable, `reencrypt` moves all of it to
+//! the new key, and only then does `forget_key` let go of the old one.
+
+use anyhow::{Result, bail};
+use s3db::backup::{backup_collection, restore_collection};
+use s3db::key_rotation::{
+    KeyRing, SkipReason, forget_key, forget_key_unchecked, get_or_create_keyring, reencrypt, rotate, scan_key_usage,
+};
+use s3db::ttl::{expiry_of, set_expiry};
+use s3db::{
+    Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy, DeleteOutcome, LocalBackend,
+    LocalEngine, LocalParams, MultiIndex, PurgeState, SecondaryIndex, Segment, Table, TableConfig, Tombstone, put_json,
+};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const USERS: Collection = Collection::new("users").with_hash_prefix(16);
+const NOTES: Collection = Collection::new("notes");
+const AVATARS: Blob = Blob::new("avatars").with_part_bytes(1000);
+const BY_ROLE: MultiIndex = MultiIndex::new("users.index", "role", Segment::Raw);
+const BY_EMAIL: SecondaryIndex = SecondaryIndex::new("users.index", "email", Segment::Base64);
+const NO_LIMIT: u64 = u64::MAX;
+
+/// A local bucket that can fail its writes or have somebody else write first.
+#[derive(Debug)]
+struct Bucket {
+    inner: LocalBackend,
+    /// Conditional writes to let through before one fails.
+    writes_left: AtomicU32,
+    /// Stored at its key right before the next write there.
+    overtake: Mutex<Option<(String, Vec<u8>)>>,
+}
+
+#[async_trait::async_trait]
+impl Backend for Bucket {
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.inner.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        let left = self.writes_left.load(Ordering::SeqCst);
+        if left == 0 {
+            bail!("no more writes");
+        }
+        self.writes_left.store(left - 1, Ordering::SeqCst);
+        let newer = self.overtake.lock().unwrap().take_if(|(at, _)| at == key);
+        if let Some((_, newer)) = newer {
+            let (_, etag) = self.inner.get(key).await?;
+            assert_eq!(self.inner.put_cas(key, newer, etag.as_deref()).await?, Cas::Ok);
+        }
+        self.inner.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.inner.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.inner.delete_many(keys).await
+    }
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        self.inner.delete_cas(key, expected_etag).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
+        self.inner.put_stream(key, source).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
+        self.inner.get_stream(key, dest).await
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+async fn bucket(dir: &Path) -> (Arc<Bucket>, KeyRing) {
+    let inner = LocalBackend::new(&LocalParams {
+        bucket: dir.join("bucket").to_string_lossy().into_owned(),
+        engine: LocalEngine::Redb,
+    });
+    let bucket = Arc::new(Bucket {
+        inner,
+        writes_left: AtomicU32::new(u32::MAX),
+        overtake: Mutex::new(None),
+    });
+    let ring = get_or_create_keyring(bucket.as_ref(), "p1", &HashMap::new())
+        .await
+        .unwrap();
+    (bucket, ring)
+}
+
+async fn put(backend: &dyn Backend, cipher: &Cipher, collection: &Collection, name: &str, value: u32) {
+    let (_, etag) = collection.get::<u32>(backend, cipher, name).await.unwrap();
+    let cas = collection
+        .put_versioned(backend, cipher, name, &value, etag.as_deref())
+        .await
+        .unwrap();
+    assert_eq!(cas, Cas::Ok);
+}
+
+async fn get(backend: &dyn Backend, cipher: &Cipher, name: &str) -> Option<u32> {
+    NOTES.get(backend, cipher, name).await.unwrap().0
+}
+
+async fn table(backend: &Arc<dyn Backend>, cipher: &Cipher, dir: &Path) -> Table {
+    let config = TableConfig::new(Arc::clone(backend), cipher.clone(), "rows", dir.join("rows.wal"));
+    Table::open(config.with_rows_per_block(2)).await.unwrap()
+}
+
+/// One of everything this crate stores.
+async fn fill(backend: &Arc<dyn Backend>, cipher: &Cipher, dir: &Path) {
+    let b = backend.as_ref();
+    for (name, value) in [("ana", 1), ("bo", 2), ("cy", 3)] {
+        put(b, cipher, &USERS, name, value).await;
+    }
+    put(b, cipher, &USERS, "ana", 10).await;
+    USERS.delete(b, cipher, "cy").await.unwrap();
+    set_expiry(b, cipher, &USERS, "bo", 5_000).await.unwrap();
+    BY_ROLE.add_member(b, cipher, "admin", "ana").await.unwrap();
+    BY_EMAIL.claim_once(b, cipher, "ana@example.org", &"ana").await.unwrap();
+    AVATARS.put(b, cipher, "ana", &[7; 2500], None).await.unwrap();
+    backup_collection(b, cipher, b, cipher, &USERS, "monday", true)
+        .await
+        .unwrap();
+
+    let table = table(backend, cipher, dir).await;
+    for n in 0..5u8 {
+        table.put(vec![n], vec![n; 10]).await.unwrap();
+    }
+    table.flush().await.unwrap().unwrap();
+    table.put(vec![9], b"only in the log".to_vec()).await.unwrap();
+
+    let (plain, sealed) = (dir.join("plain"), dir.join("sealed"));
+    std::fs::write(&plain, vec![3; 4 * 1024 * 1024 + 1]).unwrap();
+    cipher.seal_stream("packs/1", &plain, &sealed).await.unwrap();
+    b.put_cas("packs/1", std::fs::read(&sealed).unwrap(), None)
+        .await
+        .unwrap();
+}
+
+async fn assert_all_readable(backend: &Arc<dyn Backend>, cipher: &Cipher, dir: &Path) {
+    let b = backend.as_ref();
+    let shared = Arc::new(cipher.clone());
+    let mut users: Vec<u32> = USERS.list_all(backend, &shared).await.unwrap();
+    users.sort_unstable();
+    assert_eq!(users, [2, 10]);
+    let versions = USERS.list_versions(b, "ana").await.unwrap();
+    assert_eq!(
+        USERS.get_version::<u32>(b, cipher, "ana", &versions[0]).await.unwrap(),
+        Some(1)
+    );
+    assert_eq!(expiry_of(b, cipher, &USERS, "bo").await.unwrap(), Some(5_000));
+    assert!(
+        BY_ROLE
+            .payload::<()>(b, cipher, "admin", "ana")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let owner = BY_EMAIL
+        .resolve::<String>(b, cipher, "ana@example.org")
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(owner.as_deref(), Some("ana"));
+    let avatar = AVATARS.get(backend, &shared, "ana").await.unwrap().0;
+    assert_eq!(avatar, Some(vec![7; 2500]));
+
+    let table = table(backend, cipher, dir).await;
+    for n in 0..5u8 {
+        assert_eq!(table.get(&[n]).await.unwrap(), Some(vec![n; 10]));
+    }
+    assert_eq!(table.get(&[9]).await.unwrap(), Some(b"only in the log".to_vec()));
+
+    let (sealed, _) = b.get("packs/1").await.unwrap();
+    let mut plain = Vec::new();
+    cipher
+        .open_stream_to("packs/1", &mut sealed.as_slice(), &mut plain)
+        .await
+        .unwrap();
+    assert_eq!(plain.len(), 4 * 1024 * 1024 + 1);
+
+    let copy = tempfile::tempdir().unwrap();
+    let (copy, _) = bucket(copy.path()).await;
+    restore_collection(b, cipher, copy.as_ref(), cipher, &USERS, "monday")
+        .await
+        .unwrap();
+    let restored = USERS.get::<u32>(copy.as_ref(), cipher, "ana").await.unwrap().0;
+    assert_eq!(restored, Some(10));
+}
+
+#[tokio::test]
+async fn a_rotation_goes_all_the_way_to_forgetting_the_old_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bucket, mut ring) = bucket(dir.path()).await;
+    let backend: Arc<dyn Backend> = bucket.clone();
+    fill(&backend, &ring.cipher().unwrap(), dir.path()).await;
+    let old = ring.active_key_id().to_string();
+    rotate(backend.as_ref(), &mut ring, "p2").await.unwrap();
+
+    let cipher = ring.cipher().unwrap();
+    assert_all_readable(&backend, &cipher, dir.path()).await;
+    // Deleting still keeps a copy, and what was deleted before comes back.
+    USERS.delete(backend.as_ref(), &cipher, "bo").await.unwrap();
+    USERS.restore::<u32>(backend.as_ref(), &cipher, "bo").await.unwrap();
+    USERS.restore::<u32>(backend.as_ref(), &cipher, "cy").await.unwrap();
+    USERS.delete(backend.as_ref(), &cipher, "cy").await.unwrap();
+
+    let err = forget_key(backend.as_ref(), &ring, &old).await.unwrap_err();
+    assert!(format!("{err:#}").contains("still encrypted under it"), "{err:#}");
+
+    // The log isn't in the bucket, so it takes a flush to move its rows.
+    let table = table(&backend, &cipher, dir.path()).await;
+    table.flush().await.unwrap().unwrap();
+    drop(table);
+
+    let report = reencrypt(backend.as_ref(), &ring, NO_LIMIT).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert!(report.rewritten > 0);
+    let again = reencrypt(backend.as_ref(), &ring, NO_LIMIT).await.unwrap();
+    assert_eq!((again.checked, again.rewritten), (report.checked, 0));
+    let usage = scan_key_usage(backend.as_ref(), &ring, &old, "").await.unwrap();
+    assert!(usage.is_unused(), "{usage:?}");
+    assert_eq!(usage.checked, report.checked);
+    forget_key(backend.as_ref(), &ring, &old).await.unwrap();
+
+    // As a new process that was never told the old passphrase.
+    let ring = get_or_create_keyring(backend.as_ref(), "p2", &HashMap::new())
+        .await
+        .unwrap();
+    let cipher = ring.cipher().unwrap();
+    assert_all_readable(&backend, &cipher, dir.path()).await;
+    let table = self::table(&backend, &cipher, dir.path()).await;
+    assert_eq!(table.compact().await.unwrap().rows_after, 6);
+    USERS.restore::<u32>(backend.as_ref(), &cipher, "cy").await.unwrap();
+}
+
+/// `NOTES` holds `names` under the first key, and the second is active.
+async fn rotated(dir: &Path, names: &[&str]) -> (Arc<Bucket>, KeyRing, String) {
+    let (bucket, mut ring) = bucket(dir).await;
+    for name in names {
+        put(bucket.as_ref(), ring.active_only(), &NOTES, name, 1).await;
+    }
+    let old = ring.active_key_id().to_string();
+    rotate(bucket.as_ref(), &mut ring, "p2").await.unwrap();
+    (bucket, ring, old)
+}
+
+#[tokio::test]
+async fn a_write_made_meanwhile_is_never_replaced() {
+    // The process that made it may have the new key or not have it yet.
+    for has_new_key in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (bucket, mut ring) = bucket(dir.path()).await;
+        let before = ring.cipher().unwrap();
+        put(bucket.as_ref(), &before, &NOTES, "a", 1).await;
+        rotate(bucket.as_ref(), &mut ring, "p2").await.unwrap();
+
+        let writer = if has_new_key { ring.cipher().unwrap() } else { before };
+        let plain = rmp_serde::to_vec_named(&2u32).unwrap();
+        let newer = writer.seal("notes/a.json", &plain, CompressionStrategy::None).unwrap();
+        *bucket.overtake.lock().unwrap() = Some(("notes/a.json".into(), newer));
+        let report = reencrypt(bucket.as_ref(), &ring, NO_LIMIT).await.unwrap();
+        assert!(report.is_complete(), "{report:?}");
+        assert!(bucket.overtake.lock().unwrap().is_none());
+        assert_eq!(get(bucket.as_ref(), ring.active_only(), "a").await, Some(2));
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_run_is_finished_by_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bucket, ring, old) = rotated(dir.path(), &["a", "b", "c"]).await;
+
+    bucket.writes_left.store(2, Ordering::SeqCst);
+    assert!(reencrypt(bucket.as_ref(), &ring, NO_LIMIT).await.is_err());
+    bucket.writes_left.store(u32::MAX, Ordering::SeqCst);
+    let usage = scan_key_usage(bucket.as_ref(), &ring, &old, "").await.unwrap();
+    let left = usage.checked - 2;
+    assert_eq!(usage.still_encrypted_under_this_key, left);
+
+    let report = reencrypt(bucket.as_ref(), &ring, NO_LIMIT).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(report.rewritten, left);
+}
+
+/// `open` refuses it, but it was sealed under the old key and is lost with it.
+#[tokio::test]
+async fn an_object_over_the_decompression_limit_counts_and_moves_too() {
+    // 1.5 MiB of zeros, sealed by v0.6.3 under the AAD `k` and a key of ones.
+    const SEALED: &str = "06331e29dd1793eb58add3df36c3aec0f689a43fe5e0119d019642eb7d22b3759fa27e03f02898170658f3496af19bcf44fa41bb98b5d66bcf638b1012b49009f8063f6720946bb5a40d4b6d442525b3df2fe5bc3e5d0dd11bd69741b76f75dcdd9a9711301ed34b8e8049";
+    let sealed: Vec<u8> = (0..SEALED.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&SEALED[at..at + 2], 16).unwrap())
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let (bucket, mut ring) = bucket(dir.path()).await;
+    let sealer = Cipher::from_key(&[1; 32], CipherAlgorithm::default());
+    let sealed = ring
+        .active_only()
+        .with_retired_keys([&sealer])
+        .unwrap()
+        .reseal("k", &sealed)
+        .unwrap();
+    bucket.put_cas("k", sealed, None).await.unwrap();
+    let old = ring.active_key_id().to_string();
+    rotate(bucket.as_ref(), &mut ring, "p2").await.unwrap();
+
+    let usage = scan_key_usage(bucket.as_ref(), &ring, &old, "").await.unwrap();
+    assert_eq!(usage.still_encrypted_under_this_key, 1);
+    assert!(forget_key(bucket.as_ref(), &ring, &old).await.is_err());
+
+    assert!(reencrypt(bucket.as_ref(), &ring, NO_LIMIT).await.unwrap().is_complete());
+    forget_key(bucket.as_ref(), &ring, &old).await.unwrap();
+    let (sealed, _) = bucket.get("k").await.unwrap();
+    let plain = ring
+        .active_only()
+        .open_oversized("k", &sealed, 2 * 1024 * 1024)
+        .unwrap();
+    assert!(plain == vec![0; 3 * 512 * 1024]);
+}
+
+/// The table's manifest is rewritten by any flush, which used to leave the
+/// scan with nothing to report while the SSTables still needed the key.
+#[tokio::test]
+async fn sstables_are_part_of_the_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bucket, mut ring) = bucket(dir.path()).await;
+    let backend: Arc<dyn Backend> = bucket.clone();
+    let rows = table(&backend, ring.active_only(), dir.path()).await;
+    rows.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
+    rows.flush().await.unwrap().unwrap();
+    drop(rows);
+    let old = ring.active_key_id().to_string();
+    rotate(backend.as_ref(), &mut ring, "p2").await.unwrap();
+
+    let usage = scan_key_usage(backend.as_ref(), &ring, &old, "rows/sst/")
+        .await
+        .unwrap();
+    assert_eq!((usage.checked, usage.still_encrypted_under_this_key), (1, 1));
+}
+
+#[tokio::test]
+async fn an_object_no_key_opens_blocks_forgetting_until_told_otherwise() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bucket, ring, old) = rotated(dir.path(), &[]).await;
+    bucket.put_cas("stray", b"not ours".to_vec(), None).await.unwrap();
+
+    let usage = scan_key_usage(bucket.as_ref(), &ring, &old, "").await.unwrap();
+    assert!(!usage.is_unused());
+    assert_eq!(usage.unreadable, ["stray"]);
+    let report = reencrypt(bucket.as_ref(), &ring, NO_LIMIT).await.unwrap();
+    assert_eq!(report.unreadable, ["stray"]);
+    assert_eq!(bucket.get("stray").await.unwrap().0, b"not ours");
+
+    assert!(forget_key(bucket.as_ref(), &ring, &old).await.is_err());
+    forget_key_unchecked(bucket.as_ref(), &ring, &old).await.unwrap();
+    get_or_create_keyring(bucket.as_ref(), "p2", &HashMap::new())
+        .await
+        .unwrap();
+}
+
+/// It can't tell what needs the key any more, only that something doesn't open.
+#[tokio::test]
+async fn forgetting_is_as_careful_once_the_ring_dropped_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bucket, mut ring, old) = rotated(dir.path(), &["a"]).await;
+    let before = ring.cipher().unwrap();
+    ring.forget_retired(&old);
+    assert!(
+        NOTES
+            .get::<u32>(bucket.as_ref(), &ring.cipher().unwrap(), "a")
+            .await
+            .is_err()
+    );
+    assert!(forget_key(bucket.as_ref(), &ring, &old).await.is_err());
+
+    assert_eq!(get(bucket.as_ref(), &before, "a").await, Some(1));
+    put(bucket.as_ref(), &before, &NOTES, "a", 2).await;
+    // The archived version and the creation time are the ones left.
+    let left = ring.cipher().unwrap();
+    assert_eq!(get(bucket.as_ref(), &left, "a").await, Some(2));
+    bucket.delete("notes/.created/a.json").await.unwrap();
+    forget_key(bucket.as_ref(), &ring, &old).await.unwrap();
+}
+
+/// Each of these is found again by its etag or its exact bytes.
+#[tokio::test]
+async fn what_something_unfinished_relies_on_is_left_alone() {
+    #[derive(serde::Serialize)]
+    struct Op {
+        key: &'static str,
+        value: u32,
+    }
+    #[derive(serde::Serialize)]
+    struct Record {
+        txn_id: &'static str,
+        ops: Vec<Op>,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (bucket, mut ring) = bucket(dir.path()).await;
+    let backend: Arc<dyn Backend> = bucket.clone();
+    let b = backend.as_ref();
+    let old_cipher = ring.cipher().unwrap();
+    for name in ["deleted", "in-txn", "plain"] {
+        NOTES.put(b, &old_cipher, name, &1u32, None).await.unwrap();
+    }
+    let etag = b.get("notes/deleted.json").await.unwrap().1;
+    let owed = Tombstone {
+        restore_etag: etag,
+        purge_state: PurgeState::Pending,
+        ..Tombstone::default()
+    };
+    put_json(b, "notes/.deleted/deleted.json", &owed, None, &old_cipher)
+        .await
+        .unwrap();
+    let record = Record {
+        txn_id: "1",
+        ops: vec![Op {
+            key: "notes/in-txn.json",
+            value: 1,
+        }],
+    };
+    put_json(b, ".conf/txn/1.json", &record, None, &old_cipher)
+        .await
+        .unwrap();
+    let mut lease = s3db::lsm::WriterLease::acquire(b, &old_cipher, "rows", "me", Duration::from_secs(60))
+        .await
+        .unwrap();
+    let old = ring.active_key_id().to_string();
+    rotate(b, &mut ring, "p2").await.unwrap();
+
+    let report = reencrypt(b, &ring, NO_LIMIT).await.unwrap();
+    let mut skipped = report.skipped.clone();
+    skipped.sort_by(|(a, _), (b, _)| a.cmp(b));
+    assert_eq!(
+        skipped,
+        [
+            (".conf/txn/1.json".to_string(), SkipReason::InTransaction),
+            ("notes/deleted.json".to_string(), SkipReason::PendingDelete),
+            ("notes/in-txn.json".to_string(), SkipReason::InTransaction),
+            ("rows/WRITER-LEASE.json".to_string(), SkipReason::HeldLease),
+        ]
+    );
+    assert!(!report.is_complete());
+    assert!(forget_key(b, &ring, &old).await.is_err());
+
+    // Each finishes its own way, and then nothing is in the way.
+    let cipher = ring.cipher().unwrap();
+    lease.renew(b, &cipher).await.unwrap();
+    assert!(NOTES.retry_pending_purge(b, &cipher, "deleted").await.unwrap());
+    assert_eq!(b.get("notes/deleted.json").await.unwrap().1, None);
+    b.delete(".conf/txn/1.json").await.unwrap();
+    let report = reencrypt(b, &ring, NO_LIMIT).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    forget_key(b, &ring, &old).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_object_over_the_given_size_is_reported_and_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bucket, mut ring) = bucket(dir.path()).await;
+    let big = |cipher: &Cipher, key: &str| cipher.seal(key, &[1; 5000], CompressionStrategy::None).unwrap();
+    let sealed = big(ring.active_only(), "big");
+    bucket.put_cas("big", sealed.clone(), None).await.unwrap();
+    rotate(bucket.as_ref(), &mut ring, "p2").await.unwrap();
+
+    let report = reencrypt(bucket.as_ref(), &ring, 4000).await.unwrap();
+    assert_eq!(report.skipped, [("big".to_string(), SkipReason::TooLarge)]);
+    assert_eq!(bucket.get("big").await.unwrap().0, sealed);
+}

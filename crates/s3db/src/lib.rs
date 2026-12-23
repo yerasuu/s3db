@@ -76,7 +76,7 @@ pub use config::{BackendConfig, LocalEngine, LocalParams, R2Params, S3Params};
 pub use gc::{GcConfig, GcReport};
 pub use health::HealthProbe;
 pub use index::{IndexKey, SecondaryIndex, Segment};
-pub use key_rotation::{EncryptionConfig, KeyMaterial, KeyRing, KeyUsageReport};
+pub use key_rotation::{EncryptionConfig, KeyMaterial, KeyRing, KeyUsageReport, ReencryptReport, SkipReason};
 pub use lsm::{
     BackendRegistry, ColumnDef, ColumnStats, CompactionReport, DEFAULT_BACKEND_ID, FlushedSSTable, LsmKey,
     LsmMaintenanceConfig, LsmMaintenanceReport, Manifest, ManifestEntry, MemValue, Memtable, Predicate, Schema,

@@ -168,19 +168,8 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
         .await
         .with_context(|| format!("creating {}", sealed_path.display()))?;
 
-    let sealer = cipher.sealer();
-    let mut id: StreamId = [0u8; NONCE_LEN];
-    // Not `Cipher::issue_nonce`: this never reaches the AEAD as a nonce, so
-    // it must not use up the budget of those.
-    getrandom::fill(&mut id).context("system RNG unavailable")?;
-    let header = Header {
-        sealer,
-        total_len,
-        id: Some(id),
-    };
-    output.write_all(&stream_magic(sealer)).await?;
-    output.write_all(&total_len.to_le_bytes()).await?;
-    output.write_all(&id).await?;
+    let (header, id) = write_header(cipher, total_len, &mut output).await?;
+    let sealer = header.sealer;
 
     let mut remaining = total_len;
     for idx in 0..num_chunks {
@@ -192,18 +181,7 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
             .with_context(|| format!("reading chunk {idx} of {}", plaintext_path.display()))?;
         remaining -= chunk_len as u64;
 
-        // With no AEAD to authenticate the id, the chunk carries it itself, in
-        // the field that has no nonce to hold. No protection from someone who
-        // edits the object, but chunks mixed up by accident are still noticed.
-        let nonce_bytes = match sealer {
-            Sealer::Plaintext => id,
-            Sealer::Algorithm(_) => cipher.issue_nonce()?,
-        };
-        let ciphertext = cipher.seal_chunk(&nonce_bytes, &plain, header.chunk_aad(aad, idx).as_bytes());
-
-        output.write_all(&(ciphertext.len() as u32).to_le_bytes()).await?;
-        output.write_all(&nonce_bytes).await?;
-        output.write_all(&ciphertext).await?;
+        write_chunk(cipher, aad, &header, id, idx, &plain, &mut output).await?;
     }
     // `tokio::fs::File::poll_write` returns as soon as it has *spawned* the
     // blocking write, not once it's actually landed — the write only gets
@@ -238,6 +216,53 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
             sealed_path.display()
         );
     }
+    Ok(())
+}
+
+/// Starts a [`Format::Bound`] stream of `total_len` bytes with a fresh id.
+async fn write_header(
+    cipher: &Cipher,
+    total_len: u64,
+    output: &mut (impl AsyncWrite + Unpin + ?Sized),
+) -> Result<(Header, StreamId)> {
+    let sealer = cipher.sealer();
+    let mut id: StreamId = [0u8; NONCE_LEN];
+    // Not `Cipher::issue_nonce`: this never reaches the AEAD as a nonce, so
+    // it must not use up the budget of those.
+    getrandom::fill(&mut id).context("system RNG unavailable")?;
+    output.write_all(&stream_magic(sealer)).await?;
+    output.write_all(&total_len.to_le_bytes()).await?;
+    output.write_all(&id).await?;
+    let header = Header {
+        sealer,
+        total_len,
+        id: Some(id),
+    };
+    Ok((header, id))
+}
+
+/// Seals `plain` as chunk `idx` of the stream `header` and `id` started.
+async fn write_chunk(
+    cipher: &Cipher,
+    aad: &str,
+    header: &Header,
+    id: StreamId,
+    idx: u64,
+    plain: &[u8],
+    output: &mut (impl AsyncWrite + Unpin + ?Sized),
+) -> Result<()> {
+    // With no AEAD to authenticate the id, the chunk carries it itself, in
+    // the field that has no nonce to hold. No protection from someone who
+    // edits the object, but chunks mixed up by accident are still noticed.
+    let nonce_bytes = match header.sealer {
+        Sealer::Plaintext => id,
+        Sealer::Algorithm(_) => cipher.issue_nonce()?,
+    };
+    let ciphertext = cipher.seal_chunk(&nonce_bytes, plain, header.chunk_aad(aad, idx).as_bytes());
+
+    output.write_all(&(ciphertext.len() as u32).to_le_bytes()).await?;
+    output.write_all(&nonce_bytes).await?;
+    output.write_all(&ciphertext).await?;
     Ok(())
 }
 
@@ -403,6 +428,35 @@ impl Drop for DiscardUnlessComplete<'_> {
     }
 }
 
+/// No trailing bytes are allowed after the declared final chunk: catches an
+/// appended or duplicated extra one.
+async fn ensure_ended(input: &mut (impl AsyncRead + Unpin + ?Sized)) -> Result<()> {
+    let mut probe = [0u8; 1];
+    match input.read(&mut probe).await {
+        Ok(0) => Ok(()),
+        Ok(_) => bail!("invalid ciphertext (extra bytes after last chunk)"),
+        Err(e) => Err(e).context("verifying end of stream"),
+    }
+}
+
+/// See [`crate::Cipher::reseal_stream`].
+pub(crate) async fn reseal_stream(
+    cipher: &Cipher,
+    aad: &str,
+    input: &mut (impl AsyncRead + Unpin + ?Sized),
+    output: &mut (impl AsyncWrite + Unpin + ?Sized),
+) -> Result<u64> {
+    let old = read_header(cipher, input).await?;
+    let (new, id) = write_header(cipher, old.total_len, output).await?;
+    for idx in 0..stream_chunk_count(old.total_len) {
+        let plain = read_chunk(cipher, aad, input, &old, idx).await?;
+        write_chunk(cipher, aad, &new, id, idx, &plain, output).await?;
+    }
+    ensure_ended(input).await?;
+    output.flush().await.context("flushing the resealed stream")?;
+    Ok(old.total_len)
+}
+
 /// Opens every chunk of `input` into `output`, each one written only once it
 /// has been authenticated. Returns the plaintext length. `output_name` is what
 /// a failed write is reported against.
@@ -419,16 +473,9 @@ async fn copy_opened(
     for idx in 0..num_chunks {
         let plain = read_chunk(cipher, aad, input, &header, idx).await?;
         if idx + 1 == num_chunks {
-            // No trailing bytes allowed after the declared final chunk --
-            // catches an appended/duplicated extra chunk. Checked before that
-            // chunk is written, so that a consumer never holds the complete
-            // plaintext of a stream that is then rejected.
-            let mut probe = [0u8; 1];
-            match input.read(&mut probe).await {
-                Ok(0) => {}
-                Ok(_) => bail!("invalid ciphertext (extra bytes after last chunk)"),
-                Err(e) => return Err(e).context("verifying end of stream"),
-            }
+            // Before that chunk is written, so that a consumer never holds the
+            // complete plaintext of a stream that is then rejected.
+            ensure_ended(input).await?;
         }
         output
             .write_all(&plain)

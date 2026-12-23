@@ -28,7 +28,7 @@
 | 8 | Done | `SnapshotLease`, honoured by `gc::sweep`. |
 | 9 | Done | No `CompressingBackend`; compression is a parameter of `Cipher::seal`. |
 | 10 | Done | `DeleteOutcome`. |
-| 11 | Done | `KeyRing`, opt-in; `Collection` and `txn::run` still take a `Cipher`. |
+| 11 | Done | `KeyRing`, opt-in; everything takes a `Cipher`, which `KeyRing::cipher` builds with the retired keys included. `key_rotation::reencrypt` moves a bucket to the active key. |
 | 12 | Done | `BackupConsistency::FuzzySnapshot`. |
 | 13 | Done | `load_many` returns `Result<Option<T>>`. |
 | 14 | Done | The caller must build the probe backend without a cache. |

@@ -32,7 +32,10 @@ async fn fresh_bucket_bootstraps_a_single_active_key() {
     let ring = get_or_create_keyring(&b, "correct horse", &HashMap::new())
         .await
         .unwrap();
-    let sealed = ring.active().seal("k", b"hello", CompressionStrategy::None).unwrap();
+    let sealed = ring
+        .active_only()
+        .seal("k", b"hello", CompressionStrategy::None)
+        .unwrap();
     assert_eq!(ring.open("k", &sealed).unwrap(), b"hello");
 }
 
@@ -58,7 +61,7 @@ async fn rotate_keeps_old_objects_readable_via_dual_read() {
         .unwrap();
     let old_key_id = ring.active_key_id().to_string();
     let sealed_under_old = ring
-        .active()
+        .active_only()
         .seal("k", b"old value", CompressionStrategy::None)
         .unwrap();
 
@@ -69,7 +72,7 @@ async fn rotate_keeps_old_objects_readable_via_dual_read() {
     // Old ciphertext still opens (dual-read), new writes use the new key.
     assert_eq!(ring.open("k", &sealed_under_old).unwrap(), b"old value");
     let sealed_under_new = ring
-        .active()
+        .active_only()
         .seal("k2", b"new value", CompressionStrategy::None)
         .unwrap();
     assert_eq!(ring.open("k2", &sealed_under_new).unwrap(), b"new value");
@@ -103,7 +106,7 @@ async fn forget_retired_drops_it_from_memory_only() {
     let b = backend(dir.path());
     let mut ring = get_or_create_keyring(&b, "first", &HashMap::new()).await.unwrap();
     let old_key_id = ring.active_key_id().to_string();
-    let sealed_under_old = ring.active().seal("k", b"v", CompressionStrategy::None).unwrap();
+    let sealed_under_old = ring.active_only().seal("k", b"v", CompressionStrategy::None).unwrap();
     rotate(&b, &mut ring, "second").await.unwrap();
     assert!(ring.open("k", &sealed_under_old).is_ok());
 
@@ -144,7 +147,7 @@ async fn scan_key_usage_counts_down_as_objects_get_re_encrypted() {
     let old_key_id = ring.active_key_id().to_string();
 
     for name in ["widgets/a.json", "widgets/b.json"] {
-        let sealed = ring.active().seal(name, b"v", CompressionStrategy::None).unwrap();
+        let sealed = ring.active_only().seal(name, b"v", CompressionStrategy::None).unwrap();
         b.put_cas(name, sealed, None).await.unwrap();
     }
     rotate(&b, &mut ring, "second").await.unwrap();
@@ -155,6 +158,7 @@ async fn scan_key_usage_counts_down_as_objects_get_re_encrypted() {
         KeyUsageReport {
             checked: 2,
             still_encrypted_under_this_key: 2,
+            ..KeyUsageReport::default()
         },
         "both objects were sealed under the now-retired key"
     );
@@ -163,7 +167,7 @@ async fn scan_key_usage_counts_down_as_objects_get_re_encrypted() {
     let (sealed, etag) = b.get("widgets/a.json").await.unwrap();
     let plain = ring.open("widgets/a.json", &sealed).unwrap();
     let resealed = ring
-        .active()
+        .active_only()
         .seal("widgets/a.json", &plain, CompressionStrategy::None)
         .unwrap();
     b.put_cas("widgets/a.json", resealed, etag.as_deref()).await.unwrap();
@@ -174,6 +178,7 @@ async fn scan_key_usage_counts_down_as_objects_get_re_encrypted() {
         KeyUsageReport {
             checked: 2,
             still_encrypted_under_this_key: 1,
+            ..KeyUsageReport::default()
         },
         "only the re-encrypted object should drop out of the count"
     );
@@ -243,9 +248,12 @@ async fn each_key_generation_has_its_own_data_key() {
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
     let mut ring = get_or_create_keyring(&b, "first", &HashMap::new()).await.unwrap();
-    let sealed_under_first = ring.active().seal("k", b"content", CompressionStrategy::None).unwrap();
+    let sealed_under_first = ring
+        .active_only()
+        .seal("k", b"content", CompressionStrategy::None)
+        .unwrap();
     rotate(&b, &mut ring, "second").await.unwrap();
-    assert!(ring.active().open("k", &sealed_under_first).is_err());
+    assert!(ring.active_only().open("k", &sealed_under_first).is_err());
     // Still readable through the ring's dual-read, though.
     assert_eq!(ring.open("k", &sealed_under_first).unwrap(), b"content");
 }
@@ -258,7 +266,7 @@ async fn deleting_the_config_of_a_populated_bucket_refuses_to_re_key() {
     let b = backend(dir.path());
     let ring = get_or_create_keyring(&b, "first", &HashMap::new()).await.unwrap();
     let sealed = ring
-        .active()
+        .active_only()
         .seal("users/alice.json", b"secret", CompressionStrategy::None)
         .unwrap();
     b.put_cas("users/alice.json", sealed, None).await.unwrap();

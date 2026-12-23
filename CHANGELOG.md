@@ -131,6 +131,16 @@ Changes since v0.6.3.
 - `Collection::restore` refuses when the name holds a different value, written
   after the delete, instead of replacing it. It also brings back fields the type
   doesn't have.
+- `KeyRing::active` is gone. Pass `KeyRing::cipher` to collections, blobs, LSM
+  tables and everything else, and take a new one after `rotate`: it seals with the
+  active key and opens with the retired ones. The active key alone, which made
+  older data unreadable after a rotation, is now `KeyRing::active_only`.
+- `forget_key` checks every object in the bucket first and refuses while one
+  needs the key or can't be opened with any other. `forget_key_unchecked` doesn't
+  look.
+- `KeyUsageReport` has a new field, `unreadable`, and is no longer `Copy`.
+  `scan_key_usage` now counts LSM SSTables and objects over the decompression
+  limit, which it used to take for not needing the key.
 
 ### Security
 
@@ -158,6 +168,11 @@ Changes since v0.6.3.
 - `backup::backup_blobs` / `restore_blobs`.
 - `Cipher::open_stream_to`, `open_stream_verified`, `opens_stream_start` and
   `STREAM_START_LEN`.
+- `key_rotation::reencrypt`: moves everything in the bucket to the active key
+  after a rotation, next to live traffic. Run it again if it was interrupted or
+  its report isn't complete.
+- `KeyRing::cipher`, `Cipher::with_retired_keys`, `Cipher::reseal`,
+  `Cipher::reseal_stream` and `Cipher::authenticates`.
 - `Cipher::open_oversized`: recovers objects that v0.6.3 and older compressed
   beyond what `open` agrees to decompress, up to a size you give. `open` keeps
   its limit.

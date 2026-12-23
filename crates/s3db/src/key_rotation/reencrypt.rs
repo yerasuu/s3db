@@ -1,0 +1,245 @@
+//! [`reencrypt`]: what makes a retired key one that nothing needs any more.
+
+use super::{ENCRYPTION_CONFIG_KEY, KeyRing, stored, stream_start};
+use crate::backend::{Backend, Cas};
+use crate::cipher::Cipher;
+use crate::clock::now_ms;
+use crate::collection::{MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone, UPDATE_BASE_BACKOFF};
+use crate::lsm::LeaseRecord;
+use anyhow::Result;
+use serde::Deserialize;
+use std::collections::HashSet;
+
+/// Where [`crate::txn`] and [`crate::txn_update`] keep their records and locks.
+const TXN_PREFIXES: [&str; 2] = [".conf/txn/", ".conf/txn-update/"];
+const TOMBSTONE_DIR: &str = "/.deleted/";
+const WRITER_LEASE_NAME: &str = "/WRITER-LEASE.json";
+
+/// Why [`reencrypt`] left an object under a retired key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SkipReason {
+    /// The record or a lock of an unfinished transaction, or an object it
+    /// writes. Rolling it back depends on those exact bytes. Run
+    /// [`crate::txn::recover_stale`] and [`crate::recover_stale_updates`].
+    InTransaction,
+    /// A deleted entry whose delete never landed, and which is still found by
+    /// its etag. Run [`crate::gc::sweep`] on its collection.
+    PendingDelete,
+    /// An LSM writer lease in use. Its holder writes it again when it renews
+    /// it, under the active key if it has the current [`KeyRing`].
+    HeldLease,
+    /// Larger than the `max_object_bytes` given, and not known to be under the
+    /// active key already.
+    TooLarge,
+    /// Other writers kept changing it.
+    Contended,
+}
+
+/// What one [`reencrypt`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReencryptReport {
+    /// Objects looked at, those already under the active key included.
+    pub checked: u64,
+    /// Objects written again under the active key.
+    pub rewritten: u64,
+    /// Objects left for another run, with what has to happen first.
+    pub skipped: Vec<(String, SkipReason)>,
+    /// Objects no key in the ring opens: damaged, never sealed by this crate,
+    /// or sealed with an AAD other than their own key. Left as they are.
+    pub unreadable: Vec<String>,
+}
+
+impl ReencryptReport {
+    /// `true` when every object in the bucket is under the active key.
+    pub fn is_complete(&self) -> bool {
+        self.skipped.is_empty() && self.unreadable.is_empty()
+    }
+}
+
+/// Writes every object in the bucket that a retired key sealed again under the
+/// active one, after which [`super::forget_key`] can let go of the retired one.
+///
+/// Contents, keys and AADs stay the same: entries, history, indexes, blobs,
+/// backups, streams and LSM SSTables alike, also objects over the decompression
+/// limit, which are never decompressed. Etags change, as with any write.
+///
+/// **Safe next to live traffic** from processes that already have the current
+/// ring: each write is conditional on the version that was read, so it never
+/// replaces a newer one. To them it is one more writer, and an operation that
+/// was in the middle of a read-modify-write may see a conflict.
+///
+/// **Resumable by running it again.** Nothing is recorded: an object already
+/// under the active key is only read. An error means that the run stopped
+/// there, and what it had rewritten stays rewritten.
+///
+/// An object over `max_object_bytes` is skipped, since each is held in memory
+/// about three times over while it is rewritten.
+///
+/// **What isn't in the bucket isn't covered**: the rows in the local log of an
+/// [`crate::lsm::Table`], and writes waiting in a spool. Flush every table and
+/// let the spools drain before forgetting a key.
+pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: u64) -> Result<ReencryptReport> {
+    let cipher = ring.cipher()?;
+    let objects = backend.list_prefix("").await?;
+    let held = Held::find(backend, &cipher, objects.iter().map(|(key, _size)| key.as_str())).await?;
+    let mut report = ReencryptReport::default();
+    for (key, size) in objects {
+        if key == ENCRYPTION_CONFIG_KEY {
+            continue; // unencrypted by design
+        }
+        // A cached copy could be older than what another process wrote.
+        backend.evict(&key);
+        if size > Cipher::STREAM_START_LEN as u64
+            && let Some(start) = stream_start(backend, &key).await
+            && ring.active_only().opens_stream_start(&key, &start).await
+        {
+            report.checked += 1;
+            continue;
+        }
+        if size > max_object_bytes {
+            report.checked += 1;
+            report.skipped.push((key, SkipReason::TooLarge));
+            continue;
+        }
+        let Some(outcome) = reencrypt_one(backend, ring.active_only(), &cipher, &held, &key).await? else {
+            continue; // vanished since it was listed
+        };
+        report.checked += 1;
+        match outcome {
+            Outcome::Current => {}
+            Outcome::Rewritten => report.rewritten += 1,
+            Outcome::Unreadable => report.unreadable.push(key),
+            Outcome::Skipped(reason) => report.skipped.push((key, reason)),
+        }
+    }
+    Ok(report)
+}
+
+enum Outcome {
+    Current,
+    Rewritten,
+    Unreadable,
+    Skipped(SkipReason),
+}
+
+async fn reencrypt_one(
+    backend: &dyn Backend,
+    active: &Cipher,
+    cipher: &Cipher,
+    held: &Held,
+    key: &str,
+) -> Result<Option<Outcome>> {
+    for attempt in 0..MAX_UPDATE_ATTEMPTS {
+        let (sealed, Some(etag)) = backend.get(key).await? else {
+            return Ok(None);
+        };
+        if stored::opens(active, key, &sealed).await {
+            return Ok(Some(Outcome::Current));
+        }
+        if !stored::opens(cipher, key, &sealed).await {
+            return Ok(Some(Outcome::Unreadable));
+        }
+        if let Some(reason) = held.reason(cipher, key, &sealed, &etag) {
+            return Ok(Some(Outcome::Skipped(reason)));
+        }
+        let resealed = stored::reseal(cipher, key, &sealed).await?;
+        if backend.put_cas(key, resealed, Some(&etag)).await? == Cas::Ok {
+            return Ok(Some(Outcome::Rewritten));
+        }
+        backend.evict(key);
+        tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
+    }
+    Ok(Some(Outcome::Skipped(SkipReason::Contended)))
+}
+
+/// Objects that something unfinished recognises by their exact bytes or etag,
+/// both of which a rewrite changes.
+#[derive(Default)]
+struct Held {
+    in_transaction: HashSet<String>,
+    pending_deletes: Vec<PendingDelete>,
+}
+
+struct PendingDelete {
+    collection: String,
+    name: String,
+    etag: String,
+}
+
+/// The one thing the records of both kinds of transaction have in common that
+/// matters here.
+#[derive(Deserialize)]
+struct TxnKeys {
+    ops: Vec<TxnKey>,
+}
+
+#[derive(Deserialize)]
+struct TxnKey {
+    key: String,
+}
+
+impl Held {
+    /// Read once, before anything is rewritten. What starts later writes under
+    /// the active key from the start, so there is nothing of it to rewrite.
+    async fn find(backend: &dyn Backend, cipher: &Cipher, keys: impl Iterator<Item = &str>) -> Result<Self> {
+        let mut held = Held::default();
+        for key in keys {
+            let tombstone_of = key
+                .split_once(TOMBSTONE_DIR)
+                .and_then(|(collection, name)| Some((collection, name.strip_suffix(".json")?)));
+            let is_txn = TXN_PREFIXES.iter().any(|prefix| key.starts_with(prefix));
+            if tombstone_of.is_none() && !is_txn {
+                continue;
+            }
+            backend.evict(key);
+            let (sealed, etag) = backend.get(key).await?;
+            // One that doesn't open is reported later, with everything else
+            // that doesn't.
+            let (Some(_), Ok(plain)) = (etag, cipher.open(key, &sealed)) else {
+                continue;
+            };
+            if let Some((collection, name)) = tombstone_of {
+                if let Ok(Tombstone {
+                    purge_state: PurgeState::Pending,
+                    restore_etag: Some(etag),
+                    ..
+                }) = rmp_serde::from_slice(&plain)
+                {
+                    held.pending_deletes.push(PendingDelete {
+                        collection: format!("{collection}/"),
+                        name: name.to_string(),
+                        etag,
+                    });
+                }
+            } else if let Ok(record) = rmp_serde::from_slice::<TxnKeys>(&plain) {
+                held.in_transaction.extend(record.ops.into_iter().map(|op| op.key));
+            }
+        }
+        Ok(held)
+    }
+
+    fn reason(&self, cipher: &Cipher, key: &str, sealed: &[u8], etag: &str) -> Option<SkipReason> {
+        if TXN_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) || self.in_transaction.contains(key) {
+            return Some(SkipReason::InTransaction);
+        }
+        // A tombstone doesn't say its entry's key: that takes the collection's
+        // suffix and hash prefix, which aren't stored. Its etag settles it.
+        if self.pending_deletes.iter().any(|pending| {
+            pending.etag == etag
+                && key
+                    .strip_prefix(&pending.collection)
+                    .is_some_and(|rest| rest.contains(&pending.name))
+        }) {
+            return Some(SkipReason::PendingDelete);
+        }
+        // Its holder takes a lease that changed for one it lost.
+        let lease_in_use = key.ends_with(WRITER_LEASE_NAME)
+            && cipher
+                .open(key, sealed)
+                .ok()
+                .and_then(|plain| rmp_serde::from_slice::<LeaseRecord>(&plain).ok())
+                .is_some_and(|lease| !lease.is_expired(now_ms()));
+        lease_in_use.then_some(SkipReason::HeldLease)
+    }
+}
