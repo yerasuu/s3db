@@ -118,6 +118,29 @@ fn operand<'a>(operands: &'a [String], index: usize, what: &str) -> Result<&'a s
         .with_context(|| format!("missing {what}\n{USAGE}"))
 }
 
+/// `text` from the bucket, fit for a terminal: whoever can write there could
+/// otherwise move the cursor, retitle the window or fake a line of output with
+/// the name of an object. The direction and line separators aren't control
+/// characters, but reorder or break what is shown just the same.
+fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let reorders =
+            matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        if c.is_control() || reorders {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// [`printable`] for a document whose own line breaks have to stay.
+fn printable_lines(text: &str) -> String {
+    text.split('\n').map(printable).collect::<Vec<_>>().join("\n")
+}
+
 async fn ls(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
     let prefix = operand(operands, 0, "<prefix>")?;
     let limit: usize = match operands.get(1) {
@@ -134,7 +157,7 @@ async fn ls(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
                 println!("... (limit reached)");
                 return Ok(());
             }
-            println!("{size:>12}  {key}");
+            println!("{size:>12}  {}", printable(key));
             shown += 1;
         }
         match page.next_after {
@@ -163,7 +186,7 @@ async fn get(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
     // object meant to be read by hand during an incident, which is exactly
     // what this tool is for.
     if key == s3db::bootstrap::ENCRYPTION_META_KEY {
-        println!("{}", String::from_utf8_lossy(&sealed));
+        println!("{}", printable_lines(&String::from_utf8_lossy(&sealed)));
         return Ok(());
     }
 
@@ -183,7 +206,7 @@ async fn get(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
     let cipher = cipher_for(backend).await?;
     let plain = cipher.open(key, &sealed).with_context(|| format!("decrypting {key}"))?;
     match rmp_serde::from_slice::<serde_json::Value>(&plain) {
-        Ok(value) => println!("{}", serde_json::to_string_pretty(&value)?),
+        Ok(value) => println!("{}", printable_lines(&serde_json::to_string_pretty(&value)?)),
         // Not every MessagePack value maps onto JSON (a `bytes` field is the
         // common one). Say so and dump what's there rather than pretending the
         // object is unreadable.
@@ -205,7 +228,7 @@ async fn names(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
             .list_names_page(backend.as_ref(), after.as_deref(), PAGE)
             .await?;
         for name in &names {
-            println!("{name}");
+            println!("{}", printable(name));
             total += 1;
         }
         match next {
@@ -256,7 +279,10 @@ async fn verify(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
                 continue;
             }
             if is_local_leftover(key) {
-                println!("SKIP {key}: a database file or a temporary file, not an object");
+                println!(
+                    "SKIP {}: a database file or a temporary file, not an object",
+                    printable(key)
+                );
                 skipped += 1;
                 continue;
             }
@@ -264,7 +290,7 @@ async fn verify(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
             // Checking one means writing its plaintext to disk, which a
             // read-only check has no business doing.
             if s3db::Cipher::is_stream_sealed(&sealed) {
-                println!("SKIP {key}: stream-sealed, not verified");
+                println!("SKIP {}: stream-sealed, not verified", printable(key));
                 skipped += 1;
                 continue;
             }
@@ -279,7 +305,8 @@ async fn verify(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
             });
             if let Err(e) = opened {
                 failed += 1;
-                println!("FAIL {key}: {e:#}");
+                // The error quotes the key too.
+                println!("FAIL {}: {}", printable(key), printable(&format!("{e:#}")));
             }
         }
         match page.next_after {
@@ -407,7 +434,7 @@ async fn migrate_bootstrap(backend: &Arc<dyn Backend>, operands: &[String]) -> R
         );
     }
     if !apply {
-        println!("{}", String::from_utf8_lossy(&current));
+        println!("{}", printable_lines(&String::from_utf8_lossy(&current)));
         println!(
             "\n(dry run -- keep the JSON above, then re-run with --apply. \
              Objects are not re-encrypted either way.)"

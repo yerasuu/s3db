@@ -270,3 +270,51 @@ async fn an_entry_named_like_the_config_is_decrypted_and_verified() {
         verify.stdout
     );
 }
+
+/// Whoever can write to the bucket chooses the keys, and a terminal would obey
+/// what they spell.
+#[tokio::test]
+async fn stored_text_reaches_the_terminal_escaped() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    let files = backend(dir.path());
+    let cipher = s3db::bootstrap::open_cipher(&files, PASSPHRASE).await.unwrap();
+    let hostile = "x\u{1b}[2J\u{9b}31m\u{202e}";
+    for key in [
+        format!("widgets/{hostile}.json"),
+        format!("widgets/line\nINJECTED{hostile}.json"),
+    ] {
+        files.put_cas(&key, b"garbage".to_vec(), None).await.unwrap();
+    }
+    std::fs::write(dir.path().join(format!("widgets/.s3db-tmp-{hostile}")), b"half").unwrap();
+    WIDGETS
+        .put(&files, &cipher, "text", &hostile.to_string(), None)
+        .await
+        .unwrap();
+    let meta = s3db::bootstrap::ENCRYPTION_META_KEY;
+    let (config, etag) = files.get(meta).await.unwrap();
+
+    let mut outputs = Vec::new();
+    for args in [
+        ["ls", "widgets/"],
+        ["names", "widgets"],
+        ["verify", "widgets/"],
+        ["get", "widgets/text.json"],
+    ] {
+        outputs.push((args[0], run(dir.path(), Some(PASSPHRASE), &args)));
+    }
+    let forged = [&config[..], hostile.as_bytes()].concat();
+    files.put_cas(meta, forged, etag.as_deref()).await.unwrap();
+    outputs.push(("get config", run(dir.path(), None, &["get", meta])));
+
+    for (command, out) in outputs {
+        let text = out.stdout + &out.stderr;
+        let raw = |c: char| (c.is_control() && c != '\n') || c == '\u{202e}';
+        assert!(!text.contains(raw), "{command}: {text:?}");
+        assert!(text.contains("\\u{202e}"), "{command} still shows it: {text:?}");
+        assert!(
+            !text.lines().any(|line| line.starts_with("INJECTED")),
+            "{command}: {text:?}"
+        );
+    }
+}
