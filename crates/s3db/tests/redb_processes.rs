@@ -171,6 +171,35 @@ async fn two_backends_in_one_process_share_a_bucket() {
     increment(&second).await;
 }
 
+/// A `files` backend still running after a migration looks into the database
+/// before each operation, and nobody can open it for writing while it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(deprecated)]
+async fn opening_waits_for_a_files_backend_checking_the_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    increment(&bucket(dir.path())).await;
+    let stale = std::sync::Arc::new(LocalBackend::new(&LocalParams {
+        bucket: dir.path().to_string_lossy().into_owned(),
+        engine: LocalEngine::Files,
+    }));
+    let checks = tokio::spawn({
+        let stale = stale.clone();
+        async move {
+            loop {
+                stale.get("counter").await.unwrap_err();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    });
+    for opened in 1..=200 {
+        let backend = bucket(dir.path());
+        if let Err(e) = backend.get("counter").await {
+            panic!("open number {opened} failed: {e:#}");
+        }
+    }
+    checks.abort();
+}
+
 /// redb 4.2 and earlier, in s3db up to 0.5.0, lock the file with an exclusive
 /// `flock` and nothing else, which redb 5's shared mode doesn't look at.
 #[cfg(target_os = "linux")]

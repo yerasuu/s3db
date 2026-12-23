@@ -18,10 +18,12 @@ use std::ops::{Bound, Deref};
 use std::path::Path;
 use std::time::Duration;
 
-/// An exclusive open by redb 5 takes and drops an exclusive `flock` to look
-/// for old versions, so one refusal doesn't prove there is one.
-const FLOCK_ATTEMPTS: u32 = 20;
-const FLOCK_RETRY: Duration = Duration::from_millis(25);
+/// One refusal doesn't prove there is a process that keeps the file to itself:
+/// an exclusive open by redb 5 takes and drops an exclusive `flock` to look for
+/// old versions, and a `files` backend looks into the file before each
+/// operation.
+const LOCK_ATTEMPTS: u32 = 20;
+const LOCK_RETRY: Duration = Duration::from_millis(25);
 
 /// A [`Database`] and the lock that keeps old versions out while it is open.
 pub(super) struct SharedDatabase {
@@ -49,10 +51,7 @@ impl SharedDatabase {
     /// Blocks while another process is in a write transaction.
     pub(super) fn create(path: &Path) -> Result<Self> {
         let old_versions_out = SharedFlock::acquire(path)?;
-        let opened = Database::builder()
-            .set_concurrency_mode(ConcurrencyMode::MultiWriter)
-            .create(path);
-        match opened {
+        match open(path, ConcurrencyMode::MultiWriter) {
             Ok(db) => Ok(SharedDatabase {
                 db,
                 _old_versions_out: old_versions_out,
@@ -63,12 +62,34 @@ impl SharedDatabase {
             Err(DatabaseError::Storage(StorageError::Unsupported)) => {
                 drop(old_versions_out);
                 Ok(SharedDatabase {
-                    db: Database::create(path)?,
+                    db: open(path, ConcurrencyMode::ExclusiveWriter).map_err(explain)?,
                     _old_versions_out: None,
                 })
             }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(explain(e)),
         }
+    }
+}
+
+fn open(path: &Path, mode: ConcurrencyMode) -> Result<Database, DatabaseError> {
+    let mut builder = Database::builder();
+    builder.set_concurrency_mode(mode);
+    for _ in 1..LOCK_ATTEMPTS {
+        match builder.create(path) {
+            Err(DatabaseError::DatabaseAlreadyOpen) => std::thread::sleep(LOCK_RETRY),
+            opened => return opened,
+        }
+    }
+    builder.create(path)
+}
+
+fn explain(error: DatabaseError) -> anyhow::Error {
+    let in_use = matches!(error, DatabaseError::DatabaseAlreadyOpen);
+    let error = anyhow::Error::from(error);
+    if in_use {
+        error.context("another process has it open and can't share it; stop that process first")
+    } else {
+        error
     }
 }
 
@@ -93,10 +114,10 @@ impl SharedFlock {
             .create(true)
             .truncate(false)
             .open(path)?;
-        for attempt in 1..=FLOCK_ATTEMPTS {
+        for attempt in 1..=LOCK_ATTEMPTS {
             match file.try_lock_shared() {
                 Ok(()) => return Ok(Some(SharedFlock(file))),
-                Err(TryLockError::WouldBlock) if attempt < FLOCK_ATTEMPTS => std::thread::sleep(FLOCK_RETRY),
+                Err(TryLockError::WouldBlock) if attempt < LOCK_ATTEMPTS => std::thread::sleep(LOCK_RETRY),
                 Err(TryLockError::WouldBlock) => break,
                 Err(TryLockError::Error(e)) => return Err(e).context("locking against older versions"),
             }
