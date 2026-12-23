@@ -20,7 +20,7 @@
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
-use crate::collection::Collection;
+use crate::collection::{Collection, HistoryTimestamp};
 use crate::payload::{delete_object, get_json, list_all_keys, open_json, put_json};
 use anyhow::Result;
 use serde::de::DeserializeOwned;
@@ -98,19 +98,18 @@ impl ReadSnapshot {
     /// (it was overwritten sometime after our snapshot point, so it must
     /// have still been live at that point). If no version was retired
     /// after `as_of_ms`, nothing has changed since the snapshot was taken,
-    /// so the current live value already is the answer -- *unless* `name`
-    /// didn't exist yet at `as_of_ms` either: [`Collection::created_at`]
-    /// (recorded by [`Collection::put_versioned`] at first create) rules
-    /// that phantom-read case out before falling back to the live value.
-    /// `None` from `created_at` (written only via plain [`Collection::put`],
-    /// or created before this tracking existed) can't rule it out either
-    /// way, so it falls back to the live value same as before.
+    /// so the current live value already is the answer -- *unless* the version
+    /// found, archived or live, belongs to an entry that didn't exist yet at
+    /// `as_of_ms`: created after it, or created again after a delete. The
+    /// creation time [`Collection::put_versioned`] and [`Collection::restore`]
+    /// record rules that phantom read out. Where it isn't known (written only
+    /// via plain [`Collection::put`], or by a release up to 0.6.3) the version
+    /// found is the answer all the same.
     ///
     /// O(versions of `name`) -- this walks every archived version, since
     /// they aren't necessarily contiguous or bisectable (a version with no
-    /// companion timestamp, from a lost race on
-    /// `Collection::archive_history_timestamp`, is simply skipped, not
-    /// treated as an ordering pivot).
+    /// companion timestamp is simply skipped, not treated as an ordering
+    /// pivot).
     pub async fn get<T: Serialize + DeserializeOwned + Default>(
         &self,
         backend: &dyn Backend,
@@ -124,27 +123,31 @@ impl ReadSnapshot {
         let live_key = collection.key(name)?;
         let live = backend.get(&live_key).await?;
         let versions = collection.list_versions(backend, name).await?;
-        let mut earliest_after: Option<(u64, String)> = None;
+        let mut earliest_after: Option<(HistoryTimestamp, String)> = None;
         for version in versions {
-            let Some(archived_at_ms) = collection.version_timestamp(backend, cipher, name, &version).await? else {
+            let Some(times) = collection.version_times(backend, cipher, name, &version).await? else {
                 continue;
             };
-            if archived_at_ms <= self.as_of_ms {
+            if times.archived_at_ms <= self.as_of_ms {
                 continue; // retired at or before the snapshot point -- not live at as_of_ms
             }
-            if earliest_after.as_ref().is_none_or(|(t, _)| archived_at_ms < *t) {
-                earliest_after = Some((archived_at_ms, version));
+            if earliest_after
+                .as_ref()
+                .is_none_or(|(earliest, _)| times.archived_at_ms < earliest.archived_at_ms)
+            {
+                earliest_after = Some((times, version));
             }
         }
 
+        let created_at_ms = match &earliest_after {
+            Some((times, _)) => times.created_at_ms,
+            None => collection.last_created_at(backend, cipher, name).await?,
+        };
+        if created_at_ms.is_some_and(|created_at_ms| created_at_ms > self.as_of_ms) {
+            return Ok(None); // didn't exist yet at as_of_ms
+        }
         if let Some((_, version)) = earliest_after {
             return collection.get_version(backend, cipher, name, &version).await;
-        }
-
-        if let Some(created_at_ms) = collection.created_at(backend, cipher, name).await?
-            && created_at_ms > self.as_of_ms
-        {
-            return Ok(None); // didn't exist yet at as_of_ms
         }
 
         // No version was retired after `as_of_ms`, and `name` either

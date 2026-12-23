@@ -38,6 +38,10 @@ Changes since v0.6.3.
 - Transaction records left by v0.6.3: a stale `Preparing` one is rolled back
   by value, and only if one of its keys is missing; a stale `Aborting` one is
   left in place.
+- Creation times (`<prefix>/.created/<name>.json`) have a new optional field,
+  `last_created_at_ms`, and those of archived versions
+  (`<prefix>/.history/<name>/<etag>.meta.json`) have `created_at_ms`. v0.6.3 reads
+  both records and ignores the fields; records without them are read as before.
 - `run_update` records can carry a new `packed` field, for values JSON can't
   hold. v0.6.3 reads such a record but ignores the field: if its
   `recover_stale_updates` finishes the transaction, it writes the JSON form, the
@@ -351,6 +355,11 @@ Changes since v0.6.3.
   the one written after it when an earlier attempt to replace or delete the entry
   had failed. `put_versioned` and `delete` change nothing and return an error when
   the time the old version was archived can't be recorded.
+- `ReadSnapshot::get` returns `None` for an entry that was deleted at that moment
+  and created again, or restored, afterwards; it used to return the new value.
+  `Collection::created_at` is still the first creation. Entries created again by
+  v0.6.3, or with plain `put`, can't be told apart. Archiving a version takes one
+  more read.
 - `Blob::delete` keeps nested blobs, and the parts of a blob being created under
   the same name at the same time.
 - TTL: a later sweep finishes an expiry that failed halfway, and one failing

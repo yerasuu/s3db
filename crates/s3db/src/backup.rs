@@ -423,9 +423,9 @@ async fn restore_version(ctx: &RestoreCtx<'_>, name: &str, version: &str) -> Res
             .backup_cipher
             .open(&key, &sealed)
             .with_context(|| format!("couldn't open {key}"))?,
-        archived_at_ms: ctx
+        times: ctx
             .backup_view
-            .version_timestamp(ctx.backup_backend, ctx.backup_cipher, name, version)
+            .version_times(ctx.backup_backend, ctx.backup_cipher, name, version)
             .await?,
     };
     let stored = ctx

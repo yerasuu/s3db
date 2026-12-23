@@ -8,7 +8,7 @@ use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::naming::{ensure_creatable, validate_new_name, validate_path};
-use crate::payload::{delete_object, get_json, list_all_keys, put_json};
+use crate::payload::{delete_object, get_json, get_json_uncached, list_all_keys, put_json};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -55,15 +55,21 @@ pub enum PurgeState {
 /// Companion record for one `.history/{name}/{etag}.json` archive -- see
 /// [`Collection::archive_history_timestamp`]/[`Collection::version_timestamp`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-struct HistoryTimestamp {
-    archived_at_ms: u64,
+pub(crate) struct HistoryTimestamp {
+    pub(crate) archived_at_ms: u64,
+    /// When the entry this is a version of was created, later than any delete
+    /// before it. A version that replaced another one began when that one was
+    /// archived; this is what tells when the first one did. `None` if unknown:
+    /// releases up to 0.6.3 don't record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) created_at_ms: Option<u64>,
 }
 
 /// One archived value, on its way to an archive.
 pub(crate) struct Archived {
     pub(crate) plain: Vec<u8>,
     /// `None` if when it was archived isn't known.
-    pub(crate) archived_at_ms: Option<u64>,
+    pub(crate) times: Option<HistoryTimestamp>,
 }
 
 /// What an object under `.history/` belongs to.
@@ -75,10 +81,20 @@ pub(crate) struct HistoryObject<'a> {
 }
 
 /// Companion record at `{prefix}/.created/{name}.json` -- see
-/// [`Collection::record_created_at`]/[`Collection::created_at`].
+/// [`Collection::put_versioned`]/[`Collection::created_at`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 struct CreatedAt {
+    /// The first time ever. Releases up to 0.6.3 know no other.
     created_at_ms: u64,
+    /// The last time, once the entry has been deleted and created again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_created_at_ms: Option<u64>,
+}
+
+impl CreatedAt {
+    fn last(&self) -> u64 {
+        self.last_created_at_ms.unwrap_or(self.created_at_ms)
+    }
 }
 
 /// Whether a [`Collection`]'s keys spread across a hash-prefixed set of
@@ -375,12 +391,22 @@ impl Collection {
                 self.archive_version(backend, cipher, name, etag, &plaintext).await?;
             }
         }
+        let written_at_ms = now_ms();
         let cas = self.put(backend, cipher, name, value, expected_etag).await?;
         if expected_etag.is_none() && cas == Cas::Ok {
             // A fresh create that actually landed -- see
             // `Self::record_created_at`'s own doc comment for why this
             // matters to `crate::snapshot::ReadSnapshot`.
-            self.record_created_at(backend, cipher, name).await?;
+            let record = CreatedAt {
+                created_at_ms: written_at_ms,
+                last_created_at_ms: None,
+            };
+            if !matches!(
+                put_json(backend, &self.created_at_key(name)?, &record, None, cipher).await,
+                Ok(Cas::Ok)
+            ) {
+                self.record_created_at(backend, cipher, name, written_at_ms).await;
+            }
         }
         Ok(cas)
     }
@@ -390,28 +416,68 @@ impl Collection {
         Ok(format!("{}/.created/{name}.json", self.prefix))
     }
 
-    /// Records when `name` was first created via [`Self::put_versioned`] --
-    /// closes [`crate::snapshot::ReadSnapshot::get`]'s one documented
-    /// phantom-read gap: without this, an entity created after a
+    /// Records that `name`, which has a creation time already, was created again
+    /// at `at_ms` -- closes [`crate::snapshot::ReadSnapshot::get`]'s one
+    /// documented phantom-read gap: without this, an entity created after a
     /// snapshot's `as_of_ms` and never modified since has no `.history/`
     /// entry to rule that out, and would incorrectly appear to have
-    /// already existed at that moment. Best-effort and create-only, same
-    /// reasoning as [`Self::archive_history_timestamp`]: a lost race here
-    /// just means [`Self::created_at`] returns `None`, which
-    /// `ReadSnapshot::get` already treats as "can't place it in time,"
-    /// same tolerance as an unplaceable history version.
-    async fn record_created_at(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<()> {
-        let record = CreatedAt {
-            created_at_ms: now_ms(),
+    /// already existed at that moment.
+    ///
+    /// `at_ms` is taken before the entry is written, so no version of it is
+    /// older than that. Best-effort, since the entry is stored by now: without
+    /// this record `ReadSnapshot::get` takes the entry for the one before it.
+    async fn record_created_at(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, at_ms: u64) {
+        let recorded = async {
+            let key = self.created_at_key(name)?;
+            for attempt in 0..MAX_UPDATE_ATTEMPTS {
+                let (record, etag) = get_json_uncached::<CreatedAt>(backend, &key, cipher).await?;
+                if etag.is_none() || record.last() >= at_ms {
+                    return Ok(());
+                }
+                let record = CreatedAt {
+                    last_created_at_ms: Some(at_ms),
+                    ..record
+                };
+                if put_json(backend, &key, &record, etag.as_deref(), cipher).await? == Cas::Ok {
+                    return Ok(());
+                }
+                tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
+            }
+            bail!("too many CAS conflicts on {key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
         };
-        let _ = put_json(backend, &self.created_at_key(name)?, &record, None, cipher).await;
-        Ok(())
+        if let Err(e) = recorded.await {
+            tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "couldn't record when an entry was created again");
+        }
+    }
+
+    /// When the entry now at `name` was created, for the record of a version
+    /// about to be archived. One that doesn't open is as good as none: it must
+    /// not keep the entry from being replaced.
+    async fn creation_of_live(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<Option<u64>> {
+        let key = self.created_at_key(name)?;
+        let (sealed, _) = backend.get_uncached(&key).await?;
+        let plain = cipher.open(&key, &sealed).ok();
+        let record = plain.and_then(|plain| crate::msgpack::from_slice::<CreatedAt>(&plain).ok());
+        Ok(record.map(|record| record.last()))
+    }
+
+    /// When `name` was last created, whether for the first time or after a
+    /// delete. `None` as in [`Self::created_at`].
+    pub(crate) async fn last_created_at(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+    ) -> Result<Option<u64>> {
+        let (record, etag) = get_json::<CreatedAt>(backend, &self.created_at_key(name)?, cipher).await?;
+        Ok(etag.map(|_| record.last()))
     }
 
     /// When `name` was first created via [`Self::put_versioned`], if known
     /// -- `None` if it was never recorded (written only via plain
-    /// [`Self::put`], created before this tracking existed, or a lost race
-    /// on `Self::record_created_at`).
+    /// [`Self::put`], created before this tracking existed, or its record
+    /// couldn't be written). Deleting the entry and creating it again doesn't
+    /// change it.
     pub async fn created_at(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<Option<u64>> {
         let (record, etag) = get_json::<CreatedAt>(backend, &self.created_at_key(name)?, cipher).await?;
         Ok(etag.map(|_| record.created_at_ms))
@@ -448,17 +514,23 @@ impl Collection {
     /// logged, since the name may be too long for this key and still fit the
     /// others.
     ///
-    /// `displaced` is what [`Self::displace_version`] returned, if it was needed.
+    /// `created_at_ms` is from [`Self::creation_of_live`], and `displaced` is what
+    /// [`Self::displace_version`] returned, if it was needed.
     async fn archive_history_timestamp(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
         etag: &str,
+        created_at_ms: Option<u64>,
         displaced: Option<HistoryTimestamp>,
     ) -> Result<()> {
+        let archived_at_ms = now_ms();
         let record = HistoryTimestamp {
-            archived_at_ms: now_ms(),
+            archived_at_ms,
+            // Later, it is that of another entry, created since this version
+            // was read.
+            created_at_ms: created_at_ms.filter(|at| *at <= archived_at_ms),
         };
         let written = match put_json(backend, &self.history_timestamp_key(name, etag)?, &record, None, cipher).await {
             Ok(Cas::Ok) => Ok(()),
@@ -496,12 +568,16 @@ impl Collection {
         etag: &str,
         plain: &[u8],
     ) -> Result<()> {
-        let displaced = if self.store_version(backend, cipher, name, etag, plain).await? {
+        let (stored, created_at_ms) = tokio::join!(
+            self.store_version(backend, cipher, name, etag, plain),
+            self.creation_of_live(backend, cipher, name),
+        );
+        let displaced = if stored? {
             None
         } else {
             self.displace_version(backend, cipher, name, etag, plain).await?
         };
-        self.archive_history_timestamp(backend, cipher, name, etag, displaced)
+        self.archive_history_timestamp(backend, cipher, name, etag, created_at_ms?, displaced)
             .await
     }
 
@@ -527,7 +603,8 @@ impl Collection {
     /// The order is what keeps the time from ending up later than the moment the
     /// version really went. It is taken before the version is seen alive, and
     /// written over the record read before that, which whoever did replace it
-    /// has been through too.
+    /// has been through too. The creation time is read before as well, or it
+    /// could be that of an entry created since.
     async fn redate_archive(
         &self,
         backend: &dyn Backend,
@@ -540,8 +617,17 @@ impl Collection {
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
             let (stored, record_etag) = self.recorded_times(backend, cipher, &record_key).await?;
             let stored = stored.filter(|stored| Some(*stored) != displaced);
+            let created_at_ms = self.creation_of_live(backend, cipher, name).await?;
             let record = HistoryTimestamp {
                 archived_at_ms: now_ms(),
+                // The oldest, for a backend whose etags depend only on the
+                // content: with encryption off, the same value stored again
+                // after a delete is the same version.
+                created_at_ms: stored
+                    .and_then(|stored| stored.created_at_ms)
+                    .into_iter()
+                    .chain(created_at_ms)
+                    .min(),
             };
             if backend.get_uncached(&self.key(name)?).await?.1.as_deref() != Some(etag)
                 || stored.is_some_and(|stored| stored.archived_at_ms >= record.archived_at_ms)
@@ -612,7 +698,7 @@ impl Collection {
                 displaced = self.dated(name, recorded)?.and_then(|(stored, _)| stored);
                 let older = Archived {
                     plain: older,
-                    archived_at_ms: displaced.map(|times| times.archived_at_ms),
+                    times: displaced,
                 };
                 self.archive_beside(backend, cipher, name, etag, 2, &older).await?;
             }
@@ -650,10 +736,9 @@ impl Collection {
             {
                 continue;
             }
-            if let Some(archived_at_ms) = archived.archived_at_ms {
-                let record = HistoryTimestamp { archived_at_ms };
+            if let Some(record) = &archived.times {
                 let key = self.history_timestamp_key(name, &version)?;
-                put_json(backend, &key, &record, None, cipher).await?;
+                put_json(backend, &key, record, None, cipher).await?;
             }
             return Ok(version);
         }
@@ -672,9 +757,21 @@ impl Collection {
         name: &str,
         etag: &str,
     ) -> Result<Option<u64>> {
+        let times = self.version_times(backend, cipher, name, etag).await?;
+        Ok(times.map(|times| times.archived_at_ms))
+    }
+
+    /// [`Self::version_timestamp`], with the creation time next to it.
+    pub(crate) async fn version_times(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        etag: &str,
+    ) -> Result<Option<HistoryTimestamp>> {
         let (record, found) =
             get_json::<HistoryTimestamp>(backend, &self.history_timestamp_key(name, etag)?, cipher).await?;
-        Ok(found.map(|_| record.archived_at_ms))
+        Ok(found.map(|_| record))
     }
 
     /// Soft-delete: archives whatever value currently lives at `name` (so
@@ -933,7 +1030,11 @@ impl Collection {
                 bail!("restore: {name} holds a different value, written after the delete; it was left as it is");
             }
             let resealed = cipher.seal(&key, deleted, CompressionStrategy::None)?;
+            let written_at_ms = now_ms();
             if backend.put_cas(&key, resealed, live_etag.as_deref()).await? == Cas::Ok {
+                if live_etag.is_none() {
+                    self.record_created_at(backend, cipher, name, written_at_ms).await;
+                }
                 return Ok(());
             }
             tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;

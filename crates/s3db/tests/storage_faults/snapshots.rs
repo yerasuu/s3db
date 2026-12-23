@@ -1,6 +1,7 @@
 use crate::faulty::{Fault, Faulty, Op};
 use s3db::gc::{GcConfig, sweep};
-use s3db::{Backend, Cas, Cipher, Collection, ReadSnapshot};
+use s3db::{Backend, Cas, Cipher, Collection, ReadSnapshot, get_json, put_json};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,6 +30,11 @@ async fn put(backend: &Faulty, cipher: &Cipher, value: u32) {
 
 async fn delete(backend: &Faulty, cipher: &Cipher) {
     USERS.delete(backend, cipher, "a").await.unwrap();
+    tick().await;
+}
+
+async fn restore(backend: &Faulty, cipher: &Cipher) {
+    USERS.restore::<u32>(backend, cipher, "a").await.unwrap();
     tick().await;
 }
 
@@ -150,4 +156,109 @@ async fn an_overwrite_that_cannot_date_the_old_version_leaves_it() {
     assert!(failed.is_err());
     put(&backend, &cipher, 2).await;
     assert_eq!(seen(&snapshot, &backend, &cipher).await, Some(1));
+}
+
+#[tokio::test]
+async fn a_snapshot_of_a_deleted_entry_does_not_show_what_replaced_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let before = open(&backend, &cipher).await;
+    put(&backend, &cipher, 1).await;
+    let first = open(&backend, &cipher).await;
+    let created_at = USERS.created_at(backend.as_ref(), &cipher, "a").await.unwrap();
+    delete(&backend, &cipher).await;
+    let between = open(&backend, &cipher).await;
+    put(&backend, &cipher, 2).await;
+    let second = open(&backend, &cipher).await;
+
+    // The successor live, then archived by an overwrite, then by a delete.
+    for step in 0..3 {
+        match step {
+            0 => {}
+            1 => put(&backend, &cipher, 3).await,
+            _ => delete(&backend, &cipher).await,
+        }
+        assert_eq!(seen(&before, &backend, &cipher).await, None, "step {step}");
+        assert_eq!(seen(&first, &backend, &cipher).await, Some(1), "step {step}");
+        assert_eq!(seen(&between, &backend, &cipher).await, None, "step {step}");
+        assert_eq!(seen(&second, &backend, &cipher).await, Some(2), "step {step}");
+    }
+    assert_eq!(
+        USERS.created_at(backend.as_ref(), &cipher, "a").await.unwrap(),
+        created_at,
+        "still the first creation"
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_of_a_deleted_entry_does_not_show_it_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    put(&backend, &cipher, 1).await;
+    let first = open(&backend, &cipher).await;
+    delete(&backend, &cipher).await;
+    let between = open(&backend, &cipher).await;
+    restore(&backend, &cipher).await;
+    let restored = open(&backend, &cipher).await;
+
+    for overwritten in [false, true] {
+        if overwritten {
+            put(&backend, &cipher, 2).await;
+        }
+        assert_eq!(seen(&first, &backend, &cipher).await, Some(1));
+        assert_eq!(seen(&between, &backend, &cipher).await, None);
+        assert_eq!(seen(&restored, &backend, &cipher).await, Some(1));
+    }
+}
+
+/// The records as v0.6.3 stores them.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct OldCreated {
+    created_at_ms: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct OldArchived {
+    archived_at_ms: u64,
+}
+
+#[tokio::test]
+async fn records_without_a_creation_time_per_version_still_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    put(&backend, &cipher, 1).await;
+    let first = etag(&backend).await.unwrap();
+    let first_snapshot = open(&backend, &cipher).await;
+    put(&backend, &cipher, 2).await;
+
+    // Rewritten in the old format, which must also be able to read the new one.
+    let archived = format!("users/.history/a/{first}.meta.json");
+    let (created, created_etag) = get_json::<OldCreated>(backend.as_ref(), CREATED, &cipher)
+        .await
+        .unwrap();
+    let (retired, retired_etag) = get_json::<OldArchived>(backend.as_ref(), &archived, &cipher)
+        .await
+        .unwrap();
+    assert!(created.created_at_ms > 0 && created.created_at_ms < retired.archived_at_ms);
+    put_json(backend.as_ref(), CREATED, &created, created_etag.as_deref(), &cipher)
+        .await
+        .unwrap();
+    put_json(backend.as_ref(), &archived, &retired, retired_etag.as_deref(), &cipher)
+        .await
+        .unwrap();
+
+    assert_eq!(seen(&first_snapshot, &backend, &cipher).await, Some(1));
+    delete(&backend, &cipher).await;
+    let between = open(&backend, &cipher).await;
+    put(&backend, &cipher, 3).await;
+    assert_eq!(seen(&first_snapshot, &backend, &cipher).await, Some(1));
+    assert_eq!(seen(&between, &backend, &cipher).await, None);
+    assert_eq!(
+        USERS.created_at(backend.as_ref(), &cipher, "a").await.unwrap(),
+        Some(created.created_at_ms)
+    );
+    let (reread, _) = get_json::<OldCreated>(backend.as_ref(), CREATED, &cipher)
+        .await
+        .unwrap();
+    assert_eq!(reread.created_at_ms, created.created_at_ms);
 }
