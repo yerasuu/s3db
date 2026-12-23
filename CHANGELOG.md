@@ -19,6 +19,14 @@
   leaves the newer value with the older one's creation time. `ReadSnapshot`
   could then show it at a time before it existed.
 
+### LSM tables
+
+- `Table::get_typed`, `scan_typed` and `scan_typed_where` return an error for a
+  row that hasn't been flushed yet and doesn't match the table's schema, as they
+  already did for a flushed one. A log written without the schema, or by v0.6.3
+  or older, can hold such a row; it used to be returned with values of another
+  type. The error names its key, and deleting that key clears it.
+
 ## v0.7.0 - 2026-12-23
 
 ### Upgrading and compatibility

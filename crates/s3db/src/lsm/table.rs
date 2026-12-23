@@ -510,16 +510,21 @@ impl Table {
     }
 
     /// [`Self::get`] for a table with a declared [`TableConfig::schema`].
+    ///
+    /// # Errors
+    ///
+    /// Also when the stored row doesn't match the schema: one written with
+    /// another, or by a version whose [`Self::put`] didn't check. Deleting `key`
+    /// clears one that is still unflushed.
     pub async fn get_typed(&self, key: &[u8]) -> Result<Option<Vec<Value>>> {
-        anyhow::ensure!(
-            self.schema.is_some(),
-            "get_typed needs a schema (see TableConfig::with_schema)"
-        );
-        let Some(bytes) = self.get(key).await? else {
-            return Ok(None);
-        };
-        let row = crate::msgpack::from_slice(&bytes).context("decoding a typed row")?;
-        Ok(Some(row))
+        let schema = self
+            .schema
+            .as_ref()
+            .context("get_typed needs a schema (see TableConfig::with_schema)")?;
+        let bytes = self.get(key).await?;
+        bytes
+            .map(|bytes| typed_block::decode_row(schema, key, &bytes))
+            .transpose()
     }
 
     /// The complete read: the unflushed rows first (always the freshest
@@ -603,19 +608,17 @@ impl Table {
     }
 
     /// [`Self::scan`] for a table with a declared [`TableConfig::schema`],
-    /// decoding each row the same way [`Self::get_typed`] does.
+    /// decoding each row the same way [`Self::get_typed`] does: one that doesn't
+    /// match the schema fails the whole scan.
     pub async fn scan_typed(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Result<Vec<(LsmKey, Vec<Value>)>> {
-        anyhow::ensure!(
-            self.schema.is_some(),
-            "scan_typed needs a schema (see TableConfig::with_schema)"
-        );
+        let schema = self
+            .schema
+            .as_ref()
+            .context("scan_typed needs a schema (see TableConfig::with_schema)")?;
         self.scan(start, end)
             .await?
             .into_iter()
-            .map(|(key, bytes)| {
-                let row = crate::msgpack::from_slice(&bytes).context("decoding a typed row")?;
-                Ok((key, row))
-            })
+            .map(|(key, bytes)| typed_block::decode_row(schema, &key, &bytes).map(|row| (key, row)))
             .collect()
     }
 
@@ -636,17 +639,19 @@ impl Table {
         end: Option<&[u8]>,
         predicates: &[query::Predicate],
     ) -> Result<Vec<(LsmKey, Vec<Value>)>> {
-        anyhow::ensure!(
-            self.schema.is_some(),
-            "scan_typed_where needs a schema (see TableConfig::with_schema)"
-        );
+        let schema = self
+            .schema
+            .as_ref()
+            .context("scan_typed_where needs a schema (see TableConfig::with_schema)")?;
         let merged = self.scan_merged(start, end, predicates).await?;
         let mut out = Vec::new();
         for (key, value) in merged {
             let Some(bytes) = mem_value_to_get_result(value) else {
                 continue;
             };
-            let row: Vec<Value> = crate::msgpack::from_slice(&bytes).context("decoding a typed row")?;
+            // Before the predicates: none can say anything about a value of a
+            // kind its column doesn't have, and "no match" would hide the row.
+            let row = typed_block::decode_row(schema, &key, &bytes)?;
             if predicates.iter().all(|p| p.matches(&row)) {
                 out.push((key, row));
             }

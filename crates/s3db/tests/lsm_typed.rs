@@ -1,7 +1,8 @@
 //! A table with a schema only ever holds rows it can flush.
 
 use s3db::{
-    Backend, Cipher, ColumnDef, LocalBackend, LocalEngine, LocalParams, Schema, Table, TableConfig, Value, ValueKind,
+    Backend, Cipher, ColumnDef, LocalBackend, LocalEngine, LocalParams, Predicate, Schema, Table, TableConfig, Value,
+    ValueKind,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -186,4 +187,41 @@ async fn a_column_of_another_kind_than_the_schema_is_refused() {
     }
     let table = Table::open(config(dir.path()).with_schema(numbers())).await.unwrap();
     assert_eq!(table.get_typed(b"a").await.unwrap(), Some(vec![Value::Int64(5)]));
+}
+
+/// The rows a flush hasn't checked yet come from the log as they were written:
+/// by a table without this schema, or by a version that took any bytes.
+#[tokio::test]
+async fn an_unflushed_row_of_another_type_is_refused_by_every_typed_read() {
+    let wrong_rows = [
+        vec![Value::Bool(true)],
+        vec![Value::Timestamp(5)],
+        vec![Value::Int64(1), Value::Int64(2)],
+        Vec::new(),
+    ];
+    for wrong in wrong_rows {
+        let dir = tempfile::tempdir().unwrap();
+        let untyped = Table::open(config(dir.path())).await.unwrap();
+        for (key, row) in [(b"bad", &wrong), (b"new", &vec![Value::Int64(7)])] {
+            let row = rmp_serde::to_vec_named(row).unwrap();
+            untyped.put(key.to_vec(), row).await.unwrap();
+        }
+        drop(untyped);
+
+        let table = Table::open(config(dir.path()).with_schema(numbers())).await.unwrap();
+        let error = table.get_typed(b"bad").await.expect_err("not of the declared type");
+        let error = format!("{error:#}");
+        assert!(error.contains(&format!("{:?}", b"bad")), "which row? {error}");
+        assert!(table.scan_typed(None, None).await.is_err(), "{wrong:?}");
+        let sevens = [Predicate::Eq(0, Value::Int64(7))];
+        assert!(table.scan_typed_where(None, None, &sevens).await.is_err(), "{wrong:?}");
+
+        // The rest stays readable, and so does everything once it is gone.
+        let good = vec![(b"new".to_vec(), vec![Value::Int64(7)])];
+        assert_eq!(table.get_typed(b"new").await.unwrap(), Some(vec![Value::Int64(7)]));
+        assert_eq!(table.scan_typed(Some(b"c"), None).await.unwrap(), good);
+        table.delete(b"bad".to_vec()).await.unwrap();
+        assert_eq!(table.scan_typed(None, None).await.unwrap(), good);
+        assert_eq!(table.scan_typed_where(None, None, &sevens).await.unwrap(), good);
+    }
 }
