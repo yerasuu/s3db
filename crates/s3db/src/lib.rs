@@ -44,6 +44,7 @@ mod naming;
 pub mod ordinal;
 pub mod payload;
 pub mod range;
+mod redact;
 pub mod request_cache;
 pub mod resilience;
 #[cfg(feature = "rest")]

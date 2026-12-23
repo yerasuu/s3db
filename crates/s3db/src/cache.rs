@@ -547,7 +547,7 @@ impl Store {
                         index.insert(key, &ticket, Arc::new(path), size, etag, max_bytes);
                     }),
                     Ok(Err(e)) => {
-                        tracing::warn!(target: "s3db::cache", key, error = %e, "failed to write disk cache entry");
+                        tracing::warn!(target: "s3db::cache", key = %crate::redact::key(key), error = %e, "failed to write disk cache entry");
                     }
                     Err(e) => tracing::warn!(target: "s3db::cache", error = %e, "disk cache write task panicked"),
                 }
@@ -575,7 +575,7 @@ impl Store {
                 match task.await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
-                        tracing::warn!(target: "s3db::cache", key, error = %e, "failed to write redb cache entry");
+                        tracing::warn!(target: "s3db::cache", key = %crate::redact::key(key), error = %e, "failed to write redb cache entry");
                     }
                     Err(e) => tracing::warn!(target: "s3db::cache", error = %e, "redb insert task panicked"),
                 }

@@ -28,6 +28,7 @@ use anyhow::bail;
 use anyhow::{Context, Result};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, retry::RetryConfig, timeout::TimeoutConfig};
+use aws_sdk_s3::error::ProvideErrorMetadata;
 #[cfg(feature = "streaming")]
 use aws_sdk_s3::operation::get_object::GetObjectOutput;
 use aws_sdk_s3::primitives::ByteStream;
@@ -319,7 +320,7 @@ impl Backend for S3Backend {
                 confirmed: 1,
             }),
             Err(err) => {
-                tracing::warn!(target: "s3db::s3", key, error = %err, "couldn't delete object from S3");
+                tracing::warn!(target: "s3db::s3", key = %crate::redact::key(key), code = err.code().unwrap_or("none"), cause = %crate::redact::cause(&err), "couldn't delete object from S3");
                 Ok(DeleteOutcome {
                     attempted: 1,
                     confirmed: 0,
@@ -386,10 +387,12 @@ impl Backend for S3Backend {
             };
             outcome.confirmed += out.deleted().len();
             for err in out.errors() {
+                // The service's message may quote the key.
+                tracing::debug!(target: "s3db::detail", error = err.message(), "full error of the next report");
                 tracing::warn!(
                     target: "s3db::s3",
-                    key = err.key().unwrap_or("?"),
-                    error = err.message().unwrap_or("unknown error"),
+                    key = %crate::redact::key(err.key().unwrap_or("?")),
+                    code = err.code().unwrap_or("unknown"),
                     "couldn't delete object from S3"
                 );
             }

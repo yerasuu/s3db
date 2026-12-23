@@ -222,7 +222,7 @@ impl FilesBackend {
             Ok(Some(version)) => self.raise_floor(version).await,
             Ok(None) => Ok(()),
             Err(e) => {
-                tracing::warn!(target: "s3db::local::files", key, error = %e, "deleting a key with an unreadable version counter");
+                tracing::warn!(target: "s3db::local::files", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "deleting a key with an unreadable version counter");
                 Ok(())
             }
         }
@@ -585,7 +585,7 @@ impl Backend for FilesBackend {
                 });
             }
             Err(e) => {
-                tracing::warn!(target: "s3db::local::files", key, error = %e, "couldn't delete key");
+                tracing::warn!(target: "s3db::local::files", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "couldn't delete key");
                 return Ok(DeleteOutcome {
                     attempted: 1,
                     confirmed: 0,
@@ -593,14 +593,14 @@ impl Backend for FilesBackend {
             }
         };
         if let Err(e) = self.record_deleted_version(key).await {
-            tracing::warn!(target: "s3db::local::files", key, error = %e, "couldn't record the version being deleted, key kept");
+            tracing::warn!(target: "s3db::local::files", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "couldn't record the version being deleted, key kept");
             return Ok(DeleteOutcome {
                 attempted: 1,
                 confirmed: 0,
             });
         }
         if let Err(e) = self.remove_files(key).await {
-            tracing::warn!(target: "s3db::local::files", key, error = %e, "couldn't delete key");
+            tracing::warn!(target: "s3db::local::files", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "couldn't delete key");
             return Ok(DeleteOutcome {
                 attempted: 1,
                 confirmed: 0,

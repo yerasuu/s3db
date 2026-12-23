@@ -334,7 +334,7 @@ async fn pending_in(db: Arc<Database>) -> Result<Scan> {
             match rmp_serde::from_slice(value.value()) {
                 Ok(pending) => scan.pending.push((op_id.to_string(), pending)),
                 Err(e) => {
-                    tracing::warn!(target: "s3db::spool", op_id, error = %e, "skipping an undecodable pending write");
+                    tracing::warn!(target: "s3db::spool", op_id, cause = %crate::redact::cause(&e), "skipping an undecodable pending write");
                     scan.undecodable += 1;
                 }
             }
@@ -395,7 +395,7 @@ impl RecoveryReport {
     /// sweep reaches the files after it.
     fn contain(&mut self, path: &Path, outcome: Result<()>) {
         if let Err(e) = outcome {
-            tracing::warn!(target: "s3db::spool", path = %path.display(), error = %format!("{e:#}"), "couldn't recover a spool file");
+            tracing::warn!(target: "s3db::spool", path = %path.display(), cause = %crate::redact::cause(e.as_ref()), "couldn't recover a spool file");
             self.still_pending += 1;
         }
     }

@@ -191,7 +191,7 @@ async fn find_orphans(backend: &dyn Backend, root: &str, is_known: impl Fn(&Stri
             tracing::warn!(
                 target: "s3db::lsm",
                 root,
-                error = %format!("{error:#}"),
+                cause = %crate::redact::cause(error.as_ref()),
                 "a compaction couldn't look for orphaned SSTables"
             );
             return Vec::new();
@@ -224,7 +224,7 @@ async fn delete_unreferenced(backend: &dyn Backend, root: &str, keys: &[String])
         Err(error) => tracing::warn!(
             target: "s3db::lsm",
             root,
-            error = %format!("{error:#}"),
+            cause = %crate::redact::cause(error.as_ref()),
             "a compaction couldn't delete the SSTables it no longer needs"
         ),
     }

@@ -396,7 +396,7 @@ impl ShardedIndex {
                         // Not where the old layout keeps this segment, so
                         // nothing resolves it: a write stranded by an earlier
                         // rebalance. Moving it could displace the real entry.
-                        tracing::warn!(target: "s3db::sharded_index", key = old_key, "skipping a misplaced index entry");
+                        tracing::warn!(target: "s3db::sharded_index", key = %crate::redact::key(&old_key), "skipping a misplaced index entry");
                         continue;
                     }
                     moved_any |= move_entry(backend, cipher, &old_key, &new_key).await?;

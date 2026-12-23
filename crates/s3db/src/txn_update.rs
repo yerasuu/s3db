@@ -397,7 +397,7 @@ fn warn_unfinished(txn_id: &str, error: &anyhow::Error) {
     tracing::warn!(
         target: "s3db::txn_update",
         txn_id,
-        error = %error,
+        cause = %crate::redact::cause(error.as_ref()),
         "couldn't clean up after a transaction, leaving it to recover_stale_updates"
     );
 }

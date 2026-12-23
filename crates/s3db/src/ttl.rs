@@ -271,7 +271,7 @@ pub async fn expire_due(
                 Ok(DueMarker::Stale) => report.stale_markers += 1,
                 Ok(DueMarker::Kept) => {}
                 Err(e) => {
-                    tracing::warn!(target: "s3db::ttl", name, error = %e, "couldn't expire an entry, the next sweep retries it");
+                    tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(&name), cause = %crate::redact::cause(e.as_ref()), "couldn't expire an entry, the next sweep retries it");
                     first_failure.get_or_insert(e.context(format!("expiring {name}")));
                 }
             }

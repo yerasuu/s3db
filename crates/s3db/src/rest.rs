@@ -90,7 +90,7 @@ impl IntoResponse for ApiError {
             // The full chain can carry object keys and backend/endpoint details; this server has no
             // auth, so log it and hand the client nothing to enumerate.
             ApiError::Internal(err) => {
-                tracing::error!(target: "s3db::rest", error = %format!("{err:#}"), "request failed");
+                tracing::error!(target: "s3db::rest", cause = %crate::redact::cause(err.as_ref()), "request failed");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string())
             }
         };

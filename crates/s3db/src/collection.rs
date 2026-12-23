@@ -492,7 +492,7 @@ impl Collection {
                     return Err(e.context(format!("deleting {name}")));
                 }
                 SoftPurge::Unconfirmed(e) => {
-                    tracing::warn!(target: "s3db::collection", name, error = %e, "delete not confirmed, its tombstone stays pending");
+                    tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "delete not confirmed, its tombstone stays pending");
                     return Ok(());
                 }
                 SoftPurge::Raced => {
@@ -592,7 +592,7 @@ impl Collection {
         let plaintext = match cipher.open(key, sealed) {
             Ok(p) => p,
             Err(e) => {
-                tracing::warn!(target: "s3db::collection", name, error = %e, "couldn't decrypt entry to archive it before deleting");
+                tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "couldn't decrypt entry to archive it before deleting");
                 return Ok(None);
             }
         };
@@ -608,7 +608,7 @@ impl Collection {
                 Ok(Some(etag.to_string()))
             }
             Err(e) => {
-                tracing::warn!(target: "s3db::collection", name, error = %e, "couldn't archive entry before deleting it");
+                tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "couldn't archive entry before deleting it");
                 Ok(None)
             }
         }
@@ -716,7 +716,7 @@ impl Collection {
         let gone = match purge_generation(backend, &self.key(name)?, tombstone.restore_etag.as_deref()).await {
             Ok(gone) => gone,
             Err(e) => {
-                tracing::warn!(target: "s3db::collection", name, error = %e, "couldn't retry a pending purge");
+                tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "couldn't retry a pending purge");
                 false
             }
         };

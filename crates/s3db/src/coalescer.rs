@@ -150,7 +150,7 @@ impl WriteCoalescer {
                 entry.scheduled = false;
             }
             if let Err(e) = this.flush(&key).await {
-                tracing::warn!(target: "s3db::coalescer", key, error = %e, "flush failed, retry scheduled");
+                tracing::warn!(target: "s3db::coalescer", key = %crate::redact::key(&key), cause = %crate::redact::cause(e.as_ref()), "flush failed, retry scheduled");
             }
         });
     }

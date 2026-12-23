@@ -1,0 +1,127 @@
+//! Object keys and entry names can be personal data or secrets, so nothing
+//! logged at info level or above may carry one (CWE-532).
+
+#![allow(deprecated)]
+
+use anyhow::Result;
+use s3db::{Backend, Cas, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, WriteCoalescer};
+use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Level, Metadata, Subscriber};
+
+/// Every event as its level and its fields in one line.
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<(Level, String)>>>);
+
+struct Line(String);
+
+impl Visit for Line {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        write!(self.0, "{}={value:?} ", field.name()).unwrap();
+    }
+}
+
+impl Subscriber for Capture {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+    fn event(&self, event: &Event<'_>) {
+        let mut line = Line(String::new());
+        event.record(&mut line);
+        self.0.lock().unwrap().push((*event.metadata().level(), line.0));
+    }
+    fn enter(&self, _: &Id) {}
+    fn exit(&self, _: &Id) {}
+}
+
+/// Refuses every write with an error that quotes the key twice, as the real
+/// drivers do: in the context and in the I/O failure under it.
+#[derive(Debug)]
+struct Refusing;
+
+#[async_trait::async_trait]
+impl Backend for Refusing {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, _: &str) -> Result<(Vec<u8>, Option<String>)> {
+        Ok((Vec::new(), None))
+    }
+    async fn put_cas(&self, key: &str, _: Vec<u8>, _: Option<&str>) -> Result<Cas> {
+        let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{key} refused"));
+        Err(anyhow::Error::from(io).context(format!("writing {key}")))
+    }
+    async fn delete(&self, _: &str) -> Result<DeleteOutcome> {
+        unimplemented!("not used")
+    }
+    async fn delete_many(&self, _: &[String]) -> Result<DeleteOutcome> {
+        unimplemented!("not used")
+    }
+    async fn list_prefix(&self, _: &str) -> Result<Vec<(String, u64)>> {
+        unimplemented!("not used")
+    }
+    async fn get_range(&self, _: &str, _: u64, _: u64) -> Result<Vec<u8>> {
+        unimplemented!("not used")
+    }
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, _: &str, _: &std::path::Path) -> Result<()> {
+        unimplemented!("not used")
+    }
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, _: &str, _: &std::path::Path) -> Result<()> {
+        unimplemented!("not used")
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn warnings_name_the_area_of_a_key_but_never_the_key() {
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+
+    // A background flush that fails.
+    let coalescer = WriteCoalescer::new(Arc::new(Refusing), Duration::from_millis(1));
+    coalescer.write("people/alice@example.com".to_string(), b"v".to_vec());
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // A delete the local driver can only report as unconfirmed: a directory
+    // sits where the object's file was.
+    let dir = tempfile::tempdir().unwrap();
+    let local = LocalBackend::new(&LocalParams {
+        bucket: dir.path().to_string_lossy().into_owned(),
+        engine: LocalEngine::Files,
+    });
+    let key = "repos/alice-secret-project";
+    local.put_cas(key, b"v".to_vec(), None).await.unwrap();
+    std::fs::remove_file(dir.path().join(key)).unwrap();
+    std::fs::create_dir(dir.path().join(key)).unwrap();
+    assert_eq!(local.delete(key).await.unwrap().confirmed, 0);
+
+    let events = capture.0.lock().unwrap();
+    let reported: Vec<&str> = events
+        .iter()
+        .filter(|(level, _)| *level <= Level::INFO)
+        .map(|(_, line)| line.as_str())
+        .collect();
+    for line in &reported {
+        assert!(!line.contains("alice"), "a key reached the log: {line}");
+    }
+    let has = |parts: [&str; 2]| reported.iter().any(|line| parts.iter().all(|part| line.contains(part)));
+    assert!(has(["flush failed", "key=people/#"]), "{reported:?}");
+    assert!(has(["flush failed", "permission denied"]), "{reported:?}");
+    assert!(has(["couldn't delete key", "key=repos/#"]), "{reported:?}");
+    // Debug level is opted into, and keeps what is needed to find the cause.
+    assert!(
+        events
+            .iter()
+            .any(|(level, line)| *level == Level::DEBUG && line.contains("writing people/alice@example.com")),
+        "the full error must still be available at debug level"
+    );
+}

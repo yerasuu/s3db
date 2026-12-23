@@ -169,7 +169,7 @@ pub(crate) async fn prune_expired_leases(backend: &dyn Backend, cipher: &Cipher)
     let keys = match list_all_keys(backend, &format!("{SNAPSHOT_PREFIX}/")).await {
         Ok(keys) => keys,
         Err(e) => {
-            tracing::warn!(target: "s3db::snapshot", error = %e, "couldn't list snapshot leases");
+            tracing::warn!(target: "s3db::snapshot", cause = %crate::redact::cause(e.as_ref()), "couldn't list snapshot leases");
             return;
         }
     };
@@ -177,7 +177,9 @@ pub(crate) async fn prune_expired_leases(backend: &dyn Backend, cipher: &Cipher)
         match get_json::<SnapshotLease>(backend, &key, cipher).await {
             Ok((lease, Some(_))) if !is_live(&lease, now) => delete_object(backend, &key).await,
             Ok(_) => {}
-            Err(e) => tracing::warn!(target: "s3db::snapshot", key, error = %e, "couldn't read a snapshot lease"),
+            Err(e) => {
+                tracing::warn!(target: "s3db::snapshot", key = %crate::redact::key(&key), cause = %crate::redact::cause(e.as_ref()), "couldn't read a snapshot lease")
+            }
         }
     }
 }
