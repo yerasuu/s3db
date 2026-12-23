@@ -44,7 +44,7 @@
 //! a taken-over lease should be treated as "the old writer may still be
 //! finishing", not "the old writer is definitely gone".
 
-use crate::backend::{Backend, Cas};
+use crate::backend::Backend;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::payload::get_json;
@@ -78,7 +78,12 @@ impl LeaseRecord {
     }
 }
 
-/// Stores `record` if the lease is still what `expected_etag` says, returning
+fn seal(cipher: &Cipher, key: &str, record: &LeaseRecord) -> Result<Vec<u8>> {
+    let plain = rmp_serde::to_vec_named(record).with_context(|| format!("serializing {key}"))?;
+    cipher.seal(key, &plain, CompressionStrategy::None)
+}
+
+/// Stores `sealed` if the lease is still what `expected_etag` says, returning
 /// the etag it got -- `None` if someone else's record is there instead.
 ///
 /// [`Backend::put_cas`] doesn't return the etag, so it takes a second request,
@@ -87,18 +92,11 @@ impl LeaseRecord {
 /// over the new one, both believing they own the table. Hence the comparison,
 /// of the sealed bytes because their nonce makes every write distinct: two
 /// processes may well be using the same `holder_id`.
-async fn store(
-    backend: &dyn Backend,
-    cipher: &Cipher,
-    key: &str,
-    record: &LeaseRecord,
-    expected_etag: Option<&str>,
-) -> Result<Option<String>> {
-    let plain = rmp_serde::to_vec_named(record).with_context(|| format!("serializing {key}"))?;
-    let sealed = cipher.seal(key, &plain, CompressionStrategy::None)?;
-    if backend.put_cas(key, sealed.clone(), expected_etag).await? == Cas::Conflict {
-        return Ok(None);
-    }
+///
+/// That comparison decides whatever `put_cas` answered: a driver that retried a
+/// write whose response got lost finds its own record there, a conflict.
+async fn store(backend: &dyn Backend, key: &str, sealed: &[u8], expected_etag: Option<&str>) -> Result<Option<String>> {
+    backend.put_cas(key, sealed.to_vec(), expected_etag).await?;
     let (stored, etag) = backend.get(key).await?;
     Ok(etag.filter(|_| stored == sealed))
 }
@@ -113,6 +111,10 @@ pub struct WriterLease {
     /// against it, so a holder whose lease was taken over discovers it on the
     /// next renewal instead of writing on regardless.
     etag: Option<String>,
+    /// What a renewal that failed or was cancelled may have stored after all,
+    /// under an etag nobody read. The next one has to find out: against `etag`
+    /// it would take this holder's own record for someone else's.
+    unconfirmed: Option<Vec<u8>>,
     /// Local clock reading of the last successful renewal — what
     /// [`Self::looks_valid`] answers from, since asking the bucket on every
     /// write is exactly the cost a local WAL exists to avoid.
@@ -158,10 +160,11 @@ an LSM table supports one writer; open it read-only to read it",
             renewed_at_ms: now,
             ttl_ms: ttl.as_millis() as u64,
         };
+        let sealed = seal(cipher, &key, &record)?;
         // CAS against exactly what was read: if another process acquired in
         // between, this loses rather than overwriting a lease that just went
         // live.
-        let Some(new_etag) = store(backend, cipher, &key, &record, etag.as_deref()).await? else {
+        let Some(new_etag) = store(backend, &key, &sealed, etag.as_deref()).await? else {
             bail!("{root}: lost the race to acquire the writer lease, another process got it first");
         };
         Ok(WriterLease {
@@ -169,6 +172,7 @@ an LSM table supports one writer; open it read-only to read it",
             holder_id: holder_id.to_string(),
             ttl,
             etag: Some(new_etag),
+            unconfirmed: None,
             renewed_at_ms: now,
         })
     }
@@ -176,8 +180,12 @@ an LSM table supports one writer; open it read-only to read it",
     /// Extends the lease. Errors if it was taken over — at which point the
     /// caller must stop writing, since another process now believes it owns
     /// this table.
+    ///
+    /// Any other error (its message doesn't say "lease lost") leaves open
+    /// whether the lease was extended. Calling this again settles it.
     pub async fn renew(&mut self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         let key = lease_key(&self.root);
+        self.settle_unconfirmed(backend, &key).await?;
         let now = now_ms();
         let record = LeaseRecord {
             holder_id: self.holder_id.clone(),
@@ -185,7 +193,10 @@ an LSM table supports one writer; open it read-only to read it",
             renewed_at_ms: now,
             ttl_ms: self.ttl.as_millis() as u64,
         };
-        let Some(etag) = store(backend, cipher, &key, &record, self.etag.as_deref()).await? else {
+        let sealed = seal(cipher, &key, &record)?;
+        // Before the request, so it is kept if this future is dropped too.
+        self.unconfirmed = Some(sealed.clone());
+        let Some(etag) = store(backend, &key, &sealed, self.etag.as_deref()).await? else {
             let (current, _etag) = get_json::<LeaseRecord>(backend, &key, cipher).await?;
             bail!(
                 "{}: writer lease lost to {:?} -- stop writing this table",
@@ -194,7 +205,25 @@ an LSM table supports one writer; open it read-only to read it",
             );
         };
         self.etag = Some(etag);
+        self.unconfirmed = None;
         self.renewed_at_ms = now;
+        Ok(())
+    }
+
+    /// Adopts the etag of [`Self::unconfirmed`] if that is what's stored. If it
+    /// isn't, the write either never landed or was replaced by another holder,
+    /// and renewing against the etag from before it tells which.
+    async fn settle_unconfirmed(&mut self, backend: &dyn Backend, key: &str) -> Result<()> {
+        let Some(sealed) = &self.unconfirmed else {
+            return Ok(());
+        };
+        // A cache may still hold the record from before that write.
+        backend.evict(key);
+        let (stored, etag) = backend.get(key).await?;
+        if etag.is_some() && stored == *sealed {
+            self.etag = etag;
+        }
+        self.unconfirmed = None;
         Ok(())
     }
 

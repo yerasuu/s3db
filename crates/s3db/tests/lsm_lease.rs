@@ -1,12 +1,12 @@
 //! A writer lease taken over between two of its holder's requests stays with
-//! whoever took it.
+//! whoever took it, and one nobody took stays with its holder.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use s3db::lsm::WriterLease;
 use s3db::{Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 /// Gone by the time anyone else looks, as it is for a process whose clock runs
@@ -14,8 +14,10 @@ use std::time::Duration;
 const EXPIRED: Duration = Duration::ZERO;
 const TTL: Duration = Duration::from_secs(60);
 
+/// Derived once: that takes longer than everything else here.
 fn cipher() -> Cipher {
-    Cipher::derive("lsm lease passphrase", &[4u8; 16]).unwrap()
+    static CIPHER: LazyLock<Cipher> = LazyLock::new(|| Cipher::derive("lsm lease passphrase", &[4u8; 16]).unwrap());
+    CIPHER.clone()
 }
 
 /// Has a process called `taker` take the lease over right after the next write
@@ -26,6 +28,22 @@ struct Overtaken {
     taker: &'static str,
     after_next_write: AtomicBool,
     after_next_read: AtomicBool,
+    /// What becomes of the write after which the next read fails.
+    next_write: Mutex<Option<Interrupted>>,
+    fail_next_read: AtomicBool,
+}
+
+/// How a renewal can stop halfway without anybody else taking the lease.
+#[derive(Debug, Clone, Copy)]
+enum Interrupted {
+    /// Stored, but its etag can't be read back.
+    Unread,
+    /// Stored, but reported as failed.
+    ReportedFailed,
+    /// Stored, but a retry of it finds it already there.
+    ReportedConflict,
+    /// Never stored.
+    Lost,
 }
 
 impl Overtaken {
@@ -39,6 +57,8 @@ impl Overtaken {
             taker,
             after_next_write: AtomicBool::new(false),
             after_next_read: AtomicBool::new(false),
+            next_write: Mutex::new(None),
+            fail_next_read: AtomicBool::new(false),
         }
     }
 
@@ -67,6 +87,9 @@ impl Backend for Overtaken {
     }
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        if self.fail_next_read.swap(false, Ordering::SeqCst) {
+            bail!("connection reset");
+        }
         let answer = self.inner.get(key).await;
         if self.after_next_read.swap(false, Ordering::SeqCst) {
             self.take_over().await;
@@ -75,9 +98,19 @@ impl Backend for Overtaken {
     }
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        let interrupted = self.next_write.lock().unwrap().take();
+        if matches!(interrupted, Some(Interrupted::Lost)) {
+            bail!("connection reset");
+        }
         let answer = self.inner.put_cas(key, body, expected_etag).await;
         if self.after_next_write.swap(false, Ordering::SeqCst) {
             self.take_over().await;
+        }
+        match interrupted {
+            Some(Interrupted::ReportedFailed) => bail!("connection reset"),
+            Some(Interrupted::ReportedConflict) => return Ok(Cas::Conflict),
+            Some(Interrupted::Unread) => self.fail_next_read.store(true, Ordering::SeqCst),
+            _ => {}
         }
         answer
     }
@@ -162,4 +195,46 @@ async fn an_undisputed_lease_is_renewed_and_released() {
     assert_eq!(backend.holder().await.as_deref(), Some("first"));
     lease.release(&backend, &cipher()).await;
     assert_eq!(backend.holder().await, None);
+}
+
+#[tokio::test]
+async fn a_renewal_interrupted_halfway_does_not_lose_the_lease() {
+    for interrupted in [
+        Interrupted::Unread,
+        Interrupted::ReportedFailed,
+        Interrupted::ReportedConflict,
+        Interrupted::Lost,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Overtaken::new(dir.path(), "nobody");
+        let mut lease = backend.acquire(TTL).await.unwrap();
+        *backend.next_write.lock().unwrap() = Some(interrupted);
+        let _ = lease.renew(&backend, &cipher()).await;
+        for _ in 0..2 {
+            let renewed = lease.renew(&backend, &cipher()).await;
+            renewed.unwrap_or_else(|e| panic!("{interrupted:?}: {e:#}"));
+        }
+        assert_eq!(backend.holder().await.as_deref(), Some("first"), "{interrupted:?}");
+    }
+}
+
+/// Not knowing whether a renewal landed is no reason to renew over a holder
+/// that took the lease since.
+#[tokio::test]
+async fn a_lease_taken_over_after_an_interrupted_renewal_is_lost() {
+    for taker in TAKERS {
+        for interrupted in [Interrupted::Unread, Interrupted::ReportedFailed, Interrupted::Lost] {
+            let dir = tempfile::tempdir().unwrap();
+            let backend = Overtaken::new(dir.path(), taker);
+            let mut lease = backend.acquire(EXPIRED).await.unwrap();
+            *backend.next_write.lock().unwrap() = Some(interrupted);
+            assert!(lease.renew(&backend, &cipher()).await.is_err());
+            backend.take_over().await;
+            for _ in 0..2 {
+                let error = lease.renew(&backend, &cipher()).await.unwrap_err().to_string();
+                assert!(error.contains("lease lost"), "{interrupted:?}: {error}");
+            }
+            assert_eq!(backend.holder().await.as_deref(), Some(taker), "{interrupted:?}");
+        }
+    }
 }
