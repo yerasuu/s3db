@@ -1,8 +1,6 @@
 # Changelog
 
-## Unreleased
-
-Changes since v0.6.3.
+## v0.7.0 - 2026-12-23
 
 ### Upgrading and compatibility
 
@@ -34,7 +32,7 @@ Changes since v0.6.3.
 - A `Backend` implemented outside this crate needs `delete_cas` for
   `Collection::delete`, `Blob::delete`, `ShardedIndex::complete_rebalance`,
   `expire_due`, `clear_expiry`, transaction rollback and `restore_collection` over
-  an entry deleted since the backup. Releasing a `WriterLease` or a
+  an entry deleted since the backup or one with a deadline to clear. Releasing a `WriterLease` or a
   `run_update` lock works without it.
 - Transactions left unfinished by v0.6.3 or older: `txn::recover_stale` removes
   their record and never deletes their keys, so a batch may stay half applied
@@ -77,17 +75,15 @@ Changes since v0.6.3.
 
 - `Collection::delete` returns an error when the delete isn't confirmed,
   instead of `Ok`. The tombstone stays `Pending` and is settled as before; the
-  entry may or may not still be there.
+  entry may or may not still be there. Index, sharded index and `Blob` removals
+  do the same.
 - `ExpiryReport` has a new field, `unarchivable`. A soft expiry of an entry that
   can't be decrypted used to fail every sweep, which also kept
   `MaintenanceScanner` from reaching GC and the collections after it, and left
   `set_expiry` and `clear_expiry` refusing the entry. It is now counted there and
   logged, and keeps its deadline.
-
 - `migrate::baseline` refuses while a migration is unfinished, instead of
   discarding its cursor. `migrate::abandon_migration` gives one up.
-- `SpooledBackend::recover_pending` counts a spool file that `redb` panics on
-  while closing it as still pending, instead of panicking itself.
 - An entry, index value or transaction record that nests 256 arrays or maps or
   more is refused, on writing and on reading, instead of risking a stack overflow
   that aborts the process. One already stored has to be flattened with
@@ -149,9 +145,6 @@ Changes since v0.6.3.
   error instead of returning the default value.
 - The REST server answers `403` unless the request's host is `localhost` or a
   loopback address (or the bound address; any IP address for a wildcard bind).
-- Index, sharded index and `Blob` removals now return an error when the
-  backend doesn't confirm the delete.
-
 - `MultiIndex::contains`, `members` and `count` take the cipher and open every
   entry they count, one request each: anyone who could write to the bucket
   could add a member (to a group of administrators, say) by creating an object
@@ -237,8 +230,8 @@ Changes since v0.6.3.
 - REST server: closes DNS rebinding, over HTTP/1 and HTTP/2.
 - Object keys and entry names are kept out of log messages above `debug`
   level (the `s3db::detail` target carries the full errors).
-- `s3db-inspect` escapes control and text-direction characters in what it
-  prints from the bucket.
+- `s3db-inspect` and `s3db-local-migrate` escape control and text-direction
+  characters in what they print from the bucket.
 - Key rotation and passphrase changes verify the stored encryption config
   before signing it again, and a stale `KeyRing` can't rotate or forget keys.
 - The data key unwrapped at bootstrap is wiped from memory.
@@ -253,6 +246,13 @@ Changes since v0.6.3.
 - LSM compaction refuses an SSTable with blocks cut out, which takes no key to
   do. It used to drop their rows, bring deleted ones back and delete the
   original.
+- A hostile or damaged object nesting hundreds of levels can no longer overflow
+  the stack and abort the process, or make the REST server's answer grow
+  exponentially (see Breaking changes).
+- Creating an object with the right name no longer makes it a `MultiIndex`
+  member (see Breaking changes).
+- `delete_prefix` can no longer delete the encryption config (see Breaking
+  changes).
 
 ### New APIs
 
@@ -275,8 +275,8 @@ Changes since v0.6.3.
 - `key_rotation::reencrypt`: moves everything in the bucket to the active key
   after a rotation, next to live traffic. Run it again if it was interrupted or
   its report isn't complete.
-- `KeyRing::cipher`, `Cipher::with_retired_keys`, `Cipher::reseal`,
-  `Cipher::reseal_stream` and `Cipher::authenticates`.
+- `Cipher::with_retired_keys`, `Cipher::reseal`, `Cipher::reseal_stream` and
+  `Cipher::authenticates`.
 - `Cipher::open_oversized`: recovers objects that v0.6.3 and older compressed
   beyond what `open` agrees to decompress, up to a size you give. `open` keeps
   its limit.
@@ -356,6 +356,11 @@ Changes since v0.6.3.
 - Circuit breaker: a cancelled trial call reopens it, permanent errors don't
   open it, and a zero limit is treated as one.
 - A damaged spool file no longer blocks recovery of the others.
+- `SpooledBackend::recover_pending` counts a spool file that `redb` panics on
+  while closing it as still pending, instead of panicking itself.
+- A write the driver refuses without sending it, such as a key S3 can't list, is
+  not left in the spool to be retried for ever. Other failed writes stay queued,
+  those rejected for a reason that can be fixed (credentials, clock) included.
 - `BatchLoader` bounds the tasks it spawns, not only the fetches.
 
 ### Transactions, collections and maintenance
@@ -384,12 +389,10 @@ Changes since v0.6.3.
   can't read or finish, and return the first error at the end. One damaged
   record kept every later transaction unfinished and its keys locked.
   `txn::run` no longer turns a conflict into an error because of such a record.
-- `run_update` refuses an empty key. It used to panic after storing its record,
-  and every later `recover_stale_updates` panicked on that record, leaving the
-  ones after it unfinished; such records are now cleaned up.
-- `txn::run` refuses an empty key. It used to fail after storing its record,
-  which `recover_stale` could then never roll back; such records are now cleaned
-  up.
+- `run_update` and `txn::run` refuse an empty key. `run_update` used to panic
+  after storing its record, and every later `recover_stale_updates` panicked on
+  it, leaving the ones after it unfinished; `txn::run` left a record that
+  `recover_stale` could never roll back. Such records are now cleaned up.
 - A `txn::run` stalled for longer than `max_age` could create one more key after
   `txn::recover_stale` had rolled it back, and die, leaving half a batch for
   good. The record of what a call rolled back now stays until one at least
@@ -429,8 +432,8 @@ Changes since v0.6.3.
   entry, and `set_expiry` works on it at once. An entry rewritten after a sweep
   that died before deleting it is also kept, and needs a new deadline.
 - TTL: setting again a deadline that was just being replaced, cancelled or swept
-  could lose its marker, and the entry never expired. `set_expiry` makes up to
-  three more requests, and a sweep one more per due entry.
+  could lose its marker, and the entry never expired. `set_expiry` now makes up
+  to three more requests, and a sweep up to four more per due entry.
 - TTL: an entry whose deadline was set to `u64::MAX` ("never") can be given
   another one. `set_expiry` took it for an expiry in progress and refused.
 - TTL: `clear_expiry` fails while a sweep is deleting the entry. It used to
@@ -444,13 +447,11 @@ Changes since v0.6.3.
   error. Rebalances and `occupancy` could list 2^31 shards because of one.
 - `ShardedIndex::release` no longer deletes a claim somebody else made after the
   one it was asked to release was already gone.
-- `ShardedIndex`: during a rebalance, `resolve` and `release` could take a claim
-  that was about to be refused for the entry really held.
-- `ShardedIndex::resolve` could return such a claim for up to 5 seconds after a
-  rebalance began. It now reads the shard layout on a hit too, not only on a
-  miss: one more request per lookup, which a cache in the stack can answer.
-- A `ShardedIndex` claim overtaken by two rebalances was refused but stayed
-  stored, keeping the value taken with no owner.
+- `ShardedIndex::resolve` could report a claimed value as free for up to 5
+  seconds after a rebalance began, having looked in the old layout only, and
+  `release` could return `Ok` leaving the moved claim in place. Both now read the
+  shard layout again before answering: one more request per lookup, hit or miss,
+  which a cache in the stack can answer.
 - A `ShardedIndex` rebalance that failed or died could bring back a claim
   released meanwhile, for good. What it copies is now provisional until it has
   seen the old key again, and a claim takes the place of a copy left behind.
@@ -486,19 +487,19 @@ Changes since v0.6.3.
 ### Migrations
 
 - A resumed migration neither skips nor transforms an entry twice, and starting
-  a second runner takes over from the first, which fails.
+  a second runner takes over from the first, which fails. The record now keeps a
+  digest of each rewrite before it is made (`PendingRewrite::new_digests`), so a
+  resume knows whether it landed; it used to save its place once per 200 entries,
+  and transformed again those rewritten after the last save.
+- An entry that keeps losing to a conflicting writer now stops the migration,
+  which reports it in `conflicted` and isn't recorded as applied: run it again.
+  It used to go past the entry and record itself as applied, leaving that entry
+  unmigrated.
 - `migrate_history` refuses if an earlier migration's history pass was skipped
   and archives from before it remain.
-- An interrupted migration knows for certain whether its last rewrite landed: the
-  record keeps a digest of the new value (`PendingRewrite::new_digests`).
-  Re-encrypting before the resume, another writer replacing that entry, or a
-  write landing after the run gave up on it no longer skip an entry or transform
-  it twice.
 - Writers have to keep the old shape until the migration is recorded as applied:
   a value in the new shape written over the entry an interrupted run stopped at
   is transformed again.
-- A resume that keeps losing to a conflict on that entry reports it in
-  `conflicted` instead of returning an error.
 
 ### LSM tables
 
