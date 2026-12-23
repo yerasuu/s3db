@@ -231,3 +231,55 @@ async fn an_update_clashing_with_a_stored_key_writes_nothing() {
         }
     }
 }
+
+/// The key that is in the way is somebody else's, and stays.
+#[tokio::test]
+async fn a_run_clashing_with_a_stored_key_is_undone() {
+    for (stored, key) in [
+        ("data/a", "data/a/b"),
+        ("data/a", "data/a/b/c"),
+        ("data/a", "data/a/x.s3dbrev"),
+        ("data/a/b", "data/a"),
+        ("data/a/b/c", "data/a/b"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = files(dir.path());
+        put_json(&*backend, stored, &7i64, None, &cipher()).await.unwrap();
+        let ops = ["!first", key].map(|key| TxnOp::create(key.into(), &1i64).unwrap());
+        assert!(txn::run(&*backend, &cipher(), ops.into()).await.is_err(), "{key}");
+
+        assert_eq!(sweep(&*backend).await, 1, "{key}");
+        assert_eq!(sweep(&*backend).await, 0, "{key}");
+        assert_eq!(keys(&*backend).await, [stored], "{key}");
+        assert_eq!(number(&*backend, stored).await, 7, "{key}");
+    }
+}
+
+#[tokio::test]
+async fn a_run_creating_a_key_below_another_is_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let ops = ["data/a", "data/a/b"].map(|key| TxnOp::create(key.into(), &1i64).unwrap());
+    assert!(txn::run(&*backend, &cipher(), ops.into()).await.is_err());
+    assert_eq!(sweep(&*backend).await, 1);
+    assert_eq!(sweep(&*backend).await, 0);
+    assert_eq!(keys(&*backend).await, [""; 0]);
+}
+
+/// Its value is kept until it can be written, which here takes a delete.
+#[tokio::test]
+async fn a_committed_update_blocked_by_a_stored_key_keeps_its_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    put_json(&*backend, "data/a", &7i64, None, &cipher()).await.unwrap();
+    leave_update(&*backend, "Committed", &["data/a/b"]).await;
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(recover_stale_updates(&*backend, &cipher(), MAX_AGE).await.is_err());
+    assert_eq!(number(&*backend, "data/a").await, 7);
+
+    backend.delete("data/a").await.unwrap();
+    assert_eq!(sweep_updates(&*backend).await, 1);
+    assert_eq!(keys(&*backend).await, ["data/a/b"]);
+    assert_eq!(number(&*backend, "data/a/b").await, 1);
+}

@@ -208,7 +208,7 @@ impl FilesBackend {
 
     /// Whether anything of `key` is on disk, its lock file aside.
     async fn has_files(&self, key: &str) -> Result<bool> {
-        Ok(exists(&self.data_path(key)).await? || exists(&self.rev_path(key)).await?)
+        Ok(holds_object(&self.data_path(key)).await? || exists(&self.rev_path(key)).await?)
     }
 
     /// Fails if `key` can't be created because a path is either a file or a
@@ -221,9 +221,7 @@ impl FilesBackend {
         for (end, _) in key.match_indices('/') {
             let parent = &key[..end];
             if batch.binary_search_by(|other| other.as_str().cmp(parent)).is_ok()
-                || metadata(&self.data_path(parent))
-                    .await?
-                    .is_some_and(|found| !found.is_dir())
+                || holds_object(&self.data_path(parent)).await?
             {
                 return Err(permanent(anyhow::anyhow!(
                     "can't create {key:?}: the `files` engine can't hold it together with {parent:?}"
@@ -274,8 +272,9 @@ impl FilesBackend {
         match options.open(&lock_path).await {
             Ok(file) => take_lock(file, &lock_path, exclusive).await.map(Some),
             // Every write creates the lock file first, so without one the key
-            // was either never written or was copied here without it.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // was either never written or was copied here without it. Below
+            // another key's file there is nothing either.
+            Err(e) if is_absent(&e) => {
                 if self.has_files(key).await? {
                     lock_key(&lock_path, exclusive).await.map(Some)
                 } else {
@@ -440,16 +439,26 @@ fn ensure_creatable(key: &str) -> Result<()> {
 }
 
 async fn exists(path: &Path) -> Result<bool> {
-    fs::try_exists(path).await.map_err(|e| path_error(e, path, "checking"))
+    Ok(metadata(path).await?.is_some())
 }
 
-/// What is at `path`, `None` if nothing is or can be: a file is in the place of
-/// one of its directories.
-async fn metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
+/// Whether the body of a key is at `path`, and not the directory of others.
+async fn holds_object(path: &Path) -> Result<bool> {
+    Ok(metadata(path).await?.is_some_and(|found| !found.is_dir()))
+}
+
+/// Whether `error` says that nothing is at a path: no such name, or a file in
+/// the place of one of its directories.
+fn is_absent(error: &std::io::Error) -> bool {
     use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(error.kind(), NotFound | NotADirectory)
+}
+
+/// What is at `path`, `None` if nothing is, see [`is_absent`].
+async fn metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
     match fs::metadata(path).await {
         Ok(metadata) => Ok(Some(metadata)),
-        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(None),
+        Err(e) if is_absent(&e) => Ok(None),
         Err(e) => Err(path_error(e, path, "checking")),
     }
 }
@@ -654,7 +663,9 @@ impl Backend for FilesBackend {
         let data_path = self.data_path(key);
         let bytes = match fs::read(&data_path).await {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A directory holds other keys: this one was deleted, or its
+            // creation failed on it, which leaves the lock file read above.
+            Err(e) if is_absent(&e) || e.kind() == std::io::ErrorKind::IsADirectory => {
                 drop(lock_file);
                 return Ok((Vec::new(), None));
             }

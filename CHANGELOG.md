@@ -141,6 +141,10 @@
   commit, write `a` and only then fail, with its locks and record left behind and
   every `recover_stale_updates` returning an error. One that clashes with a key
   already stored fails as before, but no longer leaves its locks for the sweep.
+- `files` engine: a `txn::run` creating `a/b` where `a` is stored, or `a` where
+  `a/b` is, still fails, but can be rolled back: every `txn::recover_stale`
+  returned an error. Those already left are rolled back too. Reading such a key
+  now says that it doesn't exist, as on the other engines, instead of failing.
 
 ## v0.7.0 - 2026-12-23
 
