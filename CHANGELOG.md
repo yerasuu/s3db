@@ -47,6 +47,10 @@
 - `RetryBackend`: a write that had to be retried, and whose outcome can't be read
   back, is now an error. It was reported as `Cas::Conflict`, so when it had landed
   `Collection::update` applied the change a second time.
+- Documented on `Cas::Conflict`: if a write landed, its reply was lost and another
+  writer replaced it before the retry, it is still reported as a conflict, so
+  `Collection::update` can apply a change twice. Store an operation id with the
+  value where that matters.
 
 ## v0.7.0 - 2026-12-23
 

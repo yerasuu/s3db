@@ -125,6 +125,14 @@ pub(crate) async fn watch_delete<F: Future>(delete: F) -> (F::Output, Vec<String
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cas {
     Ok,
+    /// `key` isn't in the state the write expected, which doesn't prove that the
+    /// write never took effect. If the reply to a first attempt was lost and
+    /// somebody else replaced the key before [`crate::resilience::RetryBackend`]
+    /// repeated it, what is stored now no longer tells that apart from a lost
+    /// race. So a loop that derives its change again on a conflict, as
+    /// [`crate::Collection::update`] does, applies it at least once: where
+    /// twice would be wrong, store an id of the operation along with the value
+    /// and look for it first.
     Conflict,
 }
 
