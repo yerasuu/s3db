@@ -8,6 +8,12 @@ Changes since v0.6.3.
 
 - Don't run v0.6.3 and this code against the same bucket at once, a shard
   rebalance included.
+- Encryption config: `.conf/encryption.json` of a bucket created by this
+  version, or migrated by `migrate_unwrapped_meta`, has two new fields,
+  `format` and `bucket_id`. v0.6.3 refuses to open such a bucket, reporting a
+  wrong passphrase, and never rewrites the file. Configs v0.6.3 wrote open as
+  before and keep their format through passphrase changes and key rotations, so
+  v0.6.3 can still open them.
 - LSM tables: upgrade readers before writers. New SSTables carry a marked
   bloom filter that v0.6.3 refuses, so rolling back after a flush or a
   compaction leaves tables it can't read. Old SSTables stay readable; their
@@ -81,6 +87,8 @@ Changes since v0.6.3.
   object under `.conf/s3-delete-probe/`, which the credentials must allow.
 - `InProgress` and `SchemaState` have new public fields, so code that builds
   them field by field no longer compiles.
+- `EncryptionConfig` has two new public fields, `format` and `bucket_id`, so code
+  that builds one field by field no longer compiles.
 - Empty index values are refused: claiming, resolving or releasing `""` fails,
   including the generated `claim_x`/`release_x`. The typed API refuses to
   claim an empty key; an existing one can still be resolved and released.
@@ -175,6 +183,9 @@ Changes since v0.6.3.
 
 ### Security
 
+- The encryption config of a new bucket carries a random bucket id under its
+  authentication tag. It also carries a format number, so that a config from a
+  later version is refused by name instead of as a wrong passphrase.
 - REST server: closes DNS rebinding, over HTTP/1 and HTTP/2.
 - Object keys and entry names are kept out of log messages above `debug`
   level (the `s3db::detail` target carries the full errors).

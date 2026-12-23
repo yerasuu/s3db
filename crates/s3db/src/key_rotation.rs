@@ -65,7 +65,8 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CipherAlgorithm, CompressionStrategy, KDF_VERSION, KEY_LEN, SALT_LEN};
 use crate::clock::now_ms;
 use crate::encryption_conf::{
-    BootstrapPolicy, authenticator, ensure_passphrase_not_empty, ensure_safe_to_initialize, verify,
+    BootstrapPolicy, CONFIG_FORMAT, authenticator, ensure_known_format, ensure_passphrase_not_empty,
+    ensure_safe_to_initialize, is_unversioned, new_bucket_id, verify,
 };
 use crate::payload::{get_json_plain, put_json_plain};
 use anyhow::{Context, Result, bail};
@@ -133,6 +134,16 @@ pub struct KeyMaterial {
 /// between them.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct EncryptionConfig {
+    /// The version of this record: a build that knows only older ones refuses
+    /// it. `0`, and not stored, in one written by v0.6.3 or older.
+    #[serde(default, skip_serializing_if = "is_unversioned")]
+    pub format: u32,
+    /// Random id of the bucket this config belongs to. `None`, and not stored,
+    /// in one written by v0.6.3 or older. Rotating doesn't add it: a v0.6.3
+    /// process still holding a [`KeyRing`] rewrites the config without
+    /// checking it first, and would silently drop the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket_id: Option<String>,
     pub active_key_id: String,
     pub keys: Vec<KeyMaterial>,
     /// Base64 authentication tag over every other field, written under the
@@ -171,7 +182,9 @@ async fn read_config(backend: &dyn Backend) -> Result<(EncryptionConfig, Option<
              key_rotation"
         );
     }
-    let config = serde_json::from_value(stored).with_context(|| format!("{ENCRYPTION_CONFIG_KEY} is invalid"))?;
+    let config: EncryptionConfig =
+        serde_json::from_value(stored).with_context(|| format!("{ENCRYPTION_CONFIG_KEY} is invalid"))?;
+    ensure_known_format(config.format, ENCRYPTION_CONFIG_KEY)?;
     Ok((config, etag))
 }
 
@@ -441,6 +454,8 @@ pub async fn get_or_create_keyring_with_policy(
             ensure_safe_to_initialize(backend, policy, ENCRYPTION_CONFIG_KEY).await?;
             let (material, cipher, wrapper) = new_key_material(passphrase)?;
             let mut config = EncryptionConfig {
+                format: CONFIG_FORMAT,
+                bucket_id: Some(new_bucket_id()?),
                 active_key_id: material.key_id.clone(),
                 keys: vec![material.clone()],
                 mac: String::new(),

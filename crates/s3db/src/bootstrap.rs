@@ -31,7 +31,8 @@
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CipherAlgorithm, CompressionStrategy, EncryptionMode, KDF_VERSION, KEY_LEN, SALT_LEN};
 use crate::encryption_conf::{
-    BootstrapPolicy, authenticator, ensure_passphrase_not_empty, ensure_safe_to_initialize, verify,
+    BootstrapPolicy, CONFIG_FORMAT, authenticator, ensure_known_format, ensure_passphrase_not_empty,
+    ensure_safe_to_initialize, is_unversioned, new_bucket_id, verify,
 };
 use crate::payload::{get_json_plain, put_json_plain};
 use anyhow::{Context, Result, bail};
@@ -59,6 +60,15 @@ const MAX_BOOTSTRAP_RETRIES: u32 = 5;
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
 struct EncryptionMeta {
+    /// See [`CONFIG_FORMAT`].
+    #[serde(default, skip_serializing_if = "is_unversioned")]
+    format: u32,
+    /// Which bucket this config belongs to, so that two under one passphrase
+    /// differ in something the tag covers. Absent from configs written by
+    /// v0.6.3 and older, and left out when it is, or their tags would stop
+    /// verifying.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bucket_id: Option<String>,
     /// Which Argon2id parameter set derived the wrapping key from the
     /// passphrase. Recorded so a future cost bump is a recognisable
     /// migration rather than a bucket that mysteriously stops opening; `0`
@@ -112,6 +122,13 @@ impl EncryptionMeta {
     }
 }
 
+/// The stored config and its etag, `None` if the bucket has none.
+async fn read_meta(backend: &dyn Backend) -> Result<(EncryptionMeta, Option<String>)> {
+    let (meta, etag) = get_json_plain::<EncryptionMeta>(backend, ENCRYPTION_META_KEY).await?;
+    ensure_known_format(meta.format, ENCRYPTION_META_KEY)?;
+    Ok((meta, etag))
+}
+
 /// Derives (or creates, if the bucket is new) this bucket's cipher, with
 /// encryption on and the default algorithm — see [`get_or_create_cipher_for`]
 /// for the mode-aware form.
@@ -157,7 +174,7 @@ pub async fn get_or_create_cipher_with_policy(
     };
 
     for attempt in 0..MAX_BOOTSTRAP_RETRIES {
-        let (meta, etag) = get_json_plain::<EncryptionMeta>(backend, ENCRYPTION_META_KEY).await?;
+        let (meta, etag) = read_meta(backend).await?;
 
         if etag.is_none() {
             // A missing config in a bucket that already holds objects is
@@ -210,7 +227,7 @@ pub async fn open_cipher_with_algorithm(
     algorithm: CipherAlgorithm,
     passphrase: &str,
 ) -> Result<Cipher> {
-    let (meta, etag) = get_json_plain::<EncryptionMeta>(backend, ENCRYPTION_META_KEY).await?;
+    let (meta, etag) = read_meta(backend).await?;
     if etag.is_none() {
         bail!(
             "this bucket has no {ENCRYPTION_META_KEY}: it was never bootstrapped, or the path is wrong.              Refusing to create one -- use get_or_create_cipher if initializing is actually intended"
@@ -244,7 +261,7 @@ pub async fn change_passphrase(backend: &dyn Backend, current_passphrase: &str, 
     // One read more than there are writes: the last write can also be one that
     // landed and was reported as a conflict.
     for attempt in 0..=MAX_BOOTSTRAP_RETRIES {
-        let (meta, etag) = get_json_plain::<EncryptionMeta>(backend, ENCRYPTION_META_KEY).await?;
+        let (meta, etag) = read_meta(backend).await?;
         let etag = etag.context("change_passphrase called before this bucket's encryption was bootstrapped")?;
         if meta.salt == new_salt {
             // Our own write, reported as a conflict because its response was
@@ -258,6 +275,11 @@ pub async fn change_passphrase(backend: &dyn Backend, current_passphrase: &str, 
             break;
         }
         let mut rewrapped = EncryptionMeta {
+            // Both kept, absent included. The data key identifies a bucket
+            // without an id well enough, and giving it one here would change
+            // the fingerprint an application has pinned.
+            format: meta.format,
+            bucket_id: meta.bucket_id.clone(),
             kdf_version: KDF_VERSION,
             salt: new_salt.clone(),
             wrapped_key: BASE64.encode(new_wrapper.seal(WRAP_AAD, data_key.as_slice(), CompressionStrategy::None)?),
@@ -319,7 +341,7 @@ pub async fn migrate_unwrapped_meta(
     passphrase: &str,
     algorithm: CipherAlgorithm,
 ) -> Result<MigrationOutcome> {
-    let (meta, etag) = get_json_plain::<EncryptionMeta>(backend, ENCRYPTION_META_KEY).await?;
+    let (meta, etag) = read_meta(backend).await?;
     let etag = etag.with_context(|| {
         format!("this bucket has no {ENCRYPTION_META_KEY}: there is nothing to migrate (is the path right?)")
     })?;
@@ -358,6 +380,8 @@ pub async fn migrate_unwrapped_meta(
     let wrap_salt = random_salt()?;
     let wrapper = Cipher::derive(passphrase, &wrap_salt)?;
     let mut migrated = EncryptionMeta {
+        format: CONFIG_FORMAT,
+        bucket_id: Some(new_bucket_id()?),
         kdf_version: KDF_VERSION,
         salt: BASE64.encode(wrap_salt),
         wrapped_key: BASE64.encode(wrapper.seal(WRAP_AAD, legacy_key.as_slice(), CompressionStrategy::None)?),
@@ -390,6 +414,8 @@ fn new_meta(passphrase: &str, algorithm: CipherAlgorithm) -> Result<(EncryptionM
     let cipher = Cipher::from_key(&data_key, algorithm);
 
     let mut meta = EncryptionMeta {
+        format: CONFIG_FORMAT,
+        bucket_id: Some(new_bucket_id()?),
         kdf_version: KDF_VERSION,
         salt: BASE64.encode(salt),
         wrapped_key: BASE64.encode(wrapper.seal(WRAP_AAD, data_key.as_slice(), CompressionStrategy::None)?),

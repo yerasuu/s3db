@@ -44,6 +44,12 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 /// value from one can never be replayed as the other.
 const MAC_AAD_PREFIX: &str = ".conf/encryption.json#mac\0";
 
+/// The format new configs are written in, shared by both shapes. Raise it
+/// whenever a field is added: the tag covers the fields this build knows, so
+/// one it doesn't know reads as a wrong passphrase unless the number says
+/// otherwise first. Configs from v0.6.3 and older carry none, which is `0`.
+pub(crate) const CONFIG_FORMAT: u32 = 1;
+
 /// Whether a caller will accept creating a brand-new encryption config in a
 /// bucket that already holds objects.
 ///
@@ -115,6 +121,32 @@ pub(crate) fn ensure_passphrase_not_empty(passphrase: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Refuses a config written by a later version. Goes before the tag check,
+/// which can only fail on one and would blame the passphrase.
+pub(crate) fn ensure_known_format(format: u32, config_key: &str) -> Result<()> {
+    if format > CONFIG_FORMAT {
+        bail!(
+            "{config_key} is in format {format}, written by a newer version of s3db: this one knows up to \
+             {CONFIG_FORMAT}. Upgrade to open this bucket; nothing was changed."
+        );
+    }
+    Ok(())
+}
+
+/// Keeps `format` out of a config that has none, because the tag covers the
+/// serialized record: writing a zero would stop every existing tag verifying.
+pub(crate) fn is_unversioned(format: &u32) -> bool {
+    *format == 0
+}
+
+/// Random rather than a name the caller picks, so that no two buckets share one
+/// by mistake.
+pub(crate) fn new_bucket_id() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).context("couldn't generate a bucket id (system RNG)")?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// A tag over `canonical` that only a holder of `cipher`'s key can produce.
