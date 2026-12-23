@@ -90,3 +90,78 @@ async fn only_loopback_host_names_are_served() {
         }
     }
 }
+
+/// Asks for `path` over HTTP/2 without TLS, naming the server the way that
+/// protocol does. Returns whether the answer was a 200, and its body.
+async fn get_h2(addr: SocketAddr, path: &str, authority: &str, host: Option<&str>) -> (bool, String) {
+    fn frame(kind: u8, flags: u8, stream: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0, 0, payload.len() as u8, kind, flags, 0, 0, 0, stream];
+        out.extend_from_slice(payload);
+        out
+    }
+    fn text(value: &str) -> Vec<u8> {
+        [&[value.len() as u8], value.as_bytes()].concat()
+    }
+    const DATA: u8 = 0;
+    const HEADERS: u8 = 1;
+    const SETTINGS: u8 = 4;
+    const END_STREAM: u8 = 1;
+    const END_HEADERS: u8 = 4;
+
+    // HPACK: `:method: GET` and `:scheme: http` whole from the static table,
+    // then `:path` and `:authority` by the index of their names.
+    let mut headers = vec![0x82, 0x86, 0x04];
+    headers.extend(text(path));
+    headers.push(0x01);
+    headers.extend(text(authority));
+    if let Some(host) = host {
+        headers.push(0x00);
+        headers.extend(text("host"));
+        headers.extend(text(host));
+    }
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = [
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec(),
+        frame(SETTINGS, 0, 0, &[]),
+        frame(HEADERS, END_STREAM | END_HEADERS, 1, &headers),
+    ];
+    stream.write_all(&request.concat()).await.unwrap();
+
+    let (mut ok, mut body) = (false, Vec::new());
+    loop {
+        let mut head = [0; 9];
+        stream.read_exact(&mut head).await.expect("the server speaks HTTP/2");
+        let mut payload = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+        stream.read_exact(&mut payload).await.unwrap();
+        match head[3] {
+            // `:status: 200` is a single byte in the static table.
+            HEADERS => ok = payload.first() == Some(&0x88),
+            DATA => body.extend(payload),
+            _ => continue,
+        }
+        if head[4] & END_STREAM != 0 {
+            return (ok, String::from_utf8_lossy(&body).into_owned());
+        }
+    }
+}
+
+/// HTTP/2 names the server in `:authority`, and browsers send no `Host` then.
+#[tokio::test]
+async fn http2_requests_are_held_to_the_same_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = serving(dir.path()).await;
+    let path = "/collections/users/alice";
+
+    for (authority, host) in [(addr.to_string(), None), ("localhost".into(), Some("localhost"))] {
+        let (ok, body) = get_h2(addr, path, &authority, host).await;
+        assert!(ok && body.contains("secret"), "{authority} {host:?}: {body}");
+    }
+    for (authority, host) in [
+        ("evil.example", None),
+        ("evil.example", Some("localhost")),
+        ("localhost", Some("evil.example")),
+    ] {
+        let (ok, body) = get_h2(addr, path, authority, host).await;
+        assert!(!ok && !body.contains("secret"), "{authority} {host:?}: {body}");
+    }
+}

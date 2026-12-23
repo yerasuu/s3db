@@ -119,11 +119,7 @@ pub async fn serve(backend: Arc<dyn Backend>, cipher: Cipher, addr: SocketAddr) 
     // on the address being bound.
     let app = router(AppState { backend, cipher }).layer(middleware::from_fn(
         move |request: axum::extract::Request, next: Next| async move {
-            let host = request
-                .headers()
-                .get(header::HOST)
-                .and_then(|value| value.to_str().ok());
-            if host.is_some_and(|host| host_is_allowed(host, addr.ip())) {
+            if hosts_are_allowed(&request, addr.ip()) {
                 next.run(request).await
             } else {
                 ApiError::Forbidden("this server is not reachable under that host name".to_string()).into_response()
@@ -137,7 +133,24 @@ pub async fn serve(backend: Arc<dyn Backend>, cipher: Cipher, addr: SocketAddr) 
     axum::serve(listener, app).await.context("s3db REST server")
 }
 
-/// Whether `host`, a `Host` header, names this server in a way a DNS record
+/// Whether every host `request` names is one [`host_is_allowed`] accepts, and it
+/// names one.
+///
+/// HTTP/2 carries it in the URI and usually has no `Host` header. Nothing here
+/// asks for HTTP/2, but the server speaks it as soon as any other crate in the
+/// build turns that feature of its HTTP stack on, as the S3 client does.
+fn hosts_are_allowed(request: &axum::extract::Request, bound: IpAddr) -> bool {
+    let mut named = request
+        .headers()
+        .get_all(header::HOST)
+        .iter()
+        .map(|value| value.to_str().ok())
+        .chain(request.uri().authority().map(|authority| Some(authority.as_str())))
+        .peekable();
+    named.peek().is_some() && named.all(|host| host.is_some_and(|host| host_is_allowed(host, bound)))
+}
+
+/// Whether `host`, a `Host` header or a URI's authority, names this server in a way a DNS record
 /// can't forge. `bound` is the address being listened on.
 fn host_is_allowed(host: &str, bound: IpAddr) -> bool {
     let Ok(authority) = host.parse::<Authority>() else {
