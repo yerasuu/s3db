@@ -383,6 +383,12 @@ impl Cipher {
     /// fully buffered -- see `crate::stream` for the on-disk format and
     /// every failure mode it detects. A thin forward, the real logic lives
     /// there, not here.
+    ///
+    /// Chunks are bound to the stream they were sealed in, so a download that
+    /// got part of one version of an object and part of another doesn't open.
+    /// Up to v0.6.3 they weren't: those releases can't read what this writes,
+    /// and what they wrote still opens but without that check, until it is
+    /// sealed again.
     pub async fn seal_stream(&self, aad: &str, plaintext_path: &Path, sealed_path: &Path) -> Result<()> {
         stream::seal_stream(self, aad, plaintext_path, sealed_path).await
     }
@@ -413,7 +419,8 @@ impl Cipher {
     /// past the last chunk are an error. `plaintext` is flushed, not shut down.
     ///
     /// Under [`EncryptionMode::Disabled`] there is nothing to authenticate
-    /// with: only the framing and the lengths are checked.
+    /// with: only the framing, the lengths and that all chunks name the same
+    /// stream are checked, which catches accidents but not a deliberate edit.
     pub async fn open_stream_to(
         &self,
         aad: &str,

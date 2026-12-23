@@ -22,35 +22,65 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, As
 /// its own -- every stream object already sealed in a live bucket carries
 /// them, so renaming would make all of those unreadable for nothing but
 /// cosmetics. The eighth byte is the [`CipherAlgorithm`] that sealed the
-/// stream (see [`magic_suffix`]): the chunk framing has nowhere else to put
-/// it, and `'1'` -- what every existing stream already ends its magic with
-/// -- is exactly the algorithm those streams used.
+/// stream together with the [`Format`] of what follows (see
+/// [`STREAM_KINDS`]): releases from before there was a second format look
+/// that byte up as an algorithm and refuse one they don't know, so they
+/// reject a newer stream by name instead of misreading its header.
 const STREAM_MAGIC_PREFIX: &[u8; 7] = b"GQCSTRM";
 const STREAM_MAGIC_LEN: usize = STREAM_MAGIC_PREFIX.len() + 1;
 
-/// The magic's algorithm byte, one entry per [`Sealer`]. Permanent, same
-/// rule as [`CipherAlgorithm::code`]: never renumbered, never reused. One
+/// How the chunks of a stream are tied together. Only [`Format::Bound`] is
+/// ever written; the other one stays readable for the objects that have it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    /// Chunks authenticate their index and the total length, but not which
+    /// stream they are from: two streams of the same length under the same key
+    /// and AAD -- two versions of one object -- can have chunks swapped
+    /// without that being noticed.
+    Unbound,
+    /// The header carries a random [`StreamId`] that every chunk authenticates.
+    Bound,
+}
+
+/// The magic's last byte, one entry per [`Format`] and [`Sealer`]. Permanent,
+/// same rule as [`CipherAlgorithm::code`]: never renumbered, never reused. One
 /// table rather than two matches, so a new entry can't be added to the write
 /// side and forgotten on the read side.
-const STREAM_SEALERS: [(u8, Sealer); 3] = [
-    (b'0', Sealer::Plaintext),
-    (b'1', Sealer::Algorithm(CipherAlgorithm::XChaCha20Poly1305)),
-    (b'2', Sealer::Algorithm(CipherAlgorithm::Aes256Gcm)),
+const STREAM_KINDS: [(u8, Format, Sealer); 6] = [
+    (b'0', Format::Unbound, Sealer::Plaintext),
+    (
+        b'1',
+        Format::Unbound,
+        Sealer::Algorithm(CipherAlgorithm::XChaCha20Poly1305),
+    ),
+    (b'2', Format::Unbound, Sealer::Algorithm(CipherAlgorithm::Aes256Gcm)),
+    (b'a', Format::Bound, Sealer::Plaintext),
+    (
+        b'b',
+        Format::Bound,
+        Sealer::Algorithm(CipherAlgorithm::XChaCha20Poly1305),
+    ),
+    (b'c', Format::Bound, Sealer::Algorithm(CipherAlgorithm::Aes256Gcm)),
 ];
 
+/// The last byte of the magic [`seal_stream`] writes.
 fn magic_suffix(sealer: Sealer) -> u8 {
-    STREAM_SEALERS
+    STREAM_KINDS
         .into_iter()
-        .find_map(|(byte, s)| (s == sealer).then_some(byte))
+        .find_map(|(byte, format, s)| (format == Format::Bound && s == sealer).then_some(byte))
         .expect("every Sealer has a stream magic byte")
 }
 
-fn sealer_from_magic(magic: &[u8; STREAM_MAGIC_LEN]) -> Result<Sealer> {
+fn kind_from_magic(magic: &[u8; STREAM_MAGIC_LEN]) -> Result<(Format, Sealer)> {
     let byte = magic[STREAM_MAGIC_PREFIX.len()];
-    STREAM_SEALERS
+    STREAM_KINDS
         .into_iter()
-        .find_map(|(b, s)| (b == byte).then_some(s))
-        .with_context(|| format!("invalid ciphertext (stream sealed by an unknown cipher algorithm {byte:#x})"))
+        .find_map(|(b, format, sealer)| (b == byte).then_some((format, sealer)))
+        .with_context(|| {
+            format!(
+                "invalid ciphertext (stream sealed by an unknown cipher algorithm or in an unknown format {byte:#x})"
+            )
+        })
 }
 
 fn stream_magic(sealer: Sealer) -> [u8; STREAM_MAGIC_LEN] {
@@ -59,16 +89,24 @@ fn stream_magic(sealer: Sealer) -> [u8; STREAM_MAGIC_LEN] {
     magic[STREAM_MAGIC_PREFIX.len()] = magic_suffix(sealer);
     magic
 }
+
+/// What a [`Format::Bound`] stream is told apart by. Random, and as long as an
+/// XChaCha20 nonce, so that no two streams ever share one by chance. As long
+/// as the nonce field too, so that an unencrypted chunk can carry it there
+/// (see [`seal_stream`]).
+type StreamId = [u8; NONCE_LEN];
+
 /// Plaintext bytes per chunk in [`seal_stream`]'s framing. Bounds peak
 /// memory for sealing/opening a pack to roughly this, regardless of the
 /// pack's actual size.
 const STREAM_CHUNK_LEN: usize = 4 * 1024 * 1024;
 
 /// The longest a header and first chunk get, whatever sealed them: magic,
-/// total length, then the chunk's own length, nonce, ciphertext and tag. See
-/// [`crate::Cipher::STREAM_START_LEN`].
+/// total length, stream id, then the chunk's own length, nonce, ciphertext and
+/// tag. See [`crate::Cipher::STREAM_START_LEN`].
 pub(crate) const STREAM_START_LEN: usize = STREAM_MAGIC_LEN
     + 8
+    + size_of::<StreamId>()
     + 4
     + NONCE_LEN
     + STREAM_CHUNK_LEN
@@ -107,12 +145,13 @@ pub(crate) fn is_stream_sealed(prefix: &[u8]) -> bool {
 /// chunk (see [`STREAM_CHUNK_LEN`]) regardless of `plaintext_path`'s size.
 /// Not a variant of the same on-disk format: output starts with the 8-byte
 /// magic (see [`STREAM_MAGIC_PREFIX`]) followed by the total plaintext
-/// length, then that many chunks of
-/// `[len: u32 LE][nonce: 24 bytes][ciphertext+tag]`, each
+/// length (`u64` LE) and a random [`StreamId`], then as many chunks as that
+/// length takes, each `[len: u32 LE][nonce: 24 bytes][ciphertext+tag]` and
 /// independently AEAD-sealed with a fresh random nonce and an AAD that
-/// binds `aad`, the declared total length, and this chunk's index — which
-/// is what makes reordering, truncating, or duplicating chunks all
-/// detectable by [`open_stream`] (see its doc comment). Deliberately no
+/// binds `aad`, the stream id, the declared total length, and this chunk's
+/// index — which is what makes reordering, truncating, or duplicating
+/// chunks, or taking them from another stream, all detectable by
+/// [`open_stream`] (see its doc comment). Deliberately no
 /// compression here -- what goes through this path is always an
 /// already-compressed git pack, a second pass would buy nothing but CPU.
 pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Path, sealed_path: &Path) -> Result<()> {
@@ -130,8 +169,18 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
         .with_context(|| format!("creating {}", sealed_path.display()))?;
 
     let sealer = cipher.sealer();
+    let mut id: StreamId = [0u8; NONCE_LEN];
+    // Not `Cipher::issue_nonce`: this never reaches the AEAD as a nonce, so
+    // it must not use up the budget of those.
+    getrandom::fill(&mut id).context("system RNG unavailable")?;
+    let header = Header {
+        sealer,
+        total_len,
+        id: Some(id),
+    };
     output.write_all(&stream_magic(sealer)).await?;
     output.write_all(&total_len.to_le_bytes()).await?;
+    output.write_all(&id).await?;
 
     let mut remaining = total_len;
     for idx in 0..num_chunks {
@@ -143,9 +192,14 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
             .with_context(|| format!("reading chunk {idx} of {}", plaintext_path.display()))?;
         remaining -= chunk_len as u64;
 
-        let nonce_bytes = cipher.issue_nonce()?;
-        let chunk_aad = format!("{aad}\0stream\0{total_len}\0{idx}");
-        let ciphertext = cipher.seal_chunk(&nonce_bytes, &plain, chunk_aad.as_bytes());
+        // With no AEAD to authenticate the id, the chunk carries it itself, in
+        // the field that has no nonce to hold. No protection from someone who
+        // edits the object, but chunks mixed up by accident are still noticed.
+        let nonce_bytes = match sealer {
+            Sealer::Plaintext => id,
+            Sealer::Algorithm(_) => cipher.issue_nonce()?,
+        };
+        let ciphertext = cipher.seal_chunk(&nonce_bytes, &plain, header.chunk_aad(aad, idx).as_bytes());
 
         output.write_all(&(ciphertext.len() as u32).to_le_bytes()).await?;
         output.write_all(&nonce_bytes).await?;
@@ -175,8 +229,8 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
         .await
         .with_context(|| format!("verifying size of {}", sealed_path.display()))?
         .len();
-    let expected_len =
-        STREAM_MAGIC_LEN as u64 + 8 + num_chunks * (4 + NONCE_LEN as u64 + sealer.tag_len() as u64) + total_len;
+    let header_len = (STREAM_MAGIC_LEN + 8 + id.len()) as u64;
+    let expected_len = header_len + num_chunks * (4 + NONCE_LEN as u64 + sealer.tag_len() as u64) + total_len;
     if actual_len != expected_len {
         bail!(
             "incomplete sealing: {} ended up at {actual_len} bytes, expected {expected_len} \
@@ -187,8 +241,35 @@ pub(crate) async fn seal_stream(cipher: &Cipher, aad: &str, plaintext_path: &Pat
     Ok(())
 }
 
-/// Reads a stream's header: what sealed it, and its total plaintext length.
-async fn read_header(cipher: &Cipher, input: &mut (impl AsyncRead + Unpin + ?Sized)) -> Result<(Sealer, u64)> {
+/// What a stream says about itself before its first chunk. None of it is
+/// authenticated until a chunk opens: each one binds the length and the id,
+/// and can only be opened with the algorithm that sealed it.
+struct Header {
+    sealer: Sealer,
+    total_len: u64,
+    /// `None` in a [`Format::Unbound`] stream.
+    id: Option<StreamId>,
+}
+
+impl Header {
+    /// What chunk `idx` is authenticated against. The two formats can't
+    /// produce the same bytes whatever `aad` is, because the field before the
+    /// last two is `stream` in one and 48 hex digits in the other: a chunk
+    /// never opens under a header relabelled as the other format.
+    fn chunk_aad(&self, aad: &str, idx: u64) -> String {
+        let total_len = self.total_len;
+        match &self.id {
+            None => format!("{aad}\0stream\0{total_len}\0{idx}"),
+            Some(id) => {
+                let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+                format!("{aad}\0bound-stream\0{id}\0{total_len}\0{idx}")
+            }
+        }
+    }
+}
+
+/// Reads a stream's header, of either format.
+async fn read_header(cipher: &Cipher, input: &mut (impl AsyncRead + Unpin + ?Sized)) -> Result<Header> {
     let mut magic = [0u8; STREAM_MAGIC_LEN];
     input
         .read_exact(&mut magic)
@@ -197,7 +278,7 @@ async fn read_header(cipher: &Cipher, input: &mut (impl AsyncRead + Unpin + ?Siz
     if &magic[..STREAM_MAGIC_PREFIX.len()] != STREAM_MAGIC_PREFIX.as_slice() {
         bail!("invalid ciphertext (not an s3db stream)");
     }
-    let sealer = sealer_from_magic(&magic)?;
+    let (format, sealer) = kind_from_magic(&magic)?;
     // Fail on a mode mismatch before reading a single chunk, so the error
     // names the real problem instead of surfacing as a decrypt failure.
     cipher.accept(sealer)?;
@@ -206,19 +287,34 @@ async fn read_header(cipher: &Cipher, input: &mut (impl AsyncRead + Unpin + ?Siz
         .read_exact(&mut total_len_bytes)
         .await
         .context("invalid ciphertext (incomplete stream header)")?;
-    Ok((sealer, u64::from_le_bytes(total_len_bytes)))
+    let id = match format {
+        Format::Unbound => None,
+        Format::Bound => {
+            let mut id: StreamId = [0u8; NONCE_LEN];
+            input
+                .read_exact(&mut id)
+                .await
+                .context("invalid ciphertext (incomplete stream header)")?;
+            Some(id)
+        }
+    };
+    Ok(Header {
+        sealer,
+        total_len: u64::from_le_bytes(total_len_bytes),
+        id,
+    })
 }
 
 /// Reads and opens chunk `idx`, which must be the next one in `input` and
-/// below [`stream_chunk_count`] of `total_len`.
+/// below [`stream_chunk_count`] of the header's length.
 async fn read_chunk(
     cipher: &Cipher,
     aad: &str,
     input: &mut (impl AsyncRead + Unpin + ?Sized),
-    sealer: Sealer,
-    total_len: u64,
+    header: &Header,
     idx: u64,
 ) -> Result<Vec<u8>> {
+    let &Header { sealer, total_len, id } = header;
     let num_chunks = stream_chunk_count(total_len);
     let remaining = total_len - idx * STREAM_CHUNK_LEN as u64;
     let mut len_bytes = [0u8; 4];
@@ -248,10 +344,16 @@ async fn read_chunk(
         .await
         .with_context(|| format!("truncated ciphertext (chunk {idx} of {num_chunks})"))?;
 
-    let chunk_aad = format!("{aad}\0stream\0{total_len}\0{idx}");
+    // Nothing below looks at the id of an unencrypted chunk.
+    if sealer == Sealer::Plaintext && id.is_some_and(|id| id != nonce_bytes) {
+        bail!("invalid ciphertext (chunk {idx} of {num_chunks} belongs to another stream)");
+    }
     let plain = cipher
-        .open_chunk(sealer, &nonce_bytes, &ciphertext, chunk_aad.as_bytes())
-        .context("couldn't decrypt (wrong passphrase, out-of-order chunk, or the data was modified)")?;
+        .open_chunk(sealer, &nonce_bytes, &ciphertext, header.chunk_aad(aad, idx).as_bytes())
+        .context(
+            "couldn't decrypt (wrong passphrase, a chunk out of order or from another stream, \
+             or the data was modified)",
+        )?;
 
     // Belt-and-suspenders: every chunk but the last must be exactly
     // STREAM_CHUNK_LEN, the last exactly whatever's left. A chunk that
@@ -271,10 +373,10 @@ async fn read_chunk(
 /// One chunk settles which key sealed a stream, because they all share it, so
 /// the caller neither needs the rest nor a file to write the plaintext to.
 pub(crate) async fn opens_stream_start(cipher: &Cipher, aad: &str, mut sealed: &[u8]) -> bool {
-    let Ok((sealer, total_len)) = read_header(cipher, &mut sealed).await else {
+    let Ok(header) = read_header(cipher, &mut sealed).await else {
         return false;
     };
-    read_chunk(cipher, aad, &mut sealed, sealer, total_len, 0).await.is_ok()
+    read_chunk(cipher, aad, &mut sealed, &header, 0).await.is_ok()
 }
 
 /// Deletes [`open_stream`]'s output unless the whole stream proved good. A
@@ -311,10 +413,11 @@ async fn copy_opened(
     output: &mut (impl AsyncWrite + Unpin + ?Sized),
     output_name: impl Display,
 ) -> Result<u64> {
-    let (sealer, total_len) = read_header(cipher, input).await?;
+    let header = read_header(cipher, input).await?;
+    let total_len = header.total_len;
     let num_chunks = stream_chunk_count(total_len);
     for idx in 0..num_chunks {
-        let plain = read_chunk(cipher, aad, input, sealer, total_len, idx).await?;
+        let plain = read_chunk(cipher, aad, input, &header, idx).await?;
         if idx + 1 == num_chunks {
             // No trailing bytes allowed after the declared final chunk --
             // catches an appended/duplicated extra chunk. Checked before that
@@ -376,6 +479,9 @@ pub(crate) async fn open_stream_verified(
 /// - a reordered chunk (each chunk's AAD binds its own index, so a chunk
 ///   read at position `idx` that was actually sealed at a different index
 ///   fails to decrypt);
+/// - a chunk of another stream, even one of the same length sealed with the
+///   same key and AAD (each chunk's AAD binds the stream's id too). A stream
+///   written before there were ids opens without this check;
 /// - trailing bytes after the last expected chunk (an appended/duplicated
 ///   chunk) — checked explicitly once the expected chunk count has been
 ///   read.

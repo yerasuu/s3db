@@ -5,30 +5,30 @@ fn test_cipher() -> Cipher {
     Cipher::derive("correct horse battery staple", &[7u8; SALT_LEN]).unwrap()
 }
 
-/// Splits a `seal_stream`-produced file into `(total_len, chunk_frames)`
+const HEADER_LEN: usize = STREAM_MAGIC_LEN + 8 + NONCE_LEN;
+
+/// Splits a `seal_stream`-produced file into `(header, chunk_frames)`
 /// — each frame is the raw `[len][nonce][ciphertext]` bytes, kept whole
 /// so the reorder/truncate/duplicate tests below can shuffle them
 /// without needing to understand anything past the frame boundary.
-async fn read_stream_chunks(path: &std::path::Path) -> ([u8; STREAM_MAGIC_LEN], u64, Vec<Vec<u8>>) {
+async fn read_stream_chunks(path: &std::path::Path) -> ([u8; HEADER_LEN], Vec<Vec<u8>>) {
     let bytes = tokio::fs::read(path).await.unwrap();
-    let magic: [u8; STREAM_MAGIC_LEN] = bytes[..STREAM_MAGIC_LEN].try_into().unwrap();
-    assert_eq!(&magic[..STREAM_MAGIC_PREFIX.len()], STREAM_MAGIC_PREFIX.as_slice());
-    let total_len = u64::from_le_bytes(bytes[STREAM_MAGIC_LEN..STREAM_MAGIC_LEN + 8].try_into().unwrap());
+    let header: [u8; HEADER_LEN] = bytes[..HEADER_LEN].try_into().unwrap();
+    assert_eq!(&header[..STREAM_MAGIC_PREFIX.len()], STREAM_MAGIC_PREFIX.as_slice());
     let mut chunks = Vec::new();
-    let mut pos = STREAM_MAGIC_LEN + 8;
+    let mut pos = HEADER_LEN;
     while pos < bytes.len() {
         let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
         let frame_len = 4 + NONCE_LEN + len;
         chunks.push(bytes[pos..pos + frame_len].to_vec());
         pos += frame_len;
     }
-    (magic, total_len, chunks)
+    (header, chunks)
 }
 
-async fn write_stream_file(path: &std::path::Path, magic: &[u8; STREAM_MAGIC_LEN], total_len: u64, chunks: &[Vec<u8>]) {
+async fn write_stream_file(path: &std::path::Path, header: &[u8; HEADER_LEN], chunks: &[Vec<u8>]) {
     let mut out = Vec::new();
-    out.extend_from_slice(magic);
-    out.extend_from_slice(&total_len.to_le_bytes());
+    out.extend_from_slice(header);
     for c in chunks {
         out.extend_from_slice(c);
     }
@@ -79,9 +79,9 @@ async fn every_algorithm_roundtrips_and_any_cipher_opens_it() {
             .await
             .unwrap();
 
-        let (magic, _, _) = read_stream_chunks(&sealed_path).await;
+        let (header, _) = read_stream_chunks(&sealed_path).await;
         assert_eq!(
-            magic[STREAM_MAGIC_PREFIX.len()],
+            header[STREAM_MAGIC_PREFIX.len()],
             magic_suffix(Sealer::Algorithm(sealer_algorithm))
         );
 
@@ -147,9 +147,9 @@ async fn stream_rejects_an_unknown_algorithm_in_the_magic() {
     tokio::fs::write(&plain_path, b"test content").await.unwrap();
     c.seal_stream("repo/pack", &plain_path, &sealed_path).await.unwrap();
 
-    let (mut magic, total_len, chunks) = read_stream_chunks(&sealed_path).await;
-    magic[STREAM_MAGIC_PREFIX.len()] = b'9'; // sealed by a version this build doesn't have
-    write_stream_file(&sealed_path, &magic, total_len, &chunks).await;
+    let (mut header, chunks) = read_stream_chunks(&sealed_path).await;
+    header[STREAM_MAGIC_PREFIX.len()] = b'9'; // sealed by a version this build doesn't have
+    write_stream_file(&sealed_path, &header, &chunks).await;
 
     let err = c
         .open_stream("repo/pack", &sealed_path, &opened_path)
@@ -170,10 +170,10 @@ async fn stream_rejects_reordered_chunks() {
     tokio::fs::write(&plain_path, &plain).await.unwrap();
     c.seal_stream("repo/pack", &plain_path, &sealed_path).await.unwrap();
 
-    let (magic, total_len, mut chunks) = read_stream_chunks(&sealed_path).await;
+    let (header, mut chunks) = read_stream_chunks(&sealed_path).await;
     assert_eq!(chunks.len(), 3);
     chunks.swap(0, 1);
-    write_stream_file(&sealed_path, &magic, total_len, &chunks).await;
+    write_stream_file(&sealed_path, &header, &chunks).await;
 
     assert!(c.open_stream("repo/pack", &sealed_path, &opened_path).await.is_err());
 }
@@ -189,9 +189,9 @@ async fn stream_rejects_truncated_stream() {
     tokio::fs::write(&plain_path, &plain).await.unwrap();
     c.seal_stream("repo/pack", &plain_path, &sealed_path).await.unwrap();
 
-    let (magic, total_len, mut chunks) = read_stream_chunks(&sealed_path).await;
+    let (header, mut chunks) = read_stream_chunks(&sealed_path).await;
     chunks.pop(); // drop the real last chunk
-    write_stream_file(&sealed_path, &magic, total_len, &chunks).await;
+    write_stream_file(&sealed_path, &header, &chunks).await;
 
     assert!(c.open_stream("repo/pack", &sealed_path, &opened_path).await.is_err());
 }
@@ -207,10 +207,10 @@ async fn stream_rejects_duplicated_trailing_chunk() {
     tokio::fs::write(&plain_path, &plain).await.unwrap();
     c.seal_stream("repo/pack", &plain_path, &sealed_path).await.unwrap();
 
-    let (magic, total_len, mut chunks) = read_stream_chunks(&sealed_path).await;
+    let (header, mut chunks) = read_stream_chunks(&sealed_path).await;
     let last = chunks.last().unwrap().clone();
     chunks.push(last); // append a duplicate of the legitimate last chunk
-    write_stream_file(&sealed_path, &magic, total_len, &chunks).await;
+    write_stream_file(&sealed_path, &header, &chunks).await;
 
     assert!(c.open_stream("repo/pack", &sealed_path, &opened_path).await.is_err());
 }

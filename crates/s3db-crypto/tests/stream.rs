@@ -8,8 +8,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 /// Enough for a second chunk, whatever is in it.
 const TWO_CHUNKS: usize = CHUNK + 1;
 const CHUNK: usize = 4 * 1024 * 1024;
-/// Magic and total length, then what each chunk adds to its plaintext.
-const HEADER: usize = 8 + 8;
+/// Magic, total length and stream id, then what each chunk adds to its plaintext.
+const HEADER: usize = 8 + 8 + 24;
 const CHUNK_OVERHEAD: usize = 4 + 24 + 16;
 
 fn cipher(key: u8) -> Cipher {
@@ -148,6 +148,7 @@ async fn a_damaged_stream_never_reaches_the_writer_whole() {
     let cases = [
         ("tampered first chunk", flipped(HEADER + 100), 0),
         ("tampered total length", flipped(8), 0),
+        ("tampered stream id", flipped(16), 0),
         ("tampered last chunk", flipped(intact.len() - 1), CHUNK),
         ("cut inside the last chunk", intact[..intact.len() - 1].to_vec(), CHUNK),
         ("cut between chunks", intact[..second].to_vec(), CHUNK),

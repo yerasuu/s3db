@@ -12,6 +12,10 @@ Changes since v0.6.3.
   bloom filter that v0.6.3 refuses, so rolling back after a flush or a
   compaction leaves tables it can't read. Old SSTables stay readable; their
   filter is ignored until a compaction rewrites them.
+- Streams: upgrade readers before writers. `Cipher::seal_stream` writes a new
+  format that v0.6.3 and older refuse to open ("unknown cipher algorithm"),
+  never returning wrong data. Existing streams stay readable, but without the
+  new protection until they are sealed again.
 - Migrations: `migrate_entries` and `migrate_history` refuse an unfinished
   migration started by v0.6.3 or older while it still has entries left, since
   some may be rewritten already. Finish migrations before upgrading. One that
@@ -92,6 +96,9 @@ Changes since v0.6.3.
 - With encryption disabled, a forged blob manifest can no longer make
   `Blob::get` allocate or panic on its declared sizes.
 - A failed or cancelled `Cipher::open_stream` deletes its partial plaintext.
+- `Cipher::seal_stream` binds every chunk to its stream with a random id, so
+  chunks from two versions of the same object can no longer be combined into
+  one that opens. With encryption disabled this only catches accidental mixes.
 
 ### New APIs
 
