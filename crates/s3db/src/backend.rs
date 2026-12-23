@@ -4,7 +4,7 @@ use anyhow::Context;
 use anyhow::Result;
 #[cfg(not(feature = "streaming"))]
 use anyhow::bail;
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::io::AsyncWrite;
@@ -80,30 +80,43 @@ pub(crate) fn is_permanent_status(status: u16) -> bool {
 }
 
 tokio::task_local! {
-    /// Set by a driver whose delete failed for a reason a retry might fix.
+    /// The keys a driver couldn't delete for a reason a retry might fix.
     /// Not a field of [`DeleteOutcome`], which `Backend`s outside this crate
     /// build by hand.
-    static TRANSIENT_DELETE: Cell<bool>;
+    static TRANSIENT_DELETE: RefCell<Vec<String>>;
+    /// Set while a decorator that retries deletes is calling into the driver.
+    static RETRIED_ABOVE: ();
 }
 
 /// Tells the decorators above a driver that a delete it is reporting as
 /// unconfirmed is worth another attempt.
-pub(crate) fn report_transient_delete() {
+pub(crate) fn report_transient_delete(key: &str) {
     // Nobody is listening when the driver is used bare.
-    let _ = TRANSIENT_DELETE.try_with(|reported| reported.set(true));
+    let _ = TRANSIENT_DELETE.try_with(|reported| reported.borrow_mut().push(key.to_string()));
 }
 
-/// Runs `delete` and says whether it called [`report_transient_delete`], which
-/// it also passes on to whoever is watching from further out.
-pub(crate) async fn watch_delete<F: Future>(delete: F) -> (F::Output, bool) {
+/// Runs `delete` on behalf of a decorator that will retry it, so that the
+/// driver below doesn't retry it too and multiply the attempts.
+pub(crate) async fn retrying_delete<F: Future>(delete: F) -> F::Output {
+    RETRIED_ABOVE.scope((), delete).await
+}
+
+/// Whether the delete being run is already retried by a decorator.
+pub(crate) fn delete_is_retried_above() -> bool {
+    RETRIED_ABOVE.try_with(|()| ()).is_ok()
+}
+
+/// Runs `delete` and returns the keys it gave [`report_transient_delete`],
+/// which it also passes on to whoever is watching from further out.
+pub(crate) async fn watch_delete<F: Future>(delete: F) -> (F::Output, Vec<String>) {
     let (output, transient) = TRANSIENT_DELETE
-        .scope(Cell::new(false), async {
+        .scope(RefCell::new(Vec::new()), async {
             let output = delete.await;
-            (output, TRANSIENT_DELETE.with(Cell::get))
+            (output, TRANSIENT_DELETE.with(RefCell::take))
         })
         .await;
-    if transient {
-        report_transient_delete();
+    for key in &transient {
+        report_transient_delete(key);
     }
     (output, transient)
 }

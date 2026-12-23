@@ -58,11 +58,13 @@
 //! [`build_resilient_backend`] returns -- its own invalidation needs to see
 //! the result of a write after retry/throttle have already run, not before.
 
-use crate::backend::{Backend, Cas, DeleteOutcome, watch_delete};
+use crate::backend::{Backend, Cas, DeleteOutcome, retrying_delete, watch_delete};
 use crate::cache::{CacheConfig, CachedBackend};
 use crate::metrics::SharedMetrics;
 use anyhow::Context as _;
 use anyhow::Result;
+use std::borrow::Cow;
+use std::collections::HashSet;
 #[cfg(feature = "streaming")]
 use std::path::Path;
 use std::path::PathBuf;
@@ -434,10 +436,22 @@ impl RetryBackend {
         }
     }
 
+    /// Runs one attempt of a delete, telling the driver not to retry it as
+    /// well when this layer is going to.
+    async fn attempt_delete<F>(&self, delete: F) -> (Result<DeleteOutcome>, Vec<String>)
+    where
+        F: std::future::Future<Output = Result<DeleteOutcome>>,
+    {
+        if self.max_retries == 0 {
+            watch_delete(delete).await
+        } else {
+            watch_delete(retrying_delete(delete)).await
+        }
+    }
+
     /// [`Self::run`] for a delete, which reports most failures in its
     /// outcome rather than as an `Err`. Those are retried only when the driver
-    /// says another attempt may work; the whole batch is sent again, deleting
-    /// being idempotent.
+    /// says another attempt may work.
     async fn run_delete<F, Fut>(&self, f: F) -> Result<DeleteOutcome>
     where
         F: Fn() -> Fut,
@@ -445,13 +459,46 @@ impl RetryBackend {
     {
         let mut attempt = 0;
         loop {
-            let (result, transient) = watch_delete(f()).await;
+            let (result, transient) = self.attempt_delete(f()).await;
             let retry = match &result {
-                Ok(outcome) => transient && !outcome.all_confirmed(),
+                Ok(outcome) => !transient.is_empty() && !outcome.all_confirmed(),
                 Err(err) => !crate::backend::is_permanent(err),
             };
             if !retry || attempt >= self.max_retries {
                 return result;
+            }
+            tokio::time::sleep(self.backoff_for(attempt)).await;
+            attempt += 1;
+        }
+    }
+
+    /// [`Self::run_delete`] for a batch. Only the keys reported as worth
+    /// another attempt are sent again: one already deleted may have been
+    /// written anew in the meantime. A report naming a key that wasn't sent (a
+    /// wrapper below renames keys) leaves no way to tell, so the whole batch
+    /// goes again.
+    async fn run_delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        let mut pending = Cow::Borrowed(keys);
+        let mut confirmed = 0;
+        let mut attempt = 0;
+        loop {
+            let (result, transient) = self.attempt_delete(self.inner.delete_many(&pending)).await;
+            match result {
+                Ok(outcome) => {
+                    if transient.is_empty() || outcome.all_confirmed() || attempt >= self.max_retries {
+                        return Ok(DeleteOutcome {
+                            attempted: outcome.attempted + (keys.len() - pending.len()),
+                            confirmed: outcome.confirmed + confirmed,
+                        });
+                    }
+                    let sent: HashSet<&str> = pending.iter().map(String::as_str).collect();
+                    if transient.iter().all(|key| sent.contains(key.as_str())) {
+                        confirmed += outcome.confirmed;
+                        pending = Cow::Owned(transient);
+                    }
+                }
+                Err(err) if crate::backend::is_permanent(&err) || attempt >= self.max_retries => return Err(err),
+                Err(_) => {}
             }
             tokio::time::sleep(self.backoff_for(attempt)).await;
             attempt += 1;
@@ -606,7 +653,7 @@ impl Backend for RetryBackend {
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
-        self.run_delete(|| self.inner.delete_many(keys)).await
+        self.run_delete_many(keys).await
     }
 
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
@@ -914,6 +961,7 @@ impl ThrottledBackend {
         let admission = lane.admit()?;
         let _permit = lane.permits.acquire().await.expect("semaphore is never closed");
         let (result, transient) = watch_delete(call).await;
+        let transient = !transient.is_empty();
         admission.settle_delete(&result, transient);
         result
     }

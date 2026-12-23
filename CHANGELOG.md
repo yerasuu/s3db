@@ -256,6 +256,9 @@ Changes since v0.6.3.
 
 ### Backend drivers
 
+- `s3`/`r2`: under `RetryBackend` a delete is no longer retried by the SDK as
+  well (up to 20 attempts before), and a retried `delete_many` sends only the
+  keys that failed.
 - `s3`/`r2`: listings ask for URL-encoded keys, so a key already stored with a
   character XML can't carry (`U+FFFF`, `U+FFFE`) no longer breaks the listing
   of its prefix.

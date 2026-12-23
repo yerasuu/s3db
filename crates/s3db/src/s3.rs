@@ -487,7 +487,11 @@ impl Backend for S3Backend {
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        match self.client.delete_object().bucket(&self.bucket).key(key).send().await {
+        let mut req = self.client.delete_object().bucket(&self.bucket).key(key).customize();
+        if crate::backend::delete_is_retried_above() {
+            req = req.config_override(Self::conditional_call(0));
+        }
+        match req.send().await {
             Ok(_) => Ok(DeleteOutcome {
                 attempted: 1,
                 confirmed: 1,
@@ -498,7 +502,7 @@ impl Backend for S3Backend {
             }),
             Err(err) => {
                 if !status_is_permanent(&err) {
-                    crate::backend::report_transient_delete();
+                    crate::backend::report_transient_delete(key);
                 }
                 tracing::warn!(target: "s3db::s3", key = %crate::redact::key(key), code = err.code().unwrap_or("none"), cause = %crate::redact::cause(&err), "couldn't delete object from S3");
                 Ok(DeleteOutcome {
@@ -565,14 +569,16 @@ impl Backend for S3Backend {
                 .set_objects(Some(objects))
                 .build()
                 .context("building the delete request")?;
-            let out = match self
+            let mut req = self
                 .client
                 .delete_objects()
                 .bucket(&self.bucket)
                 .delete(delete)
-                .send()
-                .await
-            {
+                .customize();
+            if crate::backend::delete_is_retried_above() {
+                req = req.config_override(Self::conditional_call(0));
+            }
+            let out = match req.send().await {
                 Ok(out) => out,
                 Err(err) => {
                     let permanent = status_is_permanent(&err);
@@ -582,7 +588,8 @@ impl Backend for S3Backend {
             outcome.confirmed += out.deleted().len();
             for err in out.errors() {
                 if err.code().is_some_and(is_transient_key_error) {
-                    crate::backend::report_transient_delete();
+                    // With no key named, the empty one sends the batch again.
+                    crate::backend::report_transient_delete(err.key().unwrap_or_default());
                 }
                 // The service's message may quote the key.
                 tracing::debug!(target: "s3db::detail", error = err.message(), "full error of the next report");

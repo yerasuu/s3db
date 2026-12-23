@@ -2,8 +2,10 @@
 //! whatever each test needs.
 
 use s3db::config::S3Params;
-use s3db::{Backend, S3Backend};
+use s3db::resilience::RetryBackend;
+use s3db::{Backend, DeleteOutcome, S3Backend};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -63,6 +65,61 @@ async fn server(reply: impl Fn(usize) -> (u16, String) + Send + 'static) -> (S3B
     })
     .unwrap();
     (backend, seen)
+}
+
+fn retrying(backend: S3Backend) -> RetryBackend {
+    RetryBackend::new(Arc::new(backend), 2, Duration::from_millis(1))
+}
+
+fn unavailable(_: usize) -> (u16, String) {
+    (503, "<Error><Code>SlowDown</Code></Error>".to_string())
+}
+
+#[tokio::test]
+async fn a_delete_the_retry_layer_retries_is_not_retried_by_the_driver_too() {
+    let (backend, seen) = server(unavailable).await;
+    let outcome = retrying(backend).delete("k").await.unwrap();
+    assert_eq!(
+        outcome,
+        DeleteOutcome {
+            attempted: 1,
+            confirmed: 0
+        }
+    );
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_bare_driver_still_retries_a_delete() {
+    let (backend, seen) = server(unavailable).await;
+    backend.delete("k").await.unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn a_retried_batch_delete_sends_only_the_keys_that_failed() {
+    let (backend, seen) = server(|n| {
+        let result = if n == 0 {
+            "<Deleted><Key>first</Key></Deleted><Error><Key>second</Key><Code>InternalError</Code></Error>"
+        } else {
+            "<Deleted><Key>second</Key></Deleted>"
+        };
+        (200, format!("<DeleteResult>{result}</DeleteResult>"))
+    })
+    .await;
+    let keys = ["first".to_string(), "second".to_string()];
+    let outcome = retrying(backend).delete_many(&keys).await.unwrap();
+    assert_eq!(
+        outcome,
+        DeleteOutcome {
+            attempted: 2,
+            confirmed: 2
+        }
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[1].1.contains("<Key>second</Key>"), "{}", seen[1].1);
+    assert!(!seen[1].1.contains("first"), "{}", seen[1].1);
 }
 
 fn listing(encoding: &str, key: &str) -> String {
