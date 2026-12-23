@@ -149,3 +149,7 @@ Development doesn't wait for the heavy tests.
 4. Green: close the `rtx` tasks it covers. Red: each failure gets its own task and a fix on a new branch, forward
    on `develop`; validate again.
 5. Release tags only from a commit tagged `rtx-ok/`. Stress runs: `scripts/rtx.sh stress`.
+
+Any number of branches can queue for validation. What they leave behind doesn't pile up: once a branch is
+integrated, its remote directory goes (`scripts/rtx.sh clean <name>`), and a stopped branch loses its local
+`target/`.

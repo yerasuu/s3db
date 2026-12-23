@@ -6,15 +6,20 @@
 #   scripts/rtx.sh pending               commits not yet validated
 #   scripts/rtx.sh test [REF]            full gate on REF (default: develop)
 #   scripts/rtx.sh stress REF PKG TARGET [COPIES] [ROUNDS]
+#   scripts/rtx.sh clean [NAME]          free the remote builds, or one directory
+#
+# Runs queue up: any number can be started, each waits for its turn.
 #
 # The gate is the committed scripts/rtx-gate.sh if the repository has one, or
 # fmt, clippy and the workspace tests. RTX_HOST (rtx), RTX_DIR (stress/<repo>,
-# relative to the remote home), RTX_JOBS (4) and RTX_BRANCH (develop) override.
+# relative to the remote home), RTX_JOBS (4), RTX_BRANCH (develop) and RTX_TARGET_MAX_GB (30, after which the
+# remote target/ is rebuilt from scratch) override.
 set -euo pipefail
 
 host=${RTX_HOST:-rtx}
 branch=${RTX_BRANCH:-develop}
 jobs=${RTX_JOBS:-4}
+max_gb=${RTX_TARGET_MAX_GB:-30}
 # Named after the main checkout, so every worktree shares one remote build.
 repo=$(basename "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")")
 base=${RTX_DIR:-stress/$repo}
@@ -29,11 +34,11 @@ remote() {
     ssh -o BatchMode=yes "$host" "$@"
 }
 
-# Uploads REF as a tarball; it is unpacked by whoever holds the directory, so a
-# second run can't replace the sources under a running one.
+# Uploads REF as a tarball of its own; it is unpacked by whoever holds the
+# directory, so a queued run can't replace the sources under a running one.
 send() {
-    local sha=$1 dir=$2
-    git archive "$sha" | remote "bash -c 'mkdir -p \"$dir\" && cat >\"$dir/$sha.tar\"'"
+    local sha=$1 dir=$2 tar=$3
+    git archive "$sha" | remote "bash -c 'mkdir -p \"$dir\" && cat >\"$dir/$tar\"'"
 }
 
 pending() {
@@ -50,22 +55,27 @@ pending() {
 unpack='
 cd "$1" || exit 2
 exec 9>lock
-flock -n 9 || exit 75
+flock 9 || exit 2
+# Incremental builds only grow; without a cap they end up filling the disk.
+if [ -d src/target ] && [ "$(du -s --block-size=1G src/target | cut -f1)" -ge "$4" ]; then
+    rm -rf src/target
+fi
 mkdir -p src/target/tmp
 find src -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
-tar xmf "$2.tar" -C src && rm "$2.tar" && cd src || exit 2
+tar xmf "$2" -C src && rm "$2" && cd src || exit 2
 export TMPDIR=$PWD/target/tmp CARGO_BUILD_JOBS=$3
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 '
 
 full() {
-    local ref=${1:-$branch} sha dir log status=0
+    local ref=${1:-$branch} sha dir log tar status=0
     sha=$(git rev-parse --short=10 "$ref^{commit}") || die "unknown ref $ref"
     dir=$base/validate
     mkdir -p "$logs"
     log=$logs/$sha.log
-    send "$sha" "$dir"
-    remote bash -s -- "$dir" "$sha" "$jobs" >"$log" 2>&1 <<REMOTE || status=$?
+    tar=$sha-$$.tar
+    send "$sha" "$dir" "$tar"
+    remote bash -s -- "$dir" "$tar" "$jobs" "$max_gb" >"$log" 2>&1 <<REMOTE || status=$?
 $unpack
 if [ -f scripts/rtx-gate.sh ]; then
     bash scripts/rtx-gate.sh
@@ -75,7 +85,6 @@ else
     cargo test --workspace --no-fail-fast
 fi
 REMOTE
-    [ "$status" = 75 ] && die "another run holds $dir on $host"
     # 255 is ssh itself: nothing was learnt about the commit.
     [ "$status" = 255 ] && die "lost the connection to $host, see $log"
     git tag -d "rtx-ok/$sha" "rtx-fail/$sha" >/dev/null 2>&1 || true
@@ -92,34 +101,55 @@ REMOTE
 
 stress() {
     [ $# -ge 3 ] || die "stress REF PKG TARGET [COPIES] [ROUNDS]"
-    local ref=$1 pkg=$2 target=$3 copies=${4:-12} rounds=${5:-10} sha dir status=0
+    local ref=$1 pkg=$2 target=$3 copies=${4:-12} rounds=${5:-10} sha dir tar
     sha=$(git rev-parse --short=10 "$ref^{commit}") || die "unknown ref $ref"
     dir=$base/stress
-    send "$sha" "$dir"
-    remote bash -s -- "$dir" "$sha" "$jobs" "$pkg" "$target" "$copies" "$rounds" <<REMOTE || status=$?
+    tar=$sha-$$.tar
+    send "$sha" "$dir" "$tar"
+    remote bash -s -- "$dir" "$tar" "$jobs" "$max_gb" "$pkg" "$target" "$copies" "$rounds" <<REMOTE
 $unpack
-cargo test -q -p "\$4" --test "\$5" --no-run || exit 1
+cargo test -q -p "\$5" --test "\$6" --no-run || exit 1
 rm -f target/tmp/*.log
 failed=0
-for round in \$(seq "\$7"); do
-    for copy in \$(seq "\$6"); do
-        cargo test -q -p "\$4" --test "\$5" >"target/tmp/\$round-\$copy.log" 2>&1 &
+for round in \$(seq "\$8"); do
+    for copy in \$(seq "\$7"); do
+        cargo test -q -p "\$5" --test "\$6" >"target/tmp/\$round-\$copy.log" 2>&1 &
     done
     for job in \$(jobs -p); do
         wait "\$job" || failed=\$((failed + 1))
     done
 done
-echo "failed runs: \$failed of \$((\$6 * \$7))"
+echo "failed runs: \$failed of \$((\$7 * \$8))"
 grep -h -A8 "^---- " target/tmp/*.log | head -40
 [ "\$failed" = 0 ]
 REMOTE
-    [ "$status" = 75 ] && die "another stress run holds $dir on $host"
-    return "$status"
+}
+
+# Without NAME, the builds this script owns; with it, the directory a branch
+# used by hand. Either one waits for the run holding it.
+clean() {
+    local name=${1:-}
+    case $name in
+    */* | .*) die "NAME is a single directory under $base" ;;
+    esac
+    remote bash -s -- "$base" "$name" <<'REMOTE'
+set -eu
+cd "$1" 2>/dev/null || exit 0
+for dir in ${2:-validate stress}; do
+    [ -d "$dir" ] || continue
+    (
+        flock 9
+        rm -rf "$dir"
+    ) 9>>"$dir/lock"
+done
+du -sh . | cut -f1
+REMOTE
 }
 
 case ${1:-} in
 pending) pending ;;
 test) full "${2:-}" ;;
 stress) shift && stress "$@" ;;
-*) die "usage: $0 pending | test [REF] | stress REF PKG TARGET [COPIES] [ROUNDS]" ;;
+clean) clean "${2:-}" ;;
+*) die "usage: $0 pending | test [REF] | stress REF PKG TARGET [COPIES] [ROUNDS] | clean [NAME]" ;;
 esac
