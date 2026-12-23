@@ -302,3 +302,29 @@ async fn a_backend_without_the_capability_still_answers_none() {
         "a decorator must not invent a capability its inner backend lacks"
     );
 }
+
+#[tokio::test]
+async fn put_with_index_refuses_a_row_or_pointer_over_the_object_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = backend_and_cipher(dir.path(), LocalEngine::Redb);
+    let big = "x".repeat(s3db::MAX_OBJECT_BYTES);
+
+    for (owner, name) in [(big.as_str(), "gadget"), ("alice", big.as_str())] {
+        let refused = put_with_index(
+            &backend,
+            &cipher,
+            &widgets(),
+            "gadget",
+            &Widget { owner: owner.into() },
+            None,
+            &by_owner(),
+            "alice",
+            &Pointer { name: name.into() },
+            None,
+        )
+        .await;
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("limit for a single object"), "{error:.300}");
+        assert!(backend.list_prefix("").await.unwrap().is_empty());
+    }
+}

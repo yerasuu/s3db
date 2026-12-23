@@ -18,7 +18,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::Collection;
 use crate::index::SecondaryIndex;
 use crate::naming::ensure_creatable;
-use crate::payload::ensure_shallow;
+use crate::payload::encode;
 use anyhow::Result;
 use serde::Serialize;
 
@@ -97,6 +97,9 @@ pub(crate) fn as_atomic(backend: &dyn Backend) -> Option<&dyn AtomicBackend> {
 /// a fresh create and an update of an existing row+pointer pair, unlike
 /// [`crate::txn::TxnOp`]'s create-only protocol.
 ///
+/// Either value has the limits of [`crate::put_json`], [`crate::MAX_OBJECT_BYTES`]
+/// among them.
+///
 /// Returns an error if `backend` doesn't implement [`AtomicBackend`] — there
 /// is no meaningful two-step fallback that would still give the atomicity
 /// this function exists for; a caller on a backend without this capability
@@ -123,14 +126,10 @@ pub async fn put_with_index<T: Serialize, P: Serialize>(
     if expected_etag.is_none() {
         ensure_creatable(backend, &row_key, name, "entity name").await?;
     }
-    let row_plain = rmp_serde::to_vec_named(value)?;
-    ensure_shallow(&row_key, &row_plain)?;
-    let row_sealed = cipher.seal(&row_key, &row_plain, CompressionStrategy::None)?;
+    let row_sealed = cipher.seal(&row_key, &encode(&row_key, value)?, CompressionStrategy::None)?;
 
     let index_key = index.key(index_raw)?;
-    let index_plain = rmp_serde::to_vec_named(pointer)?;
-    ensure_shallow(&index_key, &index_plain)?;
-    let index_sealed = cipher.seal(&index_key, &index_plain, CompressionStrategy::None)?;
+    let index_sealed = cipher.seal(&index_key, &encode(&index_key, pointer)?, CompressionStrategy::None)?;
 
     atomic
         .commit_batch(vec![

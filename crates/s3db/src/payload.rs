@@ -78,7 +78,7 @@ pub(crate) fn decode<T: DeserializeOwned>(key: &str, plain: &[u8]) -> Result<T> 
 /// Refuses a value that reaches [`MAX_DEPTH`]. A pass of its own because the
 /// decoder doesn't count the levels of an enum: a recursive one would go down as
 /// far as the stored bytes say, whatever its limit.
-pub(crate) fn ensure_shallow(key: &str, plain: &[u8]) -> Result<()> {
+fn ensure_shallow(key: &str, plain: &[u8]) -> Result<()> {
     match crate::msgpack::from_slice_up_to::<IgnoredAny>(MAX_DEPTH, plain) {
         Err(rmp_serde::decode::Error::DepthLimitExceeded) => {
             bail!("{key}: the value nests {MAX_DEPTH} arrays or maps or more, too many to decode safely")

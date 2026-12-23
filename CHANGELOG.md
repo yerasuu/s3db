@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- `atomic::put_with_index` refuses a row or a pointer over `MAX_OBJECT_BYTES`
+  (256 KiB), as every other write of an entry does. One already stored can still
+  be read, but not written again at that size.
+
 ## v0.7.0 - 2026-12-23
 
 ### Upgrading and compatibility
