@@ -8,7 +8,8 @@
 #   scripts/rtx.sh stress REF PKG TARGET [COPIES] [ROUNDS]
 #   scripts/rtx.sh clean [NAME]          free the remote builds, or one directory
 #
-# Runs queue up: any number can be started, each waits for its turn.
+# Runs queue up: any number can be started, each waits for its turn. RTX_SLOTS (2)
+# run at once on the host across repositories: past that, tests with timeouts fail.
 #
 # The gate is the committed scripts/rtx-gate.sh if the repository has one, or
 # fmt, clippy and the workspace tests. RTX_HOST (rtx), RTX_DIR (stress/<repo>,
@@ -20,6 +21,7 @@ host=${RTX_HOST:-rtx}
 branch=${RTX_BRANCH:-develop}
 jobs=${RTX_JOBS:-4}
 max_gb=${RTX_TARGET_MAX_GB:-30}
+slots=${RTX_SLOTS:-2}
 # Named after the main checkout, so every worktree shares one remote build.
 repo=$(basename "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")")
 base=${RTX_DIR:-stress/$repo}
@@ -56,6 +58,14 @@ unpack='
 cd "$1" || exit 2
 exec 9>lock
 flock 9 || exit 2
+slot=
+while [ -z "$slot" ]; do
+    for n in $(seq "$5"); do
+        exec 8>"$HOME/.rtx-slot$n"
+        flock -n 8 && slot=$n && break
+    done
+    [ -n "$slot" ] || sleep 10
+done
 # Incremental builds only grow; without a cap they end up filling the disk.
 if [ -d src/target ] && [ "$(du -s --block-size=1G src/target | cut -f1)" -ge "$4" ]; then
     rm -rf src/target
@@ -75,7 +85,7 @@ full() {
     log=$logs/$sha.log
     tar=$sha-$$.tar
     send "$sha" "$dir" "$tar"
-    remote bash -s -- "$dir" "$tar" "$jobs" "$max_gb" >"$log" 2>&1 <<REMOTE || status=$?
+    remote bash -s -- "$dir" "$tar" "$jobs" "$max_gb" "$slots" >"$log" 2>&1 <<REMOTE || status=$?
 $unpack
 if [ -f scripts/rtx-gate.sh ]; then
     bash scripts/rtx-gate.sh
@@ -106,20 +116,20 @@ stress() {
     dir=$base/stress
     tar=$sha-$$.tar
     send "$sha" "$dir" "$tar"
-    remote bash -s -- "$dir" "$tar" "$jobs" "$max_gb" "$pkg" "$target" "$copies" "$rounds" <<REMOTE
+    remote bash -s -- "$dir" "$tar" "$jobs" "$max_gb" "$slots" "$pkg" "$target" "$copies" "$rounds" <<REMOTE
 $unpack
-cargo test -q -p "\$5" --test "\$6" --no-run || exit 1
+cargo test -q -p "\$6" --test "\$7" --no-run || exit 1
 rm -f target/tmp/*.log
 failed=0
-for round in \$(seq "\$8"); do
-    for copy in \$(seq "\$7"); do
-        cargo test -q -p "\$5" --test "\$6" >"target/tmp/\$round-\$copy.log" 2>&1 &
+for round in \$(seq "\$9"); do
+    for copy in \$(seq "\$8"); do
+        cargo test -q -p "\$6" --test "\$7" >"target/tmp/\$round-\$copy.log" 2>&1 &
     done
     for job in \$(jobs -p); do
         wait "\$job" || failed=\$((failed + 1))
     done
 done
-echo "failed runs: \$failed of \$((\$7 * \$8))"
+echo "failed runs: \$failed of \$((\$8 * \$9))"
 grep -h -A8 "^---- " target/tmp/*.log | head -40
 [ "\$failed" = 0 ]
 REMOTE
