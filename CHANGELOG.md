@@ -121,6 +121,9 @@ Changes since v0.6.3.
   the parts the manifest names. Those of an interrupted write under that name,
   or left by a delete that was itself interrupted, now wait for
   `Blob::sweep_orphan_parts`; calling `delete` again doesn't remove them.
+- `delete_prefix` refuses a prefix that covers or lies inside `.conf/`: `"."` or
+  `".conf"` deleted `.conf/encryption.json`, and with it access to all data.
+  Delete what is really meant to go there (an old backup) key by key.
 
 ### Security
 

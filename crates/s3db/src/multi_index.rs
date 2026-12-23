@@ -35,7 +35,7 @@ use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::Cipher;
 use crate::index::Segment;
 use crate::naming::validate_path;
-use crate::payload::{SweepReport, delete_confirmed, delete_prefix, get_json, put_json};
+use crate::payload::{SweepReport, delete_confirmed, get_json, put_json, sweep_prefix};
 use anyhow::{Result, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -226,7 +226,7 @@ impl MultiIndex {
     /// Drops every membership of `raw`. Resumable, like every prefix sweep —
     /// check [`SweepReport::is_complete`].
     pub async fn clear(&self, backend: &dyn Backend, raw: &str) -> Result<SweepReport> {
-        delete_prefix(backend, &self.members_prefix(raw)?).await
+        sweep_prefix(backend, &self.members_prefix(raw)?).await
     }
 
     /// Reads one membership's payload. `None` if `member` doesn't have `raw`.

@@ -47,7 +47,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, UPDATE_BASE_BACKOFF};
 use crate::naming::{ensure_creatable, validate_path};
-use crate::payload::{MAX_OBJECT_BYTES, SweepReport, delete_prefix, get_json, list_all_keys, put_json};
+use crate::payload::{MAX_OBJECT_BYTES, SweepReport, get_json, list_all_keys, put_json, sweep_prefix};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -267,7 +267,7 @@ impl Blob {
             // reclaim, not a wrong answer.
             Cas::Ok => {
                 if !previous.generation.is_empty() && previous.generation != generation {
-                    let _ = delete_prefix(
+                    let _ = sweep_prefix(
                         backend,
                         &format!("{}/{}/", self.parts_prefix(name)?, previous.generation),
                     )
@@ -275,7 +275,7 @@ impl Blob {
                 }
             }
             Cas::Conflict => {
-                let _ = delete_prefix(backend, &format!("{}/{generation}/", self.parts_prefix(name)?)).await;
+                let _ = sweep_prefix(backend, &format!("{}/{generation}/", self.parts_prefix(name)?)).await;
             }
         }
         Ok(cas)
@@ -470,7 +470,7 @@ impl Blob {
         let parts_prefix = self.parts_prefix(name)?;
         let mut report = SweepReport::default();
         for generation in generations {
-            let swept = delete_prefix(backend, &format!("{parts_prefix}/{generation}/")).await?;
+            let swept = sweep_prefix(backend, &format!("{parts_prefix}/{generation}/")).await?;
             report.attempted += swept.attempted;
             report.confirmed += swept.confirmed;
             report.remaining += swept.remaining;

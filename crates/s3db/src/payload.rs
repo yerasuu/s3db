@@ -192,6 +192,9 @@ const MAX_SWEEP_PASSES: u32 = 8;
 /// request on the driver where that matters most.
 const SWEEP_PAGE_KEYS: usize = 1000;
 
+/// Where this crate keeps the bucket's encryption config and its own records.
+const CONF_PREFIX: &str = ".conf/";
+
 /// Deletes every object under `prefix`, resumably.
 ///
 /// This is the cascade that a relational schema gets from
@@ -209,13 +212,29 @@ const SWEEP_PAGE_KEYS: usize = 1000;
 ///
 /// `prefix` is matched as a literal string prefix, not a path component, so
 /// `"work/1"` also matches `"work/10/..."`. Pass the trailing `/` when a
-/// directory-like boundary is what's meant. An empty prefix is refused: it
-/// would match every object in the bucket, which is never something worth
-/// expressing by accident.
+/// directory-like boundary is what's meant.
+///
+/// # Errors
+///
+/// When `prefix` is empty, since it would match every object in the bucket, and
+/// when it covers or lies inside `.conf/` (`"."`, `".conf"`, `".conf/txn/"`):
+/// `.conf/encryption.json` holds the only copy of the wrapped data key, and
+/// without it nothing in the bucket can be decrypted again.
 pub async fn delete_prefix(backend: &dyn Backend, prefix: &str) -> Result<SweepReport> {
     if prefix.is_empty() {
         bail!("delete_prefix: refusing an empty prefix (it would match every object in the bucket)");
     }
+    if CONF_PREFIX.starts_with(prefix) || prefix.starts_with(CONF_PREFIX) {
+        bail!("delete_prefix: refusing {prefix:?}, it reaches {CONF_PREFIX} and with it the bucket's encryption key");
+    }
+    sweep_prefix(backend, prefix).await
+}
+
+/// [`delete_prefix`] without its guard, for prefixes this crate builds itself.
+/// A collection may live under `.conf/`, so its blobs and indexes can too; what
+/// keeps these calls off the encryption config is that every one names a
+/// directory at least one level below the caller's own root.
+pub(crate) async fn sweep_prefix(backend: &dyn Backend, prefix: &str) -> Result<SweepReport> {
     let mut report = SweepReport::default();
     for _pass in 0..MAX_SWEEP_PASSES {
         let mut listed_anything = false;

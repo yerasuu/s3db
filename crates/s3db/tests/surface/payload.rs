@@ -139,6 +139,47 @@ async fn delete_prefix_refuses_an_empty_prefix() {
     );
 }
 
+/// Any of these would take `.conf/encryption.json` along, or part of what is
+/// next to it.
+#[tokio::test]
+async fn delete_prefix_refuses_whatever_reaches_the_encryption_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, _cipher) = test_backend_and_cipher(dir.path());
+    let keys = [".conf/encryption.json", ".conf/txn/1.json", ".confetti/1"];
+    for key in keys {
+        backend.put_cas(key, b"body".to_vec(), None).await.unwrap();
+    }
+
+    for prefix in [
+        ".",
+        ".c",
+        ".conf",
+        ".conf/",
+        ".conf/enc",
+        ".conf/encryption.json",
+        ".conf/txn/",
+    ] {
+        assert!(delete_prefix(&backend, prefix).await.is_err(), "{prefix:?}");
+    }
+    assert_eq!(list_all_keys(&backend, "").await.unwrap().len(), keys.len());
+
+    // Similar, but it can't reach it.
+    assert!(delete_prefix(&backend, ".confetti/").await.unwrap().is_complete());
+}
+
+/// Unlike what a caller types in, an index's own prefix is always below its
+/// root, so one kept under `.conf/` can still be cleared.
+#[tokio::test]
+async fn an_index_under_conf_can_be_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher(dir.path());
+    let index = s3db::MultiIndex::new(".conf/users.index", "role", s3db::Segment::Raw);
+    index.add_member(&backend, &cipher, "admin", "ana").await.unwrap();
+
+    assert!(index.clear(&backend, "admin").await.unwrap().is_complete());
+    assert_eq!(list_all_keys(&backend, ".conf/").await.unwrap(), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn delete_prefix_reports_what_it_could_not_delete_without_spinning() {
     let dir = tempfile::tempdir().unwrap();
