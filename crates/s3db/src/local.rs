@@ -149,11 +149,6 @@ impl Backend for LocalBackend {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/local.rs"]
-#[allow(deprecated)] // this is the file that deliberately tests both engines side by side
-mod tests;
-
-#[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
     use crate::config::LocalParams;

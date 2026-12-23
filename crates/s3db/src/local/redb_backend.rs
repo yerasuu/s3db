@@ -682,7 +682,3 @@ impl RangeBackend for RedbBackend {
         .context("redb range task panicked")?
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/local/redb_backend.rs"]
-mod tests;

@@ -401,7 +401,3 @@ fn parse_due_key(key: &str, prefix: &str) -> Option<(u64, String)> {
     let name = name_and_suffix.strip_suffix(".json")?;
     Some((deadline, name.to_string()))
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/ttl.rs"]
-mod tests;

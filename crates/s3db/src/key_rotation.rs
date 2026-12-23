@@ -652,7 +652,3 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
     }
     bail!("couldn't forget key {key_id} after several attempts (high contention)")
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/key_rotation.rs"]
-mod tests;

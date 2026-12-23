@@ -105,7 +105,3 @@ impl BatchLoader {
         out
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/batch_loader.rs"]
-mod tests;

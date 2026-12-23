@@ -545,7 +545,3 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
     }
     Ok(true)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/sharded_index.rs"]
-mod tests;

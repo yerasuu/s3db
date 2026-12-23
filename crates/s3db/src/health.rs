@@ -61,7 +61,3 @@ impl HealthProbe {
         self.last_ready.load(Ordering::Relaxed)
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/health.rs"]
-mod tests;

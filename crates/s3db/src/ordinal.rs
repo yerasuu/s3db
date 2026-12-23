@@ -54,7 +54,3 @@ pub fn decode_i64(name: &str) -> Option<i64> {
     let biased = decode_u64(name)?;
     Some((biased as i128 + i64::MIN as i128) as i64)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/ordinal.rs"]
-mod tests;

@@ -885,7 +885,3 @@ impl<T> TypedRead<'_, T> {
         });
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/cache.rs"]
-mod tests;

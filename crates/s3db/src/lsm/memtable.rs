@@ -140,7 +140,3 @@ impl Memtable {
             .collect()
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/lsm/memtable.rs"]
-mod tests;

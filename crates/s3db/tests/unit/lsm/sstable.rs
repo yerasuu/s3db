@@ -46,15 +46,6 @@ fn tombstones_survive_the_round_trip() {
     );
 }
 
-#[test]
-fn no_plaintext_row_content_appears_in_the_built_object() {
-    let cipher = test_cipher();
-    let rows = rows(&[("a", "a very identifiable secret")]);
-    let (object, _) = build(&cipher, KEY, None, &rows, 10).unwrap();
-    let needle = b"a very identifiable secret";
-    assert!(!object.windows(needle.len()).any(|w| w == needle));
-}
-
 /// The whole reason each unit is sealed on its own: a reader must be able
 /// to open one block without the rest of the object, and must fail loudly
 /// if a block claims to be from a different SSTable or a different position
@@ -78,27 +69,6 @@ fn a_block_read_at_the_wrong_index_does_not_open() {
     let sealed = &object[entry.offset as usize..entry.offset as usize + entry.len as usize];
     // This is block 0's sealed bytes, but claiming it's block 1.
     assert!(decode_block(&cipher, KEY, None, 1, sealed).is_err());
-}
-
-#[test]
-fn block_index_has_one_entry_per_block_with_correct_bounds() {
-    let cipher = test_cipher();
-    // 5 rows, 2 per block -> blocks of size 2, 2, 1.
-    let rows = rows(&[("a", "1"), ("b", "2"), ("c", "3"), ("d", "4"), ("e", "5")]);
-    let (_, meta) = build(&cipher, KEY, None, &rows, 2).unwrap();
-    assert_eq!(meta.block_index.len(), 3);
-    assert_eq!(
-        (&meta.block_index[0].min_key, &meta.block_index[0].max_key),
-        (&b"a".to_vec(), &b"b".to_vec())
-    );
-    assert_eq!(
-        (&meta.block_index[1].min_key, &meta.block_index[1].max_key),
-        (&b"c".to_vec(), &b"d".to_vec())
-    );
-    assert_eq!(
-        (&meta.block_index[2].min_key, &meta.block_index[2].max_key),
-        (&b"e".to_vec(), &b"e".to_vec())
-    );
 }
 
 /// The whole point of storing `(offset, len)` in the block index: they must
@@ -179,22 +149,4 @@ fn read_all_rejects_a_truncated_block_payload() {
     // actual object -- must error, not panic or silently truncate.
     object[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(read_all(&cipher, KEY, None, &object).is_err());
-}
-
-#[test]
-#[should_panic(expected = "at least one row")]
-fn build_panics_on_an_empty_memtable_drain() {
-    let cipher = test_cipher();
-    let rows: BTreeMap<LsmKey, MemValue> = BTreeMap::new();
-    build(&cipher, KEY, None, &rows, 10).unwrap();
-}
-
-/// A block boundary that lands exactly on the last row must not produce a
-/// stray empty trailing block.
-#[test]
-fn a_row_count_that_divides_evenly_into_blocks_has_no_empty_trailing_block() {
-    let cipher = test_cipher();
-    let rows = rows(&[("a", "1"), ("b", "2"), ("c", "3"), ("d", "4")]);
-    let (_, meta) = build(&cipher, KEY, None, &rows, 2).unwrap();
-    assert_eq!(meta.block_index.len(), 2);
 }

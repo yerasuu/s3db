@@ -241,7 +241,3 @@ impl MultiIndex {
         Ok(etag.is_some().then_some(value))
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/multi_index.rs"]
-mod tests;

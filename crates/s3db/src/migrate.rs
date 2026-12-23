@@ -639,7 +639,3 @@ where
     }
     Ok(EntryOutcome::Conflicted)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/migrate.rs"]
-mod tests;

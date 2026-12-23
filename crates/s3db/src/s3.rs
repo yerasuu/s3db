@@ -619,7 +619,3 @@ fn tag_if<T>(permanent: bool, result: Result<T>) -> Result<T> {
 fn raw_status<E>(err: &SdkError<E, HttpResponse>) -> Option<u16> {
     err.raw_response().map(|r| r.status().as_u16())
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/s3.rs"]
-mod tests;

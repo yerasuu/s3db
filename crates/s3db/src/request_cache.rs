@@ -8,7 +8,7 @@
 use crate::backend::{Backend, Cas, DeleteOutcome};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-#[cfg(any(test, feature = "streaming"))]
+#[cfg(feature = "streaming")]
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -163,7 +163,3 @@ impl Backend for RequestCache {
         self.inner.get_stream_to(key, dest).await
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/request_cache.rs"]
-mod tests;

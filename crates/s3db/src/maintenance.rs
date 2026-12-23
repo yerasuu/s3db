@@ -81,7 +81,3 @@ impl MaintenanceScanner {
         Ok(reports)
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/maintenance.rs"]
-mod tests;

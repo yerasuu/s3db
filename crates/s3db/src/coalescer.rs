@@ -219,7 +219,3 @@ impl WriteCoalescer {
             .is_some_and(|entry| entry.write.seq == write.seq)
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/coalescer.rs"]
-mod tests;

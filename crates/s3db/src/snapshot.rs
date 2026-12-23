@@ -199,7 +199,3 @@ pub async fn list_leases(backend: &dyn Backend, cipher: &Cipher) -> Result<Vec<S
     }
     Ok(leases)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/snapshot.rs"]
-mod tests;

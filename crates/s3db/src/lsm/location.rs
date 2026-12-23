@@ -87,7 +87,3 @@ impl BackendRegistry {
         Ok(TableConfig::new(backend, cipher, location.root.clone(), wal_path))
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/lsm/location.rs"]
-mod tests;

@@ -127,7 +127,3 @@ pub async fn sweep(
 
     Ok(report)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/gc.rs"]
-mod tests;

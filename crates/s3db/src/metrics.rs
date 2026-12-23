@@ -195,30 +195,3 @@ impl MetricsRecorder for InMemoryMetrics {
             .insert(name.to_string(), value);
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/metrics.rs"]
-mod tests;
-
-#[cfg(test)]
-pub(crate) mod test_support {
-    use super::*;
-    use std::sync::Mutex;
-
-    /// In-memory recorder for asserting on what a decorator actually
-    /// reported, without a real metrics backend in the loop.
-    #[derive(Debug, Default)]
-    pub(crate) struct RecordingMetrics {
-        pub counters: Mutex<Vec<(String, u64)>>,
-        pub gauges: Mutex<Vec<(String, f64)>>,
-    }
-
-    impl MetricsRecorder for RecordingMetrics {
-        fn counter(&self, name: &str, value: u64) {
-            self.counters.lock().unwrap().push((name.to_string(), value));
-        }
-        fn gauge(&self, name: &str, value: f64) {
-            self.gauges.lock().unwrap().push((name.to_string(), value));
-        }
-    }
-}
