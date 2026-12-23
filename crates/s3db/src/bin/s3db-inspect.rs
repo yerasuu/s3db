@@ -17,7 +17,7 @@
 
 mod shared;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use s3db::{Backend, BackendConfig, Cipher, Collection, build_backend};
 use shared::printable;
 use std::sync::Arc;
@@ -56,6 +56,24 @@ const PAGE: usize = 500;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // An error names keys and paths found in the bucket, in this file's
+    // messages and in the library's alike.
+    run()
+        .await
+        .map_err(|error| anyhow!(printable_error(&format!("{error:#}"))))
+}
+
+/// [`printable`], except for the usage text some errors end in, which is this
+/// program's own and keeps its lines.
+fn printable_error(text: &str) -> String {
+    match text.strip_suffix(USAGE) {
+        Some("") => USAGE.to_string(),
+        Some(said) => format!("{}\n{USAGE}", printable(said.strip_suffix('\n').unwrap_or(said))),
+        None => printable(text),
+    }
+}
+
+async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (backend, rest) = parse_backend(&args)?;
     let Some((command, operands)) = rest.split_first() else {
@@ -84,7 +102,7 @@ async fn main() -> Result<()> {
 fn parse_backend(args: &[String]) -> Result<(Arc<dyn Backend>, &[String])> {
     match args.split_first().map(|(head, tail)| (head.as_str(), tail)) {
         Some(("--local", tail)) => {
-            let (dir, rest) = tail.split_first().context("--local needs a directory\n")?;
+            let (dir, rest) = tail.split_first().context("--local needs a directory")?;
             // Defaults to the deprecated engine for back-compat with existing
             // directories -- inspecting a `Redb`-engine bucket needs `--config`
             // with an explicit `engine = "redb"` instead.
@@ -96,7 +114,7 @@ fn parse_backend(args: &[String]) -> Result<(Arc<dyn Backend>, &[String])> {
             Ok((build_backend(&config)?, rest))
         }
         Some(("--config", tail)) => {
-            let (path, rest) = tail.split_first().context("--config needs a file\n")?;
+            let (path, rest) = tail.split_first().context("--config needs a file")?;
             let text = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
             let config: BackendConfig = serde_json::from_str(&text).with_context(|| format!("parsing {path}"))?;
             Ok((build_backend(&config)?, rest))
@@ -460,7 +478,7 @@ async fn rebind(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
         .position(|a| a == "--from")
         .and_then(|i| operands.get(i + 1))
         .map(String::as_str)
-        .context("rebind needs --from <old-key>\n")?;
+        .context("rebind needs --from <old-key>")?;
     let apply = operands.iter().any(|a| a == "--apply");
     let cipher = cipher_for(backend).await?;
 

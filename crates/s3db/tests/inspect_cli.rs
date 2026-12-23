@@ -188,6 +188,7 @@ async fn an_unknown_command_explains_itself() {
     let out = run(dir.path(), None, &["frobnicate"]);
     assert!(!out.success);
     assert!(out.stderr.contains("usage:"), "{}", out.stderr);
+    assert!(out.stderr.contains("\ncommands:\n"), "as written: {}", out.stderr);
 }
 
 /// Objects that are not one sealed blob are healthy too: an SSTable seals each
@@ -280,11 +281,12 @@ async fn stored_text_reaches_the_terminal_escaped() {
     let files = backend(dir.path());
     let cipher = s3db::bootstrap::open_cipher(&files, PASSPHRASE).await.unwrap();
     let hostile = "x\u{1b}[2J\u{9b}31m\u{202e}";
-    for key in [
+    let garbage = [
         format!("widgets/{hostile}.json"),
         format!("widgets/line\nINJECTED{hostile}.json"),
-    ] {
-        files.put_cas(&key, b"garbage".to_vec(), None).await.unwrap();
+    ];
+    for key in &garbage {
+        files.put_cas(key, b"garbage".to_vec(), None).await.unwrap();
     }
     std::fs::write(dir.path().join(format!("widgets/.s3db-tmp-{hostile}")), b"half").unwrap();
     WIDGETS
@@ -302,6 +304,12 @@ async fn stored_text_reaches_the_terminal_escaped() {
         ["get", "widgets/text.json"],
     ] {
         outputs.push((args[0], run(dir.path(), Some(PASSPHRASE), &args)));
+    }
+    // The error that ends the process names the object too.
+    for key in &garbage {
+        let out = run(dir.path(), Some(PASSPHRASE), &["get", key]);
+        assert!(!out.success, "{}", out.stdout);
+        outputs.push(("get garbage", out));
     }
     let forged = [&config[..], hostile.as_bytes()].concat();
     files.put_cas(meta, forged, etag.as_deref()).await.unwrap();
