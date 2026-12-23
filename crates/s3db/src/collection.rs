@@ -784,8 +784,7 @@ impl Collection {
     /// Deleting a name that is already gone keeps the `restore_etag` its
     /// tombstone has, so a repeated call stays restorable.
     ///
-    /// `Ok` with the tombstone still `Pending` means the delete is owed: a
-    /// durable, inspectable record that [`Self::retry_pending_purge`] settles.
+    /// `Ok` means the entry is gone.
     ///
     /// # Errors
     ///
@@ -794,6 +793,11 @@ impl Collection {
     /// when other writers keep winning the race, or when the backend refuses
     /// the delete in a way no retry fixes -- a backend without
     /// [`Backend::delete_cas`] among them.
+    ///
+    /// Also when the delete isn't confirmed. The entry may or may not still be
+    /// there, and its tombstone stays `Pending`: the delete is owed, and a
+    /// second call, [`Self::retry_pending_purge`] or [`crate::gc::sweep`]
+    /// settles it.
     ///
     /// An entry that doesn't decrypt is refused because it may only be sealed
     /// under another key. [`Self::delete_without_archive`] removes it anyway.
@@ -834,13 +838,7 @@ impl Collection {
             };
             match attempt_outcome {
                 SoftPurge::Confirmed => return Ok(()),
-                SoftPurge::Unconfirmed(e) if archive == Archive::Skip || crate::backend::is_permanent(&e) => {
-                    return Err(e.context(format!("deleting {name}")));
-                }
-                SoftPurge::Unconfirmed(e) => {
-                    tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "delete not confirmed, its tombstone stays pending");
-                    return Ok(());
-                }
+                SoftPurge::Unconfirmed(e) => return Err(e.context(format!("deleting {name}"))),
                 SoftPurge::Raced => {
                     tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
                 }

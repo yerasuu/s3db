@@ -87,7 +87,7 @@ async fn deleting_again_settles_an_unconfirmed_delete() {
     write(&backend, &cipher, 5).await;
 
     backend.next(Op::DeleteCas, ENTRY, Fault::LandThenFail);
-    USERS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+    assert!(USERS.delete(backend.as_ref(), &cipher, "a").await.is_err());
     assert_eq!(
         tombstone(&backend, &cipher).await.unwrap().purge_state,
         PurgeState::Pending

@@ -72,6 +72,9 @@ Changes since v0.6.3.
 
 ### Breaking changes
 
+- `Collection::delete` returns an error when the delete isn't confirmed,
+  instead of `Ok`. The tombstone stays `Pending` and is settled as before; the
+  entry may or may not still be there.
 - `ExpiryReport` has a new field, `unarchivable`. A soft expiry of an entry that
   can't be decrypted used to fail every sweep, which also kept
   `MaintenanceScanner` from reaching GC and the collections after it, and left

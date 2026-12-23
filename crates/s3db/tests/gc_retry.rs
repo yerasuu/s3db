@@ -102,7 +102,7 @@ async fn create(backend: &Flaky, cipher: &Cipher, value: u32) {
 
 async fn delete_with(backend: &Flaky, cipher: &Cipher, fault: Fault) {
     *backend.next_delete.lock().unwrap() = Some(fault);
-    USERS.delete(backend, cipher, "a").await.unwrap();
+    assert!(USERS.delete(backend, cipher, "a").await.is_err());
 }
 
 /// Sweeps with every tombstone past its retry age; how many it purged.
