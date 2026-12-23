@@ -205,7 +205,10 @@ pub async fn restore_collection(
     };
 
     let progress_key = restore_progress_key(collection);
-    let (existing, existing_etag) = get_json::<RestoreProgress>(dest_backend, &progress_key, dest_cipher).await?;
+    // Uncached: resuming from a cursor another process has since advanced, or
+    // deleted, would write its page again over what was stored meanwhile.
+    let (existing, existing_etag) =
+        get_json_uncached::<RestoreProgress>(dest_backend, &progress_key, dest_cipher).await?;
     let mut progress_etag;
     let mut progress = if existing_etag.is_some() {
         if existing.backup_id != backup_id {

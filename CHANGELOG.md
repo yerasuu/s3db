@@ -15,6 +15,10 @@
 
 ### Fixes
 
+- With a cache in front of the bucket, `backup_collection` no longer copies what
+  another process has replaced, or misses what it has created, and
+  `restore_collection` no longer resumes from an outdated cursor, which wrote a
+  page of entries again over newer ones before failing.
 - With `CacheConfig::max_bytes` set, reading an object larger than it no longer
   empties the cache: that object is left uncached and the others stay.
 - `atomic::put_with_index` refuses a row or a pointer over `MAX_OBJECT_BYTES`

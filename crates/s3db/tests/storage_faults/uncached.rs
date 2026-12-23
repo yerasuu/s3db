@@ -2,7 +2,7 @@
 //! `build_resilient_backend` composes with a request cache on top.
 
 use crate::faulty::{Fault, Faulty, Op};
-use s3db::backup::{backup_blobs, restore_blobs};
+use s3db::backup::{backup_blobs, backup_collection, restore_blobs, restore_collection};
 use s3db::gc::sweep;
 use s3db::migrate::migrate_entries;
 use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry};
@@ -440,4 +440,113 @@ async fn a_migration_rewrites_an_entry_another_process_created() {
     .await;
     assert!(report.unwrap().is_clean());
     assert_eq!(stored(&s).await, Some(11));
+}
+
+/// A backup of `SESSIONS` taken by the process with the caches, restored into a
+/// bucket of its own.
+async fn backed_up_by_ours(s: &Setup, dir: &Path) -> Setup {
+    let c = &s.cipher;
+    backup_collection(s.ours.as_ref(), c, s.theirs.as_ref(), c, &SESSIONS, "b1", true)
+        .await
+        .unwrap();
+    let dest = setup(dir);
+    restore_collection(s.theirs.as_ref(), c, dest.theirs.as_ref(), c, &SESSIONS, "b1")
+        .await
+        .unwrap();
+    dest
+}
+
+#[tokio::test]
+async fn a_backup_holds_what_another_process_wrote_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    overwrite(&s, 1).await;
+    SESSIONS.get::<u32>(s.ours.as_ref(), &s.cipher, "a").await.unwrap();
+    overwrite(&s, 2).await;
+
+    let restored = tempfile::tempdir().unwrap();
+    let dest = backed_up_by_ours(&s, restored.path()).await;
+    assert_eq!(stored(&dest).await, Some(2));
+}
+
+#[tokio::test]
+async fn a_backup_holds_an_entry_another_process_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    created_unseen(&s).await;
+
+    let restored = tempfile::tempdir().unwrap();
+    let dest = backed_up_by_ours(&s, restored.path()).await;
+    assert_eq!(stored(&dest).await, Some(1));
+}
+
+/// A stale tombstone would lead a restore to an older value than the one the
+/// last delete removed.
+#[tokio::test]
+async fn a_backup_holds_the_last_delete_another_process_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    let theirs = s.theirs.as_ref();
+    overwrite(&s, 1).await;
+    SESSIONS.delete(theirs, &s.cipher, "a").await.unwrap();
+    SESSIONS.list_tombstones(s.ours.as_ref(), &s.cipher).await.unwrap();
+    overwrite(&s, 2).await;
+    SESSIONS.delete(theirs, &s.cipher, "a").await.unwrap();
+
+    let restored = tempfile::tempdir().unwrap();
+    let dest = backed_up_by_ours(&s, restored.path()).await;
+    SESSIONS
+        .restore::<u32>(dest.theirs.as_ref(), &s.cipher, "a")
+        .await
+        .unwrap();
+    assert_eq!(stored(&dest).await, Some(2));
+}
+
+#[tokio::test]
+async fn a_backup_holds_the_creation_time_another_process_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    let theirs = s.theirs.as_ref();
+    let unseen = SESSIONS.created_at(s.ours.as_ref(), &s.cipher, "a").await.unwrap();
+    assert_eq!(unseen, None);
+    let cas = SESSIONS.put_versioned(theirs, &s.cipher, "a", &1u32, None).await;
+    assert_eq!(cas.unwrap(), Cas::Ok);
+    let created = SESSIONS.created_at(theirs, &s.cipher, "a").await.unwrap();
+    assert!(created.is_some());
+
+    let restored = tempfile::tempdir().unwrap();
+    let dest = backed_up_by_ours(&s, restored.path()).await;
+    let kept = SESSIONS.created_at(dest.theirs.as_ref(), &s.cipher, "a").await;
+    assert_eq!(kept.unwrap(), created);
+}
+
+/// Resumed from the cursor it had cached, the restore would write again over
+/// what has been stored since, and only then fail at its checkpoint.
+#[tokio::test]
+async fn a_restore_resumes_from_where_another_process_left_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    let (theirs, c) = (s.theirs.clone(), &s.cipher);
+    overwrite(&s, 1).await;
+    SESSIONS.put(theirs.as_ref(), c, "b", &1u32, None).await.unwrap();
+    SESSIONS.delete(theirs.as_ref(), c, "b").await.unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let backup = setup(elsewhere.path()).theirs;
+    backup_collection(theirs.as_ref(), c, backup.as_ref(), c, &SESSIONS, "b1", true)
+        .await
+        .unwrap();
+    let restored = tempfile::tempdir().unwrap();
+    let dest = setup(restored.path());
+    let restore =
+        async |backend: &dyn Backend| restore_collection(backup.as_ref(), c, backend, c, &SESSIONS, "b1").await;
+
+    dest.theirs.next(Op::Put, "sessions/a.json", Fault::Fail);
+    assert!(restore(dest.theirs.as_ref()).await.is_err());
+    dest.ours.get("sessions/.restore.json").await.unwrap();
+    dest.theirs.next(Op::Put, "sessions/.deleted/b.json", Fault::Fail);
+    assert!(restore(dest.theirs.as_ref()).await.is_err());
+    overwrite(&dest, 2).await;
+
+    restore(dest.ours.as_ref()).await.unwrap();
+    assert_eq!(stored(&dest).await, Some(2));
 }

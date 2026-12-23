@@ -5,8 +5,8 @@ use super::{
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::collection::Collection;
-use crate::payload::{list_all_keys, put_json};
+use crate::collection::{Collection, CreatedAt, Tombstone};
+use crate::payload::{get_json_uncached, list_all_keys, put_json};
 use crate::ttl;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -14,13 +14,16 @@ use std::collections::HashSet;
 
 /// Copies the object at `key` to `dest_key`, sealed for its new place. `false`
 /// if it is gone: something listed may be deleted before it is read.
+///
+/// The source is read uncached, here and for the records copied one by one: a
+/// backup must not keep what another process had replaced before it began.
 async fn copy_object(
     (src_backend, src_cipher): (&dyn Backend, &Cipher),
     key: &str,
     (dest_backend, dest_cipher): (&dyn Backend, &Cipher),
     dest_key: &str,
 ) -> Result<bool> {
-    let (sealed, etag) = src_backend.get(key).await?;
+    let (sealed, etag) = src_backend.get_uncached(key).await?;
     if etag.is_none() {
         return Ok(false);
     }
@@ -92,7 +95,18 @@ pub async fn backup_collection(
 
     let mut tombstone_count = 0;
     if include_tombstones {
-        for (name, tombstone) in collection.list_tombstones(src_backend, src_cipher).await? {
+        // Not `Collection::list_tombstones`, which may answer from a cache.
+        let deleted = format!("{}/.deleted/", collection.prefix);
+        for key in list_all_keys(src_backend, &deleted).await? {
+            let Some(name) = key.strip_prefix(&deleted).and_then(|rest| rest.strip_suffix(".json")) else {
+                continue;
+            };
+            let (tombstone, etag) = get_json_uncached::<Tombstone>(src_backend, &key, src_cipher)
+                .await
+                .with_context(|| format!("reading the tombstone of {name}"))?;
+            if etag.is_none() {
+                continue;
+            }
             let dest_key = format!("{prefix}/.deleted/{name}.json");
             write_record(dest, &dest_key, &tombstone).await?;
             written.insert(dest_key);
@@ -117,7 +131,9 @@ pub async fn backup_collection(
     let view = Collection::new_owned(prefix.clone());
     let mut creation_times = 0;
     for name in recorded_names(src_backend, &collection.created_prefix()).await? {
-        if let Some(creation) = collection.creation(src_backend, src_cipher, &name).await? {
+        let src_key = collection.created_at_key(&name)?;
+        let (creation, etag) = get_json_uncached::<CreatedAt>(src_backend, &src_key, src_cipher).await?;
+        if etag.is_some() {
             let dest_key = view.created_at_key(&name)?;
             write_record(dest, &dest_key, &creation).await?;
             written.insert(dest_key);
