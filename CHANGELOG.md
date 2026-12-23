@@ -29,6 +29,13 @@ Changes since v0.6.3.
 - Transaction records left by v0.6.3: a stale `Preparing` one is rolled back
   by value, and only if one of its keys is missing; a stale `Aborting` one is
   left in place.
+- `run_update` records can carry a new `packed` field, for values JSON can't
+  hold. v0.6.3 reads such a record but ignores the field: if its
+  `recover_stale_updates` finishes the transaction, it writes the JSON form, the
+  same damaged value it always wrote for those types. `txn::run` records don't
+  carry it, though v0.6.3 leaves in place such a value of a batch it rolls back,
+  and its sweep fails if the value holds raw bytes. Old records are read as
+  before.
 - `CacheBacking::Disk`/`Redb` now work in a private subdirectory of `dir`. The
   files older versions wrote as `dir/<key>` are not removed: delete them by
   hand once.
@@ -40,6 +47,9 @@ Changes since v0.6.3.
 
 ### Breaking changes
 
+- `TxnOp` and `UpdateOp` have a private field: build them with
+  `TxnOp::create`, `UpdateOp::create` or `UpdateOp::update`, which also take a
+  `serde_json::Value`.
 - `InProgress` and `SchemaState` have new public fields, so code that builds
   them field by field no longer compiles.
 - Empty index values are refused: claiming, resolving or releasing `""` fails,
@@ -145,6 +155,9 @@ Changes since v0.6.3.
 
 ### Transactions, collections and maintenance
 
+- Transactions store values exactly as `Collection::put` does. `IpAddr`,
+  `Uuid`, raw bytes, maps with number keys and NaN were written in their JSON
+  form, which the typed read of the key then refused.
 - A transaction that failed and was rolled back no longer comes back through
   the spool: `SpooledBackend::recover_pending` doesn't replay transaction
   records, locks or the keys a `txn::run` batch creates. Other writes,

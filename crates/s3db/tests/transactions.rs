@@ -607,3 +607,30 @@ async fn sweeping_a_record_keeps_a_lock_it_never_took() {
     assert_eq!(value(&backend, "data/a").await, Some(2));
     assert!(keys(&backend, UPDATES).await.is_empty());
 }
+
+/// The sweep writes the key from the record alone, and running again has to
+/// recognize the value it wrote.
+#[tokio::test]
+async fn a_swept_update_keeps_a_type_json_cannot_hold() {
+    use std::net::IpAddr;
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    let addresses = [IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2])];
+    let ops = vec![
+        UpdateOp::create("data/a".into(), &Some(addresses[0])).unwrap(),
+        UpdateOp::create("data/b".into(), &Some(addresses[1])).unwrap(),
+    ];
+    // `a` is written, `b` isn't.
+    backend.inject(Call::Put, "data/b", Fault::Fail);
+    assert!(run_update(&*backend, &cipher(), ops).await.is_err());
+    let written = etag(&backend, "data/a").await;
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let recovered = recover_stale_updates(&*backend, &cipher(), Duration::from_millis(1)).await;
+    assert_eq!(recovered.unwrap(), 1);
+    for (key, address) in [("data/a", addresses[0]), ("data/b", addresses[1])] {
+        let (stored, _) = get_json::<Option<IpAddr>>(&*backend, key, &cipher()).await.unwrap();
+        assert_eq!(stored, Some(address));
+    }
+    assert_eq!(etag(&backend, "data/a").await, written, "written once is enough");
+}

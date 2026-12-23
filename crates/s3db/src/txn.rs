@@ -36,6 +36,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::payload::{delete_object, get_json, list_all_keys, put_json};
 use crate::spool::without_replay;
+use crate::typed_value::{self, Packed};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -49,18 +50,24 @@ const TXN_PREFIX: &str = ".conf/txn";
 /// `serde_json::Value` (not generic `T`) so a batch can freely mix ops for
 /// different concrete types -- `TxnRecord` itself has to serialize the whole
 /// `Vec<TxnOp>` as one JSON document, which a generic `T` couldn't do.
+///
+/// [`TxnOp::create`] also keeps what JSON can't express of the original, so the
+/// key ends up holding exactly what [`crate::Collection::put`] would have
+/// written. Changing `value` afterwards gives that up: the new JSON is written.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TxnOp {
     pub key: String,
     pub value: serde_json::Value,
+    /// What JSON can't carry of the original value, see [`crate::typed_value`].
+    /// Private, so that ops are built with a constructor, which fills it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    packed: Option<Packed>,
 }
 
 impl TxnOp {
     pub fn create<T: Serialize>(key: String, value: &T) -> Result<Self> {
-        Ok(TxnOp {
-            key,
-            value: serde_json::to_value(value)?,
-        })
+        let (value, packed) = typed_value::split(value)?;
+        Ok(TxnOp { key, value, packed })
     }
 }
 
@@ -151,7 +158,7 @@ impl TxnRecord {
 /// nonce, so two writes of one value never share their bytes. This only has to
 /// tell those writes apart, not resist someone who can already write to the
 /// bucket, so it isn't worth a cryptographic hash dependency.
-fn sealed_hash(sealed: &[u8]) -> String {
+pub(crate) fn sealed_hash(sealed: &[u8]) -> String {
     const OFFSET_BASIS: u128 = 0x6c62272e07bb014262b821756295c58d;
     const PRIME: u128 = 0x0000000001000000000000000000013b;
     let hash = sealed.iter().fold(OFFSET_BASIS, |hash, byte| {
@@ -164,7 +171,7 @@ fn seal_op(cipher: &Cipher, op: &TxnOp) -> Result<Vec<u8>> {
     // MessagePack, not JSON -- matches `payload::put_json`'s wire format,
     // since a `Collection`/entity elsewhere in the app reads this exact key
     // back through `get_json`/`Collection::get`.
-    let plain = rmp_serde::to_vec_named(&op.value)?;
+    let plain = typed_value::plaintext(&op.value, op.packed.as_ref())?;
     cipher.seal(&op.key, &plain, CompressionStrategy::None)
 }
 
@@ -339,6 +346,12 @@ pub async fn run_with_publisher(
     // Sealed before the record is written, which has to name these exact bytes.
     let sealed = ops.iter().map(|op| seal_op(cipher, op)).collect::<Result<Vec<_>>>()?;
 
+    // The record is only ever rolled back, by hash, so it doesn't need them and
+    // its size limit is better spent on more ops.
+    for op in &mut ops {
+        op.packed = None;
+    }
+
     let txn_id = random_txn_id()?;
     let record_key = txn_key(&txn_id);
     let record = TxnRecord {
@@ -444,8 +457,8 @@ async fn rollback_by_value(backend: &dyn Backend, cipher: &Cipher, record: &TxnR
             incomplete = true;
             continue;
         };
-        let value: serde_json::Value = rmp_serde::from_slice(&cipher.open(&op.key, &sealed)?)?;
-        if value == op.value {
+        // Not necessarily readable as JSON, now that a key can hold any type.
+        if typed_value::is_stored(&cipher.open(&op.key, &sealed)?, &op.value, None) {
             matching.push((&op.key, etag));
         }
     }

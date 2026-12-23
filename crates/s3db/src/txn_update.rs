@@ -71,6 +71,7 @@ use crate::index::Segment;
 use crate::naming::validate_segment;
 use crate::payload::{delete_confirmed, delete_object, get_json, list_all_keys};
 use crate::txn::put_state;
+use crate::typed_value::{self, Packed};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -92,31 +93,41 @@ pub struct UpdateOp {
     /// Already a `serde_json::Value` so one batch can mix ops for different
     /// concrete types — the record has to serialize the whole `Vec` as one
     /// document, which a generic `T` couldn't do. Same reasoning, and the same
-    /// MessagePack-on-the-wire result, as [`crate::txn::TxnOp`].
+    /// MessagePack-on-the-wire result, as [`crate::txn::TxnOp`]; what is said
+    /// there about changing it applies here too.
     pub value: serde_json::Value,
     /// `None` means "must not exist yet" — identical to
     /// [`crate::Backend::put_cas`], so a create-only op is expressible here
     /// too and a batch can mix creates with updates.
     pub expected_etag: Option<String>,
+    /// What JSON can't carry of the original value, see [`crate::typed_value`]. In
+    /// the record too, which is all recovery has to write the key from.
+    /// Private, so that ops are built with a constructor, which fills it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    packed: Option<Packed>,
 }
 
 impl UpdateOp {
     /// An op that creates `key`, failing the transaction if it already exists.
     pub fn create<T: Serialize>(key: String, value: &T) -> Result<Self> {
+        let (value, packed) = typed_value::split(value)?;
         Ok(UpdateOp {
             key,
-            value: serde_json::to_value(value)?,
+            value,
             expected_etag: None,
+            packed,
         })
     }
 
     /// An op that replaces `key`'s current value, failing the transaction if
     /// the key has moved on from `expected_etag`.
     pub fn update<T: Serialize>(key: String, value: &T, expected_etag: &str) -> Result<Self> {
+        let (value, packed) = typed_value::split(value)?;
         Ok(UpdateOp {
             key,
-            value: serde_json::to_value(value)?,
+            value,
             expected_etag: Some(expected_etag.to_string()),
+            packed,
         })
     }
 }
@@ -336,9 +347,7 @@ async fn apply_if_locked(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, o
         let already_ours = current_etag.is_some()
             && cipher
                 .open(&op.key, &current_sealed)
-                .ok()
-                .and_then(|plain| rmp_serde::from_slice::<serde_json::Value>(&plain).ok())
-                .is_some_and(|value| value == op.value);
+                .is_ok_and(|plain| typed_value::is_stored(&plain, &op.value, op.packed.as_ref()));
         if already_ours {
             return Ok(false);
         }
@@ -414,7 +423,7 @@ fn warn_unfinished(txn_id: &str, error: &anyhow::Error) {
 /// [`apply_if_locked`]'s "did our own earlier attempt already write this?" check
 /// compares decrypted plaintext, never these bytes directly.
 fn seal_op(cipher: &Cipher, op: &UpdateOp) -> Result<Vec<u8>> {
-    let plain = rmp_serde::to_vec_named(&op.value)?;
+    let plain = typed_value::plaintext(&op.value, op.packed.as_ref())?;
     cipher.seal(&op.key, &plain, CompressionStrategy::None)
 }
 

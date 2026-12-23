@@ -57,6 +57,7 @@ pub mod spool;
 pub mod ttl;
 pub mod txn;
 pub mod txn_update;
+mod typed_value;
 pub mod wal;
 
 mod local;
