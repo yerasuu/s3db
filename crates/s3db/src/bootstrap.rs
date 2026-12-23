@@ -28,6 +28,33 @@
 //! it. See [`crate::encryption_conf`] for both mechanisms and for what they
 //! still don't cover.
 //!
+//! ## Encrypting a bucket written in plaintext
+//!
+//! A bucket used with [`EncryptionMode::Disabled`] can't be encrypted where it
+//! is: the default [`BootstrapPolicy`] refuses it, and
+//! [`BootstrapPolicy::AllowNonEmptyBucket`] doesn't convert anything. After it,
+//! the encrypting cipher reads none of the plaintext objects, and
+//! [`EncryptionMode::Disabled`] is refused from then on. Copy into a new bucket
+//! instead:
+//!
+//! 1. Stop every writer. Flush LSM tables and let spools drain.
+//! 2. Initialize an empty bucket with [`get_or_create_cipher`].
+//! 3. For each collection, run [`crate::backup::backup_collection`] with the old
+//!    bucket and [`Cipher::disabled`] as source and the new bucket and its
+//!    cipher as destination, then [`crate::backup::restore_collection`] with the
+//!    new bucket and cipher as both backup and destination. For each
+//!    [`crate::Blob`], the same with [`crate::backup::backup_blobs`] and
+//!    [`crate::backup::restore_blobs`].
+//! 4. Bring over what a backup leaves behind (see [`crate::backup`]): claim the
+//!    indexes again from the entries, read each [`crate::Singleton`] and write
+//!    it to the new bucket, record each migrated collection's schema version
+//!    with [`crate::migrate::baseline`], and copy the rows of LSM tables through
+//!    their API.
+//! 5. Check the new bucket before pointing the application at it. The old one
+//!    stays in plaintext until you delete it.
+//!
+//! ## Another bucket in place of this one
+//!
 //! In particular, neither notices another bucket under the same passphrase
 //! served whole in place of this one. Use one passphrase per bucket, and pin
 //! the bucket: see [`bucket_fingerprint`] and [`open_pinned_cipher`].

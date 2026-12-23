@@ -20,6 +20,13 @@
 //! files are left untouched; this tool only ever adds `s3db.redb`, never
 //! deletes anything, so a failed or aborted run leaves the bucket exactly
 //! as it found it.
+//!
+//! **Stop every writer first**, and keep them stopped until they have been
+//! switched to `engine = "redb"`. A write made while this runs can be missing
+//! from `s3db.redb` although the run reports success: the verification compares
+//! with what was read, not with the directory as it is by then. It takes no
+//! lock against writers, and holds two copies of the bucket in memory. Going
+//! back to `files` afterwards loses whatever was written through `redb`.
 
 mod shared;
 
