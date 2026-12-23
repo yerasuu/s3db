@@ -190,6 +190,9 @@ Changes since v0.6.3.
   could make an LSM manifest read as an empty table, and the next flush dropped
   its SSTables for good. `Table::put` on a table with a schema refuses such a
   row too.
+- Reading an LSM table with a schema is an error where a stored column is of
+  another kind than declared, as when the table is opened with a different
+  schema. It returned values of the stored kind, and compaction always failed.
 
 ### Security
 

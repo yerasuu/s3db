@@ -81,6 +81,19 @@ impl ColumnData {
         }
     }
 
+    fn kind(&self) -> ValueKind {
+        match self {
+            ColumnData::Int64(_) => ValueKind::Int64,
+            ColumnData::Float64(_) => ValueKind::Float64,
+            ColumnData::Text(_) => ValueKind::Text,
+            ColumnData::Bytes(_) => ValueKind::Bytes,
+            ColumnData::Timestamp(_) => ValueKind::Timestamp,
+            ColumnData::Bool(_) => ValueKind::Bool,
+            ColumnData::Array(_) => ValueKind::Array,
+            ColumnData::Json(_) => ValueKind::Json,
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             ColumnData::Int64(v) => v.len(),
@@ -359,8 +372,16 @@ fn bail_unless_consistent(block: &TypedBlock, schema: &Schema, row_count: usize)
             schema.columns.len()
         );
     }
-    // `ColumnData::get` indexes by row, so a short column would panic.
     for (column, def) in block.columns.iter().zip(&schema.columns) {
+        if column.kind() != def.kind {
+            bail!(
+                "typed block holds {:?} values in column {:?} but the schema declares {:?}",
+                column.kind(),
+                def.name,
+                def.kind
+            );
+        }
+        // `ColumnData::get` indexes by row, so a short column would panic.
         if column.len() != row_count {
             bail!(
                 "typed block has {row_count} keys but {} value(s) in column {:?}",

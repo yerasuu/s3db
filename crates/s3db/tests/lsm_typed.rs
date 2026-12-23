@@ -160,3 +160,30 @@ async fn nested_rows() {
         assert_eq!(table.scan(None, None).await.unwrap().len(), accepted, "{kind:?}");
     }
 }
+
+/// What a buggy writer, or a table opened with another schema, leaves behind.
+/// Handing it over would give the caller a kind its schema rules out, and only a
+/// later compaction would notice.
+#[tokio::test]
+async fn a_column_of_another_kind_than_the_schema_is_refused() {
+    let of = |kind| Schema::new(vec![ColumnDef { name: "n".into(), kind }]);
+    let dir = tempfile::tempdir().unwrap();
+    let table = Table::open(config(dir.path()).with_schema(numbers())).await.unwrap();
+    table.put_typed(b"a".to_vec(), vec![Value::Int64(5)]).await.unwrap();
+    table.flush().await.unwrap().unwrap();
+    drop(table);
+
+    // A timestamp is stored as the same integer, so only the kind differs.
+    for kind in [ValueKind::Text, ValueKind::Timestamp] {
+        let table = Table::open(config(dir.path()).with_schema(of(kind))).await.unwrap();
+        let error = table.get_typed(b"a").await.expect_err("not of the declared kind");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("Int64") && error.contains(&format!("{kind:?}")),
+            "{error}"
+        );
+        assert!(table.scan_typed(None, None).await.is_err(), "{kind:?}");
+    }
+    let table = Table::open(config(dir.path()).with_schema(numbers())).await.unwrap();
+    assert_eq!(table.get_typed(b"a").await.unwrap(), Some(vec![Value::Int64(5)]));
+}
