@@ -129,6 +129,19 @@ async fn a_committed_update_with_a_refused_key_is_finished_without_it() {
     assert_eq!(keys(&*backend).await, ["data/z"]);
 }
 
+/// `data//b` reads as `data/b`, whose value isn't this transaction's to replace.
+#[tokio::test]
+async fn finishing_an_update_does_not_write_through_an_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    put_json(&*backend, "data/b", &7i64, None, &cipher()).await.unwrap();
+    leave_update(&*backend, "Committed", &["data//b", "data/z"]).await;
+
+    assert_eq!(sweep_updates(&*backend).await, 1);
+    assert_eq!(keys(&*backend).await, ["data/b", "data/z"]);
+    assert_eq!(number(&*backend, "data/b").await, 7);
+}
+
 /// Stored by a release that accepted the name: replacing it still works.
 #[tokio::test]
 async fn an_update_of_a_key_stored_under_a_reserved_name_is_applied() {

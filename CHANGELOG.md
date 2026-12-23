@@ -114,6 +114,9 @@
 - `files` engine: a `run_update` that creates a key the engine reserves
   (`x.s3dbrev`) or takes for another (`a//b`) writes nothing and returns an error.
   It used to commit, write some of the other keys and only then fail.
+- `files` engine: `recover_stale_updates`, finishing a committed `run_update` that
+  created `a//b`, no longer overwrites `a/b` when that key exists. Its value was
+  lost: what replaced it couldn't be decrypted under that name.
 
 ## v0.7.0 - 2026-12-23
 

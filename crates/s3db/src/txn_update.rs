@@ -306,12 +306,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
 
     // Phase 3: the etags the caller expected must still hold.
     for op in &record.ops {
-        let read = backend.get_uncached(&op.key);
-        let read = match op.expected_etag {
-            Some(_) => read.await,
-            None => before_creating(read).await,
-        };
-        let (_body, current) = match read {
+        let (_body, current) = match read_target(backend, op).await {
             Ok(read) => read,
             // Past the commit point it would be too late to find out.
             Err(error) if is_refused(&error) => {
@@ -357,6 +352,16 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     })
 }
 
+/// Reads the key `op` writes, with a refused error if `op` creates it and the
+/// store wouldn't take it.
+async fn read_target(backend: &dyn Backend, op: &UpdateOp) -> Result<(Vec<u8>, Option<String>)> {
+    let read = backend.get_uncached(&op.key);
+    match op.expected_etag {
+        Some(_) => read.await,
+        None => before_creating(read).await,
+    }
+}
+
 /// Writes every op of a record this call has just committed, returning the
 /// keys whose expected etag had moved and were overwritten anyway.
 async fn apply(backend: &dyn Backend, cipher: &Cipher, record: &UpdateRecord) -> Result<Vec<String>> {
@@ -384,7 +389,10 @@ async fn apply_if_locked(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, o
         // only write this key once the lock is released, so if the lock is
         // still ours that write comes later than this etag and makes the
         // conditional write below fail instead of being lost.
-        let (current_sealed, current_etag) = backend.get_uncached(&op.key).await?;
+        //
+        // The etag below turns a create into a replacement, which the `files`
+        // engine lets through under an alias: that would hit another key.
+        let (current_sealed, current_etag) = read_target(backend, op).await?;
         let (lock, lock_etag) = get_json_uncached::<LockRecord>(backend, &lock_key(&op.key)?, cipher).await?;
         if lock_etag.is_none() || lock.txn_id != txn_id {
             // Released, so every write of this transaction has landed, and
