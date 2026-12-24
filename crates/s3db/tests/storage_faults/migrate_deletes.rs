@@ -762,3 +762,181 @@ async fn reencrypt_leaves_an_entry_whose_delete_missed_the_migrations() {
         assert!(report.is_complete(), "{report:?}");
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    Migrate,
+    MigrateAgain,
+    /// Under a new key.
+    Reencrypt,
+    /// Killed once `a` is rewritten, and run again.
+    ReencryptTwice,
+    /// Somebody writes the value `a` has.
+    WriteEqual,
+}
+
+/// Runs `steps` while a delete of `a` is between its last look at the entry and
+/// its tombstone, which is all it does.
+async fn delete_during(dir: &Path, steps: &'static [Step]) -> (Bucket, KeyRing) {
+    let (mut bucket, mut ring) = with_keyring(dir).await;
+    let mut other = bucket.other_process();
+    let (finished, ring_after) = tokio::sync::oneshot::channel();
+    let meanwhile = async move {
+        for (at, step) in steps.iter().enumerate() {
+            match step {
+                Step::Migrate => assert!(other.migrate().await.unwrap().is_clean()),
+                Step::MigrateAgain => assert!(other.migrate_again().await.unwrap().is_clean()),
+                Step::Reencrypt | Step::ReencryptTwice => {
+                    rotate(other.b(), &mut ring, &format!("p{}", at + 2)).await.unwrap();
+                    if *step == Step::ReencryptTwice {
+                        other.backend.next(Op::Put, "people/b.json", Fault::Fail);
+                        assert!(reencrypt(other.b(), &ring, u64::MAX).await.is_err());
+                    }
+                    let report = reencrypt(other.b(), &ring, u64::MAX).await.unwrap();
+                    assert!(report.is_complete(), "{report:?}");
+                    other.cipher = Arc::new(ring.cipher().unwrap());
+                }
+                Step::WriteEqual => {
+                    let read = other.collection.get(other.b(), &other.cipher, "a").await;
+                    let value: serde_json::Value = read.unwrap().0.unwrap();
+                    other.write("a", &value).await;
+                }
+            }
+        }
+        assert!(finished.send(ring).is_ok());
+    };
+    bucket.delete_unaware_of(meanwhile).await;
+    let ring = ring_after.await.unwrap();
+    bucket.cipher = Arc::new(ring.cipher().unwrap());
+    (bucket, ring)
+}
+
+/// Each of them looks for the delete too early, and the last one leaves nothing
+/// in the entry that tells what the one before it had replaced.
+#[tokio::test]
+async fn a_delete_that_missed_a_reencrypt_and_another_rewrite_is_still_finished() {
+    use Step::*;
+    let runs: [&[Step]; 5] = [
+        &[Migrate, Reencrypt],
+        &[Reencrypt, Migrate],
+        &[Reencrypt, Reencrypt],
+        &[Migrate, Reencrypt, MigrateAgain, Reencrypt],
+        &[Migrate, ReencryptTwice],
+    ];
+    for steps in runs {
+        let dir = tempfile::tempdir().unwrap();
+        let (bucket, _) = delete_during(dir.path(), steps).await;
+        assert!(bucket.display("a").await.is_some(), "{steps:?}");
+        bucket.sweep().await;
+        assert_eq!(bucket.display("a").await, None, "{steps:?}");
+        assert!(bucket.display("b").await.is_some(), "{steps:?}");
+        PLAIN.restore::<Old>(bucket.b(), &bucket.cipher, "a").await.unwrap();
+        let (restored, _) = PLAIN.get::<Old>(bucket.b(), &bucket.cipher, "a").await.unwrap();
+        assert_eq!(restored.unwrap().full_name, "A", "{steps:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_equal_value_written_before_a_reencrypt_stays() {
+    use Step::*;
+    let runs: [&[Step]; 2] = [&[Migrate, WriteEqual, Reencrypt], &[Reencrypt, WriteEqual, Reencrypt]];
+    for steps in runs {
+        let dir = tempfile::tempdir().unwrap();
+        let (bucket, _) = delete_during(dir.path(), steps).await;
+        bucket.sweep().await;
+        assert!(bucket.display("a").await.is_some(), "{steps:?}");
+    }
+}
+
+/// It finds the tombstone this time, and what leads from it to the entry too.
+#[tokio::test]
+async fn the_next_reencrypt_leaves_that_entry_for_the_sweep() {
+    use Step::*;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut bucket, mut ring) = delete_during(dir.path(), &[Migrate, Reencrypt]).await;
+    rotate(bucket.b(), &mut ring, "p9").await.unwrap();
+    bucket.cipher = Arc::new(ring.cipher().unwrap());
+    let report = reencrypt(bucket.b(), &ring, u64::MAX).await.unwrap();
+    let skipped = [("people/a.json".to_string(), SkipReason::PendingDelete)];
+    assert_eq!(report.skipped, skipped);
+    bucket.sweep().await;
+    assert_eq!(bucket.display("a").await, None);
+}
+
+const REENCRYPTED: &str = ".conf/reencrypted/";
+
+async fn reencrypt_records(bucket: &Bucket) -> Vec<String> {
+    let listed = bucket.backend.list_prefix(REENCRYPTED).await.unwrap();
+    listed.into_iter().map(|(key, _)| key).collect()
+}
+
+/// Two days older, as is the tombstone if there is one.
+async fn age_reencrypt_records(bucket: &Bucket) {
+    const TWO_DAYS_MS: u64 = 2 * 24 * 3600 * 1000;
+    let (b, cipher) = (bucket.b(), &bucket.cipher);
+    for key in reencrypt_records(bucket).await {
+        let (record, _) = get_json::<serde_json::Value>(b, &key, cipher).await.unwrap();
+        let name = key.strip_prefix(REENCRYPTED).unwrap().strip_suffix(".json").unwrap();
+        let aged = format!("{REENCRYPTED}{:020}.json", name.parse::<u64>().unwrap() - TWO_DAYS_MS);
+        assert_eq!(put_json(b, &aged, &record, None, cipher).await.unwrap(), Cas::Ok);
+        let _ = b.delete(&key).await.unwrap();
+    }
+    let key = "people/.deleted/a.json";
+    let (mut tombstone, etag) = get_json::<serde_json::Value>(b, key, cipher).await.unwrap();
+    if etag.is_some() {
+        let deleted_at_ms = tombstone["deleted_at_ms"].as_u64().unwrap() - TWO_DAYS_MS;
+        tombstone["deleted_at_ms"] = deleted_at_ms.into();
+        let stored = put_json(b, key, &tombstone, etag.as_deref(), cipher).await;
+        assert_eq!(stored.unwrap(), Cas::Ok);
+    }
+}
+
+#[tokio::test]
+async fn records_of_a_reencrypt_go_with_the_next_one_once_no_delete_can_need_them() {
+    use Step::*;
+    let dir = tempfile::tempdir().unwrap();
+    let (bucket, ring) = delete_during(dir.path(), &[Migrate, Reencrypt]).await;
+    assert_eq!(reencrypt_records(&bucket).await.len(), 1);
+    // A delete may still be on its way to storing its tombstone.
+    let _ = reencrypt(bucket.b(), &ring, u64::MAX).await.unwrap();
+    assert_eq!(reencrypt_records(&bucket).await.len(), 1);
+
+    // Nor does it go while one is owed from then.
+    age_reencrypt_records(&bucket).await;
+    let _ = reencrypt(bucket.b(), &ring, u64::MAX).await.unwrap();
+    assert_eq!(reencrypt_records(&bucket).await.len(), 1);
+    bucket.sweep().await;
+    assert_eq!(bucket.display("a").await, None);
+
+    let _ = reencrypt(bucket.b(), &ring, u64::MAX).await.unwrap();
+    assert_eq!(reencrypt_records(&bucket).await, Vec::<String>::new());
+}
+
+/// Its own records, and what no delete is ever for, aren't worth one.
+#[tokio::test]
+async fn a_reencrypt_records_only_what_may_be_an_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut bucket, mut ring) = with_keyring(dir.path()).await;
+    for index in 0..58 {
+        let full_name = index.to_string();
+        bucket.write(&format!("c{index:03}"), &Old { full_name }).await;
+    }
+    bucket.write("a", &Old::default()).await;
+    PLAIN.delete(bucket.b(), &bucket.cipher, "b").await.unwrap();
+    rotate(bucket.b(), &mut ring, "p2").await.unwrap();
+    assert!(reencrypt(bucket.b(), &ring, u64::MAX).await.unwrap().is_complete());
+    bucket.cipher = Arc::new(ring.cipher().unwrap());
+    let mut recorded = Vec::new();
+    for key in reencrypt_records(&bucket).await {
+        let (record, _) = get_json::<serde_json::Value>(bucket.b(), &key, &bucket.cipher)
+            .await
+            .unwrap();
+        let rewrites = record["rewrites"].as_array().unwrap();
+        recorded.push(rewrites.len());
+        for rewrite in rewrites {
+            let name = rewrite["name"].as_str().unwrap();
+            assert!(name.starts_with("people/") && !name.contains("/."), "{name}");
+        }
+    }
+    assert_eq!(recorded, [50, 9]);
+}

@@ -7,7 +7,7 @@ use crate::backend::{Backend, Cas};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::migrate::rewrites::is_migrated_from;
+use crate::migrate::rewrites::is_rewritten_from;
 use crate::naming::{ensure_creatable, validate_path};
 use crate::payload::{
     decode, delete_best_effort, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, put_json,
@@ -246,16 +246,16 @@ pub(crate) enum Forgotten {
     Unconfirmed(anyhow::Error),
 }
 
-/// Deletes the object at `key` only if it still is the generation `etag`
-/// names, or what `reencrypt` or a migration rewrote that one as; `true` once
+/// Deletes `name` only if it still is the generation `tombstone` is for, or what `reencrypt` or a migration rewrote that one as; `true` once
 /// neither is there.
 async fn purge_generation(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,
     name: &str,
-    etag: Option<&str>,
+    tombstone: &Tombstone,
 ) -> Result<bool> {
+    let etag = tombstone.restore_etag.as_deref();
     let key = &collection.key(name)?;
     if let Some(etag) = etag
         && backend.delete_cas(key, etag).await? == Cas::Ok
@@ -278,9 +278,10 @@ async fn purge_generation(
     let is_rewrite = cipher
         .is_reseal_of_version(key, &sealed, etag)
         .with_context(|| format!("{key} can't be opened to tell whether it is the entry that was deleted"))?;
-    // The migration's records are read after the entry, and stored before it is
-    // rewritten: a rewrite seen above is there.
-    if !is_rewrite && !is_migrated_from(backend, cipher, collection, name, &sealed, etag).await? {
+    // The records are read after the entry, and stored before it is rewritten: a
+    // rewrite seen above is there.
+    let replaced = (etag, tombstone.deleted_at_ms);
+    if !is_rewrite && !is_rewritten_from(backend, cipher, collection, name, &sealed, replaced).await? {
         return Ok(true);
     }
     // On a conflict it is somebody else's by now, or gone: the next retry looks.
@@ -1335,7 +1336,8 @@ impl Collection {
             .open(&history_key, &sealed)
             .with_context(|| format!("couldn't open {history_key}"))?;
         decode::<T>(&history_key, &deleted)?;
-        self.write_restored(backend, cipher, name, &deleted, &etag).await?;
+        let replaced = (etag.as_str(), tombstone.deleted_at_ms);
+        self.write_restored(backend, cipher, name, &deleted, replaced).await?;
         if let Some(tomb_etag) = tomb_etag {
             // Only the tombstone read above: the entry may have been deleted
             // again since, and that delete can only be undone through its own.
@@ -1345,15 +1347,16 @@ impl Collection {
     }
 
     /// Writes `deleted` back to `name` unless someone else's value is there.
-    /// `deleted_etag` is the version the delete was for.
+    /// `replaced` is the version the delete was for, and when.
     async fn write_restored(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
         deleted: &[u8],
-        deleted_etag: &str,
+        replaced: (&str, u64),
     ) -> Result<()> {
+        let (deleted_etag, _) = replaced;
         let key = self.key(name)?;
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
             let (sealed, live_etag) = backend.get_uncached(&key).await?;
@@ -1362,14 +1365,14 @@ impl Collection {
             // purge of it may still be under way, and only a new etag stops it.
             // So is the same value under another etag. An earlier call may have
             // left it, but so may `reencrypt`, which makes the tombstone name it.
-            // And so is what a migration made of it, which the next sweep would
-            // delete.
+            // And so is what a migration made of it, or several of either, which
+            // the next sweep would delete.
             if live_etag.as_deref().is_some_and(|live| live != deleted_etag)
                 && !cipher.open(&key, &sealed).is_ok_and(|live| live == deleted)
                 && !cipher
                     .is_reseal_of_version(&key, &sealed, deleted_etag)
                     .unwrap_or(false)
-                && !is_migrated_from(backend, cipher, self, name, &sealed, deleted_etag).await?
+                && !is_rewritten_from(backend, cipher, self, name, &sealed, replaced).await?
             {
                 bail!("restore: {name} holds a different value, written after the delete; it was left as it is");
             }
@@ -1459,7 +1462,7 @@ impl Collection {
                 // Archived by the attempt that failed, and live until now.
                 self.dated(name, self.redate_archive(backend, cipher, name, etag).await)?;
             }
-            purge_generation(backend, cipher, self, name, tombstone.restore_etag.as_deref()).await
+            purge_generation(backend, cipher, self, name, &tombstone).await
         };
         let gone = match purged.await {
             Ok(gone) => gone,

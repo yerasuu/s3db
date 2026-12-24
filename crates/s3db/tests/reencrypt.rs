@@ -246,10 +246,13 @@ async fn a_rotation_goes_all_the_way_to_forgetting_the_old_key() {
     assert!(report.is_complete(), "{report:?}");
     assert!(report.rewritten > 0);
     let again = reencrypt(backend.as_ref(), &ring, NO_LIMIT).await.unwrap();
-    assert_eq!((again.checked, again.rewritten), (report.checked, 0));
+    // The first one left its record of what it rewrote.
+    let records = backend.list_prefix(".conf/reencrypted/").await.unwrap().len() as u64;
+    assert_eq!(records, 1);
+    assert_eq!((again.checked, again.rewritten), (report.checked + records, 0));
     let usage = scan_key_usage(backend.as_ref(), &ring, &old, "").await.unwrap();
     assert!(usage.is_unused(), "{usage:?}");
-    assert_eq!(usage.checked, report.checked);
+    assert_eq!(usage.checked, again.checked);
     forget_key(backend.as_ref(), &ring, &old).await.unwrap();
 
     // As a new process that was never told the old passphrase.

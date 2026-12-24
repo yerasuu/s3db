@@ -466,6 +466,11 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   delete is pending, for one more list request per sweep. If you migrate a
   collection you never sweep, they stay: some 350 bytes per entry rewritten.
   `reencrypt` leaves such an entry for after the sweep, as `SkipReason::PendingDelete`.
+- Nor is such a `delete` lost when `key_rotation::reencrypt` rewrote the entry as well,
+  before or after a migration, or twice. For that, `reencrypt` records what it rewrites,
+  except what can't be an entry: one more object per 50, under `.conf/reencrypted/`,
+  some 350 bytes per entry. The first run more than a day later deletes them, unless a
+  pending delete may need them. It holds up to 50 entries in memory at once.
 
 - `gc::sweep` counts in `GcReport::tombstones_forgotten` only the tombstones it
   removed. It also counted those whose delete was refused, as on a store without

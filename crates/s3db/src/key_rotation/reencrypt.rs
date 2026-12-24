@@ -5,9 +5,11 @@ use super::{ENCRYPTION_CONFIG_KEY, KeyRing, stored, stream_start};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
-use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone, UPDATE_BASE_BACKOFF};
+use crate::collection::{MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone, UPDATE_BASE_BACKOFF};
 use crate::lsm::LeaseRecord;
-use crate::migrate;
+use crate::migrate::rewrites::{OwedDelete, REWRITES_PER_OBJECT, all_made_of, prune_reencrypted, store_reencrypted};
+use crate::migrate::{PendingRewrite, digest};
+use crate::payload::MAX_OBJECT_BYTES;
 use crate::record_format::{decode_readable, ensure_known};
 use crate::txn::{ABORTED_PREFIX, AbortedAttempt, aborted_key, sealed_hash};
 use anyhow::Result;
@@ -19,6 +21,30 @@ use std::collections::{HashMap, HashSet};
 /// Not what the latter sets aside: nothing recognises that by its exact bytes,
 /// so it is rewritten like any other object.
 const TXN_PREFIXES: [&str; 2] = [".conf/txn/", ".conf/txn-update/"];
+/// What this crate keeps under `.conf/`. A collection may be there too, so the rest
+/// of it doesn't count.
+const NOT_ENTRIES_PREFIXES: [&str; 5] = [
+    ".conf/txn-aborted/",
+    ".conf/txn-update-aborted/",
+    ".conf/backups/",
+    ".conf/snapshots/",
+    ".conf/reencrypted/",
+];
+/// What it keeps next to the entries of a collection, a blob or an index. No name
+/// has a component starting with a dot.
+const NOT_ENTRIES_DIRS: [&str; 9] = [
+    ".history",
+    ".deleted",
+    ".created",
+    ".rewrites",
+    ".expiry",
+    ".expiry-at",
+    ".parts",
+    ".h1",
+    ".schema.json",
+];
+/// The longest a sealed entry can be, with room for its header and tag.
+const MAX_ENTRY_BYTES: usize = MAX_OBJECT_BYTES + 1024;
 const WRITER_LEASE_NAME: &str = "/WRITER-LEASE.json";
 
 /// Why [`reencrypt`] left an object under a retired key.
@@ -76,7 +102,7 @@ impl ReencryptReport {
 /// replaces a newer one. To them it is one more writer, and an operation that
 /// was in the middle of a read-modify-write may see a conflict.
 ///
-/// **Resumable by running it again.** Nothing is recorded: an object already
+/// **Resumable by running it again.** No progress is recorded: an object already
 /// under the active key is only read. An error means that the run stopped
 /// there, and what it had rewritten stays rewritten.
 ///
@@ -86,11 +112,9 @@ impl ReencryptReport {
 /// ring, or the delete stays pending. An entry that migrations rewrote while its
 /// delete was pending is left for after that sweep.
 ///
-/// Three cases aren't covered, and in them the entry may stay, to be deleted
-/// again: a delete that dies right after recording itself for a version from
-/// before both a migration and this, an entry that a run of v0.7.1 or older
-/// rewrote before it was killed, and a sweep by one of those releases after a run
-/// was.
+/// Two cases aren't covered, and in them the entry may stay, to be deleted again:
+/// an entry that a run of v0.7.1 or older rewrote before it was killed, and a sweep
+/// by one of those releases after a run was.
 ///
 /// **How a rewritten entry is recognised.** Its nonce isn't random: it is
 /// HMAC-SHA256, under a key derived from the active one, of the etag it had, its
@@ -99,6 +123,12 @@ impl ReencryptReport {
 /// computes the nonce again and compares. The same value stored by anybody else
 /// has a random nonce and stays. The layout is the usual one.
 ///
+/// That only leads to the version before. For a delete that recorded itself so late
+/// that the entry had been rewritten more than once, by this or by migrations, each
+/// rewrite of what may be an entry is also put on record, 50 at a time, in an object
+/// under `.conf/reencrypted/`. The first run more than a day later deletes those
+/// that no pending delete can need.
+///
 /// What this reveals: whoever holds the active key, and so can read the entry
 /// anyway, can also tell that it was rewritten by this and confirm a guess at the
 /// etag it had. To anyone else the nonce is as good as random. Two runs that
@@ -106,17 +136,20 @@ impl ReencryptReport {
 /// no delete is ever pending for, get random nonces.
 ///
 /// An object over `max_object_bytes` is skipped, since each is held in memory
-/// about three times over while it is rewritten.
+/// about three times over while it is rewritten. Up to 50 of the size of an entry
+/// are held at once.
 ///
 /// **What isn't in the bucket isn't covered**: the rows in the local log of an
 /// [`crate::lsm::Table`], and writes waiting in a spool. Flush every table and
 /// let the spools drain before forgetting a key.
 pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: u64) -> Result<ReencryptReport> {
     let cipher = ring.cipher()?;
+    let listed_at_ms = now_ms();
     let objects = backend.list_prefix("").await?;
     let mut rewrites = Rewrites::default();
     let keys = objects.iter().map(|(key, _size)| key.as_str());
     let held = Held::find(backend, &cipher, keys, &mut rewrites).await?;
+    prune_reencrypted(backend, listed_at_ms, held.oldest_owed_ms).await;
     let report = reencrypt_all(backend, ring, &cipher, &held, objects, max_object_bytes, &mut rewrites).await;
     // Those entries can be told by their nonces too, but a sweep of v0.7.1 or
     // older doesn't look at them. After an error as well, because the next run
@@ -136,7 +169,14 @@ async fn reencrypt_all(
     max_object_bytes: u64,
     rewrites: &mut Rewrites,
 ) -> Result<ReencryptReport> {
+    let run = Run {
+        backend,
+        active: ring.active_only(),
+        cipher,
+        held,
+    };
     let mut report = ReencryptReport::default();
+    let mut batch = Vec::with_capacity(REWRITES_PER_OBJECT);
     for (key, size) in objects {
         if key == ENCRYPTION_CONFIG_KEY {
             continue; // unencrypted by design
@@ -147,26 +187,40 @@ async fn reencrypt_all(
             && let Some(start) = stream_start(backend, &key).await
             && ring.active_only().opens_stream_start(&key, &start).await
         {
-            report.checked += 1;
+            report.count(key, Outcome::Current);
             continue;
         }
         if size > max_object_bytes {
-            report.checked += 1;
-            report.skipped.push((key, SkipReason::TooLarge));
+            report.count(key, Outcome::Skipped(SkipReason::TooLarge));
             continue;
         }
-        let Some(outcome) = reencrypt_one(backend, ring.active_only(), cipher, held, &key, rewrites).await? else {
-            continue; // vanished since it was listed
-        };
-        report.checked += 1;
-        match outcome {
-            Outcome::Current => {}
-            Outcome::Rewritten => report.rewritten += 1,
-            Outcome::Unreadable => report.unreadable.push(key),
-            Outcome::Skipped(reason) => report.skipped.push((key, reason)),
+        match run.look_at(&key).await? {
+            None => {} // vanished since it was listed
+            Some(Look::Settled(outcome)) => report.count(key, outcome),
+            Some(Look::Outdated(rewrite)) if rewrite.may_be_of_entry() => {
+                batch.push(rewrite);
+                if batch.len() == REWRITES_PER_OBJECT {
+                    run.write_recorded(std::mem::take(&mut batch), &mut report, rewrites)
+                        .await?;
+                }
+            }
+            Some(Look::Outdated(rewrite)) => run.write(rewrite, &mut report, rewrites).await?,
         }
     }
+    run.write_recorded(batch, &mut report, rewrites).await?;
     Ok(report)
+}
+
+impl ReencryptReport {
+    fn count(&mut self, key: String, outcome: Outcome) {
+        self.checked += 1;
+        match outcome {
+            Outcome::Current => {}
+            Outcome::Rewritten => self.rewritten += 1,
+            Outcome::Unreadable => self.unreadable.push(key),
+            Outcome::Skipped(reason) => self.skipped.push((key, reason)),
+        }
+    }
 }
 
 enum Outcome {
@@ -176,36 +230,116 @@ enum Outcome {
     Skipped(SkipReason),
 }
 
-async fn reencrypt_one(
-    backend: &dyn Backend,
-    active: &Cipher,
-    cipher: &Cipher,
-    held: &Held,
-    key: &str,
-    rewrites: &mut Rewrites,
-) -> Result<Option<Outcome>> {
-    for attempt in 0..MAX_UPDATE_ATTEMPTS {
-        let (sealed, Some(etag)) = backend.get(key).await? else {
+enum Look {
+    Settled(Outcome),
+    Outdated(Rewrite),
+}
+
+/// One object sealed again and not yet written.
+struct Rewrite {
+    key: String,
+    etag: String,
+    old_sealed: String,
+    resealed: Vec<u8>,
+}
+
+impl Rewrite {
+    /// Whether a delete may ever look for this. The entry of a collection can't be
+    /// told by its key alone, but the larger objects and the ones this crate keeps
+    /// next to the entries can, and they are most of the bucket.
+    fn may_be_of_entry(&self) -> bool {
+        self.resealed.len() <= MAX_ENTRY_BYTES
+            && !NOT_ENTRIES_PREFIXES.iter().any(|prefix| self.key.starts_with(prefix))
+            && !self.key.split('/').any(|segment| NOT_ENTRIES_DIRS.contains(&segment))
+    }
+
+    fn record(&self) -> PendingRewrite {
+        PendingRewrite {
+            name: self.key.clone(),
+            old_etag: self.etag.clone(),
+            old_sealed: self.old_sealed.clone(),
+            new_sealed: vec![digest(&self.resealed)],
+            ..PendingRewrite::default()
+        }
+    }
+}
+
+struct Run<'a> {
+    backend: &'a dyn Backend,
+    active: &'a Cipher,
+    cipher: &'a Cipher,
+    held: &'a Held,
+}
+
+impl Run<'_> {
+    /// `None` if nothing is there.
+    async fn look_at(&self, key: &str) -> Result<Option<Look>> {
+        let (sealed, Some(etag)) = self.backend.get(key).await? else {
             return Ok(None);
         };
-        if stored::opens(active, key, &sealed).await {
-            return Ok(Some(Outcome::Current));
+        if stored::opens(self.active, key, &sealed).await {
+            return Ok(Some(Look::Settled(Outcome::Current)));
         }
-        if !stored::opens(cipher, key, &sealed).await {
-            return Ok(Some(Outcome::Unreadable));
+        if !stored::opens(self.cipher, key, &sealed).await {
+            return Ok(Some(Look::Settled(Outcome::Unreadable)));
         }
-        if let Some(reason) = held.reason(cipher, key, &sealed, &etag) {
-            return Ok(Some(Outcome::Skipped(reason)));
+        if let Some(reason) = self.held.reason(self.cipher, key, &sealed, &etag) {
+            return Ok(Some(Look::Settled(Outcome::Skipped(reason))));
         }
-        let resealed = stored::reseal(cipher, key, &sealed, &etag).await?;
-        rewrites.add(key, etag.clone(), &resealed);
-        if backend.put_cas(key, resealed, Some(&etag)).await? == Cas::Ok {
-            return Ok(Some(Outcome::Rewritten));
-        }
-        backend.evict(key);
-        tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
+        Ok(Some(Look::Outdated(Rewrite {
+            key: key.to_string(),
+            old_sealed: digest(&sealed),
+            resealed: stored::reseal(self.cipher, key, &sealed, &etag).await?,
+            etag,
+        })))
     }
-    Ok(Some(Outcome::Skipped(SkipReason::Contended)))
+
+    /// The record goes first: a run killed in between must not leave a rewrite
+    /// without one, since the next run finds nothing to do there.
+    async fn write_recorded(
+        &self,
+        batch: Vec<Rewrite>,
+        report: &mut ReencryptReport,
+        rewrites: &mut Rewrites,
+    ) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let records = batch.iter().map(Rewrite::record).collect();
+        store_reencrypted(self.backend, self.cipher, records).await?;
+        for rewrite in batch {
+            self.write(rewrite, report, rewrites).await?;
+        }
+        Ok(())
+    }
+
+    /// Writes `rewrite`, or what takes its place if the object has changed since.
+    async fn write(&self, mut rewrite: Rewrite, report: &mut ReencryptReport, rewrites: &mut Rewrites) -> Result<()> {
+        let key = rewrite.key.clone();
+        for attempt in 0..MAX_UPDATE_ATTEMPTS {
+            rewrites.add(&key, rewrite.etag.clone(), &rewrite.resealed);
+            let Rewrite { etag, resealed, .. } = rewrite;
+            if self.backend.put_cas(&key, resealed, Some(&etag)).await? == Cas::Ok {
+                report.count(key, Outcome::Rewritten);
+                return Ok(());
+            }
+            self.backend.evict(&key);
+            tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
+            rewrite = match self.look_at(&key).await? {
+                None => return Ok(()),
+                Some(Look::Settled(outcome)) => {
+                    report.count(key, outcome);
+                    return Ok(());
+                }
+                Some(Look::Outdated(rewrite)) => rewrite,
+            };
+            if rewrite.may_be_of_entry() {
+                store_reencrypted(self.backend, self.cipher, vec![rewrite.record()]).await?;
+            }
+        }
+        report.count(key, Outcome::Skipped(SkipReason::Contended));
+        Ok(())
+    }
 }
 
 /// Objects that something unfinished recognises by their exact bytes or etag,
@@ -218,16 +352,13 @@ struct Held {
     /// good: only those exact bytes are left for the sweep, and anything else at
     /// the key is somebody else's.
     aborted: HashMap<String, Vec<String>>,
-    pending_deletes: Vec<PendingDelete>,
-    /// Digests of what migrations made of the versions those are for. The sweep
-    /// knows them by these, also when several rewrote one.
-    migrated: HashSet<String>,
-}
-
-struct PendingDelete {
-    collection: String,
-    name: String,
-    etag: String,
+    pending_deletes: Vec<OwedDelete>,
+    /// When the oldest of those was recorded, 0 if there may be others: a tombstone
+    /// that can't be read doesn't say.
+    oldest_owed_ms: Option<u64>,
+    /// Digests of what migrations and earlier runs made of the versions those are
+    /// for. The sweep knows them by these, also when one was rewritten repeatedly.
+    remade: HashSet<String>,
 }
 
 /// The one thing the records of both kinds of transaction have in common that
@@ -253,7 +384,6 @@ impl Held {
         rewrites: &mut Rewrites,
     ) -> Result<Self> {
         let mut held = Held::default();
-        let mut deletes = HashMap::<&str, Vec<(String, String)>>::new();
         for key in keys {
             let tombstone_of = tombstone_of(key);
             let is_txn = TXN_PREFIXES.iter().any(|prefix| key.starts_with(prefix));
@@ -274,24 +404,31 @@ impl Held {
             }
             // One that doesn't open is reported later, with everything else
             // that doesn't.
-            let (Some(_), Ok(plain)) = (etag, cipher.open(&key, &sealed)) else {
+            let Some(_) = etag else {
+                continue;
+            };
+            let Ok(plain) = cipher.open(&key, &sealed) else {
+                if tombstone_of.is_some() {
+                    held.oldest_owed_ms = Some(0);
+                }
                 continue;
             };
             if let Some((collection, name)) = tombstone_of {
                 let Some(tombstone) = decode_readable::<Tombstone>(&key, &plain)? else {
+                    held.oldest_owed_ms = Some(0);
                     continue;
                 };
                 if tombstone.purge_state == PurgeState::Pending
                     && let Some(etag) = &tombstone.restore_etag
                 {
-                    deletes
-                        .entry(collection)
-                        .or_default()
-                        .push((name.to_string(), etag.clone()));
-                    held.pending_deletes.push(PendingDelete {
+                    let deleted_at_ms = tombstone.deleted_at_ms;
+                    let oldest = held.oldest_owed_ms.unwrap_or(deleted_at_ms);
+                    held.oldest_owed_ms = Some(oldest.min(deleted_at_ms));
+                    held.pending_deletes.push(OwedDelete {
                         collection: format!("{collection}/"),
                         name: name.to_string(),
                         etag: etag.clone(),
+                        deleted_at_ms,
                     });
                 }
                 rewrites.add_earlier_tombstone(&key, tombstone);
@@ -310,11 +447,7 @@ impl Held {
                 }
             }
         }
-        for (collection, deletes) in deletes {
-            let collection = Collection::new_owned(collection.to_string());
-            let made = migrate::rewrites::all_made_of(backend, cipher, &collection, &deletes).await?;
-            held.migrated.extend(made);
-        }
+        held.remade = all_made_of(backend, cipher, &held.pending_deletes).await?;
         Ok(held)
     }
 
@@ -329,18 +462,15 @@ impl Held {
         {
             return Some(SkipReason::InTransaction);
         }
-        // A tombstone doesn't say its entry's key: that takes the collection's
-        // suffix and hash prefix, which aren't stored. Its etag settles it, or
-        // that of the version it was before an earlier run rewrote it for a key
+        // A tombstone doesn't say its entry's key. Its etag settles it, or that of the version it was before an earlier run rewrote it for a key
         // since retired too: once more, and nothing would lead back to that.
         if self.pending_deletes.iter().any(|pending| {
-            key.strip_prefix(&pending.collection)
-                .is_some_and(|rest| rest.contains(&pending.name))
+            pending.may_be_for(key)
                 && (pending.etag == etag || cipher.is_reseal_of_version(key, sealed, &pending.etag).unwrap_or(false))
         }) {
             return Some(SkipReason::PendingDelete);
         }
-        if !self.migrated.is_empty() && self.migrated.contains(&migrate::digest(sealed)) {
+        if !self.remade.is_empty() && self.remade.contains(&digest(sealed)) {
             return Some(SkipReason::PendingDelete);
         }
         // Its holder takes a lease that changed for one it lost. One of a later

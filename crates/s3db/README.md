@@ -146,6 +146,7 @@ Object keys are stored as they are, so listing the bucket shows:
 | `<root>/<kind>/.h1/<hash>.json`, `.h1/<hash>/<member>.json` | with `Segment::Hashed`: how many values an index has, which members share one and how many, but not the values |
 | `<prefix>/.parts/<name>/<time>-<random>/<part>` | when a blob was written and how many parts it has |
 | `<table>/sst/<time>-<random>.sst` | LSM table names and when each SSTable was written |
+| `.conf/reencrypted/<time>.json` | when `reencrypt` ran and roughly how many entries it rewrote |
 | `.conf/backups/<id>/…` | backup ids and, again, the prefixes and names they hold |
 | `.conf/txn-update/.locks/<key>.json` | which keys a transaction holds, including one a crash left locked |
 
