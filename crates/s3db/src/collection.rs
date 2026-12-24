@@ -1126,10 +1126,11 @@ impl Collection {
             // The deleted version itself means that the delete never landed
             // (see [`PurgeState::Pending`]). It is written again even so: a
             // purge of it may still be under way, and only a new etag stops it.
-            if live_etag.as_deref().is_some_and(|live| live != deleted_etag) {
-                if cipher.open(&key, &sealed).is_ok_and(|live| live == deleted) {
-                    return Ok(()); // by an earlier call that got this far
-                }
+            // So is the same value under another etag. An earlier call may have
+            // left it, but so may `reencrypt`, which makes the tombstone name it.
+            if live_etag.as_deref().is_some_and(|live| live != deleted_etag)
+                && !cipher.open(&key, &sealed).is_ok_and(|live| live == deleted)
+            {
                 bail!("restore: {name} holds a different value, written after the delete; it was left as it is");
             }
             let resealed = cipher.seal(&key, deleted, CompressionStrategy::None)?;

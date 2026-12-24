@@ -209,3 +209,35 @@ async fn a_delete_whose_tombstone_comes_after_the_run_is_still_finished() {
         assert_eq!(value(&backend, &ring, &collection, "a").await, None, "{collection:?}");
     }
 }
+
+/// The run makes the tombstone name the rewritten entry after `restore` has
+/// found that entry in place and before it removes the tombstone.
+#[tokio::test]
+async fn an_entry_restored_while_its_delete_is_kept_owed_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, ring) = rotated(dir.path(), &PLAIN, &["a", "b"]).await;
+    delete_before_rewriting(&backend, &ring, &PLAIN, "a", "a", Fault::Fail);
+
+    let (other, cipher) = (backend.sibling(), ring.cipher().unwrap());
+    let (reached, at_removal) = tokio::sync::oneshot::channel();
+    let (finish_run, run_finished) = tokio::sync::oneshot::channel();
+    let pause = async move {
+        reached.send(()).unwrap();
+        run_finished.await.unwrap();
+    };
+    other.next(Op::DeleteCas, "plain/.deleted/a.json", Fault::After(Box::pin(pause)));
+    let (restoring, restored) = tokio::sync::oneshot::channel();
+    let start_restore = async move {
+        let restore = tokio::spawn(async move { PLAIN.restore::<u32>(other.as_ref(), &cipher, "a").await });
+        at_removal.await.unwrap();
+        restoring.send(restore).unwrap();
+    };
+    backend.next(Op::Put, "plain/b.json", Fault::After(Box::pin(start_restore)));
+    run(&backend, &ring).await.unwrap();
+    assert!(!backend.has_faults());
+    finish_run.send(()).unwrap();
+    restored.await.unwrap().await.unwrap().unwrap();
+
+    sweep_now(&backend, ring.active_only(), &PLAIN).await;
+    assert_eq!(value(&backend, &ring, &PLAIN, "a").await, Some(1));
+}

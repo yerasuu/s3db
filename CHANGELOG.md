@@ -35,6 +35,9 @@
 - A `delete` that isn't confirmed is no longer lost when `key_rotation::reencrypt`
   rewrites the entry just before the delete is recorded: the entry stayed, with
   its delete taken for done. Each delete reads the entry once more for this.
+- `Collection::restore` during a `key_rotation::reencrypt` no longer answers `Ok`
+  for an entry that the next `gc::sweep` deletes again. It now writes the entry
+  also when it finds the deleted value already back in place.
 
 ## v0.7.1 - 2026-12-24
 
