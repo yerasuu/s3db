@@ -4,6 +4,14 @@
 
 ### Breaking changes
 
+- `Blob::sweep_orphan_parts` and `sweep_all_orphan_parts` take the minimum age as
+  a `Duration` and return an error below `MIN_ORPHAN_PART_AGE` (60 s): a smaller
+  one could remove the parts of an upload in flight, leaving a blob that can't be
+  read. To upgrade, `60_000` becomes `Duration::from_secs(60)`.
+- `Blob`'s fields are private. Set them with `Blob::new`, `with_part_bytes` and
+  `with_max_total_bytes`, and read them with `prefix()`, `part_bytes()` and
+  `max_total_bytes()`.
+
 - `#[derive(Entity)]` generates trait methods instead of inherent ones, so they no
   longer collide with the struct's own. `get`, `put`, `create_op`, `delete`,
   `list_keys`, `write_key` and `COLLECTION` are in the new trait `s3db::Entity`;

@@ -55,6 +55,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::task::JoinSet;
 
 /// Default ceiling on one blob's assembled size. A guard against an
@@ -75,6 +76,11 @@ pub const DEFAULT_PART_BYTES: usize = MAX_OBJECT_BYTES;
 /// [`crate::MemoryBudget`], expressed as a count because a part's size is
 /// already fixed by the manifest.
 const PART_FETCH_CONCURRENCY: usize = 8;
+
+/// The youngest a generation of parts can be for the orphan sweeps to remove it.
+/// A write still uploading is indistinguishable from an abandoned one, and
+/// removing its parts would leave a blob that can't be read.
+pub const MIN_ORPHAN_PART_AGE: Duration = Duration::from_secs(60);
 
 /// A blob's identity: what its parts are and where they live. Sealed and
 /// CAS-written like any other entry, so a truncated or re-pointed blob is
@@ -98,9 +104,9 @@ pub struct BlobManifest {
 /// values that don't fit in a single object.
 #[derive(Debug, Clone)]
 pub struct Blob {
-    pub prefix: Cow<'static, str>,
-    pub part_bytes: usize,
-    pub max_total_bytes: usize,
+    prefix: Cow<'static, str>,
+    part_bytes: usize,
+    max_total_bytes: usize,
 }
 
 impl Blob {
@@ -131,6 +137,24 @@ impl Blob {
     pub const fn with_max_total_bytes(mut self, bytes: usize) -> Self {
         self.max_total_bytes = bytes;
         self
+    }
+
+    /// The same limits over another namespace.
+    pub(crate) fn with_prefix(&self, prefix: Cow<'static, str>) -> Self {
+        Blob { prefix, ..self.clone() }
+    }
+
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// Plaintext bytes per part as asked for; a write caps it at [`MAX_OBJECT_BYTES`].
+    pub const fn part_bytes(&self) -> usize {
+        self.part_bytes
+    }
+
+    pub const fn max_total_bytes(&self) -> usize {
+        self.max_total_bytes
     }
 
     fn effective_part_bytes(&self) -> usize {
@@ -567,12 +591,21 @@ impl Blob {
         Ok(names)
     }
 
+    fn orphan_age_ms(min_age: Duration) -> Result<u64> {
+        if min_age < MIN_ORPHAN_PART_AGE {
+            bail!("an orphan sweep needs a minimum age of at least {MIN_ORPHAN_PART_AGE:?}, not {min_age:?}");
+        }
+        Ok(u64::try_from(min_age.as_millis()).unwrap_or(u64::MAX))
+    }
+
     /// Sweeps parts belonging to generations no manifest names any more --
     /// the orphans a crash between "parts written" and "manifest CAS'd"
     /// leaves behind, and any generation whose post-write cleanup didn't
     /// land.
     ///
-    /// Skips generations younger than `min_age_ms`: a generation that no
+    /// Skips generations younger than `min_age`, counted from when their write
+    /// started, so give it more than your slowest upload takes. An error below
+    /// [`MIN_ORPHAN_PART_AGE`]: a generation that no
     /// manifest points at yet is exactly what an *in-flight* write looks
     /// like from the outside, and deleting those out from under it would
     /// turn a concurrent writer's success into a blob with missing parts.
@@ -581,8 +614,9 @@ impl Blob {
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
-        min_age_ms: u64,
+        min_age: Duration,
     ) -> Result<SweepReport> {
+        let min_age_ms = Self::orphan_age_ms(min_age)?;
         // Uncached: next to an older manifest, the parts of the blob stored now
         // look like orphans. Empty if there is no blob, which no generation is.
         let live = get_json_uncached::<BlobManifest>(backend, &self.manifest_key(name)?, cipher)
@@ -615,8 +649,10 @@ impl Blob {
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
-        min_age_ms: u64,
+        min_age: Duration,
     ) -> Result<SweepReport> {
+        // Also checked here: with nothing to sweep it would pass unnoticed.
+        Self::orphan_age_ms(min_age)?;
         let parts_root = format!("{}/.parts/", self.prefix);
         let names: BTreeSet<String> = list_all_keys(backend, &parts_root)
             .await?
@@ -631,7 +667,7 @@ impl Blob {
 
         let mut report = SweepReport::default();
         for name in names {
-            let swept = self.sweep_orphan_parts(backend, cipher, &name, min_age_ms).await?;
+            let swept = self.sweep_orphan_parts(backend, cipher, &name, min_age).await?;
             report.attempted += swept.attempted;
             report.confirmed += swept.confirmed;
             report.remaining += swept.remaining;

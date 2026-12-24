@@ -2,6 +2,7 @@
 //! `build_resilient_backend` composes with a request cache on top.
 
 use crate::faulty::{Fault, Faulty, Op};
+use s3db::MIN_ORPHAN_PART_AGE;
 use s3db::backup::{
     BackupOptions, BlobSource, Destination, OnExisting, RestoreOptions, Source, backup_blobs, backup_collection,
     delete_backup, restore_blobs, restore_collection,
@@ -260,6 +261,28 @@ async fn a_blob_another_process_created_is_deleted() {
     assert_eq!(list_all_keys(s.theirs.as_ref(), "docs/").await.unwrap(), [""; 0]);
 }
 
+/// Moves the stored blob to a generation written long ago.
+async fn age_blob(backend: &dyn Backend, cipher: &Cipher) {
+    let (manifest, etag) = DOCS.head(backend, cipher, "a").await.unwrap();
+    let mut manifest = manifest.unwrap();
+    let old = "0000000000001-cafe";
+    for index in 0..manifest.parts {
+        let from = format!("docs/.parts/a/{}/{index:04}", manifest.generation);
+        let to = format!("docs/.parts/a/{old}/{index:04}");
+        let plain = cipher
+            .open(&from, &backend.get_uncached(&from).await.unwrap().0)
+            .unwrap();
+        let sealed = cipher
+            .seal(&to, &plain, s3db::cipher::CompressionStrategy::None)
+            .unwrap();
+        backend.put_cas(&to, sealed, None).await.unwrap();
+    }
+    manifest.generation = old.to_string();
+    put_json(backend, "docs/a.json", &manifest, etag.as_deref(), cipher)
+        .await
+        .unwrap();
+}
+
 /// Whether the manifest is cached as absent or as an older one, the parts of the
 /// blob now stored look like nobody's.
 #[tokio::test]
@@ -272,8 +295,10 @@ async fn the_orphan_sweep_keeps_the_parts_another_process_published() {
         }
         DOCS.head(s.ours.as_ref(), &s.cipher, "a").await.unwrap();
         put_blob(s.theirs.as_ref(), &s.cipher, b"v2").await;
+        // Old enough for the sweep, which a blob just written isn't.
+        age_blob(s.theirs.as_ref(), &s.cipher).await;
 
-        DOCS.sweep_orphan_parts(s.ours.as_ref(), &s.cipher, "a", 0)
+        DOCS.sweep_orphan_parts(s.ours.as_ref(), &s.cipher, "a", MIN_ORPHAN_PART_AGE)
             .await
             .unwrap();
         assert_eq!(blob(&s).await.as_deref(), Some(&b"v2"[..]), "{replaces_one}");

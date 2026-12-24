@@ -1,4 +1,5 @@
 use crate::faulty::{Fault, Faulty, Op};
+use s3db::MIN_ORPHAN_PART_AGE;
 use s3db::{Backend, Blob, BlobManifest, Cas, Cipher, list_all_keys, put_json};
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -150,12 +151,12 @@ async fn the_orphan_sweep_reaches_nested_names_and_spares_live_ones() {
     }
 
     let report = DOCS
-        .sweep_orphan_parts(backend.as_ref(), &cipher, "a", 60_000)
+        .sweep_orphan_parts(backend.as_ref(), &cipher, "a", MIN_ORPHAN_PART_AGE)
         .await
         .unwrap();
     assert_eq!(report.confirmed, 1, "only the part of `a` itself");
     let report = DOCS
-        .sweep_all_orphan_parts(backend.as_ref(), &cipher, 60_000)
+        .sweep_all_orphan_parts(backend.as_ref(), &cipher, MIN_ORPHAN_PART_AGE)
         .await
         .unwrap();
     assert_eq!(report.confirmed, 2);

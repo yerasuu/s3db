@@ -1,4 +1,5 @@
 use crate::common;
+use s3db::MIN_ORPHAN_PART_AGE;
 use s3db::backend::{Backend, Cas};
 use s3db::blob::*;
 use s3db::cipher::Cipher;
@@ -284,7 +285,7 @@ async fn sweep_orphan_parts_removes_abandoned_writes_but_spares_the_live_one() {
     }
 
     let report = blob
-        .sweep_orphan_parts(backend.as_ref(), &cipher, "k", 60_000)
+        .sweep_orphan_parts(backend.as_ref(), &cipher, "k", MIN_ORPHAN_PART_AGE)
         .await
         .unwrap();
 
@@ -314,7 +315,7 @@ async fn sweep_orphan_parts_spares_a_generation_younger_than_the_guard() {
     backend.put_cas(&key, sealed, None).await.unwrap();
 
     let report = blob
-        .sweep_orphan_parts(backend.as_ref(), &cipher, "k", 60_000)
+        .sweep_orphan_parts(backend.as_ref(), &cipher, "k", MIN_ORPHAN_PART_AGE)
         .await
         .unwrap();
 
@@ -365,7 +366,7 @@ async fn sweep_all_orphan_parts_covers_every_blob_under_the_prefix_in_one_call()
     }
 
     let report = blob
-        .sweep_all_orphan_parts(backend.as_ref(), &cipher, 60_000)
+        .sweep_all_orphan_parts(backend.as_ref(), &cipher, MIN_ORPHAN_PART_AGE)
         .await
         .unwrap();
 
@@ -379,4 +380,22 @@ async fn sweep_all_orphan_parts_covers_every_blob_under_the_prefix_in_one_call()
             "the live generation of {name} must survive: {left:?}"
         );
     }
+}
+
+/// Below the floor a sweep could remove the parts of an upload in flight.
+#[tokio::test]
+async fn an_orphan_sweep_refuses_a_minimum_age_below_the_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher(dir.path());
+    let too_young = MIN_ORPHAN_PART_AGE - std::time::Duration::from_millis(1);
+
+    let one = blob()
+        .sweep_orphan_parts(backend.as_ref(), &cipher, "k", too_young)
+        .await;
+    assert!(one.is_err(), "{one:?}");
+    // Also with nothing stored, where no name reaches the check above.
+    let all = blob()
+        .sweep_all_orphan_parts(backend.as_ref(), &cipher, too_young)
+        .await;
+    assert!(all.is_err(), "{all:?}");
 }

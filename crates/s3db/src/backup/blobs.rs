@@ -18,11 +18,8 @@ use std::collections::HashSet;
 /// [`restore_collection`] from finding it: that would bring back manifests
 /// whose parts don't exist.
 fn backup_view_of(blobs: &Blob, backup_id: &str) -> Result<Blob> {
-    let encoded = Segment::Base64.encode(&blobs.prefix)?;
-    Ok(Blob {
-        prefix: Cow::Owned(format!("{}.blobs/{encoded}", id_prefix(backup_id)?)),
-        ..blobs.clone()
-    })
+    let encoded = Segment::Base64.encode(blobs.prefix())?;
+    Ok(blobs.with_prefix(Cow::Owned(format!("{}.blobs/{encoded}", id_prefix(backup_id)?))))
 }
 
 /// [`Blob::get`], uncached so that the backup holds what is stored now, and
@@ -65,10 +62,10 @@ pub async fn backup_blobs(
     let (dest_backend, dest_cipher) = (destination.backend, destination.cipher);
     let started_at_ms = now_ms();
     let view = backup_view_of(blobs, backup_id)?;
-    let manifest_key = manifest_key(&view.prefix);
+    let manifest_key = manifest_key(view.prefix());
     // Uncached, or one another process has finished since would be written over.
     if dest_backend.get_uncached(&manifest_key).await?.1.is_some() {
-        return Err(already_used(backup_id, &blobs.prefix));
+        return Err(already_used(backup_id, blobs.prefix()));
     }
 
     let mut written = HashSet::new();
@@ -93,14 +90,14 @@ pub async fn backup_blobs(
     let manifest = BackupManifest {
         backup_id: backup_id.to_string(),
         kind: Some(BackupKind::Blobs),
-        collection_prefix: blobs.prefix.to_string(),
+        collection_prefix: blobs.prefix().to_string(),
         started_at_ms,
         finished_at_ms: now_ms(),
         entity_count: written.len(),
         ..BackupManifest::default()
     };
     if put_json(dest_backend, &manifest_key, &manifest, None, dest_cipher).await? == Cas::Conflict {
-        return Err(already_used(backup_id, &blobs.prefix));
+        return Err(already_used(backup_id, blobs.prefix()));
     }
     Ok(manifest)
 }
@@ -130,9 +127,9 @@ pub async fn restore_blobs(
     // Uncached, here and for each blob: `delete_backup` frees an id, so what is
     // cached under it may belong to a backup that is gone.
     let (manifest, etag) =
-        get_json_uncached::<BackupManifest>(source.backend.as_ref(), &manifest_key(&view.prefix), source.cipher)
+        get_json_uncached::<BackupManifest>(source.backend.as_ref(), &manifest_key(view.prefix()), source.cipher)
             .await?;
-    etag.with_context(|| format!("no backup {backup_id} found for blobs {}", blobs.prefix))?;
+    etag.with_context(|| format!("no backup {backup_id} found for blobs {}", blobs.prefix()))?;
 
     let mut names = view.list_names(source.backend.as_ref()).await?;
     if names.len() != manifest.entity_count {
@@ -161,7 +158,7 @@ pub async fn restore_blobs(
                     bail!(
                         "restore: {} already holds blob {name}, which is not as in backup {backup_id}; \
                          nothing was written, pass OnExisting::Overwrite to restore over what is there",
-                        blobs.prefix
+                        blobs.prefix()
                     );
                 }
                 restored.insert(name);

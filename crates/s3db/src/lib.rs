@@ -81,7 +81,7 @@ pub use atomic::{AtomicBackend, BatchOp, BatchOutcome, put_with_index};
 pub use backend::{Backend, Cas, DeleteOutcome, ListPage, build_backend};
 pub use backup::{BackupConsistency, BackupKind, BackupManifest, RestorePhase, RestoreProgress};
 pub use batch_loader::{BatchLoader, MemoryBudget};
-pub use blob::{Blob, BlobManifest, DEFAULT_MAX_BLOB_BYTES, DEFAULT_PART_BYTES};
+pub use blob::{Blob, BlobManifest, DEFAULT_MAX_BLOB_BYTES, DEFAULT_PART_BYTES, MIN_ORPHAN_PART_AGE};
 pub use cache::{CacheBacking, CacheConfig, CachedBackend, TypedCache, TypedRead};
 pub use cipher::{Cipher, CipherAlgorithm, CompressionStrategy, EncryptionMode};
 pub use coalescer::WriteCoalescer;
