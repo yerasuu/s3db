@@ -60,6 +60,7 @@ fn lease_key(snapshot_id: &str) -> String {
 /// skips that entry this pass rather than risk yanking it out from under
 /// this snapshot.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub struct SnapshotLease {
     pub snapshot_id: String,
     pub timestamp_ms: u64,

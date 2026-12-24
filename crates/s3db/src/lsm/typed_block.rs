@@ -197,6 +197,7 @@ struct TypedBlock {
 /// this to skip a whole block without decoding it: if a predicate's bound
 /// falls entirely outside `[min, max]`, nothing in the block can match.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
 pub struct ColumnStats {
     pub min: Option<Value>,
     pub max: Option<Value>,

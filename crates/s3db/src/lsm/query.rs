@@ -27,6 +27,7 @@ use std::cmp::Ordering;
 /// [`super::Schema`]'s own doc on why position, not name -- nothing in this
 /// crate looks a column up by name today).
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Predicate {
     Eq(usize, Value),
     Lt(usize, Value),

@@ -72,6 +72,7 @@ const MAX_ADD_ATTEMPTS: u32 = 3;
 /// A one-to-many index — see the module doc for the key layout and why
 /// membership lives in the key.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct MultiIndex {
     pub root: Cow<'static, str>,
     pub kind: Cow<'static, str>,

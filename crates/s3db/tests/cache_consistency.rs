@@ -29,10 +29,10 @@ struct Driver {
 impl Driver {
     fn new(root: &Path) -> Arc<Driver> {
         Arc::new(Driver {
-            store: LocalBackend::new(&LocalParams {
-                bucket: root.join("store").to_string_lossy().into_owned(),
-                engine: LocalEngine::Redb,
-            }),
+            store: LocalBackend::new(&LocalParams::new(
+                root.join("store").to_string_lossy().into_owned(),
+                LocalEngine::Redb,
+            )),
             gets: AtomicUsize::new(0),
             hold_next_get: AtomicBool::new(false),
             hold_next_put: AtomicBool::new(false),
@@ -102,10 +102,7 @@ impl Backend for Driver {
     /// an `Ok` that confirms nothing.
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         if self.lose_next_write.swap(false, Ordering::SeqCst) {
-            return Ok(DeleteOutcome {
-                attempted: keys.len(),
-                confirmed: 0,
-            });
+            return Ok(DeleteOutcome::new(keys.len(), 0));
         }
         self.store.delete_many(keys).await
     }
@@ -134,14 +131,12 @@ impl Backend for Driver {
 }
 
 fn cache(driver: &Arc<Driver>, backing: CacheBacking) -> Arc<CachedBackend> {
-    Arc::new(CachedBackend::new(
-        Arc::clone(driver) as Arc<dyn Backend>,
-        CacheConfig {
-            ttl: Duration::from_secs(3600),
-            backing,
-            ..CacheConfig::default()
-        },
-    ))
+    Arc::new(CachedBackend::new(Arc::clone(driver) as Arc<dyn Backend>, {
+        let mut built = CacheConfig::default();
+        built.ttl = Duration::from_secs(3600);
+        built.backing = backing;
+        built
+    }))
 }
 
 fn backings(root: &Path) -> [CacheBacking; 3] {
@@ -323,13 +318,11 @@ async fn a_failed_write_keeps_its_key_uncached_for_one_ttl() {
     let driver = Driver::new(root.path());
     driver.write_elsewhere("k", b"v1").await;
     let ttl = Duration::from_millis(500);
-    let cached = CachedBackend::new(
-        Arc::clone(&driver) as Arc<dyn Backend>,
-        CacheConfig {
-            ttl,
-            ..CacheConfig::default()
-        },
-    );
+    let cached = CachedBackend::new(Arc::clone(&driver) as Arc<dyn Backend>, {
+        let mut built = CacheConfig::default();
+        built.ttl = ttl;
+        built
+    });
     let driver_reads = async || {
         let before = driver.gets();
         cached.get("k").await.unwrap();
@@ -454,9 +447,10 @@ async fn an_abandoned_cache_is_removed_by_the_next_start() {
 }
 
 fn typed_cache() -> TypedCache<&'static str> {
-    TypedCache::new(CacheConfig {
-        ttl: Duration::from_secs(3600),
-        ..CacheConfig::default()
+    TypedCache::new({
+        let mut built = CacheConfig::default();
+        built.ttl = Duration::from_secs(3600);
+        built
     })
 }
 
@@ -493,15 +487,13 @@ fn a_typed_read_does_not_replace_the_result_of_a_later_one() {
 }
 
 fn bounded_cache(driver: &Arc<Driver>, backing: CacheBacking, max_bytes: usize) -> Arc<CachedBackend> {
-    Arc::new(CachedBackend::new(
-        Arc::clone(driver) as Arc<dyn Backend>,
-        CacheConfig {
-            ttl: Duration::from_secs(3600),
-            max_bytes: Some(max_bytes),
-            backing,
-            ..CacheConfig::default()
-        },
-    ))
+    Arc::new(CachedBackend::new(Arc::clone(driver) as Arc<dyn Backend>, {
+        let mut built = CacheConfig::default();
+        built.ttl = Duration::from_secs(3600);
+        built.max_bytes = Some(max_bytes);
+        built.backing = backing;
+        built
+    }))
 }
 
 #[tokio::test]

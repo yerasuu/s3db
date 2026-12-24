@@ -32,6 +32,7 @@ pub(crate) const NONCE_FIELD_LEN: usize = 24;
 /// used in more than one way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum CipherAlgorithm {
     /// 24-byte nonce (vs. 12 for plain ChaCha20Poly1305). With random nonces
     /// (not a counter) the extra 12 bytes matter: at this object volume, a
@@ -279,6 +280,7 @@ impl Sealer {
 /// bool, because "off" has to be spelled out — see [`Self::Disabled`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", from = "EncryptionModeKeys")]
+#[non_exhaustive]
 pub enum EncryptionMode {
     Enabled {
         algorithm: CipherAlgorithm,

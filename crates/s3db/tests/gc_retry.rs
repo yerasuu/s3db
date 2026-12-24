@@ -85,10 +85,7 @@ const USERS: Collection = Collection::new("users");
 const ENGINES: [LocalEngine; 2] = [LocalEngine::Files, LocalEngine::Redb];
 
 fn setup(root: &Path, engine: LocalEngine) -> (Flaky, Cipher) {
-    let inner = LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
-        engine,
-    });
+    let inner = LocalBackend::new(&LocalParams::new(root.to_string_lossy().into_owned(), engine));
     let backend = Flaky {
         inner,
         next_delete: Mutex::new(None),
@@ -108,9 +105,10 @@ async fn delete_with(backend: &Flaky, cipher: &Cipher, fault: Fault) {
 /// Sweeps with every tombstone past its retry age; how many it purged.
 async fn sweep_now(backend: &Flaky, cipher: &Cipher) -> usize {
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let config = GcConfig {
-        tombstone_retry_age: Duration::ZERO,
-        ..GcConfig::default()
+    let config = {
+        let mut built = GcConfig::default();
+        built.tombstone_retry_age = Duration::ZERO;
+        built
     };
     let report = sweep(backend, cipher, &USERS, &config).await.unwrap();
     assert_eq!(report.tombstones_retried, 1);
@@ -183,9 +181,10 @@ async fn an_unreadable_tombstone_does_not_keep_the_others_from_being_retried() {
         create(&backend, &cipher, 1).await;
         delete_with(&backend, &cipher, Fault::DoesNotLand).await;
         tokio::time::sleep(Duration::from_millis(5)).await;
-        let config = GcConfig {
-            tombstone_retry_age: Duration::ZERO,
-            ..GcConfig::default()
+        let config = {
+            let mut built = GcConfig::default();
+            built.tombstone_retry_age = Duration::ZERO;
+            built
         };
 
         let error = sweep(&backend, &cipher, &USERS, &config).await.unwrap_err();
@@ -202,9 +201,10 @@ async fn a_tombstone_without_an_etag_deletes_nothing() {
     for engine in ENGINES {
         let dir = tempfile::tempdir().unwrap();
         let (backend, cipher) = setup(dir.path(), engine);
-        let pending = Tombstone {
-            purge_state: PurgeState::Pending,
-            ..Tombstone::default()
+        let pending = {
+            let mut built = Tombstone::default();
+            built.purge_state = PurgeState::Pending;
+            built
         };
         put_json(&backend, "users/.deleted/a.json", &pending, None, &cipher)
             .await

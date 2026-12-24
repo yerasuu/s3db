@@ -10,10 +10,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 async fn serving(root: &std::path::Path) -> SocketAddr {
-    let backend: Arc<dyn Backend> = Arc::new(LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().to_string(),
-        engine: LocalEngine::Files,
-    }));
+    let backend: Arc<dyn Backend> = Arc::new(LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().to_string(),
+        LocalEngine::Files,
+    )));
     let cipher = Cipher::derive("rest surface test", &[3u8; 16]).unwrap();
     Collection::new("users")
         .put(backend.as_ref(), &cipher, "alice", &"secret".to_string(), None)
@@ -169,10 +169,10 @@ async fn http2_requests_are_held_to_the_same_names() {
 /// Stores `plain` as the MessagePack of `users/{name}`, past what the typed API
 /// would write, as whoever holds the key could.
 async fn store_raw(root: &std::path::Path, name: &str, plain: &[u8]) {
-    let backend = LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().to_string(),
-        engine: LocalEngine::Files,
-    });
+    let backend = LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().to_string(),
+        LocalEngine::Files,
+    ));
     let cipher = Cipher::derive("rest surface test", &[3u8; 16]).unwrap();
     let key = format!("users/{name}.json");
     let sealed = cipher.seal(&key, plain, CompressionStrategy::None).unwrap();

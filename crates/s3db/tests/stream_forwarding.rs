@@ -100,14 +100,17 @@ impl AsyncWrite for Gone {
 }
 
 fn config(local_dir: PathBuf) -> ResilienceConfig {
-    ResilienceConfig {
-        local_dir,
-        max_concurrent_get: 2,
-        circuit_breaker: CircuitBreakerConfig {
-            failure_threshold: 2,
-            open_duration: Duration::from_millis(200),
-        },
-        ..ResilienceConfig::default()
+    {
+        let mut outer = ResilienceConfig::default();
+        outer.local_dir = local_dir;
+        outer.max_concurrent_get = 2;
+        outer.circuit_breaker = {
+            let mut built = CircuitBreakerConfig::default();
+            built.failure_threshold = 2;
+            built.open_duration = Duration::from_millis(200);
+            built
+        };
+        outer
     }
 }
 
@@ -201,9 +204,10 @@ async fn stalled_consumers_do_not_starve_the_read_lane() {
 #[tokio::test]
 async fn a_single_read_permit_is_never_held_at_a_consumers_pace() {
     let driver = Arc::new(Driver::default());
-    let config = ResilienceConfig {
-        max_concurrent_get: 1,
-        ..ResilienceConfig::default()
+    let config = {
+        let mut built = ResilienceConfig::default();
+        built.max_concurrent_get = 1;
+        built
     };
     let backend = ThrottledBackend::new(driver.clone(), &config);
     assert_eq!(download(&backend).await.unwrap(), BODY);

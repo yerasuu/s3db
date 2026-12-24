@@ -21,10 +21,10 @@ impl Counting {
     #[allow(deprecated)]
     fn new(dir: &Path) -> Arc<Self> {
         Arc::new(Counting {
-            inner: Arc::new(LocalBackend::new(&LocalParams {
-                bucket: dir.join("bucket").to_string_lossy().into_owned(),
-                engine: LocalEngine::Files,
-            })),
+            inner: Arc::new(LocalBackend::new(&LocalParams::new(
+                dir.join("bucket").to_string_lossy().into_owned(),
+                LocalEngine::Files,
+            ))),
             ranges: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
         })
@@ -77,10 +77,7 @@ impl Backend for Counting {
 /// A table of one `Int64` column, two rows to a block.
 async fn numbers(backend: Arc<Counting>, dir: &Path) -> Table {
     let cipher = Cipher::derive("lsm scan passphrase", &[7u8; 16]).unwrap();
-    let schema = Schema::new(vec![ColumnDef {
-        name: "n".into(),
-        kind: ValueKind::Int64,
-    }]);
+    let schema = Schema::new(vec![ColumnDef::new("n", ValueKind::Int64)]);
     let config = TableConfig::new(backend, cipher, "t", dir.join("t.wal"))
         .with_schema(schema)
         .with_rows_per_block(2);

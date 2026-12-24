@@ -25,10 +25,10 @@ fn cipher() -> Cipher {
 /// `docs/acct` holding 2, with the 1 it held in an earlier life archived under
 /// the etag it has now. Returns that etag.
 async fn reused(root: &Path) -> (LocalBackend, String) {
-    let backend = LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    });
+    let backend = LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    ));
     let created = DOCS.put(&backend, &cipher(), "acct", &2u32, None).await.unwrap();
     assert_eq!(created, Cas::Ok);
     let (_, etag) = backend.get("docs/acct.json").await.unwrap();
@@ -89,9 +89,10 @@ async fn an_overwritten_value_is_archived_under_its_own_etag() {
     assert_both_kept(&backend, &etag).await;
 
     // Retention goes by when each value was retired, not by its etag.
-    let config = GcConfig {
-        history_max_age: Some(Duration::from_secs(3600)),
-        ..GcConfig::default()
+    let config = {
+        let mut built = GcConfig::default();
+        built.history_max_age = Some(Duration::from_secs(3600));
+        built
     };
     gc::sweep(&backend, &cipher(), &DOCS, &config).await.unwrap();
     assert_eq!(DOCS.list_versions(&backend, "acct").await.unwrap(), [etag]);

@@ -227,6 +227,7 @@ pub async fn list_all_keys(backend: &dyn Backend, prefix: &str) -> Result<Vec<St
 
 /// What one [`delete_prefix`] sweep did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SweepReport {
     /// Keys handed to [`Backend::delete_many`] across every pass. A key
     /// that needed two passes is counted twice — this measures work done,
@@ -347,6 +348,7 @@ pub(crate) async fn sweep_prefix(backend: &dyn Backend, prefix: &str) -> Result<
 
 /// What [`count_prefix`] found.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PrefixUsage {
     pub objects: u64,
     pub bytes: u64,

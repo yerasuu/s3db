@@ -68,6 +68,7 @@ impl IndexKey for u128 {
 
 /// How a raw claim key becomes a safe path segment.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum Segment {
     /// `raw` must already be a safe path component (no `/`, `\`, control
     /// chars, no leading `.`) — used as-is, after
@@ -126,6 +127,7 @@ impl Segment {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct SecondaryIndex {
     pub root: &'static str,
     pub kind: &'static str,

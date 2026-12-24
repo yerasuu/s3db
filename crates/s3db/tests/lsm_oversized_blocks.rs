@@ -18,10 +18,10 @@ const MIB: usize = 1024 * 1024;
 ///   without `row06`.
 /// - `typed`: a single SSTable of `row00` to `row19`, as [`typed_row`].
 async fn bucket_of(root: &str, dir: &Path) -> Arc<dyn Backend> {
-    let bucket = LocalBackend::new(&LocalParams {
-        bucket: dir.join("bucket").to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    });
+    let bucket = LocalBackend::new(&LocalParams::new(
+        dir.join("bucket").to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    ));
     let stored = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/oversized_blocks")
         .join(root);
@@ -79,11 +79,13 @@ async fn a_table_v0_6_3_could_not_read_back_is_recovered() {
     );
 
     let report = table.recover_oversized(4 * MIB).await.unwrap();
-    let expected = CompactionReport {
-        sstables_before: 2,
-        sstables_after: 1,
-        rows_read: 42,
-        rows_after: 39,
+    let expected = {
+        let mut built = CompactionReport::default();
+        built.sstables_before = 2;
+        built.sstables_after = 1;
+        built.rows_read = 42;
+        built.rows_after = 39;
+        built
     };
     assert_eq!(report, expected);
     for i in 0..40 {
@@ -106,10 +108,7 @@ async fn a_table_v0_6_3_could_not_read_back_is_recovered() {
 async fn a_table_of_one_unreadable_sstable_is_recovered_once() {
     let dir = tempfile::tempdir().unwrap();
     let backend = bucket_of("typed", dir.path()).await;
-    let column = |name: &str, kind| ColumnDef {
-        name: name.into(),
-        kind,
-    };
+    let column = |name: &str, kind| ColumnDef::new(name, kind);
     let schema = Schema::new(vec![column("n", ValueKind::Int64), column("note", ValueKind::Text)]);
     let config = config(&backend, "typed", dir.path()).with_schema(schema);
     let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();

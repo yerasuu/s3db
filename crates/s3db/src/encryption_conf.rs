@@ -79,6 +79,7 @@ pub(crate) const CONFIG_FORMAT: u32 = 1;
 /// Only the operator knows which. Refusing by default puts that decision
 /// where the knowledge is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum BootstrapPolicy {
     /// Refuse to write a new encryption config unless the bucket is empty.
     #[default]

@@ -4,7 +4,7 @@
 use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_collection, restore_collection};
 use s3db::{
     Backend, Cas, Cipher, CipherAlgorithm, Collection, Entity, LocalBackend, LocalEngine, LocalParams, MultiIndex,
-    ReindexConflict, ReindexReport, SecondaryIndex, Segment, ShardedIndex,
+    ReindexReport, SecondaryIndex, Segment, ShardedIndex,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -32,10 +32,10 @@ const SLUGS: SecondaryIndex = SecondaryIndex::new("works.index", "slug", Segment
 const GENRES: MultiIndex = MultiIndex::new("works.index", "genre", Segment::Raw);
 
 fn local(root: &Path) -> LocalBackend {
-    LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    })
+    LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    ))
 }
 
 fn cipher() -> Cipher {
@@ -84,18 +84,22 @@ async fn restored(from: &dyn Backend, to: &dyn Backend, collection: &Collection)
 }
 
 fn all_indexed(entities: u64, indexed: u64) -> ReindexReport {
-    ReindexReport {
-        entities,
-        indexed,
-        conflicts: Vec::new(),
-    }
+    let mut report = ReindexReport::default();
+    report.entities = entities;
+    report.indexed = indexed;
+    report
 }
 
-fn conflict(name: &str, raw: &str) -> ReindexConflict {
-    ReindexConflict {
-        name: name.into(),
-        raw: raw.into(),
-    }
+fn conflict(name: &str, raw: &str) -> (String, String) {
+    (name.into(), raw.into())
+}
+
+fn conflicts(report: &ReindexReport) -> Vec<(String, String)> {
+    report
+        .conflicts
+        .iter()
+        .map(|conflict| (conflict.name.clone(), conflict.raw.clone()))
+        .collect()
 }
 
 async fn reindex_slugs(backend: &dyn Backend) -> anyhow::Result<ReindexReport> {
@@ -154,7 +158,7 @@ async fn a_value_the_index_gives_to_another_is_reported_and_left_alone() {
 
     let report = reindex_slugs(&b).await.unwrap();
     assert_eq!((report.entities, report.indexed), (4, 2));
-    assert_eq!(report.conflicts, [conflict("w2", "same"), conflict("w3", "taken")]);
+    assert_eq!(conflicts(&report), [conflict("w2", "same"), conflict("w3", "taken")]);
     assert_eq!(slug_owner(&b, "same").await.as_deref(), Some("w1"));
     assert_eq!(slug_owner(&b, "taken").await, Some(other));
     assert_eq!(slug_owner(&b, "free").await.as_deref(), Some("w4"));
@@ -210,7 +214,7 @@ async fn a_sharded_index_is_filled_in_whatever_layout_it_has() {
         }
         let report = index.reindex(&b, &c, &WORKS, pointer).await.unwrap();
         assert_eq!((report.entities, report.indexed), (21, 20), "step {step}");
-        assert_eq!(report.conflicts, [conflict("w99", "slug-0")], "step {step}");
+        assert_eq!(conflicts(&report), [conflict("w99", "slug-0")], "step {step}");
         for n in 0..20 {
             let (owner, _) = index.resolve::<String>(&b, &c, &format!("slug-{n}")).await.unwrap();
             assert_eq!(owner, Some(format!("w{n:02}")), "step {step}");

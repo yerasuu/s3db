@@ -7,10 +7,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 async fn open_table(root: &Path) -> Table {
-    let backend: Arc<dyn Backend> = Arc::new(LocalBackend::new(&LocalParams {
-        bucket: root.join("bucket").to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    }));
+    let backend: Arc<dyn Backend> = Arc::new(LocalBackend::new(&LocalParams::new(
+        root.join("bucket").to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    )));
     let cipher = Cipher::from_key(&[7; 32], Default::default());
     Table::open(
         TableConfig::new(backend, cipher, "t", root.join("wal/t.wal")),

@@ -139,17 +139,16 @@ async fn disk_backing_survives_the_memory_cache_never_seeing_it() {
         gets: AtomicUsize::new(0),
     });
     counting.put_cas("a/b/k", b"v1".to_vec(), None).await.unwrap();
-    let cached = CachedBackend::new(
-        counting.clone(),
-        CacheConfig {
-            max_entries: 10,
-            max_bytes: None,
-            ttl: Duration::from_secs(60),
-            backing: CacheBacking::Disk {
-                dir: cache_dir.path().to_path_buf(),
-            },
-        },
-    );
+    let cached = CachedBackend::new(counting.clone(), {
+        let mut built = CacheConfig::default();
+        built.max_entries = 10;
+        built.max_bytes = None;
+        built.ttl = Duration::from_secs(60);
+        built.backing = CacheBacking::Disk {
+            dir: cache_dir.path().to_path_buf(),
+        };
+        built
+    });
 
     let (bytes, _) = cached.get("a/b/k").await.unwrap();
     assert_eq!(bytes, b"v1");
@@ -174,17 +173,16 @@ async fn redb_backing_survives_the_memory_cache_never_seeing_it() {
         gets: AtomicUsize::new(0),
     });
     counting.put_cas("a/b/k", b"v1".to_vec(), None).await.unwrap();
-    let cached = CachedBackend::new(
-        counting.clone(),
-        CacheConfig {
-            max_entries: 10,
-            max_bytes: None,
-            ttl: Duration::from_secs(60),
-            backing: CacheBacking::Redb {
-                dir: cache_dir.path().to_path_buf(),
-            },
-        },
-    );
+    let cached = CachedBackend::new(counting.clone(), {
+        let mut built = CacheConfig::default();
+        built.max_entries = 10;
+        built.max_bytes = None;
+        built.ttl = Duration::from_secs(60);
+        built.backing = CacheBacking::Redb {
+            dir: cache_dir.path().to_path_buf(),
+        };
+        built
+    });
 
     let (bytes, _) = cached.get("a/b/k").await.unwrap();
     assert_eq!(bytes, b"v1");
@@ -213,17 +211,16 @@ async fn redb_backing_evicts_the_least_recently_used() {
     for (k, v) in [("a", "1"), ("b", "2")] {
         counting.put_cas(k, v.as_bytes().to_vec(), None).await.unwrap();
     }
-    let cached = CachedBackend::new(
-        counting.clone(),
-        CacheConfig {
-            max_entries: 1,
-            max_bytes: None,
-            ttl: Duration::from_secs(60),
-            backing: CacheBacking::Redb {
-                dir: cache_dir.path().to_path_buf(),
-            },
-        },
-    );
+    let cached = CachedBackend::new(counting.clone(), {
+        let mut built = CacheConfig::default();
+        built.max_entries = 1;
+        built.max_bytes = None;
+        built.ttl = Duration::from_secs(60);
+        built.backing = CacheBacking::Redb {
+            dir: cache_dir.path().to_path_buf(),
+        };
+        built
+    });
 
     cached.get("a").await.unwrap(); // cache: {a}
     cached.get("b").await.unwrap(); // cache: {b}, a evicted (capacity 1)
@@ -239,15 +236,14 @@ async fn entries_over_ttl_are_treated_as_a_miss() {
         gets: AtomicUsize::new(0),
     });
     counting.put_cas("k", b"v1".to_vec(), None).await.unwrap();
-    let cached = CachedBackend::new(
-        counting.clone(),
-        CacheConfig {
-            max_entries: 10,
-            max_bytes: None,
-            ttl: Duration::from_millis(0),
-            backing: CacheBacking::Memory,
-        },
-    );
+    let cached = CachedBackend::new(counting.clone(), {
+        let mut built = CacheConfig::default();
+        built.max_entries = 10;
+        built.max_bytes = None;
+        built.ttl = Duration::from_millis(0);
+        built.backing = CacheBacking::Memory;
+        built
+    });
 
     cached.get("k").await.unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -269,15 +265,14 @@ async fn max_entries_evicts_the_least_recently_used() {
     for (k, v) in [("a", "1"), ("b", "2")] {
         counting.put_cas(k, v.as_bytes().to_vec(), None).await.unwrap();
     }
-    let cached = CachedBackend::new(
-        counting.clone(),
-        CacheConfig {
-            max_entries: 1,
-            max_bytes: None,
-            ttl: Duration::from_secs(60),
-            backing: CacheBacking::Memory,
-        },
-    );
+    let cached = CachedBackend::new(counting.clone(), {
+        let mut built = CacheConfig::default();
+        built.max_entries = 1;
+        built.max_bytes = None;
+        built.ttl = Duration::from_secs(60);
+        built.backing = CacheBacking::Memory;
+        built
+    });
 
     cached.get("a").await.unwrap(); // cache: {a}
     cached.get("b").await.unwrap(); // cache: {b}, a evicted (capacity 1)

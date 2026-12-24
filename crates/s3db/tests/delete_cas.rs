@@ -15,10 +15,10 @@ use std::time::Duration;
 #[allow(deprecated)]
 fn engines(root: &Path) -> [(&'static str, Arc<dyn Backend>); 2] {
     let backend = |dir: &str, engine| -> Arc<dyn Backend> {
-        Arc::new(LocalBackend::new(&LocalParams {
-            bucket: root.join(dir).to_string_lossy().into_owned(),
+        Arc::new(LocalBackend::new(&LocalParams::new(
+            root.join(dir).to_string_lossy().into_owned(),
             engine,
-        }))
+        )))
     };
     [
         ("files", backend("files", LocalEngine::Files)),

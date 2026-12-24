@@ -10,10 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn open(root: &Path, engine: LocalEngine) -> LocalBackend {
-    LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
-        engine,
-    })
+    LocalBackend::new(&LocalParams::new(root.to_string_lossy().into_owned(), engine))
 }
 
 fn files(root: &Path) -> LocalBackend {

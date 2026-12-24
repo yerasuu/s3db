@@ -17,10 +17,10 @@ fn cipher() -> Cipher {
 
 #[allow(deprecated)]
 fn bucket(dir: &Path) -> Arc<dyn Backend> {
-    Arc::new(LocalBackend::new(&LocalParams {
-        bucket: dir.join("bucket").to_string_lossy().into_owned(),
-        engine: LocalEngine::Files,
-    }))
+    Arc::new(LocalBackend::new(&LocalParams::new(
+        dir.join("bucket").to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    )))
 }
 
 async fn open(backend: Arc<dyn Backend>, dir: &Path) -> Table {
@@ -238,9 +238,10 @@ async fn a_table_behind_a_cache_survives_a_compaction_made_elsewhere() {
 
     let cached = || -> Arc<dyn Backend> {
         // Far longer than the test: only an eviction can refresh the manifest.
-        let config = CacheConfig {
-            ttl: Duration::from_secs(3600),
-            ..CacheConfig::default()
+        let config = {
+            let mut built = CacheConfig::default();
+            built.ttl = Duration::from_secs(3600);
+            built
         };
         Arc::new(CachedBackend::new(bucket(dir.path()), config))
     };

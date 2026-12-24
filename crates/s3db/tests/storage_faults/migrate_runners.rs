@@ -148,14 +148,16 @@ async fn a_resume_changes_the_record_before_it_reads_an_entry() {
     let (backend, cipher) = people(dir.path()).await;
     // Ahead of this clock, so that reading it isn't enough to tell them apart.
     let started_at_ms = u64::MAX / 2;
-    let state = SchemaState {
-        in_progress: Some(InProgress {
-            version: 1,
-            name: "rename".into(),
-            started_at_ms,
-            ..InProgress::default()
-        }),
-        ..SchemaState::default()
+    let state = {
+        let mut outer = SchemaState::default();
+        outer.in_progress = Some({
+            let mut built = InProgress::default();
+            built.version = 1;
+            built.name = "rename".into();
+            built.started_at_ms = started_at_ms;
+            built
+        });
+        outer
     };
     put_json(backend.as_ref(), "people/.schema.json", &state, None, &cipher)
         .await

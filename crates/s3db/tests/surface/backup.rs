@@ -234,16 +234,18 @@ async fn restore_resumes_from_a_checkpoint_instead_of_redoing_completed_work() {
     coll.put(&backend, &cipher, "a", &Widget { count: 999 }, None)
         .await
         .unwrap();
-    let progress = RestoreProgress {
-        backup_id: "backup1".to_string(),
-        started_at_ms: common::now_ms(),
-        phase: RestorePhase::Entities,
-        last_name: Some("a".to_string()),
-        last_key: None,
-        entities_restored: 1,
-        tombstones_restored: 0,
-        history_restored: 0,
-        times_restored: Some(0),
+    let progress = {
+        let mut built = RestoreProgress::default();
+        built.backup_id = "backup1".to_string();
+        built.started_at_ms = common::now_ms();
+        built.phase = RestorePhase::Entities;
+        built.last_name = Some("a".to_string());
+        built.last_key = None;
+        built.entities_restored = 1;
+        built.tombstones_restored = 0;
+        built.history_restored = 0;
+        built.times_restored = Some(0);
+        built
     };
     put_json(&backend, "widgets/.restore.json", &progress, None, &cipher)
         .await
@@ -300,10 +302,11 @@ async fn restore_refuses_a_different_backup_id_while_one_is_in_progress() {
     .await
     .unwrap();
 
-    let progress = RestoreProgress {
-        backup_id: "backup1".to_string(),
-        started_at_ms: common::now_ms(),
-        ..RestoreProgress::default()
+    let progress = {
+        let mut built = RestoreProgress::default();
+        built.backup_id = "backup1".to_string();
+        built.started_at_ms = common::now_ms();
+        built
     };
     put_json(&backend, "widgets/.restore.json", &progress, None, &cipher)
         .await

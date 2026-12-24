@@ -17,10 +17,10 @@ const MAX_AGE: Duration = Duration::from_millis(1);
 const ASIDE: &str = ".conf/txn-update-aborted/00-0.json";
 
 fn files(root: &Path) -> Arc<dyn Backend> {
-    Arc::new(LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
-        engine: LocalEngine::Files,
-    }))
+    Arc::new(LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    )))
 }
 
 fn cipher() -> Cipher {
@@ -64,9 +64,10 @@ async fn assert_run_is_undone(key: &str) {
 
 fn bare_and_decorated(root: &Path, spool: &Path) -> [Arc<dyn Backend>; 2] {
     let backend = files(root);
-    let config = ResilienceConfig {
-        local_dir: spool.into(),
-        ..ResilienceConfig::default()
+    let config = {
+        let mut built = ResilienceConfig::default();
+        built.local_dir = spool.into();
+        built
     };
     let stack = build_resilient_backend(backend.clone(), config, Arc::new(NoopMetrics));
     [backend, stack.backend]

@@ -15,10 +15,10 @@ struct User {
 }
 
 fn backend(root: &Path) -> LocalBackend {
-    LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    })
+    LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    ))
 }
 
 #[tokio::test]

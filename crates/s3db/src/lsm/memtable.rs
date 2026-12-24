@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 /// nothing would fall through to an older SSTable's now-stale value instead
 /// of correctly seeing "deleted."
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub enum MemValue {
     Put(Vec<u8>),
     Tombstone,

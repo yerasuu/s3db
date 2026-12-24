@@ -26,6 +26,7 @@ pub const DEFAULT_BACKEND_ID: &str = "primary";
 /// same way two tables already don't collide sharing one backend with
 /// different `root`s (see `Table`'s own module doc).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TableLocation {
     pub backend_id: String,
     pub root: String,

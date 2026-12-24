@@ -176,18 +176,21 @@ async fn an_interrupted_pass_resumes_from_its_cursor() {
             .await
             .unwrap();
     }
-    let interrupted = s3db::migrate::SchemaState {
-        version: 0,
-        applied: Vec::new(),
-        in_progress: Some(s3db::migrate::InProgress {
-            version: 1,
-            name: "v1".to_string(),
-            started_at_ms: 1,
-            last_name: Some("w0001".to_string()),
-            entries_rewritten: 2,
-            pending: None,
-        }),
-        ..Default::default()
+    let interrupted = {
+        let mut outer = s3db::migrate::SchemaState::default();
+        outer.version = 0;
+        outer.applied = Vec::new();
+        outer.in_progress = Some({
+            let mut built = s3db::migrate::InProgress::default();
+            built.version = 1;
+            built.name = "v1".to_string();
+            built.started_at_ms = 1;
+            built.last_name = Some("w0001".to_string());
+            built.entries_rewritten = 2;
+            built.pending = None;
+            built
+        });
+        outer
     };
     s3db::payload::put_json(
         backend.as_ref(),
@@ -235,18 +238,21 @@ async fn a_cursor_from_a_different_version_is_refused_not_discarded() {
     s3db::payload::put_json(
         backend.as_ref(),
         &format!("{}/.schema.json", WORKS.prefix),
-        &s3db::migrate::SchemaState {
-            version: 0,
-            applied: Vec::new(),
-            in_progress: Some(s3db::migrate::InProgress {
-                version: 7,
-                name: "someone else".to_string(),
-                started_at_ms: 1,
-                last_name: None,
-                entries_rewritten: 0,
-                pending: None,
-            }),
-            ..Default::default()
+        &{
+            let mut outer = s3db::migrate::SchemaState::default();
+            outer.version = 0;
+            outer.applied = Vec::new();
+            outer.in_progress = Some({
+                let mut built = s3db::migrate::InProgress::default();
+                built.version = 7;
+                built.name = "someone else".to_string();
+                built.started_at_ms = 1;
+                built.last_name = None;
+                built.entries_rewritten = 0;
+                built.pending = None;
+                built
+            });
+            outer
         },
         None,
         &cipher,

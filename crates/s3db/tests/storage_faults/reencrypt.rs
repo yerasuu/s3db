@@ -58,9 +58,10 @@ async fn run(backend: &Faulty, ring: &KeyRing) -> anyhow::Result<ReencryptReport
 
 async fn sweep_now(backend: &Faulty, cipher: &Cipher, collection: &Collection) {
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let config = GcConfig {
-        tombstone_retry_age: Duration::ZERO,
-        ..GcConfig::default()
+    let config = {
+        let mut built = GcConfig::default();
+        built.tombstone_retry_age = Duration::ZERO;
+        built
     };
     sweep(backend, cipher, collection, &config).await.unwrap();
 }
@@ -150,10 +151,10 @@ async fn the_delete_of_one_entry_is_not_passed_on_to_another() {
         objects.push((key, body, Some("1".to_string())));
     }
     let old = tempfile::tempdir().unwrap();
-    let loader = RedbBackend::new(&LocalParams {
-        bucket: old.path().to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    });
+    let loader = RedbBackend::new(&LocalParams::new(
+        old.path().to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    ));
     loader.bulk_load_with_etags(objects, 1).await.unwrap();
     drop(loader);
     let (backend, _) = Faulty::new(old.path());

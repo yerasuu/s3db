@@ -3,12 +3,7 @@
 use s3db::{R2Params, S3Backend};
 
 fn params(account_id: &str) -> R2Params {
-    R2Params {
-        bucket: "bucket".into(),
-        account_id: account_id.into(),
-        access_key_id: "key".into(),
-        secret_access_key: "secret".to_string().into(),
-    }
+    R2Params::new("bucket", account_id, "key", "secret".to_string().into())
 }
 
 #[test]

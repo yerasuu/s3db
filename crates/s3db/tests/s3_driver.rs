@@ -71,14 +71,13 @@ impl Stub {
                 tokio::spawn(Arc::clone(&accepting).serve(socket));
             }
         });
-        let backend = build_backend(&BackendConfig::S3(S3Params {
-            bucket: "b".to_string(),
-            region: None,
-            endpoint_url: Some(format!("http://{addr}")),
-            access_key_id: "AKIDEXAMPLE".to_string(),
-            secret_access_key: "secret".to_string().into(),
-            path_style: true,
-            allow_insecure_http: true,
+        let backend = build_backend(&BackendConfig::S3({
+            let mut built = S3Params::new("b", "AKIDEXAMPLE", "secret".to_string().into());
+            built.region = None;
+            built.endpoint_url = Some(format!("http://{addr}"));
+            built.path_style = true;
+            built.allow_insecure_http = true;
+            built
         }))
         .unwrap();
         (stub, backend)

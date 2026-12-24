@@ -48,9 +48,10 @@ async fn sweep_retries_an_aged_pending_delete() {
     // already Purged after `delete` -- age it out immediately with a
     // zero retry threshold instead, which exercises the same "past
     // due" branch regardless of purge_state.
-    let config = GcConfig {
-        tombstone_retry_age: Duration::ZERO,
-        ..GcConfig::default()
+    let config = {
+        let mut built = GcConfig::default();
+        built.tombstone_retry_age = Duration::ZERO;
+        built
     };
     let report = sweep(&backend, &cipher, &coll, &config).await.unwrap();
     assert_eq!(
@@ -70,9 +71,10 @@ async fn sweep_forgets_an_aged_purged_tombstone() {
     coll.delete(&backend, &cipher, "a").await.unwrap(); // LocalBackend confirms -> tombstone is Purged
     tokio::time::sleep(Duration::from_millis(5)).await; // ensure strictly past a zero-width grace period
 
-    let config = GcConfig {
-        tombstone_purge_age: Duration::ZERO,
-        ..GcConfig::default()
+    let config = {
+        let mut built = GcConfig::default();
+        built.tombstone_purge_age = Duration::ZERO;
+        built
     };
     let report = sweep(&backend, &cipher, &coll, &config).await.unwrap();
     assert_eq!(report.tombstones_forgotten, 1);
@@ -97,9 +99,10 @@ async fn sweep_prunes_old_history_when_enabled() {
     // rather than racing to land in the same millisecond.
     tokio::time::sleep(Duration::from_millis(5)).await;
 
-    let config = GcConfig {
-        history_max_age: Some(Duration::ZERO),
-        ..GcConfig::default()
+    let config = {
+        let mut built = GcConfig::default();
+        built.history_max_age = Some(Duration::ZERO);
+        built
     };
     let report = sweep(&backend, &cipher, &coll, &config).await.unwrap();
     assert_eq!(report.history_versions_pruned, 1);
@@ -124,9 +127,10 @@ async fn sweep_never_prunes_history_a_live_snapshot_still_needs() {
         .await
         .unwrap();
 
-    let config = GcConfig {
-        history_max_age: Some(Duration::ZERO),
-        ..GcConfig::default()
+    let config = {
+        let mut built = GcConfig::default();
+        built.history_max_age = Some(Duration::ZERO);
+        built
     };
     let report = sweep(&backend, &cipher, &coll, &config).await.unwrap();
     assert_eq!(

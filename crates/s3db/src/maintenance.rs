@@ -29,6 +29,7 @@ use std::time::SystemTime;
 
 /// One collection's maintenance outcome.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MaintenanceReport {
     pub gc: GcReport,
     /// Look at its [`ExpiryReport::failures`]: they are no error of

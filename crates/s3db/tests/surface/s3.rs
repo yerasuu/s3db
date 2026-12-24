@@ -5,14 +5,13 @@ use s3db::config::S3Params;
 use s3db::*;
 
 fn params(endpoint: Option<&str>, allow_insecure_http: bool) -> S3Params {
-    S3Params {
-        bucket: "b".to_string(),
-        region: Some("us-east-1".to_string()),
-        endpoint_url: endpoint.map(str::to_string),
-        access_key_id: "AKIA".to_string(),
-        secret_access_key: "s3cret".to_string().into(),
-        path_style: true,
-        allow_insecure_http,
+    {
+        let mut built = S3Params::new("b", "AKIA", "s3cret".to_string().into());
+        built.region = Some("us-east-1".to_string());
+        built.endpoint_url = endpoint.map(str::to_string);
+        built.path_style = true;
+        built.allow_insecure_http = allow_insecure_http;
+        built
     }
 }
 

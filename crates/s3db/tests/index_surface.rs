@@ -5,10 +5,7 @@
 use s3db::{Cipher, LocalBackend, LocalEngine, LocalParams, MultiIndex, SecondaryIndex, Segment, put_json};
 
 fn backend(root: &std::path::Path, engine: LocalEngine) -> LocalBackend {
-    LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().to_string(),
-        engine,
-    })
+    LocalBackend::new(&LocalParams::new(root.to_string_lossy().to_string(), engine))
 }
 
 fn cipher() -> Cipher {

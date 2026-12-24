@@ -57,10 +57,10 @@ impl Overtaken {
     #[allow(deprecated)]
     fn new(dir: &Path, taker: &'static str) -> Self {
         Overtaken {
-            inner: Arc::new(LocalBackend::new(&LocalParams {
-                bucket: dir.to_string_lossy().into_owned(),
-                engine: LocalEngine::Files,
-            })),
+            inner: Arc::new(LocalBackend::new(&LocalParams::new(
+                dir.to_string_lossy().into_owned(),
+                LocalEngine::Files,
+            ))),
             taker,
             after_next_write: AtomicBool::new(false),
             next_write: Mutex::new(None),

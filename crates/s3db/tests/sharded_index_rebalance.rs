@@ -135,10 +135,10 @@ impl Backend for Hooked {
 }
 
 fn local(root: &Path) -> Arc<dyn Backend> {
-    Arc::new(LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    }))
+    Arc::new(LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    )))
 }
 
 fn cipher() -> Cipher {

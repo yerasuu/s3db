@@ -9,10 +9,7 @@ use s3db::index::Segment;
 use std::sync::Arc;
 
 fn backend_and_cipher(root: &std::path::Path, engine: LocalEngine) -> (LocalBackend, Cipher) {
-    let backend = LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().to_string(),
-        engine,
-    });
+    let backend = LocalBackend::new(&LocalParams::new(root.to_string_lossy().to_string(), engine));
     let cipher = Cipher::derive("test passphrase", &[9u8; s3db::cipher::SALT_LEN]).unwrap();
     (backend, cipher)
 }
@@ -227,10 +224,10 @@ async fn put_with_index_on_files_reports_no_native_capability() {
 #[tokio::test]
 async fn the_transaction_survives_the_whole_resilience_stack() {
     let dir = tempfile::tempdir().unwrap();
-    let raw: Arc<dyn Backend> = Arc::new(s3db::LocalBackend::new(&s3db::config::LocalParams {
-        bucket: dir.path().to_string_lossy().to_string(),
-        engine: s3db::config::LocalEngine::Redb,
-    }));
+    let raw: Arc<dyn Backend> = Arc::new(s3db::LocalBackend::new(&s3db::config::LocalParams::new(
+        dir.path().to_string_lossy().to_string(),
+        s3db::config::LocalEngine::Redb,
+    )));
     let stacked = s3db::resilience::build_resilient_backend(
         raw,
         s3db::resilience::ResilienceConfig::default(),
@@ -267,10 +264,10 @@ async fn the_transaction_survives_the_whole_resilience_stack() {
 #[tokio::test]
 async fn a_batch_through_a_cache_invalidates_what_it_touched() {
     let dir = tempfile::tempdir().unwrap();
-    let raw: Arc<dyn Backend> = Arc::new(s3db::LocalBackend::new(&s3db::config::LocalParams {
-        bucket: dir.path().to_string_lossy().to_string(),
-        engine: s3db::config::LocalEngine::Redb,
-    }));
+    let raw: Arc<dyn Backend> = Arc::new(s3db::LocalBackend::new(&s3db::config::LocalParams::new(
+        dir.path().to_string_lossy().to_string(),
+        s3db::config::LocalEngine::Redb,
+    )));
     raw.put_cas("k", b"old".to_vec(), None).await.unwrap();
     let cached: Arc<dyn Backend> = Arc::new(s3db::cache::CachedBackend::new(
         Arc::clone(&raw),
@@ -301,10 +298,10 @@ async fn a_batch_through_a_cache_invalidates_what_it_touched() {
 #[tokio::test]
 async fn a_backend_without_the_capability_still_answers_none() {
     let dir = tempfile::tempdir().unwrap();
-    let files: Arc<dyn Backend> = Arc::new(s3db::LocalBackend::new(&s3db::config::LocalParams {
-        bucket: dir.path().to_string_lossy().to_string(),
-        engine: s3db::config::LocalEngine::Files,
-    }));
+    let files: Arc<dyn Backend> = Arc::new(s3db::LocalBackend::new(&s3db::config::LocalParams::new(
+        dir.path().to_string_lossy().to_string(),
+        s3db::config::LocalEngine::Files,
+    )));
     assert!(
         files.as_atomic().is_none(),
         "the files engine has no native transaction"

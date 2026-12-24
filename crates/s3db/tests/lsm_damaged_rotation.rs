@@ -56,10 +56,10 @@ fn interrupted_flush(rotating: &Path) -> u64 {
 }
 
 async fn rows_and_warnings(dir: &Path) -> (usize, Vec<String>) {
-    let backend: Arc<dyn Backend> = Arc::new(LocalBackend::new(&LocalParams {
-        bucket: dir.join("bucket").to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    }));
+    let backend: Arc<dyn Backend> = Arc::new(LocalBackend::new(&LocalParams::new(
+        dir.join("bucket").to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    )));
     let warnings = Warnings::default();
     let _guard = tracing::subscriber::set_default(warnings.clone());
     let table = Table::open(

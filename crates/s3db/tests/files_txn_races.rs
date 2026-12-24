@@ -129,10 +129,10 @@ impl Backend for Interrupted {
 }
 
 fn files(root: &Path) -> Arc<dyn Backend> {
-    Arc::new(LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
-        engine: LocalEngine::Files,
-    }))
+    Arc::new(LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    )))
 }
 
 fn cipher() -> Cipher {
@@ -216,9 +216,10 @@ async fn an_update_racing_a_clashing_creation_never_gets_stuck() {
                     let backend = files(dir.path());
                     let (mut racing, created) = interrupted(&backend, step, other, theirs);
                     if decorated {
-                        let config = ResilienceConfig {
-                            local_dir: spool.path().into(),
-                            ..ResilienceConfig::default()
+                        let config = {
+                            let mut built = ResilienceConfig::default();
+                            built.local_dir = spool.path().into();
+                            built
                         };
                         racing = build_resilient_backend(racing, config, Arc::new(NoopMetrics)).backend;
                     }

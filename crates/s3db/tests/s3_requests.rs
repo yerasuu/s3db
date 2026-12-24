@@ -56,14 +56,13 @@ async fn server(reply: impl Fn(usize) -> (u16, String) + Send + 'static) -> (S3B
             stream.write_all(response.as_bytes()).await.unwrap();
         }
     });
-    let backend = S3Backend::new(&S3Params {
-        bucket: "b".to_string(),
-        region: Some("us-east-1".to_string()),
-        endpoint_url: Some(format!("http://{address}")),
-        access_key_id: "AKIA".to_string(),
-        secret_access_key: "s3cret".to_string().into(),
-        path_style: true,
-        allow_insecure_http: true,
+    let backend = S3Backend::new(&{
+        let mut built = S3Params::new("b", "AKIA", "s3cret".to_string().into());
+        built.region = Some("us-east-1".to_string());
+        built.endpoint_url = Some(format!("http://{address}"));
+        built.path_style = true;
+        built.allow_insecure_http = true;
+        built
     })
     .unwrap();
     (backend, seen)
@@ -81,13 +80,7 @@ fn unavailable(_: usize) -> (u16, String) {
 async fn a_delete_the_retry_layer_retries_is_not_retried_by_the_driver_too() {
     let (backend, seen) = server(unavailable).await;
     let outcome = retrying(backend).delete("k").await.unwrap();
-    assert_eq!(
-        outcome,
-        DeleteOutcome {
-            attempted: 1,
-            confirmed: 0
-        }
-    );
+    assert_eq!(outcome, DeleteOutcome::new(1, 0));
     assert_eq!(seen.lock().unwrap().len(), 3);
 }
 
@@ -175,13 +168,7 @@ async fn a_retried_batch_delete_sends_only_the_keys_that_failed() {
     .await;
     let keys = ["first".to_string(), "second".to_string()];
     let outcome = retrying(backend).delete_many(&keys).await.unwrap();
-    assert_eq!(
-        outcome,
-        DeleteOutcome {
-            attempted: 2,
-            confirmed: 2
-        }
-    );
+    assert_eq!(outcome, DeleteOutcome::new(2, 2));
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
     assert!(seen[1].1.contains("<Key>second</Key>"), "{}", seen[1].1);
@@ -268,10 +255,7 @@ async fn a_write_to_a_key_too_long_for_s3_does_not_stay_queued() {
 async fn a_queued_write_to_a_key_too_long_for_s3_is_set_aside() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("spool");
-    let params = |engine| LocalParams {
-        bucket: dir.path().join("data").to_string_lossy().into_owned(),
-        engine,
-    };
+    let params = |engine| LocalParams::new(dir.path().join("data").to_string_lossy().into_owned(), engine);
     // Data of the other engine makes this one refuse whatever the key is, which
     // queues the write without ever judging the key.
     let redb = LocalBackend::new(&params(LocalEngine::Redb));

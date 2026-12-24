@@ -29,6 +29,7 @@ const RESTORE_PAGE: usize = 200;
 /// crash during entities never has to also redo tombstones that hadn't started
 /// yet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum RestorePhase {
     #[default]
     Entities,
@@ -49,6 +50,7 @@ pub enum RestorePhase {
 /// tombstone the manifest says should exist has been accounted for (see
 /// [`restore_collection`]'s post-restore check).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub struct RestoreProgress {
     pub backup_id: String,
     pub started_at_ms: u64,

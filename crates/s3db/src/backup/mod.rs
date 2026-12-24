@@ -72,6 +72,7 @@ use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum BackupConsistency {
     /// `scroll` run without coordination against concurrent writes. Every
     /// entity individually consistent (read whole), but the set as a whole
@@ -96,6 +97,7 @@ pub enum BackupKind {
 /// checks the returned etag before touching a `Default`-constructed
 /// manifest's fields.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub struct BackupManifest {
     pub backup_id: String,
     /// `None` in a backup taken by 0.7.x or earlier, which didn't record it.

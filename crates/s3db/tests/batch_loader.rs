@@ -64,9 +64,7 @@ async fn load_many_spawns_no_more_tasks_than_the_budget_allows() {
     });
     let backend: Arc<dyn Backend> = gated.clone();
     let cipher = Arc::new(Cipher::derive("test passphrase", &[5u8; SALT_LEN]).unwrap());
-    let loader = BatchLoader::new(MemoryBudget {
-        max_buffer_bytes: 3 * MAX_OBJECT_BYTES,
-    });
+    let loader = BatchLoader::new(MemoryBudget::new(3 * MAX_OBJECT_BYTES));
 
     let load = tokio::spawn({
         let backend = backend.clone();

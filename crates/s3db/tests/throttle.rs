@@ -69,12 +69,15 @@ impl Backend for Moody {
 const OPEN_FOR: Duration = Duration::from_millis(300);
 
 fn config() -> ResilienceConfig {
-    ResilienceConfig {
-        circuit_breaker: CircuitBreakerConfig {
-            failure_threshold: 2,
-            open_duration: OPEN_FOR,
-        },
-        ..ResilienceConfig::default()
+    {
+        let mut outer = ResilienceConfig::default();
+        outer.circuit_breaker = {
+            let mut built = CircuitBreakerConfig::default();
+            built.failure_threshold = 2;
+            built.open_duration = OPEN_FOR;
+            built
+        };
+        outer
     }
 }
 
@@ -139,11 +142,12 @@ async fn a_permanent_error_does_not_reset_the_failure_count() {
 #[tokio::test]
 async fn out_of_range_concurrency_limits_still_let_calls_through() {
     for limit in [0, usize::MAX] {
-        let config = ResilienceConfig {
-            max_concurrent_get: limit,
-            max_concurrent_put: limit,
-            max_concurrent_list: limit,
-            ..config()
+        let config = {
+            let mut built = config();
+            built.max_concurrent_get = limit;
+            built.max_concurrent_put = limit;
+            built.max_concurrent_list = limit;
+            built
         };
         let throttled = ThrottledBackend::new(Arc::new(Moody::default()), &config);
         tokio::time::timeout(Duration::from_secs(5), async {

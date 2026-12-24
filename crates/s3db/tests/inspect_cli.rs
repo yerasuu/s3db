@@ -19,10 +19,10 @@ struct Widget {
 }
 
 fn backend(root: &std::path::Path) -> LocalBackend {
-    LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().to_string(),
-        engine: LocalEngine::Files,
-    })
+    LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().to_string(),
+        LocalEngine::Files,
+    ))
 }
 
 /// A bucket with three widgets and a schema baseline.
@@ -95,10 +95,10 @@ async fn lists_counts_and_decrypts() {
 #[tokio::test]
 async fn local_reads_a_redb_directory() {
     let dir = tempfile::tempdir().unwrap();
-    let redb = LocalBackend::new(&LocalParams {
-        bucket: dir.path().to_string_lossy().to_string(),
-        engine: LocalEngine::Redb,
-    });
+    let redb = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().to_string(),
+        LocalEngine::Redb,
+    ));
     let cipher = s3db::bootstrap::get_or_create_cipher(&redb, PASSPHRASE).await.unwrap();
     WIDGETS
         .put(&redb, &cipher, "w1", &Widget { count: 1 }, None)

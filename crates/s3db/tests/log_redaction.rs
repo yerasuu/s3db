@@ -96,10 +96,10 @@ async fn warnings_name_the_area_of_a_key_but_never_the_key() {
     // A delete the local driver can only report as unconfirmed: a directory
     // sits where the object's file was.
     let dir = tempfile::tempdir().unwrap();
-    let local = LocalBackend::new(&LocalParams {
-        bucket: dir.path().to_string_lossy().into_owned(),
-        engine: LocalEngine::Files,
-    });
+    let local = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    ));
     let key = "repos/alice-secret-project";
     local.put_cas(key, b"v".to_vec(), None).await.unwrap();
     std::fs::remove_file(dir.path().join(key)).unwrap();
@@ -134,10 +134,7 @@ async fn a_queued_write_that_retrying_will_not_fix_is_a_warning() {
     let capture = Capture::default();
     let _guard = tracing::subscriber::set_default(capture.clone());
     let dir = tempfile::tempdir().unwrap();
-    let params = |engine| LocalParams {
-        bucket: dir.path().join("data").to_string_lossy().into_owned(),
-        engine,
-    };
+    let params = |engine| LocalParams::new(dir.path().join("data").to_string_lossy().into_owned(), engine);
     // Data of the other engine makes this one refuse until the configuration
     // changes, which keeps the write queued: one to a key it could
     // never hold is set aside.
@@ -168,10 +165,10 @@ async fn an_old_transaction_that_is_given_up_is_a_warning() {
     let capture = Capture::default();
     let _guard = tracing::subscriber::set_default(capture.clone());
     let dir = tempfile::tempdir().unwrap();
-    let backend = LocalBackend::new(&LocalParams {
-        bucket: dir.path().to_string_lossy().into_owned(),
-        engine: LocalEngine::Files,
-    });
+    let backend = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    ));
     let cipher = Cipher::from_key(&[7; 32], s3db::CipherAlgorithm::default());
     let record = serde_json::json!({
         "txn_id": "old",
@@ -200,10 +197,10 @@ async fn a_value_set_aside_is_a_warning_naming_its_object() {
     let capture = Capture::default();
     let _guard = tracing::subscriber::set_default(capture.clone());
     let dir = tempfile::tempdir().unwrap();
-    let backend = LocalBackend::new(&LocalParams {
-        bucket: dir.path().to_string_lossy().into_owned(),
-        engine: LocalEngine::Files,
-    });
+    let backend = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    ));
     let cipher = Cipher::from_key(&[7; 32], s3db::CipherAlgorithm::default());
     let key = "people//alice";
     let record = serde_json::json!({

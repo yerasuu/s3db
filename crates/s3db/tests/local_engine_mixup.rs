@@ -6,10 +6,7 @@ use s3db::{Backend, FilesBackend, LocalEngine, LocalParams, RedbBackend};
 use std::path::Path;
 
 fn params(root: &Path, engine: LocalEngine) -> LocalParams {
-    LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
-        engine,
-    }
+    LocalParams::new(root.to_string_lossy().into_owned(), engine)
 }
 
 fn files(root: &Path) -> FilesBackend {

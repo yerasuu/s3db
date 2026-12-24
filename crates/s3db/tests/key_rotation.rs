@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 const CONFIG_KEY: &str = ".conf/encryption.json";
 
 fn backend(root: &Path) -> LocalBackend {
-    LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    })
+    LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    ))
 }
 
 fn passphrases(retired: &[(&str, &str)]) -> HashMap<String, String> {
@@ -338,10 +338,11 @@ async fn scan_key_usage_reads_only_the_start_of_a_large_stream() {
     rotate(&backend, &mut ring, "p2").await.unwrap();
     put_stream_sealed(&backend, ring.active_only(), "data/new-stream", &vec![7; 3 * CHUNK]).await;
 
-    let expected = KeyUsageReport {
-        checked: 4,
-        still_encrypted_under_this_key: 3,
-        ..KeyUsageReport::default()
+    let expected = {
+        let mut built = KeyUsageReport::default();
+        built.checked = 4;
+        built.still_encrypted_under_this_key = 3;
+        built
     };
     assert_eq!(scan_key_usage(&backend, &ring, &k1, "data/").await.unwrap(), expected);
     let read = std::mem::take(&mut *backend.read.lock().unwrap());

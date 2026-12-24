@@ -82,10 +82,10 @@ impl Backend for Bucket {
 }
 
 async fn bucket(dir: &Path) -> (Arc<Bucket>, KeyRing) {
-    let inner = LocalBackend::new(&LocalParams {
-        bucket: dir.join("bucket").to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    });
+    let inner = LocalBackend::new(&LocalParams::new(
+        dir.join("bucket").to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    ));
     let bucket = Arc::new(Bucket {
         inner,
         writes_left: AtomicU32::new(u32::MAX),
@@ -433,10 +433,11 @@ async fn what_something_unfinished_relies_on_is_left_alone() {
         NOTES.put(b, &old_cipher, name, &1u32, None).await.unwrap();
     }
     let etag = b.get("notes/deleted.json").await.unwrap().1;
-    let owed = Tombstone {
-        restore_etag: etag,
-        purge_state: PurgeState::Pending,
-        ..Tombstone::default()
+    let owed = {
+        let mut built = Tombstone::default();
+        built.restore_etag = etag;
+        built.purge_state = PurgeState::Pending;
+        built
     };
     put_json(b, "notes/.deleted/deleted.json", &owed, None, &old_cipher)
         .await
@@ -503,10 +504,10 @@ async fn an_object_over_the_given_size_is_reported_and_not_read() {
 #[allow(deprecated)] // the engine that has keys it can never store
 async fn a_value_set_aside_moves_to_the_new_key() {
     let dir = tempfile::tempdir().unwrap();
-    let bucket = LocalBackend::new(&LocalParams {
-        bucket: dir.path().to_string_lossy().into_owned(),
-        engine: LocalEngine::Files,
-    });
+    let bucket = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    ));
     let b: &dyn Backend = &bucket;
     let mut ring = get_or_create_keyring(b, "p1", &HashMap::new()).await.unwrap();
     let old_cipher = ring.cipher().unwrap();

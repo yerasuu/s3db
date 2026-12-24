@@ -10,10 +10,7 @@ use std::path::Path;
 const ENGINES: [LocalEngine; 2] = [LocalEngine::Files, LocalEngine::Redb];
 
 fn open(root: &Path, engine: LocalEngine) -> LocalBackend {
-    LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
-        engine,
-    })
+    LocalBackend::new(&LocalParams::new(root.to_string_lossy().into_owned(), engine))
 }
 
 /// Writes `key` exactly as releases up to 0.6.3 left it on disk.
@@ -31,6 +28,7 @@ fn write_old_format(root: &Path, engine: LocalEngine, key: &str, body: &[u8], ve
             txn.open_table(table).unwrap().insert(key, (version, body)).unwrap();
             txn.commit().unwrap();
         }
+        other => panic!("{other:?}: an engine this test doesn't know"),
     }
 }
 
@@ -48,6 +46,7 @@ fn delete_old_format(root: &Path, engine: LocalEngine, key: &str) {
             txn.open_table(table).unwrap().remove(key).unwrap();
             txn.commit().unwrap();
         }
+        other => panic!("{other:?}: an engine this test doesn't know"),
     }
 }
 
@@ -244,10 +243,10 @@ async fn restore_brings_back_the_generation_deleted_last() {
 #[tokio::test]
 async fn a_bulk_load_does_not_reissue_versions_deleted_from_that_database() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = RedbBackend::new(&LocalParams {
-        bucket: dir.path().to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    });
+    let backend = RedbBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    ));
     backend.put_cas("k", b"first".to_vec(), None).await.unwrap();
     let stale = etag(&backend, "k").await;
     backend.delete("k").await.unwrap();

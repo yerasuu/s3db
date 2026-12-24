@@ -121,11 +121,12 @@ async fn other_writes_are_still_replayed() {
 
 /// The stack a server runs, with one retry.
 fn resilient(faulty: &Arc<Faulty>, root: &Path) -> ResilientBackend {
-    let config = ResilienceConfig {
-        local_dir: root.to_path_buf(),
-        max_retries: 1,
-        base_backoff: Duration::from_millis(1),
-        ..Default::default()
+    let config = {
+        let mut built = ResilienceConfig::default();
+        built.local_dir = root.to_path_buf();
+        built.max_retries = 1;
+        built.base_backoff = Duration::from_millis(1);
+        built
     };
     build_resilient_backend(faulty.clone(), config, Arc::new(NoopMetrics))
 }

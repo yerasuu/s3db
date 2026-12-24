@@ -14,10 +14,10 @@ fn cipher() -> Cipher {
 
 #[allow(deprecated)]
 fn bucket(dir: &Path) -> Arc<dyn Backend> {
-    Arc::new(LocalBackend::new(&LocalParams {
-        bucket: dir.join("bucket").to_string_lossy().into_owned(),
-        engine: LocalEngine::Files,
-    }))
+    Arc::new(LocalBackend::new(&LocalParams::new(
+        dir.join("bucket").to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    )))
 }
 
 fn config(dir: &Path, wal: &str) -> TableConfig {
@@ -33,9 +33,10 @@ async fn an_index_is_published_and_read_from_another_handle() {
     let reader = SecondaryLsmIndex::open_read_only(config(dir.path(), "reader.wal"))
         .await
         .unwrap();
-    let publish = LsmMaintenanceConfig {
-        flush_even_if_small: true,
-        ..Default::default()
+    let publish = {
+        let mut built = LsmMaintenanceConfig::default();
+        built.flush_even_if_small = true;
+        built
     };
 
     writer.put(b"open", b"row0").await.unwrap();

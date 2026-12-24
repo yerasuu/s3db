@@ -9,10 +9,10 @@ use std::time::Duration;
 #[tokio::test]
 async fn sweep_deletes_expired_leases_and_keeps_live_ones() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = LocalBackend::new(&LocalParams {
-        bucket: dir.path().to_string_lossy().into_owned(),
-        engine: LocalEngine::Files,
-    });
+    let backend = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    ));
     let cipher = Cipher::derive("test passphrase", &[11u8; SALT_LEN]).unwrap();
     ReadSnapshot::open(&backend, &cipher, Duration::ZERO).await.unwrap();
     let live = ReadSnapshot::open(&backend, &cipher, Duration::from_secs(300))

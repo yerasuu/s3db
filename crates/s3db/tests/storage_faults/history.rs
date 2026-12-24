@@ -17,10 +17,10 @@ const ENTRY: &str = "counters/a.json";
 /// A backend with the native transaction `put_with_index` needs, which `Faulty`
 /// doesn't pass on.
 fn native(root: &Path) -> (LocalBackend, Cipher) {
-    let backend = LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    });
+    let backend = LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    ));
     (backend, Cipher::from_key(&[7; 32], CipherAlgorithm::default()))
 }
 
@@ -245,9 +245,10 @@ async fn the_history_sweep_keeps_a_version_replaced_while_it_runs() {
         increment(&COUNTERS, other.as_ref(), &other_cipher).await.unwrap();
     };
     backend.next(Op::Get, ENTRY, Fault::After(Box::pin(overwrites)));
-    let config = GcConfig {
-        history_max_age: Some(Duration::ZERO),
-        ..GcConfig::default()
+    let config = {
+        let mut built = GcConfig::default();
+        built.history_max_age = Some(Duration::ZERO);
+        built
     };
     sweep(backend.as_ref(), &cipher, &COUNTERS, &config).await.unwrap();
 

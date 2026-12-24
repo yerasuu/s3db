@@ -5,10 +5,10 @@ use s3db::*;
 use std::path::Path;
 
 fn backend(root: &Path) -> FilesBackend {
-    FilesBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().to_string(),
-        engine: LocalEngine::Files,
-    })
+    FilesBackend::new(&LocalParams::new(
+        root.to_string_lossy().to_string(),
+        LocalEngine::Files,
+    ))
 }
 
 #[tokio::test]

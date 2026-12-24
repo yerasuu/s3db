@@ -94,9 +94,10 @@ async fn a_failed_delete_does_not_date_the_one_that_lands_later() {
 
         let snapshot = open(&backend, &cipher).await;
         if by_sweep {
-            let config = GcConfig {
-                tombstone_retry_age: Duration::ZERO,
-                ..GcConfig::default()
+            let config = {
+                let mut built = GcConfig::default();
+                built.tombstone_retry_age = Duration::ZERO;
+                built
             };
             let report = sweep(backend.as_ref(), &cipher, &USERS, &config).await.unwrap();
             assert_eq!(report.tombstones_purged_now, 1);

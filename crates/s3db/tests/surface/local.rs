@@ -8,10 +8,7 @@ use s3db::config::{LocalEngine, LocalParams};
 use s3db::*;
 
 fn backend(root: &std::path::Path, engine: LocalEngine) -> LocalBackend {
-    LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().to_string(),
-        engine,
-    })
+    LocalBackend::new(&LocalParams::new(root.to_string_lossy().to_string(), engine))
 }
 
 #[tokio::test]
@@ -296,10 +293,10 @@ async fn a_local_bucket_keeps_its_directories_and_locks_to_its_owner() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("bucket");
-    let backend = LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().to_string(),
-        engine: LocalEngine::Files,
-    });
+    let backend = LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().to_string(),
+        LocalEngine::Files,
+    ));
     backend
         .put_cas("repos/acme/secret-thing", b"x".to_vec(), None)
         .await

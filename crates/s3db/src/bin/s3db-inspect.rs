@@ -26,7 +26,7 @@ mod msgpack;
 mod shared;
 
 use anyhow::{Context, Result, anyhow, bail};
-use s3db::{Backend, BackendConfig, Cipher, Collection, PrefixUsage, build_backend};
+use s3db::{Backend, BackendConfig, Cipher, Collection, build_backend};
 use shared::printable;
 use std::sync::Arc;
 
@@ -129,12 +129,7 @@ async fn parse_backend(args: &[String]) -> Result<(Arc<dyn Backend>, &[String])>
 /// leaves one beside the live files. The `files` engine knows the difference
 /// and refuses every operation when the data is in the database.
 async fn local_backend(dir: &str) -> Result<Arc<dyn Backend>> {
-    let open = |engine| {
-        build_backend(&BackendConfig::Local(s3db::LocalParams {
-            bucket: dir.to_string(),
-            engine,
-        }))
-    };
+    let open = |engine| build_backend(&BackendConfig::Local(s3db::LocalParams::new(dir.to_string(), engine)));
     #[allow(deprecated)]
     let files = open(s3db::LocalEngine::Files)?;
     let has_database = std::path::Path::new(dir).join("s3db.redb").is_file();
@@ -195,8 +190,8 @@ async fn ls(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
 
 async fn count(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
     let prefix = operand(operands, 0, "<prefix>")?;
-    let PrefixUsage { objects, bytes } = s3db::count_prefix(backend.as_ref(), prefix).await?;
-    println!("{objects} object(s), {bytes} byte(s) under {prefix:?}");
+    let usage = s3db::count_prefix(backend.as_ref(), prefix).await?;
+    println!("{} object(s), {} byte(s) under {prefix:?}", usage.objects, usage.bytes);
     Ok(())
 }
 
@@ -477,6 +472,7 @@ async fn migrate_bootstrap(backend: &Arc<dyn Backend>, operands: &[String]) -> R
                 s3db::bootstrap::ENCRYPTION_META_KEY
             );
         }
+        other => println!("{other:?}"),
     }
     Ok(())
 }

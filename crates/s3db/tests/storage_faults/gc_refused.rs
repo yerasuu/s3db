@@ -18,10 +18,11 @@ async fn create(backend: &Faulty, cipher: &Cipher, value: u32) {
 /// Sweeps with every tombstone past both of its ages.
 async fn sweep_now(backend: &Arc<Faulty>, cipher: &Cipher) -> GcReport {
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let config = GcConfig {
-        tombstone_retry_age: Duration::ZERO,
-        tombstone_purge_age: Duration::ZERO,
-        ..GcConfig::default()
+    let config = {
+        let mut built = GcConfig::default();
+        built.tombstone_retry_age = Duration::ZERO;
+        built.tombstone_purge_age = Duration::ZERO;
+        built
     };
     let report = sweep(backend.as_ref(), cipher, &WIDGETS, &config).await.unwrap();
     assert!(!backend.has_faults(), "the sweep never got to the injected fault");
@@ -149,9 +150,10 @@ async fn archive_one(backend: &Faulty, cipher: &Cipher) -> (String, String) {
 /// Sweeps with every archived version past its age.
 async fn prune_now(backend: &Faulty, cipher: &Cipher) -> (usize, usize) {
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let config = GcConfig {
-        history_max_age: Some(Duration::ZERO),
-        ..GcConfig::default()
+    let config = {
+        let mut built = GcConfig::default();
+        built.history_max_age = Some(Duration::ZERO);
+        built
     };
     let report = sweep(backend, cipher, &WIDGETS, &config).await.unwrap();
     assert!(!backend.has_faults(), "the sweep never got to the injected fault");

@@ -273,12 +273,15 @@ async fn circuit_breaker_opens_after_consecutive_failures_and_fails_fast() {
         inner,
         fail_next: AtomicUsize::new(usize::MAX),
     });
-    let config = ResilienceConfig {
-        circuit_breaker: CircuitBreakerConfig {
-            failure_threshold: 2,
-            open_duration: Duration::from_secs(60),
-        },
-        ..ResilienceConfig::default()
+    let config = {
+        let mut outer = ResilienceConfig::default();
+        outer.circuit_breaker = {
+            let mut built = CircuitBreakerConfig::default();
+            built.failure_threshold = 2;
+            built.open_duration = Duration::from_secs(60);
+            built
+        };
+        outer
     };
     let throttled = ThrottledBackend::new(always_fails, &config);
 
@@ -343,12 +346,15 @@ async fn a_failing_write_lane_does_not_trip_the_read_lane() {
     let inner = local(dir.path());
     inner.put_cas("k", b"v".to_vec(), None).await.unwrap();
     let backend: Arc<dyn Backend> = Arc::new(WriteFailingBackend { inner });
-    let config = ResilienceConfig {
-        circuit_breaker: CircuitBreakerConfig {
-            failure_threshold: 2,
-            open_duration: Duration::from_secs(60),
-        },
-        ..ResilienceConfig::default()
+    let config = {
+        let mut outer = ResilienceConfig::default();
+        outer.circuit_breaker = {
+            let mut built = CircuitBreakerConfig::default();
+            built.failure_threshold = 2;
+            built.open_duration = Duration::from_secs(60);
+            built
+        };
+        outer
     };
     let throttled = ThrottledBackend::new(backend, &config);
 
@@ -399,16 +405,12 @@ async fn a_cached_read_is_served_while_the_circuit_breaker_is_open() {
         inner: local(dir.path()),
         fail_next: AtomicUsize::new(0),
     });
-    let config = ResilienceConfig {
-        // One attempt per call, so each failed call is exactly one strike
-        // against the breaker.
-        max_retries: 0,
-        circuit_breaker: CircuitBreakerConfig {
-            failure_threshold: 2,
-            open_duration: Duration::from_secs(60),
-        },
-        ..ResilienceConfig::default()
-    };
+    let mut config = ResilienceConfig::default();
+    // One attempt per call, so each failed call is exactly one strike
+    // against the breaker.
+    config.max_retries = 0;
+    config.circuit_breaker.failure_threshold = 2;
+    config.circuit_breaker.open_duration = Duration::from_secs(60);
     let stack = build_resilient_backend(flaky.clone(), config, Arc::new(RecordingMetrics::default())).backend;
 
     // Write-through populates the cache with the confirmed bytes.
@@ -493,9 +495,10 @@ async fn a_local_inner_never_gets_spooled() {
     let dir = tempfile::tempdir().unwrap();
     let inner = local(&dir.path().join("data"));
     let local_dir = dir.path().join("state");
-    let config = ResilienceConfig {
-        local_dir: local_dir.clone(),
-        ..ResilienceConfig::default()
+    let config = {
+        let mut built = ResilienceConfig::default();
+        built.local_dir = local_dir.clone();
+        built
     };
     let built = build_resilient_backend(inner, config, Arc::new(RecordingMetrics::default()));
     assert!(built.spool.is_none());
@@ -516,9 +519,10 @@ async fn a_non_local_inner_is_always_spooled() {
         inner: local(&dir.path().join("data")),
     });
     let local_dir = dir.path().join("state");
-    let config = ResilienceConfig {
-        local_dir: local_dir.clone(),
-        ..ResilienceConfig::default()
+    let config = {
+        let mut built = ResilienceConfig::default();
+        built.local_dir = local_dir.clone();
+        built
     };
     let built = build_resilient_backend(inner, config, Arc::new(RecordingMetrics::default()));
     let spool = built.spool.clone().expect("a non-local inner must always be spooled");

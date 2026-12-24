@@ -634,6 +634,7 @@ pub async fn rotate(backend: &dyn Backend, ring: &mut KeyRing, new_passphrase: &
 
 /// What [`scan_key_usage`] found out about one key.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct KeyUsageReport {
     pub checked: u64,
     /// Objects this key sealed, whether or not their content can be read:

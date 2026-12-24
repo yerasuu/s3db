@@ -34,6 +34,7 @@ use std::sync::Arc;
 /// consistent" tolerance every other best-effort index in this codebase
 /// already has, not a new one invented here.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Tombstone {
     pub deleted_at_ms: u64,
     pub purge_state: PurgeState,
@@ -46,6 +47,7 @@ pub struct Tombstone {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum PurgeState {
     /// Tombstone written; [`Backend::delete_cas`] on the real object hasn't
     /// confirmed yet (either not attempted, or attempted and failed).
@@ -120,6 +122,7 @@ impl CreatedAt {
 /// secondary indexes, generalized to the collection itself -- where the
 /// real data lives, not just a pointer to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum KeyEntropy {
     /// `{prefix}/{name}{suffix}` -- today's behavior, unchanged.
     #[default]
@@ -165,6 +168,7 @@ const MAX_VALUES_PER_ETAG: u32 = 100;
 /// paying a round trip, bumping the etag, and racing other writers over an
 /// update that was never wanted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Update {
     /// Persist the mutated value.
     Write,
@@ -1883,6 +1887,7 @@ impl Collection {
 /// [`Collection`]. For server-wide config where there's exactly one of the
 /// thing, not a set of them. It keeps no history: what a write replaces is gone.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Singleton {
     pub key: &'static str,
 }

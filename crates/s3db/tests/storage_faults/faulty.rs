@@ -58,10 +58,10 @@ impl std::fmt::Debug for Faulty {
 
 impl Faulty {
     pub fn new(root: &Path) -> (Arc<Self>, Arc<Cipher>) {
-        let inner = LocalBackend::new(&LocalParams {
-            bucket: root.to_string_lossy().into_owned(),
-            engine: LocalEngine::Redb,
-        });
+        let inner = LocalBackend::new(&LocalParams::new(
+            root.to_string_lossy().into_owned(),
+            LocalEngine::Redb,
+        ));
         let backend = Faulty {
             inner: Arc::new(inner),
             faults: Mutex::new(Vec::new()),
@@ -126,10 +126,7 @@ impl Backend for Faulty {
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         if self.before(Op::Delete, key).await.is_err() {
-            return Ok(DeleteOutcome {
-                attempted: 1,
-                confirmed: 0,
-            });
+            return Ok(DeleteOutcome::new(1, 0));
         }
         self.inner.delete(key).await
     }

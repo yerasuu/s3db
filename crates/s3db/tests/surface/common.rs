@@ -10,10 +10,10 @@ use std::sync::Mutex;
 /// `Redb` instead. One `#[allow(deprecated)]` here instead of one per call.
 #[allow(deprecated)]
 pub fn files_backend(root: &std::path::Path) -> LocalBackend {
-    LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().to_string(),
-        engine: LocalEngine::Files,
-    })
+    LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().to_string(),
+        LocalEngine::Files,
+    ))
 }
 
 /// In-memory recorder for asserting on what a decorator actually reported,

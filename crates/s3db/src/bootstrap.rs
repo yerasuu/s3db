@@ -229,6 +229,9 @@ pub async fn get_or_create_cipher_with_policy(
             }
             return Ok(Cipher::disabled());
         }
+        // `EncryptionMode` is open to new variants: one this build doesn't know
+        // must not be taken for either of the two above.
+        other => bail!("encryption mode {other:?} is not supported"),
     };
 
     for attempt in 0..MAX_BOOTSTRAP_RETRIES {
@@ -408,6 +411,7 @@ pub async fn change_passphrase(backend: &dyn Backend, current_passphrase: &str, 
 
 /// What [`migrate_unwrapped_meta`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MigrationOutcome {
     /// The config already carries a wrapped data key — nothing to do, and
     /// nothing was written.

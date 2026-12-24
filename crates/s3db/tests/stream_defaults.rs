@@ -71,13 +71,15 @@ async fn a_backend_without_streaming_says_so() {
 #[tokio::test]
 async fn a_missing_stream_method_does_not_open_the_breaker() {
     let dir = tempfile::tempdir().unwrap();
-    let config = ResilienceConfig {
-        local_dir: dir.path().join("local"),
-        circuit_breaker: CircuitBreakerConfig {
-            failure_threshold: 1,
-            ..CircuitBreakerConfig::default()
-        },
-        ..ResilienceConfig::default()
+    let config = {
+        let mut outer = ResilienceConfig::default();
+        outer.local_dir = dir.path().join("local");
+        outer.circuit_breaker = {
+            let mut built = CircuitBreakerConfig::default();
+            built.failure_threshold = 1;
+            built
+        };
+        outer
     };
     let backend = build_resilient_backend(Arc::new(Minimal), config, Arc::new(NoopMetrics)).backend;
     stream_errors(backend.as_ref(), &dir.path().join("file")).await;

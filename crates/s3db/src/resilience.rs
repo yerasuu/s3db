@@ -91,6 +91,7 @@ use tokio::sync::Semaphore;
 /// Every field is optional in a config file: whatever a caller omits comes from
 /// [`Default`], so a config only ever spells out what it actually changes.
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct ResilienceConfig {
     /// Local directory this stack's on-disk state lives under — today just
     /// `local_dir/spool` for [`crate::spool::SpooledBackend`]'s durable
@@ -142,6 +143,7 @@ impl Default for ResilienceConfig {
 /// [`build_resilient_backend`]'s own doc) — the concrete handle
 /// [`crate::spool::SpooledBackend::recover_pending`] needs, which is
 /// otherwise unreachable once erased into `Arc<dyn Backend>`.
+#[non_exhaustive]
 pub struct ResilientBackend {
     pub backend: Arc<dyn Backend>,
     pub spool: Option<Arc<crate::spool::SpooledBackend>>,
@@ -703,6 +705,7 @@ impl Backend for RetryBackend {
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct CircuitBreakerConfig {
     /// Consecutive real failures before the breaker opens: never a
     /// `Cas::Conflict`, nor a request the driver knows can't succeed however

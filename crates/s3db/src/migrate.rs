@@ -80,6 +80,7 @@ const BASELINE_NAME: &str = "baseline: ";
 
 /// One migration that ran to completion.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AppliedMigration {
     pub version: u32,
     pub name: String,
@@ -89,6 +90,7 @@ pub struct AppliedMigration {
 
 /// The rewrite a run was about to make when it stored its cursor.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PendingRewrite {
     /// Same naming as [`InProgress::last_name`].
     pub name: String,
@@ -107,6 +109,7 @@ pub struct PendingRewrite {
 
 /// A migration that started and hasn't finished — the resume cursor.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct InProgress {
     pub version: u32,
     pub name: String,
@@ -131,6 +134,7 @@ pub struct InProgress {
 
 /// One collection's migration bookkeeping, at `<prefix>/.schema.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SchemaState {
     /// Highest migration version applied in full. `0` means "no migration
     /// has ever run here", which is also what an untouched collection reads
@@ -153,6 +157,7 @@ pub struct SchemaState {
 /// What [`migrate_entries`] or [`migrate_history`] did. For the latter an
 /// "entry" is one archived version, named by its object key.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MigrationReport {
     /// `false` when this migration was already recorded as done and no entry
     /// was read or written.
@@ -996,10 +1001,10 @@ async fn keep_delete_owed(
     // The same value may also be somebody else's, who wants it to stay. Only the
     // nonce tells, and with encryption off there is none.
     let is_rewrite = match cipher.mode() {
-        EncryptionMode::Enabled { .. } => cipher.is_reseal_of_version(&entry_key, &entry, &rewrite.old_etag),
         EncryptionMode::Disabled => cipher
             .open(&entry_key, &entry)
             .map(|plain| rewrite.new_digests.contains(&digest(&plain))),
+        _ => cipher.is_reseal_of_version(&entry_key, &entry, &rewrite.old_etag),
     };
     if !is_rewrite.unwrap_or(false) {
         return Ok(());

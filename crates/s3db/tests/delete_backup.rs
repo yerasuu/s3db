@@ -21,10 +21,10 @@ const HOOKS: Collection = Collection::new("repos/hooks");
 const PAGES: Blob = Blob::new("pages").with_part_bytes(4);
 
 fn local(root: &Path) -> LocalBackend {
-    LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    })
+    LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    ))
 }
 
 fn cipher() -> Arc<Cipher> {
@@ -60,10 +60,7 @@ impl Backend for Stubborn {
         let deleted = left.min(keys.len());
         self.deletes_left.store(left - deleted, Ordering::SeqCst);
         self.inner.delete_many(&keys[..deleted]).await?;
-        Ok(DeleteOutcome {
-            attempted: keys.len(),
-            confirmed: deleted,
-        })
+        Ok(DeleteOutcome::new(keys.len(), deleted))
     }
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
         self.inner.list_prefix(prefix).await

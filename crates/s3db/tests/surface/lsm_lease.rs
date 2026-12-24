@@ -54,12 +54,13 @@ async fn an_expired_lease_can_be_taken_over() {
     let (backend, cipher) = (test_backend(dir.path()), test_cipher());
     // A lease whose holder stopped renewing long ago -- the crashed-writer case,
     // which is the only way a table ever becomes writable again.
-    let stale = LeaseRecord {
-        holder_id: "dead-writer".into(),
-        acquired_at_ms: 1,
-        renewed_at_ms: 1,
-        ttl_ms: 10,
-        ..LeaseRecord::default()
+    let stale = {
+        let mut built = LeaseRecord::default();
+        built.holder_id = "dead-writer".into();
+        built.acquired_at_ms = 1;
+        built.renewed_at_ms = 1;
+        built.ttl_ms = 10;
+        built
     };
     s3db::payload::put_json(backend.as_ref(), "rows/WRITER-LEASE.json", &stale, None, &cipher)
         .await
@@ -101,12 +102,13 @@ async fn renewing_a_lease_that_was_taken_over_fails() {
     s3db::payload::put_json(
         backend.as_ref(),
         "rows/WRITER-LEASE.json",
-        &LeaseRecord {
-            holder_id: "writer-b".into(),
-            acquired_at_ms: 2,
-            renewed_at_ms: 2,
-            ttl_ms: 30_000,
-            ..LeaseRecord::default()
+        &{
+            let mut built = LeaseRecord::default();
+            built.holder_id = "writer-b".into();
+            built.acquired_at_ms = 2;
+            built.renewed_at_ms = 2;
+            built.ttl_ms = 30_000;
+            built
         },
         etag.as_deref(),
         &cipher,
@@ -156,12 +158,13 @@ async fn releasing_a_lease_someone_else_now_holds_does_nothing() {
     s3db::payload::put_json(
         backend.as_ref(),
         "rows/WRITER-LEASE.json",
-        &LeaseRecord {
-            holder_id: "writer-b".into(),
-            acquired_at_ms: 2,
-            renewed_at_ms: common::now_ms(),
-            ttl_ms: 30_000,
-            ..LeaseRecord::default()
+        &{
+            let mut built = LeaseRecord::default();
+            built.holder_id = "writer-b".into();
+            built.acquired_at_ms = 2;
+            built.renewed_at_ms = common::now_ms();
+            built.ttl_ms = 30_000;
+            built
         },
         etag.as_deref(),
         &cipher,
@@ -183,12 +186,13 @@ async fn releasing_a_lease_someone_else_now_holds_does_nothing() {
 
 #[tokio::test]
 async fn expiry_is_measured_from_the_last_renewal() {
-    let record = LeaseRecord {
-        holder_id: "a".into(),
-        acquired_at_ms: 0,
-        renewed_at_ms: 1_000,
-        ttl_ms: 100,
-        ..LeaseRecord::default()
+    let record = {
+        let mut built = LeaseRecord::default();
+        built.holder_id = "a".into();
+        built.acquired_at_ms = 0;
+        built.renewed_at_ms = 1_000;
+        built.ttl_ms = 100;
+        built
     };
     assert!(!record.is_expired(1_050));
     assert!(!record.is_expired(1_100), "the boundary itself is still valid");

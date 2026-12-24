@@ -38,10 +38,10 @@ struct OldEntry {
 }
 
 fn bucket(dir: &Path) -> Arc<dyn Backend> {
-    Arc::new(LocalBackend::new(&LocalParams {
-        bucket: dir.join("bucket").to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    }))
+    Arc::new(LocalBackend::new(&LocalParams::new(
+        dir.join("bucket").to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    )))
 }
 
 async fn overwrite(backend: &dyn Backend, key: &str, body: Vec<u8>) {

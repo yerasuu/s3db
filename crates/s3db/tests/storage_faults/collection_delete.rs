@@ -179,7 +179,11 @@ async fn a_soft_expiry_that_cannot_archive_keeps_the_entry() {
     .await
     .unwrap();
     let etag = backend.get(ENTRY).await.unwrap().1.unwrap();
-    let soft = ExpiryConfig { soft: true };
+    let soft = {
+        let mut built = ExpiryConfig::default();
+        built.soft = true;
+        built
+    };
 
     backend.next(Op::Put, &format!("users/.history/a/{etag}.json"), Fault::Fail);
     let now = SystemTime::now();
@@ -302,9 +306,10 @@ async fn the_sweep_leaves_the_tombstone_of_a_later_delete() {
     tokio::time::sleep(Duration::from_millis(5)).await;
 
     delete_before_the_tombstone_goes(&backend, &cipher);
-    let config = GcConfig {
-        tombstone_purge_age: Duration::ZERO,
-        ..GcConfig::default()
+    let config = {
+        let mut built = GcConfig::default();
+        built.tombstone_purge_age = Duration::ZERO;
+        built
     };
     sweep(backend.as_ref(), &cipher, &USERS, &config).await.unwrap();
     let backend = backend.sibling();

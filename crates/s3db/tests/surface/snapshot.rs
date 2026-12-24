@@ -170,9 +170,10 @@ async fn an_expired_snapshot_is_an_error_and_not_the_live_value() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(60)).await;
-    let config = s3db::GcConfig {
-        history_max_age: Some(Duration::ZERO),
-        ..s3db::GcConfig::default()
+    let config = {
+        let mut built = s3db::GcConfig::default();
+        built.history_max_age = Some(Duration::ZERO);
+        built
     };
     let report = s3db::gc::sweep(&backend, &cipher, &coll, &config).await.unwrap();
     assert_eq!(report.history_versions_pruned, 1);

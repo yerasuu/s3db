@@ -6,10 +6,7 @@ use s3db::payload::{MAX_OBJECT_BYTES, get_json, list_all_keys, put_json};
 use s3db::txn_update::*;
 
 fn backend_and_cipher(root: &std::path::Path, engine: LocalEngine) -> (LocalBackend, Cipher) {
-    let backend = LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().to_string(),
-        engine,
-    });
+    let backend = LocalBackend::new(&LocalParams::new(root.to_string_lossy().to_string(), engine));
     let cipher = Cipher::derive("test passphrase", &[23u8; s3db::cipher::SALT_LEN]).unwrap();
     (backend, cipher)
 }

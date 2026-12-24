@@ -13,10 +13,10 @@ const ROLE_VAR: &str = "S3DB_TEST_PEER_ROLE";
 const INCREMENTS: u64 = 40;
 
 fn bucket(root: &Path) -> LocalBackend {
-    LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    })
+    LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    ))
 }
 
 async fn increment(backend: &LocalBackend) {
@@ -178,10 +178,10 @@ async fn two_backends_in_one_process_share_a_bucket() {
 async fn opening_waits_for_a_files_backend_checking_the_directory() {
     let dir = tempfile::tempdir().unwrap();
     increment(&bucket(dir.path())).await;
-    let stale = std::sync::Arc::new(LocalBackend::new(&LocalParams {
-        bucket: dir.path().to_string_lossy().into_owned(),
-        engine: LocalEngine::Files,
-    }));
+    let stale = std::sync::Arc::new(LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    )));
     let checks = tokio::spawn({
         let stale = stale.clone();
         async move {

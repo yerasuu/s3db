@@ -140,9 +140,10 @@ impl Bucket {
 
     async fn sweep(&self) {
         tokio::time::sleep(Duration::from_millis(5)).await;
-        let config = GcConfig {
-            tombstone_retry_age: Duration::ZERO,
-            ..GcConfig::default()
+        let config = {
+            let mut built = GcConfig::default();
+            built.tombstone_retry_age = Duration::ZERO;
+            built
         };
         sweep(self.b(), &self.cipher, &self.collection, &config).await.unwrap();
     }

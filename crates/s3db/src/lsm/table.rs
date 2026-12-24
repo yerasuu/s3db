@@ -46,6 +46,7 @@ pub(super) const MAX_KEY_BYTES: usize = 4 * 1024;
 /// to have one), not a transient blip worth retrying forever.
 const MAX_PUBLISH_ATTEMPTS: u32 = 10;
 
+#[non_exhaustive]
 pub struct TableConfig {
     pub backend: Arc<dyn Backend>,
     pub cipher: Cipher,
@@ -110,6 +111,7 @@ impl TableConfig {
 /// needs to record about the SSTable it just wrote, without re-parsing the
 /// object.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct FlushedSSTable {
     pub key: String,
     pub min_key: LsmKey,

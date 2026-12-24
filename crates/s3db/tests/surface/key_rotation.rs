@@ -161,10 +161,11 @@ async fn scan_key_usage_counts_down_as_objects_get_re_encrypted() {
     let report = scan_key_usage(&b, &ring, &old_key_id, "widgets/").await.unwrap();
     assert_eq!(
         report,
-        KeyUsageReport {
-            checked: 2,
-            still_encrypted_under_this_key: 2,
-            ..KeyUsageReport::default()
+        {
+            let mut built = KeyUsageReport::default();
+            built.checked = 2;
+            built.still_encrypted_under_this_key = 2;
+            built
         },
         "both objects were sealed under the now-retired key"
     );
@@ -181,10 +182,11 @@ async fn scan_key_usage_counts_down_as_objects_get_re_encrypted() {
     let report = scan_key_usage(&b, &ring, &old_key_id, "widgets/").await.unwrap();
     assert_eq!(
         report,
-        KeyUsageReport {
-            checked: 2,
-            still_encrypted_under_this_key: 1,
-            ..KeyUsageReport::default()
+        {
+            let mut built = KeyUsageReport::default();
+            built.checked = 2;
+            built.still_encrypted_under_this_key = 1;
+            built
         },
         "only the re-encrypted object should drop out of the count"
     );

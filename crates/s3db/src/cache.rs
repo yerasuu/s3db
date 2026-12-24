@@ -69,6 +69,7 @@ const CACHE_DB_FILENAME: &str = "s3db-cache.redb";
 /// on the same `dir`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", from = "CacheBackingKeys")]
+#[non_exhaustive]
 pub enum CacheBacking {
     /// In memory, no filesystem I/O of its own.
     #[default]
@@ -120,6 +121,7 @@ impl From<CacheBackingKeys> for CacheBacking {
 /// [`crate::payload::MAX_OBJECT_BYTES`], a full cache can take about 2.5 GiB.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct CacheConfig {
     pub max_entries: usize,
     pub max_bytes: Option<usize>,

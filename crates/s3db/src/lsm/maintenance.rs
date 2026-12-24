@@ -25,6 +25,7 @@ use anyhow::Result;
 /// Which passes a [`tick`] is allowed to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct LsmMaintenanceConfig {
     /// Flush the memtable when it has reached its threshold.
     pub flush: bool,
@@ -54,6 +55,7 @@ impl Default for LsmMaintenanceConfig {
 /// What one [`tick`] did. Both fields `None` means the table was already in
 /// good shape, which is the common case and costs one manifest read.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct LsmMaintenanceReport {
     pub flushed: Option<FlushedSSTable>,
     pub compaction: Option<CompactionReport>,

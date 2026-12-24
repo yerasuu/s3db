@@ -42,6 +42,7 @@ pub enum SkipReason {
 
 /// What one [`reencrypt`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReencryptReport {
     /// Objects looked at, those already under the active key included.
     pub checked: u64,

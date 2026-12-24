@@ -181,10 +181,10 @@ fn cipher() -> Cipher {
 /// after itself in upper case.
 async fn people(root: &Path) -> (Arc<Faulty>, Arc<dyn Backend>, Arc<Cipher>) {
     let faulty = Arc::new(Faulty {
-        inner: Arc::new(LocalBackend::new(&LocalParams {
-            bucket: root.to_string_lossy().into_owned(),
-            engine: LocalEngine::Redb,
-        })),
+        inner: Arc::new(LocalBackend::new(&LocalParams::new(
+            root.to_string_lossy().into_owned(),
+            LocalEngine::Redb,
+        ))),
         by_key: Mutex::new(None),
         by_count: Mutex::new(None),
         late: Mutex::new(None),

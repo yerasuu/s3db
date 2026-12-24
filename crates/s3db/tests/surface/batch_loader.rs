@@ -33,11 +33,9 @@ async fn load_many_reports_found_and_missing_keys_distinctly() {
 
 #[test]
 fn memory_budget_derives_concurrency_from_object_size_cap() {
-    let budget = MemoryBudget {
-        max_buffer_bytes: MAX_OBJECT_BYTES * 10,
-    };
+    let budget = MemoryBudget::new(MAX_OBJECT_BYTES * 10);
     assert_eq!(budget.max_concurrency(), 10);
     // Never zero, even for a tiny budget -- one in flight at a time
     // beats refusing to load anything at all.
-    assert_eq!(MemoryBudget { max_buffer_bytes: 1 }.max_concurrency(), 1);
+    assert_eq!(MemoryBudget::new(1).max_concurrency(), 1);
 }

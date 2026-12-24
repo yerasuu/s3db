@@ -695,9 +695,7 @@ async fn list_all_bounds_its_fan_out_by_the_budget_and_still_returns_everything(
     let backend: Arc<dyn Backend> = probe.clone();
     let cipher = Arc::new(cipher);
     // 2 max-sized objects' worth of buffer == 2 concurrent fetches.
-    let budget = MemoryBudget {
-        max_buffer_bytes: 2 * s3db::payload::MAX_OBJECT_BYTES,
-    };
+    let budget = MemoryBudget::new(2 * s3db::payload::MAX_OBJECT_BYTES);
 
     let mut counts: Vec<u32> = coll
         .list_all_with_budget::<Widget>(&backend, &cipher, budget)

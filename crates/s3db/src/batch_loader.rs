@@ -24,11 +24,16 @@ use tokio::task::JoinSet;
 /// when this crate writes an object, not when it reads one.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct MemoryBudget {
     pub max_buffer_bytes: usize,
 }
 
 impl MemoryBudget {
+    pub fn new(max_buffer_bytes: usize) -> Self {
+        MemoryBudget { max_buffer_bytes }
+    }
+
     pub fn max_concurrency(&self) -> usize {
         (self.max_buffer_bytes / MAX_OBJECT_BYTES).max(1)
     }

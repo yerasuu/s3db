@@ -18,10 +18,10 @@ const DOCS: Blob = Blob::new("docs");
 const LIMIT: usize = 512;
 
 fn open(root: &Path) -> (Arc<dyn Backend>, Arc<Cipher>) {
-    let backend = LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    });
+    let backend = LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    ));
     let cipher = Cipher::from_key(&[7u8; 32], CipherAlgorithm::default());
     (Arc::new(backend), Arc::new(cipher))
 }

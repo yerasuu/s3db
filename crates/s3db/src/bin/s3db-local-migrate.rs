@@ -56,10 +56,7 @@ async fn main() -> Result<()> {
 async fn migrate(root: &str, dry_run: bool) -> Result<()> {
     // This tool's whole job is reading the deprecated format to migrate off it.
     #[allow(deprecated)]
-    let files = FilesBackend::new(&LocalParams {
-        bucket: root.to_string(),
-        engine: LocalEngine::Files,
-    });
+    let files = FilesBackend::new(&LocalParams::new(root.to_string(), LocalEngine::Files));
     let mut keys = files.list_prefix("").await.context("listing existing keys")?;
     keys.retain(|(key, _size)| {
         let leftover = is_local_leftover(key);
@@ -92,10 +89,7 @@ async fn migrate(root: &str, dry_run: bool) -> Result<()> {
     }
     let etag_floor = files.etag_floor().await.context("reading the etag floor")?;
 
-    let redb = RedbBackend::new(&LocalParams {
-        bucket: root.to_string(),
-        engine: LocalEngine::Redb,
-    });
+    let redb = RedbBackend::new(&LocalParams::new(root.to_string(), LocalEngine::Redb));
     let migrated = redb
         .bulk_load_with_etags(entries.clone(), etag_floor)
         .await

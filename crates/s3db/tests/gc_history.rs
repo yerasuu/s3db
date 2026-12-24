@@ -10,10 +10,10 @@ use std::time::Duration;
 #[tokio::test]
 async fn sweep_prunes_a_deleted_entrys_history_but_keeps_it_restorable() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = LocalBackend::new(&LocalParams {
-        bucket: dir.path().to_string_lossy().into_owned(),
-        engine: LocalEngine::Files,
-    });
+    let backend = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    ));
     let cipher = Cipher::derive("test passphrase", &[9u8; SALT_LEN]).unwrap();
     let coll = Collection::new("widgets");
     coll.put(&backend, &cipher, "a", &1u32, None).await.unwrap();
@@ -23,9 +23,10 @@ async fn sweep_prunes_a_deleted_entrys_history_but_keeps_it_restorable() {
     assert_eq!(coll.list_versions(&backend, "a").await.unwrap().len(), 2);
     tokio::time::sleep(Duration::from_millis(5)).await;
 
-    let keep_tombstone = GcConfig {
-        history_max_age: Some(Duration::ZERO),
-        ..GcConfig::default()
+    let keep_tombstone = {
+        let mut built = GcConfig::default();
+        built.history_max_age = Some(Duration::ZERO);
+        built
     };
     let report = sweep(&backend, &cipher, &coll, &keep_tombstone).await.unwrap();
     assert_eq!(
@@ -37,9 +38,10 @@ async fn sweep_prunes_a_deleted_entrys_history_but_keeps_it_restorable() {
 
     coll.delete(&backend, &cipher, "a").await.unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let forget_tombstone = GcConfig {
-        tombstone_purge_age: Duration::ZERO,
-        ..keep_tombstone
+    let forget_tombstone = {
+        let mut built = keep_tombstone;
+        built.tombstone_purge_age = Duration::ZERO;
+        built
     };
     sweep(&backend, &cipher, &coll, &forget_tombstone).await.unwrap();
     assert!(coll.list_versions(&backend, "a").await.unwrap().is_empty());
@@ -50,10 +52,10 @@ async fn sweep_prunes_a_deleted_entrys_history_but_keeps_it_restorable() {
 #[tokio::test]
 async fn an_unreadable_tombstone_does_not_stop_history_pruning() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = LocalBackend::new(&LocalParams {
-        bucket: dir.path().to_string_lossy().into_owned(),
-        engine: LocalEngine::Files,
-    });
+    let backend = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    ));
     let cipher = Cipher::derive("test passphrase", &[9u8; SALT_LEN]).unwrap();
     let coll = Collection::new("widgets");
     // "0" is listed, and so swept, before "a".
@@ -69,9 +71,10 @@ async fn an_unreadable_tombstone_does_not_stop_history_pruning() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let config = GcConfig {
-        history_max_age: Some(Duration::ZERO),
-        ..GcConfig::default()
+    let config = {
+        let mut built = GcConfig::default();
+        built.history_max_age = Some(Duration::ZERO);
+        built
     };
 
     assert!(sweep(&backend, &cipher, &coll, &config).await.is_err());

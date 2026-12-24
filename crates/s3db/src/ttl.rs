@@ -114,6 +114,7 @@ struct Claim {
 /// How [`expire_due`] removes an expired entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct ExpiryConfig {
     /// `true`, the default, expires an entry as [`Collection::delete`] deletes
     /// it: it leaves a tombstone and an archived version, and

@@ -6,17 +6,14 @@ use s3db::{Backend, Cas, FilesBackend, LocalEngine, LocalParams, RedbBackend};
 use std::process::Command;
 
 fn files_backend(root: &std::path::Path) -> FilesBackend {
-    FilesBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().to_string(),
-        engine: LocalEngine::Files,
-    })
+    FilesBackend::new(&LocalParams::new(
+        root.to_string_lossy().to_string(),
+        LocalEngine::Files,
+    ))
 }
 
 fn redb_backend(root: &std::path::Path) -> RedbBackend {
-    RedbBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().to_string(),
-        engine: LocalEngine::Redb,
-    })
+    RedbBackend::new(&LocalParams::new(root.to_string_lossy().to_string(), LocalEngine::Redb))
 }
 
 struct Output {

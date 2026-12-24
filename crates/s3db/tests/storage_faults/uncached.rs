@@ -36,9 +36,10 @@ struct Setup {
 
 fn setup(root: &Path) -> Setup {
     let (faulty, cipher) = Faulty::new(&root.join("bucket"));
-    let config = ResilienceConfig {
-        local_dir: root.join("local"),
-        ..ResilienceConfig::default()
+    let config = {
+        let mut built = ResilienceConfig::default();
+        built.local_dir = root.join("local");
+        built
     };
     let stack = build_resilient_backend(faulty.clone(), config, Arc::new(NoopMetrics)).backend;
     Setup {
@@ -197,10 +198,12 @@ async fn a_pending_delete_is_not_settled_by_a_cached_absence() {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(dir.path());
     created_unseen(&s).await;
-    let pending = Tombstone {
-        deleted_at_ms: 1,
-        purge_state: PurgeState::Pending,
-        restore_etag: None,
+    let pending = {
+        let mut built = Tombstone::default();
+        built.deleted_at_ms = 1;
+        built.purge_state = PurgeState::Pending;
+        built.restore_etag = None;
+        built
     };
     put_json(s.theirs.as_ref(), "sessions/.deleted/a.json", &pending, None, &s.cipher)
         .await
@@ -335,9 +338,10 @@ async fn an_overwritten_blob_leaves_no_parts_of_the_one_another_process_wrote() 
 async fn prune_history(s: &Setup, max_age: Duration) {
     // An archive has to be older than `max_age`, in whole milliseconds.
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let config = GcConfig {
-        history_max_age: Some(max_age),
-        ..GcConfig::default()
+    let config = {
+        let mut built = GcConfig::default();
+        built.history_max_age = Some(max_age);
+        built
     };
     sweep(s.ours.as_ref(), &s.cipher, &SESSIONS, &config).await.unwrap();
 }

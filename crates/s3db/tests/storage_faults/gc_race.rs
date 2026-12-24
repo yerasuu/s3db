@@ -26,9 +26,10 @@ async fn a_delete_during_the_history_sweep_stays_restorable() {
     };
     let archive = format!("widgets/.history/a/{etag}.json");
     backend.next(Op::Delete, &archive, Fault::After(Box::pin(delete)));
-    let config = GcConfig {
-        history_max_age: Some(Duration::ZERO),
-        ..GcConfig::default()
+    let config = {
+        let mut built = GcConfig::default();
+        built.history_max_age = Some(Duration::ZERO);
+        built
     };
     sweep(backend.as_ref(), &cipher, &WIDGETS, &config).await.unwrap();
     // Not reached if the sweep leaves the archive alone.

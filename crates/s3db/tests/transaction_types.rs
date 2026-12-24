@@ -69,10 +69,7 @@ fn peer(n: u8) -> Peer {
 const ENGINES: [LocalEngine; 2] = [LocalEngine::Redb, LocalEngine::Files];
 
 fn open(root: &Path, engine: LocalEngine) -> (LocalBackend, Cipher) {
-    let backend = LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
-        engine,
-    });
+    let backend = LocalBackend::new(&LocalParams::new(root.to_string_lossy().into_owned(), engine));
     (backend, Cipher::from_key(&[7; 32], s3db::CipherAlgorithm::default()))
 }
 

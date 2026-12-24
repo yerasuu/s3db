@@ -7,10 +7,10 @@ use s3db::{Cipher, InMemoryMetrics, LocalBackend, LocalEngine, LocalParams, Metr
 #[tokio::test]
 async fn occupancy_escapes_the_kind_label() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = LocalBackend::new(&LocalParams {
-        bucket: dir.path().to_string_lossy().into_owned(),
-        engine: LocalEngine::Files,
-    });
+    let backend = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    ));
     let cipher = Cipher::derive("test passphrase", &[7u8; SALT_LEN]).unwrap();
     let metrics = InMemoryMetrics::default();
 

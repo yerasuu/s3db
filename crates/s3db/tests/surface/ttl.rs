@@ -213,7 +213,17 @@ async fn clear_expiry_cancels_the_deadline() {
 
 #[tokio::test]
 async fn an_expired_entry_can_be_restored_unless_expiry_is_hard() {
-    for (config, restorable) in [(ExpiryConfig::default(), true), (ExpiryConfig { soft: false }, false)] {
+    for (config, restorable) in [
+        (ExpiryConfig::default(), true),
+        (
+            {
+                let mut built = ExpiryConfig::default();
+                built.soft = false;
+                built
+            },
+            false,
+        ),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let (backend, cipher) = test_backend_and_cipher(dir.path());
         put(&backend, &cipher, "a").await;

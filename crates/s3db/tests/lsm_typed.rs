@@ -9,19 +9,16 @@ use std::sync::Arc;
 
 #[allow(deprecated)]
 fn config(dir: &Path) -> TableConfig {
-    let bucket: Arc<dyn Backend> = Arc::new(LocalBackend::new(&LocalParams {
-        bucket: dir.join("bucket").to_string_lossy().into_owned(),
-        engine: LocalEngine::Files,
-    }));
+    let bucket: Arc<dyn Backend> = Arc::new(LocalBackend::new(&LocalParams::new(
+        dir.join("bucket").to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    )));
     let cipher = Cipher::derive("lsm typed passphrase", &[8u8; 16]).unwrap();
     TableConfig::new(bucket, cipher, "t", dir.join("t.wal"))
 }
 
 fn numbers() -> Schema {
-    Schema::new(vec![ColumnDef {
-        name: "n".into(),
-        kind: ValueKind::Int64,
-    }])
+    Schema::new(vec![ColumnDef::new("n", ValueKind::Int64)])
 }
 
 #[tokio::test]
@@ -73,14 +70,8 @@ async fn a_bad_row_already_in_the_log_is_named_and_can_be_deleted() {
 #[tokio::test]
 async fn a_json_null_reads_back_and_does_not_hide_the_rest_of_its_block() {
     let schema = Schema::new(vec![
-        ColumnDef {
-            name: "n".into(),
-            kind: ValueKind::Int64,
-        },
-        ColumnDef {
-            name: "extra".into(),
-            kind: ValueKind::Json,
-        },
+        ColumnDef::new("n", ValueKind::Int64),
+        ColumnDef::new("extra", ValueKind::Json),
     ]);
     let row = |n, extra| vec![Value::Int64(n), Value::Json(extra)];
     let dir = tempfile::tempdir().unwrap();
@@ -135,7 +126,7 @@ async fn nested_rows() {
     let cases: [(ValueKind, Nested); 2] = [(ValueKind::Json, nested_json), (ValueKind::Array, nested_array)];
     for (kind, nested) in cases {
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::new(vec![ColumnDef { name: "v".into(), kind }]);
+        let schema = Schema::new(vec![ColumnDef::new("v", kind)]);
         let table = Table::open(config(dir.path()).with_schema(schema), WriterAccess::SingleProcess)
             .await
             .unwrap();
@@ -177,7 +168,7 @@ async fn nested_rows() {
 /// later compaction would notice.
 #[tokio::test]
 async fn a_column_of_another_kind_than_the_schema_is_refused() {
-    let of = |kind| Schema::new(vec![ColumnDef { name: "n".into(), kind }]);
+    let of = |kind| Schema::new(vec![ColumnDef::new("n", kind)]);
     let dir = tempfile::tempdir().unwrap();
     let table = Table::open(config(dir.path()).with_schema(numbers()), WriterAccess::SingleProcess)
         .await

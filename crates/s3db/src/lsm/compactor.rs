@@ -56,6 +56,7 @@ pub fn should_compact(sstable_count: usize) -> bool {
 
 /// What one [`compact`] call did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CompactionReport {
     pub sstables_before: usize,
     /// `0` or `1` -- a full merge never produces more than one SSTable.

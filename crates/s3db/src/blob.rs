@@ -87,6 +87,7 @@ pub const MIN_ORPHAN_PART_AGE: Duration = Duration::from_secs(60);
 /// not something a storage provider can forge, and `parts`/`total_len` are
 /// an authenticated statement about what a complete read must find.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct BlobManifest {
     /// Assembled plaintext length. [`Blob::get`] checks what it read
     /// against this rather than trusting that every part showed up.

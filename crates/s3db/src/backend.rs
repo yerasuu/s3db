@@ -260,6 +260,7 @@ pub enum Cas {
 /// one of them is gone (or was already gone — a 404 on delete counts as
 /// confirmed, same as a 200).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct DeleteOutcome {
     pub attempted: usize,
     pub confirmed: usize,
@@ -267,6 +268,7 @@ pub struct DeleteOutcome {
 
 /// One page of [`Backend::list_page`], in ascending key order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ListPage {
     /// `(key, size)` pairs, same shape as [`Backend::list_prefix`].
     pub entries: Vec<(String, u64)>,
@@ -277,7 +279,21 @@ pub struct ListPage {
     pub next_after: Option<String>,
 }
 
+impl ListPage {
+    /// For a [`Backend`] written outside this crate. `next_after` must be
+    /// `Some` whenever keys remain past `entries`.
+    pub fn new(entries: Vec<(String, u64)>, next_after: Option<String>) -> Self {
+        ListPage { entries, next_after }
+    }
+}
+
 impl DeleteOutcome {
+    /// For a [`Backend`] written outside this crate. A key that was already
+    /// gone counts as confirmed.
+    pub fn new(attempted: usize, confirmed: usize) -> Self {
+        DeleteOutcome { attempted, confirmed }
+    }
+
     /// An unconfirmed key is as unknown as a failed call: a cache must not
     /// take it for deleted, nor for still there.
     pub(crate) fn all_confirmed(&self) -> bool {

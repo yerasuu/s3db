@@ -12,10 +12,10 @@ use std::sync::Arc;
 const PLAIN_LEN: usize = 4 * 1024 * 1024 + 1;
 
 fn local(root: &Path, engine: LocalEngine) -> Arc<dyn Backend> {
-    Arc::new(LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
+    Arc::new(LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().into_owned(),
         engine,
-    }))
+    )))
 }
 
 /// A backend written before `get_stream_to` existed: only the required

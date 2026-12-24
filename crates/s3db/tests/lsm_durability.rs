@@ -24,10 +24,10 @@ fn cipher() -> Cipher {
 
 #[allow(deprecated)]
 fn bucket(dir: &Path) -> Arc<dyn Backend> {
-    Arc::new(LocalBackend::new(&LocalParams {
-        bucket: dir.join("bucket").to_string_lossy().into_owned(),
-        engine: LocalEngine::Files,
-    }))
+    Arc::new(LocalBackend::new(&LocalParams::new(
+        dir.join("bucket").to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    )))
 }
 
 /// Longest key a `put` takes.
@@ -539,9 +539,10 @@ async fn a_tick_makes_room_in_a_full_manifest() {
     )
     .await
     .unwrap();
-    let no_compaction = LsmMaintenanceConfig {
-        compact: false,
-        ..Default::default()
+    let no_compaction = {
+        let mut built = LsmMaintenanceConfig::default();
+        built.compact = false;
+        built
     };
     let mut written = 0;
     loop {
@@ -571,10 +572,7 @@ async fn a_key_over_the_limit_is_refused_and_leaves_no_trace() {
     table.flush().await.unwrap().unwrap();
     drop(table);
 
-    let schema = Schema::new(vec![ColumnDef {
-        name: "at".to_string(),
-        kind: ValueKind::Timestamp,
-    }]);
+    let schema = Schema::new(vec![ColumnDef::new("at", ValueKind::Timestamp)]);
     let typed = TableConfig::new(bucket(dir.path()), cipher(), "typed", dir.path().join("typed.wal"));
     let typed = Table::open(typed.with_schema(schema), WriterAccess::SingleProcess)
         .await

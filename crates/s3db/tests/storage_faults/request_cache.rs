@@ -70,10 +70,10 @@ type Write = for<'a> fn(&'a RequestCache, &'a str, &'a Path) -> BoxFuture<'a, ()
 async fn read_after(write: Write) -> Option<Vec<u8>> {
     let dir = tempfile::tempdir().unwrap();
     let slow = Arc::new(SlowFirstGet {
-        inner: LocalBackend::new(&LocalParams {
-            bucket: dir.path().join("bucket").to_string_lossy().into_owned(),
-            engine: LocalEngine::Redb,
-        }),
+        inner: LocalBackend::new(&LocalParams::new(
+            dir.path().join("bucket").to_string_lossy().into_owned(),
+            LocalEngine::Redb,
+        )),
         first: Semaphore::new(1),
         read: Semaphore::new(0),
         release: Semaphore::new(0),
@@ -274,10 +274,10 @@ enum Lands {
 async fn read_after_unanswered(write: Write, ending: Ending, lands: Lands) -> Option<Vec<u8>> {
     let dir = tempfile::tempdir().unwrap();
     let backend = Arc::new(Unanswered {
-        inner: Arc::new(LocalBackend::new(&LocalParams {
-            bucket: dir.path().join("bucket").to_string_lossy().into_owned(),
-            engine: LocalEngine::Redb,
-        })),
+        inner: Arc::new(LocalBackend::new(&LocalParams::new(
+            dir.path().join("bucket").to_string_lossy().into_owned(),
+            LocalEngine::Redb,
+        ))),
         started: Arc::new(Semaphore::new(0)),
         land: Arc::new(Semaphore::new(0)),
         landed: Arc::new(Semaphore::new(0)),

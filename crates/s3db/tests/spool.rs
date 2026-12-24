@@ -14,10 +14,10 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
 
 fn local(root: &Path) -> Arc<dyn Backend> {
-    Arc::new(LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    }))
+    Arc::new(LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    )))
 }
 
 /// What the first `put_cas` through [`Flaky`] does instead of a plain write.

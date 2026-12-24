@@ -25,6 +25,7 @@ use std::time::Duration;
 /// In a config file each age is its field's name plus `_ms`, in milliseconds.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct GcConfig {
     /// How long a tombstone can sit `Pending` before a sweep retries the
     /// underlying delete.
@@ -56,6 +57,7 @@ impl Default for GcConfig {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct GcReport {
     pub tombstones_retried: usize,
     pub tombstones_purged_now: usize,

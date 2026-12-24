@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 /// value is a legitimate default) rather than this crate inventing a
 /// separate nullability story on top of an already-minimal format.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Value {
     Int64(i64),
     Float64(f64),
@@ -49,6 +50,7 @@ pub enum Value {
 /// `super::typed_block::encode` time so a mismatched row fails loudly
 /// there rather than silently miscolumnarizing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ValueKind {
     Int64,
     Float64,
@@ -91,6 +93,7 @@ impl Value {
 
 /// One column's name and declared type.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ColumnDef {
     pub name: String,
     pub kind: ValueKind,
@@ -103,8 +106,18 @@ pub struct ColumnDef {
 /// readability; nothing in this crate's own encoding looks a column up by name
 /// today, only by position.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Schema {
     pub columns: Vec<ColumnDef>,
+}
+
+impl ColumnDef {
+    pub fn new(name: impl Into<String>, kind: ValueKind) -> Self {
+        ColumnDef {
+            name: name.into(),
+            kind,
+        }
+    }
 }
 
 impl Schema {

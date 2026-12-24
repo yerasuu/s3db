@@ -34,9 +34,10 @@ async fn run_sweeps_every_registered_collection() {
         .unwrap();
     gadgets.delete(&backend, &cipher, "b").await.unwrap();
 
-    let scanner = MaintenanceScanner::new(GcConfig {
-        tombstone_purge_age: Duration::ZERO,
-        ..GcConfig::default()
+    let scanner = MaintenanceScanner::new({
+        let mut built = GcConfig::default();
+        built.tombstone_purge_age = Duration::ZERO;
+        built
     });
     let reports = scanner.run(&backend, &cipher, &[&widgets, &gadgets]).await.unwrap();
 

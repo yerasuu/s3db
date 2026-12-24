@@ -12,10 +12,10 @@ const FIXTURES: [&str; 2] = ["this_hash", "another_hash"];
 
 #[allow(deprecated)]
 async fn bucket_from(fixture: &str, dir: &Path) -> Arc<dyn Backend> {
-    let bucket = LocalBackend::new(&LocalParams {
-        bucket: dir.join("bucket").to_string_lossy().into_owned(),
-        engine: LocalEngine::Files,
-    });
+    let bucket = LocalBackend::new(&LocalParams::new(
+        dir.join("bucket").to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    ));
     let stored = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/unmarked_bloom")
         .join(fixture);

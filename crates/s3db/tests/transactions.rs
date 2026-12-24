@@ -63,10 +63,10 @@ impl Faulty {
     #[allow(deprecated)]
     fn over_files(root: &Path, no_delete_cas: bool) -> Self {
         Faulty {
-            inner: LocalBackend::new(&LocalParams {
-                bucket: root.to_string_lossy().into_owned(),
-                engine: LocalEngine::Files,
-            }),
+            inner: LocalBackend::new(&LocalParams::new(
+                root.to_string_lossy().into_owned(),
+                LocalEngine::Files,
+            )),
             faults: Mutex::default(),
             no_delete_cas,
         }

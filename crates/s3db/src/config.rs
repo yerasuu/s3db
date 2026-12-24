@@ -23,6 +23,7 @@ pub type Secret = Zeroizing<String>;
 /// same top-level shape no matter which backend it points at.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "driver", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum BackendConfig {
     S3(S3Params),
     R2(R2Params),
@@ -31,6 +32,7 @@ pub enum BackendConfig {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct S3Params {
     /// The literal S3 bucket name — deliberately a separate field from
     /// whatever local name a caller's config uses to refer to this entry.
@@ -50,6 +52,22 @@ pub struct S3Params {
     /// either way.
     #[serde(default)]
     pub allow_insecure_http: bool,
+}
+
+impl S3Params {
+    /// AWS itself: no endpoint, no region override, virtual-hosted addressing and
+    /// TLS required. Set the public fields for anything else.
+    pub fn new(bucket: impl Into<String>, access_key_id: impl Into<String>, secret_access_key: Secret) -> Self {
+        S3Params {
+            bucket: bucket.into(),
+            region: None,
+            endpoint_url: None,
+            access_key_id: access_key_id.into(),
+            secret_access_key,
+            path_style: false,
+            allow_insecure_http: false,
+        }
+    }
 }
 
 impl std::fmt::Debug for S3Params {
@@ -72,6 +90,7 @@ impl std::fmt::Debug for S3Params {
 /// determines all three.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct R2Params {
     /// The literal R2 bucket name — same reasoning as [`S3Params::bucket`].
     pub bucket: String,
@@ -80,6 +99,22 @@ pub struct R2Params {
     pub account_id: String,
     pub access_key_id: String,
     pub secret_access_key: Secret,
+}
+
+impl R2Params {
+    pub fn new(
+        bucket: impl Into<String>,
+        account_id: impl Into<String>,
+        access_key_id: impl Into<String>,
+        secret_access_key: Secret,
+    ) -> Self {
+        R2Params {
+            bucket: bucket.into(),
+            account_id: account_id.into(),
+            access_key_id: access_key_id.into(),
+            secret_access_key,
+        }
+    }
 }
 
 impl std::fmt::Debug for R2Params {
@@ -98,6 +133,7 @@ impl std::fmt::Debug for R2Params {
 /// that come with it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct LocalParams {
     /// Filesystem directory this driver reads/writes under — same `bucket`
     /// field name every other driver uses for its own physical storage
@@ -113,6 +149,18 @@ pub struct LocalParams {
     pub engine: LocalEngine,
 }
 
+impl LocalParams {
+    /// Takes the engine, unlike a config file that may leave it out: the default
+    /// there is the deprecated one, kept only for directories that predate the
+    /// field.
+    pub fn new(bucket: impl Into<String>, engine: LocalEngine) -> Self {
+        LocalParams {
+            bucket: bucket.into(),
+            engine,
+        }
+    }
+}
+
 /// [`LocalParams::engine`]'s two on-disk representations for the `local`
 /// driver. Not additive/mergeable: a directory is entirely one or the other,
 /// never a mix, so changing this on a directory that already has data needs
@@ -121,6 +169,7 @@ pub struct LocalParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(deprecated)] // the `#[default]` variant below is itself deprecated
+#[non_exhaustive]
 pub enum LocalEngine {
     /// One real file per key plus its CAS sidecars (`<key>.s3dbrev`,
     /// `<key>.s3dblock`) — see [`crate::FilesBackend`]. The long-standing

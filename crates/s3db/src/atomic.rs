@@ -25,6 +25,7 @@ use serde::Serialize;
 
 /// One op inside a [`AtomicBackend::commit_batch`] call.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum BatchOp {
     /// Same CAS contract as [`Backend::put_cas`] — `expected_etag: None`
     /// means "must not exist yet" — except every op's condition is checked
@@ -59,6 +60,7 @@ impl BatchOp {
 /// simplification [`crate::txn::run`] already accepted for its own
 /// `Cas::Conflict` (see that module's doc).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BatchOutcome {
     /// Every op applied, all inside the same underlying transaction.
     Applied,

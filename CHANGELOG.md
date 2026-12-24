@@ -252,6 +252,37 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   when some crate of the build enables the `streaming` feature. One that wraps
   another has to forward them: leaving them out compiles now, and hides that the
   inner one can stream. Upgrading takes no change.
+- The public types are `#[non_exhaustive]`, so that a later release can add a field
+  or a variant without breaking yours. What changes for you:
+  - A `match` on one of these enums needs a `_ =>` arm: `BackendConfig`,
+    `LocalEngine`, `CipherAlgorithm`, `EncryptionMode`, `CompressionStrategy`,
+    `CacheBacking`, `BootstrapPolicy`, `MigrationOutcome`, `Value`, `ValueKind`,
+    `Predicate`, `MemValue`, `Update`, `PurgeState`, `KeyEntropy`, `Segment`,
+    `BatchOp`, `BatchOutcome`, `BackupConsistency` and `RestorePhase`. `Cas` stays
+    closed: `Ok` and `Conflict` are all there is.
+  - The types you build can no longer be written as struct literals, `..` included.
+    Their fields are still public. Use the constructor and set what differs:
+
+    | Type | Build it with |
+    |---|---|
+    | `S3Params` | `S3Params::new(bucket, access_key_id, secret_access_key)`, then set `region`, `endpoint_url`, `path_style`, `allow_insecure_http` |
+    | `R2Params` | `R2Params::new(bucket, account_id, access_key_id, secret_access_key)` |
+    | `LocalParams` | `LocalParams::new(bucket, engine)` |
+    | `ColumnDef` | `ColumnDef::new(name, kind)` |
+    | `MemoryBudget` | `MemoryBudget::new(max_buffer_bytes)` |
+    | `ListPage`, `DeleteOutcome` (in a `Backend` of your own) | `ListPage::new(entries, next_after)`, `DeleteOutcome::new(attempted, confirmed)` |
+    | `ResilienceConfig`, `CircuitBreakerConfig`, `CacheConfig`, `GcConfig`, `ExpiryConfig`, `LsmMaintenanceConfig` | `Default::default()`, then set fields |
+    | `TableConfig`, `TableLocation`, `Schema`, `Singleton`, `SecondaryIndex`, `MultiIndex` | their `new`, as before |
+
+    So `GcConfig { history_max_age: Some(age), ..Default::default() }` becomes
+    `let mut gc = GcConfig::default(); gc.history_max_age = Some(age);`. Reading
+    them from a config file is unchanged.
+  - The types the crate hands back can't be built or destructured without `..`
+    either: every `*Report`, `ReindexConflict`, `PrefixUsage`, `Tombstone`,
+    `AppliedMigration`, `PendingRewrite`, `InProgress`, `SchemaState`,
+    `BlobManifest`, `BackupManifest`, `RestoreProgress`, `SnapshotLease`,
+    `LeaseRecord`, `FlushedSSTable`, `ColumnStats` and `ResilientBackend`. Read
+    their fields; a test that needs one starts from `Default::default()`.
 - `EncryptionConfig`, `KeyMaterial` and `ShardEpoch` are no longer exported. They are
   the stored form of `.conf/encryption.json` and of an index's `.shard-epoch.json`,
   and no public function took or returned them. To upgrade, read those objects

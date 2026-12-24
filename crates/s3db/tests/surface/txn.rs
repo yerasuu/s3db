@@ -10,10 +10,10 @@ fn test_backend_and_cipher(root: &std::path::Path) -> (LocalBackend, Cipher) {
 }
 
 fn test_backend_and_cipher_with(root: &std::path::Path, engine: s3db::config::LocalEngine) -> (LocalBackend, Cipher) {
-    let backend = LocalBackend::new(&s3db::config::LocalParams {
-        bucket: root.to_string_lossy().to_string(),
+    let backend = LocalBackend::new(&s3db::config::LocalParams::new(
+        root.to_string_lossy().to_string(),
         engine,
-    });
+    ));
     let cipher = Cipher::derive("test passphrase", &[11u8; s3db::cipher::SALT_LEN]).unwrap();
     (backend, cipher)
 }

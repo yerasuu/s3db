@@ -27,10 +27,10 @@ struct Remote {
 impl Remote {
     fn new(root: PathBuf) -> Arc<Remote> {
         Arc::new(Remote {
-            store: LocalBackend::new(&LocalParams {
-                bucket: root.to_string_lossy().into_owned(),
-                engine: LocalEngine::Redb,
-            }),
+            store: LocalBackend::new(&LocalParams::new(
+                root.to_string_lossy().into_owned(),
+                LocalEngine::Redb,
+            )),
             hold_next_get: AtomicBool::new(false),
             held: Semaphore::new(0),
             release: Semaphore::new(0),
@@ -84,9 +84,10 @@ impl Backend for Remote {
 
 /// The composed stack under a request cache, as a server holds it.
 fn stack(remote: &Arc<Remote>, local_dir: PathBuf) -> Arc<dyn Backend> {
-    let mut config = ResilienceConfig {
-        local_dir,
-        ..ResilienceConfig::default()
+    let mut config = {
+        let mut built = ResilienceConfig::default();
+        built.local_dir = local_dir;
+        built
     };
     config.cache.ttl = Duration::from_secs(3600);
     let shared = build_resilient_backend(remote.clone(), config, Arc::new(NoopMetrics)).backend;

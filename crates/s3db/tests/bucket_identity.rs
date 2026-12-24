@@ -50,10 +50,10 @@ const FORMAT_1_SINGLE: &str = r#"{
 
 fn bucket() -> (tempfile::TempDir, LocalBackend) {
     let dir = tempfile::tempdir().unwrap();
-    let backend = LocalBackend::new(&LocalParams {
-        bucket: dir.path().to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    });
+    let backend = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    ));
     (dir, backend)
 }
 

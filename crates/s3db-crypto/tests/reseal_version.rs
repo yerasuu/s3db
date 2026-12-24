@@ -107,6 +107,7 @@ const fn algorithm_nonce_len(algorithm: CipherAlgorithm) -> usize {
     match algorithm {
         CipherAlgorithm::XChaCha20Poly1305 => NONCE_FIELD,
         CipherAlgorithm::Aes256Gcm => 12,
+        _ => panic!("an algorithm this test doesn't know"),
     }
 }
 

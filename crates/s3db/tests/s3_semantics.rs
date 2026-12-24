@@ -91,14 +91,13 @@ impl Fake {
                 tokio::spawn(Arc::clone(&accepting).serve(socket));
             }
         });
-        let backend = build_backend(&BackendConfig::S3(S3Params {
-            bucket: "b".to_string(),
-            region: None,
-            endpoint_url: Some(format!("http://{addr}")),
-            access_key_id: "AKIDEXAMPLE".to_string(),
-            secret_access_key: "secret".to_string().into(),
-            path_style: true,
-            allow_insecure_http: true,
+        let backend = build_backend(&BackendConfig::S3({
+            let mut built = S3Params::new("b", "AKIDEXAMPLE", "secret".to_string().into());
+            built.region = None;
+            built.endpoint_url = Some(format!("http://{addr}"));
+            built.path_style = true;
+            built.allow_insecure_http = true;
+            built
         }))
         .unwrap();
         (fake, backend)
@@ -540,9 +539,10 @@ async fn a_key_a_listing_could_not_carry_is_never_created() {
 async fn a_refused_key_leaves_nothing_in_the_spool() {
     let (_fake, s3) = Fake::start(Endpoint::Aws).await;
     let dir = tempfile::tempdir().unwrap();
-    let config = ResilienceConfig {
-        local_dir: dir.path().into(),
-        ..ResilienceConfig::default()
+    let config = {
+        let mut built = ResilienceConfig::default();
+        built.local_dir = dir.path().into();
+        built
     };
     let stack = build_resilient_backend(s3, config, Arc::new(NoopMetrics));
     assert!(stack.backend.put_cas("a\u{ffff}", b"v".to_vec(), None).await.is_err());
@@ -791,9 +791,10 @@ async fn an_update_creating_a_key_a_listing_could_not_carry_writes_nothing() {
     for key in ["data/b\u{fffe}", "data/b\u{ffff}", "data/b\u{1}"] {
         let (fake, s3) = Fake::start(Endpoint::Aws).await;
         let dir = tempfile::tempdir().unwrap();
-        let config = ResilienceConfig {
-            local_dir: dir.path().into(),
-            ..ResilienceConfig::default()
+        let config = {
+            let mut built = ResilienceConfig::default();
+            built.local_dir = dir.path().into();
+            built
         };
         let stack = build_resilient_backend(s3.clone(), config, Arc::new(NoopMetrics));
         for backend in [&s3, &stack.backend] {
@@ -903,14 +904,13 @@ async fn a_batch_delete_sends_what_xml_cannot_carry_on_its_own() {
 #[tokio::test]
 async fn an_upload_over_five_gibibytes_is_refused_before_it_is_sent() {
     // Nothing listens there: an attempt to send it fails without the message.
-    let s3 = build_backend(&BackendConfig::S3(S3Params {
-        bucket: "b".to_string(),
-        region: None,
-        endpoint_url: Some("http://127.0.0.1:1".to_string()),
-        access_key_id: "AKIDEXAMPLE".to_string(),
-        secret_access_key: "secret".to_string().into(),
-        path_style: true,
-        allow_insecure_http: true,
+    let s3 = build_backend(&BackendConfig::S3({
+        let mut built = S3Params::new("b", "AKIDEXAMPLE", "secret".to_string().into());
+        built.region = None;
+        built.endpoint_url = Some("http://127.0.0.1:1".to_string());
+        built.path_style = true;
+        built.allow_insecure_http = true;
+        built
     }))
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -948,14 +948,17 @@ async fn a_key_a_batch_delete_could_not_remove_is_retried_when_that_may_help() {
 async fn write_after_failed_deletes(endpoint: Endpoint) -> (u64, String) {
     let (_fake, s3) = Fake::start(endpoint).await;
     let dir = tempfile::tempdir().unwrap();
-    let config = ResilienceConfig {
-        local_dir: dir.path().into(),
-        max_retries: 0,
-        circuit_breaker: CircuitBreakerConfig {
-            failure_threshold: 2,
-            open_duration: Duration::from_secs(60),
-        },
-        ..ResilienceConfig::default()
+    let config = {
+        let mut outer = ResilienceConfig::default();
+        outer.local_dir = dir.path().into();
+        outer.max_retries = 0;
+        outer.circuit_breaker = {
+            let mut built = CircuitBreakerConfig::default();
+            built.failure_threshold = 2;
+            built.open_duration = Duration::from_secs(60);
+            built
+        };
+        outer
     };
     let metrics = Arc::new(InMemoryMetrics::default());
     let stack = build_resilient_backend(s3, config, metrics.clone()).backend;
@@ -987,10 +990,11 @@ async fn denied_deletes_are_counted_without_opening_the_breaker() {
 /// A stack over `s3` with its spool under `dir`, which reports a failed write at
 /// once.
 fn spooling(s3: Arc<dyn Backend>, dir: &Path) -> ResilientBackend {
-    let config = ResilienceConfig {
-        local_dir: dir.into(),
-        max_retries: 0,
-        ..ResilienceConfig::default()
+    let config = {
+        let mut built = ResilienceConfig::default();
+        built.local_dir = dir.into();
+        built.max_retries = 0;
+        built
     };
     build_resilient_backend(s3, config, Arc::new(NoopMetrics))
 }

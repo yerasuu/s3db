@@ -27,9 +27,10 @@ async fn the_history_of_a_name_leaves_out_the_names_nested_under_it() {
     }
 
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let config = GcConfig {
-        history_max_age: Some(Duration::ZERO),
-        ..GcConfig::default()
+    let config = {
+        let mut built = GcConfig::default();
+        built.history_max_age = Some(Duration::ZERO);
+        built
     };
     let report = sweep(backend.as_ref(), &cipher, &REPOS, &config).await.unwrap();
     assert_eq!(report.history_versions_pruned, 2);

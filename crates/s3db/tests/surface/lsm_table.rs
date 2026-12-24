@@ -363,14 +363,8 @@ async fn get_of_a_key_outside_every_sstables_range_is_none() {
 
 fn people_schema() -> Schema {
     Schema::new(vec![
-        ColumnDef {
-            name: "age".to_string(),
-            kind: ValueKind::Int64,
-        },
-        ColumnDef {
-            name: "name".to_string(),
-            kind: ValueKind::Text,
-        },
+        ColumnDef::new("age", ValueKind::Int64),
+        ColumnDef::new("name", ValueKind::Text),
     ])
 }
 

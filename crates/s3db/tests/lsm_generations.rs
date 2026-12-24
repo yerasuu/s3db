@@ -37,10 +37,10 @@ impl Bucket {
     #[allow(deprecated)]
     fn new(dir: &Path) -> Arc<Self> {
         Arc::new(Bucket {
-            inner: LocalBackend::new(&LocalParams {
-                bucket: dir.join("bucket").to_string_lossy().into_owned(),
-                engine: LocalEngine::Files,
-            }),
+            inner: LocalBackend::new(&LocalParams::new(
+                dir.join("bucket").to_string_lossy().into_owned(),
+                LocalEngine::Files,
+            )),
             next_manifest_write: Mutex::new(None),
         })
     }

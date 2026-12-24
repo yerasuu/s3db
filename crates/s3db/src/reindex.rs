@@ -16,6 +16,7 @@ const REINDEX_PAGE: usize = 200;
 
 /// What one `reindex` did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReindexReport {
     /// Entries of the collection read.
     pub entities: u64,
@@ -30,6 +31,7 @@ pub struct ReindexReport {
 /// entries have it, or the index holds a claim nobody released. Resolving `raw`
 /// tells which.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReindexConflict {
     /// The entry left without its index entry.
     pub name: String,

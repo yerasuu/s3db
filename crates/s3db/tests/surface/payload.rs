@@ -144,17 +144,11 @@ impl Backend for NeverDeletesBackend {
         self.inner.put_cas(key, body, expected_etag).await
     }
     async fn delete(&self, _key: &str) -> Result<s3db::backend::DeleteOutcome> {
-        Ok(s3db::backend::DeleteOutcome {
-            attempted: 1,
-            confirmed: 0,
-        })
+        Ok(s3db::backend::DeleteOutcome::new(1, 0))
     }
     async fn delete_many(&self, keys: &[String]) -> Result<s3db::backend::DeleteOutcome> {
         self.passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(s3db::backend::DeleteOutcome {
-            attempted: keys.len(),
-            confirmed: 0,
-        })
+        Ok(s3db::backend::DeleteOutcome::new(keys.len(), 0))
     }
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
         self.inner.list_prefix(prefix).await
@@ -279,10 +273,12 @@ async fn count_prefix_counts_keys_and_bytes() {
     backend.put_cas("c/2", vec![0u8; 25], None).await.unwrap();
     backend.put_cas("other/1", vec![0u8; 99], None).await.unwrap();
 
-    assert_eq!(
-        count_prefix(&backend, "c/").await.unwrap(),
-        PrefixUsage { objects: 2, bytes: 35 }
-    );
+    assert_eq!(count_prefix(&backend, "c/").await.unwrap(), {
+        let mut built = PrefixUsage::default();
+        built.objects = 2;
+        built.bytes = 35;
+        built
+    });
     assert_eq!(
         count_prefix(&backend, "nothing/").await.unwrap(),
         PrefixUsage::default()
@@ -377,10 +373,7 @@ async fn delete_object_tells_a_delete_that_landed_from_one_that_did_not() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, _cipher) = test_backend_and_cipher(dir.path());
     backend.put_cas("k", b"body".to_vec(), None).await.unwrap();
-    let outcome = |confirmed| s3db::backend::DeleteOutcome {
-        attempted: 1,
-        confirmed,
-    };
+    let outcome = |confirmed| s3db::backend::DeleteOutcome::new(1, confirmed);
 
     assert_eq!(delete_object(&backend, "k").await.unwrap(), outcome(1));
     assert_eq!(backend.get("k").await.unwrap().1, None);

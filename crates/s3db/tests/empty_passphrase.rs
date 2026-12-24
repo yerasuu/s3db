@@ -43,10 +43,10 @@ const KEYRING_SEALED: [u8; 49] = [
 ];
 
 fn backend(root: &Path) -> LocalBackend {
-    LocalBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().into_owned(),
-        engine: LocalEngine::Redb,
-    })
+    LocalBackend::new(&LocalParams::new(
+        root.to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    ))
 }
 
 async fn store_config(backend: &dyn Backend, config: &str) {

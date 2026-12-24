@@ -85,6 +85,7 @@ fn lease_key(root: &str) -> String {
 /// holder needs its generation. Versions that don't know that take it over like
 /// any expired lease, and start the generations over.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct LeaseRecord {
     /// Whoever the caller says it is — a hostname, a pod name, a uuid. Only
     /// ever compared for equality and shown in errors, so its shape is the

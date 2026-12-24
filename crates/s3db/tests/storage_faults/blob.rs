@@ -123,9 +123,10 @@ async fn a_blob_with_a_broken_or_forged_manifest_is_deleted_alone() {
     let (backend, _) = Faulty::new(dir.path());
     let cipher = Arc::new(Cipher::disabled());
     put(&backend, &cipher, "a/b").await;
-    let forged = BlobManifest {
-        generation: "b".to_string(),
-        ..BlobManifest::default()
+    let forged = {
+        let mut built = BlobManifest::default();
+        built.generation = "b".to_string();
+        built
     };
     put_json(backend.as_ref(), MANIFEST, &forged, None, &cipher)
         .await
@@ -190,10 +191,11 @@ async fn a_forged_manifest_is_an_error_whatever_sizes_it_declares() {
         (5, 1),
     ];
     for (total_len, parts) in forgeries {
-        let forged = BlobManifest {
-            total_len,
-            parts,
-            ..real.clone()
+        let forged = {
+            let mut built = real.clone();
+            built.total_len = total_len;
+            built.parts = parts;
+            built
         };
         let (_, etag) = backend.get(MANIFEST).await.unwrap();
         put_json(backend.as_ref(), MANIFEST, &forged, etag.as_deref(), &cipher)

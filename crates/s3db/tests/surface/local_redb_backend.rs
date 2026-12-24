@@ -6,10 +6,7 @@ use s3db::config::LocalEngine;
 use s3db::config::LocalParams;
 
 fn backend(root: &std::path::Path) -> RedbBackend {
-    RedbBackend::new(&LocalParams {
-        bucket: root.to_string_lossy().to_string(),
-        engine: LocalEngine::Redb,
-    })
+    RedbBackend::new(&LocalParams::new(root.to_string_lossy().to_string(), LocalEngine::Redb))
 }
 
 #[tokio::test]
@@ -89,13 +86,7 @@ async fn delete_many_removes_every_key_in_one_transaction() {
     b.put_cas("b", b"2".to_vec(), None).await.unwrap();
     b.put_cas("c", b"3".to_vec(), None).await.unwrap();
     let outcome = b.delete_many(&["a".to_string(), "b".to_string()]).await.unwrap();
-    assert_eq!(
-        outcome,
-        DeleteOutcome {
-            attempted: 2,
-            confirmed: 2,
-        }
-    );
+    assert_eq!(outcome, DeleteOutcome::new(2, 2));
     assert!(b.get("a").await.unwrap().1.is_none());
     assert!(b.get("b").await.unwrap().1.is_none());
     assert_eq!(b.get("c").await.unwrap().0, b"3");
