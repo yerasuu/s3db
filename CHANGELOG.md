@@ -245,8 +245,8 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   no delete is owed; `Pending`, that the entry is gone but the record of its delete
   couldn't be settled, which used to look the same. `gc::sweep` or another call
   finishes it. A delete the backend doesn't confirm is still an error. To upgrade,
-  a function returning `Result<()>` that
-  ended in `USERS.delete(&db, &cipher, "ana").await` ends in `.await?; Ok(())`.
+  a function returning `Result<()>` that ended in
+  `USERS.delete(&db, &cipher, "ana").await` now ends in `.await?;` and `Ok(())`.
 - `Backend::put_stream` and `get_stream` always have a body, which fails with an error
   that isn't retried. A backend of your own that doesn't stream no longer needs them
   when some crate of the build enables the `streaming` feature. One that wraps

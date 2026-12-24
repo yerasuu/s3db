@@ -269,7 +269,9 @@ async fn restore_does_not_replace_an_entry_created_while_it_runs() {
 fn delete_before_the_tombstone_goes(backend: &Arc<Faulty>, cipher: &Arc<Cipher>) {
     for op in [Op::Delete, Op::DeleteCas] {
         let (other, cipher) = (backend.sibling(), Arc::clone(cipher));
-        let delete = async move { USERS.delete(other.as_ref(), &cipher, "a").await.unwrap() };
+        let delete = async move {
+            USERS.delete(other.as_ref(), &cipher, "a").await.unwrap();
+        };
         backend.next(op, TOMBSTONE, Fault::After(Box::pin(delete)));
     }
 }

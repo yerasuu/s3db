@@ -407,14 +407,12 @@ async fn a_value_under_a_reused_etag_keeps_its_own_creation_time_after_a_cut_off
         backend.next(Op::Put, &archive, Fault::After(Box::pin(async {})));
         backend.next(Op::Put, &archive, Fault::LandThenFail);
         let cut_off = if deletes {
-            USERS.delete(backend.as_ref(), &cipher, "a").await
+            USERS.delete(backend.as_ref(), &cipher, "a").await.is_err()
         } else {
-            USERS
-                .put(backend.as_ref(), &cipher, "a", &3u32, Some(&etag))
-                .await
-                .map(|_| ())
+            let put = USERS.put(backend.as_ref(), &cipher, "a", &3u32, Some(&etag)).await;
+            put.is_err()
         };
-        assert!(cut_off.is_err());
+        assert!(cut_off);
         assert!(!backend.has_faults(), "it was never cut off");
         let archived = USERS.get_version::<u32>(backend.as_ref(), &cipher, "a", &etag).await;
         assert_eq!(archived.unwrap(), Some(2));

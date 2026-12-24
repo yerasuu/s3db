@@ -21,7 +21,9 @@ async fn a_delete_during_the_history_sweep_stays_restorable() {
     tokio::time::sleep(Duration::from_millis(5)).await;
 
     let (other, other_cipher) = (backend.sibling(), cipher.clone());
-    let delete = async move { WIDGETS.delete(other.as_ref(), &other_cipher, "a").await.unwrap() };
+    let delete = async move {
+        WIDGETS.delete(other.as_ref(), &other_cipher, "a").await.unwrap();
+    };
     let archive = format!("widgets/.history/a/{etag}.json");
     backend.next(Op::Delete, &archive, Fault::After(Box::pin(delete)));
     let config = GcConfig {

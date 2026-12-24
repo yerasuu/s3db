@@ -952,10 +952,10 @@ impl Collection {
     /// Deleting a name that is already gone keeps the `restore_etag` its
     /// tombstone has, so a repeated call stays restorable.
     ///
-    /// `Ok` means the entry is gone. With [`PurgeState::Pending`] its tombstone
-    /// couldn't be marked as settled, or an earlier call's that is still owed
-    /// couldn't be: a second call, [`Self::retry_pending_purge`] or
-    /// [`crate::gc::sweep`] finishes it.
+    /// `Ok` means the entry is gone. [`PurgeState::Pending`] means that its
+    /// tombstone, this call's or an earlier one's, couldn't be marked `Purged`:
+    /// a second call, [`Self::retry_pending_purge`] or [`crate::gc::sweep`]
+    /// finishes it.
     ///
     /// # Errors
     ///

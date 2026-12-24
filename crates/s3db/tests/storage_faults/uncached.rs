@@ -372,7 +372,9 @@ async fn the_history_sweep_keeps_the_archive_of_a_live_value_it_had_not_seen() {
     assert!(failed.is_err());
 
     let (other, cipher) = (theirs.clone(), s.cipher.clone());
-    let delete = async move { SESSIONS.delete(other.as_ref(), &cipher, "a").await.unwrap() };
+    let delete = async move {
+        SESSIONS.delete(other.as_ref(), &cipher, "a").await.unwrap();
+    };
     let archive = format!("sessions/.history/a/{etag}.json");
     s.faulty.next(Op::Delete, &archive, Fault::After(Box::pin(delete)));
     prune_history(&s, Duration::ZERO).await;
