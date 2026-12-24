@@ -57,9 +57,9 @@
 //! cursor and its own record in [`SchemaState`].
 
 use crate::backend::{Backend, Cas};
-use crate::cipher::{Cipher, CompressionStrategy};
+use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
 use crate::clock::now_ms;
-use crate::collection::Collection;
+use crate::collection::{Collection, PurgeState, Tombstone};
 use crate::payload::{encode, get_json, put_json};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
@@ -394,6 +394,15 @@ pub async fn abandon_migration(
 /// Anything else that writes to the collection meanwhile, between an
 /// interrupted run and its resume included, has to write the old shape (see the
 /// module doc). Re-encrypting it is fine at any point.
+///
+/// A [`Collection::delete`] that isn't confirmed when its entry is rewritten,
+/// from before the migration or during it, is still owed afterwards: the next
+/// [`crate::gc::sweep`] finishes it, and [`Collection::restore`] brings back the
+/// value as it was before the migration, like any other archive. That holds too
+/// if this is killed, except with encryption off: there, a sweep that runs before
+/// the migration is resumed takes the delete for done and the entry stays, to be
+/// deleted again. With encryption on it recognises the entry by its nonce, as
+/// [`crate::key_rotation::reencrypt`] describes.
 ///
 /// # Errors
 ///
@@ -859,6 +868,7 @@ where
         // what it stored, and the layer that retried may not manage to tell.
         // Unrecognized, that `New` would go through `transform` as an `Old`.
         if pending.new_digests.contains(&digest(&stored)) {
+            keep_delete_owed(record, collection, name, &pending, None).await?;
             return Ok(if attempts == 0 {
                 EntryOutcome::RewrittenBefore
             } else {
@@ -885,10 +895,90 @@ where
         progress.pending = Some(pending.clone());
         record.save_progress(progress).await?;
         progress.pending = None;
+        // Not just sealed: a delete still owed names the version replaced, and
+        // this lets a sweep tell that the new one came from it.
         let resealed = cipher.seal(&entry_key, &new, CompressionStrategy::None)?;
+        let resealed = cipher.reseal_version(&entry_key, &resealed, &etag)?;
         if backend.put_cas(&entry_key, resealed, Some(&etag)).await? == Cas::Ok {
+            keep_delete_owed(record, collection, name, &pending, Some(&sealed)).await?;
             return Ok(EntryOutcome::Rewritten);
         }
         attempts += 1;
     }
+}
+
+/// Makes a delete of `name` that wasn't confirmed be for what the entry has just
+/// been rewritten as. The etag it names is gone, and a sweep would take that for
+/// the delete being done.
+///
+/// Looked for after the write and not before: a delete reads its entry again once
+/// its tombstone is stored, so one that isn't seen here sees the rewrite there.
+///
+/// `replaced` is the object that was rewritten, if this run did it.
+async fn keep_delete_owed(
+    record: &Record<'_>,
+    collection: &Collection,
+    name: &str,
+    rewrite: &PendingRewrite,
+    replaced: Option<&[u8]>,
+) -> Result<()> {
+    if matches!(record.target, Target::History) {
+        return Ok(());
+    }
+    let (backend, cipher) = (record.backend, record.cipher);
+    let tombstone_key = collection.tombstone_key(name)?;
+    let (sealed, tombstone_etag) = match backend.get_uncached(&tombstone_key).await {
+        Ok(found) => found,
+        // Such as a name too long for this key, which no retry gets past.
+        Err(error) if crate::backend::is_permanent(&error) => {
+            tracing::warn!(target: "s3db::migrate", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't look for an unconfirmed delete of a migrated entry");
+            return Ok(());
+        }
+        Err(error) => return Err(error.context(format!("looking for an unconfirmed delete of {name}"))),
+    };
+    // One that doesn't open is for the sweep to report.
+    let tombstone = cipher.open(&tombstone_key, &sealed).ok();
+    let tombstone = tombstone.and_then(|plain| crate::msgpack::from_slice::<Tombstone>(&plain).ok());
+    let Some(tombstone) = tombstone.filter(|tombstone| tombstone.purge_state == PurgeState::Pending) else {
+        return Ok(());
+    };
+    let Some(deleted) = tombstone.restore_etag.as_deref() else {
+        return Ok(());
+    };
+    let entry_key = collection.key(name)?;
+    // Either directly, or by way of a `reencrypt` that was killed.
+    let is_for_replaced = deleted == rewrite.old_etag
+        || replaced.is_some_and(|replaced| {
+            cipher
+                .is_reseal_of_version(&entry_key, replaced, deleted)
+                .unwrap_or(false)
+        });
+    if !is_for_replaced {
+        return Ok(());
+    }
+    let (entry, Some(etag)) = backend.get_uncached(&entry_key).await? else {
+        return Ok(());
+    };
+    // The same value may also be somebody else's, who wants it to stay. Only the
+    // nonce tells, and with encryption off there is none.
+    let is_rewrite = match cipher.mode() {
+        EncryptionMode::Enabled { .. } => cipher.is_reseal_of_version(&entry_key, &entry, &rewrite.old_etag),
+        EncryptionMode::Disabled => cipher
+            .open(&entry_key, &entry)
+            .map(|plain| rewrite.new_digests.contains(&digest(&plain))),
+    };
+    if !is_rewrite.unwrap_or(false) {
+        return Ok(());
+    }
+    // In the old shape, as the rest of the history until `migrate_history`.
+    let archive_key = collection.history_key(name, deleted)?;
+    let (archive, _) = backend.get_uncached(&archive_key).await?;
+    let Ok(archived) = cipher.open(&archive_key, &archive) else {
+        return Ok(());
+    };
+    let found = (&tombstone, tombstone_etag.as_deref());
+    collection
+        .repoint_delete(backend, cipher, name, found, etag, archived)
+        .await?;
+    Ok(())
 }

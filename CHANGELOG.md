@@ -60,6 +60,13 @@
 - `gc::sweep` and `Collection::retry_pending_purge` leave a delete pending, with a
   warning in the log, when the entry now there can't be opened with the keys they
   have. They recorded it as done, which it may not be.
+- `migrate_entries`: a `delete` that isn't confirmed, from before the migration or
+  during it, is no longer lost when its entry is rewritten: `gc::sweep` recorded it
+  as done and the entry stayed. The sweep now finishes it, also if the migration
+  was killed. With encryption off, that last case needs the migration resumed
+  before a sweep runs. Each rewritten entry costs one more read, and its nonce is
+  computed as in `reencrypt`. `Collection::restore` also works on such an entry
+  after the migration was killed.
 
 ### New APIs
 

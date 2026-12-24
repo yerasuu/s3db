@@ -3,8 +3,7 @@
 
 use crate::backend::Backend;
 use crate::cipher::Cipher;
-use crate::collection::{Archived, Collection, PurgeState, Tombstone};
-use crate::payload::put_json;
+use crate::collection::{Collection, Tombstone};
 use crate::txn::sealed_hash;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -123,24 +122,10 @@ impl Rewrites {
             if cipher.open(&archive_key, &archive).ok().as_ref() != Some(&plain) {
                 continue;
             }
-            // Before the tombstone, because `restore` looks for the archive
-            // under the etag that one names.
-            let archived = Archived {
-                plain,
-                times: owner.version_times(backend, cipher, name, old_etag).await?,
-            };
-            if owner.archive_beside(backend, cipher, name, &etag, 1, &archived).await? != etag {
-                continue;
+            let found = (&tombstone, tombstone_etag.as_deref());
+            if owner.repoint_delete(backend, cipher, name, found, etag, plain).await? {
+                return Ok(());
             }
-            let owed = Tombstone {
-                purge_state: PurgeState::Pending,
-                restore_etag: Some(etag),
-                ..tombstone
-            };
-            // A conflict is a restore, a sweep or a new delete, and all of them
-            // know better than this.
-            let _ = put_json(backend, tombstone_key, &owed, tombstone_etag.as_deref(), cipher).await?;
-            return Ok(());
         }
         Ok(())
     }

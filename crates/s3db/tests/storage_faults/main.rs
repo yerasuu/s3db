@@ -7,6 +7,7 @@ mod collection_delete;
 mod faulty;
 mod gc_race;
 mod listings;
+mod migrate_deletes;
 mod migrate_runners;
 mod names;
 mod reencrypt;

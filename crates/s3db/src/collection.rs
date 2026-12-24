@@ -191,7 +191,8 @@ pub(crate) enum SoftPurge {
 }
 
 /// Deletes the object at `key` only if it still is the generation `etag`
-/// names, or what `reencrypt` rewrote that one as; `true` once neither is there.
+/// names, or what `reencrypt` or a migration rewrote that one as; `true` once
+/// neither is there.
 async fn purge_generation(backend: &dyn Backend, cipher: &Cipher, key: &str, etag: Option<&str>) -> Result<bool> {
     if let Some(etag) = etag
         && backend.delete_cas(key, etag).await? == Cas::Ok
@@ -1142,8 +1143,13 @@ impl Collection {
             // purge of it may still be under way, and only a new etag stops it.
             // So is the same value under another etag. An earlier call may have
             // left it, but so may `reencrypt`, which makes the tombstone name it.
+            // And so is what a migration made of it before it was killed, which
+            // the next sweep would delete.
             if live_etag.as_deref().is_some_and(|live| live != deleted_etag)
                 && !cipher.open(&key, &sealed).is_ok_and(|live| live == deleted)
+                && !cipher
+                    .is_reseal_of_version(&key, &sealed, deleted_etag)
+                    .unwrap_or(false)
             {
                 bail!("restore: {name} holds a different value, written after the delete; it was left as it is");
             }
@@ -1209,9 +1215,10 @@ impl Collection {
     /// this returns (already was, or just became so).
     ///
     /// Only ever deletes the generation the tombstone recorded, by its
-    /// `restore_etag`, or what [`crate::key_rotation::reencrypt`] rewrote it as:
-    /// `Pending` also covers a delete that landed but wasn't confirmed, and
-    /// `name` may have been created again since. A tombstone
+    /// `restore_etag`, or what [`crate::key_rotation::reencrypt`] or
+    /// [`crate::migrate::migrate_entries`] rewrote it as: `Pending` also covers a
+    /// delete that landed but wasn't confirmed, and `name` may have been created
+    /// again since. A tombstone
     /// with no `restore_etag` can't tell the two apart, so it stays `Pending`
     /// for as long as something lives at `name`; calling [`Self::delete`]
     /// again is what removes that. It also stays `Pending`, with a warning in
@@ -1249,6 +1256,45 @@ impl Collection {
             put_json(backend, &tombstone_key, &purged, tomb_etag.as_deref(), cipher).await?;
         }
         Ok(gone)
+    }
+
+    /// Makes the tombstone `found` of `name`, given with its etag, be for `etag`:
+    /// what maintenance has just rewritten the version it names as. The delete
+    /// is still owed that way. `archived` is the value `restore` is to bring back.
+    ///
+    /// `false`, with the tombstone left as it was, if `etag`'s archive holds
+    /// something else.
+    pub(crate) async fn repoint_delete(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        found: (&Tombstone, Option<&str>),
+        etag: String,
+        archived: Vec<u8>,
+    ) -> Result<bool> {
+        let (tombstone, tombstone_etag) = found;
+        // Before the tombstone, because `restore` looks for the archive under
+        // the etag that one names.
+        let archived = Archived {
+            plain: archived,
+            times: match &tombstone.restore_etag {
+                Some(replaced) => self.version_times(backend, cipher, name, replaced).await?,
+                None => None,
+            },
+        };
+        if self.archive_beside(backend, cipher, name, &etag, 1, &archived).await? != etag {
+            return Ok(false);
+        }
+        let owed = Tombstone {
+            purge_state: PurgeState::Pending,
+            restore_etag: Some(etag),
+            ..tombstone.clone()
+        };
+        // A conflict is a restore, a sweep or a new delete, and all of them know
+        // better than this.
+        put_json(backend, &self.tombstone_key(name)?, &owed, tombstone_etag, cipher).await?;
+        Ok(true)
     }
 
     /// Removes a [`PurgeState::Purged`] tombstone record entirely -- call
