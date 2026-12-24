@@ -1,5 +1,5 @@
 use crate::faulty::{Fault, Faulty, Op};
-use s3db::backup::{backup_collection, restore_collection};
+use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_collection, restore_collection};
 use s3db::gc::{GcConfig, sweep};
 use s3db::{Backend, Cas, Cipher, Collection, ReadSnapshot, get_json, put_json};
 use serde::{Deserialize, Serialize};
@@ -341,12 +341,26 @@ async fn a_snapshot_of_a_deleted_entry_does_not_show_what_a_backup_brought_back(
         let (backend, cipher) = Faulty::new(dir.path());
         let bucket = backend.as_ref();
         let users = USERS;
-        let run = || restore_collection(bucket, &cipher, bucket, &cipher, &users, "daily");
+        let run = || {
+            restore_collection(
+                Source::new(bucket, &cipher),
+                Destination::new(bucket, &cipher),
+                &users,
+                "daily",
+                RestoreOptions::default(),
+            )
+        };
         put(&backend, &cipher, 1).await;
         let created_at = USERS.created_at(bucket, &cipher, "a").await.unwrap();
-        backup_collection(bucket, &cipher, bucket, &cipher, &USERS, "daily", true)
-            .await
-            .unwrap();
+        backup_collection(
+            Source::new(bucket, &cipher),
+            Destination::new(bucket, &cipher),
+            &USERS,
+            "daily",
+            BackupOptions::default(),
+        )
+        .await
+        .unwrap();
         delete(&backend, &cipher).await;
         let between = open(&backend, &cipher).await;
 

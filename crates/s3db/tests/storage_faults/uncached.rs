@@ -2,7 +2,10 @@
 //! `build_resilient_backend` composes with a request cache on top.
 
 use crate::faulty::{Fault, Faulty, Op};
-use s3db::backup::{backup_blobs, backup_collection, delete_backup, restore_blobs, restore_collection};
+use s3db::backup::{
+    BackupOptions, BlobSource, Destination, OnExisting, RestoreOptions, Source, backup_blobs, backup_collection,
+    delete_backup, restore_blobs, restore_collection,
+};
 use s3db::gc::sweep;
 use s3db::migrate::migrate_entries;
 use s3db::snapshot::ReadSnapshot;
@@ -414,15 +417,47 @@ async fn a_backup_another_process_finished_is_not_written_over() {
     let theirs: Arc<dyn Backend> = s.theirs.clone();
     let c = &s.cipher;
     // Caches that neither backup exists.
-    assert!(restore_blobs(&ours, c, theirs.as_ref(), c, &DOCS, "b1").await.is_err());
+    assert!(
+        restore_blobs(
+            BlobSource::new(&ours, c),
+            Destination::new(theirs.as_ref(), c),
+            &DOCS,
+            "b1",
+            RestoreOptions::default().on_existing(OnExisting::Overwrite)
+        )
+        .await
+        .is_err()
+    );
     put_blob(theirs.as_ref(), c, b"v1").await;
-    backup_blobs(&theirs, c, theirs.as_ref(), c, &DOCS, "b1").await.unwrap();
+    backup_blobs(
+        BlobSource::new(&theirs, c),
+        Destination::new(theirs.as_ref(), c),
+        &DOCS,
+        "b1",
+    )
+    .await
+    .unwrap();
     put_blob(theirs.as_ref(), c, b"v2").await;
 
-    assert!(backup_blobs(&theirs, c, ours.as_ref(), c, &DOCS, "b1").await.is_err());
-    restore_blobs(&theirs, c, theirs.as_ref(), c, &DOCS, "b1")
+    assert!(
+        backup_blobs(
+            BlobSource::new(&theirs, c),
+            Destination::new(ours.as_ref(), c),
+            &DOCS,
+            "b1"
+        )
         .await
-        .unwrap();
+        .is_err()
+    );
+    restore_blobs(
+        BlobSource::new(&theirs, c),
+        Destination::new(theirs.as_ref(), c),
+        &DOCS,
+        "b1",
+        RestoreOptions::default().on_existing(OnExisting::Overwrite),
+    )
+    .await
+    .unwrap();
     assert_eq!(blob(&s).await.as_deref(), Some(&b"v1"[..]));
 }
 
@@ -447,13 +482,25 @@ async fn a_migration_rewrites_an_entry_another_process_created() {
 /// bucket of its own.
 async fn backed_up_by_ours(s: &Setup, dir: &Path) -> Setup {
     let c = &s.cipher;
-    backup_collection(s.ours.as_ref(), c, s.theirs.as_ref(), c, &SESSIONS, "b1", true)
-        .await
-        .unwrap();
+    backup_collection(
+        Source::new(s.ours.as_ref(), c),
+        Destination::new(s.theirs.as_ref(), c),
+        &SESSIONS,
+        "b1",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
     let dest = setup(dir);
-    restore_collection(s.theirs.as_ref(), c, dest.theirs.as_ref(), c, &SESSIONS, "b1")
-        .await
-        .unwrap();
+    restore_collection(
+        Source::new(s.theirs.as_ref(), c),
+        Destination::new(dest.theirs.as_ref(), c),
+        &SESSIONS,
+        "b1",
+        RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
     dest
 }
 
@@ -533,13 +580,27 @@ async fn a_restore_resumes_from_where_another_process_left_it() {
     SESSIONS.delete(theirs.as_ref(), c, "b").await.unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
     let backup = setup(elsewhere.path()).theirs;
-    backup_collection(theirs.as_ref(), c, backup.as_ref(), c, &SESSIONS, "b1", true)
-        .await
-        .unwrap();
+    backup_collection(
+        Source::new(theirs.as_ref(), c),
+        Destination::new(backup.as_ref(), c),
+        &SESSIONS,
+        "b1",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
     let restored = tempfile::tempdir().unwrap();
     let dest = setup(restored.path());
-    let restore =
-        async |backend: &dyn Backend| restore_collection(backup.as_ref(), c, backend, c, &SESSIONS, "b1").await;
+    let restore = async |backend: &dyn Backend| {
+        restore_collection(
+            Source::new(backup.as_ref(), c),
+            Destination::new(backend, c),
+            &SESSIONS,
+            "b1",
+            RestoreOptions::default(),
+        )
+        .await
+    };
 
     dest.theirs.next(Op::Put, "sessions/a.json", Fault::Fail);
     assert!(restore(dest.theirs.as_ref()).await.is_err());
@@ -575,10 +636,23 @@ async fn a_blob_backup_holds_what_another_process_wrote_last() {
 
         let elsewhere = tempfile::tempdir().unwrap();
         let dest = setup(elsewhere.path());
-        backup_blobs(&ours, c, theirs.as_ref(), c, &DOCS, "b1").await.unwrap();
-        restore_blobs(&theirs, c, dest.theirs.as_ref(), c, &DOCS, "b1")
-            .await
-            .unwrap();
+        backup_blobs(
+            BlobSource::new(&ours, c),
+            Destination::new(theirs.as_ref(), c),
+            &DOCS,
+            "b1",
+        )
+        .await
+        .unwrap();
+        restore_blobs(
+            BlobSource::new(&theirs, c),
+            Destination::new(dest.theirs.as_ref(), c),
+            &DOCS,
+            "b1",
+            RestoreOptions::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             blob(&dest).await.as_deref(),
             Some(&b"v2"[..]),
@@ -598,15 +672,29 @@ async fn a_blob_restore_reads_the_backup_that_has_the_id_now() {
     let elsewhere = tempfile::tempdir().unwrap();
     let backup = setup(elsewhere.path());
     let cached: Arc<dyn Backend> = backup.ours.clone();
-    let take = async || backup_blobs(&source, c, backup.theirs.as_ref(), c, &DOCS, "b1").await;
+    let take = async || {
+        backup_blobs(
+            BlobSource::new(&source, c),
+            Destination::new(backup.theirs.as_ref(), c),
+            &DOCS,
+            "b1",
+        )
+        .await
+    };
 
     put_blob(source.as_ref(), c, b"v1").await;
     take().await.unwrap();
     let first = tempfile::tempdir().unwrap();
     let dest = setup(first.path());
-    restore_blobs(&cached, c, dest.theirs.as_ref(), c, &DOCS, "b1")
-        .await
-        .unwrap();
+    restore_blobs(
+        BlobSource::new(&cached, c),
+        Destination::new(dest.theirs.as_ref(), c),
+        &DOCS,
+        "b1",
+        RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
 
     delete_backup(backup.theirs.as_ref(), "b1").await.unwrap();
     put_blob(source.as_ref(), c, b"v2").await;
@@ -614,9 +702,15 @@ async fn a_blob_restore_reads_the_backup_that_has_the_id_now() {
     take().await.unwrap();
     let second = tempfile::tempdir().unwrap();
     let dest = setup(second.path());
-    restore_blobs(&cached, c, dest.theirs.as_ref(), c, &DOCS, "b1")
-        .await
-        .unwrap();
+    restore_blobs(
+        BlobSource::new(&cached, c),
+        Destination::new(dest.theirs.as_ref(), c),
+        &DOCS,
+        "b1",
+        RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(blob(&dest).await.as_deref(), Some(&b"v2"[..]));
 }
 
@@ -641,12 +735,26 @@ async fn a_restore_reads_the_backup_that_has_the_id_now() {
         let elsewhere = tempfile::tempdir().unwrap();
         let backup = setup(elsewhere.path());
         let take = async || {
-            backup_collection(source, c, backup.theirs.as_ref(), c, &SESSIONS, "b1", true)
-                .await
-                .unwrap();
+            backup_collection(
+                Source::new(source, c),
+                Destination::new(backup.theirs.as_ref(), c),
+                &SESSIONS,
+                "b1",
+                BackupOptions::default(),
+            )
+            .await
+            .unwrap();
         };
-        let restore =
-            async |from: &dyn Backend, to: &dyn Backend| restore_collection(from, c, to, c, &SESSIONS, "b1").await;
+        let restore = async |from: &dyn Backend, to: &dyn Backend| {
+            restore_collection(
+                Source::new(from, c),
+                Destination::new(to, c),
+                &SESSIONS,
+                "b1",
+                RestoreOptions::default(),
+            )
+            .await
+        };
 
         // `a` lives, `b` and `d` are deleted; `d` leaves only a time and a deadline.
         SESSIONS.put_versioned(source, c, "a", &1u32, None).await.unwrap();

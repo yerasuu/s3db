@@ -28,9 +28,15 @@ async fn backup_then_restore_roundtrips_every_entity() {
             .unwrap();
     }
 
-    let manifest = backup_collection(&backend, &cipher, &backend, &cipher, &coll, "backup1", true)
-        .await
-        .unwrap();
+    let manifest = backup_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &coll,
+        "backup1",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(manifest.entity_count, 3);
     assert_eq!(manifest.consistency, BackupConsistency::FuzzySnapshot);
 
@@ -40,9 +46,15 @@ async fn backup_then_restore_roundtrips_every_entity() {
     }
     assert!(coll.list_names(&backend).await.unwrap().is_empty());
 
-    restore_collection(&backend, &cipher, &backend, &cipher, &coll, "backup1")
-        .await
-        .unwrap();
+    restore_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &coll,
+        "backup1",
+        RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
     let mut restored = coll.list_names(&backend).await.unwrap();
     restored.sort();
     assert_eq!(restored, vec!["a", "b", "c"]);
@@ -63,17 +75,29 @@ async fn backup_then_restore_roundtrips_a_collection_with_a_suffix() {
             .unwrap();
     }
 
-    let manifest = backup_collection(&backend, &cipher, &backend, &cipher, &coll, "backup1", true)
-        .await
-        .unwrap();
+    let manifest = backup_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &coll,
+        "backup1",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(manifest.entity_count, 2);
 
     for name in ["a", "b"] {
         backend.delete(&coll.key(name).unwrap()).await.unwrap();
     }
-    restore_collection(&backend, &cipher, &backend, &cipher, &coll, "backup1")
-        .await
-        .unwrap();
+    restore_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &coll,
+        "backup1",
+        RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
     let mut restored = coll.list_names(&backend).await.unwrap();
     restored.sort();
     assert_eq!(restored, vec!["a", "b"]);
@@ -92,18 +116,30 @@ async fn backup_includes_tombstones_by_default_and_restore_brings_them_back() {
     coll.delete(&backend, &cipher, "a").await.unwrap();
     assert_eq!(coll.list_tombstones(&backend, &cipher).await.unwrap().len(), 1);
 
-    let manifest = backup_collection(&backend, &cipher, &backend, &cipher, &coll, "backup1", true)
-        .await
-        .unwrap();
+    let manifest = backup_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &coll,
+        "backup1",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
     assert!(manifest.includes_tombstones);
     assert_eq!(manifest.tombstone_count, 1);
 
     coll.forget_tombstone(&backend, &cipher, "a").await.unwrap();
     assert!(coll.list_tombstones(&backend, &cipher).await.unwrap().is_empty());
 
-    restore_collection(&backend, &cipher, &backend, &cipher, &coll, "backup1")
-        .await
-        .unwrap();
+    restore_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &coll,
+        "backup1",
+        RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(coll.list_tombstones(&backend, &cipher).await.unwrap().len(), 1);
 }
 
@@ -117,9 +153,15 @@ async fn backup_can_opt_out_of_tombstones_and_says_so_in_the_manifest() {
         .unwrap();
     coll.delete(&backend, &cipher, "a").await.unwrap();
 
-    let manifest = backup_collection(&backend, &cipher, &backend, &cipher, &coll, "backup1", false)
-        .await
-        .unwrap();
+    let manifest = backup_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &coll,
+        "backup1",
+        BackupOptions::default().without_tombstones(),
+    )
+    .await
+    .unwrap();
     assert!(!manifest.includes_tombstones);
     assert_eq!(manifest.tombstone_count, 0);
 }
@@ -136,13 +178,11 @@ async fn backup_reencrypts_under_a_different_destination_key() {
         .unwrap();
 
     backup_collection(
-        &backend,
-        &src_cipher,
-        &dest_backend,
-        &dest_cipher,
+        Source::new(&backend, &src_cipher),
+        Destination::new(&dest_backend, &dest_cipher),
         &coll,
         "backup1",
-        true,
+        BackupOptions::default(),
     )
     .await
     .unwrap();
@@ -174,9 +214,15 @@ async fn restore_resumes_from_a_checkpoint_instead_of_redoing_completed_work() {
             .await
             .unwrap();
     }
-    backup_collection(&backend, &cipher, &backend, &cipher, &coll, "backup1", true)
-        .await
-        .unwrap();
+    backup_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &coll,
+        "backup1",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
     for name in ["a", "b"] {
         backend.delete(&coll.key(name).unwrap()).await.unwrap();
     }
@@ -203,9 +249,15 @@ async fn restore_resumes_from_a_checkpoint_instead_of_redoing_completed_work() {
         .await
         .unwrap();
 
-    restore_collection(&backend, &cipher, &backend, &cipher, &coll, "backup1")
-        .await
-        .unwrap();
+    restore_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &coll,
+        "backup1",
+        RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
 
     let (a, _) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
     assert_eq!(
@@ -229,12 +281,24 @@ async fn restore_refuses_a_different_backup_id_while_one_is_in_progress() {
     coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
-    backup_collection(&backend, &cipher, &backend, &cipher, &coll, "backup1", true)
-        .await
-        .unwrap();
-    backup_collection(&backend, &cipher, &backend, &cipher, &coll, "backup2", true)
-        .await
-        .unwrap();
+    backup_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &coll,
+        "backup1",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+    backup_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &coll,
+        "backup2",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
 
     let progress = RestoreProgress {
         backup_id: "backup1".to_string(),
@@ -245,9 +309,15 @@ async fn restore_refuses_a_different_backup_id_while_one_is_in_progress() {
         .await
         .unwrap();
 
-    let err = restore_collection(&backend, &cipher, &backend, &cipher, &coll, "backup2")
-        .await
-        .unwrap_err();
+    let err = restore_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &coll,
+        "backup2",
+        RestoreOptions::default(),
+    )
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("backup1"), "{err}");
 }
 
@@ -264,9 +334,15 @@ async fn restore_refuses_to_complete_if_the_backup_is_missing_something_its_mani
             .await
             .unwrap();
     }
-    backup_collection(&backend, &cipher, &backend, &cipher, &coll, "backup1", true)
-        .await
-        .unwrap();
+    backup_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &coll,
+        "backup1",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
 
     // Corrupt the backup itself: delete one of the two backed-up objects
     // out from under its own manifest.
@@ -274,9 +350,15 @@ async fn restore_refuses_to_complete_if_the_backup_is_missing_something_its_mani
     assert!(backend.get(object).await.unwrap().1.is_some());
     backend.delete(object).await.unwrap();
 
-    let err = restore_collection(&backend, &cipher, &backend, &cipher, &coll, "backup1")
-        .await
-        .unwrap_err();
+    let err = restore_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &coll,
+        "backup1",
+        RestoreOptions::default().on_existing(OnExisting::Overwrite),
+    )
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("manifest accounts for"), "{err}");
 }
 
@@ -289,9 +371,15 @@ async fn a_backup_id_that_would_escape_its_namespace_is_refused() {
     // Without the check these don't produce an odd-looking backup: they
     // write under `.conf/` and into live data's own namespace.
     for bad in ["../repos", "a/b", ".hidden", "", "with\nnewline"] {
-        let err = backup_collection(&backend, &cipher, &backend, &cipher, &coll, bad, true)
-            .await
-            .expect_err("a backup id that escapes its namespace should be refused");
+        let err = backup_collection(
+            Source::new(&backend, &cipher),
+            Destination::new(&backend, &cipher),
+            &coll,
+            bad,
+            BackupOptions::default(),
+        )
+        .await
+        .expect_err("a backup id that escapes its namespace should be refused");
         assert!(
             err.to_string().contains("backup id"),
             "unexpected error for {bad:?}: {err}"

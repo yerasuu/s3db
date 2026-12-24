@@ -35,20 +35,26 @@
 //! [`crate::ShardedIndex::reindex`] for each (`reindex_<field>` with
 //! `#[derive(Entity)]`) before letting writers in. A backup sealed under
 //! a bucket's own cipher can't be opened without that bucket's
-//! `.conf/encryption.json`: keep a copy elsewhere. Restoring writes over a live
-//! entry of the same name without archiving the value it replaces, and leaves
-//! alone entries the backup doesn't have.
+//! `.conf/encryption.json`: keep a copy elsewhere.
+//!
+//! **Into an empty place, unless told otherwise.** A restore refuses a destination
+//! that already holds entries. [`OnExisting::Overwrite`] makes it write over a live
+//! entry of the same name, without archiving the value it replaces, and leave alone
+//! entries the backup doesn't have. That is checked once, at the start: keep writers
+//! out until the restore returns.
 
 mod blobs;
 mod create;
 mod delete;
 mod objects;
+mod options;
 mod restore;
 mod verify;
 
 pub use blobs::{backup_blobs, restore_blobs};
 pub use create::backup_collection;
 pub use delete::delete_backup;
+pub use options::{BackupOptions, BlobSource, Destination, OnExisting, RestoreOptions, Source};
 pub use restore::{RestorePhase, RestoreProgress, abandon_restore, restore_collection};
 
 use crate::backend::{Backend, Cas};
@@ -75,6 +81,16 @@ pub enum BackupConsistency {
     FuzzySnapshot,
 }
 
+/// What a backup holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum BackupKind {
+    /// Taken by [`backup_collection`], for [`restore_collection`].
+    Collection,
+    /// Taken by [`backup_blobs`], for [`restore_blobs`].
+    Blobs,
+}
+
 /// `Default` only to satisfy [`get_json`]'s `T: DeserializeOwned +
 /// Default` bound for "doesn't exist yet" -- [`restore_collection`] always
 /// checks the returned etag before touching a `Default`-constructed
@@ -82,13 +98,15 @@ pub enum BackupConsistency {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct BackupManifest {
     pub backup_id: String,
+    /// `None` in a backup taken by 0.7.x or earlier, which didn't record it.
+    #[serde(default)]
+    pub kind: Option<BackupKind>,
     pub collection_prefix: String,
     pub started_at_ms: u64,
     pub finished_at_ms: u64,
     pub consistency: BackupConsistency,
     /// `false` only if a caller explicitly opted out via
-    /// [`backup_collection`]'s `include_tombstones: false` -- default
-    /// `true`, since omitting tombstones silently loses the entire audit/
+    /// [`BackupOptions::without_tombstones`], since omitting tombstones silently loses the entire audit/
     /// recovery trail soft-delete exists to provide, at exactly the moment
     /// (disaster recovery) it's most needed.
     pub includes_tombstones: bool,

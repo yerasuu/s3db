@@ -2,7 +2,10 @@
 //! earlier version stored under one stays as usable as before.
 
 use s3db::atomic::{BatchOutcome, put_with_index};
-use s3db::backup::{backup_blobs, backup_collection, restore_blobs, restore_collection};
+use s3db::backup::{
+    BackupOptions, BlobSource, Destination, RestoreOptions, Source, backup_blobs, backup_collection, restore_blobs,
+    restore_collection,
+};
 use s3db::{
     Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection, LocalBackend, LocalEngine, LocalParams, SecondaryIndex,
     Segment, Update, list_all_keys, put_json,
@@ -172,18 +175,41 @@ async fn longer_names_can_be_backed_up_and_restored() {
     store_long_blob(from.as_ref(), &cipher, name).await;
 
     let (from_ref, to_ref) = (from.as_ref(), to.as_ref());
-    backup_collection(from_ref, &cipher, from_ref, &cipher, &NOTES, "one", true)
-        .await
-        .unwrap();
-    restore_collection(from_ref, &cipher, to_ref, &cipher, &NOTES, "one")
-        .await
-        .unwrap();
-    backup_blobs(&from, &cipher, from_ref, &cipher, &DOCS, "one")
-        .await
-        .unwrap();
-    restore_blobs(&from, &cipher, to_ref, &cipher, &DOCS, "one")
-        .await
-        .unwrap();
+    backup_collection(
+        Source::new(from_ref, &cipher),
+        Destination::new(from_ref, &cipher),
+        &NOTES,
+        "one",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+    restore_collection(
+        Source::new(from_ref, &cipher),
+        Destination::new(to_ref, &cipher),
+        &NOTES,
+        "one",
+        RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
+    backup_blobs(
+        BlobSource::new(&from, &cipher),
+        Destination::new(from_ref, &cipher),
+        &DOCS,
+        "one",
+    )
+    .await
+    .unwrap();
+    restore_blobs(
+        BlobSource::new(&from, &cipher),
+        Destination::new(to_ref, &cipher),
+        &DOCS,
+        "one",
+        RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(NOTES.get::<u32>(to_ref, &cipher, name).await.unwrap().0, Some(1));
     let (body, _) = DOCS.get(&to, &cipher, name).await.unwrap();

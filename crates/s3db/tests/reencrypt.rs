@@ -2,7 +2,7 @@
 //! the new key, and only then does `forget_key` let go of the old one.
 
 use anyhow::{Result, bail};
-use s3db::backup::{backup_collection, restore_collection};
+use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_collection, restore_collection};
 use s3db::key_rotation::{
     KeyRing, SkipReason, forget_key, forget_key_unchecked, get_or_create_keyring, reencrypt, rotate, scan_key_usage,
 };
@@ -129,9 +129,15 @@ async fn fill(backend: &Arc<dyn Backend>, cipher: &Cipher, dir: &Path) {
     BY_ROLE.add_member(b, cipher, "admin", "ana").await.unwrap();
     BY_EMAIL.claim_once(b, cipher, "ana@example.org", &"ana").await.unwrap();
     AVATARS.put(b, cipher, "ana", &[7; 2500], None).await.unwrap();
-    backup_collection(b, cipher, b, cipher, &USERS, "monday", true)
-        .await
-        .unwrap();
+    backup_collection(
+        Source::new(b, cipher),
+        Destination::new(b, cipher),
+        &USERS,
+        "monday",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
 
     let table = table(backend, cipher, dir).await;
     for n in 0..5u8 {
@@ -192,9 +198,15 @@ async fn assert_all_readable(backend: &Arc<dyn Backend>, cipher: &Cipher, dir: &
 
     let copy = tempfile::tempdir().unwrap();
     let (copy, _) = bucket(copy.path()).await;
-    restore_collection(b, cipher, copy.as_ref(), cipher, &USERS, "monday")
-        .await
-        .unwrap();
+    restore_collection(
+        Source::new(b, cipher),
+        Destination::new(copy.as_ref(), cipher),
+        &USERS,
+        "monday",
+        RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
     let restored = USERS.get::<u32>(copy.as_ref(), cipher, "ana").await.unwrap().0;
     assert_eq!(restored, Some(10));
 }

@@ -1,6 +1,6 @@
 use super::{
-    BackupConsistency, BackupManifest, already_used, backup_prefix, find_backup, manifest_key, recorded_names,
-    write_over,
+    BackupConsistency, BackupKind, BackupManifest, BackupOptions, Destination, Source, already_used, backup_prefix,
+    find_backup, manifest_key, recorded_names, write_over,
 };
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
@@ -43,8 +43,8 @@ async fn write_record<T: Serialize>((backend, cipher): (&dyn Backend, &Cipher), 
 }
 
 /// Backs up every live entity, every archived version, creation time and expiry
-/// deadline (and, by default, every tombstone) in `collection` from `(src_backend, src_cipher)` to `(dest_backend,
-/// dest_cipher)` -- the two can be the same backend/cipher (a backup
+/// deadline (and, by default, every tombstone) in `collection` from `source` to
+/// `destination` -- the two can be the same backend/cipher (a backup
 /// alongside the live data) or genuinely different ones (a separate bucket,
 /// a different encryption key); either way each entity is decrypted under
 /// its source key and re-sealed under its destination key, never copied as
@@ -63,14 +63,15 @@ async fn write_record<T: Serialize>((backend, cipher): (&dyn Backend, &Cipher), 
 /// [`Collection::forget_history_version`]; a damaged time, by deleting the object
 /// the error names.
 pub async fn backup_collection(
-    src_backend: &dyn Backend,
-    src_cipher: &Cipher,
-    dest_backend: &dyn Backend,
-    dest_cipher: &Cipher,
+    source: Source<'_>,
+    destination: Destination<'_>,
     collection: &Collection,
     backup_id: &str,
-    include_tombstones: bool,
+    options: BackupOptions,
 ) -> Result<BackupManifest> {
+    let (src_backend, src_cipher) = (source.backend, source.cipher);
+    let (dest_backend, dest_cipher) = (destination.backend, destination.cipher);
+    let include_tombstones = !options.omit_tombstones;
     let started_at_ms = now_ms();
     let prefix = backup_prefix(backup_id, &collection.prefix)?;
     if find_backup(dest_backend, dest_cipher, backup_id, &collection.prefix)
@@ -162,6 +163,7 @@ pub async fn backup_collection(
 
     let manifest = BackupManifest {
         backup_id: backup_id.to_string(),
+        kind: Some(BackupKind::Collection),
         collection_prefix: collection.prefix.to_string(),
         started_at_ms,
         finished_at_ms: now_ms(),

@@ -1,5 +1,7 @@
 use crate::faulty::{Fault, Faulty, Op};
-use s3db::backup::{backup_collection, restore_collection};
+use s3db::backup::{
+    BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
+};
 use s3db::ttl::{clear_expiry, expire_due, expiry_of, now_ms, set_expiry};
 use s3db::{Backend, Cas, Cipher, Collection, ExpiryAt, ExpiryConfig, ExpiryReport, get_json, list_all_keys, put_json};
 use std::sync::Arc;
@@ -457,12 +459,26 @@ async fn a_backup_of_an_entry_being_expired_keeps_it_due() {
     let (backend, cipher) = due_entry(dir.path()).await;
     let bucket = backend.as_ref();
     let sessions = SESSIONS;
-    let restore = || restore_collection(bucket, &cipher, bucket, &cipher, &sessions, "daily");
+    let restore = || {
+        restore_collection(
+            Source::new(bucket, &cipher),
+            Destination::new(bucket, &cipher),
+            &sessions,
+            "daily",
+            RestoreOptions::default().on_existing(OnExisting::Overwrite),
+        )
+    };
     backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
     assert!(sweep(&backend, &cipher, &HARD).await.is_err());
-    let manifest = backup_collection(bucket, &cipher, bucket, &cipher, &SESSIONS, "daily", true)
-        .await
-        .unwrap();
+    let manifest = backup_collection(
+        Source::new(bucket, &cipher),
+        Destination::new(bucket, &cipher),
+        &SESSIONS,
+        "daily",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(manifest.expiry_deadlines, 1);
 
     let error = restore().await.unwrap_err();

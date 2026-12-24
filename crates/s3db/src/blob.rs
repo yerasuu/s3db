@@ -347,6 +347,28 @@ impl Blob {
         self.assemble(backend, cipher, name, (manifest, etag)).await
     }
 
+    /// Whether what is stored as `name` is exactly `body`. Uncached, and one part at
+    /// a time. A blob that lacks a part holds nothing.
+    pub(crate) async fn holds(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, body: &[u8]) -> Result<bool> {
+        let (manifest, etag) = get_json_uncached::<BlobManifest>(backend, &self.manifest_key(name)?, cipher).await?;
+        if etag.is_none() || manifest.total_len != body.len() as u64 {
+            return Ok(false);
+        }
+        let mut rest = body;
+        for index in 0..manifest.parts {
+            let key = self.part_key(name, &manifest.generation, index)?;
+            let (sealed, found) = backend.get(&key).await?;
+            if found.is_none() {
+                return Ok(false);
+            }
+            match rest.strip_prefix(cipher.open(&key, &sealed)?.as_slice()) {
+                Some(left) => rest = left,
+                None => return Ok(false),
+            }
+        }
+        Ok(rest.is_empty())
+    }
+
     /// The value `head` names, from its parts.
     async fn assemble(
         &self,

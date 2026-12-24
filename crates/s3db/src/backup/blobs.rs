@@ -1,4 +1,7 @@
-use super::{BackupManifest, already_used, id_prefix, manifest_key};
+use super::{
+    BackupKind, BackupManifest, BlobSource, Destination, OnExisting, RestoreOptions, already_used, id_prefix,
+    manifest_key,
+};
 #[cfg(doc)]
 use super::{backup_collection, restore_collection, write_over};
 use crate::backend::{Backend, Cas};
@@ -10,7 +13,6 @@ use crate::payload::{get_json_uncached, put_json};
 use anyhow::{Context, Result, bail};
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::sync::Arc;
 
 /// `blobs` as its backup holds it. A namespace of its own keeps
 /// [`restore_collection`] from finding it: that would bring back manifests
@@ -26,12 +28,8 @@ fn backup_view_of(blobs: &Blob, backup_id: &str) -> Result<Blob> {
 /// [`Blob::get`], uncached so that the backup holds what is stored now, and
 /// again if it fails: a write that replaces the blob meanwhile sweeps the parts
 /// this read was promised.
-async fn read_blob(
-    blobs: &Blob,
-    backend: &Arc<dyn Backend>,
-    cipher: &Arc<Cipher>,
-    name: &str,
-) -> Result<Option<Vec<u8>>> {
+async fn read_blob(blobs: &Blob, source: BlobSource<'_>, name: &str) -> Result<Option<Vec<u8>>> {
+    let (backend, cipher) = (source.backend, source.cipher);
     for _ in 0..2 {
         if let Ok((body, _)) = blobs.get_uncached(backend, cipher, name).await {
             return Ok(body);
@@ -59,13 +57,12 @@ async fn write_blob_over(blobs: &Blob, backend: &dyn Backend, cipher: &Cipher, n
 ///
 /// As [`backup_collection`], and when a blob can't be read whole.
 pub async fn backup_blobs(
-    src_backend: &Arc<dyn Backend>,
-    src_cipher: &Arc<Cipher>,
-    dest_backend: &dyn Backend,
-    dest_cipher: &Cipher,
+    source: BlobSource<'_>,
+    destination: Destination<'_>,
     blobs: &Blob,
     backup_id: &str,
 ) -> Result<BackupManifest> {
+    let (dest_backend, dest_cipher) = (destination.backend, destination.cipher);
     let started_at_ms = now_ms();
     let view = backup_view_of(blobs, backup_id)?;
     let manifest_key = manifest_key(&view.prefix);
@@ -75,8 +72,8 @@ pub async fn backup_blobs(
     }
 
     let mut written = HashSet::new();
-    for name in blobs.list_names(src_backend.as_ref()).await? {
-        let Some(body) = read_blob(blobs, src_backend, src_cipher, &name).await? else {
+    for name in blobs.list_names(source.backend.as_ref()).await? {
+        let Some(body) = read_blob(blobs, source, &name).await? else {
             continue; // deleted since it was listed
         };
         write_blob_over(&view, dest_backend, dest_cipher, &name, &body).await?;
@@ -95,6 +92,7 @@ pub async fn backup_blobs(
 
     let manifest = BackupManifest {
         backup_id: backup_id.to_string(),
+        kind: Some(BackupKind::Blobs),
         collection_prefix: blobs.prefix.to_string(),
         started_at_ms,
         finished_at_ms: now_ms(),
@@ -107,31 +105,36 @@ pub async fn backup_blobs(
     Ok(manifest)
 }
 
-/// Writes every blob of a prior [`backup_blobs`] back into `blobs`, over
-/// whatever is there under the same names. Not resumable, unlike
-/// [`restore_collection`]: after a failure, running it again starts over.
+/// Writes every blob of a prior [`backup_blobs`] back into `blobs`.
+///
+/// Unlike [`restore_collection`], it keeps no cursor. Run again after a failure, it
+/// starts over, except that with [`OnExisting::Refuse`] it takes the blobs that are
+/// already there with the very contents of the backup for restored, and doesn't
+/// write them again.
 ///
 /// # Errors
 ///
-/// When the backup doesn't exist or doesn't hold as many blobs as its manifest
-/// says, before anything is written, and when a blob can't be read whole.
+/// Before anything is written, when the backup doesn't exist or doesn't hold as many
+/// blobs as its manifest says, and with [`OnExisting::Refuse`] when `blobs` holds one
+/// that the backup doesn't have, or has with other contents. Also when a blob can't
+/// be read whole, or, with [`OnExisting::Refuse`], when somebody else creates one of
+/// them meanwhile.
 pub async fn restore_blobs(
-    backup_backend: &Arc<dyn Backend>,
-    backup_cipher: &Arc<Cipher>,
-    dest_backend: &dyn Backend,
-    dest_cipher: &Cipher,
+    source: BlobSource<'_>,
+    destination: Destination<'_>,
     blobs: &Blob,
     backup_id: &str,
+    options: RestoreOptions,
 ) -> Result<BackupManifest> {
     let view = backup_view_of(blobs, backup_id)?;
     // Uncached, here and for each blob: `delete_backup` frees an id, so what is
     // cached under it may belong to a backup that is gone.
     let (manifest, etag) =
-        get_json_uncached::<BackupManifest>(backup_backend.as_ref(), &manifest_key(&view.prefix), backup_cipher)
+        get_json_uncached::<BackupManifest>(source.backend.as_ref(), &manifest_key(&view.prefix), source.cipher)
             .await?;
     etag.with_context(|| format!("no backup {backup_id} found for blobs {}", blobs.prefix))?;
 
-    let names = view.list_names(backup_backend.as_ref()).await?;
+    let mut names = view.list_names(source.backend.as_ref()).await?;
     if names.len() != manifest.entity_count {
         bail!(
             "restore: backup {backup_id}'s manifest accounts for {} blobs but {} were found",
@@ -139,10 +142,38 @@ pub async fn restore_blobs(
             names.len()
         );
     }
-    for name in names {
-        let body = view.get_uncached(backup_backend, backup_cipher, &name).await?.0;
-        let body = body.with_context(|| format!("blob {name}: vanished from backup {backup_id}"))?;
-        write_blob_over(blobs, dest_backend, dest_cipher, &name, &body).await?;
+    let backed_up = async |name: &str| {
+        let body = view.get_uncached(source.backend, source.cipher, name).await?.0;
+        body.with_context(|| format!("blob {name}: vanished from backup {backup_id}"))
+    };
+    let (backend, cipher) = (destination.backend, destination.cipher);
+    match options.on_existing {
+        OnExisting::Overwrite => {
+            for name in names {
+                write_blob_over(blobs, backend, cipher, &name, &backed_up(&name).await?).await?;
+            }
+        }
+        OnExisting::Refuse => {
+            let known: HashSet<&String> = names.iter().collect();
+            let mut restored = HashSet::new();
+            for name in blobs.list_names(backend).await? {
+                if !known.contains(&name) || !blobs.holds(backend, cipher, &name, &backed_up(&name).await?).await? {
+                    bail!(
+                        "restore: {} already holds blob {name}, which is not as in backup {backup_id}; \
+                         nothing was written, pass OnExisting::Overwrite to restore over what is there",
+                        blobs.prefix
+                    );
+                }
+                restored.insert(name);
+            }
+            names.retain(|name| !restored.contains(name));
+            for name in names {
+                let body = backed_up(&name).await?;
+                if blobs.put_any_name(backend, cipher, &name, &body, None).await? == Cas::Conflict {
+                    bail!("restore: blob {name} was created while backup {backup_id} was being restored");
+                }
+            }
+        }
     }
     Ok(manifest)
 }

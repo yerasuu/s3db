@@ -1,7 +1,10 @@
 //! Deleting the backups under one id, and nothing else.
 
 use anyhow::Result;
-use s3db::backup::{backup_blobs, backup_collection, delete_backup, restore_blobs, restore_collection};
+use s3db::backup::{
+    BackupOptions, BlobSource, Destination, RestoreOptions, Source, backup_blobs, backup_collection, delete_backup,
+    restore_blobs, restore_collection,
+};
 use s3db::ttl::{now_ms, set_expiry};
 use s3db::{
     Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, LocalBackend, LocalEngine, LocalParams,
@@ -102,11 +105,24 @@ async fn back_up_all(from: &Arc<dyn Backend>, to: &dyn Backend, ids: &[&str]) {
     }
     for id in ids {
         for collection in [&USERS, &HOOKS] {
-            backup_collection(from.as_ref(), &cipher, to, &cipher, collection, id, true)
-                .await
-                .unwrap();
+            backup_collection(
+                Source::new(from.as_ref(), &cipher),
+                Destination::new(to, &cipher),
+                collection,
+                id,
+                BackupOptions::default(),
+            )
+            .await
+            .unwrap();
         }
-        backup_blobs(from, &cipher, to, &cipher, &PAGES, id).await.unwrap();
+        backup_blobs(
+            BlobSource::new(from, &cipher),
+            Destination::new(to, &cipher),
+            &PAGES,
+            id,
+        )
+        .await
+        .unwrap();
     }
 }
 
@@ -116,12 +132,26 @@ async fn restorable(backup: &Arc<dyn Backend>, root: &Path, id: &str) -> [bool; 
     let (fresh, cipher) = (local(root), cipher());
     let mut restored = [false; 3];
     for (index, collection, names) in [(0, &USERS, &["a", "b.manifest"][..]), (1, &HOOKS, &["push"])] {
-        let result = restore_collection(backup.as_ref(), &cipher, &fresh, &cipher, collection, id).await;
+        let result = restore_collection(
+            Source::new(backup.as_ref(), &cipher),
+            Destination::new(&fresh, &cipher),
+            collection,
+            id,
+            RestoreOptions::default(),
+        )
+        .await;
         restored[index] = result.is_ok();
         let expected = if restored[index] { names } else { &[] };
         assert_eq!(collection.list_names(&fresh).await.unwrap(), expected);
     }
-    let result = restore_blobs(backup, &cipher, &fresh, &cipher, &PAGES, id).await;
+    let result = restore_blobs(
+        BlobSource::new(backup, &cipher),
+        Destination::new(&fresh, &cipher),
+        &PAGES,
+        id,
+        RestoreOptions::default(),
+    )
+    .await;
     restored[2] = result.is_ok();
     let expected: &[&str] = if restored[2] { &["home", "x.manifest"] } else { &[] };
     assert_eq!(PAGES.list_names(&fresh).await.unwrap(), expected);
@@ -146,13 +176,11 @@ async fn only_the_backups_of_that_id_go() {
     assert_eq!(restorable(&bucket, &dir.path().join("10"), "day-10").await, [true; 3]);
     // The id is free again.
     backup_collection(
-        bucket.as_ref(),
-        &cipher(),
-        bucket.as_ref(),
-        &cipher(),
+        Source::new(bucket.as_ref(), &cipher()),
+        Destination::new(bucket.as_ref(), &cipher()),
         &USERS,
         "day-1",
-        true,
+        BackupOptions::default(),
     )
     .await
     .unwrap();
@@ -204,20 +232,23 @@ async fn a_partly_deleted_backup_never_restores_as_a_whole_one() {
             let cipher = cipher();
             for collection in [&USERS, &HOOKS] {
                 backup_collection(
-                    live.as_ref(),
-                    &cipher,
-                    backup.as_ref(),
-                    &cipher,
+                    Source::new(live.as_ref(), &cipher),
+                    Destination::new(backup.as_ref(), &cipher),
                     collection,
                     "daily",
-                    true,
+                    BackupOptions::default(),
                 )
                 .await
                 .unwrap();
             }
-            backup_blobs(&live, &cipher, backup.as_ref(), &cipher, &PAGES, "daily")
-                .await
-                .unwrap();
+            backup_blobs(
+                BlobSource::new(&live, &cipher),
+                Destination::new(backup.as_ref(), &cipher),
+                &PAGES,
+                "daily",
+            )
+            .await
+            .unwrap();
         }
         let finished = delete_backup(backup.as_ref(), "daily").await.is_ok();
         let as_backend: Arc<dyn Backend> = backup.clone();

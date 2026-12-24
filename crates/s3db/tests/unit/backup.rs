@@ -1,4 +1,5 @@
 use super::*;
+use crate::backup::BackupOptions;
 use crate::local::LocalBackend;
 
 fn test_backend_and_cipher(root: &std::path::Path, salt: u8) -> (LocalBackend, Cipher) {
@@ -20,14 +21,26 @@ async fn restore_cleans_up_its_progress_marker_once_complete() {
     coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
-    backup_collection(&backend, &cipher, &backend, &cipher, &coll, "backup1", true)
-        .await
-        .unwrap();
+    backup_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &coll,
+        "backup1",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
     backend.delete(&coll.key("a").unwrap()).await.unwrap();
 
-    restore_collection(&backend, &cipher, &backend, &cipher, &coll, "backup1")
-        .await
-        .unwrap();
+    restore_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &coll,
+        "backup1",
+        RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
 
     let (_, etag) = get_json::<RestoreProgress>(&backend, &restore_progress_key(&coll), &cipher)
         .await

@@ -68,7 +68,7 @@
 //! 3. For each collection, run [`crate::backup::backup_collection`] with the old
 //!    bucket and [`Cipher::disabled`] as source and the new bucket and its
 //!    cipher as destination, then [`crate::backup::restore_collection`] with the
-//!    new bucket and cipher as both backup and destination. For each
+//!    new bucket and cipher as both source and destination. For each
 //!    [`crate::Blob`], the same with [`crate::backup::backup_blobs`] and
 //!    [`crate::backup::restore_blobs`].
 //! 4. Bring over what a backup leaves behind (see [`crate::backup`]): claim the

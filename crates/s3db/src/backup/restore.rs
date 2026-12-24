@@ -6,7 +6,7 @@ use super::objects::{RestoreCtx, history_prefix, restore_one_entity, restore_one
 use super::verify::{
     HISTORY_OBJECTS, TIMES, check_backup, check_count, expected_entities, expected_times, expected_tombstones,
 };
-use super::{BackupManifest, find_backup};
+use super::{BackupManifest, Destination, OnExisting, RestoreOptions, Source, find_backup};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
@@ -132,9 +132,22 @@ async fn restore_keys(
     }
 }
 
+/// Fails if `collection` holds any entry.
+async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_id: &str) -> Result<()> {
+    let (names, _) = collection.list_names_page(backend, None, 1).await?;
+    if let Some(name) = names.first() {
+        bail!(
+            "restore: {} already holds entries ({name} among them); nothing of backup {backup_id} was written, \
+             pass OnExisting::Overwrite to restore over them",
+            collection.prefix
+        );
+    }
+    Ok(())
+}
+
 /// Restores every entity, tombstone, archived version, creation time and expiry
 /// deadline (whichever the backup has) from a prior [`backup_collection`] call back into `collection` at
-/// `(dest_backend, dest_cipher)`. Returns the original manifest, unchanged
+/// `destination`. Returns the original manifest, unchanged
 /// -- a caller restoring from this inherits the exact same
 /// `BackupConsistency::FuzzySnapshot` caveat the backup itself was taken
 /// under, and should treat the restored result with the same care, not
@@ -151,7 +164,13 @@ async fn restore_keys(
 /// The whole backup is read once before the first write, so one that is
 /// incomplete or damaged is refused with the collection as it was.
 ///
-/// Over a collection that isn't empty, entries the backup doesn't have are left
+/// A collection that already holds entries is refused, unless `options` say
+/// [`OnExisting::Overwrite`]. Tombstones and archived versions alone don't count: a
+/// collection whose every entry was deleted can be restored without it. Nor does a
+/// restore of this backup left unfinished, which goes on whatever the options, as it
+/// was let in when it began.
+///
+/// With [`OnExisting::Overwrite`], entries the backup doesn't have are left
 /// alone: one created again after the delete the backup recorded stays, and
 /// doesn't get that tombstone. Archived versions are added to those already
 /// there; if one is under the same etag with another value, the backup's becomes
@@ -175,14 +194,22 @@ async fn restore_keys(
 ///
 /// A restore can only be finished with the same backup. If that one is damaged or
 /// lost halfway through, [`abandon_restore`] gives it up.
+///
+/// # Errors
+///
+/// Before anything is written, when there is no such backup, it is damaged or
+/// incomplete, another one is half restored here, or `collection` holds entries and
+/// [`OnExisting::Overwrite`] wasn't asked for. Any later error leaves the restore
+/// unfinished: call this again.
 pub async fn restore_collection(
-    backup_backend: &dyn Backend,
-    backup_cipher: &Cipher,
-    dest_backend: &dyn Backend,
-    dest_cipher: &Cipher,
+    source: Source<'_>,
+    destination: Destination<'_>,
     collection: &Collection,
     backup_id: &str,
+    options: RestoreOptions,
 ) -> Result<BackupManifest> {
+    let (backup_backend, backup_cipher) = (source.backend, source.cipher);
+    let (dest_backend, dest_cipher) = (destination.backend, destination.cipher);
     let (manifest, prefix) = find_backup(backup_backend, backup_cipher, backup_id, &collection.prefix)
         .await?
         .with_context(|| format!("no backup {backup_id} found for collection {}", collection.prefix))?;
@@ -232,6 +259,9 @@ pub async fn restore_collection(
             existing
         }
     } else {
+        if options.on_existing == OnExisting::Refuse {
+            refuse_entries(dest_backend, collection, backup_id).await?;
+        }
         check_backup(&ctx, &manifest).await?;
         let fresh = RestoreProgress {
             backup_id: backup_id.to_string(),
@@ -346,7 +376,14 @@ pub async fn restore_collection(
 
     // Left behind, it would make the next restore of this backup resume from the
     // end: report success having restored nothing.
-    delete_confirmed(dest_backend, &progress_key).await?;
+    if let Err(e) = delete_confirmed(dest_backend, &progress_key).await {
+        // Gone all the same if only the reply was lost. Run again, a restore
+        // reported as failed would be refused over the entries it brought back.
+        match dest_backend.get_uncached(&progress_key).await {
+            Ok((_, None)) => {}
+            _ => return Err(e),
+        }
+    }
     Ok(manifest)
 }
 
@@ -355,8 +392,8 @@ pub async fn restore_collection(
 /// then no other backup can be restored here.
 ///
 /// Nothing is put back: what was restored so far stays, next to the entries it
-/// didn't get to, and nothing stored says so afterwards. Restore another backup,
-/// which starts from its first entry. A restore still running fails at its next
+/// didn't get to, and nothing stored says so afterwards. Restore another backup
+/// with [`OnExisting::Overwrite`], which starts from its first entry. A restore still running fails at its next
 /// checkpoint.
 ///
 /// # Errors

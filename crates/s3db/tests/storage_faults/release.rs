@@ -2,7 +2,9 @@
 //! finishes the job.
 
 use crate::faulty::{Fault, Faulty, Op};
-use s3db::backup::{backup_collection, restore_collection};
+use s3db::backup::{
+    BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
+};
 use s3db::ttl::{clear_expiry, expiry_of, set_expiry};
 use s3db::{Collection, MultiIndex, SecondaryIndex, Segment, ShardedIndex};
 
@@ -118,11 +120,25 @@ async fn a_restore_that_left_its_progress_behind_is_not_complete() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
     let backend = backend.as_ref();
-    let restore = || restore_collection(backend, &cipher, backend, &cipher, &USERS, "daily");
+    let restore = || {
+        restore_collection(
+            Source::new(backend, &cipher),
+            Destination::new(backend, &cipher),
+            &USERS,
+            "daily",
+            RestoreOptions::default().on_existing(OnExisting::Overwrite),
+        )
+    };
     USERS.put(backend, &cipher, "a", &1u32, None).await.unwrap();
-    backup_collection(backend, &cipher, backend, &cipher, &USERS, "daily", true)
-        .await
-        .unwrap();
+    backup_collection(
+        Source::new(backend, &cipher),
+        Destination::new(backend, &cipher),
+        &USERS,
+        "daily",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
     backend.next(Op::Delete, "users/.restore.json", Fault::Fail);
 
     assert!(restore().await.is_err());
@@ -138,4 +154,25 @@ async fn a_restore_that_left_its_progress_behind_is_not_complete() {
     restore().await.unwrap();
     let (restored, _) = USERS.get::<u32>(backend, &cipher, "a").await.unwrap();
     assert_eq!(restored, Some(1));
+}
+
+/// Reported as failed, it would be run again, and refused over the entries it had
+/// brought back.
+#[tokio::test]
+async fn a_restore_whose_progress_went_without_a_reply_is_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let backend = backend.as_ref();
+    let (source, destination) = (Source::new(backend, &cipher), Destination::new(backend, &cipher));
+    USERS.put(backend, &cipher, "a", &1u32, None).await.unwrap();
+    backup_collection(source, destination, &USERS, "daily", BackupOptions::default())
+        .await
+        .unwrap();
+    USERS.delete(backend, &cipher, "a").await.unwrap();
+    backend.next(Op::Delete, "users/.restore.json", Fault::LandThenFail);
+
+    restore_collection(source, destination, &USERS, "daily", RestoreOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(USERS.get::<u32>(backend, &cipher, "a").await.unwrap().0, Some(1));
 }

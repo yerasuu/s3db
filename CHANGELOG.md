@@ -81,6 +81,53 @@ The stored format doesn't change: tables and logs of v0.7.x open as they are.
   recognise its own write (the `WriterLease` of an LSM table, withdrawing a
   `ShardedIndex` claim, transaction rollback) could be misled.
 
+- `backup`: `restore_collection` and `restore_blobs` refuse a destination that
+  already holds entries, before writing anything. They used to write over them. To
+  keep doing that, pass
+  `RestoreOptions::default().on_existing(OnExisting::Overwrite)`. An interrupted
+  restore, one begun by 0.7.x included, is still finished by running it again,
+  whatever the options. `restore_blobs` has no cursor: it goes on if the blobs
+  already there are the same as in the backup, and doesn't write those again.
+  After `abandon_restore`, restoring another backup needs `Overwrite`.
+- `backup`: `backup_collection`, `restore_collection`, `backup_blobs` and
+  `restore_blobs` take a source and a destination of different types instead of two
+  pairs of backend and cipher, and options instead of the `bool`. To upgrade:
+
+  ```rust
+  // 0.7
+  backup_collection(&live, &cipher, &bucket, &bucket_cipher, &USERS, "daily", true).await?;
+  restore_collection(&bucket, &bucket_cipher, &live, &cipher, &USERS, "daily").await?;
+  // Now
+  backup_collection(
+      Source::new(&live, &cipher),
+      Destination::new(&bucket, &bucket_cipher),
+      &USERS,
+      "daily",
+      BackupOptions::default(),
+  )
+  .await?;
+  restore_collection(
+      Source::new(&bucket, &bucket_cipher),
+      Destination::new(&live, &cipher),
+      &USERS,
+      "daily",
+      RestoreOptions::default(),
+  )
+  .await?;
+  ```
+
+  `include_tombstones: false` is now `BackupOptions::default().without_tombstones()`.
+  The two for blobs take a `BlobSource`, made from the same `&Arc`s as before;
+  `backup_blobs` takes no options.
+- `BackupManifest` has a new public field, `kind`: `Some(BackupKind::Collection)` or
+  `Some(BackupKind::Blobs)`, and `None` in a backup taken by 0.7.x or earlier. Code
+  that builds a `BackupManifest` has to set it. Old backups are restored as before.
+
+### Backups
+
+- `restore_collection` no longer reports a finished restore as failed when only the
+  reply to its last delete was lost.
+
 ### Backends
 
 - `s3`/`r2`: `put_stream` waits at most 380 s for the answer to a file it has

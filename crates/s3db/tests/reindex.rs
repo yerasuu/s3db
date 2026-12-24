@@ -1,7 +1,7 @@
 //! Indexes made again from the entries of a collection, which is all a backup
 //! brings back.
 
-use s3db::backup::{backup_collection, restore_collection};
+use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_collection, restore_collection};
 use s3db::{
     Backend, Cas, Cipher, CipherAlgorithm, Collection, Entity, LocalBackend, LocalEngine, LocalParams, MultiIndex,
     ReindexConflict, ReindexReport, SecondaryIndex, Segment, ShardedIndex,
@@ -63,10 +63,24 @@ async fn put_work(backend: &dyn Backend, name: &str, slug: &str, genres: &[&str]
 /// `collection` of one bucket, in a new one by way of a backup.
 async fn restored(from: &dyn Backend, to: &dyn Backend, collection: &Collection) {
     let c = cipher();
-    backup_collection(from, &c, to, &c, collection, "daily", true)
-        .await
-        .unwrap();
-    restore_collection(to, &c, to, &c, collection, "daily").await.unwrap();
+    backup_collection(
+        Source::new(from, &c),
+        Destination::new(to, &c),
+        collection,
+        "daily",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+    restore_collection(
+        Source::new(to, &c),
+        Destination::new(to, &c),
+        collection,
+        "daily",
+        RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
 }
 
 fn all_indexed(entities: u64, indexed: u64) -> ReindexReport {

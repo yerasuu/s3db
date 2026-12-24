@@ -1,6 +1,8 @@
 //! Creation times and expiry deadlines through a backup and its restore.
 
-use s3db::backup::{backup_collection, restore_collection};
+use s3db::backup::{
+    BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
+};
 use s3db::ttl::{clear_expiry, expire_due, expiry_of, now_ms, set_expiry};
 use s3db::{
     Backend, BackupManifest, Cas, Cipher, CipherAlgorithm, Collection, ExpiryConfig, LocalBackend, LocalEngine,
@@ -46,13 +48,26 @@ async fn value(backend: &dyn Backend, name: &str) -> Option<u32> {
 }
 
 async fn back_up(from: &dyn Backend, to: &dyn Backend) -> BackupManifest {
-    backup_collection(from, &cipher(), to, &cipher(), &USERS, "daily", true)
-        .await
-        .unwrap()
+    backup_collection(
+        Source::new(from, &cipher()),
+        Destination::new(to, &cipher()),
+        &USERS,
+        "daily",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap()
 }
 
 async fn restore(backup: &dyn Backend, to: &dyn Backend) -> anyhow::Result<BackupManifest> {
-    restore_collection(backup, &cipher(), to, &cipher(), &USERS, "daily").await
+    restore_collection(
+        Source::new(backup, &cipher()),
+        Destination::new(to, &cipher()),
+        &USERS,
+        "daily",
+        RestoreOptions::default().on_existing(OnExisting::Overwrite),
+    )
+    .await
 }
 
 /// How many entries a sweep at `now` deletes.
@@ -90,17 +105,29 @@ async fn both_times_come_back_in_a_new_bucket() {
     let (live, at) = bucket(&dir.path().join("live")).await;
     let backup = local(&dir.path().join("backup"));
     let backup_cipher = Cipher::from_key(&[8; 32], CipherAlgorithm::default());
-    let manifest = backup_collection(&live, &cipher(), &backup, &backup_cipher, &USERS, "daily", true)
-        .await
-        .unwrap();
+    let manifest = backup_collection(
+        Source::new(&live, &cipher()),
+        Destination::new(&backup, &backup_cipher),
+        &USERS,
+        "daily",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
     assert!(manifest.includes_times);
     assert_eq!((manifest.creation_times, manifest.expiry_deadlines), (2, 2));
 
     let fresh = local(&dir.path().join("fresh"));
     for _ in 0..2 {
-        restore_collection(&backup, &backup_cipher, &fresh, &cipher(), &USERS, "daily")
-            .await
-            .unwrap();
+        restore_collection(
+            Source::new(&backup, &backup_cipher),
+            Destination::new(&fresh, &cipher()),
+            &USERS,
+            "daily",
+            RestoreOptions::default().on_existing(OnExisting::Overwrite),
+        )
+        .await
+        .unwrap();
         for name in ["gone", "kept"] {
             assert_eq!(created(&fresh, name).await, created(&live, name).await, "{name}");
             assert_eq!(deadline(&fresh, name).await, Some(at), "{name}");
@@ -194,7 +221,16 @@ async fn a_damaged_time_in_the_collection_fails_the_backup() {
         let dir = tempfile::tempdir().unwrap();
         let (live, _) = bucket(dir.path()).await;
         overwrite(&live, key, b"damaged").await;
-        let run = async || backup_collection(&live, &cipher(), &live, &cipher(), &USERS, "daily", true).await;
+        let run = async || {
+            backup_collection(
+                Source::new(&live, &cipher()),
+                Destination::new(&live, &cipher()),
+                &USERS,
+                "daily",
+                BackupOptions::default(),
+            )
+            .await
+        };
         let error = run().await.unwrap_err();
         assert!(format!("{error:#}").contains(key), "{error:#}");
         live.delete(key).await.unwrap();
