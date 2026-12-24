@@ -49,6 +49,19 @@
 - `Collection::restore` during a `key_rotation::reencrypt` no longer answers `Ok`
   for an entry that the next `gc::sweep` deletes again. It now writes the entry
   also when it finds the deleted value already back in place.
+- A `delete` that isn't confirmed is no longer lost when `key_rotation::reencrypt`
+  is killed after rewriting the entry: `gc::sweep` recorded it as done and the entry
+  stayed. The nonce of a rewritten object is now a keyed hash of its previous etag,
+  its key and its contents instead of random, so the sweep recognises it. The
+  stored format is the same. The doc of `reencrypt` says what this reveals to
+  whoever holds the key.
+- `gc::sweep` and `Collection::retry_pending_purge` leave a delete pending, with a
+  warning in the log, when the entry now there can't be opened with the keys they
+  have. They recorded it as done, which it may not be.
+
+### New APIs
+
+- `s3db-crypto`: `Cipher::reseal_version` and `Cipher::is_reseal_of_version`.
 
 ### Encryption
 

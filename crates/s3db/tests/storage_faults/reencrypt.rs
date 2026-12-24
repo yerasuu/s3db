@@ -3,7 +3,7 @@
 
 use crate::faulty::{Fault, Faulty, Op};
 use s3db::gc::sweep;
-use s3db::key_rotation::{KeyRing, ReencryptReport, get_or_create_keyring, reencrypt, rotate};
+use s3db::key_rotation::{KeyRing, ReencryptReport, SkipReason, get_or_create_keyring, reencrypt, rotate};
 use s3db::{Backend, Cas, Cipher, Collection, GcConfig, LocalEngine, LocalParams, PurgeState, RedbBackend, Tombstone};
 use std::collections::HashMap;
 use std::path::Path;
@@ -240,4 +240,142 @@ async fn an_entry_restored_while_its_delete_is_kept_owed_stays() {
 
     sweep_now(&backend, ring.active_only(), &PLAIN).await;
     assert_eq!(value(&backend, &ring, &PLAIN, "a").await, Some(1));
+}
+
+/// Starts a run and kills it when it is about to write `at`.
+async fn run_killed_at(backend: &Arc<Faulty>, ring: &KeyRing, at: &str) {
+    let (reached, waiting) = tokio::sync::oneshot::channel();
+    let stop = async move {
+        reached.send(()).unwrap();
+        std::future::pending().await
+    };
+    backend.next(Op::Put, at, Fault::After(Box::pin(stop)));
+    tokio::select! {
+        _ = run(backend, ring) => panic!("it was meant to be killed"),
+        _ = waiting => {}
+    }
+    assert!(!backend.has_faults());
+}
+
+#[tokio::test]
+async fn a_delete_is_still_finished_after_the_run_was_killed() {
+    for collection in [PLAIN, HASHED, NESTED] {
+        for runs_again in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, ring) = rotated(dir.path(), &collection, &["a", "b"]).await;
+            // The hash prefix decides which of the two is rewritten first.
+            let mut entries = ["a", "b"].map(|name| (collection.key(name).unwrap(), name));
+            entries.sort();
+            let [(_, first), (last_key, last)] = entries;
+            delete_before_rewriting(&backend, &ring, &collection, first, first, Fault::Fail);
+            run_killed_at(&backend, &ring, &last_key).await;
+            if runs_again {
+                assert!(run(&backend, &ring).await.unwrap().is_complete());
+            }
+
+            // The other one still needs the retired key.
+            let cipher = ring.cipher().unwrap();
+            let value = async |name| collection.get::<u32>(backend.as_ref(), &cipher, name).await.unwrap().0;
+            assert_eq!(value(first).await, Some(1), "{collection:?}");
+            sweep_now(&backend, &cipher, &collection).await;
+            assert_eq!(value(first).await, None, "{collection:?}");
+            assert_eq!(value(last).await, Some(1), "{collection:?}");
+            let settled = tombstone(&backend, &ring, &collection).await;
+            assert_eq!(settled.purge_state, PurgeState::Purged, "{collection:?}");
+
+            let restored = collection.restore::<u32>(backend.as_ref(), &cipher, first).await;
+            restored.unwrap();
+            assert_eq!(value(first).await, Some(1), "{collection:?}");
+        }
+    }
+}
+
+/// `a` was rewritten by a run that was killed, and its delete is still owed.
+async fn killed_with_a_delete_owed(dir: &Path) -> (Arc<Faulty>, KeyRing) {
+    let (backend, ring) = rotated(dir, &PLAIN, &["a", "b"]).await;
+    delete_before_rewriting(&backend, &ring, &PLAIN, "a", "a", Fault::Fail);
+    run_killed_at(&backend, &ring, "plain/b.json").await;
+    (backend, ring)
+}
+
+/// Equal to the deleted one, but somebody wants it to stay.
+#[tokio::test]
+async fn a_value_written_after_the_killed_run_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, ring) = killed_with_a_delete_owed(dir.path()).await;
+    write(backend.as_ref(), ring.active_only(), &PLAIN, "a", 1).await;
+    sweep_now(&backend, &ring.cipher().unwrap(), &PLAIN).await;
+    assert_eq!(value(&backend, &ring, &PLAIN, "a").await, Some(1));
+
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, ring) = killed_with_a_delete_owed(dir.path()).await;
+    let restored = PLAIN.restore::<u32>(backend.as_ref(), ring.active_only(), "a").await;
+    restored.unwrap();
+    sweep_now(&backend, &ring.cipher().unwrap(), &PLAIN).await;
+    assert_eq!(value(&backend, &ring, &PLAIN, "a").await, Some(1));
+}
+
+/// Between the sweep recognising the rewritten entry and deleting it.
+#[tokio::test]
+async fn a_value_written_while_the_sweep_finishes_the_delete_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, ring) = killed_with_a_delete_owed(dir.path()).await;
+    let cipher = ring.cipher().unwrap();
+    // The first one is for the version the tombstone names.
+    backend.next(Op::DeleteCas, "plain/a.json", Fault::After(Box::pin(async {})));
+    let (other, writer) = (backend.sibling(), cipher.clone());
+    let update = async move { write(other.as_ref(), &writer, &PLAIN, "a", 1).await };
+    backend.next(Op::DeleteCas, "plain/a.json", Fault::After(Box::pin(update)));
+    for _ in 0..2 {
+        sweep_now(&backend, &cipher, &PLAIN).await;
+        assert!(!backend.has_faults());
+        assert_eq!(value(&backend, &ring, &PLAIN, "a").await, Some(1));
+    }
+    let settled = tombstone(&backend, &ring, &PLAIN).await;
+    assert_eq!(settled.purge_state, PurgeState::Purged);
+}
+
+/// Rewriting the entry once more would lose the trace of what it was at first.
+#[tokio::test]
+async fn a_delete_is_still_finished_after_another_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, mut ring) = killed_with_a_delete_owed(dir.path()).await;
+    rotate(backend.as_ref(), &mut ring, "p3").await.unwrap();
+    let report = run(&backend, &ring).await.unwrap();
+    assert_eq!(
+        report.skipped,
+        [("plain/a.json".to_string(), SkipReason::PendingDelete)]
+    );
+
+    let cipher = ring.cipher().unwrap();
+    sweep_now(&backend, &cipher, &PLAIN).await;
+    let left = PLAIN.get::<u32>(backend.as_ref(), &cipher, "a").await.unwrap().0;
+    assert_eq!(left, None);
+    assert!(run(&backend, &ring).await.unwrap().is_complete());
+}
+
+/// It can't open the rewritten entry, so it can't say that the delete is done.
+#[tokio::test]
+async fn a_sweep_without_the_new_key_leaves_the_delete_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, _) = Faulty::new(dir.path());
+    let mut ring = get_or_create_keyring(backend.as_ref(), "p1", &HashMap::new())
+        .await
+        .unwrap();
+    let outdated = ring.cipher().unwrap();
+    for name in ["a", "b"] {
+        write(backend.as_ref(), &outdated, &PLAIN, name, 1).await;
+    }
+    rotate(backend.as_ref(), &mut ring, "p2").await.unwrap();
+    let other = backend.sibling();
+    other.next(Op::DeleteCas, "plain/a.json", Fault::Fail);
+    let deleter = outdated.clone();
+    let delete = async move { assert!(PLAIN.delete(other.as_ref(), &deleter, "a").await.is_err()) };
+    backend.next(Op::Put, "plain/a.json", Fault::After(Box::pin(delete)));
+    run_killed_at(&backend, &ring, "plain/b.json").await;
+
+    sweep_now(&backend, &outdated, &PLAIN).await;
+    assert_eq!(value(&backend, &ring, &PLAIN, "a").await, Some(1));
+    sweep_now(&backend, &ring.cipher().unwrap(), &PLAIN).await;
+    assert_eq!(value(&backend, &ring, &PLAIN, "a").await, None);
 }

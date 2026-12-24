@@ -78,10 +78,24 @@ impl ReencryptReport {
 /// there, and what it had rewritten stays rewritten.
 ///
 /// A delete that isn't confirmed while this runs is still owed afterwards, also
-/// if its entry was rewritten: the next [`crate::gc::sweep`] finishes it. Only if
-/// this is killed or cancelled may such an entry stay, to be deleted again: running
-/// it again doesn't help, since nothing tells the rewritten entry from the same
-/// value stored after the delete.
+/// if its entry was rewritten and even if this is killed: the next
+/// [`crate::gc::sweep`] finishes it. The sweeping process has to have the current
+/// ring, or the delete stays pending. Not covered is an entry that a run of
+/// v0.7.1 or older rewrote before it was killed, nor a sweep by one of those
+/// releases after a run was: the entry may stay, to be deleted again.
+///
+/// **How a rewritten entry is recognised.** Its nonce isn't random: it is
+/// HMAC-SHA256, under a key derived from the active one, of the etag it had, its
+/// key in the bucket, the header and the contents (see
+/// [`Cipher::reseal_version`]). A pending delete names that etag, so the sweep
+/// computes the nonce again and compares. The same value stored by anybody else
+/// has a random nonce and stays. The layout is the usual one.
+///
+/// What this reveals: whoever holds the active key, and so can read the entry
+/// anyway, can also tell that it was rewritten by this and confirm a guess at the
+/// etag it had. To anyone else the nonce is as good as random. Two runs that
+/// rewrite the same version produce the same bytes. Streams and SSTables, which
+/// no delete is ever pending for, get random nonces.
 ///
 /// An object over `max_object_bytes` is skipped, since each is held in memory
 /// about three times over while it is rewritten.
@@ -96,8 +110,9 @@ pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: 
     let keys = objects.iter().map(|(key, _size)| key.as_str());
     let held = Held::find(backend, &cipher, keys, &mut rewrites).await?;
     let report = reencrypt_all(backend, ring, &cipher, &held, objects, max_object_bytes, &mut rewrites).await;
-    // After an error too: the next run finds those entries already rewritten and
-    // couldn't tell what they were before.
+    // Those entries can be told by their nonces too, but a sweep of v0.7.1 or
+    // older doesn't look at them. After an error as well, because the next run
+    // finds them already rewritten.
     let kept = rewrites.keep_deletes_owed(backend, &cipher).await;
     let report = report?;
     kept?;
@@ -174,7 +189,7 @@ async fn reencrypt_one(
         if let Some(reason) = held.reason(cipher, key, &sealed, &etag) {
             return Ok(Some(Outcome::Skipped(reason)));
         }
-        let resealed = stored::reseal(cipher, key, &sealed).await?;
+        let resealed = stored::reseal(cipher, key, &sealed, &etag).await?;
         rewrites.add(key, etag.clone(), &resealed);
         if backend.put_cas(key, resealed, Some(&etag)).await? == Cas::Ok {
             return Ok(Some(Outcome::Rewritten));
@@ -289,12 +304,13 @@ impl Held {
             return Some(SkipReason::InTransaction);
         }
         // A tombstone doesn't say its entry's key: that takes the collection's
-        // suffix and hash prefix, which aren't stored. Its etag settles it.
+        // suffix and hash prefix, which aren't stored. Its etag settles it, or
+        // that of the version it was before an earlier run rewrote it for a key
+        // since retired too: once more, and nothing would lead back to that.
         if self.pending_deletes.iter().any(|pending| {
-            pending.etag == etag
-                && key
-                    .strip_prefix(&pending.collection)
-                    .is_some_and(|rest| rest.contains(&pending.name))
+            key.strip_prefix(&pending.collection)
+                .is_some_and(|rest| rest.contains(&pending.name))
+                && (pending.etag == etag || cipher.is_reseal_of_version(key, sealed, &pending.etag).unwrap_or(false))
         }) {
             return Some(SkipReason::PendingDelete);
         }

@@ -8,6 +8,7 @@
 use crate::algorithm::{self, CipherAlgorithm, EncryptionMode, Keyed, NONCE_FIELD_LEN, Sealer};
 use crate::compression::{self, CompressionStrategy};
 use crate::kdf;
+use crate::reseal_nonce::ResealNonceKey;
 use crate::stream;
 use anyhow::{Context, Result, bail};
 use std::path::Path;
@@ -36,11 +37,27 @@ fn header_bound_aad(aad: &str, header: u8) -> Vec<u8> {
     bound
 }
 
+/// Everything made from one data key.
+struct Keys {
+    /// One keyed instance per [`CipherAlgorithm`], indexed by
+    /// [`CipherAlgorithm::index`].
+    aeads: [Keyed; CipherAlgorithm::ALL.len()],
+    reseal_nonce: ResealNonceKey,
+}
+
+impl Keys {
+    fn new(key: &[u8; kdf::KEY_LEN]) -> Self {
+        Keys {
+            aeads: CipherAlgorithm::ALL.map(|algorithm| Keyed::new(algorithm, key)),
+            reseal_nonce: ResealNonceKey::new(key),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Inner {
     Encrypting {
-        /// One keyed instance per [`CipherAlgorithm`], indexed by
-        /// [`CipherAlgorithm::index`]. All of them are built up front from
+        /// The AEADs of every [`CipherAlgorithm`] are built up front from
         /// the same derived key, so [`Cipher::open`] can read an object
         /// sealed by any algorithm regardless of which one this instance
         /// seals with -- that's what makes changing the default affect new
@@ -53,7 +70,7 @@ enum Inner {
         /// a place a core dump can find). One clone per request across a
         /// server's lifetime adds up to a lot of copies of the one secret
         /// worth protecting here.
-        keyed: Arc<[Keyed; CipherAlgorithm::ALL.len()]>,
+        keys: Arc<Keys>,
         /// The algorithm [`Cipher::seal`] writes with. Never consulted on
         /// `open`: there the object's own header decides.
         active: CipherAlgorithm,
@@ -63,9 +80,9 @@ enum Inner {
         /// budget belongs to the *key*, and a per-clone counter would be
         /// trivially defeated by a caller that clones per request.
         nonces_issued: Arc<AtomicU64>,
-        /// Keys [`Cipher::open`] tries after `keyed`, and that nothing is ever
+        /// Keys [`Cipher::open`] tries after `keys`, and that nothing is ever
         /// sealed with -- see [`Cipher::with_retired_keys`].
-        retired: Vec<Arc<[Keyed; CipherAlgorithm::ALL.len()]>>,
+        retired: Vec<Arc<Keys>>,
     },
     /// [`EncryptionMode::Disabled`]: no key was ever derived.
     Plaintext,
@@ -133,7 +150,7 @@ impl Cipher {
     ) -> Result<Self> {
         let key = kdf::derive(passphrase, salt)?;
         Ok(Cipher(Inner::Encrypting {
-            keyed: Arc::new(CipherAlgorithm::ALL.map(|a| Keyed::new(a, &key))),
+            keys: Arc::new(Keys::new(&key)),
             active: algorithm,
             nonces_issued: Arc::new(AtomicU64::new(0)),
             retired: Vec::new(),
@@ -157,7 +174,7 @@ impl Cipher {
     /// [`Self::derive`] exists to do.
     pub fn from_key(key: &[u8; kdf::KEY_LEN], algorithm: CipherAlgorithm) -> Self {
         Cipher(Inner::Encrypting {
-            keyed: Arc::new(CipherAlgorithm::ALL.map(|a| Keyed::new(a, key))),
+            keys: Arc::new(Keys::new(key)),
             active: algorithm,
             nonces_issued: Arc::new(AtomicU64::new(0)),
             retired: Vec::new(),
@@ -185,13 +202,13 @@ impl Cipher {
             let (
                 Inner::Encrypting { retired, .. },
                 Inner::Encrypting {
-                    keyed, retired: older, ..
+                    keys, retired: older, ..
                 },
             ) = (&mut cipher.0, &other.0)
             else {
                 bail!("a cipher with encryption disabled can't be combined with other keys");
             };
-            retired.push(Arc::clone(keyed));
+            retired.push(Arc::clone(keys));
             retired.extend(older.iter().cloned());
         }
         Ok(cipher)
@@ -239,16 +256,27 @@ impl Cipher {
     /// A fresh random nonce field, counted against this key's
     /// [`AES_GCM_NONCE_BUDGET`].
     ///
-    /// Every nonce this crate issues comes from here -- [`Self::seal`] for
-    /// the small-object format and [`crate::stream::seal_stream`] once per
+    /// Every random nonce this crate issues comes from here -- [`Self::seal`]
+    /// for the small-object format and [`crate::stream::seal_stream`] once per
     /// chunk -- so the budget covers both formats rather than only the one
-    /// that happened to be written first. The field is filled end to end
-    /// even for an algorithm with a shorter nonce: the trailing bytes are
-    /// never read, and random beats zero-padding for not implying they mean
-    /// something. Under [`EncryptionMode::Disabled`] there is no nonce at
-    /// all, but the field stays so the header keeps its fixed offset --
-    /// `open` has to find it before it knows what sealed the object.
+    /// that happened to be written first. [`Self::reseal_version`] computes its
+    /// own and counts it with [`Self::count_nonce`] all the same.
+    ///
+    /// The field is filled end to end even for an algorithm with a shorter
+    /// nonce: the trailing bytes are never read, and random beats zero-padding
+    /// for not implying they mean something. Under [`EncryptionMode::Disabled`]
+    /// there is no nonce at all, but the field stays so the header keeps its
+    /// fixed offset -- `open` has to find it before it knows what sealed the
+    /// object.
     pub(crate) fn issue_nonce(&self) -> Result<[u8; NONCE_LEN]> {
+        self.count_nonce()?;
+        let mut nonce_field = [0u8; NONCE_LEN];
+        getrandom::fill(&mut nonce_field).context("system RNG unavailable")?;
+        Ok(nonce_field)
+    }
+
+    /// Takes one nonce from this key's [`AES_GCM_NONCE_BUDGET`].
+    fn count_nonce(&self) -> Result<()> {
         if let Inner::Encrypting {
             active: CipherAlgorithm::Aes256Gcm,
             nonces_issued,
@@ -272,9 +300,7 @@ impl Cipher {
                 );
             }
         }
-        let mut nonce_field = [0u8; NONCE_LEN];
-        getrandom::fill(&mut nonce_field).context("system RNG unavailable")?;
-        Ok(nonce_field)
+        Ok(())
     }
 
     /// How many nonces this key has handed out in this process so far,
@@ -347,7 +373,7 @@ impl Cipher {
     /// both [`Self::seal`] and [`crate::stream`]'s per-chunk framing.
     pub(crate) fn seal_chunk(&self, nonce_field: &[u8; NONCE_LEN], msg: &[u8], aad: &[u8]) -> Vec<u8> {
         match &self.0 {
-            Inner::Encrypting { keyed, active, .. } => keyed[active.index()].encrypt(nonce_field, msg, aad),
+            Inner::Encrypting { keys, active, .. } => keys.aeads[active.index()].encrypt(nonce_field, msg, aad),
             Inner::Plaintext => msg.to_vec(),
         }
     }
@@ -363,9 +389,9 @@ impl Cipher {
     ) -> Result<Vec<u8>> {
         self.accept(sealer)?;
         match (&self.0, sealer) {
-            (Inner::Encrypting { keyed, retired, .. }, Sealer::Algorithm(algorithm)) => std::iter::once(keyed)
+            (Inner::Encrypting { keys, retired, .. }, Sealer::Algorithm(algorithm)) => std::iter::once(keys)
                 .chain(retired)
-                .find_map(|keyed| keyed[algorithm.index()].decrypt(nonce_field, msg, aad))
+                .find_map(|keys| keys.aeads[algorithm.index()].decrypt(nonce_field, msg, aad))
                 .ok_or_else(|| {
                     anyhow::anyhow!(
                         "couldn't decrypt (wrong passphrase, or data was modified/moved from a different key)"
@@ -400,12 +426,16 @@ impl Cipher {
     fn seal_payload(&self, aad: &str, compression_code: u8, payload: &[u8]) -> Result<Vec<u8>> {
         let nonce_field = self.issue_nonce()?;
         let header = algorithm::pack_header(self.sealer().code(), compression_code);
-        let combined_aad = header_bound_aad(aad, header);
-        let mut ciphertext = self.seal_chunk(&nonce_field, payload, &combined_aad);
+        Ok(self.seal_as(&nonce_field, header, &header_bound_aad(aad, header), payload))
+    }
+
+    /// The layout of [`Self::seal`], its parts being settled.
+    fn seal_as(&self, nonce_field: &[u8; NONCE_LEN], header: u8, bound_aad: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut ciphertext = self.seal_chunk(nonce_field, payload, bound_aad);
         let mut sealed = nonce_field.to_vec();
         sealed.push(header);
         sealed.append(&mut ciphertext);
-        Ok(sealed)
+        sealed
     }
 
     /// Opens what [`Self::seal`] sealed, dispatching on the algorithm its
@@ -454,6 +484,57 @@ impl Cipher {
     pub fn reseal(&self, aad: &str, sealed: &[u8]) -> Result<Vec<u8>> {
         let (compression_code, payload) = self.open_payload(aad, sealed)?;
         self.seal_payload(aad, compression_code, &payload)
+    }
+
+    /// [`Self::reseal`] of the object that the storage calls `version` (its
+    /// etag, say), leaving in the result what [`Self::is_reseal_of_version`]
+    /// recognises. The layout is that of [`Self::seal`], and to anyone without
+    /// the key it looks the same.
+    ///
+    /// The nonce isn't random but a keyed hash (HMAC-SHA256, under a key derived
+    /// from this one) of `version`, `aad`, the header and the payload. Hence the
+    /// same call gives the same bytes every time, and two calls that differ in
+    /// anything have unrelated nonces. It counts as one in
+    /// [`Self::nonces_issued`]. With [`EncryptionMode::Disabled`] there is no key
+    /// and this is just [`Self::reseal`].
+    pub fn reseal_version(&self, aad: &str, sealed: &[u8], version: &str) -> Result<Vec<u8>> {
+        let (compression_code, payload) = self.open_payload(aad, sealed)?;
+        let Inner::Encrypting { keys, .. } = &self.0 else {
+            return self.seal_payload(aad, compression_code, &payload);
+        };
+        self.count_nonce()?;
+        let header = algorithm::pack_header(self.sealer().code(), compression_code);
+        let bound_aad = header_bound_aad(aad, header);
+        let nonce_field = keys.reseal_nonce.nonce_field(&bound_aad, version, &payload);
+        Ok(self.seal_as(&nonce_field, header, &bound_aad, &payload))
+    }
+
+    /// Whether `sealed` is what [`Self::reseal_version`] made of `version`, with
+    /// any of the keys this cipher has. Always `false` with
+    /// [`EncryptionMode::Disabled`], and for what [`Self::seal`] and
+    /// [`Self::reseal`] wrote, also if the contents are the same.
+    ///
+    /// This lets whoever holds the key confirm a guess at `version`; without the
+    /// key an object says nothing about it.
+    ///
+    /// # Errors
+    ///
+    /// If this cipher can't open it, since there is no telling then.
+    pub fn is_reseal_of_version(&self, aad: &str, sealed: &[u8], version: &str) -> Result<bool> {
+        let (_, payload) = self.open_payload(aad, sealed)?;
+        let header = sealed[NONCE_LEN];
+        let (Inner::Encrypting { keys, retired, .. }, Sealer::Algorithm(algorithm)) =
+            (&self.0, Sealer::from_code(algorithm::unpack_header(header).0)?)
+        else {
+            return Ok(false);
+        };
+        // Only the part of the field that the AEAD used: AES-256-GCM leaves the
+        // rest unauthenticated, so anyone could have changed it.
+        let used = ..algorithm.nonce_len();
+        let bound_aad = header_bound_aad(aad, header);
+        Ok(std::iter::once(keys)
+            .chain(retired)
+            .any(|keys| keys.reseal_nonce.nonce_field(&bound_aad, version, &payload)[used] == sealed[used]))
     }
 
     /// [`Self::reseal`] for a [`Self::seal_stream`] object, one chunk at a time.

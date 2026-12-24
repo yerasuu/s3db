@@ -12,7 +12,7 @@
 //! passphrase plus a durably-stored salt — that part does need `Backend`,
 //! so it stays in `s3db` proper, not here.
 //!
-//! Five independent concerns, one module each, so extending or swapping any
+//! Six independent concerns, one module each, so extending or swapping any
 //! one of them never touches the others -- this file itself is wiring only,
 //! no logic of its own:
 //! - `kdf` -- passphrase + salt -> key (Argon2id today).
@@ -21,12 +21,15 @@
 //! - `compression` -- optional pre-encryption compression (zstd today).
 //! - `cipher` -- the keyed AEAD instances and the small-object
 //!   `seal`/`open` format tying the three above together.
+//! - `reseal_nonce` -- the computed nonce that lets a resealed object be told
+//!   from any other.
 //! - `stream` -- the separate, large-object streaming format.
 
 mod algorithm;
 mod cipher;
 mod compression;
 mod kdf;
+mod reseal_nonce;
 mod stream;
 
 pub use algorithm::{CipherAlgorithm, EncryptionMode};

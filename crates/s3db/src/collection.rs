@@ -191,8 +191,8 @@ pub(crate) enum SoftPurge {
 }
 
 /// Deletes the object at `key` only if it still is the generation `etag`
-/// names; `true` once that generation is known to be gone.
-async fn purge_generation(backend: &dyn Backend, key: &str, etag: Option<&str>) -> Result<bool> {
+/// names, or what `reencrypt` rewrote that one as; `true` once neither is there.
+async fn purge_generation(backend: &dyn Backend, cipher: &Cipher, key: &str, etag: Option<&str>) -> Result<bool> {
     if let Some(etag) = etag
         && backend.delete_cas(key, etag).await? == Cas::Ok
     {
@@ -200,12 +200,25 @@ async fn purge_generation(backend: &dyn Backend, key: &str, etag: Option<&str>) 
     }
     // `Conflict` doesn't say whether the key is missing or holds something
     // else. Either settles it, except the same etag still being there.
-    let (_, current) = backend.get_uncached(key).await?;
-    Ok(match (current, etag) {
-        (None, _) => true,
-        (Some(current), Some(etag)) => current != etag,
-        (Some(_), None) => false,
-    })
+    let (sealed, current) = backend.get_uncached(key).await?;
+    let (current, etag) = match (current, etag) {
+        (None, _) => return Ok(true),
+        (Some(_), None) => return Ok(false),
+        (Some(current), Some(etag)) => (current, etag),
+    };
+    if current == etag {
+        return Ok(false);
+    }
+    // Settling it unread would lose the delete if this is the rewritten entry
+    // and this process hasn't loaded the new key yet.
+    let is_rewrite = cipher
+        .is_reseal_of_version(key, &sealed, etag)
+        .with_context(|| format!("{key} can't be opened to tell whether it is the entry that was deleted"))?;
+    if !is_rewrite {
+        return Ok(true);
+    }
+    // On a conflict it is somebody else's by now, or gone: the next retry looks.
+    Ok(backend.delete_cas(key, &current).await? == Cas::Ok)
 }
 
 #[derive(Debug, Clone)]
@@ -991,8 +1004,9 @@ impl Collection {
         // And again now that the tombstone is stored. `reencrypt` looks for
         // tombstones after its last write, so it sees this one unless the entry
         // was rewritten before this read. Then the delete below can't land, and
-        // were its answer lost, nothing would connect the tombstone with the
-        // rewritten entry. A failed read decides nothing: the delete does.
+        // were its answer lost, only the nonce of the rewritten entry would
+        // connect it with the tombstone, which a sweep of v0.7.1 or older
+        // ignores. A failed read decides nothing: the delete does.
         if let Ok((_, live)) = backend.get_uncached(&key).await
             && live.as_deref() != Some(etag)
         {
@@ -1195,11 +1209,13 @@ impl Collection {
     /// this returns (already was, or just became so).
     ///
     /// Only ever deletes the generation the tombstone recorded, by its
-    /// `restore_etag`: `Pending` also covers a delete that landed but wasn't
-    /// confirmed, and `name` may have been created again since. A tombstone
+    /// `restore_etag`, or what [`crate::key_rotation::reencrypt`] rewrote it as:
+    /// `Pending` also covers a delete that landed but wasn't confirmed, and
+    /// `name` may have been created again since. A tombstone
     /// with no `restore_etag` can't tell the two apart, so it stays `Pending`
     /// for as long as something lives at `name`; calling [`Self::delete`]
-    /// again is what removes that.
+    /// again is what removes that. It also stays `Pending`, with a warning in
+    /// the log, while what lives there can't be opened with `cipher`.
     pub async fn retry_pending_purge(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<bool> {
         let tombstone_key = self.tombstone_key(name)?;
         let (tombstone, tomb_etag) = get_json_uncached::<Tombstone>(backend, &tombstone_key, cipher).await?;
@@ -1216,7 +1232,7 @@ impl Collection {
                 // Archived by the attempt that failed, and live until now.
                 self.dated(name, self.redate_archive(backend, cipher, name, etag).await)?;
             }
-            purge_generation(backend, &self.key(name)?, tombstone.restore_etag.as_deref()).await
+            purge_generation(backend, cipher, &self.key(name)?, tombstone.restore_etag.as_deref()).await
         };
         let gone = match purged.await {
             Ok(gone) => gone,

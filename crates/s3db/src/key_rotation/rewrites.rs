@@ -31,6 +31,9 @@ struct Rewrite {
 /// finish. Rewriting the entry changes the etag, and the sweep would take it
 /// for another value, stored after the delete: it would record the delete as
 /// done and the entry would stay.
+///
+/// Sweeps recognise it by its nonce, also after a run that was killed. This is
+/// for those of v0.7.1 and older, which don't.
 #[derive(Default)]
 pub(super) struct Rewrites {
     by_old_etag: HashMap<String, Vec<Rewrite>>,
