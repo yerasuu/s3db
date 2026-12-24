@@ -27,6 +27,8 @@ assert_eq!(cipher.open("users/ann", &sealed)?, b"hello");
   it, but the count is in memory: every process, restart and newly built `Cipher` starts at zero. Carry the total over
   with `nonces_issued` and `seed_nonces_issued`, or use the default XChaCha20-Poly1305 (192-bit nonce, not counted).
   Each `seal` and each 4 MiB chunk of a stream counts.
+- **AES-256-GCM objects need every reader on this version.** v0.7.1 and older refuse what it writes now, which
+  authenticates the whole stored nonce. What they wrote still opens, without that check until it is sealed again.
 - **Lengths are not hidden.** A `seal`ed value is 41 bytes longer than its plaintext, or than its compressed form, and
   says which algorithm sealed it and whether it was compressed. A stream carries its plaintext length in the clear.
 

@@ -252,7 +252,7 @@ describir también el algoritmo:
 ```rust
 pub enum CipherAlgorithm {
     XChaCha20Poly1305, // = 0x00, default, comportamiento actual sin cambios
-    Aes256Gcm,          // = 0x01
+    Aes256Gcm,          // = 0x02 (0x01 hasta v0.7.1, solo lectura: no autenticaba todo el campo de nonce)
     // variantes nuevas se agregan al final, nunca se renumeran ni se borran
 }
 

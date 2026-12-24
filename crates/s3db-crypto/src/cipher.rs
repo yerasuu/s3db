@@ -5,7 +5,7 @@
 //! [`crate::stream`] is the separate large-object format, sharing only
 //! [`NONCE_LEN`] and this type with what's here.
 
-use crate::algorithm::{self, CipherAlgorithm, EncryptionMode, Keyed, NONCE_FIELD_LEN, Sealer};
+use crate::algorithm::{self, CipherAlgorithm, EncryptionMode, Keyed, NONCE_FIELD_LEN, Scheme, Sealer};
 use crate::compression::{self, CompressionStrategy};
 use crate::kdf;
 use crate::reseal_nonce::ResealNonceKey;
@@ -263,8 +263,8 @@ impl Cipher {
     /// own and counts it with [`Self::count_nonce`] all the same.
     ///
     /// The field is filled end to end even for an algorithm with a shorter
-    /// nonce: the trailing bytes are never read, and random beats zero-padding
-    /// for not implying they mean something. Under [`EncryptionMode::Disabled`]
+    /// nonce: the rest is authenticated all the same, and random beats
+    /// zero-padding for telling two seals apart. Under [`EncryptionMode::Disabled`]
     /// there is no nonce at all, but the field stays so the header keeps its
     /// fixed offset -- `open` has to find it before it knows what sealed the
     /// object.
@@ -343,7 +343,7 @@ impl Cipher {
     /// [`crate::stream`] can stamp its own header with the same choice.
     pub(crate) fn sealer(&self) -> Sealer {
         match &self.0 {
-            Inner::Encrypting { active, .. } => Sealer::Algorithm(*active),
+            Inner::Encrypting { active, .. } => Sealer::Aead(Scheme::of(*active)),
             Inner::Plaintext => Sealer::Plaintext,
         }
     }
@@ -362,7 +362,7 @@ impl Cipher {
             (Inner::Encrypting { .. }, Sealer::Plaintext) => {
                 bail!("refusing an unencrypted object: this cipher has encryption enabled")
             }
-            (Inner::Plaintext, Sealer::Algorithm(_)) => {
+            (Inner::Plaintext, Sealer::Aead(_)) => {
                 bail!("refusing an encrypted object: this cipher has encryption disabled")
             }
             _ => Ok(()),
@@ -373,7 +373,10 @@ impl Cipher {
     /// both [`Self::seal`] and [`crate::stream`]'s per-chunk framing.
     pub(crate) fn seal_chunk(&self, nonce_field: &[u8; NONCE_LEN], msg: &[u8], aad: &[u8]) -> Vec<u8> {
         match &self.0 {
-            Inner::Encrypting { keys, active, .. } => keys.aeads[active.index()].encrypt(nonce_field, msg, aad),
+            Inner::Encrypting { keys, active, .. } => {
+                let aad = Scheme::of(*active).associated_data(aad, nonce_field);
+                keys.aeads[active.index()].encrypt(nonce_field, msg, &aad)
+            }
             Inner::Plaintext => msg.to_vec(),
         }
     }
@@ -389,14 +392,17 @@ impl Cipher {
     ) -> Result<Vec<u8>> {
         self.accept(sealer)?;
         match (&self.0, sealer) {
-            (Inner::Encrypting { keys, retired, .. }, Sealer::Algorithm(algorithm)) => std::iter::once(keys)
-                .chain(retired)
-                .find_map(|keys| keys.aeads[algorithm.index()].decrypt(nonce_field, msg, aad))
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "couldn't decrypt (wrong passphrase, or data was modified/moved from a different key)"
-                    )
-                }),
+            (Inner::Encrypting { keys, retired, .. }, Sealer::Aead(scheme)) => {
+                let aad = scheme.associated_data(aad, nonce_field);
+                std::iter::once(keys)
+                    .chain(retired)
+                    .find_map(|keys| keys.aeads[scheme.algorithm().index()].decrypt(nonce_field, msg, &aad))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "couldn't decrypt (wrong passphrase, or data was modified/moved from a different key)"
+                        )
+                    })
+            }
             // `accept` above already rejected every other pairing.
             _ => Ok(msg.to_vec()),
         }
@@ -412,7 +418,13 @@ impl Cipher {
     /// object (or that it isn't encrypted at all) and its low nibble whether
     /// the plaintext was compressed first (see [`CompressionStrategy`]); the
     /// whole byte is bound into the AEAD associated data, so neither half
-    /// can be tampered with independently of the ciphertext.
+    /// can be tampered with independently of the ciphertext. So is the part of
+    /// the nonce field that AES-256-GCM doesn't use: no stored byte can change
+    /// without [`Self::open`] failing.
+    ///
+    /// Up to v0.7.1 that part was left out, under another header. Those
+    /// releases can't read what this writes with AES-256-GCM, and what they
+    /// wrote still opens but without that check, until it is sealed again.
     ///
     /// Fallible only because of `Self::issue_nonce`'s budget (and a
     /// system RNG that won't produce bytes): the encryption itself cannot
@@ -523,18 +535,17 @@ impl Cipher {
     pub fn is_reseal_of_version(&self, aad: &str, sealed: &[u8], version: &str) -> Result<bool> {
         let (_, payload) = self.open_payload(aad, sealed)?;
         let header = sealed[NONCE_LEN];
-        let (Inner::Encrypting { keys, retired, .. }, Sealer::Algorithm(algorithm)) =
+        let (Inner::Encrypting { keys, retired, .. }, Sealer::Aead(scheme)) =
             (&self.0, Sealer::from_code(algorithm::unpack_header(header).0)?)
         else {
             return Ok(false);
         };
-        // Only the part of the field that the AEAD used: AES-256-GCM leaves the
-        // rest unauthenticated, so anyone could have changed it.
-        let used = ..algorithm.nonce_len();
+        // The rest of the field, if any, anyone could have changed.
+        let trusted = ..scheme.authenticated_nonce_len();
         let bound_aad = header_bound_aad(aad, header);
         Ok(std::iter::once(keys)
             .chain(retired)
-            .any(|keys| keys.reseal_nonce.nonce_field(&bound_aad, version, &payload)[used] == sealed[used]))
+            .any(|keys| keys.reseal_nonce.nonce_field(&bound_aad, version, &payload)[trusted] == sealed[trusted]))
     }
 
     /// [`Self::reseal`] for a [`Self::seal_stream`] object, one chunk at a time.
@@ -576,7 +587,8 @@ impl Cipher {
     /// got part of one version of an object and part of another doesn't open.
     /// Up to v0.6.3 they weren't: those releases can't read what this writes,
     /// and what they wrote still opens but without that check, until it is
-    /// sealed again.
+    /// sealed again. The same goes for v0.7.1 and older with AES-256-GCM, whose
+    /// chunks leave part of their nonce field out as in [`Self::seal`].
     pub async fn seal_stream(&self, aad: &str, plaintext_path: &Path, sealed_path: &Path) -> Result<()> {
         stream::seal_stream(self, aad, plaintext_path, sealed_path).await
     }

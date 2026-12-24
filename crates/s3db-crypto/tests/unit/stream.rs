@@ -1,5 +1,5 @@
 use super::*;
-use crate::SALT_LEN;
+use crate::{CipherAlgorithm, SALT_LEN};
 
 fn test_cipher() -> Cipher {
     Cipher::derive("correct horse battery staple", &[7u8; SALT_LEN]).unwrap()
@@ -82,7 +82,7 @@ async fn every_algorithm_roundtrips_and_any_cipher_opens_it() {
         let (header, _) = read_stream_chunks(&sealed_path).await;
         assert_eq!(
             header[STREAM_MAGIC_PREFIX.len()],
-            magic_suffix(Sealer::Algorithm(sealer_algorithm))
+            magic_suffix(Sealer::Aead(Scheme::of(sealer_algorithm)))
         );
 
         for reader_algorithm in CipherAlgorithm::ALL {

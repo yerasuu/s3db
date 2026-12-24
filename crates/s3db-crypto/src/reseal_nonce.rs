@@ -6,7 +6,9 @@
 //! which includes the header, and its message) and of the version replaced, so
 //! the same nonce means the same input, and that seals to the very same bytes.
 //! Different inputs collide as often as random nonces of that length do, which is
-//! why these count against the same budget.
+//! why these count against the same budget. AES-256-GCM also authenticates the
+//! half of the result that it doesn't use as nonce, which adds no new input: it
+//! comes from the same ones.
 
 use crate::algorithm::NONCE_FIELD_LEN;
 use crate::kdf::KEY_LEN;
@@ -29,7 +31,8 @@ impl ResealNonceKey {
         ResealNonceKey(mac(data_key, |mac| mac.update(KEY_LABEL)))
     }
 
-    /// `bound_aad` and `payload` have to be exactly what the AEAD is given.
+    /// `bound_aad` and `payload` have to be exactly what the AEAD is given, but
+    /// for what it adds from the result itself.
     ///
     /// Each part goes after its length, or moving bytes from one to the next
     /// would give the same nonce to another message.

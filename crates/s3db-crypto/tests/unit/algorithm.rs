@@ -1,11 +1,17 @@
 use super::*;
 
+const SCHEMES: [Scheme; 3] = [
+    Scheme::XChaCha20Poly1305,
+    Scheme::Aes256GcmLooseField,
+    Scheme::Aes256Gcm,
+];
+
 #[test]
 fn header_packing_roundtrips_every_algorithm_and_compression_pair() {
-    for algorithm in CipherAlgorithm::ALL {
+    for scheme in SCHEMES {
         for compression in [crate::compression::NONE, crate::compression::ZSTD] {
-            let header = pack_header(algorithm.code(), compression);
-            assert_eq!(unpack_header(header), (algorithm.code(), compression));
+            let header = pack_header(scheme.code(), compression);
+            assert_eq!(unpack_header(header), (scheme.code(), compression));
         }
     }
 }
@@ -20,19 +26,19 @@ fn a_bare_compression_byte_reads_back_as_the_default_algorithm() {
         assert_eq!(compression_code, compression);
         assert_eq!(
             Sealer::from_code(algorithm_code).unwrap(),
-            Sealer::Algorithm(CipherAlgorithm::XChaCha20Poly1305)
+            Sealer::Aead(Scheme::XChaCha20Poly1305)
         );
     }
 }
 
 #[test]
-fn algorithm_codes_are_unique_and_match_their_index() {
+fn every_algorithm_matches_its_index_and_every_scheme_its_code() {
     for (i, algorithm) in CipherAlgorithm::ALL.into_iter().enumerate() {
-        assert_eq!(algorithm.index(), i, "ALL must be in wire-code order");
-        assert_eq!(
-            Sealer::from_code(algorithm.code()).unwrap(),
-            Sealer::Algorithm(algorithm)
-        );
+        assert_eq!(algorithm.index(), i, "ALL must be in declaration order");
+        assert_eq!(Scheme::of(algorithm).algorithm(), algorithm);
+    }
+    for scheme in SCHEMES {
+        assert_eq!(Sealer::from_code(scheme.code()).unwrap(), Sealer::Aead(scheme));
     }
 }
 
@@ -56,10 +62,9 @@ fn every_algorithm_roundtrips_at_the_primitive_level() {
     }
 }
 
-/// AES-GCM reads only the first 12 bytes of the nonce field, so the trailing
-/// 12 carry no meaning -- worth pinning down, because a future change that
-/// started depending on them would silently break objects already sealed
-/// with random padding there.
+/// AES-GCM reads only the first 12 bytes of the nonce field. The trailing 12
+/// are authenticated by [`Scheme::associated_data`] and not here: objects of
+/// [`Scheme::Aes256GcmLooseField`] hold random ones that nothing vouches for.
 #[test]
 fn aes_ignores_the_unused_tail_of_the_nonce_field() {
     let keyed = Keyed::new(CipherAlgorithm::Aes256Gcm, &[3u8; KEY_LEN]);

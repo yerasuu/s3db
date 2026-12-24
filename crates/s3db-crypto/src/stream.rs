@@ -6,7 +6,7 @@
 //! all.
 
 use crate::Cipher;
-use crate::algorithm::{CipherAlgorithm, Sealer};
+use crate::algorithm::{Scheme, Sealer};
 use crate::cipher::NONCE_LEN;
 use anyhow::{Context, Result, bail};
 use std::fmt::Display;
@@ -21,11 +21,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, As
 /// The first seven bytes are fixed and date from before this crate stood on
 /// its own -- every stream object already sealed in a live bucket carries
 /// them, so renaming would make all of those unreadable for nothing but
-/// cosmetics. The eighth byte is the [`CipherAlgorithm`] that sealed the
-/// stream together with the [`Format`] of what follows (see
-/// [`STREAM_KINDS`]): releases from before there was a second format look
-/// that byte up as an algorithm and refuse one they don't know, so they
-/// reject a newer stream by name instead of misreading its header.
+/// cosmetics. The eighth byte is the [`Scheme`] that sealed the stream
+/// together with the [`Format`] of what follows (see [`STREAM_KINDS`]): every
+/// release looks that byte up and refuses one it doesn't know, so an older one
+/// rejects a newer stream by name instead of misreading its header.
 const STREAM_MAGIC_PREFIX: &[u8; 7] = b"GQCSTRM";
 const STREAM_MAGIC_LEN: usize = STREAM_MAGIC_PREFIX.len() + 1;
 
@@ -42,25 +41,18 @@ enum Format {
     Bound,
 }
 
-/// The magic's last byte, one entry per [`Format`] and [`Sealer`]. Permanent,
-/// same rule as [`CipherAlgorithm::code`]: never renumbered, never reused. One
-/// table rather than two matches, so a new entry can't be added to the write
-/// side and forgotten on the read side.
-const STREAM_KINDS: [(u8, Format, Sealer); 6] = [
+/// The magic's last byte, one entry per [`Format`] and [`Sealer`] that were
+/// ever written together. Permanent, same rule as [`Scheme::code`]: never
+/// renumbered, never reused. One table rather than two matches, so a new entry
+/// can't be added to the write side and forgotten on the read side.
+const STREAM_KINDS: [(u8, Format, Sealer); 7] = [
     (b'0', Format::Unbound, Sealer::Plaintext),
-    (
-        b'1',
-        Format::Unbound,
-        Sealer::Algorithm(CipherAlgorithm::XChaCha20Poly1305),
-    ),
-    (b'2', Format::Unbound, Sealer::Algorithm(CipherAlgorithm::Aes256Gcm)),
+    (b'1', Format::Unbound, Sealer::Aead(Scheme::XChaCha20Poly1305)),
+    (b'2', Format::Unbound, Sealer::Aead(Scheme::Aes256GcmLooseField)),
     (b'a', Format::Bound, Sealer::Plaintext),
-    (
-        b'b',
-        Format::Bound,
-        Sealer::Algorithm(CipherAlgorithm::XChaCha20Poly1305),
-    ),
-    (b'c', Format::Bound, Sealer::Algorithm(CipherAlgorithm::Aes256Gcm)),
+    (b'b', Format::Bound, Sealer::Aead(Scheme::XChaCha20Poly1305)),
+    (b'c', Format::Bound, Sealer::Aead(Scheme::Aes256GcmLooseField)),
+    (b'd', Format::Bound, Sealer::Aead(Scheme::Aes256Gcm)),
 ];
 
 /// The last byte of the magic [`seal_stream`] writes.
@@ -68,7 +60,7 @@ fn magic_suffix(sealer: Sealer) -> u8 {
     STREAM_KINDS
         .into_iter()
         .find_map(|(byte, format, s)| (format == Format::Bound && s == sealer).then_some(byte))
-        .expect("every Sealer has a stream magic byte")
+        .expect("every sealer that writes has a stream magic byte")
 }
 
 fn kind_from_magic(magic: &[u8; STREAM_MAGIC_LEN]) -> Result<(Format, Sealer)> {
@@ -110,7 +102,7 @@ pub(crate) const STREAM_START_LEN: usize = STREAM_MAGIC_LEN
     + 4
     + NONCE_LEN
     + STREAM_CHUNK_LEN
-    + Sealer::Algorithm(CipherAlgorithm::XChaCha20Poly1305).tag_len();
+    + Sealer::Aead(Scheme::XChaCha20Poly1305).tag_len();
 
 /// How many chunks a [`seal_stream`]/[`open_stream`] stream of `total_len`
 /// plaintext bytes is framed into. A zero-byte file is still exactly one
@@ -256,7 +248,7 @@ async fn write_chunk(
     // edits the object, but chunks mixed up by accident are still noticed.
     let nonce_bytes = match header.sealer {
         Sealer::Plaintext => id,
-        Sealer::Algorithm(_) => cipher.issue_nonce()?,
+        Sealer::Aead(_) => cipher.issue_nonce()?,
     };
     let ciphertext = cipher.seal_chunk(&nonce_bytes, plain, header.chunk_aad(aad, idx).as_bytes());
 

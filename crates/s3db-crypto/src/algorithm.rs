@@ -8,18 +8,18 @@ use aes_gcm::Aes256Gcm;
 use anyhow::{Result, bail};
 use chacha20poly1305::XChaCha20Poly1305;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use std::borrow::Cow;
 
 /// Bytes reserved for the nonce in both on-disk formats, sized for the
 /// longest nonce any supported algorithm uses. An algorithm with a shorter
 /// nonce (AES-256-GCM's 96 bits) takes the first [`CipherAlgorithm::nonce_len`]
-/// bytes and ignores the rest.
+/// bytes; what happens to the rest is up to the [`Scheme`].
 ///
 /// Fixed rather than per-algorithm because the header byte that says *which*
 /// algorithm sealed an object sits immediately after this field: a
 /// variable-length nonce would mean having to know the algorithm to find the
-/// byte that tells you the algorithm. The cost is 12 wasted bytes per
-/// AES-sealed object; the trailing bytes carry no meaning, so nothing reads
-/// or checks them.
+/// byte that tells you the algorithm. The cost is 12 more bytes per
+/// AES-sealed object.
 pub(crate) const NONCE_FIELD_LEN: usize = 24;
 
 /// The AEAD used to seal an object. Every variant takes the same 32-byte
@@ -28,9 +28,8 @@ pub(crate) const NONCE_FIELD_LEN: usize = 24;
 /// sealed by different algorithms at once, which is what lets the default be
 /// rotated without re-sealing everything up front.
 ///
-/// Wire codes are permanent: a new algorithm gets the next free code, and an
-/// existing one is never renumbered or removed, or every object already
-/// sealed under it becomes unreadable.
+/// What an object records is the [`Scheme`], since one algorithm can have been
+/// used in more than one way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CipherAlgorithm {
@@ -53,21 +52,12 @@ pub enum CipherAlgorithm {
 }
 
 impl CipherAlgorithm {
-    /// Every variant, in wire-code order. A [`crate::Cipher`] builds one
+    /// Every variant, in declaration order. A [`crate::Cipher`] builds one
     /// keyed instance per entry up front so it can open an object sealed by
     /// any of them, not just the one it seals with — adding an algorithm
     /// means adding it here too, or nothing will ever be able to read what
     /// it seals.
     pub(crate) const ALL: [CipherAlgorithm; 2] = [CipherAlgorithm::XChaCha20Poly1305, CipherAlgorithm::Aes256Gcm];
-
-    /// This algorithm's permanent wire code, stored in the header's high
-    /// nibble.
-    pub(crate) const fn code(self) -> u8 {
-        match self {
-            CipherAlgorithm::XChaCha20Poly1305 => 0x0,
-            CipherAlgorithm::Aes256Gcm => 0x1,
-        }
-    }
 
     pub(crate) const fn nonce_len(self) -> usize {
         match self {
@@ -76,18 +66,87 @@ impl CipherAlgorithm {
         }
     }
 
-    /// Position in [`Self::ALL`] — the wire code doubles as the index, so
-    /// looking up the instance that can open a given object is a direct
-    /// array index rather than a search.
+    /// Position in [`Self::ALL`], so that looking up the instance that can
+    /// open a given object is a direct array index rather than a search.
     pub(crate) const fn index(self) -> usize {
-        self.code() as usize
+        self as usize
+    }
+}
+
+/// A [`CipherAlgorithm`] and what it is made to authenticate: what an object's
+/// header names.
+///
+/// Wire codes are permanent: a new scheme gets the next free code, and an
+/// existing one is never renumbered or removed, or every object already
+/// sealed under it becomes unreadable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scheme {
+    XChaCha20Poly1305,
+    /// The nonce field's last 12 bytes are neither used nor authenticated, so
+    /// whoever controls the storage can change them unnoticed. Written up to
+    /// v0.7.1 and only ever read since.
+    Aes256GcmLooseField,
+    /// The whole nonce field is authenticated.
+    Aes256Gcm,
+}
+
+impl Scheme {
+    /// The one `algorithm` seals with.
+    pub(crate) const fn of(algorithm: CipherAlgorithm) -> Self {
+        match algorithm {
+            CipherAlgorithm::XChaCha20Poly1305 => Scheme::XChaCha20Poly1305,
+            CipherAlgorithm::Aes256Gcm => Scheme::Aes256Gcm,
+        }
+    }
+
+    pub(crate) const fn algorithm(self) -> CipherAlgorithm {
+        match self {
+            Scheme::XChaCha20Poly1305 => CipherAlgorithm::XChaCha20Poly1305,
+            Scheme::Aes256GcmLooseField | Scheme::Aes256Gcm => CipherAlgorithm::Aes256Gcm,
+        }
+    }
+
+    /// The permanent wire code, stored in the header's high nibble.
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Scheme::XChaCha20Poly1305 => 0x0,
+            Scheme::Aes256GcmLooseField => 0x1,
+            Scheme::Aes256Gcm => 0x2,
+        }
+    }
+
+    /// How much of the nonce field, from its start, can't be changed without
+    /// the object failing to open.
+    pub(crate) const fn authenticated_nonce_len(self) -> usize {
+        match self {
+            Scheme::Aes256GcmLooseField => self.algorithm().nonce_len(),
+            Scheme::XChaCha20Poly1305 | Scheme::Aes256Gcm => NONCE_FIELD_LEN,
+        }
+    }
+
+    /// The associated data the AEAD is given for `aad`: with
+    /// [`Self::Aes256Gcm`], followed by the bytes of the nonce field that the
+    /// algorithm leaves out and by the scheme's code.
+    ///
+    /// Both AES schemes share a key, so what one authenticates must never be
+    /// what the other does for some other `aad`, or an object could be
+    /// relabelled. The last byte rules that out: under the older one it is a
+    /// header (`0x10` and up) or the last digit of a chunk's index.
+    pub(crate) fn associated_data<'a>(self, aad: &'a [u8], nonce_field: &[u8; NONCE_FIELD_LEN]) -> Cow<'a, [u8]> {
+        match self {
+            Scheme::XChaCha20Poly1305 | Scheme::Aes256GcmLooseField => Cow::Borrowed(aad),
+            Scheme::Aes256Gcm => {
+                let unused = &nonce_field[self.algorithm().nonce_len()..];
+                Cow::Owned([aad, unused, &[self.code()]].concat())
+            }
+        }
     }
 }
 
 /// Splits [`crate::Cipher::seal`]'s header byte into `(algorithm code,
 /// compression code)`. The algorithm lives in the high nibble specifically
 /// so that every object sealed before this byte carried an algorithm at all
-/// reads back as `0x0` — [`CipherAlgorithm::XChaCha20Poly1305`], which is
+/// reads back as `0x0` — [`Scheme::XChaCha20Poly1305`], which is
 /// exactly what sealed them.
 pub(crate) const fn unpack_header(header: u8) -> (u8, u8) {
     (header >> 4, header & 0x0F)
@@ -175,14 +234,14 @@ pub(crate) const TAG_LEN: usize = 16;
 /// picking one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sealer {
-    Algorithm(CipherAlgorithm),
+    Aead(Scheme),
     Plaintext,
 }
 
 impl Sealer {
     pub(crate) const fn code(self) -> u8 {
         match self {
-            Sealer::Algorithm(a) => a.code(),
+            Sealer::Aead(scheme) => scheme.code(),
             Sealer::Plaintext => UNENCRYPTED_CODE,
         }
     }
@@ -193,8 +252,9 @@ impl Sealer {
     /// misread as one of the algorithms that does exist.
     pub(crate) fn from_code(code: u8) -> Result<Self> {
         match code {
-            0x0 => Ok(Sealer::Algorithm(CipherAlgorithm::XChaCha20Poly1305)),
-            0x1 => Ok(Sealer::Algorithm(CipherAlgorithm::Aes256Gcm)),
+            0x0 => Ok(Sealer::Aead(Scheme::XChaCha20Poly1305)),
+            0x1 => Ok(Sealer::Aead(Scheme::Aes256GcmLooseField)),
+            0x2 => Ok(Sealer::Aead(Scheme::Aes256Gcm)),
             UNENCRYPTED_CODE => Ok(Sealer::Plaintext),
             other => bail!("invalid ciphertext (unknown cipher algorithm {other:#x})"),
         }
@@ -205,7 +265,7 @@ impl Sealer {
     /// nothing sealed that way can detect tampering.
     pub(crate) const fn tag_len(self) -> usize {
         match self {
-            Sealer::Algorithm(_) => TAG_LEN,
+            Sealer::Aead(_) => TAG_LEN,
             Sealer::Plaintext => 0,
         }
     }

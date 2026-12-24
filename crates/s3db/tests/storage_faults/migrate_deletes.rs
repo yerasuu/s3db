@@ -6,7 +6,7 @@ use anyhow::Result;
 use s3db::gc::sweep;
 use s3db::key_rotation::{get_or_create_keyring, reencrypt, rotate};
 use s3db::migrate::{migrate_entries, migrate_history};
-use s3db::{Backend, Cas, Cipher, Collection, GcConfig, MigrationReport, PurgeState, Rewrite};
+use s3db::{Backend, Cas, Cipher, CipherAlgorithm, Collection, GcConfig, MigrationReport, PurgeState, Rewrite};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -149,9 +149,13 @@ impl Bucket {
     }
 }
 
+fn aes() -> Option<Cipher> {
+    Some(Cipher::from_key(&[7; 32], CipherAlgorithm::Aes256Gcm))
+}
+
 /// With encryption off, no nonce tells what replaced what.
-fn ciphers() -> [Option<Cipher>; 2] {
-    [None, Some(Cipher::disabled())]
+fn ciphers() -> [Option<Cipher>; 3] {
+    [None, aes(), Some(Cipher::disabled())]
 }
 
 #[tokio::test]
@@ -229,19 +233,21 @@ async fn killed_with_a_delete_owed(dir: &Path, cipher: Option<Cipher>) -> Bucket
 
 #[tokio::test]
 async fn a_sweep_after_the_migration_was_killed_finishes_the_delete() {
-    let dir = tempfile::tempdir().unwrap();
-    let bucket = Bucket::new(dir.path(), None, &PLAIN).await;
-    bucket.delete_before_rewriting("a");
-    bucket.migrate_killed_at("people/b.json").await;
-    bucket.sweep().await;
-    assert_eq!(bucket.display("a").await, None);
+    for cipher in [None, aes()] {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = Bucket::new(dir.path(), cipher.clone(), &PLAIN).await;
+        bucket.delete_before_rewriting("a");
+        bucket.migrate_killed_at("people/b.json").await;
+        bucket.sweep().await;
+        assert_eq!(bucket.display("a").await, None);
 
-    let dir = tempfile::tempdir().unwrap();
-    let bucket = killed_with_a_delete_owed(dir.path(), None).await;
-    bucket.sweep().await;
-    assert_eq!(bucket.display("a").await, None);
-    assert!(bucket.migrate().await.unwrap().is_clean());
-    assert_eq!(bucket.display("b").await.as_deref(), Some("B"));
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = killed_with_a_delete_owed(dir.path(), cipher).await;
+        bucket.sweep().await;
+        assert_eq!(bucket.display("a").await, None);
+        assert!(bucket.migrate().await.unwrap().is_clean());
+        assert_eq!(bucket.display("b").await.as_deref(), Some("B"));
+    }
 }
 
 #[tokio::test]

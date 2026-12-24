@@ -57,6 +57,30 @@
 
 The stored format doesn't change: tables and logs of v0.7.x open as they are.
 
+### Upgrading and compatibility
+
+- **Breaking, only with `CipherAlgorithm::Aes256Gcm`:** upgrade readers before
+  writers. Everything written with AES-256-GCM, objects and streams, now has a
+  format that v0.7.1 and older refuse to open ("unknown cipher algorithm"), never
+  returning wrong data. There is no setting to keep writing the old one, so any
+  upgraded process that writes counts as a writer: upgrade the read-only ones
+  first, then stop the old writers, `gc::sweep` and other maintenance included,
+  and start the new ones. A bucket created by this version with AES-256-GCM can't
+  be opened at all by older ones, and rolling back leaves them unable to read what
+  was written meanwhile.
+- What AES-256-GCM wrote before stays readable, and nothing has to be encrypted
+  again. It gets the new protection (see Security) when it is next written.
+- The default XChaCha20-Poly1305 and unencrypted buckets keep their formats.
+
+### Security
+
+- AES-256-GCM: every stored byte is now authenticated. 12 of the 24 bytes stored as
+  nonce were neither used nor checked, so whoever controls the storage could change
+  them, in objects and in each chunk of a stream, without an error. The contents
+  couldn't be read or altered that way, but code that compares stored bytes to
+  recognise its own write (the `WriterLease` of an LSM table, withdrawing a
+  `ShardedIndex` claim, transaction rollback) could be misled.
+
 ### Backends
 
 - `s3`/`r2`: `put_stream` waits at most 380 s for the answer to a file it has
@@ -109,8 +133,8 @@ The stored format doesn't change: tables and logs of v0.7.x open as they are.
 - A `delete` that isn't confirmed is no longer lost when `key_rotation::reencrypt`
   is killed after rewriting the entry: `gc::sweep` recorded it as done and the entry
   stayed. The nonce of a rewritten object is now a keyed hash of its previous etag,
-  its key and its contents instead of random, so the sweep recognises it. The
-  stored format is the same. The doc of `reencrypt` says what this reveals to
+  its key and its contents instead of random, so the sweep recognises it. That
+  doesn't change the stored format. The doc of `reencrypt` says what this reveals to
   whoever holds the key.
 - `gc::sweep` and `Collection::retry_pending_purge` leave a delete pending, with a
   warning in the log, when the entry now there can't be opened with the keys they

@@ -38,7 +38,10 @@ fn every_algorithm_roundtrips() {
         let c = test_cipher_with(algorithm);
         assert_eq!(c.mode(), EncryptionMode::Enabled { algorithm });
         let sealed = c.seal("k", b"secret content", CompressionStrategy::None).unwrap();
-        assert_eq!(algorithm::unpack_header(sealed[NONCE_LEN]).0, algorithm.code());
+        assert_eq!(
+            algorithm::unpack_header(sealed[NONCE_LEN]).0,
+            Scheme::of(algorithm).code()
+        );
         assert_eq!(c.open("k", &sealed).unwrap(), b"secret content");
     }
 }
@@ -129,6 +132,6 @@ fn tampering_with_the_algorithm_header_is_detected() {
     let c = test_cipher_with(CipherAlgorithm::Aes256Gcm);
     let mut sealed = c.seal("k", b"secret content", CompressionStrategy::None).unwrap();
     // Claim the object was sealed by a different (real) algorithm.
-    sealed[NONCE_LEN] = algorithm::pack_header(CipherAlgorithm::XChaCha20Poly1305.code(), compression::NONE);
+    sealed[NONCE_LEN] = algorithm::pack_header(Scheme::XChaCha20Poly1305.code(), compression::NONE);
     assert!(c.open("k", &sealed).is_err());
 }
