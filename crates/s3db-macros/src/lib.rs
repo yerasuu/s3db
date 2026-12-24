@@ -55,6 +55,7 @@ enum Segment {
     #[default]
     Raw,
     Base64,
+    Hashed,
 }
 
 /// Implements the `s3db::Entity` trait for a struct with named fields (`get`,
@@ -81,10 +82,18 @@ enum Segment {
 /// - `#[entity(key)]` on one field, required: the entry's name.
 /// - `#[entity(index)]` on any field, for a unique secondary index, optionally
 ///   `index(segment = "base64", root = "...", kind = "...", pointer_field = "...")`.
+///   `segment` is `"raw"` (the default), `"base64"` or `"hashed"`.
 ///
 /// Key and index fields must be string-like (`as_str()`); an index field may be
 /// an `Option` of one. Indexed values are visible in object names, which are not
-/// encrypted.
+/// encrypted, unless the segment is `"hashed"`.
+///
+/// **A hashed index needs the bucket's `s3db::IndexHasher`**, which no constant
+/// can hold. For a field `email` with `segment = "hashed"` the trait has the
+/// function `email_index(hasher)` in place of `EMAIL_INDEX`, and each of its
+/// methods takes `hasher: &IndexHasher` after `cipher` (`email_claim_op` after
+/// `&self`): `user.claim_email(backend, cipher, hasher)`,
+/// `User::find_by_email(backend, cipher, hasher, raw)`.
 ///
 /// **Writing doesn't maintain indexes.** `put` neither claims nor releases, so
 /// `find_by_<field>` finds nothing until `claim_<field>` has run. `delete`
@@ -147,16 +156,19 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                                 let Lit::Str(s) = lit else {
                                     return Err(syn::Error::new_spanned(
                                         lit,
-                                        "segment must be a string literal, expected \"raw\" or \"base64\"",
+                                        "segment must be a string literal, expected \"raw\", \"base64\" or \"hashed\"",
                                     ));
                                 };
                                 segment = match s.value().as_str() {
                                     "base64" => Segment::Base64,
                                     "raw" => Segment::Raw,
+                                    "hashed" => Segment::Hashed,
                                     other => {
                                         return Err(syn::Error::new_spanned(
                                             s,
-                                            format!("unknown segment kind {other:?}, expected \"raw\" or \"base64\""),
+                                            format!(
+                                                "unknown segment kind {other:?}, expected \"raw\", \"base64\" or \"hashed\""
+                                            ),
                                         ));
                                     }
                                 };
@@ -291,6 +303,16 @@ fn expand_indexes(input: &DeriveInput, collection_prefix: &str, fields: &[IndexF
         let segment = match index.segment {
             Segment::Raw => quote! { ::s3db::Segment::Raw },
             Segment::Base64 => quote! { ::s3db::Segment::Base64 },
+            Segment::Hashed => quote! { ::s3db::Segment::Hashed(::core::clone::Clone::clone(hasher)) },
+        };
+        let is_hashed = matches!(index.segment, Segment::Hashed);
+        let index_fn = format_ident!("{}_index", plain_ident);
+        // A hashed index is built from the bucket's secret on each call: a
+        // constant has nowhere to keep one.
+        let hasher_param = if is_hashed {
+            quote! { , hasher: &::s3db::IndexHasher }
+        } else {
+            proc_macro2::TokenStream::new()
         };
         let find_by = format_ident!("find_by_{}", plain_ident);
         let claim = format_ident!("claim_{}", plain_ident);
@@ -314,7 +336,11 @@ fn expand_indexes(input: &DeriveInput, collection_prefix: &str, fields: &[IndexF
         };
         let own_pointer = pointer_to(quote! { self });
         let entity_pointer = pointer_to(quote! { entity });
-        let this_index = quote! { <Self as #trait_name>::#const_name };
+        let this_index = if is_hashed {
+            quote! { <Self as #trait_name>::#index_fn(hasher) }
+        } else {
+            quote! { <Self as #trait_name>::#const_name }
+        };
 
         pointers.push(quote! {
             #[derive(
@@ -353,44 +379,72 @@ fn expand_indexes(input: &DeriveInput, collection_prefix: &str, fields: &[IndexF
             "Builds, but doesn't send, a create-only claim of this entity's `{field_name}` for a \
              [`::s3db::txn::run`] batch. `None` if it has none."
         );
+        let (index_declaration, index_definition) = if is_hashed {
+            let index_doc = format!("The index of `{field_name}`, whose values `hasher` names by their hash.");
+            (
+                quote! {
+                    #[doc = #index_doc]
+                    fn #index_fn(hasher: &::s3db::IndexHasher) -> ::s3db::SecondaryIndex;
+                },
+                quote! {
+                    fn #index_fn(hasher: &::s3db::IndexHasher) -> ::s3db::SecondaryIndex {
+                        ::s3db::SecondaryIndex::new(#root, #kind, #segment)
+                    }
+                },
+            )
+        } else {
+            (
+                quote! {
+                    #[doc = #index_doc]
+                    const #const_name: ::s3db::SecondaryIndex;
+                },
+                quote! {
+                    const #const_name: ::s3db::SecondaryIndex = ::s3db::SecondaryIndex::new(#root, #kind, #segment);
+                },
+            )
+        };
         declarations.push(quote! {
-            #[doc = #index_doc]
-            const #const_name: ::s3db::SecondaryIndex;
+            #index_declaration
 
             #[doc = #claim_doc]
-            fn #claim(&self, #access) -> impl #future<Output = #result<bool>> + ::core::marker::Send;
+            fn #claim(&self, #access #hasher_param) -> impl #future<Output = #result<bool>> + ::core::marker::Send;
 
             #[doc = #find_doc]
-            fn #find_by(#access, raw: &str) -> impl #future<Output = #result<#option<Self>>> + ::core::marker::Send;
+            fn #find_by(
+                #access #hasher_param,
+                raw: &str,
+            ) -> impl #future<Output = #result<#option<Self>>> + ::core::marker::Send;
 
             #[doc = #reindex_doc]
-            fn #reindex(#access) -> impl #future<Output = #result<::s3db::ReindexReport>> + ::core::marker::Send;
+            fn #reindex(
+                #access #hasher_param
+            ) -> impl #future<Output = #result<::s3db::ReindexReport>> + ::core::marker::Send;
 
             #[doc = #release_doc]
-            fn #release(&self, #access) -> impl #future<Output = #result<bool>> + ::core::marker::Send;
+            fn #release(&self, #access #hasher_param) -> impl #future<Output = #result<bool>> + ::core::marker::Send;
 
             #[doc = #claim_op_doc]
-            fn #claim_op(&self) -> #result<#option<::s3db::txn::TxnOp>>;
+            fn #claim_op(&self #hasher_param) -> #result<#option<::s3db::txn::TxnOp>>;
         });
 
         definitions.push(quote! {
-            const #const_name: ::s3db::SecondaryIndex = ::s3db::SecondaryIndex::new(#root, #kind, #segment);
+            #index_definition
 
-            async fn #claim(&self, #access) -> #result<bool> {
+            async fn #claim(&self, #access #hasher_param) -> #result<bool> {
                 match #own_value {
                     #some(raw) => #this_index.claim_once(backend, cipher, raw, &#own_pointer).await,
                     #none => #ok(true),
                 }
             }
 
-            async fn #find_by(#access, raw: &str) -> #result<#option<Self>> {
+            async fn #find_by(#access #hasher_param, raw: &str) -> #result<#option<Self>> {
                 let (pointer, _etag) = #this_index.resolve::<#pointer_name>(backend, cipher, raw).await?;
                 let #some(pointer) = pointer else { return #ok(#none) };
                 let (entity, _etag) = <Self as ::s3db::Entity>::get(backend, cipher, &pointer.#pointer_field).await?;
                 #ok(entity.filter(|entity| #entity_value == #some(raw)))
             }
 
-            async fn #reindex(#access) -> #result<::s3db::ReindexReport> {
+            async fn #reindex(#access #hasher_param) -> #result<::s3db::ReindexReport> {
                 let collection = &<Self as ::s3db::Entity>::COLLECTION;
                 #this_index.reindex(backend, cipher, collection, |_name: &str, entity: &Self| {
                     let raw: #option<&str> = #entity_value;
@@ -398,14 +452,14 @@ fn expand_indexes(input: &DeriveInput, collection_prefix: &str, fields: &[IndexF
                 }).await
             }
 
-            async fn #release(&self, #access) -> #result<bool> {
+            async fn #release(&self, #access #hasher_param) -> #result<bool> {
                 match #own_value {
                     #some(raw) => #this_index.release_if_held_by(backend, cipher, raw, &#own_pointer).await,
                     #none => #ok(true),
                 }
             }
 
-            fn #claim_op(&self) -> #result<#option<::s3db::txn::TxnOp>> {
+            fn #claim_op(&self #hasher_param) -> #result<#option<::s3db::txn::TxnOp>> {
                 match #own_value {
                     #some(raw) => #ok(#some(::s3db::txn::TxnOp::create(#this_index.key(raw)?, &#own_pointer)?)),
                     #none => #ok(#none),
