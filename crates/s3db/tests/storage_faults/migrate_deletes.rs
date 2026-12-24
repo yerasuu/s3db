@@ -97,19 +97,29 @@ impl Bucket {
     }
 
     async fn migrate(&self) -> Result<MigrationReport> {
-        let backend: Arc<dyn Backend> = self.backend.clone();
-        migrate_entries::<Old, New, _>(&backend, &self.cipher, &self.collection, 1, "rename", |old| {
-            Ok(Rewrite::Write(New { display: old.full_name }))
-        })
+        migrate_entries::<Old, New, _>(
+            self.backend.as_ref(),
+            &self.cipher,
+            &self.collection,
+            1,
+            "rename",
+            |old| Ok(Rewrite::Write(New { display: old.full_name })),
+        )
         .await
     }
 
     async fn migrate_again(&self) -> Result<MigrationReport> {
-        let backend: Arc<dyn Backend> = self.backend.clone();
-        migrate_entries::<New, New, _>(&backend, &self.cipher, &self.collection, 2, "greet", |new| {
-            let display = format!("hi {}", new.display);
-            Ok(Rewrite::Write(New { display }))
-        })
+        migrate_entries::<New, New, _>(
+            self.backend.as_ref(),
+            &self.cipher,
+            &self.collection,
+            2,
+            "greet",
+            |new| {
+                let display = format!("hi {}", new.display);
+                Ok(Rewrite::Write(New { display }))
+            },
+        )
         .await
     }
 
@@ -197,9 +207,8 @@ async fn what_it_deleted_is_migrated_with_the_rest_of_the_history() {
         let bucket = Bucket::new(dir.path(), cipher, &PLAIN).await;
         bucket.delete_unconfirmed("a").await;
         bucket.migrate().await.unwrap();
-        let backend: Arc<dyn Backend> = bucket.backend.clone();
         let rename = |old: Old| Ok(Rewrite::Write(New { display: old.full_name }));
-        let report = migrate_history(&backend, &bucket.cipher, &PLAIN, 1, "rename", rename).await;
+        let report = migrate_history(bucket.backend.as_ref(), &bucket.cipher, &PLAIN, 1, "rename", rename).await;
         assert!(report.unwrap().is_clean());
         bucket.assert_a_is_deleted_by_the_sweep("B").await;
 

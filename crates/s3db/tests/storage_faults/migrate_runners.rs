@@ -28,7 +28,7 @@ struct New {
 }
 
 async fn rename(backend: Arc<dyn Backend>, cipher: Arc<Cipher>) -> Result<MigrationReport> {
-    migrate_entries::<Old, New, _>(&backend, &cipher, &PEOPLE, 1, "rename", |old| {
+    migrate_entries::<Old, New, _>(backend.as_ref(), &cipher, &PEOPLE, 1, "rename", |old| {
         Ok(Rewrite::Write(New { display: old.full_name }))
     })
     .await

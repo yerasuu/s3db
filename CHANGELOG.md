@@ -228,6 +228,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   `u64`. To upgrade, `let (objects, bytes) = count_prefix(..).await?` becomes
   `let PrefixUsage { objects, bytes } = count_prefix(..).await?`, and `.0` and `.1`
   become `.objects` and `.bytes`.
+- `migrate_entries` and `migrate_history` take `&dyn Backend` and `&Cipher`, like
+  `baseline`, instead of `&Arc`s, and `migrate_entries` no longer asks for an `Old`
+  that is `Send + 'static`. To upgrade, pass `backend.as_ref()` for an
+  `Arc<dyn Backend>`; `&cipher` stays as it was.
 
 ### Upgrading and compatibility
 

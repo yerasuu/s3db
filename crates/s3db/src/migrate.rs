@@ -67,7 +67,6 @@ use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
 
 /// Entry names listed at a time, so a large collection's names are never all
 /// in memory at once.
@@ -423,15 +422,15 @@ pub async fn abandon_migration(
 /// left may be rewritten already; and one that died within its first 200 left
 /// no record at all, which can't be told from a migration that never ran.
 pub async fn migrate_entries<Old, New, F>(
-    backend: &Arc<dyn Backend>,
-    cipher: &Arc<Cipher>,
+    backend: &dyn Backend,
+    cipher: &Cipher,
     collection: &Collection,
     version: u32,
     name: &str,
     transform: F,
 ) -> Result<MigrationReport>
 where
-    Old: DeserializeOwned + Default + Send + 'static,
+    Old: DeserializeOwned + Default,
     New: Serialize,
     F: Fn(Old) -> Result<Rewrite<New>>,
 {
@@ -439,11 +438,11 @@ where
         bail!("migrate_entries: version 0 is the never-migrated baseline, migrations start at 1");
     }
     let key = state_key(collection);
-    let stored = Stored::read(backend.as_ref(), cipher, &key).await?;
+    let stored = Stored::read(backend, cipher, &key).await?;
     if stored.state.version >= version {
         return Ok(MigrationReport::default());
     }
-    stored.ensure_resumable(backend.as_ref(), collection).await?;
+    stored.ensure_resumable(backend, collection).await?;
     let Stored {
         mut state,
         etag: state_etag,
@@ -464,7 +463,7 @@ where
     }
     let progress = resumed.unwrap_or_else(|| InProgress::start(version, name));
     let mut record = Record {
-        backend: backend.as_ref(),
+        backend,
         cipher,
         key,
         state,
@@ -519,8 +518,8 @@ where
 /// are archives from after that migration too, its `transform` has to answer
 /// [`Rewrite::Keep`] for those.
 pub async fn migrate_history<Old, New, F>(
-    backend: &Arc<dyn Backend>,
-    cipher: &Arc<Cipher>,
+    backend: &dyn Backend,
+    cipher: &Cipher,
     collection: &Collection,
     version: u32,
     name: &str,
@@ -535,12 +534,12 @@ where
         bail!("migrate_history: version 0 is the never-migrated baseline, migrations start at 1");
     }
     let key = state_key(collection);
-    let stored = Stored::read(backend.as_ref(), cipher, &key).await?;
+    let stored = Stored::read(backend, cipher, &key).await?;
     let applied = &stored.state.history_applied;
     if applied.iter().any(|done| done.version == version) {
         return Ok(MigrationReport::default());
     }
-    stored.ensure_resumable(backend.as_ref(), collection).await?;
+    stored.ensure_resumable(backend, collection).await?;
     let Stored {
         mut state,
         etag: state_etag,
@@ -572,10 +571,10 @@ where
             other.name
         );
     }
-    ensure_no_older_archives(backend.as_ref(), cipher, collection, &state, version).await?;
+    ensure_no_older_archives(backend, cipher, collection, &state, version).await?;
     let progress = resumed.unwrap_or_else(|| InProgress::start(version, name));
     let mut record = Record {
-        backend: backend.as_ref(),
+        backend,
         cipher,
         key,
         state,

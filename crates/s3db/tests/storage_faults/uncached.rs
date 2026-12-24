@@ -509,7 +509,7 @@ async fn a_migration_rewrites_an_entry_another_process_created() {
     created_unseen(&s).await;
     let ours: Arc<dyn Backend> = s.ours.clone();
 
-    let report = migrate_entries(&ours, &s.cipher, &SESSIONS, 1, "add ten", |old: u32| {
+    let report = migrate_entries(ours.as_ref(), &s.cipher, &SESSIONS, 1, "add ten", |old: u32| {
         Ok(Rewrite::Write(old + 10))
     })
     .await;

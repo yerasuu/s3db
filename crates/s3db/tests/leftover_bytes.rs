@@ -138,8 +138,10 @@ async fn an_entry_with_leftovers_is_neither_read_nor_migrated() {
 
     assert!(get_json::<Tags>(backend.as_ref(), &key, &cipher).await.is_err());
     assert!(DOCS.list_all::<Tags>(&backend, &cipher).await.is_err());
-    let migrated =
-        migrate_entries::<Tags, Tags, _>(&backend, &cipher, &DOCS, 1, "same", |old| Ok(Rewrite::Write(old))).await;
+    let migrated = migrate_entries::<Tags, Tags, _>(backend.as_ref(), &cipher, &DOCS, 1, "same", |old| {
+        Ok(Rewrite::Write(old))
+    })
+    .await;
     assert!(migrated.is_err());
     assert_eq!(backend.get(&key).await.unwrap().0, damaged);
 }

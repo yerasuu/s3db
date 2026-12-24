@@ -201,7 +201,7 @@ async fn people(root: &Path) -> (Arc<Faulty>, Arc<dyn Backend>, Arc<Cipher>) {
 }
 
 async fn rename(backend: &Arc<dyn Backend>, cipher: &Arc<Cipher>) -> Result<MigrationReport> {
-    migrate_entries::<Old, New, _>(backend, cipher, &PEOPLE, 1, "rename", |old| {
+    migrate_entries::<Old, New, _>(backend.as_ref(), cipher, &PEOPLE, 1, "rename", |old| {
         Ok(Rewrite::Write(New { display: old.full_name }))
     })
     .await
@@ -378,7 +378,7 @@ async fn a_resume_recognizes_what_the_run_before_it_sent() {
     );
     assert_eq!(rename(&backend, &cipher).await.unwrap().conflicted, ["b"]);
 
-    let report = migrate_entries::<Old, New, _>(&backend, &cipher, &PEOPLE, 1, "rename", |old| {
+    let report = migrate_entries::<Old, New, _>(backend.as_ref(), &cipher, &PEOPLE, 1, "rename", |old| {
         Ok(Rewrite::Write(New {
             display: format!("{}!", old.full_name),
         }))
@@ -599,7 +599,7 @@ async fn people_with_history(root: &Path) -> (Arc<Faulty>, Arc<dyn Backend>, Arc
 }
 
 async fn rename_history(backend: &Arc<dyn Backend>, cipher: &Arc<Cipher>, version: u32) -> Result<MigrationReport> {
-    migrate_history::<Old, New, _>(backend, cipher, &PEOPLE, version, "rename", |old| {
+    migrate_history::<Old, New, _>(backend.as_ref(), cipher, &PEOPLE, version, "rename", |old| {
         Ok(Rewrite::Write(New { display: old.full_name }))
     })
     .await
@@ -790,7 +790,7 @@ fn label(new: New) -> Result<Rewrite<Newer>> {
 }
 
 async fn label_history(backend: &Arc<dyn Backend>, cipher: &Arc<Cipher>, version: u32) -> Result<MigrationReport> {
-    migrate_history::<New, Newer, _>(backend, cipher, &PEOPLE, version, "label", label).await
+    migrate_history::<New, Newer, _>(backend.as_ref(), cipher, &PEOPLE, version, "label", label).await
 }
 
 async fn restored_label(backend: &Arc<dyn Backend>, cipher: &Arc<Cipher>, name: &str) -> String {
@@ -804,7 +804,7 @@ async fn restored_label(backend: &Arc<dyn Backend>, cipher: &Arc<Cipher>, name: 
 async fn a_history_pass_over_archives_an_earlier_one_skipped_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (_faulty, backend, cipher) = people_with_history(dir.path()).await;
-    migrate_entries::<New, Newer, _>(&backend, &cipher, &PEOPLE, 2, "label", label)
+    migrate_entries::<New, Newer, _>(backend.as_ref(), &cipher, &PEOPLE, 2, "label", label)
         .await
         .unwrap();
     let before = raw_history(&backend).await;
@@ -826,7 +826,7 @@ async fn an_earlier_migration_without_a_history_pass_only_matters_to_older_archi
     rename(&backend, &cipher).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     PEOPLE.delete(backend.as_ref(), &cipher, "d").await.unwrap();
-    migrate_entries::<New, Newer, _>(&backend, &cipher, &PEOPLE, 2, "label", label)
+    migrate_entries::<New, Newer, _>(backend.as_ref(), &cipher, &PEOPLE, 2, "label", label)
         .await
         .unwrap();
 
@@ -843,9 +843,11 @@ async fn an_unfinished_history_pass_survives_the_next_migration() {
     faulty.on_put(&archives(&backend).await[2], 1, Fault::FailLanded);
     assert!(rename_history(&backend, &cipher, 1).await.is_err());
 
-    migrate_entries::<New, New, _>(&backend, &cipher, &PEOPLE, 2, "upper", |new| Ok(Rewrite::Write(new)))
-        .await
-        .unwrap();
+    migrate_entries::<New, New, _>(backend.as_ref(), &cipher, &PEOPLE, 2, "upper", |new| {
+        Ok(Rewrite::Write(new))
+    })
+    .await
+    .unwrap();
 
     let report = rename_history(&backend, &cipher, 1).await.unwrap();
     assert_eq!((report.scanned, report.rewritten), (1, 1), "only the last was left");

@@ -52,7 +52,7 @@ async fn a_migration_rewrites_every_entry_and_records_itself() {
     seed(&backend, &cipher, 3).await;
 
     let report = s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(
-        &backend,
+        backend.as_ref(),
         &cipher,
         &WORKS,
         1,
@@ -96,14 +96,15 @@ async fn a_second_run_of_the_same_version_does_nothing() {
     seed(&backend, &cipher, 2).await;
 
     for _ in 0..2 {
-        let report = s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(&backend, &cipher, &WORKS, 1, "v1", |old| {
-            Ok(Rewrite::Write(WorkV2 {
-                title: old.name,
-                lang: "en".to_string(),
-            }))
-        })
-        .await
-        .unwrap();
+        let report =
+            s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(backend.as_ref(), &cipher, &WORKS, 1, "v1", |old| {
+                Ok(Rewrite::Write(WorkV2 {
+                    title: old.name,
+                    lang: "en".to_string(),
+                }))
+            })
+            .await
+            .unwrap();
         // The second call must not feed already-migrated entries back through
         // the transform, which is exactly what an unversioned rewrite would do.
         if !report.ran {
@@ -121,8 +122,13 @@ async fn keep_leaves_an_entry_untouched() {
     seed(&backend, &cipher, 4).await;
     let (_before, etag_before) = WORKS.get::<WorkV1>(backend.as_ref(), &cipher, "w0000").await.unwrap();
 
-    let report =
-        s3db::migrate::migrate_entries::<WorkV1, WorkV1, _>(&backend, &cipher, &WORKS, 1, "touch only work 3", |old| {
+    let report = s3db::migrate::migrate_entries::<WorkV1, WorkV1, _>(
+        backend.as_ref(),
+        &cipher,
+        &WORKS,
+        1,
+        "touch only work 3",
+        |old| {
             if old.name.ends_with('3') {
                 Ok(Rewrite::Write(WorkV1 {
                     name: "touched".to_string(),
@@ -130,9 +136,10 @@ async fn keep_leaves_an_entry_untouched() {
             } else {
                 Ok(Rewrite::Keep)
             }
-        })
-        .await
-        .unwrap();
+        },
+    )
+    .await
+    .unwrap();
 
     assert_eq!((report.rewritten, report.unchanged), (1, 3));
     let (_after, etag_after) = WORKS.get::<WorkV1>(backend.as_ref(), &cipher, "w0000").await.unwrap();
@@ -192,20 +199,21 @@ async fn an_interrupted_pass_resumes_from_its_cursor() {
     .await
     .unwrap();
 
-    let report = s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(&backend, &cipher, &WORKS, 1, "v1", |old| {
-        // Anything already converted would arrive here with an empty `name`
-        // (WorkV2 has no such field), which this refuses -- so the test fails
-        // loudly if the resume re-scans what already landed.
-        if old.name.is_empty() {
-            anyhow::bail!("transform saw an already-migrated entry");
-        }
-        Ok(Rewrite::Write(WorkV2 {
-            title: old.name,
-            lang: "en".to_string(),
-        }))
-    })
-    .await
-    .unwrap();
+    let report =
+        s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(backend.as_ref(), &cipher, &WORKS, 1, "v1", |old| {
+            // Anything already converted would arrive here with an empty `name`
+            // (WorkV2 has no such field), which this refuses -- so the test fails
+            // loudly if the resume re-scans what already landed.
+            if old.name.is_empty() {
+                anyhow::bail!("transform saw an already-migrated entry");
+            }
+            Ok(Rewrite::Write(WorkV2 {
+                title: old.name,
+                lang: "en".to_string(),
+            }))
+        })
+        .await
+        .unwrap();
 
     assert_eq!(report.scanned, 2, "only the entries after the cursor");
     assert_eq!(report.rewritten, 2);
@@ -246,7 +254,7 @@ async fn a_cursor_from_a_different_version_is_refused_not_discarded() {
     .await
     .unwrap();
 
-    let err = s3db::migrate::migrate_entries::<WorkV1, WorkV1, _>(&backend, &cipher, &WORKS, 1, "v1", |old| {
+    let err = s3db::migrate::migrate_entries::<WorkV1, WorkV1, _>(backend.as_ref(), &cipher, &WORKS, 1, "v1", |old| {
         Ok(Rewrite::Write(old))
     })
     .await
@@ -264,11 +272,12 @@ async fn baseline_adopts_an_existing_collection_without_rewriting() {
         .await
         .unwrap();
 
-    let skipped = s3db::migrate::migrate_entries::<WorkV1, WorkV1, _>(&backend, &cipher, &WORKS, 3, "v3", |_old| {
-        anyhow::bail!("must not run")
-    })
-    .await
-    .unwrap();
+    let skipped =
+        s3db::migrate::migrate_entries::<WorkV1, WorkV1, _>(backend.as_ref(), &cipher, &WORKS, 3, "v3", |_old| {
+            anyhow::bail!("must not run")
+        })
+        .await
+        .unwrap();
     assert!(!skipped.ran, "a baselined version must not re-run");
 
     let err = s3db::migrate::baseline(backend.as_ref(), &cipher, &WORKS, 1, "backwards")
@@ -281,11 +290,12 @@ async fn baseline_adopts_an_existing_collection_without_rewriting() {
 async fn version_zero_is_rejected_as_a_migration() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
-    let err = s3db::migrate::migrate_entries::<WorkV1, WorkV1, _>(&backend, &cipher, &WORKS, 0, "nope", |old| {
-        Ok(Rewrite::Write(old))
-    })
-    .await
-    .unwrap_err();
+    let err =
+        s3db::migrate::migrate_entries::<WorkV1, WorkV1, _>(backend.as_ref(), &cipher, &WORKS, 0, "nope", |old| {
+            Ok(Rewrite::Write(old))
+        })
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("version 0"), "{err}");
 }
 
@@ -294,7 +304,7 @@ async fn require_max_known_version_allows_a_binary_that_is_current_or_ahead() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     seed(&backend, &cipher, 2).await;
-    s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(&backend, &cipher, &WORKS, 1, "v1", |old| {
+    s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(backend.as_ref(), &cipher, &WORKS, 1, "v1", |old| {
         Ok(Rewrite::Write(WorkV2 {
             title: old.name,
             lang: "en".to_string(),
@@ -323,7 +333,7 @@ async fn require_max_known_version_refuses_a_binary_older_than_the_recorded_migr
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     seed(&backend, &cipher, 2).await;
-    s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(&backend, &cipher, &WORKS, 1, "v1", |old| {
+    s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(backend.as_ref(), &cipher, &WORKS, 1, "v1", |old| {
         Ok(Rewrite::Write(WorkV2 {
             title: old.name,
             lang: "en".to_string(),
@@ -348,14 +358,15 @@ async fn a_pass_spanning_several_pages_migrates_all_of_them() {
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     seed(&backend, &cipher, 450).await;
 
-    let report = s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(&backend, &cipher, &WORKS, 1, "v1", |old| {
-        Ok(Rewrite::Write(WorkV2 {
-            title: old.name,
-            lang: "en".to_string(),
-        }))
-    })
-    .await
-    .unwrap();
+    let report =
+        s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(backend.as_ref(), &cipher, &WORKS, 1, "v1", |old| {
+            Ok(Rewrite::Write(WorkV2 {
+                title: old.name,
+                lang: "en".to_string(),
+            }))
+        })
+        .await
+        .unwrap();
 
     assert_eq!((report.scanned, report.rewritten), (450, 450));
     let (last, _etag) = WORKS.get::<WorkV2>(backend.as_ref(), &cipher, "w0449").await.unwrap();
@@ -373,11 +384,12 @@ async fn the_schema_object_is_not_itself_migrated() {
         .await
         .unwrap();
 
-    let report = s3db::migrate::migrate_entries::<WorkV1, WorkV1, _>(&backend, &cipher, &WORKS, 2, "v2", |old| {
-        Ok(Rewrite::Write(old))
-    })
-    .await
-    .unwrap();
+    let report =
+        s3db::migrate::migrate_entries::<WorkV1, WorkV1, _>(backend.as_ref(), &cipher, &WORKS, 2, "v2", |old| {
+            Ok(Rewrite::Write(old))
+        })
+        .await
+        .unwrap();
 
     assert_eq!(report.scanned, 2, "only the two real entries: {report:?}");
     assert_eq!(WORKS.list_names(backend.as_ref()).await.unwrap().len(), 2);
@@ -405,9 +417,9 @@ async fn entries_nested_too_deeply_to_read_are_flattened_by_a_migration() {
     assert_eq!(backend.get("works/deleted.json").await.unwrap().1, None);
 
     let flatten = |_: Value| Ok(Rewrite::Write("flat"));
-    let entries = migrate_entries(&backend, &cipher, &WORKS, 1, "flatten", flatten).await;
+    let entries = migrate_entries(backend.as_ref(), &cipher, &WORKS, 1, "flatten", flatten).await;
     assert_eq!(entries.unwrap().rewritten, 1);
-    let archives = migrate_history(&backend, &cipher, &WORKS, 1, "flatten", flatten).await;
+    let archives = migrate_history(backend.as_ref(), &cipher, &WORKS, 1, "flatten", flatten).await;
     assert_eq!(archives.unwrap().rewritten, 1);
     WORKS
         .restore::<Value>(backend.as_ref(), &cipher, "deleted")
