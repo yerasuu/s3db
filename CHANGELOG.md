@@ -302,7 +302,7 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - The crate's own records now store a format number, `format: 1`: transaction
   records and their locks, tombstones, migration state, writer and snapshot leases,
   deadlines, creation and archive times, backup and blob manifests, restore
-  progress, shard epochs and LSM manifests. Your values are stored as before.
+  progress, rewrites of a migration, shard epochs and LSM manifests. Your values are stored as before.
   Records written by v0.7.x and older have no number and are read as they were;
   v0.7.x reads the new ones too, ignoring the field. A record with a higher number, from a later version that
   changed its meaning, is an error ("written by a newer version of s3db") in every
@@ -449,10 +449,19 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   during it, is no longer lost when its entry is rewritten: `gc::sweep` recorded it
   as done and the entry stayed. The sweep now finishes it, also if the migration
   was killed or given up with `abandon_migration`. With encryption off, the sweep
-  finds out from the migration's record, one more read, and also deletes a value
-  equal to the migrated one written before the migration is resumed. Each rewritten
+  finds out from what the migration recorded, and may also delete a value equal to
+  the migrated one written while the delete is pending. Each rewritten
   entry costs one more read, and its nonce is computed as in `reencrypt`.
   `Collection::restore` also works on such an entry after the migration was killed.
+- `migrate_entries`, with encryption off: a `delete` whose process died, or whose
+  requests failed, right after recording it is no longer lost when the migration had
+  already gone past its entry. For that, each rewrite is now recorded: in the cursor
+  (`InProgress::recent` and `PendingRewrite::old_digest`, both new), which grows by
+  up to 50 of them, and then in one more object per 50 entries, under
+  `<prefix>/.rewrites/`. `gc::sweep` deletes those objects a day later, once no
+  delete is pending, for one more list request per sweep. If you migrate a
+  collection you never sweep, they stay: some 250 bytes per entry rewritten. Nothing
+  changes with encryption on.
 
 - `gc::sweep` counts in `GcReport::tombstones_forgotten` only the tombstones it
   removed. It also counted those whose delete was refused, as on a store without

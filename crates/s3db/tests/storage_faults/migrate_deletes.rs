@@ -6,7 +6,10 @@ use anyhow::Result;
 use s3db::gc::sweep;
 use s3db::key_rotation::{get_or_create_keyring, reencrypt, rotate};
 use s3db::migrate::{abandon_migration, migrate_entries, migrate_history};
-use s3db::{Backend, Cas, Cipher, CipherAlgorithm, Collection, GcConfig, MigrationReport, PurgeState, Rewrite};
+use s3db::{
+    Backend, Cas, Cipher, CipherAlgorithm, Collection, GcConfig, MigrationReport, PurgeState, Rewrite, get_json,
+    put_json,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -136,6 +139,44 @@ impl Bucket {
             _ = waiting => {}
         }
         assert!(!self.backend.has_faults());
+    }
+
+    /// Another process deletes `a`, with `meanwhile` happening between its last
+    /// look at the entry and its tombstone. After that one nothing it asks for
+    /// gets through, so it never finds out.
+    async fn delete_unaware_of(&self, meanwhile: impl Future<Output = ()> + Send + 'static) {
+        let deleting = self.other_process();
+        let faulty = deleting.backend.clone();
+        let entry = self.key("a");
+        let tombstone_key = format!("{}/.deleted/a.json", self.collection.prefix);
+        let stalled = async move {
+            meanwhile.await;
+            faulty.next(Op::Get, &entry, Fault::Fail);
+            faulty.next(Op::DeleteCas, &entry, Fault::Fail);
+        };
+        deleting
+            .backend
+            .next(Op::Put, &tombstone_key, Fault::After(Box::pin(stalled)));
+        let deleted = deleting.collection.delete(deleting.b(), &deleting.cipher, "a").await;
+        assert!(deleted.is_err());
+        assert!(!deleting.backend.has_faults());
+    }
+
+    /// What says which entries the migrations rewrote.
+    async fn rewrite_records(&self) -> Vec<String> {
+        let prefix = format!("{}/.rewrites/", self.collection.prefix);
+        let listed = self.backend.list_prefix(&prefix).await.unwrap();
+        listed.into_iter().map(|(key, _)| key).collect()
+    }
+
+    /// Makes them look as if they had been stored in 1970.
+    async fn age_rewrite_records(&self) {
+        for (at_ms, key) in self.rewrite_records().await.into_iter().enumerate() {
+            let (record, _) = self.backend.get(&key).await.unwrap();
+            let aged = format!("{}/.rewrites/{at_ms:020}.json", self.collection.prefix);
+            assert_eq!(self.backend.put_cas(&aged, record, None).await.unwrap(), Cas::Ok);
+            let _ = self.backend.delete(&key).await.unwrap();
+        }
     }
 
     async fn sweep(&self) {
@@ -404,4 +445,225 @@ async fn a_delete_from_before_a_killed_reencrypt_is_still_finished() {
 
     assert!(bucket.migrate().await.unwrap().is_clean());
     bucket.assert_a_is_deleted_by_the_sweep("B").await;
+}
+
+/// The delete fails right after its tombstone, too late for the migration to
+/// have seen that.
+#[tokio::test]
+async fn a_delete_recorded_after_the_migration_moved_on_is_still_finished() {
+    for cipher in ciphers() {
+        for collection in [PLAIN, HASHED, NESTED] {
+            let dir = tempfile::tempdir().unwrap();
+            let bucket = Bucket::new(dir.path(), cipher.clone(), &collection).await;
+            let other = bucket.other_process();
+            let migrate = async move { assert!(other.migrate().await.unwrap().is_clean()) };
+            bucket.delete_unaware_of(migrate).await;
+            bucket.assert_a_is_deleted_by_the_sweep("B").await;
+
+            let (b, cipher) = (bucket.b(), &bucket.cipher);
+            collection.restore::<Old>(b, cipher, "a").await.unwrap();
+            let (restored, _) = collection.get::<Old>(b, cipher, "a").await.unwrap();
+            assert_eq!(restored.unwrap().full_name, "A");
+        }
+    }
+}
+
+/// The process dies there instead.
+#[tokio::test]
+async fn a_delete_killed_after_the_migration_moved_on_is_still_finished() {
+    for cipher in ciphers() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = Bucket::new(dir.path(), cipher, &PLAIN).await;
+        let deleting = bucket.other_process();
+        let faulty = deleting.backend.clone();
+        let other = bucket.other_process();
+        let (reached, waiting) = tokio::sync::oneshot::channel();
+        let stalled = async move {
+            assert!(other.migrate().await.unwrap().is_clean());
+            let stop = async move {
+                reached.send(()).unwrap();
+                std::future::pending().await
+            };
+            faulty.next(Op::Get, "people/a.json", Fault::After(Box::pin(stop)));
+        };
+        deleting
+            .backend
+            .next(Op::Put, "people/.deleted/a.json", Fault::After(Box::pin(stalled)));
+        tokio::select! {
+            _ = deleting.collection.delete(deleting.b(), &deleting.cipher, "a") => panic!("it was meant to be killed"),
+            _ = waiting => {}
+        }
+        bucket.assert_a_is_deleted_by_the_sweep("B").await;
+    }
+}
+
+#[tokio::test]
+async fn a_delete_that_missed_several_migrations_is_still_finished() {
+    // Only with encryption off: a nonce tells what an entry was rewritten from,
+    // and not what that one had been before.
+    let cipher = Some(Cipher::disabled());
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path(), cipher.clone(), &PLAIN).await;
+    let other = bucket.other_process();
+    let migrate = async move {
+        assert!(other.migrate().await.unwrap().is_clean());
+        assert!(other.migrate_again().await.unwrap().is_clean());
+    };
+    bucket.delete_unaware_of(migrate).await;
+    bucket.assert_a_is_deleted_by_the_sweep("hi B").await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path(), cipher, &PLAIN).await;
+    let other = bucket.other_process();
+    let migrate = async move { assert!(other.migrate().await.unwrap().is_clean()) };
+    bucket.delete_unaware_of(migrate).await;
+    assert!(bucket.migrate_again().await.unwrap().is_clean());
+    bucket.assert_a_is_deleted_by_the_sweep("hi B").await;
+}
+
+/// The cursor is past the entry already, and nothing else is stored yet.
+#[tokio::test]
+async fn a_delete_that_missed_a_killed_migration_is_still_finished() {
+    #[derive(Debug, Clone, Copy)]
+    enum Then {
+        Sweep,
+        Resume,
+        Abandon,
+    }
+    for cipher in ciphers() {
+        for then in [Then::Sweep, Then::Resume, Then::Abandon] {
+            let dir = tempfile::tempdir().unwrap();
+            let bucket = Bucket::new(dir.path(), cipher.clone(), &PLAIN).await;
+            let other = bucket.other_process();
+            let migrate = async move { other.migrate_killed_at("people/b.json").await };
+            bucket.delete_unaware_of(migrate).await;
+            match then {
+                Then::Sweep => {}
+                Then::Resume => assert!(bucket.migrate().await.unwrap().is_clean()),
+                Then::Abandon => {
+                    let _ = abandon_migration(bucket.b(), &bucket.cipher, &PLAIN, 1).await.unwrap();
+                }
+            }
+            bucket.sweep().await;
+            assert_eq!(bucket.display("a").await, None, "{then:?}");
+            assert!(bucket.display("b").await.is_some(), "{then:?}");
+        }
+    }
+}
+
+/// v0.7.x stored less about each rewrite.
+#[tokio::test]
+async fn a_migration_killed_in_an_older_version_is_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = killed_with_a_delete_owed(dir.path(), Some(Cipher::disabled())).await;
+    let key = "people/.schema.json";
+    let read = get_json::<serde_json::Value>(bucket.b(), key, &bucket.cipher).await;
+    let (mut state, etag) = read.unwrap();
+    state.as_object_mut().unwrap().remove("format").unwrap();
+    let pending = state["in_progress"]["pending"].as_object_mut().unwrap();
+    pending.remove("old_digest").unwrap();
+    assert!(state["in_progress"].get("recent").is_none());
+    let stored = put_json(bucket.b(), key, &state, etag.as_deref(), &bucket.cipher).await;
+    assert_eq!(stored.unwrap(), Cas::Ok);
+
+    assert!(bucket.migrate().await.unwrap().is_clean());
+    bucket.assert_a_is_deleted_by_the_sweep("B").await;
+}
+
+/// The rewrite the run died on isn't behind its cursor yet.
+#[tokio::test]
+async fn a_delete_recorded_after_the_migration_was_abandoned_is_still_finished() {
+    for cipher in ciphers() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = Bucket::new(dir.path(), cipher, &PLAIN).await;
+        let other = bucket.other_process();
+        let abandon = async move {
+            other.backend.next(Op::Get, "people/.deleted/a.json", Fault::Fail);
+            assert!(other.migrate().await.is_err());
+            let _ = abandon_migration(other.b(), &other.cipher, &PLAIN, 1).await.unwrap();
+        };
+        bucket.delete_unaware_of(abandon).await;
+        bucket.sweep().await;
+        assert_eq!(bucket.display("a").await, None);
+    }
+}
+
+#[tokio::test]
+async fn a_value_written_after_a_delete_that_missed_the_migration_stays() {
+    for cipher in ciphers() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = Bucket::new(dir.path(), cipher, &PLAIN).await;
+        let other = bucket.other_process();
+        let migrate = async move { assert!(other.migrate().await.unwrap().is_clean()) };
+        bucket.delete_unaware_of(migrate).await;
+        let display = "Another".to_string();
+        bucket.write("a", &New { display }).await;
+        bucket.sweep().await;
+        assert_eq!(bucket.display("a").await.as_deref(), Some("Another"));
+        let tombstones = PLAIN.list_tombstones(bucket.b(), &bucket.cipher).await.unwrap();
+        assert_eq!(tombstones[0].1.purge_state, PurgeState::Purged);
+    }
+}
+
+#[tokio::test]
+async fn a_sweep_that_cannot_read_what_was_rewritten_leaves_the_delete_owed() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path(), Some(Cipher::disabled()), &PLAIN).await;
+    let other = bucket.other_process();
+    let migrate = async move { assert!(other.migrate().await.unwrap().is_clean()) };
+    bucket.delete_unaware_of(migrate).await;
+    let [record] = bucket.rewrite_records().await.try_into().unwrap();
+    bucket.backend.next(Op::Get, &record, Fault::Fail);
+    bucket.sweep().await;
+    assert!(!bucket.backend.has_faults());
+    bucket.assert_a_is_deleted_by_the_sweep("B").await;
+}
+
+#[tokio::test]
+async fn records_of_rewrites_are_kept_while_a_delete_may_need_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path(), Some(Cipher::disabled()), &PLAIN).await;
+    let other = bucket.other_process();
+    let migrate = async move { assert!(other.migrate().await.unwrap().is_clean()) };
+    bucket.delete_unaware_of(migrate).await;
+    bucket.age_rewrite_records().await;
+
+    // It can't finish the delete yet.
+    bucket.backend.next(Op::DeleteCas, "people/a.json", Fault::Fail);
+    bucket.sweep().await;
+    assert!(!bucket.backend.has_faults());
+    assert_eq!(bucket.rewrite_records().await.len(), 1);
+
+    bucket.sweep().await;
+    assert_eq!(bucket.display("a").await, None);
+    assert_eq!(bucket.rewrite_records().await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn records_of_rewrites_go_once_no_delete_can_need_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path(), Some(Cipher::disabled()), &PLAIN).await;
+    for index in 0..118 {
+        let full_name = index.to_string();
+        bucket.write(&format!("c{index:03}"), &Old { full_name }).await;
+    }
+    assert!(bucket.migrate().await.unwrap().is_clean());
+    let records = bucket.rewrite_records().await;
+    assert_eq!(records.len(), 3, "50 rewrites each");
+    // A delete may still be on its way to storing its tombstone.
+    bucket.sweep().await;
+    assert_eq!(bucket.rewrite_records().await, records);
+
+    bucket.age_rewrite_records().await;
+    bucket.sweep().await;
+    assert_eq!(bucket.rewrite_records().await, Vec::<String>::new());
+}
+
+/// There the nonce of the entry tells.
+#[tokio::test]
+async fn with_encryption_nothing_more_is_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path(), aes(), &PLAIN).await;
+    assert!(bucket.migrate().await.unwrap().is_clean());
+    assert_eq!(bucket.rewrite_records().await, Vec::<String>::new());
 }

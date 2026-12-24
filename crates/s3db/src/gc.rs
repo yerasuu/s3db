@@ -3,7 +3,8 @@
 //! tombstone records, and (opt-in) prunes `.history/` entries past a max
 //! age -- checking [`crate::snapshot::list_leases`] first, so an in-flight
 //! [`crate::snapshot::ReadSnapshot`] never has a version pulled out from
-//! under it. Expired leases are deleted. History is pruned for deleted entries too, except the version a
+//! under it. Expired leases are deleted, and so is what [`crate::migrate`]
+//! recorded of its rewrites once no pending delete can need it. History is pruned for deleted entries too, except the version a
 //! tombstone still names for [`Collection::restore`]. An archive of the value an entry holds right now
 //! stays as well, since a `delete` starting at any moment would rely on it.
 //!
@@ -18,7 +19,7 @@ use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{Collection, Forgotten, HistoryTimestamp, PurgeState};
-use crate::snapshot;
+use crate::{migrate, snapshot};
 use anyhow::Result;
 use std::time::Duration;
 
@@ -129,6 +130,7 @@ pub async fn sweep(
     }
 
     snapshot::prune_expired_leases(backend, cipher).await;
+    migrate::rewrites::prune(backend, cipher, collection).await;
 
     if let Some(max_age) = config.history_max_age {
         let leases = snapshot::list_leases(backend, cipher).await?;

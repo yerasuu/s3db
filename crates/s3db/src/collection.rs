@@ -7,7 +7,7 @@ use crate::backend::{Backend, Cas};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::migrate::is_unfinished_rewrite;
+use crate::migrate::rewrites::is_migrated_from;
 use crate::naming::{ensure_creatable, validate_path};
 use crate::payload::{
     decode, delete_best_effort, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, put_json,
@@ -249,10 +249,9 @@ async fn purge_generation(
     let is_rewrite = cipher
         .is_reseal_of_version(key, &sealed, etag)
         .with_context(|| format!("{key} can't be opened to tell whether it is the entry that was deleted"))?;
-    // The migration's record is read after the entry, and stored before it is
-    // rewritten: a rewrite seen above is either there, or already moved to the
-    // tombstone, whose etag then stops the caller from settling it.
-    if !is_rewrite && !is_unfinished_rewrite(backend, cipher, collection, name, &sealed, etag).await? {
+    // The migration's records are read after the entry, and stored before it is
+    // rewritten: a rewrite seen above is there.
+    if !is_rewrite && !is_migrated_from(backend, cipher, collection, name, &sealed, etag).await? {
         return Ok(true);
     }
     // On a conflict it is somebody else's by now, or gone: the next retry looks.
@@ -1304,14 +1303,14 @@ impl Collection {
             // purge of it may still be under way, and only a new etag stops it.
             // So is the same value under another etag. An earlier call may have
             // left it, but so may `reencrypt`, which makes the tombstone name it.
-            // And so is what a migration made of it before it was killed, which
-            // the next sweep would delete.
+            // And so is what a migration made of it, which the next sweep would
+            // delete.
             if live_etag.as_deref().is_some_and(|live| live != deleted_etag)
                 && !cipher.open(&key, &sealed).is_ok_and(|live| live == deleted)
                 && !cipher
                     .is_reseal_of_version(&key, &sealed, deleted_etag)
                     .unwrap_or(false)
-                && !is_unfinished_rewrite(backend, cipher, self, name, &sealed, deleted_etag).await?
+                && !is_migrated_from(backend, cipher, self, name, &sealed, deleted_etag).await?
             {
                 bail!("restore: {name} holds a different value, written after the delete; it was left as it is");
             }
