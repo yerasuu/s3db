@@ -165,6 +165,14 @@ fn age_all(root: &Path) {
     }
 }
 
+/// A sweep that left no file unexamined.
+fn report_of(resolved: usize, still_pending: usize) -> RecoveryReport {
+    let mut report = RecoveryReport::default();
+    report.resolved = resolved;
+    report.still_pending = still_pending;
+    report
+}
+
 /// #331: a sweep that runs while a write is still in flight must not replay
 /// it, or the write lands twice and its caller sees a `Conflict` for its own
 /// landed write.
@@ -246,22 +254,13 @@ async fn a_write_that_failed_during_an_outage_is_replayed_by_the_next_sweep() {
     assert!(spooled.put_cas("k", b"value".to_vec(), None).await.is_err());
     assert_eq!(
         spooled.recover_pending().await.unwrap(),
-        RecoveryReport {
-            resolved: 0,
-            still_pending: 1
-        },
+        report_of(0, 1),
         "still down: kept for the next sweep"
     );
     flaky.down.store(false, Ordering::SeqCst);
 
     let report = spooled.recover_pending().await.unwrap();
-    assert_eq!(
-        report,
-        RecoveryReport {
-            resolved: 1,
-            still_pending: 0
-        }
-    );
+    assert_eq!(report, report_of(1, 0));
     assert_eq!(store.get("k").await.unwrap().0, b"value");
     assert_eq!(spooled.recover_pending().await.unwrap(), RecoveryReport::default());
 }
@@ -285,13 +284,7 @@ async fn a_write_queued_before_a_restart_is_replayed_once_by_the_next_instance()
 
     let after = SpooledBackend::new(Arc::clone(&store), &root);
     let report = after.recover_pending().await.unwrap();
-    assert_eq!(
-        report,
-        RecoveryReport {
-            resolved: 1,
-            still_pending: 0
-        }
-    );
+    assert_eq!(report, report_of(1, 0));
     assert_eq!(store.get("counter").await.unwrap().0, b"1");
     assert!(spool_files(&root).is_empty(), "a drained orphan is removed");
     assert_eq!(after.recover_pending().await.unwrap(), RecoveryReport::default());
@@ -336,13 +329,7 @@ async fn a_conflicting_conditional_delete_keeps_the_queued_write() {
     let stale = format!("{read}-stale");
     assert_eq!(spooled.delete_cas("k", &stale).await.unwrap(), Cas::Conflict);
 
-    assert_eq!(
-        spooled.recover_pending().await.unwrap(),
-        RecoveryReport {
-            resolved: 1,
-            still_pending: 0
-        }
-    );
+    assert_eq!(spooled.recover_pending().await.unwrap(), report_of(1, 0));
     assert_eq!(store.get("k").await.unwrap().0, b"v2");
 }
 
@@ -374,10 +361,7 @@ async fn an_unreadable_spool_file_does_not_stop_the_others() {
 
     assert_eq!(
         report,
-        RecoveryReport {
-            resolved: 2,
-            still_pending: 1
-        },
+        report_of(2, 1),
         "whatever the damaged file holds was not delivered, and the caller has to hear it"
     );
     assert_eq!(store.get("a").await.unwrap().0, b"value");
@@ -410,13 +394,7 @@ async fn an_undecodable_entry_does_not_stop_the_rest_of_its_file() {
         .await
         .unwrap();
 
-    assert_eq!(
-        report,
-        RecoveryReport {
-            resolved: 1,
-            still_pending: 1
-        }
-    );
+    assert_eq!(report, report_of(1, 1));
     assert_eq!(store.get("a").await.unwrap().0, b"value");
     assert_eq!(spool_files(&root), [file], "a file with an undelivered entry is kept");
 }
@@ -455,4 +433,59 @@ async fn a_damaged_spool_file_is_counted_instead_of_panicking() {
         failed += usize::from(report.still_pending > 0);
     }
     assert!(failed > 0, "none of the flips damaged anything");
+}
+
+/// A file too young to adopt may hold writes, so the report can't read as
+/// "nothing left".
+#[tokio::test]
+async fn a_spool_file_too_young_to_adopt_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spool");
+    let store = local(&dir.path().join("data"));
+    abandon_a_write(&store, &root, "a").await;
+
+    let sweeper = SpooledBackend::new(Arc::clone(&store), &root);
+    let report = sweeper.recover_pending().await.unwrap();
+
+    assert_eq!(report.skipped_files, 1, "a write is still queued");
+    assert_eq!((report.resolved, report.still_pending), (0, 0));
+    assert_eq!(store.get("a").await.unwrap().1, None, "left for a later sweep");
+    assert_eq!(spool_files(&root).len(), 1);
+}
+
+/// Opening an orphan rewrites it; that must not make it look newly created to
+/// the next sweep, which would then stop counting its writes.
+#[tokio::test]
+async fn an_adopted_file_with_writes_left_is_counted_again_by_the_next_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spool");
+    let store = local(&dir.path().join("data"));
+    abandon_a_write(&store, &root, "a").await;
+    age_all(&root);
+    let flaky = Flaky::new(Arc::clone(&store), FirstPut::Fail);
+    flaky.down.store(true, Ordering::SeqCst);
+    let sweeper = SpooledBackend::new(Arc::clone(&flaky) as Arc<dyn Backend>, &root);
+
+    for sweep in 0..2 {
+        let report = sweeper.recover_pending().await.unwrap();
+        assert_eq!(report, report_of(0, 1), "sweep {sweep}");
+    }
+}
+
+/// Another instance's live file is not an orphan, and it isn't nothing either.
+#[tokio::test]
+async fn a_spool_file_held_by_a_running_backend_is_reported_as_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spool");
+    let store = local(&dir.path().join("data"));
+    let flaky = Flaky::new(Arc::clone(&store), FirstPut::Fail);
+    flaky.down.store(true, Ordering::SeqCst);
+    let live = SpooledBackend::new(flaky as Arc<dyn Backend>, &root);
+    assert!(live.put_cas("a", b"value".to_vec(), None).await.is_err());
+    age_all(&root);
+
+    let report = SpooledBackend::new(store, &root).recover_pending().await.unwrap();
+
+    assert_eq!(report.skipped_files, 1);
+    assert_eq!((report.resolved, report.still_pending), (0, 0));
 }

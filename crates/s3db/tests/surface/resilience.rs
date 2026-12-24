@@ -532,10 +532,7 @@ async fn a_non_local_inner_is_always_spooled() {
     );
     assert_eq!(
         spool.recover_pending().await.unwrap(),
-        s3db::spool::RecoveryReport {
-            resolved: 0,
-            still_pending: 0
-        },
+        s3db::spool::RecoveryReport::default(),
         "a normal successful write must leave nothing pending"
     );
 }

@@ -25,6 +25,9 @@
   returned `false` freed the real owner's. It now leaves another entity's claim
   alone and returns `false`. `User::EMAIL_INDEX.release(&backend, raw)` still
   frees it whoever holds it.
+- `spool::RecoveryReport` has a new field, `skipped_files`, and is now
+  `#[non_exhaustive]`: it can no longer be built or matched field by field
+  outside the crate. Read its fields, or start from `RecoveryReport::default()`.
 
 - LSM tables: `Table::open` and `SecondaryLsmIndex::open` take a second argument,
   `WriterAccess`, that says what keeps a second writer off the table, since two of
@@ -158,6 +161,13 @@ The stored format doesn't change: tables, logs and history of v0.7.x open as the
 
 ### Backends
 
+- `SpooledBackend::recover_pending` no longer reports `0` and `0` while writes
+  may still be queued. The spool files it doesn't look into, those modified less
+  than a minute ago or held open by another backend or sweep, are counted in
+  `RecoveryReport::skipped_files`; run another sweep later for them.
+- A sweep that adopted a spool file and couldn't deliver all of it made the file
+  look new, so sweeps in the following minute left it out. They now count and
+  retry it.
 - `s3`/`r2`: `put_stream` waits at most 380 s for the answer to a file it has
   sent whole, and then tries again. It could wait for as long as the file was
   allowed to take to send: 1 h 48 min per 100 MiB, on each of its four attempts.

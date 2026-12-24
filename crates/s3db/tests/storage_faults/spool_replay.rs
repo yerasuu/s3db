@@ -192,10 +192,8 @@ async fn other_unconfirmed_writes_stay_queued() {
     let (faulty, _) = Faulty::new(&dir.path().join("bucket"));
     let stack = resilient(&faulty, dir.path());
     let spool = stack.spool.unwrap();
-    let resolved = RecoveryReport {
-        resolved: 1,
-        still_pending: 0,
-    };
+    let mut resolved = RecoveryReport::default();
+    resolved.resolved = 1;
     for _ in 0..2 {
         faulty.next(Op::Put, KEY, Fault::Fail);
         faulty.next(Op::Get, KEY, Fault::Fail);

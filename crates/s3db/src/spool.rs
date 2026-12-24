@@ -90,6 +90,11 @@
 //! holds open any more (a crashed or exited process's), replays it and
 //! deletes it once empty.
 //!
+//! A sibling younger than a minute is not opened at all, since it may still be on
+//! its way to being locked by its creator, and one somebody holds open is its
+//! holder's to replay. A sweep can't tell what either holds, so it counts them in
+//! [`RecoveryReport::skipped_files`]: run another one later.
+//!
 //! Damage stays contained: a file that can't be opened or an entry that can't
 //! be decoded is logged, left where it is and counted as still pending, and
 //! the sweep goes on. The writes in the other files are owed all the same.
@@ -111,7 +116,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::{Notify, OnceCell};
 
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_writes");
@@ -280,9 +285,10 @@ impl WriteSpool {
     }
 
     /// Sibling spool files under `root` old enough to be adopted — see
-    /// [`MIN_ORPHAN_AGE`]. Whether one is actually abandoned is only known
-    /// once opening it succeeds.
-    async fn orphan_candidates(&self) -> Result<Vec<PathBuf>> {
+    /// [`MIN_ORPHAN_AGE`] —, each with its modification time; the younger ones
+    /// are added to `skipped`. Whether a candidate is actually abandoned is only
+    /// known once opening it succeeds.
+    async fn orphan_candidates(&self, skipped: &mut usize) -> Result<Vec<(PathBuf, SystemTime)>> {
         let own = self.own.get().map(|(path, _)| path.clone());
         let mut entries = match tokio::fs::read_dir(&self.root).await {
             Ok(entries) => entries,
@@ -307,10 +313,10 @@ impl WriteSpool {
                 .await
                 .ok()
                 .and_then(|m| m.modified().ok())
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age >= MIN_ORPHAN_AGE);
-            if old_enough {
-                out.push(path);
+                .filter(|modified| modified.elapsed().is_ok_and(|age| age >= MIN_ORPHAN_AGE));
+            match old_enough {
+                Some(modified) => out.push((path, modified)),
+                None => *skipped += 1,
             }
         }
         Ok(out)
@@ -420,6 +426,25 @@ async fn open_if_unlocked(path: PathBuf) -> Result<Option<Arc<Database>>> {
     .context("spool open task panicked")?
 }
 
+/// Puts back the time an orphan had before it was opened: `redb` rewrites a file
+/// on open, and one that looks new is left alone by the next sweep. The file was
+/// old enough already, so this exposes no owner that [`MIN_ORPHAN_AGE`] protects.
+async fn restore_modified(path: &Path, modified: SystemTime) {
+    let file = path.to_path_buf();
+    let restored =
+        tokio::task::spawn_blocking(move || std::fs::File::options().write(true).open(file)?.set_modified(modified))
+            .await
+            .map_err(std::io::Error::other)
+            .flatten();
+    match restored {
+        // Drained and removed.
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!(target: "s3db::spool", path = %path.display(), error = %e, "couldn't restore a spool file's age, sweeps skip it for a while");
+        }
+        Ok(()) | Err(_) => {}
+    }
+}
+
 /// The store `driver` writes to, if it is one that can tell.
 pub(crate) fn owner_of(driver: &dyn Backend) -> Option<String> {
     driver
@@ -442,8 +467,11 @@ pub(crate) async fn without_replay<F: Future>(write: F) -> F::Output {
     NO_REPLAY.scope((), write).await
 }
 
-/// Result of one [`SpooledBackend::recover_pending`] sweep.
+/// Result of one [`SpooledBackend::recover_pending`] sweep. Nothing is known to
+/// be left only when both [`Self::still_pending`] and [`Self::skipped_files`] are
+/// zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RecoveryReport {
     /// Pending writes that landed this sweep (or were already resolved and
     /// just needed their intent record cleared).
@@ -457,6 +485,14 @@ pub struct RecoveryReport {
     /// A write dropped because the store can never hold it is in neither count,
     /// only in the log.
     pub still_pending: usize,
+    /// Sibling spool files this sweep did not look into: modified less than a
+    /// minute ago, so possibly still being set up by their creator, or held open
+    /// by a running backend or another sweep. Files, not writes: each may hold
+    /// any number of them, or none. A later sweep gets those whose owner is gone.
+    ///
+    /// Files named for another endpoint or bucket are not this backend's and are
+    /// not counted.
+    pub skipped_files: usize,
 }
 
 impl RecoveryReport {
@@ -514,19 +550,29 @@ impl SpooledBackend {
             let replayed = self.replay(Arc::clone(db), &mut report).await;
             report.contain(path, replayed.map(drop));
         }
-        for path in self.spool.orphan_candidates().await? {
-            let adopted = self.adopt(&path, &mut report).await;
+        for (path, modified) in self.spool.orphan_candidates(&mut report.skipped_files).await? {
+            let adopted = self.adopt(&path, modified, &mut report).await;
             report.contain(&path, adopted);
         }
         Ok(report)
     }
 
-    /// Replays the spool file at `path` and deletes it once empty, unless
-    /// somebody still holds it open.
-    async fn adopt(&self, path: &Path, report: &mut RecoveryReport) -> Result<()> {
-        let Some(db) = open_if_unlocked(path.to_path_buf()).await? else {
-            return Ok(());
+    /// Replays the spool file at `path`, unless somebody still holds it open.
+    async fn adopt(&self, path: &Path, modified: SystemTime, report: &mut RecoveryReport) -> Result<()> {
+        let outcome = match open_if_unlocked(path.to_path_buf()).await {
+            Ok(None) => {
+                report.skipped_files += 1;
+                return Ok(());
+            }
+            Ok(Some(db)) => self.drain(path, db, report).await,
+            Err(e) => Err(e),
         };
+        restore_modified(path, modified).await;
+        outcome
+    }
+
+    /// Replays an orphan's entries and deletes it once empty.
+    async fn drain(&self, path: &Path, db: Arc<Database>, report: &mut RecoveryReport) -> Result<()> {
         let replayed = self.replay(Arc::clone(&db), report).await;
         // `redb` can panic while closing a damaged file, so the last handle is
         // dropped where that turns into an error for this file alone.

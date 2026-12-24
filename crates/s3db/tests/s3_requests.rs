@@ -220,11 +220,6 @@ fn too_long() -> String {
     format!("{}\u{e9}", "k".repeat(1023))
 }
 
-const NOTHING_QUEUED: RecoveryReport = RecoveryReport {
-    resolved: 0,
-    still_pending: 0,
-};
-
 #[tokio::test]
 async fn a_write_to_a_key_too_long_for_s3_is_never_sent() {
     let (backend, seen) = server(|_| (200, String::new())).await;
@@ -263,7 +258,7 @@ async fn a_write_to_a_key_too_long_for_s3_does_not_stay_queued() {
     let (backend, _) = server(key_too_long).await;
     let spooled = SpooledBackend::new(Arc::new(retrying(backend)), dir.path());
     assert!(spooled.put_cas(&too_long(), b"v".to_vec(), None).await.is_err());
-    assert_eq!(spooled.recover_pending().await.unwrap(), NOTHING_QUEUED);
+    assert_eq!(spooled.recover_pending().await.unwrap(), RecoveryReport::default());
 }
 
 /// Older versions queued such a write. The spool file is left here by a local
@@ -296,7 +291,7 @@ async fn a_queued_write_to_a_key_too_long_for_s3_is_dropped() {
     let (backend, _) = server(key_too_long).await;
     let report = SpooledBackend::new(Arc::new(backend), &root).recover_pending().await;
 
-    assert_eq!(report.unwrap(), NOTHING_QUEUED);
+    assert_eq!(report.unwrap(), RecoveryReport::default());
     assert_eq!(files().count(), 0);
 }
 
