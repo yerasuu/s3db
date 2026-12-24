@@ -4,9 +4,7 @@
 //! is reported as a conflict.
 
 use s3db::bootstrap::{change_passphrase, get_or_create_cipher, open_cipher};
-use s3db::key_rotation::{
-    EncryptionConfig, KeyRing, KeyUsageReport, forget_key, get_or_create_keyring, rotate, scan_key_usage,
-};
+use s3db::key_rotation::{KeyRing, KeyUsageReport, forget_key, get_or_create_keyring, rotate, scan_key_usage};
 use s3db::{Backend, Cas, DeleteOutcome, LocalBackend, LocalEngine, LocalParams};
 use std::collections::HashMap;
 use std::path::Path;
@@ -80,8 +78,11 @@ async fn rotate_refuses_a_ring_from_before_another_rotation() {
 /// access but no passphrase would, returning what is stored afterwards.
 async fn trim_key(backend: &dyn Backend, key_id: &str) -> (Vec<u8>, Option<String>) {
     let (raw, etag) = backend.get(CONFIG_KEY).await.unwrap();
-    let mut config: EncryptionConfig = serde_json::from_slice(&raw).unwrap();
-    config.keys.retain(|key| key.key_id != key_id);
+    let mut config: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    config["keys"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|key| key["key_id"] != key_id);
     let tampered = serde_json::to_vec(&config).unwrap();
     assert_eq!(
         backend.put_cas(CONFIG_KEY, tampered, etag.as_deref()).await.unwrap(),

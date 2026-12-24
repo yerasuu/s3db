@@ -91,7 +91,7 @@ pub use fingerprint::BucketFingerprint;
 pub use gc::{GcConfig, GcReport};
 pub use health::HealthProbe;
 pub use index::{IndexKey, SecondaryIndex, Segment};
-pub use key_rotation::{EncryptionConfig, KeyMaterial, KeyRing, KeyUsageReport, ReencryptReport, SkipReason};
+pub use key_rotation::{KeyRing, KeyUsageReport, ReencryptReport, SkipReason};
 pub use lsm::{
     BackendRegistry, ColumnDef, ColumnStats, CompactionReport, DEFAULT_BACKEND_ID, FlushedSSTable, LsmKey,
     LsmMaintenanceConfig, LsmMaintenanceReport, MemValue, Predicate, Schema, SecondaryLsmIndex, Table, TableConfig,
@@ -112,7 +112,7 @@ pub use resilience::{
     CircuitBreakerConfig, MeteredBackend, ResilienceConfig, ResilientBackend, RetryBackend, ThrottledBackend,
     build_resilient_backend,
 };
-pub use sharded_index::{ShardEpoch, ShardedIndex};
+pub use sharded_index::ShardedIndex;
 pub use snapshot::{ReadSnapshot, SnapshotLease};
 pub use spool::{RecoveryReport, SpooledBackend};
 pub use ttl::{ExpiryAt, ExpiryConfig, ExpiryFailure, ExpiryReport};

@@ -252,6 +252,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   when some crate of the build enables the `streaming` feature. One that wraps
   another has to forward them: leaving them out compiles now, and hides that the
   inner one can stream. Upgrading takes no change.
+- `EncryptionConfig`, `KeyMaterial` and `ShardEpoch` are no longer exported. They are
+  the stored form of `.conf/encryption.json` and of an index's `.shard-epoch.json`,
+  and no public function took or returned them. To upgrade, read those objects
+  with a struct of your own if you did.
 
 ### Upgrading and compatibility
 

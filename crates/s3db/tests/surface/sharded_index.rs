@@ -10,6 +10,14 @@ use s3db::resilience::RetryBackend;
 use s3db::{Backend, LocalBackend};
 
 use std::sync::Arc;
+
+/// The rebalance state of an index as it is stored.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+struct ShardEpoch {
+    epoch: u32,
+    prefix_bits: u8,
+    prev_prefix_bits: Option<u8>,
+}
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 

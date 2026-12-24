@@ -113,7 +113,7 @@ fn random_salt() -> Result<[u8; SALT_LEN]> {
 /// re-derive it, but never the passphrase itself (that never lives in the
 /// bucket, only in the caller's own config).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct KeyMaterial {
+pub(crate) struct KeyMaterial {
     pub key_id: String,
     /// Which Argon2id parameter set derived this key's wrapping key -- see
     /// [`crate::bootstrap`]'s field of the same name.
@@ -139,7 +139,7 @@ pub struct KeyMaterial {
 /// same key. A bucket holds one shape or the other, and nothing converts
 /// between them.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct EncryptionConfig {
+pub(crate) struct EncryptionConfig {
     /// The version of this record: a build that knows only older ones refuses
     /// it. `0`, and not stored, in one written by v0.6.3 or older.
     #[serde(default, skip_serializing_if = "is_unversioned")]

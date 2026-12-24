@@ -10,15 +10,21 @@ const CONFIG_KEY: &str = ".conf/encryption.json";
 
 /// The stored keyring config and its etag. Its absence fails here, so no test
 /// can pass by reading a default config from a key nothing writes.
-async fn stored_config(backend: &dyn Backend) -> (EncryptionConfig, String) {
+async fn stored_config(backend: &dyn Backend) -> (serde_json::Value, String) {
     let (bytes, etag) = backend.get(CONFIG_KEY).await.unwrap();
     let etag = etag.expect("the keyring config must exist");
     (serde_json::from_slice(&bytes).unwrap(), etag)
 }
 
-async fn overwrite_config(backend: &dyn Backend, config: &EncryptionConfig, etag: &str) {
+async fn overwrite_config(backend: &dyn Backend, config: &serde_json::Value, etag: &str) {
     let body = serde_json::to_vec_pretty(config).unwrap();
     assert_eq!(backend.put_cas(CONFIG_KEY, body, Some(etag)).await.unwrap(), Cas::Ok);
+}
+
+fn keys_mut(config: &mut serde_json::Value) -> &mut Vec<serde_json::Value> {
+    config["keys"]
+        .as_array_mut()
+        .expect("the keyring config lists its keys")
 }
 
 fn backend(root: &std::path::Path) -> LocalBackend {
@@ -127,8 +133,8 @@ async fn forget_key_removes_a_retired_key_from_disk() {
 
     forget_key(&b, &ring, &old_key_id).await.unwrap();
 
-    let (config, _) = stored_config(&b).await;
-    assert!(config.keys.iter().all(|k| k.key_id != old_key_id));
+    let (mut config, _) = stored_config(&b).await;
+    assert!(keys_mut(&mut config).iter().all(|k| k["key_id"] != old_key_id.as_str()));
 }
 
 #[tokio::test]
@@ -214,12 +220,12 @@ async fn a_tampered_config_is_refused_on_reopen() {
 
     let (mut config, etag) = stored_config(&b).await;
     // Repoint `active_key_id` back at the retired key.
-    config.active_key_id = first_key_id;
+    config["active_key_id"] = first_key_id.into();
     overwrite_config(&b, &config, &etag).await;
 
     let err = get_or_create_keyring(&b, "first", &HashMap::new()).await.unwrap_err();
     assert!(format!("{err:#}").contains("doesn't match the passphrase"), "{err:#}");
-    assert_ne!(second_key_id, config.active_key_id);
+    assert_ne!(config["active_key_id"], second_key_id.as_str());
 }
 
 /// Dropping a key from `keys` has to fail the tag too -- otherwise a
@@ -235,7 +241,7 @@ async fn removing_a_key_from_the_config_is_refused_on_reopen() {
     let retired = HashMap::from([(first_key_id.clone(), "first".to_string())]);
 
     let (mut config, etag) = stored_config(&b).await;
-    config.keys.retain(|k| k.key_id != first_key_id);
+    keys_mut(&mut config).retain(|k| k["key_id"] != first_key_id.as_str());
     overwrite_config(&b, &config, &etag).await;
 
     assert!(get_or_create_keyring(&b, "second", &retired).await.is_err());

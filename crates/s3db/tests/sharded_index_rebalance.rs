@@ -7,10 +7,18 @@ use anyhow::{Result, bail};
 use futures::future::BoxFuture;
 use s3db::{
     Backend, CacheConfig, CachedBackend, Cas, Cipher, CipherAlgorithm, DeleteOutcome, LocalBackend, LocalEngine,
-    LocalParams, NoopMetrics, Segment, ShardEpoch, ShardedIndex, put_json,
+    LocalParams, NoopMetrics, Segment, ShardedIndex, put_json,
 };
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+/// The rebalance state of an index as it is stored.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+struct ShardEpoch {
+    epoch: u32,
+    prefix_bits: u8,
+    prev_prefix_bits: Option<u8>,
+}
 
 const EPOCH: &str = ".shard-epoch.json";
 

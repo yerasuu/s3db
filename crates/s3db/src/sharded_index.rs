@@ -9,7 +9,7 @@
 //! independent ranges.
 //!
 //! Rebalancing (splitting shards as an index grows) is explicit and
-//! two-phase, gated by [`ShardEpoch`]: [`ShardedIndex::begin_rebalance`]
+//! two-phase, gated by `ShardEpoch`: [`ShardedIndex::begin_rebalance`]
 //! doubles `prefix_bits` and remembers the previous layout in
 //! `prev_prefix_bits`; [`ShardedIndex::complete_rebalance`] moves every
 //! entry to its new shard and then clears it. CAS only protects within one
@@ -50,7 +50,7 @@
 //! by up to its TTL, like any other read.
 //!
 //! Simplification versus a fully general per-shard epoch: this crate tracks
-//! **one** [`ShardEpoch`] for the whole index, not one per old shard being
+//! **one** `ShardEpoch` for the whole index, not one per old shard being
 //! split. That means a rebalance in flight makes *every* claim and miss check
 //! both layouts, not just those of the one shard actually being split -- a
 //! real (if usually brief) cost the more general design would avoid.
@@ -94,7 +94,7 @@ const LOST_EPOCH_SCAN_KEYS: usize = 1000;
 /// Durable rebalance state at `{root}/{kind}/.shard-epoch.json` -- see this
 /// module's doc comment for the two-phase protocol it drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-pub struct ShardEpoch {
+pub(crate) struct ShardEpoch {
     pub epoch: u32,
     pub prefix_bits: u8,
     /// `Some` only while a rebalance is in flight: the layout entries are
