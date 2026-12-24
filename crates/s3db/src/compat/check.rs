@@ -8,6 +8,7 @@ use crate::cipher::{Cipher, SealedFormat, SealedLayout, SealedWith};
 use crate::collection::{PurgeState, Tombstone};
 use crate::migrate::SchemaState;
 use crate::record_format::{decode_readable, ensure_known};
+use crate::snapshot;
 use anyhow::Result;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -374,6 +375,22 @@ impl Scan {
                 );
                 return Ok(());
             }
+            Kind::UnreadableLease => {
+                self.detection.add(
+                    Family::SnapshotLeases,
+                    Era::since(Release::CURRENT),
+                    "when a sweep first saw a lease it couldn't read",
+                    key,
+                );
+                return Ok(());
+            }
+            // Read all the same, further down, for what is wrong with it.
+            Kind::SnapshotLease if snapshot::window_in_key(key).is_some() => self.detection.add(
+                Family::SnapshotLeases,
+                Era::since(Release::CURRENT),
+                "named after its time and duration",
+                key,
+            ),
             Kind::RestoreProgress { prefix } => {
                 self.find(Issue::UnfinishedRestore, prefix, key);
                 return Ok(());
@@ -443,6 +460,8 @@ impl Scan {
                 self.detection.add(Family::UpdateTransactions, era, mark, key);
                 self.find(Issue::UnfinishedUpdates, "", key);
             }
+            // Its key has told already.
+            Kind::SnapshotLease if snapshot::window_in_key(key).is_some() => {}
             Kind::SnapshotLease => {
                 let (era, mark) = era_of(V0_1_0, None);
                 self.detection.add(Family::SnapshotLeases, era, mark, key);
@@ -506,6 +525,7 @@ impl Scan {
             | Kind::SetAside
             | Kind::HashedIndexEntry
             | Kind::RewriteRecord
+            | Kind::UnreadableLease
             | Kind::RestoreProgress { .. } => {}
         }
         Ok(())
@@ -693,6 +713,7 @@ enum Kind<'a> {
     HashedIndexEntry,
     RewriteRecord,
     SnapshotLease,
+    UnreadableLease,
     BackupManifest,
     LsmManifest,
     Schema { prefix: &'a str },
@@ -724,6 +745,8 @@ impl<'a> Kind<'a> {
                 Some(Kind::WriteAhead)
             } else if key.starts_with(SNAPSHOTS_PREFIX) {
                 Some(Kind::SnapshotLease)
+            } else if key.starts_with(snapshot::UNREADABLE_PREFIX) {
+                Some(Kind::UnreadableLease)
             } else if key.starts_with(REENCRYPTED_PREFIX) {
                 Some(Kind::RewriteRecord)
             } else {

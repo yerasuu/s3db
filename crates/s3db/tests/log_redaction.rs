@@ -229,6 +229,45 @@ async fn a_history_time_that_cannot_be_read_is_a_warning() {
     }
 }
 
+/// Whoever is to remove one needs its key, which the debug log has.
+#[tokio::test]
+async fn a_snapshot_lease_that_cannot_be_read_is_a_warning() {
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let backend = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    ));
+    let cipher = Cipher::from_key(&[7; 32], s3db::CipherAlgorithm::default());
+    let key = ".conf/snapshots/alice.json";
+    assert_eq!(backend.put_cas(key, b"damaged".to_vec(), None).await.unwrap(), Cas::Ok);
+    let people = s3db::Collection::new("people");
+
+    for (max_age, message) in [
+        (Duration::from_secs(60), "keeping the archived versions it may need"),
+        (Duration::ZERO, "too old by now to protect archived versions"),
+    ] {
+        let config = s3db::GcConfig::default().with_unreadable_lease_max_age(max_age);
+        s3db::gc::sweep(&backend, &cipher, &people, &config).await.unwrap();
+
+        let events = std::mem::take(&mut *capture.0.lock().unwrap());
+        let warnings: Vec<_> = events
+            .iter()
+            .filter(|(level, line)| *level == Level::WARN && line.contains("snapshot lease"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].1.contains(message), "{warnings:?}");
+        assert!(!warnings[0].1.contains("alice"), "{warnings:?}");
+        assert!(
+            events
+                .iter()
+                .any(|(level, line)| *level == Level::DEBUG && line.contains(key)),
+            "{events:?}"
+        );
+    }
+}
+
 /// The object is what has to be found, and its name says nothing of the key.
 #[tokio::test]
 async fn a_value_set_aside_is_a_warning_naming_its_object() {

@@ -330,7 +330,10 @@ pub struct SnapshotLease {
 ```
 
 Al crear un `ReadSnapshot`, se registra un `SnapshotLease` en
-`.conf/snapshots/<snapshot_id>.json` con `max_duration` acotado (no se
+`.conf/snapshots/<snapshot_id>.json` (el id es
+`<abierto_ms>-<duración_ms>-<aleatorio>`, para que la clave diga qué
+protege un lease que no se puede leer; ver
+`GcConfig::unreadable_lease_max_age`) con `max_duration` acotado (no se
 soportan snapshots "de larga duración" — para eso ya existe
 `BackupManager`, ver §12). `GcScheduler`, antes de podar una versión de
 `.history/`, chequea si su timestamp cae dentro de la ventana de algún

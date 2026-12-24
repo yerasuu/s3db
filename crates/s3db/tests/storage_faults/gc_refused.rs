@@ -3,7 +3,7 @@
 
 use crate::faulty::{Fault, Faulty, Op};
 use s3db::gc::sweep;
-use s3db::{Backend, Cipher, Collection, GcConfig, GcReport, PurgeState};
+use s3db::{Backend, Cipher, Collection, GcConfig, GcReport, PurgeState, ReadSnapshot};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -206,4 +206,29 @@ async fn forgetting_a_version_that_is_gone_removes_the_time_it_left() {
     assert!(!WIDGETS.forget_history_version(b, "a", &version).await.unwrap());
     let time = WIDGETS.version_timestamp(b, &cipher, "a", &version).await.unwrap();
     assert_eq!(time, None);
+}
+
+/// Unlike one that can't be read, the next sweep may well find what it protects.
+#[tokio::test]
+async fn a_lease_the_store_does_not_return_fails_only_a_sweep_that_prunes_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let snapshot = ReadSnapshot::open(backend.as_ref(), &cipher, Duration::from_secs(300))
+        .await
+        .unwrap();
+    let lease = format!(".conf/snapshots/{}.json", snapshot.snapshot_id());
+    archive_one(&backend, &cipher).await;
+    let config = GcConfig::default().with_history_max_age(Some(Duration::ZERO));
+
+    backend.next(Op::Get, &lease, Fault::Fail);
+    assert!(sweep(backend.as_ref(), &cipher, &WIDGETS, &config).await.is_err());
+    assert_eq!(
+        WIDGETS.list_versions(backend.as_ref(), "a").await.unwrap().len(),
+        1,
+        "nothing told that the snapshot doesn't need it"
+    );
+
+    backend.next(Op::Get, &lease, Fault::Fail);
+    let report = sweep_now(&backend, &cipher).await;
+    assert_eq!(report.snapshot_leases_unreadable, 0);
 }

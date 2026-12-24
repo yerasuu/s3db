@@ -43,6 +43,8 @@
 //! | Archived versions under `<prefix>/.history/` | every release | Read. `put` keeps them since v0.8.0, so a migrated collection may need `migrate_history` |
 //! | Archived versions that lost the record of their time | up to v0.7.1 | Read; `gc::sweep` dates them when it first sees them and prunes them later |
 //! | Tombstones, creation times, deadlines and their marks, snapshot and writer leases | as introduced | Read |
+//! | `.conf/snapshots/<random>.json`, a lease named by a random id alone | v0.1.0 to v0.7.1 | Read. One that can't be holds back all history pruning for [`crate::GcConfig::unreadable_lease_max_age`], from the first sweep that finds it. That is recorded under `.conf/snapshots-unreadable/` |
+//! | `.conf/snapshots/<opened>-<duration>-<random>.json` | v0.8.0 on | Read. One that can't be only holds back what its name says |
 //! | An entry claimed by an expiry sweep that stopped | v0.4.0 on | Read; the next `expire_due` frees it |
 //! | Backups, manifest without `kind`; the layout of v0.6.3 for prefixes with `/` | v0.1.0 to v0.7.1 | Restored as before |
 //! | LSM tables: `MANIFEST.json` without `generation`, SSTables with an unmarked bloom filter | v0.3.0 to v0.6.3 | Read; a compaction rewrites them |
@@ -66,6 +68,8 @@
 //! - A `gc::sweep` of v0.7.1 ignores what a migration (`<prefix>/.rewrites/`)
 //!   and a `reencrypt` (`.conf/reencrypted/`) of this release record about
 //!   their rewrites, and can record as done a delete that is still owed.
+//! - A `gc::sweep` of v0.7.x with `history_max_age` still fails for as long as
+//!   there is a snapshot lease it can't read.
 //! - A migration that this release began must not be resumed by v0.7.1: it
 //!   writes the cursor back without the fields it doesn't know.
 //!
@@ -84,6 +88,7 @@
 //! | Times given to archived versions that had none | **Misread** by a `gc::sweep` of v0.7.x, which prunes those versions at once |
 //! | A migration's cursor, its records under `.rewrites/` and those of `reencrypt` under `.conf/reencrypted/` | v0.7.1 drops the cursor's new fields: **don't resume** a migration with it. Its sweeps ignore the records and can lose a pending delete |
 //! | Index entries under `.h1/` | Not found by older releases, which look for the entries of the old layout: keep those until nothing older reads the index |
+//! | Snapshot leases, named after their time and duration | Read by every release, which goes by what they hold. `.conf/snapshots-unreadable/` is ignored and can be deleted |
 //! | Deadlines, tombstones, backups, LSM tables | Read by v0.7.x. A backup's `kind` and `.rewrites/` are ignored |
 //! | `.conf/encryption.json` of a bucket created by v0.7.0 or later | **Not opened** by v0.6.3 or older, by design |
 //! | SSTables, logs and streams | Not read by v0.6.3 or older |

@@ -19,7 +19,7 @@ use s3db::index::Segment;
 use s3db::migrate::{abandon_migration, schema_state};
 use s3db::{
     Backend, BackendConfig, Blob, Cipher, CipherAlgorithm, Collection, EncryptionMode, ExpiryConfig, LocalEngine,
-    LocalParams, MultiIndex, SecondaryIndex, Singleton, Table, TableConfig, WriterAccess, build_backend,
+    LocalParams, MultiIndex, ReadSnapshot, SecondaryIndex, Singleton, Table, TableConfig, WriterAccess, build_backend,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -821,4 +821,46 @@ async fn hashed_copies_of_an_index_of_v0_7_1_are_made_only_when_asked() {
         again.outcome(Step::HashIndexes),
         Some(&StepOutcome::Done { changed: 0 })
     );
+}
+
+/// Whatever release named them, and also when they can't be read.
+#[tokio::test]
+async fn snapshot_leases_are_told_apart_by_their_key() {
+    let (bucket, cipher) = open("v0.7.1/files-xchacha", XCHACHA).await;
+    let db = bucket.db.as_ref();
+    let before = full_check(&bucket, &cipher).await;
+    let old = ".conf/snapshots/0123456789abcdef0123456789abcdef.json";
+    let _ = db.put_cas(old, b"damaged".to_vec(), None).await.unwrap();
+    let snapshot = ReadSnapshot::open(db, &cipher, Duration::from_secs(300)).await.unwrap();
+    let new = format!(".conf/snapshots/{}.json", snapshot.snapshot_id());
+    let report = s3db::gc::sweep(db, &cipher, &USERS, &s3db::GcConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(report.snapshot_leases_unreadable, 1);
+
+    let after = full_check(&bucket, &cipher).await;
+    let unreadable = |report: &CheckReport| {
+        report
+            .of(Issue::UnreadableRecords)
+            .map(|found| found.count)
+            .sum::<u64>()
+    };
+    assert_eq!(unreadable(&after), unreadable(&before) + 1, "the damaged one only");
+
+    // By their keys alone.
+    let named = check(db, None, &CheckOptions::default()).await.unwrap();
+    for report in [&after, &named] {
+        let current: Vec<_> = report
+            .detection
+            .of(Family::SnapshotLeases)
+            .filter(|evidence| evidence.era.is_current())
+            .flat_map(|evidence| &evidence.examples)
+            .collect();
+        assert_eq!(current.len(), 2, "{current:?}");
+        assert!(current.contains(&&new), "{current:?}");
+        assert!(
+            current.iter().any(|key| key.starts_with(".conf/snapshots-unreadable/")),
+            "{current:?}"
+        );
+    }
 }

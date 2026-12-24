@@ -25,7 +25,8 @@ pub enum Family {
     SchemaState,
     /// `<prefix>/.expiry-at/`.
     ExpiryMarks,
-    /// `.conf/snapshots/`.
+    /// `.conf/snapshots/`, and what sweeps record under
+    /// `.conf/snapshots-unreadable/` of the leases they can't read.
     SnapshotLeases,
     /// `.conf/backups/<id>/….manifest.json`.
     BackupManifests,

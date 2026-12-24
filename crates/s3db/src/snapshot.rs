@@ -39,14 +39,20 @@ use crate::record_format::RecordFormat;
 use anyhow::{Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::time::Duration;
 
 const SNAPSHOT_PREFIX: &str = ".conf/snapshots";
+/// Not under [`SNAPSHOT_PREFIX`], where every release takes all there is for a lease.
+pub(crate) const UNREADABLE_PREFIX: &str = ".conf/snapshots-unreadable/";
 
-fn random_snapshot_id() -> Result<String> {
+/// The time and the duration are for a sweep that can't read the lease itself, see
+/// [`window_in_key`].
+fn new_snapshot_id(opened_ms: u64, duration_ms: u64) -> Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("generating snapshot id: {e}"))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    let random: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("{opened_ms:013}-{duration_ms}-{random}"))
 }
 
 fn lease_key(snapshot_id: &str) -> String {
@@ -60,6 +66,10 @@ fn lease_key(snapshot_id: &str) -> String {
 /// inside `[timestamp_ms, timestamp_ms + max_duration_ms]` -- if so, it
 /// skips that entry this pass rather than risk yanking it out from under
 /// this snapshot.
+///
+/// The id is `<timestamp_ms>-<max_duration_ms>-<random>`, so that the key still
+/// says what a lease protects when the lease can't be read. Up to v0.7.1 it was
+/// only the random part.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[non_exhaustive]
 pub struct SnapshotLease {
@@ -84,13 +94,14 @@ impl ReadSnapshot {
     /// configurable beyond whatever this caller passes, and not extendable once
     /// open.
     pub async fn open(backend: &dyn Backend, cipher: &Cipher, max_duration: Duration) -> Result<Self> {
-        let snapshot_id = random_snapshot_id()?;
+        let timestamp_ms = now_ms();
+        // Truncated instead, a huge duration could come out as a short one.
+        let max_duration_ms = u64::try_from(max_duration.as_millis()).unwrap_or(u64::MAX);
         let lease = SnapshotLease {
             format: RecordFormat::CURRENT,
-            snapshot_id,
-            timestamp_ms: now_ms(),
-            // Truncated instead, a huge duration could come out as a short one.
-            max_duration_ms: u64::try_from(max_duration.as_millis()).unwrap_or(u64::MAX),
+            snapshot_id: new_snapshot_id(timestamp_ms, max_duration_ms)?,
+            timestamp_ms,
+            max_duration_ms,
         };
         // The id is random, so a `Conflict` is this same write, sent twice by a
         // retry whose first answer was lost.
@@ -232,35 +243,190 @@ fn is_live(lease: &SnapshotLease, now: u64) -> bool {
     now.saturating_sub(lease.timestamp_ms) <= lease.max_duration_ms
 }
 
-/// Deletes the leases past their own `max_duration_ms`, which nothing else
-/// removes when [`ReadSnapshot::close`] is never called or fails. They
-/// protect nothing by then. Best-effort: leases are shared by the whole
-/// bucket, so one that can't be read (another cipher's, say) is left alone
-/// rather than failing the sweep of an unrelated collection.
-pub(crate) async fn prune_expired_leases(backend: &dyn Backend, cipher: &Cipher) {
-    let now = now_ms();
-    let keys = match list_all_keys(backend, &format!("{SNAPSHOT_PREFIX}/")).await {
-        Ok(keys) => keys,
-        Err(e) => {
-            tracing::warn!(target: "s3db::snapshot", cause = %crate::redact::cause(e.as_ref()), "couldn't list snapshot leases");
-            return;
-        }
-    };
-    for key in keys {
-        match get_json::<SnapshotLease>(backend, &key, cipher).await {
-            Ok((lease, Some(_))) if !is_live(&lease, now) => delete_best_effort(backend, &key).await,
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(target: "s3db::snapshot", key = %crate::redact::key(&key), cause = %crate::redact::cause(e.as_ref()), "couldn't read a snapshot lease")
-            }
-        }
+/// The opening time and the duration in a lease's key, both in milliseconds.
+/// `None` for a key this crate didn't make that way, as every one up to v0.7.1.
+pub(crate) fn window_in_key(key: &str) -> Option<(u64, u64)> {
+    let id = key
+        .strip_prefix(SNAPSHOT_PREFIX)?
+        .strip_prefix('/')?
+        .strip_suffix(".json")?;
+    let mut parts = id.split('-');
+    let (opened, duration, random) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || random.len() != 32 || !random.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((opened.parse().ok()?, duration.parse().ok()?))
+}
+
+/// What a sweep stores the first time it finds a lease it can't read whose key
+/// doesn't say when it was opened, at `<first seen, ms>-<file name of the lease>`
+/// under [`UNREADABLE_PREFIX`].
+///
+/// The time is taken from the key, never from here: a sweep with another key ring
+/// can't open this either, and would start the wait again each time.
+#[derive(Serialize)]
+struct UnreadableLease {
+    format: RecordFormat,
+    first_seen_at_ms: u64,
+}
+
+struct FirstSeen {
+    /// The file name of the lease.
+    lease: String,
+    at_ms: u64,
+    key: String,
+}
+
+async fn list_first_seen(backend: &dyn Backend) -> Result<Vec<FirstSeen>> {
+    let keys = list_all_keys(backend, UNREADABLE_PREFIX).await?;
+    Ok(keys
+        .into_iter()
+        .filter_map(|key| {
+            let (at_ms, lease) = key.strip_prefix(UNREADABLE_PREFIX)?.split_once('-')?;
+            Some(FirstSeen {
+                lease: lease.to_string(),
+                at_ms: at_ms.parse().ok()?,
+                key,
+            })
+        })
+        .collect())
+}
+
+/// What the leases in the bucket keep a sweep from pruning.
+#[derive(Default)]
+pub(crate) struct Protected {
+    /// First and last millisecond of each lease's window.
+    windows: Vec<(u64, u64)>,
+    /// A lease that says nothing of its window is honoured.
+    everything: bool,
+    /// Leases that can't be read and are honoured all the same.
+    pub(crate) unreadable: usize,
+    /// Those that no longer are.
+    pub(crate) unreadable_expired: usize,
+}
+
+impl Protected {
+    /// Whether a live snapshot may need a version archived at that time.
+    pub(crate) fn covers(&self, archived_at_ms: u64) -> bool {
+        self.everything
+            || self
+                .windows
+                .iter()
+                .any(|(first, last)| (*first..=*last).contains(&archived_at_ms))
     }
 }
 
-/// Every currently-registered lease, for [`crate::gc::sweep`] to check
-/// before pruning a `.history/` entry -- a lease past its own
-/// `max_duration_ms` is excluded (its `ReadSnapshot` was only ever entitled
-/// to protection for that long, whether or not `close` was ever called).
+/// Goes through every lease for [`crate::gc::sweep`]: says what they protect, and
+/// deletes those past their own `max_duration_ms`, which nothing else removes when
+/// [`ReadSnapshot::close`] is never called or fails.
+///
+/// A lease that can't be read (damaged, sealed under another key, of a later
+/// format) is never deleted. It protects what its key says, or everything if that
+/// says nothing, until it is `unreadable_max_age` old.
+///
+/// # Errors
+///
+/// When the backend fails: what a lease protects isn't known then, and the next
+/// sweep may well be able to read it. The other expired leases are deleted anyway.
+pub(crate) async fn sweep_leases(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    unreadable_max_age: Duration,
+) -> Result<Protected> {
+    let now = now_ms();
+    let max_age_ms = u64::try_from(unreadable_max_age.as_millis()).unwrap_or(u64::MAX);
+    let lease_prefix = format!("{SNAPSHOT_PREFIX}/");
+    let keys = list_all_keys(backend, &lease_prefix).await?;
+    let first_seen = list_first_seen(backend).await?;
+    let mut protected = Protected::default();
+    let mut first_failure = None;
+    for key in &keys {
+        // Uncached, because a damaged copy in a cache isn't the lease.
+        let object = match backend.get_uncached(key).await {
+            Ok(object) => object,
+            Err(error) => {
+                first_failure.get_or_insert(error.context(format!("reading the snapshot lease {key}")));
+                continue;
+            }
+        };
+        let error = match open_json::<SnapshotLease>(key, object, cipher) {
+            Ok((_, None)) => continue, // closed since it was listed
+            Ok((lease, Some(_))) if is_live(&lease, now) => {
+                let last = lease.timestamp_ms.saturating_add(lease.max_duration_ms);
+                protected.windows.push((lease.timestamp_ms, last));
+                continue;
+            }
+            Ok((_, Some(_))) => {
+                delete_best_effort(backend, key).await;
+                continue;
+            }
+            Err(error) => error,
+        };
+        let honoured = if let Some((opened_ms, duration_ms)) = window_in_key(key) {
+            let age = now.saturating_sub(opened_ms);
+            let honoured = age <= duration_ms && age < max_age_ms;
+            if honoured {
+                let last = opened_ms.saturating_add(duration_ms);
+                protected.windows.push((opened_ms, last));
+            }
+            honoured
+        } else {
+            let lease = key.strip_prefix(&lease_prefix).unwrap_or(key);
+            // The earliest, since two sweeps may each have stored theirs. One in the
+            // future came from a clock that was ahead, and would hold for longer.
+            let seen_at_ms = first_seen
+                .iter()
+                .filter(|seen| seen.lease == lease && seen.at_ms <= now)
+                .map(|seen| seen.at_ms)
+                .min();
+            if seen_at_ms.is_none() {
+                record_first_seen(backend, cipher, lease, now).await;
+            }
+            let honoured = now.saturating_sub(seen_at_ms.unwrap_or(now)) < max_age_ms;
+            protected.everything |= honoured;
+            honoured
+        };
+        let (redacted, cause) = (crate::redact::key(key), crate::redact::cause(error.as_ref()));
+        if honoured {
+            protected.unreadable += 1;
+            tracing::warn!(target: "s3db::snapshot", key = %redacted, cause = %cause, "couldn't read a snapshot lease, keeping the archived versions it may need for now");
+        } else {
+            protected.unreadable_expired += 1;
+            tracing::warn!(target: "s3db::snapshot", key = %redacted, cause = %cause, "couldn't read a snapshot lease, too old by now to protect archived versions");
+        }
+    }
+    let leases: HashSet<&str> = keys.iter().filter_map(|key| key.strip_prefix(&lease_prefix)).collect();
+    for seen in first_seen {
+        if !leases.contains(seen.lease.as_str()) {
+            delete_best_effort(backend, &seen.key).await;
+        }
+    }
+    first_failure.map_or(Ok(protected), Err)
+}
+
+/// Not an error if it fails: the lease is honoured by this sweep, and the wait
+/// starts with the first one that can store this.
+async fn record_first_seen(backend: &dyn Backend, cipher: &Cipher, lease: &str, now: u64) {
+    let key = format!("{UNREADABLE_PREFIX}{now:013}-{lease}");
+    let record = UnreadableLease {
+        format: RecordFormat::CURRENT,
+        first_seen_at_ms: now,
+    };
+    // A `Conflict` is another sweep in the same millisecond.
+    if let Err(error) = put_json(backend, &key, &record, None, cipher).await {
+        tracing::warn!(target: "s3db::snapshot", key = %crate::redact::key(&key), cause = %crate::redact::cause(error.as_ref()), "couldn't record when an unreadable snapshot lease was first seen");
+    }
+}
+
+/// Every currently-registered lease -- one past its own `max_duration_ms` is
+/// excluded (its `ReadSnapshot` was only ever entitled to protection for that
+/// long, whether or not `close` was ever called).
+///
+/// # Errors
+///
+/// Also when any of them can't be read, since the list would lack a snapshot that
+/// may be open. [`crate::gc::sweep`] copes with such a lease, see
+/// [`crate::GcConfig::unreadable_lease_max_age`].
 pub async fn list_leases(backend: &dyn Backend, cipher: &Cipher) -> Result<Vec<SnapshotLease>> {
     let now = now_ms();
     let mut leases = Vec::new();

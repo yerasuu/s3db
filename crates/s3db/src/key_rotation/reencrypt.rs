@@ -23,11 +23,12 @@ use std::collections::{HashMap, HashSet};
 const TXN_PREFIXES: [&str; 2] = [".conf/txn/", ".conf/txn-update/"];
 /// What this crate keeps under `.conf/`. A collection may be there too, so the rest
 /// of it doesn't count.
-const NOT_ENTRIES_PREFIXES: [&str; 5] = [
+const NOT_ENTRIES_PREFIXES: [&str; 6] = [
     ".conf/txn-aborted/",
     ".conf/txn-update-aborted/",
     ".conf/backups/",
     ".conf/snapshots/",
+    ".conf/snapshots-unreadable/",
     ".conf/reencrypted/",
 ];
 /// What it keeps next to the entries of a collection, a blob or an index. No name

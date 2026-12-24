@@ -444,6 +444,20 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 
 ### Collections and maintenance
 
+- One snapshot lease that can't be read (damaged, sealed under another key, or
+  written by a newer release) no longer makes every `gc::sweep` with
+  `history_max_age` fail. The sweep goes on, without pruning what that lease may
+  protect, for the new `GcConfig::unreadable_lease_max_age`
+  (`unreadable_lease_max_age_ms` in a config file, 24 hours by default), and prunes
+  as usual afterwards. `GcReport::snapshot_leases_unreadable` and
+  `snapshot_leases_unreadable_expired` count those leases, each also a warning in the
+  log. They are never deleted. If you open snapshots for longer than 24 hours, set it
+  to at least that long. A sweep still fails when the store doesn't answer.
+- A snapshot's id, and so its lease's key, is now `<opened, ms>-<duration, ms>-<random>`:
+  if the lease can't be read, only the versions it could need are held back. One of
+  v0.7.1 or older doesn't say, so it holds back all of them, counting from the first
+  sweep that can't read it, which that sweep records under
+  `.conf/snapshots-unreadable/`. v0.7.x reads the new leases as before.
 - `Collection::list_all`, `find_all` and `MultiIndex::members_with` no longer leave
   out, without an error, an entry that `CachedBackend` or `RequestCache` remembers as
   absent, read before another process created it. A listed key that reads as

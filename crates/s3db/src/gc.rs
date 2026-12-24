@@ -1,10 +1,11 @@
 //! Background cleanup for one [`Collection`]: retries [`PurgeState::Pending`]
 //! tombstones' underlying deletes, ages out old [`PurgeState::Purged`]
 //! tombstone records, and (opt-in) prunes `.history/` entries past a max
-//! age -- checking [`crate::snapshot::list_leases`] first, so an in-flight
+//! age -- checking every [`crate::snapshot::SnapshotLease`] first, so an in-flight
 //! [`crate::snapshot::ReadSnapshot`] never has a version pulled out from
-//! under it. Expired leases are deleted, and so is what [`crate::migrate`]
-//! recorded of its rewrites once no pending delete can need it. History is pruned for deleted entries too, except the version a
+//! under it. A lease that can't be read holds pruning back too, for
+//! [`GcConfig::unreadable_lease_max_age`] at most. Expired leases are deleted, and
+//! so is what [`crate::migrate`] recorded of its rewrites once no pending delete can need it. History is pruned for deleted entries too, except the version a
 //! tombstone still names for [`Collection::restore`]. An archive of the value an entry holds right now
 //! stays as well, since a `delete` starting at any moment would rely on it.
 //! A version whose time was lost ages from the first sweep that finds it, and a
@@ -52,6 +53,19 @@ pub struct GcConfig {
     /// time since a sweep with this set first found it.
     #[serde(rename = "history_max_age_ms", with = "crate::serde_duration::optional")]
     pub history_max_age: Option<Duration>,
+    /// How long a [`crate::ReadSnapshot`] whose lease can't be read (damaged, sealed
+    /// under another key, or written by a newer version of this crate) still keeps
+    /// the archived versions it may need. 24 hours by default; with zero, never.
+    ///
+    /// It counts from when the snapshot was opened, and only up to its own duration.
+    /// A lease of v0.7.1 or older doesn't tell either of them unless it is read: it
+    /// keeps every version, counting from the first sweep that couldn't read it.
+    ///
+    /// A snapshot still open after this may miss versions, so don't set it below the
+    /// longest duration you open them for. A lease that can be read is always kept to
+    /// its own duration.
+    #[serde(rename = "unreadable_lease_max_age_ms", with = "crate::serde_duration")]
+    pub unreadable_lease_max_age: Duration,
 }
 
 impl GcConfig {
@@ -75,6 +89,13 @@ impl GcConfig {
         self.history_max_age = history_max_age;
         self
     }
+
+    /// Sets [`Self::unreadable_lease_max_age`].
+    #[must_use]
+    pub fn with_unreadable_lease_max_age(mut self, unreadable_lease_max_age: Duration) -> Self {
+        self.unreadable_lease_max_age = unreadable_lease_max_age;
+        self
+    }
 }
 
 impl Default for GcConfig {
@@ -83,6 +104,7 @@ impl Default for GcConfig {
             tombstone_retry_age: Duration::from_secs(60),
             tombstone_purge_age: Duration::from_secs(30 * 24 * 3600),
             history_max_age: None,
+            unreadable_lease_max_age: Duration::from_secs(24 * 3600),
         }
     }
 }
@@ -117,6 +139,15 @@ pub struct GcReport {
     /// [`Collection::forget_history_version`] removes such a record and its version,
     /// for good. The full keys are in the log at debug level.
     pub history_times_unreadable: usize,
+    /// Snapshot leases that can't be read and are still honoured: this sweep pruned
+    /// no archived version that one of them may protect, which for a lease of v0.7.1
+    /// or older is any version. See [`GcConfig::unreadable_lease_max_age`].
+    pub snapshot_leases_unreadable: usize,
+    /// Those past that age, or past their own duration, which protect nothing any
+    /// more. They are never deleted, since a newer version of this crate or another
+    /// key may read them, so every sweep counts them again. To be rid of one, delete
+    /// its object under `.conf/snapshots/`: the full key is in the log at debug level.
+    pub snapshot_leases_unreadable_expired: usize,
 }
 
 /// Runs one sweep over `collection`. See this module's doc comment for what
@@ -134,8 +165,8 @@ pub struct GcReport {
 /// A tombstone whose delete or removal the backend refuses is not an error, nor is
 /// an archived version it doesn't remove or date: they show in the [`GcReport`],
 /// and as a warning in the log. So does a record of when a version was archived
-/// that can't be read. A time without a version that it doesn't remove only shows
-/// in the log.
+/// that can't be read, and a snapshot lease that can't. A time without a version
+/// that it doesn't remove only shows in the log.
 pub async fn sweep(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -175,11 +206,15 @@ pub async fn sweep(
         }
     }
 
-    snapshot::prune_expired_leases(backend, cipher).await;
     migrate::rewrites::prune(backend, cipher, collection).await;
+    let leases = snapshot::sweep_leases(backend, cipher, config.unreadable_lease_max_age).await;
+    if let Ok(leases) = &leases {
+        report.snapshot_leases_unreadable = leases.unreadable;
+        report.snapshot_leases_unreadable_expired = leases.unreadable_expired;
+    }
 
     if let Some(max_age) = config.history_max_age {
-        let leases = snapshot::list_leases(backend, cipher).await?;
+        let leases = leases?;
         let max_age_ms = max_age.as_millis() as u64;
         for name in collection.list_history_names(backend).await? {
             // An overwrite or a delete that didn't land leaves the live value
@@ -219,12 +254,7 @@ pub async fn sweep(
                 if now.saturating_sub(times.aged_from_ms()) <= max_age_ms {
                     continue;
                 }
-                let archived_at_ms = times.archived_at_ms;
-                let protected = leases.iter().any(|lease| {
-                    let window_end = lease.timestamp_ms.saturating_add(lease.max_duration_ms);
-                    archived_at_ms >= lease.timestamp_ms && archived_at_ms <= window_end
-                });
-                if protected {
+                if leases.covers(times.archived_at_ms) {
                     continue; // a live ReadSnapshot might still need this version
                 }
                 // Read here and not from the list taken above: a `delete`
@@ -273,6 +303,9 @@ pub async fn sweep(
                 }
             }
         }
+    } else if let Err(error) = leases {
+        // Leases are shared by the whole bucket, and nothing here depended on them.
+        tracing::warn!(target: "s3db::gc", collection = %collection.prefix, cause = %crate::redact::cause(error.as_ref()), "couldn't go through the snapshot leases");
     }
 
     first_failure.map_or(Ok(report), Err)

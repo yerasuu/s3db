@@ -201,6 +201,11 @@ fn duration_keys_are_named_after_their_unit() {
     let rendered = toml::to_string(&gc).unwrap();
     let back: GcConfig = toml::from_str(&rendered).unwrap();
     assert_eq!(back.history_max_age, Some(ms(3)), "{rendered}");
+
+    let gc: GcConfig = toml::from_str("unreadable_lease_max_age_ms = 7").unwrap();
+    assert_eq!(gc.unreadable_lease_max_age, ms(7));
+    let unset: GcConfig = toml::from_str("").unwrap();
+    assert_eq!(unset.unreadable_lease_max_age, Duration::from_secs(24 * 3600));
 }
 
 #[test]
