@@ -48,7 +48,7 @@ use crate::clock;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, SoftPurge, UPDATE_BASE_BACKOFF};
 use crate::naming::validate_path;
 use crate::ordinal;
-use crate::payload::{get_json, get_json_uncached, put_json};
+use crate::payload::{delete_unchanged, get_json, get_json_uncached, put_json};
 use crate::record_format::{RecordFormat, decode_readable};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -79,6 +79,12 @@ const EXPIRY_PAGE: usize = 500;
 /// whichever sweep finds it finishes the job. What it does record is the entry,
 /// see [`Claim`].
 const CLAIMED_FOR_PURGE_MS: u64 = u64::MAX;
+
+/// What [`clear_expiry`] writes over a deadline it can't delete conditionally,
+/// which says that there is none. No due marker is filed under it, so no sweep
+/// claims the entry while it is there. To v0.7.1 and older it is a deadline that
+/// never comes.
+const CLEARED_MS: u64 = u64::MAX - 1;
 
 /// Milliseconds since the Unix epoch, `0` on a clock set before it.
 pub fn now_ms() -> u64 {
@@ -405,7 +411,10 @@ enum Deadline {
 impl Deadline {
     async fn of(backend: &dyn Backend, collection: &Collection, name: &str, marker: &ReverseMarker) -> Result<Self> {
         if !is_claimed(backend, collection, name, marker).await? {
-            return Ok(Deadline::At(marker.expires_at_ms));
+            return Ok(match marker.expires_at_ms {
+                CLEARED_MS => Deadline::None,
+                expires_at_ms => Deadline::At(expires_at_ms),
+            });
         }
         // A claim on an earlier entry of that name is no deadline of this one.
         let entry_etag = backend.get_uncached(&collection.key(name)?).await?.1;
@@ -497,7 +506,15 @@ pub(crate) async fn restore_expiry(
     }
 }
 
-/// Cancels `name`'s expiry, if it has one. Idempotent.
+/// Cancels `name`'s expiry, if it has one. Idempotent. After an `Ok`, no sweep
+/// deletes the entry unless it is given a deadline again.
+///
+/// On a backend without [`Backend::delete_cas`] (R2, MinIO) the record of the
+/// deadline is first replaced, conditionally, by one that says there is none, and
+/// that one is then removed with a plain delete right after checking that it is
+/// still there. A [`set_expiry`] of the same name that lands between those two
+/// requests is lost although it returned `Ok`: the entry stays, without a
+/// deadline.
 ///
 /// # Errors
 ///
@@ -509,6 +526,10 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
     for _ in 0..MAX_UPDATE_ATTEMPTS {
         let (current, etag) = get_json_uncached::<ReverseMarker>(backend, &reverse_key, cipher).await?;
         let Some(etag) = etag else { return Ok(()) };
+        if current.expires_at_ms == CLEARED_MS {
+            drop_cleared(backend, &reverse_key, &etag).await;
+            return Ok(());
+        }
         // The sweep would go on and delete the entry after an `Ok` from here,
         // unless what it is deleting is gone already.
         if is_claimed(backend, collection, name, &current).await?
@@ -520,7 +541,11 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
         // noticed. Only this marker decides: without it, a due marker left
         // behind is stale and the sweep drops it.
         let due = DueMarkerSeen::read(backend, due_key(collection, name, current.expires_at_ms)?).await?;
-        if backend.delete_cas(&reverse_key, &etag).await? == Cas::Ok {
+        let cancelled = match backend.delete_cas(&reverse_key, &etag).await {
+            Err(e) if is_permanent(&e) => clear_without_delete_cas(backend, cipher, &reverse_key, &etag).await?,
+            outcome => outcome?,
+        };
+        if cancelled == Cas::Ok {
             if current.claim.is_none() {
                 due.drop(backend).await;
             }
@@ -528,6 +553,39 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
         }
     }
     anyhow::bail!("{name}: its expiry kept changing while it was being cancelled, try again")
+}
+
+/// Cancels the deadline at `reverse_key` as it was when `etag` was read.
+///
+/// Checking the marker and then deleting it would not do: a sweep claiming the
+/// entry in between loses its claim but not the delete it is about to send, and
+/// the entry would go after its expiry was cancelled. The write is conditional
+/// on every store, so it is what cancels.
+async fn clear_without_delete_cas(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    reverse_key: &str,
+    etag: &str,
+) -> Result<Cas> {
+    let cleared = ExpiryAt {
+        expires_at_ms: CLEARED_MS,
+    };
+    let cas = put_json(backend, reverse_key, &cleared, Some(etag), cipher).await?;
+    if cas == Cas::Ok
+        && let Ok((marker, Some(etag))) = get_json_uncached::<ReverseMarker>(backend, reverse_key, cipher).await
+        && marker.expires_at_ms == CLEARED_MS
+    {
+        drop_cleared(backend, reverse_key, &etag).await;
+    }
+    Ok(cas)
+}
+
+/// Best-effort: a [`CLEARED_MS`] left behind already says that there is no
+/// deadline, and the next [`set_expiry`] replaces it.
+async fn drop_cleared(backend: &dyn Backend, reverse_key: &str, etag: &str) {
+    if let Err(e) = delete_unchanged(backend, reverse_key, etag).await {
+        tracing::debug!(target: "s3db::ttl", cause = %crate::redact::cause(e.as_ref()), "left the record of a cancelled deadline behind");
+    }
 }
 
 /// Removes every entry whose deadline has passed at `now`, usually

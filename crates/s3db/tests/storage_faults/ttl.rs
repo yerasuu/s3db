@@ -638,6 +638,104 @@ async fn an_entry_rewritten_too_often_while_it_expires_is_still_due() {
     }
 }
 
+/// It used to fail every time, deleting the deadline being conditional.
+#[tokio::test]
+async fn an_expiry_is_cancelled_without_conditional_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = due_entry(dir.path()).await;
+    let refusing = NoConditionalDelete(Arc::clone(&backend));
+    for _ in 0..2 {
+        clear_expiry(&refusing, &cipher, &SESSIONS, "a").await.unwrap();
+        assert_eq!(expiry_of(&refusing, &cipher, &SESSIONS, "a").await.unwrap(), None);
+        assert_eq!(backend.get(DEADLINE).await.unwrap().1, None);
+    }
+    assert_eq!(sweep(&backend, &cipher, &hard()).await.unwrap().expired, 0);
+    assert_eq!(value(&backend, &cipher, "a").await, Some(1));
+
+    set_expiry(&refusing, &cipher, &SESSIONS, "a", at(1_000)).await.unwrap();
+    assert_expires_now(&backend, &cipher, &hard()).await;
+}
+
+/// The plain delete is only a cleanup: the deadline is cancelled before it.
+#[tokio::test]
+async fn an_expiry_is_cancelled_even_if_its_record_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = due_entry(dir.path()).await;
+    let refusing = NoConditionalDelete(Arc::clone(&backend));
+    backend.next(Op::Delete, DEADLINE, Fault::Fail);
+    clear_expiry(&refusing, &cipher, &SESSIONS, "a").await.unwrap();
+    assert!(!backend.has_faults());
+    assert!(backend.get(DEADLINE).await.unwrap().1.is_some());
+
+    assert_eq!(expiry_of(&refusing, &cipher, &SESSIONS, "a").await.unwrap(), None);
+    assert_eq!(sweep(&backend, &cipher, &hard()).await.unwrap().expired, 0);
+    assert_eq!(value(&backend, &cipher, "a").await, Some(1));
+    let manifest = backup_collection(
+        Source::new(backend.as_ref(), &cipher),
+        Destination::new(backend.as_ref(), &cipher),
+        &SESSIONS,
+        "daily",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(manifest.expiry_deadlines, 0);
+
+    clear_expiry(&refusing, &cipher, &SESSIONS, "a").await.unwrap();
+    assert_eq!(backend.get(DEADLINE).await.unwrap().1, None);
+}
+
+/// A sweep that starts between two requests of `clear_expiry`, and is about to
+/// delete the entry when that returns. Checking the deadline and then deleting it
+/// would answer `Ok` here and lose the entry.
+#[tokio::test]
+async fn an_entry_whose_expiry_was_cancelled_outlives_a_sweep_in_between() {
+    for config in [hard(), soft()] {
+        for op in [Op::Delete, Op::Put] {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher) = due_entry(dir.path()).await;
+            let (sweeper, sweep_cipher) = (backend.sibling(), Arc::clone(&cipher));
+            let (deleting, about_to_delete) = tokio::sync::oneshot::channel::<()>();
+            let (go_on, resumed) = tokio::sync::oneshot::channel::<()>();
+            let pause = async move {
+                let _ = deleting.send(());
+                let _ = resumed.await;
+            };
+            sweeper.next(Op::DeleteCas, ENTRY, Fault::After(Box::pin(pause)));
+            let (started, sweeping) = tokio::sync::oneshot::channel();
+            let starts = async move {
+                let mut running = tokio::spawn(async move { sweep(&sweeper, &sweep_cipher, &config).await.unwrap() });
+                // It ends without deleting anything if the entry isn't due anymore.
+                tokio::select! {
+                    _ = about_to_delete => { let _ = started.send(Some(running)); }
+                    report = &mut running => {
+                        assert_eq!(report.unwrap().expired, 0);
+                        let _ = started.send(None);
+                    }
+                }
+            };
+            backend.next(op, DEADLINE, Fault::After(Box::pin(starts)));
+
+            let refusing = NoConditionalDelete(Arc::clone(&backend));
+            let cancelled = clear_expiry(&refusing, &cipher, &SESSIONS, "a").await;
+            assert!(!backend.has_faults(), "{op:?}");
+            let _ = go_on.send(());
+            if let Some(running) = sweeping.await.unwrap() {
+                let report = running.await.unwrap();
+                assert_eq!(report.expired, u64::from(cancelled.is_err()), "{op:?} {report:?}");
+            }
+            let left = value(&backend, &cipher, "a").await;
+            match cancelled {
+                Ok(()) => assert_eq!(left, Some(1), "{op:?} {config:?}"),
+                Err(e) => {
+                    assert!(e.to_string().contains("purging"), "{e:#}");
+                    assert_eq!(left, None, "{op:?} {config:?}");
+                }
+            }
+        }
+    }
+}
+
 /// It used to answer with the mark of the sweep, millions of years ahead.
 #[tokio::test]
 async fn an_entry_being_expired_is_not_reported_as_valid() {

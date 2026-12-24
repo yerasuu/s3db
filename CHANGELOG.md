@@ -490,6 +490,12 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   its deadline back, also if an older version left it claimed, and every sweep
   tries again. A soft expiry no longer leaves the refused delete pending, which
   `gc::sweep` could finish after the deadline had been moved.
+- TTL: `clear_expiry` works on a store without conditional deletes (R2, MinIO),
+  where it always failed, and so does restoring an entry that had no deadline in
+  the backup over one that has. An entry is never deleted by a sweep after its
+  expiry was cancelled. A `set_expiry` of the same name at that very moment can be
+  lost there, which leaves the entry without a deadline; see the function's
+  documentation.
 - TTL: `expiry_of` answers `UNIX_EPOCH`, a deadline that has passed, while a sweep
   is deleting the entry. It used to be a time millions of years ahead, which made
   the entry look valid. It is `None` once that entry is gone, also for one written
