@@ -39,7 +39,7 @@
 //! versions are told apart by etag: with encryption off, on a store whose etag
 //! is a hash of the content (S3), writing the same bytes again is no new version.
 
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, is_permanent};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, SoftPurge, UPDATE_BASE_BACKOFF};
 use crate::naming::validate_path;
@@ -67,10 +67,11 @@ const EXPIRY_PAGE: usize = 500;
 /// `expire_due` would still delete the entry and then wipe out the
 /// "successful" rename along with it.
 ///
-/// A claim outlives the sweep that wrote it when that sweep fails or dies, and
-/// it doesn't record which deadline it replaced. It doesn't need to: it is only
-/// ever written once the entry is due, so whichever sweep finds it finishes
-/// the job. What it does record is the entry, see [`Claim`].
+/// A claim outlives the sweep that wrote it when that sweep dies or can't tell
+/// whether its delete landed, and it doesn't record which deadline it replaced.
+/// It doesn't need to: it is only ever written once the entry is due, so
+/// whichever sweep finds it finishes the job. What it does record is the entry,
+/// see [`Claim`].
 const CLAIMED_FOR_PURGE_MS: u64 = u64::MAX;
 
 /// Milliseconds since the Unix epoch, `0` on a clock set before it.
@@ -606,71 +607,108 @@ impl Purge<'_> {
     /// created after the faster one was done.
     async fn run(mut self, config: &ExpiryConfig) -> Result<DueMarker> {
         let (backend, cipher) = (self.backend, self.cipher);
-        for attempt in 0..MAX_UPDATE_ATTEMPTS {
+        // Why the entry can't be deleted, once that is known.
+        let mut refused = None;
+        let mut attempt = 0;
+        loop {
             let (sealed, entry_etag) = backend.get_uncached(self.entry_key).await?;
             // Read after the entry: a claim still standing now proves that no
             // other sweep had deleted the entry before that read.
             let (marker, marker_etag) = get_json_uncached::<ReverseMarker>(backend, self.reverse_key, cipher).await?;
             let Some(claim_etag) = marker_etag.filter(|_| marker.claim.as_ref() == Some(&self.claim)) else {
-                return Ok(DueMarker::Kept);
+                return refused.map_or(Ok(DueMarker::Kept), Err);
             };
-            if entry_etag.is_some() && entry_etag != self.claim.entry_etag {
-                if self.resumed {
+            if entry_etag.is_some() {
+                let rewritten = entry_etag != self.claim.entry_etag;
+                if rewritten && self.resumed {
                     return self.release(&claim_etag).await;
                 }
-                // Nobody has deleted anything under this claim, so this is the
-                // entry that was due, rewritten since. The claim has to name it
-                // before it goes, for whoever finishes the job if this doesn't.
-                self.claim.entry_etag = entry_etag;
-                if self.write_claim(&claim_etag).await? == Cas::Conflict {
-                    return Ok(DueMarker::Kept);
+                if refused.is_none() && attempt == MAX_UPDATE_ATTEMPTS {
+                    refused = Some(anyhow::anyhow!(
+                        "{}: too many CAS conflicts (gave up after {MAX_UPDATE_ATTEMPTS} attempts)",
+                        self.entry_key
+                    ));
                 }
-                continue;
+                if let Some(refusal) = refused {
+                    if let Err(e) = self.give_back(&claim_etag).await {
+                        tracing::warn!(target: "s3db::ttl", collection = %self.collection.prefix, name = %crate::redact::name(self.name), cause = %crate::redact::cause(e.as_ref()), "couldn't release an entry that was not expired, the next sweep retries it");
+                    }
+                    return Err(refusal);
+                }
+                if rewritten {
+                    // Nobody has deleted anything under this claim, so this is the
+                    // entry that was due, rewritten since. The claim has to name it
+                    // before it goes, for whoever finishes the job if this doesn't.
+                    self.claim.entry_etag = entry_etag;
+                    if self.write_claim(&claim_etag).await? == Cas::Conflict {
+                        return Ok(DueMarker::Kept);
+                    }
+                    attempt += 1;
+                    continue;
+                }
             }
-            let gone = match entry_etag {
-                None => true,
+            let outcome = match entry_etag {
+                None => SoftPurge::Confirmed,
                 Some(_) if config.soft && cipher.open(self.entry_key, &sealed).is_err() => {
-                    return self.unclaim(&claim_etag).await;
+                    return Ok(match self.unclaim(&claim_etag).await? {
+                        Cas::Ok => DueMarker::Unarchivable,
+                        Cas::Conflict => DueMarker::Kept,
+                    });
                 }
                 Some(etag) if config.soft => {
-                    match self
-                        .collection
+                    self.collection
                         .purge_soft(backend, cipher, self.name, &sealed, &etag)
                         .await?
-                    {
-                        SoftPurge::Confirmed => true,
-                        SoftPurge::Unconfirmed(e) => return Err(e),
-                        SoftPurge::Raced => false,
-                    }
                 }
-                Some(etag) => backend.delete_cas(self.entry_key, &etag).await? == Cas::Ok,
+                Some(etag) => match backend.delete_cas(self.entry_key, &etag).await {
+                    Ok(Cas::Ok) => SoftPurge::Confirmed,
+                    Ok(Cas::Conflict) => SoftPurge::Raced,
+                    Err(e) => SoftPurge::Unconfirmed(e),
+                },
             };
-            if gone {
-                self.drop_markers(&claim_etag).await?;
-                return Ok(DueMarker::Expired);
+            match outcome {
+                SoftPurge::Confirmed => {
+                    self.drop_markers(&claim_etag).await?;
+                    return Ok(DueMarker::Expired);
+                }
+                SoftPurge::Unconfirmed(e) if is_permanent(&e) => refused = Some(e),
+                // The delete may still land, and a deadline set meanwhile would
+                // not stop it: the claim stays until a sweep knows.
+                SoftPurge::Unconfirmed(e) => return Err(e),
+                SoftPurge::Raced => {
+                    tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
+                    attempt += 1;
+                }
             }
-            tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
         }
-        anyhow::bail!(
-            "{}: too many CAS conflicts (gave up after {MAX_UPDATE_ATTEMPTS} attempts)",
-            self.entry_key
-        )
+    }
+
+    /// [`Self::unclaim`] for an entry this sweep couldn't delete. The tombstone
+    /// of a soft delete goes first: while it is owed, [`crate::gc::sweep`] could
+    /// delete the entry after its deadline was moved.
+    async fn give_back(&self, claim_etag: &str) -> Result<Cas> {
+        if let Some(etag) = &self.claim.entry_etag {
+            self.collection
+                .withdraw_owed_delete(self.backend, self.cipher, self.name, etag)
+                .await?;
+        }
+        self.unclaim(claim_etag).await
     }
 
     /// Gives the entry its deadline back without the claim. Nothing was deleted
     /// under it, and left there it makes [`set_expiry`] and [`clear_expiry`]
     /// refuse an entry that no sweep is going to remove.
-    async fn unclaim(&self, claim_etag: &str) -> Result<DueMarker> {
+    async fn unclaim(&self, claim_etag: &str) -> Result<Cas> {
         let marker = ExpiryAt {
             expires_at_ms: self.deadline,
         };
-        if put_json(self.backend, self.reverse_key, &marker, Some(claim_etag), self.cipher).await? == Cas::Conflict {
-            return Ok(DueMarker::Kept);
+        let cas = put_json(self.backend, self.reverse_key, &marker, Some(claim_etag), self.cipher).await?;
+        if cas == Cas::Ok {
+            // As in `set_expiry`: a sweep that read another deadline before the
+            // claim may be about to drop this marker as stale.
+            renew_due(self.backend, self.cipher, &self.due_marker.key).await?;
         }
-        // As in `set_expiry`: a sweep that read another deadline before the
-        // claim may be about to drop this marker as stale.
-        renew_due(self.backend, self.cipher, &self.due_marker.key).await?;
-        Ok(DueMarker::Unarchivable)
+        Ok(cas)
     }
 
     /// Ends an earlier sweep's claim without touching the entry, which isn't

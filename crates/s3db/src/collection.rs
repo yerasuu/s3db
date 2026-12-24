@@ -183,8 +183,8 @@ enum Archive {
 pub(crate) enum SoftPurge {
     /// The generation is gone.
     Confirmed,
-    /// The tombstone is written and the delete failed, so whether it landed
-    /// is unknown.
+    /// The tombstone is written and the delete failed. Whether it landed is
+    /// unknown, unless the error is a permanent one: then it didn't.
     Unconfirmed(anyhow::Error),
     /// Another writer changed the entry or its tombstone; nothing was deleted.
     Raced,
@@ -1088,6 +1088,33 @@ impl Collection {
             let _ = put_json(backend, &tombstone_key, &purged, fresh_etag.as_deref(), cipher).await;
         }
         Ok(SoftPurge::Confirmed)
+    }
+
+    /// Settles the tombstone of a [`Self::purge_soft`] of `etag` that deleted
+    /// nothing and is not to be finished later. It stays as the one of a deleted
+    /// entry created again does, until [`crate::gc::sweep`] ages it out: a backend
+    /// that refused the delete can't remove it conditionally either.
+    pub(crate) async fn withdraw_owed_delete(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        etag: &str,
+    ) -> Result<()> {
+        let tombstone_key = self.tombstone_key(name)?;
+        let (tombstone, tomb_etag) = get_json_uncached::<Tombstone>(backend, &tombstone_key, cipher).await?;
+        if tomb_etag.is_some()
+            && tombstone.purge_state == PurgeState::Pending
+            && tombstone.restore_etag.as_deref() == Some(etag)
+        {
+            let settled = Tombstone {
+                purge_state: PurgeState::Purged,
+                ..tombstone
+            };
+            // A conflict is a later delete's tombstone, and that one is owed.
+            put_json(backend, &tombstone_key, &settled, tomb_etag.as_deref(), cipher).await?;
+        }
+        Ok(())
     }
 
     /// The half of [`Self::delete`] for a name with nothing stored: an

@@ -296,6 +296,13 @@ The stored format doesn't change: tables, logs and history of v0.7.x open as the
 - `gc::sweep` no longer prunes a version that is replaced while it runs, if an
   earlier attempt to replace it had failed longer than `history_max_age` ago. A
   `ReadSnapshot` opened in between lost it and answered with the newer value.
+- TTL: an entry whose delete the store refuses, as every one is on an endpoint
+  without conditional deletes (expect it on R2), or that other writers kept
+  changing, no longer stays claimed by the sweep. `set_expiry` refused it from then
+  on, and one rewritten meanwhile lost its deadline and never expired. It now gets
+  its deadline back, also if an older version left it claimed, and every sweep
+  tries again. A soft expiry no longer leaves the refused delete pending, which
+  `gc::sweep` could finish after the deadline had been moved.
 
 ### New APIs
 

@@ -3,7 +3,10 @@ use s3db::backup::{
     BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
 };
 use s3db::ttl::{clear_expiry, expire_due, expiry_of, now_ms, set_expiry};
-use s3db::{Backend, Cas, Cipher, Collection, ExpiryAt, ExpiryConfig, ExpiryReport, get_json, list_all_keys, put_json};
+use s3db::{
+    Backend, Cas, Cipher, Collection, DeleteOutcome, ExpiryAt, ExpiryConfig, ExpiryReport, GcConfig,
+    MAX_UPDATE_ATTEMPTS, get_json, list_all_keys, put_json,
+};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -492,4 +495,113 @@ async fn a_backup_of_an_entry_being_expired_keeps_it_due() {
     let report = expire_due(bucket, &cipher, &SESSIONS, now_ms(), &HARD).await.unwrap();
     assert_eq!(report.expired, 1);
     assert_eq!(value(&backend, &cipher, "a").await, None);
+}
+
+/// The same storage without conditional deletes: they fail for good, as on R2.
+#[derive(Debug)]
+struct NoConditionalDelete(Arc<Faulty>);
+
+#[async_trait::async_trait]
+impl Backend for NoConditionalDelete {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, key: &str) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+        self.0.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> anyhow::Result<Cas> {
+        self.0.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
+        self.0.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
+        self.0.delete_many(keys).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        self.0.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> anyhow::Result<Vec<u8>> {
+        self.0.get_range(key, offset, len).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &std::path::Path) -> anyhow::Result<()> {
+        self.0.put_stream(key, source).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, key: &str, dest: &std::path::Path) -> anyhow::Result<()> {
+        self.0.get_stream(key, dest).await
+    }
+}
+
+/// It used to stay claimed, so its deadline could never be moved again.
+#[tokio::test]
+async fn an_entry_whose_delete_is_refused_takes_a_new_deadline() {
+    for config in [HARD, SOFT] {
+        // Without a claim, and with the one a sweep of v0.7.1 left there.
+        for claimed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher) = due_entry(dir.path()).await;
+            if claimed {
+                backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
+                assert!(sweep(&backend, &cipher, &config).await.is_err());
+            }
+            let refusing = NoConditionalDelete(Arc::clone(&backend));
+            for _ in 0..2 {
+                let swept = expire_due(&refusing, &cipher, &SESSIONS, 2_000, &config).await;
+                let error = format!("{:#}", swept.unwrap_err());
+                assert!(error.contains("no conditional delete"), "{error}");
+                let deadline = expiry_of(&refusing, &cipher, &SESSIONS, "a").await.unwrap();
+                assert_eq!(deadline, Some(1_000), "{config:?} {claimed}");
+            }
+
+            set_expiry(&refusing, &cipher, &SESSIONS, "a", 9_000).await.unwrap();
+            // Nor does anything finish that delete once the store allows it.
+            let gc = GcConfig {
+                tombstone_retry_age: Duration::ZERO,
+                ..GcConfig::default()
+            };
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            s3db::gc::sweep(backend.as_ref(), &cipher, &SESSIONS, &gc)
+                .await
+                .unwrap();
+            assert_eq!(sweep(&backend, &cipher, &config).await.unwrap().expired, 0);
+            assert_eq!(value(&backend, &cipher, "a").await, Some(1), "{config:?} {claimed}");
+
+            set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", 1_000)
+                .await
+                .unwrap();
+            assert_expires_now(&backend, &cipher, &config).await;
+        }
+    }
+}
+
+/// The next sweep used to take the claim for one on an entry deleted since, and
+/// dropped the deadline: the entry never expired.
+#[tokio::test]
+async fn an_entry_rewritten_too_often_while_it_expires_is_still_due() {
+    for config in [HARD, SOFT] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = due_entry(dir.path()).await;
+        for number in 2..=MAX_UPDATE_ATTEMPTS + 1 {
+            let (other, other_cipher) = (backend.sibling(), Arc::clone(&cipher));
+            let rewrites = async move {
+                let (_, etag) = other.get(ENTRY).await.unwrap();
+                let cas = SESSIONS
+                    .put(other.as_ref(), &other_cipher, "a", &number, etag.as_deref())
+                    .await;
+                assert_eq!(cas.unwrap(), Cas::Ok);
+            };
+            backend.next(Op::DeleteCas, ENTRY, Fault::After(Box::pin(rewrites)));
+        }
+
+        let error = sweep(&backend, &cipher, &config).await.unwrap_err();
+        assert!(format!("{error:#}").contains("too many CAS conflicts"), "{error:#}");
+        // Once more before the next sweep.
+        let after = backend.sibling();
+        let (_, etag) = after.get(ENTRY).await.unwrap();
+        let cas = SESSIONS.put(after.as_ref(), &cipher, "a", &0u32, etag.as_deref()).await;
+        assert_eq!(cas.unwrap(), Cas::Ok);
+        assert_expires_now(&after, &cipher, &config).await;
+    }
 }
