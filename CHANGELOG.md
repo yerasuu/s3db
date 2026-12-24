@@ -247,6 +247,11 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   finishes it. A delete the backend doesn't confirm is still an error. To upgrade,
   a function returning `Result<()>` that
   ended in `USERS.delete(&db, &cipher, "ana").await` ends in `.await?; Ok(())`.
+- `Backend::put_stream` and `get_stream` always have a body, which fails with an error
+  that isn't retried. A backend of your own that doesn't stream no longer needs them
+  when some crate of the build enables the `streaming` feature. One that wraps
+  another has to forward them: leaving them out compiles now, and hides that the
+  inner one can stream. Upgrading takes no change.
 
 ### Upgrading and compatibility
 

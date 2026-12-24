@@ -2,8 +2,6 @@ use crate::config::BackendConfig;
 #[cfg(feature = "streaming")]
 use anyhow::Context;
 use anyhow::Result;
-#[cfg(not(feature = "streaming"))]
-use anyhow::bail;
 use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
@@ -323,6 +321,16 @@ pub(crate) async fn get_stream_through_file<B: Backend + ?Sized>(
         .with_context(|| format!("passing on the body of {key}"))
 }
 
+/// What the provided bodies of the streaming methods answer. Permanent, so that
+/// no decorator repeats the call or counts it against the store.
+fn no_streaming(key: &str, method: &str) -> anyhow::Error {
+    permanent(if cfg!(feature = "streaming") {
+        anyhow::anyhow!("{key}: this backend can't stream (Backend::{method} is not implemented)")
+    } else {
+        anyhow::anyhow!("{key}: streaming is disabled (enable s3db's `streaming` cargo feature)")
+    })
+}
+
 /// One storage provider, bound to a single bucket/container/root at
 /// construction time — every method below takes just a `key`, never a
 /// bucket, because there's nothing left to disambiguate once a `Backend` is
@@ -415,16 +423,17 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// crate's `Cargo.toml`): this crate's own default profile assumes small,
     /// uniformly-sized objects (see `json`'s `MAX_OBJECT_BYTES` guard), so
     /// every driver's real chunked-upload code is dead weight, never
-    /// exercised, under that profile. Without the feature this is a provided
-    /// method returning [`anyhow::Error`] ("streaming disabled") instead of a
-    /// required one — a caller that does need it (large binary blobs) just
-    /// enables the feature, no driver has to implement a stub for the other
-    /// case.
-    #[cfg(feature = "streaming")]
-    async fn put_stream(&self, key: &str, source: &Path) -> Result<()>;
-    #[cfg(not(feature = "streaming"))]
-    async fn put_stream(&self, _key: &str, _source: &Path) -> Result<()> {
-        bail!("streaming is disabled (enable s3db's `streaming` cargo feature)")
+    /// exercised, under that profile. A caller that does need it (large binary
+    /// blobs) enables the feature.
+    ///
+    /// The provided body fails with a permanent error, with the feature or
+    /// without it. Were it required under the feature, a backend written
+    /// without it would stop compiling when another crate of the build enables
+    /// it. A decorator has to forward this and [`Self::get_stream`], or it
+    /// hides that what it wraps can stream.
+    async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
+        let _ = source;
+        Err(no_streaming(key, "put_stream"))
     }
     /// Downloads `key`'s raw bytes to `dest`, streaming — the other half of
     /// [`Self::put_stream`]. Missing key is a hard error (`bail`) here,
@@ -432,12 +441,10 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// this already treats "the object exists" as an invariant (a pack the
     /// manifest lists), so this just gives that a clear message instead of
     /// failing later, confusingly, at the decrypt step. Same feature-gating
-    /// as [`Self::put_stream`].
-    #[cfg(feature = "streaming")]
-    async fn get_stream(&self, key: &str, dest: &Path) -> Result<()>;
-    #[cfg(not(feature = "streaming"))]
-    async fn get_stream(&self, _key: &str, _dest: &Path) -> Result<()> {
-        bail!("streaming is disabled (enable s3db's `streaming` cargo feature)")
+    /// and same provided body as [`Self::put_stream`].
+    async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
+        let _ = dest;
+        Err(no_streaming(key, "get_stream"))
     }
     /// [`Self::get_stream`] into a writer instead of a file, so that a sealed
     /// object can be piped into [`crate::Cipher::open_stream_to`] without
@@ -450,7 +457,7 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     ///
     /// The provided body downloads to a temporary file (in
     /// [`std::env::temp_dir`]) with [`Self::get_stream`] and copies it from
-    /// there: correct for any backend, at the cost of one copy of the object
+    /// there: correct for any backend that has that one, at the cost of one copy of the object
     /// on disk while it runs. The drivers and decorators in this crate
     /// override it to use none, except that [`crate::ThrottledBackend`] still
     /// copies when it has no permit to spare; a decorator that doesn't forward
@@ -460,8 +467,9 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
         get_stream_through_file(self, key, dest).await
     }
     #[cfg(not(feature = "streaming"))]
-    async fn get_stream_to(&self, _key: &str, _dest: &mut (dyn AsyncWrite + Send + Unpin)) -> Result<()> {
-        bail!("streaming is disabled (enable s3db's `streaming` cargo feature)")
+    async fn get_stream_to(&self, key: &str, dest: &mut (dyn AsyncWrite + Send + Unpin)) -> Result<()> {
+        let _ = dest;
+        Err(no_streaming(key, "get_stream_to"))
     }
 
     /// Forgets whatever this backend or one it wraps has cached for `key`, so
