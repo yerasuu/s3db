@@ -70,6 +70,26 @@ pub(crate) fn is_permanent(err: &anyhow::Error) -> bool {
     err.downcast_ref::<Permanent>().is_some()
 }
 
+/// Context of the error a write ends in when the store answered it with a
+/// conflict that may come from the write itself, landed by an attempt whose
+/// reply was lost, and the key couldn't be read to tell. A creation ending like
+/// this is no longer owed: the key existed, by this write or by another's.
+#[derive(Debug)]
+pub(crate) struct UnexplainedConflict {
+    pub(crate) key: String,
+}
+
+impl std::fmt::Display for UnexplainedConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "couldn't tell whether the write to {} landed", self.key)
+    }
+}
+
+/// `true` if `err` carries an [`UnexplainedConflict`].
+pub(crate) fn is_unexplained_conflict(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<UnexplainedConflict>().is_some()
+}
+
 /// `true` for an HTTP status a driver already checked that retrying will
 /// never fix: the request itself is at fault (4xx) or asks for something the
 /// server doesn't implement (501) -- as opposed to a timeout (408), a clash

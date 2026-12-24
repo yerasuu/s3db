@@ -26,6 +26,14 @@
 //! one to a key too long for S3: it doesn't stay queued, and one that an earlier
 //! version queued is dropped with a warning.
 //!
+//! A creation (`expected_etag = None`) isn't kept either once the store has
+//! answered it with a conflict, even if [`crate::resilience::RetryBackend`]
+//! reports an error because it couldn't read whose value was there. The key
+//! existed, so the creation had landed or lost to another writer's, and
+//! replaying it could only bring the key back after a deletion. The caller has
+//! the error, and re-reads the key to know which it was. An update that ends the
+//! same way stays queued: its replay conflicts unless its etag is still current.
+//!
 //! What keeps a replay from applying a write twice:
 //!
 //! - An intent is replayed only when nobody in this process owns it. A live
@@ -61,17 +69,19 @@
 //! holds. So its records, its locks and the keys [`crate::txn::run`] creates
 //! leave no intent here; they still get the read-back above.
 //!
-//! What it can't rule out: a write whose outcome stayed unknown (the remote
-//! call and the read-back both failed, or the process died or the call was
-//! cancelled mid-request) that did land, and whose key another process
-//! deleted before the next sweep. The backend keeps no record of a deletion,
-//! so the replay of an `expected_etag = None` ("must not exist") write finds
-//! the key absent and creates it again. A replay whose `expected_etag` is a
-//! version the key returns to with the same etag (identical bytes on a
-//! content-hashed etag) also applies again; sealed bodies carry a random
-//! nonce, so that needs an unencrypted caller. And a caller that got an error
-//! and retried the write itself may see it applied twice, once by its retry
-//! and once by the replay; that is the delivery guarantee this module gives.
+//! What it can't rule out: a write whose outcome stayed unknown (every attempt
+//! at the remote call failed without an answer and so did the read-back, or the
+//! process died or the call was cancelled mid-request) that did land, and whose
+//! key another process deleted before the next sweep. It looks the same as one
+//! that never reached the store and is still owed, so it stays queued. The
+//! backend keeps no record of a deletion, so the replay of an `expected_etag =
+//! None` ("must not exist") write finds the key absent and creates it again. A
+//! replay whose `expected_etag` is a version the key returns to with the same
+//! etag (identical bytes on a content-hashed etag) also applies again; sealed
+//! bodies carry a random nonce, so that needs an unencrypted caller. And a
+//! caller that got an error and retried the write itself may see it applied
+//! twice, once by its retry and once by the replay; that is the delivery
+//! guarantee this module gives.
 //!
 //! Not run automatically: like [`crate::wal::recover_stale`] and
 //! [`crate::txn_update::recover_stale_updates`], calling
@@ -578,6 +588,7 @@ impl SpooledBackend {
     }
 
     async fn redo(&self, pending: PendingWrite) -> Result<()> {
+        let creates = pending.expected_etag.is_none();
         match self.holds(&pending.key, &pending.body).await {
             Ok(true) => return Ok(()),
             // S3 rejects even the read of a key it can't hold, and only the
@@ -586,10 +597,14 @@ impl SpooledBackend {
             Err(e) if !crate::backend::is_permanent(&e) => return Err(e),
             Ok(false) | Err(_) => {}
         }
-        self.inner
+        let replayed = self
+            .inner
             .put_cas(&pending.key, pending.body, pending.expected_etag.as_deref())
-            .await
-            .map(drop)
+            .await;
+        match replayed {
+            Err(e) if !(creates && crate::backend::is_unexplained_conflict(&e)) => Err(e),
+            Ok(_) | Err(_) => Ok(()),
+        }
     }
 
     /// Whether `key` currently stores exactly `body`. A sealed body carries a
@@ -676,7 +691,8 @@ impl Backend for SpooledBackend {
     /// Records the intent, then forwards to `inner`. On `Err`, reads the key
     /// back first: a write that landed with its reply lost returns
     /// `Ok(Cas::Ok)`, and only one whose outcome is still unknown, or that
-    /// didn't land, stays queued for [`SpooledBackend::recover_pending`].
+    /// didn't land, stays queued for [`SpooledBackend::recover_pending`], except
+    /// a creation the store answered with a conflict: the key already existed.
     /// Transaction state is never queued, see this module's doc comment.
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         if NO_REPLAY.try_with(|()| ()).is_ok() {
@@ -702,9 +718,14 @@ impl Backend for SpooledBackend {
             }
             Err(e) => match self.landed_despite_error(&op_id, key).await {
                 Ok(true) => Ok(Cas::Ok),
-                Ok(false) => Err(e),
-                Err(check) => {
-                    tracing::debug!(target: "s3db::spool", key, error = %check, "could not check a failed write");
+                checked => {
+                    if let Err(check) = checked {
+                        tracing::debug!(target: "s3db::spool", key, error = %check, "could not check a failed write");
+                    }
+                    // The key existed, so a replay could only undo a deletion.
+                    if expected_etag.is_none() && crate::backend::is_unexplained_conflict(&e) {
+                        self.spool.clear_intent(&op_id).await?;
+                    }
                     Err(e)
                 }
             },

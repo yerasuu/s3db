@@ -8,6 +8,11 @@
   sent whole, and then tries again. It could wait for as long as the file was
   allowed to take to send: 1 h 48 min per 100 MiB, on each of its four attempts.
   A slow upload that keeps moving still isn't cut.
+- `SpooledBackend`: a creation that ends in the error of a retried write that
+  can't be confirmed is no longer queued. The store had answered that the key
+  existed, so nothing was left to deliver, and `recover_pending` could create the
+  key again after somebody deleted it. A creation that got no answer at all, as
+  during an outage, is still queued.
 
 ## v0.7.1 - 2026-12-24
 

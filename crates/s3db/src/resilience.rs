@@ -58,7 +58,7 @@
 //! [`build_resilient_backend`] returns -- its own invalidation needs to see
 //! the result of a write after retry/throttle have already run, not before.
 
-use crate::backend::{Backend, Cas, DeleteOutcome, retrying, watch_delete};
+use crate::backend::{Backend, Cas, DeleteOutcome, UnexplainedConflict, retrying, watch_delete};
 use crate::cache::{CacheConfig, CachedBackend};
 use crate::metrics::SharedMetrics;
 use anyhow::Context as _;
@@ -532,7 +532,7 @@ impl RetryBackend {
                     return match self.confirm_own_write(key, &body).await {
                         Ok(true) => Ok(Cas::Ok),
                         Ok(false) => Ok(Cas::Conflict),
-                        Err(err) => Err(err.context(format!("couldn't tell whether the write to {key} landed"))),
+                        Err(err) => Err(err.context(UnexplainedConflict { key: key.to_string() })),
                     };
                 }
                 Ok(value) => return Ok(value),
