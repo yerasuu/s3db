@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Backends
+
+- `s3`/`r2`: `put_stream` waits at most 380 s for the answer to a file it has
+  sent whole, and then tries again. It could wait for as long as the file was
+  allowed to take to send: 1 h 48 min per 100 MiB, on each of its four attempts.
+  A slow upload that keeps moving still isn't cut.
+
 ## v0.7.1 - 2026-12-24
 
 ### Upgrading and compatibility

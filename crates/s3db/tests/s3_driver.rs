@@ -5,7 +5,7 @@ use s3db::{Backend, BackendConfig, Cas, DeleteOutcome, RetryBackend, S3Params, b
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::Semaphore;
 
 const ETAG: &str = "\"stub-1\"";
@@ -29,6 +29,9 @@ enum Behaviour {
     PauseInResponseBody,
     /// `PUT` reads its headers, then waits for `release` before the body.
     PauseInRequestBody,
+    /// `PUT` takes a minute of tokio's clock to read each MiB of the body.
+    #[cfg(feature = "streaming")]
+    SlowRequestBody,
     /// `GET` answers `200` with no `ETag` header.
     NoEtag,
     /// `GET` declares the whole body, sends half of it and hangs up.
@@ -48,7 +51,12 @@ struct Stub {
 
 impl Stub {
     async fn start(behaviour: Behaviour, object: Option<&[u8]>) -> (Arc<Stub>, Arc<dyn Backend>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = TcpSocket::new_v4().unwrap();
+        // What the kernel takes in for a stub that isn't reading counts as
+        // sent, so it is kept small next to the bodies.
+        socket.set_recv_buffer_size(64 * 1024).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(16).unwrap();
         let addr = listener.local_addr().unwrap();
         let stub = Arc::new(Stub {
             behaviour,
@@ -133,6 +141,13 @@ impl Stub {
                     *self.object.lock().unwrap() = Some(request.body);
                     format!("HTTP/1.1 200 OK\r\nETag: {ETAG}\r\nContent-Length: 0\r\n\r\n")
                 }
+                // A streamed upload is stored in `aws-chunked` framing.
+                "HEAD" => {
+                    let seen = self.seen.lock().unwrap();
+                    let put = seen.iter().rfind(|r| r.method == "PUT").unwrap();
+                    let len = header(&put.head, "x-amz-decoded-content-length").unwrap_or(put.body.len());
+                    format!("HTTP/1.1 200 OK\r\nETag: {ETAG}\r\nContent-Length: {len}\r\n\r\n")
+                }
                 "DELETE" if stored.is_none() => status(404, "Not Found", "NoSuchKey"),
                 "DELETE" => {
                     *self.object.lock().unwrap() = None;
@@ -156,17 +171,31 @@ impl Stub {
         }
         let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
         let method = head.split(' ').next().unwrap().to_ascii_uppercase();
-        let len = head
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length:"))
-            .map_or(0, |len| len.trim().parse().unwrap());
+        let len = header(&head, "content-length").unwrap_or(0);
         if self.behaviour == Behaviour::PauseInRequestBody && method == "PUT" {
             self.stop_here().await;
         }
         let mut body = vec![0; len];
+        #[cfg(feature = "streaming")]
+        if self.behaviour == Behaviour::SlowRequestBody && method == "PUT" {
+            for part in body.chunks_mut(1 << 20) {
+                socket.read_exact(part).await.ok()?;
+                advance(Duration::from_secs(60)).await;
+            }
+            return Some(Seen { method, head, body });
+        }
         socket.read_exact(&mut body).await.ok()?;
         Some(Seen { method, head, body })
     }
+}
+
+fn header(head: &str, name: &str) -> Option<usize> {
+    let value = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(n, _)| *n == name)?
+        .1;
+    Some(value.trim().parse().unwrap())
 }
 
 fn status(code: u16, reason: &str, error: &str) -> String {
@@ -305,6 +334,60 @@ async fn a_slow_upload_of_a_large_body_completes() {
     advance(Duration::from_secs(600)).await;
     stub.release.add_permits(1);
     assert_eq!(call.await.unwrap().unwrap(), Cas::Ok);
+    assert_eq!(stub.count("PUT"), 1);
+}
+
+#[cfg(feature = "streaming")]
+fn file_of(len: usize) -> tempfile::NamedTempFile {
+    let source = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(source.path(), vec![7u8; len]).unwrap();
+    source
+}
+
+/// 16 MiB are allowed 18 minutes to be sent, which the wait for an answer must
+/// not inherit once they have been. What gives up is the attempt, not the call.
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn an_upload_sent_in_full_and_not_answered_is_retried_within_minutes() {
+    let source = file_of(16 << 20);
+    let (stub, s3) = Stub::start(Behaviour::NeverReply, None).await;
+    let call = tokio::spawn(async move { s3.put_stream("k", source.path()).await });
+    stub.arrived.acquire().await.unwrap().forget();
+    // Lets the driver start its timer before the clock jumps.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    advance(Duration::from_secs(400)).await;
+    let second = tokio::time::timeout(Duration::from_secs(30), stub.arrived.acquire()).await;
+    second.expect("still waiting for the first answer").unwrap().forget();
+    stub.release.add_permits(10);
+    call.await.unwrap().unwrap();
+    assert_eq!(stub.count("PUT"), 2);
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn an_upload_never_answered_is_attempted_four_times() {
+    let source = file_of(16 << 20);
+    let (stub, s3) = Stub::start(Behaviour::NeverReply, None).await;
+    let call = tokio::spawn(async move { s3.put_stream("k", source.path()).await });
+    for _ in 0..4 {
+        let arrived = tokio::time::timeout(Duration::from_secs(30), stub.arrived.acquire()).await;
+        arrived.expect("still waiting for an answer").unwrap().forget();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        advance(Duration::from_secs(400)).await;
+    }
+    let err = call.await.unwrap().unwrap_err();
+    assert!(err.to_string().contains("not answered"), "{err:#}");
+    assert_eq!(stub.count("PUT"), 4);
+}
+
+/// 17 KiB/s for a quarter of an hour. The last MiBs are still in the socket's
+/// buffer when the driver has nothing left to hand over.
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn a_slow_streamed_upload_that_keeps_moving_completes() {
+    let source = file_of(16 << 20);
+    let (stub, s3) = Stub::start(Behaviour::SlowRequestBody, None).await;
+    s3.put_stream("k", source.path()).await.unwrap();
     assert_eq!(stub.count("PUT"), 1);
 }
 

@@ -41,11 +41,17 @@
 //!   that, which [`crate::resilience::RetryBackend`] retries.
 //!
 //! An upload is a single `PutObject`, so [`Backend::put_stream`] stops at
-//! 5 GiB. A write to a key over 1024 bytes, the most S3 and R2 take, is refused
+//! 5 GiB. Each attempt has a minute plus the time the file takes at 16 KiB/s,
+//! and once the file has been handed to the connection the answer has to come
+//! within a minute plus what the last 5 MiB take at that rate, 380 s at most.
+//! A write to a key over 1024 bytes, the most S3 and R2 take, is refused
 //! without being sent. So is a new key holding a character XML 1.0 can't carry
 //! (`U+FFFE`, `U+FFFF`, most control characters): an endpoint that ignores
 //! `encoding-type=url` couldn't list its prefix, and no batch delete can name
 //! it.
+
+#[cfg(feature = "streaming")]
+mod upload;
 
 use crate::backend::{Backend, Cas, DeleteOutcome};
 use crate::config::{R2Params, S3Params};
@@ -90,8 +96,8 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 /// one slow link. The price is that a hung upload of a large in-memory body
 /// takes as long to give up on: the SDK's stalled-stream protection doesn't
 /// notice it, because such a body is handed to the connection in one piece.
-/// Nor does it watch over the wait that follows a body sent whole, a streamed
-/// file's included.
+/// Nor does it watch over the wait that follows a body sent whole, which for a
+/// streamed file [`upload::Watch`] cuts short.
 const MIN_UPLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
 /// `DeleteObjects` caps out at 1000 keys per request — chunking here used to
 /// fall out for free from deleting one `ListObjectsV2` page at a time (a
@@ -381,6 +387,10 @@ fn spool_owner(endpoint_url: Option<&str>, bucket: &str) -> String {
 /// streamed response's headers are in, and from there stalled-stream
 /// protection (on by default) cuts a transfer that stops moving, however long
 /// one that keeps moving takes.
+///
+/// The attempt timeout can't tell sending the body from waiting for the answer,
+/// so a large body sent quickly leaves its whole allowance to the wait.
+/// [`Backend::put_stream`] adds [`upload::Watch`] for that.
 ///
 /// `read_timeout` is left unset on purpose. It measures the same wait as the
 /// attempt timeout, but the HTTP client keeps a separate connection pool per
@@ -706,23 +716,43 @@ impl Backend for S3Backend {
                 source.display()
             )));
         }
-        // Streams the file straight off disk instead of reading it into a
-        // `Vec` first — bounded memory regardless of `source`'s size.
-        let body = ByteStream::from_path(source)
-            .await
-            .with_context(|| format!("opening {} for upload", source.display()))?;
-        self.client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .body(body)
-            .customize()
-            .config_override(
-                aws_sdk_s3::Config::builder().timeout_config(call_timeouts(expected_len, MAX_RETRY_ATTEMPTS)),
-            )
-            .send()
-            .await
-            .with_context(|| format!("uploading {key} to S3"))?;
+        let mut attempts_left = MAX_RETRY_ATTEMPTS;
+        loop {
+            // Streams the file straight off disk instead of reading it into a
+            // `Vec` first — bounded memory regardless of `source`'s size.
+            let body = ByteStream::from_path(source)
+                .await
+                .with_context(|| format!("opening {} for upload", source.display()))?;
+            let watch = upload::Watch::new(expected_len);
+            let request = self
+                .client
+                .put_object()
+                .bucket(&self.bucket)
+                .key(key)
+                .body(body)
+                .customize()
+                .config_override(
+                    aws_sdk_s3::Config::builder()
+                        .retry_config(RetryConfig::standard().with_max_attempts(attempts_left))
+                        .timeout_config(call_timeouts(expected_len, attempts_left)),
+                )
+                .interceptor(watch.clone());
+            let limit = tokio::select! {
+                // An answer that arrives with the limit still counts.
+                biased;
+                sent = request.send() => {
+                    sent.with_context(|| format!("uploading {key} to S3"))?;
+                    break;
+                }
+                limit = watch.unanswered() => limit,
+            };
+            // The SDK would have retried a timeout of its own, but this one
+            // cancels its retry loop, so what it had left is carried over.
+            attempts_left = attempts_left.saturating_sub(watch.attempts());
+            if attempts_left == 0 {
+                bail!("uploading {key} to S3: it was sent in full and not answered in {limit:?}");
+            }
+        }
         // `put_object` returning Ok only means the endpoint accepted and
         // acknowledged the request — it doesn't guarantee the object it now
         // serves back is actually the same length that was sent (seen in

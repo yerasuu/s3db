@@ -18,7 +18,7 @@ default = []
 # every driver's real chunking implementation is dead code, never exercised,
 # under that profile -- less surface to audit. A caller that does need it
 # just enables the feature.
-streaming = []
+streaming = ["dep:http-body"]
 # Opt-in read-only JSON REST server (`rest::serve`) for browsing collections
 # by hand -- off by default: a storage library has no business linking a
 # web framework unless a caller actually asks for it. `tokio/net` is pulled
@@ -64,6 +64,9 @@ aws-sdk-s3 = { version = "1.166.0", default-features = false, features = [
 aws-smithy-runtime-api = { version = "1.23.0", features = ["client"] }
 
 getrandom = "0.4.4"
+# For the S3 driver to see when a streamed upload has been read to its end.
+# Already in the tree through the AWS SDK.
+http-body = { version = "1.1.0", optional = true }
 
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
