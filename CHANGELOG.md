@@ -454,20 +454,18 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - `migrate_entries`: a `delete` that isn't confirmed, from before the migration or
   during it, is no longer lost when its entry is rewritten: `gc::sweep` recorded it
   as done and the entry stayed. The sweep now finishes it, also if the migration
-  was killed or given up with `abandon_migration`. With encryption off, the sweep
-  finds out from what the migration recorded, and may also delete a value equal to
-  the migrated one written while the delete is pending. Each rewritten
+  was killed or given up with `abandon_migration`. Each rewritten
   entry costs one more read, and its nonce is computed as in `reencrypt`.
   `Collection::restore` also works on such an entry after the migration was killed.
-- `migrate_entries`, with encryption off: a `delete` whose process died, or whose
-  requests failed, right after recording it is no longer lost when the migration had
-  already gone past its entry. For that, each rewrite is now recorded: in the cursor
-  (`InProgress::recent` and `PendingRewrite::old_digest`, both new), which grows by
-  up to 50 of them, and then in one more object per 50 entries, under
+- `migrate_entries`: a `delete` whose process died, or whose requests failed, right
+  after recording it is no longer lost when the migration had already gone past its
+  entry, nor when several migrations had. For that, each rewrite is now recorded: in
+  the cursor (`InProgress::recent`, `PendingRewrite::old_sealed` and `new_sealed`, all
+  new), which grows by up to 50 of them, and then in one more object per 50 entries, under
   `<prefix>/.rewrites/`. `gc::sweep` deletes those objects a day later, once no
   delete is pending, for one more list request per sweep. If you migrate a
-  collection you never sweep, they stay: some 250 bytes per entry rewritten. Nothing
-  changes with encryption on.
+  collection you never sweep, they stay: some 350 bytes per entry rewritten.
+  `reencrypt` leaves such an entry for after the sweep, as `SkipReason::PendingDelete`.
 
 - `gc::sweep` counts in `GcReport::tombstones_forgotten` only the tombstones it
   removed. It also counted those whose delete was refused, as on a store without

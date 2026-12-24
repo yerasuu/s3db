@@ -1,26 +1,31 @@
-//! Which entries the migrations of an unencrypted collection rewrote, for the
-//! deletes that find out too late.
+//! Which entries the migrations of a collection rewrote, for the deletes that
+//! find out too late.
 //!
 //! A delete names the version it is for by its etag, in a tombstone. One that
 //! dies right after storing it leaves the rest to a sweep, and if a migration had
 //! rewritten the entry and looked for that tombstone before it was there, nothing
 //! connects the two: the sweep would take the entry for a value written after the
-//! delete. With encryption on the nonce of the entry tells. This is for when
-//! there is none.
+//! delete. With encryption on, the nonce of the entry tells what the last rewrite
+//! replaced, and nothing about the ones before.
+//!
+//! The rewrites are told by the bytes stored. Every object starts with a random
+//! field, or one that depends on what it replaced, so an equal value written by
+//! somebody else is never taken for a rewrite.
 //!
 //! A rewrite is never without a record: [`InProgress::pending`] names it from
 //! before it is made, [`InProgress::recent`] from the save that replaces that one,
 //! and an object under `<prefix>/.rewrites/` from before that list is emptied.
 //! Whoever looks for one goes through them in that order.
 
-use super::{InProgress, PendingRewrite, SchemaState, digest, state_key};
+use super::{InProgress, PendingRewrite, SchemaState, digest, is_made_by, state_key};
 use crate::backend::{Backend, Cas};
-use crate::cipher::{Cipher, EncryptionMode};
+use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{Collection, PurgeState, Tombstone};
 use crate::payload::{get_json_uncached, list_all_keys, put_json};
-use crate::record_format::RecordFormat;
+use crate::record_format::{RecordFormat, decode_readable};
 use anyhow::{Result, bail};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -42,10 +47,6 @@ struct Rewritten {
     rewrites: Vec<PendingRewrite>,
 }
 
-fn are_needed(cipher: &Cipher) -> bool {
-    matches!(cipher.mode(), EncryptionMode::Disabled)
-}
-
 fn rewrites_prefix(collection: &Collection) -> String {
     format!("{}/.rewrites/", collection.prefix)
 }
@@ -59,9 +60,6 @@ pub(super) async fn remember(
     progress: &mut InProgress,
     rewrite: PendingRewrite,
 ) -> Result<()> {
-    if !are_needed(cipher) {
-        return Ok(());
-    }
     progress.recent.push(rewrite);
     if progress.recent.len() >= REWRITES_PER_OBJECT {
         store_recent(backend, cipher, collection, progress).await?;
@@ -103,8 +101,7 @@ pub(super) async fn store_recent(
 }
 
 /// Whether `sealed`, stored at `name`, is what migrations made of the version
-/// `replaced`. Only asked with encryption off: otherwise the nonce tells, and
-/// tells it from an equal value that somebody else wrote.
+/// `replaced`.
 pub(crate) async fn is_migrated_from(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -113,43 +110,79 @@ pub(crate) async fn is_migrated_from(
     sealed: &[u8],
     replaced: &str,
 ) -> Result<bool> {
-    if !are_needed(cipher) {
-        return Ok(false);
-    }
-    let current = digest(&cipher.open(&collection.key(name)?, sealed)?);
+    let current = digest(sealed);
     let (state, _) = get_json_uncached::<SchemaState>(backend, &state_key(collection), cipher).await?;
-    let mut rewrites = Vec::new();
-    if let Some(progress) = state.in_progress {
-        rewrites.extend(progress.pending);
-        rewrites.extend(progress.recent);
-    }
+    let mut rewrites = in_cursor(state);
     rewrites.retain(|rewrite| rewrite.name == name);
-    if leads_to(&rewrites, replaced, &current) {
+    // The first is for a cursor from before v0.8.0, which has no digests of what
+    // was stored.
+    let entry_key = collection.key(name)?;
+    if rewrites
+        .iter()
+        .any(|rewrite| rewrite.old_etag == replaced && is_made_by(cipher, &entry_key, sealed, rewrite))
+        || made_of(&rewrites, name, replaced).contains(current.as_str())
+    {
         return Ok(true);
     }
     for key in list_all_keys(backend, &rewrites_prefix(collection)).await? {
         let (stored, _) = get_json_uncached::<Rewritten>(backend, &key, cipher).await?;
         rewrites.extend(stored.rewrites.into_iter().filter(|rewrite| rewrite.name == name));
     }
-    Ok(leads_to(&rewrites, replaced, &current))
+    Ok(made_of(&rewrites, name, replaced).contains(current.as_str()))
 }
 
-/// Whether `rewrites`, in any order, go from the version `replaced` to a value
-/// with the digest `current`. More than one step if several migrations ran since.
-fn leads_to(rewrites: &[PendingRewrite], replaced: &str, current: &str) -> bool {
-    let mut reached = HashSet::new();
+/// The digests of everything that migrations made of the versions that `deletes`
+/// are for, by entry name and etag.
+///
+/// A record that doesn't open is passed over: the caller goes through the whole
+/// bucket and reports it on its own.
+pub(crate) async fn all_made_of(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    deletes: &[(String, String)],
+) -> Result<HashSet<String>> {
+    let names: HashSet<&str> = deletes.iter().map(|(name, _)| name.as_str()).collect();
+    let state = read_readable::<SchemaState>(backend, cipher, &state_key(collection)).await?;
+    let mut rewrites = state.map(in_cursor).unwrap_or_default();
+    rewrites.retain(|rewrite| names.contains(rewrite.name.as_str()));
+    for key in list_all_keys(backend, &rewrites_prefix(collection)).await? {
+        let stored = read_readable::<Rewritten>(backend, cipher, &key).await?;
+        let stored = stored.into_iter().flat_map(|stored| stored.rewrites);
+        rewrites.extend(stored.filter(|rewrite| names.contains(rewrite.name.as_str())));
+    }
+    let made = deletes.iter().flat_map(|(name, etag)| made_of(&rewrites, name, etag));
+    Ok(made.map(str::to_string).collect())
+}
+
+async fn read_readable<T: DeserializeOwned>(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Option<T>> {
+    let (sealed, _) = backend.get_uncached(key).await?;
+    match cipher.open(key, &sealed) {
+        Ok(plain) => decode_readable(key, &plain),
+        Err(_) => Ok(None),
+    }
+}
+
+fn in_cursor(state: SchemaState) -> Vec<PendingRewrite> {
+    let Some(progress) = state.in_progress else {
+        return Vec::new();
+    };
+    progress.pending.into_iter().chain(progress.recent).collect()
+}
+
+/// What `rewrites`, in any order, made of the version `replaced` of `name`: more
+/// than one object if several migrations ran since.
+fn made_of<'a>(rewrites: &'a [PendingRewrite], name: &str, replaced: &str) -> HashSet<&'a str> {
+    let mut made = HashSet::new();
     loop {
-        let before = reached.len();
-        for rewrite in rewrites {
-            if rewrite.old_etag == replaced || reached.contains(rewrite.old_digest.as_str()) {
-                reached.extend(rewrite.new_digests.iter().map(String::as_str));
+        let before = made.len();
+        for rewrite in rewrites.iter().filter(|rewrite| rewrite.name == name) {
+            if rewrite.old_etag == replaced || made.contains(rewrite.old_sealed.as_str()) {
+                made.extend(rewrite.new_sealed.iter().map(String::as_str));
             }
         }
-        if reached.contains(current) {
-            return true;
-        }
-        if reached.len() == before {
-            return false;
+        if made.len() == before {
+            return made;
         }
     }
 }
@@ -157,9 +190,6 @@ fn leads_to(rewrites: &[PendingRewrite], replaced: &str, current: &str) -> bool 
 /// Deletes the objects that no delete can need any more. Best-effort: what stays
 /// is for the next sweep.
 pub(crate) async fn prune(backend: &dyn Backend, cipher: &Cipher, collection: &Collection) {
-    if !are_needed(cipher) {
-        return;
-    }
     if let Err(error) = try_prune(backend, cipher, collection).await {
         tracing::warn!(target: "s3db::migrate", collection = %collection.prefix, cause = %crate::redact::cause(error.as_ref()), "couldn't remove the old records of what migrations rewrote");
     }

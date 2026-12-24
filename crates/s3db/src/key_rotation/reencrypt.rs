@@ -5,8 +5,9 @@ use super::{ENCRYPTION_CONFIG_KEY, KeyRing, stored, stream_start};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
-use crate::collection::{MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone, UPDATE_BASE_BACKOFF};
+use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone, UPDATE_BASE_BACKOFF};
 use crate::lsm::LeaseRecord;
+use crate::migrate;
 use crate::record_format::{decode_readable, ensure_known};
 use crate::txn::{ABORTED_PREFIX, AbortedAttempt, aborted_key, sealed_hash};
 use anyhow::Result;
@@ -82,9 +83,14 @@ impl ReencryptReport {
 /// A delete that isn't confirmed while this runs is still owed afterwards, also
 /// if its entry was rewritten and even if this is killed: the next
 /// [`crate::gc::sweep`] finishes it. The sweeping process has to have the current
-/// ring, or the delete stays pending. Not covered is an entry that a run of
-/// v0.7.1 or older rewrote before it was killed, nor a sweep by one of those
-/// releases after a run was: the entry may stay, to be deleted again.
+/// ring, or the delete stays pending. An entry that migrations rewrote while its
+/// delete was pending is left for after that sweep.
+///
+/// Three cases aren't covered, and in them the entry may stay, to be deleted
+/// again: a delete that dies right after recording itself for a version from
+/// before both a migration and this, an entry that a run of v0.7.1 or older
+/// rewrote before it was killed, and a sweep by one of those releases after a run
+/// was.
 ///
 /// **How a rewritten entry is recognised.** Its nonce isn't random: it is
 /// HMAC-SHA256, under a key derived from the active one, of the etag it had, its
@@ -213,6 +219,9 @@ struct Held {
     /// the key is somebody else's.
     aborted: HashMap<String, Vec<String>>,
     pending_deletes: Vec<PendingDelete>,
+    /// Digests of what migrations made of the versions those are for. The sweep
+    /// knows them by these, also when several rewrote one.
+    migrated: HashSet<String>,
 }
 
 struct PendingDelete {
@@ -244,6 +253,7 @@ impl Held {
         rewrites: &mut Rewrites,
     ) -> Result<Self> {
         let mut held = Held::default();
+        let mut deletes = HashMap::<&str, Vec<(String, String)>>::new();
         for key in keys {
             let tombstone_of = tombstone_of(key);
             let is_txn = TXN_PREFIXES.iter().any(|prefix| key.starts_with(prefix));
@@ -274,6 +284,10 @@ impl Held {
                 if tombstone.purge_state == PurgeState::Pending
                     && let Some(etag) = &tombstone.restore_etag
                 {
+                    deletes
+                        .entry(collection)
+                        .or_default()
+                        .push((name.to_string(), etag.clone()));
                     held.pending_deletes.push(PendingDelete {
                         collection: format!("{collection}/"),
                         name: name.to_string(),
@@ -295,6 +309,11 @@ impl Held {
                     held.in_transaction.extend(record.ops.into_iter().map(|op| op.key));
                 }
             }
+        }
+        for (collection, deletes) in deletes {
+            let collection = Collection::new_owned(collection.to_string());
+            let made = migrate::rewrites::all_made_of(backend, cipher, &collection, &deletes).await?;
+            held.migrated.extend(made);
         }
         Ok(held)
     }
@@ -319,6 +338,9 @@ impl Held {
                 .is_some_and(|rest| rest.contains(&pending.name))
                 && (pending.etag == etag || cipher.is_reseal_of_version(key, sealed, &pending.etag).unwrap_or(false))
         }) {
+            return Some(SkipReason::PendingDelete);
+        }
+        if !self.migrated.is_empty() && self.migrated.contains(&migrate::digest(sealed)) {
             return Some(SkipReason::PendingDelete);
         }
         // Its holder takes a lease that changed for one it lost. One of a later

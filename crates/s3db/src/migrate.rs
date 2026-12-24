@@ -50,13 +50,13 @@
 //! on, even if its rewrite had landed: replaced since by a value in the new
 //! shape, it goes through the transform again.
 //!
-//! **What was rewritten stays on record for a while, with encryption off.** A
-//! [`Collection::delete`] can fail right after recording that it is for a version
-//! already rewritten, and nothing else would tell a sweep that the entry is still
-//! the one to delete. Each rewrite is kept in the cursor and then, 50 at a time,
-//! in an object under `<prefix>/.rewrites/`. [`crate::gc::sweep`] deletes those a
-//! day later, once no delete is pending. Nothing else does, so a collection that
-//! is never swept keeps them.
+//! **What was rewritten stays on record for a while.** A [`Collection::delete`]
+//! can fail right after recording that it is for a version already rewritten, and
+//! nothing else would tell a sweep that the entry is still the one to delete. Each
+//! rewrite is kept in the cursor and then, 50 at a time, in an object under
+//! `<prefix>/.rewrites/`. [`crate::gc::sweep`] deletes those a day later, once no
+//! delete is pending. Nothing else does, so a collection that is never swept keeps
+//! them.
 //!
 //! **Archived versions are a separate, explicit pass.** [`migrate_entries`]
 //! leaves everything under `.history/` as it was written, because an archive is
@@ -110,10 +110,10 @@ pub struct PendingRewrite {
     /// noticing that something else wrote the entry since: encrypting it again
     /// changes it too.
     pub old_etag: String,
-    /// As [`Self::new_digests`], of the value [`Self::old_etag`] had. Empty in a
-    /// record from before v0.8.0.
+    /// SHA-256 of the object [`Self::old_etag`] names, in hex and as it was stored,
+    /// encryption included. Empty in a record from before v0.8.0.
     #[serde(default)]
-    pub old_digest: String,
+    pub old_sealed: String,
     /// SHA-256 of every value sent for this entry and not confirmed, in hex and
     /// before encryption. The entry holding one of them means the rewrite landed.
     ///
@@ -121,6 +121,10 @@ pub struct PendingRewrite {
     /// still land. No `#[serde(default)]`: without it nothing tells whether the
     /// rewrite landed, and guessing would transform an entry twice or never.
     pub new_digests: Vec<String>,
+    /// As [`Self::old_sealed`], of the objects sent in place of that one. Unlike
+    /// [`Self::new_digests`], tells them from an equal value of somebody else's.
+    #[serde(default)]
+    pub new_sealed: Vec<String>,
 }
 
 /// A migration that started and hasn't finished — the resume cursor.
@@ -146,8 +150,8 @@ pub struct InProgress {
     /// [`migrate_entries`]).
     #[serde(default)]
     pub pending: Option<PendingRewrite>,
-    /// With encryption off, the last rewrites of [`migrate_entries`] that aren't
-    /// yet in an object under `.rewrites/` (see the module doc). Otherwise empty.
+    /// The last rewrites of [`migrate_entries`] that aren't yet in an object under
+    /// `.rewrites/` (see the module doc).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent: Vec<PendingRewrite>,
 }
@@ -393,16 +397,17 @@ pub async fn abandon_migration(
 ) -> Result<InProgress> {
     let key = state_key(collection);
     let (mut state, etag) = get_json::<SchemaState>(backend, &key, cipher).await?;
-    let Some(mut abandoned) = state.in_progress.take_if(|progress| progress.version == version) else {
+    let Some(abandoned) = state.in_progress.take_if(|progress| progress.version == version) else {
         bail!("abandon_migration: {key} has no unfinished migration for version {version}");
     };
-    // Before the cursor goes: with encryption off, nothing else tells what the
-    // entry was rewritten from.
-    if let Some(pending) = abandoned.pending.clone() {
+    // Before the cursor goes, since it is what tells what the entry was rewritten
+    // from.
+    let mut kept = abandoned.clone();
+    if let Some(pending) = kept.pending.take() {
         keep_delete_owed(backend, cipher, collection, &pending.name, &pending, None).await?;
-        rewrites::remember(backend, cipher, collection, &mut abandoned, pending).await?;
+        rewrites::remember(backend, cipher, collection, &mut kept, pending).await?;
     }
-    rewrites::store_recent(backend, cipher, collection, &mut abandoned).await?;
+    rewrites::store_recent(backend, cipher, collection, &mut kept).await?;
     if put_json(backend, &key, &state, etag.as_deref(), cipher).await? == Cas::Conflict {
         bail!("abandon_migration: {key} changed underneath this call, nothing was abandoned");
     }
@@ -439,13 +444,9 @@ pub async fn abandon_migration(
 /// from before the migration or during it, is still owed afterwards: the next
 /// [`crate::gc::sweep`] finishes it, and [`Collection::restore`] brings back the
 /// value as it was before the migration, like any other archive. That holds too
-/// if this is killed. With encryption on, the sweep recognises the entry by its
-/// nonce, as [`crate::key_rotation::reencrypt`] describes, which only tells the
-/// last rewrite: a delete that dies right after this went past its entry is lost
-/// if another migration rewrites the entry before a sweep runs. With encryption
-/// off it goes by what the migrations recorded (see the module doc), which only
-/// tells the contents: a value equal to the migrated one, written by somebody else
-/// while the delete is pending, may be deleted too.
+/// if this is killed, or if other migrations rewrite the entry again before the
+/// sweep runs, which goes by what they recorded (see the module doc). A value that
+/// somebody else writes stays, also if it is equal to the migrated one.
 ///
 /// # Errors
 ///
@@ -874,8 +875,8 @@ enum EntryOutcome {
     Conflicted,
 }
 
-fn digest(plain: &[u8]) -> String {
-    Sha256::digest(plain).iter().map(|byte| format!("{byte:02x}")).collect()
+pub(crate) fn digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 async fn rewrite_one<Old, New, F>(
@@ -912,8 +913,7 @@ where
         // somebody else wrote. When a write's reply is lost, its retry meets
         // what it stored, and the layer that retried may not manage to tell.
         // Unrecognized, that `New` would go through `transform` as an `Old`.
-        let stored_digest = digest(&stored);
-        if pending.new_digests.contains(&stored_digest) {
+        if pending.new_digests.contains(&digest(&stored)) {
             if matches!(record.target, Target::Entries) {
                 keep_delete_owed(backend, cipher, collection, name, &pending, None).await?;
                 rewrites::remember(backend, cipher, collection, progress, pending).await?;
@@ -940,15 +940,23 @@ where
         if !pending.new_digests.contains(&new_digest) {
             pending.new_digests.push(new_digest);
         }
-        pending.old_etag = etag.clone();
-        pending.old_digest = stored_digest;
-        progress.pending = Some(pending.clone());
-        record.save_progress(progress).await?;
-        progress.pending = None;
         // Not just sealed: a delete still owed names the version replaced, and
         // this lets a sweep tell that the new one came from it.
         let resealed = cipher.seal(&entry_key, &new, CompressionStrategy::None)?;
         let resealed = cipher.reseal_version(&entry_key, &resealed, &etag)?;
+        if pending.old_etag != etag {
+            // Whatever was sent to replace another version can't land any more.
+            pending.new_sealed.clear();
+        }
+        let new_sealed = digest(&resealed);
+        if !pending.new_sealed.contains(&new_sealed) {
+            pending.new_sealed.push(new_sealed);
+        }
+        pending.old_etag = etag.clone();
+        pending.old_sealed = digest(&sealed);
+        progress.pending = Some(pending.clone());
+        record.save_progress(progress).await?;
+        progress.pending = None;
         if backend.put_cas(&entry_key, resealed, Some(&etag)).await? == Cas::Ok {
             if matches!(record.target, Target::Entries) {
                 keep_delete_owed(backend, cipher, collection, name, &pending, Some(&sealed)).await?;
@@ -957,6 +965,21 @@ where
             return Ok(EntryOutcome::Rewritten);
         }
         attempts += 1;
+    }
+}
+
+/// Whether `entry`, stored at `key`, is what `rewrite` left there. The nonce tells,
+/// also after a `reencrypt`. With encryption off there is none, and a cursor from
+/// before v0.8.0 only has the contents.
+fn is_made_by(cipher: &Cipher, key: &str, entry: &[u8], rewrite: &PendingRewrite) -> bool {
+    match cipher.mode() {
+        EncryptionMode::Disabled if !rewrite.new_sealed.is_empty() => rewrite.new_sealed.contains(&digest(entry)),
+        EncryptionMode::Disabled => cipher
+            .open(key, entry)
+            .is_ok_and(|plain| rewrite.new_digests.contains(&digest(&plain))),
+        _ => cipher
+            .is_reseal_of_version(key, entry, &rewrite.old_etag)
+            .unwrap_or(false),
     }
 }
 
@@ -1012,15 +1035,8 @@ async fn keep_delete_owed(
     let (entry, Some(etag)) = backend.get_uncached(&entry_key).await? else {
         return Ok(());
     };
-    // The same value may also be somebody else's, who wants it to stay. Only the
-    // nonce tells, and with encryption off there is none.
-    let is_rewrite = match cipher.mode() {
-        EncryptionMode::Disabled => cipher
-            .open(&entry_key, &entry)
-            .map(|plain| rewrite.new_digests.contains(&digest(&plain))),
-        _ => cipher.is_reseal_of_version(&entry_key, &entry, &rewrite.old_etag),
-    };
-    if !is_rewrite.unwrap_or(false) {
+    // The same value may also be somebody else's, who wants it to stay.
+    if !is_made_by(cipher, &entry_key, &entry, rewrite) {
         return Ok(());
     }
     // In the old shape, as the rest of the history until `migrate_history`.

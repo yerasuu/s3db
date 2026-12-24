@@ -139,6 +139,7 @@ Object keys are stored as they are, so listing the bucket shows:
 |---|---|
 | `<prefix>/<name>.json` | collection prefix and entry name; blobs alike |
 | `<prefix>/.history/<name>/…`, `.deleted/`, `.created/` | which entries have archived versions, were deleted or were created |
+| `<prefix>/.rewrites/<time>.json` | when a migration ran and roughly how many entries it rewrote |
 | `<prefix>/.expiry/<deadline>/<name>.json`, `.expiry-at/` | which entries expire, and when |
 | `<root>/<kind>/<value>.json` | each value in a `SecondaryIndex` or `ShardedIndex` (the latter under a shard directory) |
 | `<root>/<kind>/<value>/<member>.json` | every value of a `MultiIndex` with all its members: who is in which group |
