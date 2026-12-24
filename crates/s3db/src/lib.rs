@@ -58,6 +58,7 @@ mod naming;
 pub mod ordinal;
 pub mod payload;
 pub mod range;
+mod record_format;
 mod redact;
 mod reindex;
 pub mod request_cache;
@@ -106,6 +107,7 @@ pub use payload::{
     put_json,
 };
 pub use range::RangeBackend;
+pub use record_format::RecordFormat;
 pub use reindex::{ReindexConflict, ReindexReport};
 pub use request_cache::RequestCache;
 pub use resilience::{

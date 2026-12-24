@@ -7,6 +7,7 @@ use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone, UPDATE_BASE_BACKOFF};
 use crate::lsm::LeaseRecord;
+use crate::record_format::{decode_readable, ensure_known};
 use crate::txn::{ABORTED_PREFIX, AbortedAttempt, aborted_key, sealed_hash};
 use anyhow::Result;
 use serde::Deserialize;
@@ -267,7 +268,7 @@ impl Held {
                 continue;
             };
             if let Some((collection, name)) = tombstone_of {
-                let Ok(tombstone) = crate::msgpack::from_slice::<Tombstone>(&plain) else {
+                let Some(tombstone) = decode_readable::<Tombstone>(&key, &plain)? else {
                     continue;
                 };
                 if tombstone.purge_state == PurgeState::Pending
@@ -281,13 +282,18 @@ impl Held {
                 }
                 rewrites.add_earlier_tombstone(&key, tombstone);
             } else if is_aborted {
-                if let Ok(attempt) = crate::msgpack::from_slice::<AbortedAttempt>(&plain) {
+                if let Some(attempt) = decode_readable::<AbortedAttempt>(&key, &plain)? {
                     for write in attempt.writes {
                         held.aborted.entry(write.key).or_default().push(write.sealed_hash);
                     }
                 }
-            } else if let Ok(record) = crate::msgpack::from_slice::<TxnKeys>(&plain) {
-                held.in_transaction.extend(record.ops.into_iter().map(|op| op.key));
+            } else {
+                // `TxnKeys` is not the record's own type, so it would read the
+                // keys of one whose later format gives them another meaning.
+                ensure_known(&key, &plain)?;
+                if let Ok(record) = crate::msgpack::from_slice::<TxnKeys>(&plain) {
+                    held.in_transaction.extend(record.ops.into_iter().map(|op| op.key));
+                }
             }
         }
         Ok(held)
@@ -315,13 +321,13 @@ impl Held {
         }) {
             return Some(SkipReason::PendingDelete);
         }
-        // Its holder takes a lease that changed for one it lost.
+        // Its holder takes a lease that changed for one it lost. One of a later
+        // format counts as held: nothing here can tell that it isn't.
         let lease_in_use = key.ends_with(WRITER_LEASE_NAME)
-            && cipher
-                .open(key, sealed)
-                .ok()
-                .and_then(|plain| crate::msgpack::from_slice::<LeaseRecord>(&plain).ok())
-                .is_some_and(|lease| !lease.is_expired(now_ms()));
+            && cipher.open(key, sealed).is_ok_and(|plain| {
+                decode_readable::<LeaseRecord>(key, &plain)
+                    .map_or(true, |lease| lease.is_some_and(|lease| !lease.is_expired(now_ms())))
+            });
         lease_in_use.then_some(SkipReason::HeldLease)
     }
 }

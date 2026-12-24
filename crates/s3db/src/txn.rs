@@ -83,6 +83,7 @@ use crate::clock::now_ms;
 use crate::payload::{
     delete_best_effort, delete_unchanged, ensure_storable, get_json_uncached, list_all_keys, put_json,
 };
+use crate::record_format::RecordFormat;
 use crate::spool::without_replay;
 use crate::typed_value::{self, Packed};
 use anyhow::{Result, bail};
@@ -178,6 +179,9 @@ enum TxnStatus {
 /// is an implementation detail, not something anyone needs to reason about.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct TxnRecord {
+    /// See [`crate::RecordFormat`].
+    #[serde(default)]
+    format: RecordFormat,
     txn_id: String,
     status: TxnStatus,
     started_at_ms: u64,
@@ -225,6 +229,9 @@ impl TxnRecord {
 /// to recognize a write of its that lands later.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct AbortedAttempt {
+    /// See [`crate::RecordFormat`].
+    #[serde(default)]
+    format: RecordFormat,
     pub(crate) writes: Vec<OwnWrite>,
 }
 
@@ -491,6 +498,7 @@ pub async fn run_with_publisher(
     let txn_id = random_txn_id()?;
     let record_key = txn_key(&txn_id);
     let record = TxnRecord {
+        format: RecordFormat::CURRENT,
         txn_id: txn_id.clone(),
         status: TxnStatus::Preparing,
         started_at_ms: now_ms(),
@@ -732,6 +740,7 @@ async fn retire_record(backend: &dyn Backend, cipher: &Cipher, key: &str, record
         && let Some(aborted_key) = aborted_key(key)
     {
         let attempt = AbortedAttempt {
+            format: RecordFormat::CURRENT,
             writes: record.writes().collect(),
         };
         // A conflict means a sweep that didn't get to delete the record, or is

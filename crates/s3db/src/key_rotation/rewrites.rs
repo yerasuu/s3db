@@ -4,6 +4,7 @@
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::collection::{Collection, Tombstone};
+use crate::record_format::decode_readable;
 use crate::txn::sealed_hash;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -87,11 +88,10 @@ impl Rewrites {
     ) -> Result<()> {
         let (sealed, tombstone_etag) = backend.get_uncached(tombstone_key).await?;
         // One that doesn't open is in the report already, or somebody else's.
-        let Some(tombstone) = cipher
-            .open(tombstone_key, &sealed)
-            .ok()
-            .and_then(|plain| crate::msgpack::from_slice::<Tombstone>(&plain).ok())
-        else {
+        let Ok(plain) = cipher.open(tombstone_key, &sealed) else {
+            return Ok(());
+        };
+        let Some(tombstone) = decode_readable::<Tombstone>(tombstone_key, &plain)? else {
             return Ok(());
         };
         let Some(old_etag) = tombstone.restore_etag.as_deref() else {

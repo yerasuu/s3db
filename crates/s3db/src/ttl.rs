@@ -48,7 +48,8 @@ use crate::clock;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, SoftPurge, UPDATE_BASE_BACKOFF};
 use crate::naming::validate_path;
 use crate::ordinal;
-use crate::payload::{get_json, get_json_uncached, open_json, put_json};
+use crate::payload::{get_json, get_json_uncached, put_json};
+use crate::record_format::{RecordFormat, decode_readable};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -95,6 +96,9 @@ pub struct ExpiryAt {
 /// the sweep deleting the entry, if there is one.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ReverseMarker {
+    /// See [`crate::RecordFormat`].
+    #[serde(default)]
+    format: RecordFormat,
     expires_at_ms: u64,
     /// Missing in a claim written by v0.6.3 or older. Nothing tells what that
     /// one covers, so it is finished on whatever the name holds, as it was then.
@@ -277,7 +281,11 @@ pub(crate) async fn set_expiry_ms(
         match put_json(
             backend,
             &reverse_key,
-            &ExpiryAt { expires_at_ms },
+            &ReverseMarker {
+                format: RecordFormat::CURRENT,
+                expires_at_ms,
+                claim: None,
+            },
             reverse_etag.as_deref(),
             cipher,
         )
@@ -399,7 +407,9 @@ pub async fn expiry_of(
     collection: &Collection,
     name: &str,
 ) -> Result<Option<SystemTime>> {
-    let (value, etag) = get_json::<ExpiryAt>(backend, &expiry_at_key(collection, name)?, cipher).await?;
+    // As what is stored there, not as `ExpiryAt`, which takes any record with a
+    // deadline in it, one of a later format included.
+    let (value, etag) = get_json::<ReverseMarker>(backend, &expiry_at_key(collection, name)?, cipher).await?;
     Ok(etag.and_then(|_| UNIX_EPOCH.checked_add(Duration::from_millis(value.expires_at_ms))))
 }
 
@@ -440,12 +450,16 @@ pub(crate) async fn restore_expiry(
     let (sealed, etag) = backend.get_uncached(&key).await?;
     // Failing over one that can't be read would leave the restore unfinished for
     // good, and it is being replaced anyway. A `Conflict` is another one's, read
-    // again below.
-    if let Some(etag) = etag
-        && let Err(e) = open_json::<ReverseMarker>(&key, (sealed, None), cipher)
-    {
-        tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "replacing a deadline that can't be read with the backup's");
-        let _ = backend.delete_cas(&key, &etag).await?;
+    // again below. One of a later format is not damage, and stays.
+    if let Some(etag) = etag {
+        let readable = match cipher.open(&key, &sealed) {
+            Ok(plain) => decode_readable::<ReverseMarker>(&key, &plain)?.is_some(),
+            Err(_) => false,
+        };
+        if !readable {
+            tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(name), "replacing a deadline that can't be read with the backup's");
+            let _ = backend.delete_cas(&key, &etag).await?;
+        }
     }
     match backed_up {
         Some(expires_at_ms) => set_expiry_ms(backend, cipher, collection, name, expires_at_ms).await,
@@ -654,6 +668,7 @@ struct Purge<'a> {
 impl Purge<'_> {
     async fn write_claim(&self, marker_etag: &str) -> Result<Cas> {
         let marker = ReverseMarker {
+            format: RecordFormat::CURRENT,
             expires_at_ms: CLAIMED_FOR_PURGE_MS,
             claim: Some(self.claim.clone()),
         };
@@ -760,8 +775,10 @@ impl Purge<'_> {
     /// under it, and left there it makes [`set_expiry`] and [`clear_expiry`]
     /// refuse an entry that no sweep is going to remove.
     async fn unclaim(&self, claim_etag: &str) -> Result<Cas> {
-        let marker = ExpiryAt {
+        let marker = ReverseMarker {
+            format: RecordFormat::CURRENT,
             expires_at_ms: self.deadline,
+            claim: None,
         };
         let cas = put_json(self.backend, self.reverse_key, &marker, Some(claim_etag), self.cipher).await?;
         if cas == Cas::Ok {

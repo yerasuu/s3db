@@ -1,0 +1,86 @@
+//! The format number of this crate's own records in a bucket: transaction
+//! records, locks, tombstones, cursors, leases and markers. Never of a caller's
+//! values, whose shape is theirs.
+//!
+//! A record stores it as `format`. One written by v0.7.x or older has no such
+//! field, which reads as format 0. A later version that changes what a record
+//! means stores a higher number, and this one then refuses the record instead of
+//! reading the fields it knows and writing it back without the rest.
+
+use anyhow::{Result, bail};
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// What this version writes, and the highest it reads.
+const CURRENT: u32 = 1;
+
+/// The `format` field of a stored record.
+///
+/// It holds nothing: writing a record always stores the format of the version
+/// writing it, and reading one fails if a later version stored it, leaving the
+/// record as it is. Build a record with [`RecordFormat::CURRENT`] or
+/// `..Default::default()`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecordFormat {
+    // Keeps room for the number that was read, should a version need it.
+    _private: (),
+}
+
+impl RecordFormat {
+    pub const CURRENT: RecordFormat = RecordFormat { _private: () };
+}
+
+impl Serialize for RecordFormat {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(CURRENT)
+    }
+}
+
+impl<'de> Deserialize<'de> for RecordFormat {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let stored = u32::deserialize(deserializer)?;
+        if stored > CURRENT {
+            return Err(D::Error::custom(newer(stored)));
+        }
+        Ok(RecordFormat::CURRENT)
+    }
+}
+
+fn newer(stored: u32) -> String {
+    format!(
+        "record in format {stored}, written by a newer version of s3db: this one reads up to {CURRENT}. \
+         Upgrade to use it; it was left as it is"
+    )
+}
+
+/// Only the field every record has in common.
+#[derive(Deserialize)]
+struct Stored {
+    #[serde(default)]
+    format: u32,
+}
+
+/// Decodes the record at `key` for a caller that copes with one it can't read:
+/// `None` for a damaged one.
+///
+/// # Errors
+///
+/// One a later version wrote isn't damage. Taking it for that would have the
+/// caller replace or step over a record that means something.
+pub(crate) fn decode_readable<T: DeserializeOwned>(key: &str, plain: &[u8]) -> Result<Option<T>> {
+    if let Ok(record) = crate::msgpack::from_slice::<T>(plain) {
+        return Ok(Some(record));
+    }
+    ensure_known(key, plain)?;
+    Ok(None)
+}
+
+/// Fails if a later version wrote the record `plain`. For one that is decoded
+/// into something other than its own type, which would not refuse it.
+pub(crate) fn ensure_known(key: &str, plain: &[u8]) -> Result<()> {
+    match crate::msgpack::from_slice::<Stored>(plain) {
+        Ok(Stored { format }) if format > CURRENT => bail!("{key}: {}", newer(format)),
+        // Whatever else is wrong with it is for the caller's own decoding.
+        Ok(_) | Err(_) => Ok(()),
+    }
+}

@@ -6,7 +6,8 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{Archived, Collection, CreatedAt, HistoryTimestamp, Tombstone};
 use crate::naming::validate_path;
-use crate::payload::{get_json_uncached, open_json, put_json};
+use crate::payload::{get_json_uncached, put_json};
+use crate::record_format::decode_readable;
 use crate::ttl::{self, ExpiryAt};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
@@ -78,12 +79,17 @@ async fn later_tombstone(ctx: &RestoreCtx<'_>, key: &str) -> Result<Option<Strin
     if etag.is_none() {
         return Ok(None);
     }
-    match open_json::<Tombstone>(key, (sealed, etag), ctx.dest_cipher) {
-        Ok((tombstone, etag)) => Ok(etag.filter(|_| tombstone.deleted_at_ms >= ctx.started_at_ms)),
+    let tombstone = match ctx.dest_cipher.open(key, &sealed) {
+        Ok(plain) => decode_readable::<Tombstone>(key, &plain)?,
+        Err(_) => None,
+    };
+    match tombstone {
+        Some(tombstone) => Ok(etag.filter(|_| tombstone.deleted_at_ms >= ctx.started_at_ms)),
         // Nothing says when that delete was. Failing would leave the restore
-        // unfinished for good, over an object it doesn't need.
-        Err(e) => {
-            tracing::warn!(target: "s3db::backup", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "couldn't read the tombstone of a restored entry, leaving it");
+        // unfinished for good, over an object it doesn't need. Unless a later
+        // version wrote it: that one does say, to a version that can read it.
+        None => {
+            tracing::warn!(target: "s3db::backup", key = %crate::redact::key(key), "couldn't read the tombstone of a restored entry, leaving it");
             Ok(None)
         }
     }

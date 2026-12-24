@@ -27,6 +27,7 @@ use super::table::MAX_KEY_BYTES;
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::payload::{MAX_OBJECT_BYTES, get_json, put_json};
+use crate::record_format::RecordFormat;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +92,9 @@ impl Generation {
 /// write for a key is always the one found first.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Manifest {
+    /// See [`crate::RecordFormat`].
+    #[serde(default)]
+    pub format: RecordFormat,
     pub sstables: Vec<ManifestEntry>,
     /// Of the last flush. A compaction keeps it: the rows are the same.
     #[serde(default)]

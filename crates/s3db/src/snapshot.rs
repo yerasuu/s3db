@@ -35,6 +35,7 @@ use crate::collection::{Collection, HistoryTimestamp};
 use crate::payload::{
     delete_best_effort, delete_confirmed, get_json, get_json_uncached, list_all_keys, open_json, put_json,
 };
+use crate::record_format::RecordFormat;
 use anyhow::{Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,9 @@ fn lease_key(snapshot_id: &str) -> String {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[non_exhaustive]
 pub struct SnapshotLease {
+    /// See [`crate::RecordFormat`].
+    #[serde(default)]
+    pub format: RecordFormat,
     pub snapshot_id: String,
     pub timestamp_ms: u64,
     pub max_duration_ms: u64,
@@ -82,6 +86,7 @@ impl ReadSnapshot {
     pub async fn open(backend: &dyn Backend, cipher: &Cipher, max_duration: Duration) -> Result<Self> {
         let snapshot_id = random_snapshot_id()?;
         let lease = SnapshotLease {
+            format: RecordFormat::CURRENT,
             snapshot_id,
             timestamp_ms: now_ms(),
             // Truncated instead, a huge duration could come out as a short one.

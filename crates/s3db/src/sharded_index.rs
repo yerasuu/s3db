@@ -64,6 +64,7 @@ use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
 use crate::index::Segment;
 use crate::metrics::{MetricsRecorder, escape_label_value};
 use crate::payload::{decode, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, put_json};
+use crate::record_format::RecordFormat;
 use crate::reindex::{Entities, ReindexReport};
 use crate::shard::shard_of;
 use crate::txn::sealed_hash;
@@ -95,6 +96,9 @@ const LOST_EPOCH_SCAN_KEYS: usize = 1000;
 /// module's doc comment for the two-phase protocol it drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ShardEpoch {
+    /// See [`crate::RecordFormat`].
+    #[serde(default)]
+    pub(crate) format: RecordFormat,
     pub epoch: u32,
     pub prefix_bits: u8,
     /// `Some` only while a rebalance is in flight: the layout entries are

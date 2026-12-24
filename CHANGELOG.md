@@ -292,9 +292,24 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   error under `-D warnings`: `put_cas(..).await?;` hid a `Conflict`, a write that
   didn't happen. To upgrade, look at the value, or write `let _ = ...;` where it
   really doesn't matter.
+- The records this crate keeps in the bucket have a new public field,
+  `format: RecordFormat`: `Tombstone`, `SchemaState`, `SnapshotLease`,
+  `LeaseRecord`, `BackupManifest`, `RestoreProgress` and `BlobManifest`. See
+  Upgrading and compatibility for what it stores.
 
 ### Upgrading and compatibility
 
+- The crate's own records now store a format number, `format: 1`: transaction
+  records and their locks, tombstones, migration state, writer and snapshot leases,
+  deadlines, creation and archive times, backup and blob manifests, restore
+  progress, shard epochs and LSM manifests. Your values are stored as before.
+  Records written by v0.7.x and older have no number and are read as they were;
+  v0.7.x reads the new ones too, ignoring the field. A record with a higher number, from a later version that
+  changed its meaning, is an error ("written by a newer version of s3db") in every
+  call that reads it, and is left as it is: sweeps, recovery, restores and
+  `reencrypt` no longer take one they can't read for a damaged record to step
+  over, replace or delete. That only protects from this version on: v0.7.x has no
+  such check.
 - **Breaking, only with `CipherAlgorithm::Aes256Gcm`:** upgrade readers before
   writers. Everything written with AES-256-GCM, objects and streams, now has a
   format that v0.7.1 and older refuse to open ("unknown cipher algorithm"), never

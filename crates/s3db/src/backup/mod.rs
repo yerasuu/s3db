@@ -68,6 +68,7 @@ use crate::naming::{validate_path, validate_segment};
 #[cfg(doc)]
 use crate::payload::get_json;
 use crate::payload::{get_json_uncached, list_all_keys};
+use crate::record_format::RecordFormat;
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
@@ -99,6 +100,9 @@ pub enum BackupKind {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[non_exhaustive]
 pub struct BackupManifest {
+    /// See [`crate::RecordFormat`].
+    #[serde(default)]
+    pub format: RecordFormat,
     pub backup_id: String,
     /// `None` in a backup taken by 0.7.x or earlier, which didn't record it.
     #[serde(default)]

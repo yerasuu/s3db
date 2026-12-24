@@ -129,6 +129,7 @@ use crate::clock::now_ms;
 use crate::index::Segment;
 use crate::naming::validate_segment;
 use crate::payload::{delete_best_effort, delete_unchanged, encode, ensure_storable, get_json_uncached, list_all_keys};
+use crate::record_format::RecordFormat;
 use crate::spool::without_replay;
 use crate::txn::{put_state, warn_skipped};
 use crate::typed_value::{self, Packed};
@@ -267,6 +268,9 @@ enum UpdateStatus {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct UpdateRecord {
+    /// See [`crate::RecordFormat`].
+    #[serde(default)]
+    format: RecordFormat,
     txn_id: String,
     status: UpdateStatus,
     started_at_ms: u64,
@@ -284,6 +288,9 @@ impl UpdateRecord {
 /// `.locks/sha256.<hex>.json` where that name would be too long.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct LockRecord {
+    /// See [`crate::RecordFormat`].
+    #[serde(default)]
+    format: RecordFormat,
     txn_id: String,
     acquired_at_ms: u64,
 }
@@ -292,6 +299,9 @@ struct LockRecord {
 /// smaller than the record it comes from, so it can't be over the size limit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AbortedOp {
+    /// See [`crate::RecordFormat`].
+    #[serde(default)]
+    format: RecordFormat,
     txn_id: String,
     started_at_ms: u64,
     op: UpdateOp,
@@ -395,6 +405,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
 
     let txn_id = random_txn_id()?;
     let record = UpdateRecord {
+        format: RecordFormat::CURRENT,
         txn_id: txn_id.clone(),
         status: UpdateStatus::Preparing,
         started_at_ms: now_ms(),
@@ -416,6 +427,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     // Phase 2: locks.
     for (held, op) in record.ops.iter().enumerate() {
         let lock = LockRecord {
+            format: RecordFormat::CURRENT,
             txn_id: txn_id.clone(),
             acquired_at_ms: now_ms(),
         };
@@ -649,6 +661,7 @@ async fn set_aside(
     }
     let key = format!("{ABORTED_PREFIX}/{}-{index}.json", record.txn_id);
     let aborted = Some(AbortedOp {
+        format: RecordFormat::CURRENT,
         txn_id: record.txn_id.clone(),
         started_at_ms: record.started_at_ms,
         op: op.clone(),

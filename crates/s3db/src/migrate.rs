@@ -63,6 +63,7 @@ use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
 use crate::clock::now_ms;
 use crate::collection::{Collection, PurgeState, Tombstone};
 use crate::payload::{encode, get_json, get_json_uncached, put_json};
+use crate::record_format::{RecordFormat, decode_readable};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -136,6 +137,9 @@ pub struct InProgress {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SchemaState {
+    /// See [`crate::RecordFormat`].
+    #[serde(default)]
+    pub format: RecordFormat,
     /// Highest migration version applied in full. `0` means "no migration
     /// has ever run here", which is also what an untouched collection reads
     /// as — see [`baseline`] for adopting this on a collection whose data is
@@ -977,8 +981,10 @@ async fn keep_delete_owed(
         Err(error) => return Err(error.context(format!("looking for an unconfirmed delete of {name}"))),
     };
     // One that doesn't open is for the sweep to report.
-    let tombstone = cipher.open(&tombstone_key, &sealed).ok();
-    let tombstone = tombstone.and_then(|plain| crate::msgpack::from_slice::<Tombstone>(&plain).ok());
+    let tombstone: Option<Tombstone> = match cipher.open(&tombstone_key, &sealed) {
+        Ok(plain) => decode_readable(&tombstone_key, &plain)?,
+        Err(_) => None,
+    };
     let Some(tombstone) = tombstone.filter(|tombstone| tombstone.purge_state == PurgeState::Pending) else {
         return Ok(());
     };

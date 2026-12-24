@@ -14,6 +14,7 @@ use crate::collection::Collection;
 #[cfg(test)]
 use crate::collection::Tombstone;
 use crate::payload::{delete_confirmed, get_json, get_json_uncached, put_json};
+use crate::record_format::RecordFormat;
 use crate::ttl;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,9 @@ pub enum RestorePhase {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[non_exhaustive]
 pub struct RestoreProgress {
+    /// See [`crate::RecordFormat`].
+    #[serde(default)]
+    pub format: RecordFormat,
     pub backup_id: String,
     pub started_at_ms: u64,
     pub phase: RestorePhase,

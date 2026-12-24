@@ -69,6 +69,7 @@ use crate::backend::Backend;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::payload::{get_json, get_json_uncached};
+use crate::record_format::RecordFormat;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -87,6 +88,9 @@ fn lease_key(root: &str) -> String {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct LeaseRecord {
+    /// See [`crate::RecordFormat`].
+    #[serde(default)]
+    pub format: RecordFormat,
     /// Whoever the caller says it is — a hostname, a pod name, a uuid. Only
     /// ever compared for equality and shown in errors, so its shape is the
     /// caller's business.
@@ -254,6 +258,7 @@ an LSM table supports one writer; open it read-only to read it",
         }
 
         let record = LeaseRecord {
+            format: RecordFormat::CURRENT,
             holder_id: holder_id.to_string(),
             acquired_at_ms: now,
             renewed_at_ms: now,
@@ -326,6 +331,7 @@ an LSM table supports one writer; open it read-only to read it",
         let key = lease_key(&self.root);
         self.settle_unconfirmed(backend, &key).await?;
         let record = LeaseRecord {
+            format: RecordFormat::CURRENT,
             holder_id: self.holder_id.clone(),
             acquired_at_ms: self.acquired_at_ms,
             renewed_at_ms,

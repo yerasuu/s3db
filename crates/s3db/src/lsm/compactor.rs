@@ -31,6 +31,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::lsm::manifest::{Manifest, ManifestEntry};
+use crate::record_format::RecordFormat;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 
@@ -237,6 +238,7 @@ async fn merge(
     .await;
 
     let compacted = Manifest {
+        format: RecordFormat::CURRENT,
         sstables: new_sstables,
         generation: manifest.generation,
     };

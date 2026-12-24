@@ -50,6 +50,7 @@ use crate::naming::{ensure_creatable, validate_path};
 use crate::payload::{
     MAX_OBJECT_BYTES, SweepReport, get_json, get_json_uncached, list_all_keys, put_json, sweep_prefix,
 };
+use crate::record_format::{RecordFormat, decode_readable};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -89,6 +90,9 @@ pub const MIN_ORPHAN_PART_AGE: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct BlobManifest {
+    /// See [`crate::RecordFormat`].
+    #[serde(default)]
+    pub format: RecordFormat,
     /// Assembled plaintext length. [`Blob::get`] checks what it read
     /// against this rather than trusting that every part showed up.
     pub total_len: u64,
@@ -282,6 +286,7 @@ impl Blob {
         }
 
         let manifest = BlobManifest {
+            format: RecordFormat::CURRENT,
             total_len: body.len() as u64,
             part_bytes: u32::try_from(part_bytes).context("part size does not fit a u32")?,
             parts,
@@ -491,13 +496,14 @@ impl Blob {
             let Some(etag) = etag else {
                 return self.sweep_retired(backend, name, retired).await;
             };
-            let manifest = cipher
-                .open(&manifest_key, &sealed)
-                .and_then(|plain| Ok(crate::msgpack::from_slice::<BlobManifest>(&plain)?));
+            let manifest = match cipher.open(&manifest_key, &sealed) {
+                Ok(plain) => decode_readable::<BlobManifest>(&manifest_key, &plain)?,
+                Err(_) => None,
+            };
             let generation = match manifest {
-                Ok(manifest) => Some(manifest.generation),
-                Err(e) => {
-                    tracing::warn!(target: "s3db::blob", prefix = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "deleting a blob whose manifest can't be read, its parts are left for the orphan sweep");
+                Some(manifest) => Some(manifest.generation),
+                None => {
+                    tracing::warn!(target: "s3db::blob", prefix = %self.prefix, name = %crate::redact::name(name), "deleting a blob whose manifest can't be read, its parts are left for the orphan sweep");
                     None
                 }
             };

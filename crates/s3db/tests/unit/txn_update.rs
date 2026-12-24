@@ -28,6 +28,7 @@ async fn locks(backend: &LocalBackend) -> Vec<String> {
 /// The lock `txn_id` takes on `key` in phase 2.
 async fn hold_lock(backend: &LocalBackend, cipher: &Cipher, key: &str, txn_id: &str) {
     let lock = LockRecord {
+        format: crate::RecordFormat::CURRENT,
         txn_id: txn_id.into(),
         acquired_at_ms: 1,
     };
@@ -89,6 +90,7 @@ async fn recovery_rolls_back_a_stale_preparing_record() {
     let (backend, cipher) = backend_and_cipher(dir.path(), LocalEngine::Files);
     let _ = put_json(&backend, "a", &1i64, None, &cipher).await.unwrap();
     let record = UpdateRecord {
+        format: crate::RecordFormat::CURRENT,
         txn_id: "dead".into(),
         status: UpdateStatus::Preparing,
         started_at_ms: 1,
@@ -125,6 +127,7 @@ async fn recovery_rolls_a_stale_committed_record_forward() {
     // "a" already applied before the crash, "b" did not.
     let _ = put_json(&backend, "a", &2i64, Some(&a_etag), &cipher).await.unwrap();
     let record = UpdateRecord {
+        format: crate::RecordFormat::CURRENT,
         txn_id: "half".into(),
         status: UpdateStatus::Committed,
         started_at_ms: 1,
@@ -178,6 +181,7 @@ async fn apply_recognizes_an_op_already_applied_by_a_prior_attempt() {
         .unwrap();
 
     let record = UpdateRecord {
+        format: crate::RecordFormat::CURRENT,
         txn_id: "retry".into(),
         status: UpdateStatus::Committed,
         started_at_ms: 1,
@@ -201,6 +205,7 @@ async fn recovery_leaves_a_young_transaction_alone() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = backend_and_cipher(dir.path(), LocalEngine::Files);
     let record = UpdateRecord {
+        format: crate::RecordFormat::CURRENT,
         txn_id: "live".into(),
         status: UpdateStatus::Preparing,
         started_at_ms: crate::txn_update::now_ms(),
@@ -232,6 +237,7 @@ async fn an_unlocked_write_is_overwritten_and_reported() {
     // non-participating writer leaves behind.
     let _ = put_json(&backend, "a", &99i64, Some(&a_etag), &cipher).await.unwrap();
     let record = UpdateRecord {
+        format: crate::RecordFormat::CURRENT,
         txn_id: "raced".into(),
         status: UpdateStatus::Committed,
         started_at_ms: 1,
@@ -258,6 +264,7 @@ async fn recovery_finishes_an_abandoned_aborting_record() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = backend_and_cipher(dir.path(), LocalEngine::Files);
     let record = UpdateRecord {
+        format: crate::RecordFormat::CURRENT,
         txn_id: "swept".into(),
         status: UpdateStatus::Aborting,
         started_at_ms: 1,

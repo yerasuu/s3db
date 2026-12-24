@@ -12,6 +12,7 @@ use crate::naming::{ensure_creatable, validate_path};
 use crate::payload::{
     decode, delete_best_effort, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, put_json,
 };
+use crate::record_format::{RecordFormat, decode_readable};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,9 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Tombstone {
+    /// See [`crate::RecordFormat`].
+    #[serde(default)]
+    pub format: RecordFormat,
     pub deleted_at_ms: u64,
     pub purge_state: PurgeState,
     /// The archived-history etag ([`Collection::get_version`]) that held
@@ -61,6 +65,9 @@ pub enum PurgeState {
 /// [`Collection::archive_history_timestamp`]/[`Collection::version_timestamp`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct HistoryTimestamp {
+    /// See [`crate::RecordFormat`].
+    #[serde(default)]
+    pub(crate) format: RecordFormat,
     pub(crate) archived_at_ms: u64,
     /// When the entry this is a version of was created, later than any delete
     /// before it. A version that replaced another one began when that one was
@@ -74,6 +81,7 @@ impl HistoryTimestamp {
     /// What stands in for the times of a value about to be written over. It is
     /// earlier than any snapshot, so none picks the version by it.
     const UNKNOWN: HistoryTimestamp = HistoryTimestamp {
+        format: RecordFormat::CURRENT,
         archived_at_ms: 0,
         created_at_ms: None,
     };
@@ -98,6 +106,9 @@ pub(crate) struct HistoryObject<'a> {
 /// [`Collection::put`]/[`Collection::created_at`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct CreatedAt {
+    /// See [`crate::RecordFormat`].
+    #[serde(default)]
+    format: RecordFormat,
     /// The first time ever. Releases up to 0.6.3 know no other.
     created_at_ms: u64,
     /// The last time, once the entry has been deleted and created again.
@@ -501,6 +512,7 @@ impl Collection {
         }
         let recorded = async {
             let record = CreatedAt {
+                format: RecordFormat::CURRENT,
                 created_at_ms: at_ms,
                 last_created_at_ms: None,
             };
@@ -567,8 +579,10 @@ impl Collection {
         key: &str,
     ) -> Result<(Option<CreatedAt>, Option<String>)> {
         let (sealed, etag) = backend.get_uncached(key).await?;
-        let plain = cipher.open(key, &sealed).ok();
-        let record = plain.and_then(|plain| crate::msgpack::from_slice::<CreatedAt>(&plain).ok());
+        let record = match cipher.open(key, &sealed) {
+            Ok(plain) => decode_readable(key, &plain)?,
+            Err(_) => None,
+        };
         Ok((record, etag))
     }
 
@@ -602,6 +616,7 @@ impl Collection {
                 .max(first.created_at_ms)
                 .max(came_back_at.unwrap_or(0));
             let record = CreatedAt {
+                format: RecordFormat::CURRENT,
                 created_at_ms: first.created_at_ms,
                 last_created_at_ms: (last > first.created_at_ms).then_some(last),
             };
@@ -688,6 +703,7 @@ impl Collection {
     ) -> Result<()> {
         let archived_at_ms = now_ms();
         let record = HistoryTimestamp {
+            format: RecordFormat::CURRENT,
             archived_at_ms,
             // Later, it is that of another entry, created since this version
             // was read.
@@ -749,8 +765,10 @@ impl Collection {
         record_key: &str,
     ) -> Result<(Option<HistoryTimestamp>, Option<String>)> {
         let (sealed, record_etag) = backend.get_uncached(record_key).await?;
-        let plain = cipher.open(record_key, &sealed).ok();
-        let stored = plain.and_then(|plain| crate::msgpack::from_slice::<HistoryTimestamp>(&plain).ok());
+        let stored = match cipher.open(record_key, &sealed) {
+            Ok(plain) => decode_readable(record_key, &plain)?,
+            Err(_) => None,
+        };
         Ok((stored, record_etag))
     }
 
@@ -770,6 +788,7 @@ impl Collection {
             let (stored, record_etag) = self.recorded_times(backend, cipher, &record_key).await?;
             let created_at_ms = self.creation_of_live(backend, cipher, name).await?;
             let record = HistoryTimestamp {
+                format: RecordFormat::CURRENT,
                 archived_at_ms: now_ms(),
                 // The oldest, for a backend whose etags depend only on the
                 // content: with encryption off, the same value stored again
@@ -1080,6 +1099,7 @@ impl Collection {
             return Ok(SoftPurge::Raced);
         }
         let pending = Tombstone {
+            format: RecordFormat::CURRENT,
             deleted_at_ms: now_ms(),
             purge_state: PurgeState::Pending,
             restore_etag,
@@ -1180,6 +1200,7 @@ impl Collection {
         let (tombstone, tomb_etag) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await?;
         if tomb_etag.is_none() {
             let purged = Tombstone {
+                format: RecordFormat::CURRENT,
                 deleted_at_ms: now_ms(),
                 purge_state: PurgeState::Purged,
                 restore_etag: None,

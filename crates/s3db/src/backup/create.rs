@@ -7,6 +7,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{Collection, CreatedAt, Tombstone};
 use crate::payload::{get_json_uncached, list_all_keys, put_json};
+use crate::record_format::RecordFormat;
 use crate::ttl;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -162,6 +163,7 @@ pub async fn backup_collection(
     }
 
     let manifest = BackupManifest {
+        format: RecordFormat::CURRENT,
         backup_id: backup_id.to_string(),
         kind: Some(BackupKind::Collection),
         collection_prefix: collection.prefix.to_string(),

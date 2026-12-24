@@ -35,6 +35,7 @@ async fn rerun_after_partial_crash_treats_the_already_applied_op_as_ours() {
     // distinct from some unrelated write that merely happens to match.
     let sealed: Vec<_> = ops.iter().map(|op| seal_op(&cipher, op).unwrap()).collect();
     let crashed_record = TxnRecord {
+        format: crate::RecordFormat::CURRENT,
         txn_id: "crashed-attempt".to_string(),
         status: TxnStatus::Preparing,
         started_at_ms: 0,
@@ -83,6 +84,7 @@ async fn recover_stale_rolls_back_an_abandoned_transaction() {
     let op = TxnOp::create("a.json".to_string(), &Widget { count: 1 }).unwrap();
     let sealed = seal_op(&cipher, &op).unwrap();
     let record = TxnRecord {
+        format: crate::RecordFormat::CURRENT,
         txn_id: "deadbeef".to_string(),
         status: TxnStatus::Preparing,
         started_at_ms: 0, // arbitrarily old
