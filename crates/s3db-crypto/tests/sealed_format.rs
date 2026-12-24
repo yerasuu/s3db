@@ -35,6 +35,18 @@ fn format(sealed: &[u8]) -> SealedFormat {
     Cipher::sealed_format(sealed).expect("a format some release wrote")
 }
 
+/// A store whose etag is a hash of the content then never uses one twice, which
+/// `s3db::gc` relies on.
+#[test]
+fn the_same_value_sealed_twice_differs_also_without_encryption() {
+    for (cipher, sealed_with) in ciphers() {
+        let seal = || cipher.seal("k", b"value", CompressionStrategy::None).unwrap();
+        let sealed = seal();
+        assert_ne!(sealed, seal(), "{sealed_with:?}");
+        assert_ne!(sealed, cipher.reseal("k", &sealed).unwrap(), "{sealed_with:?}");
+    }
+}
+
 #[test]
 fn what_seal_writes_is_current() {
     for (cipher, sealed_with) in ciphers() {

@@ -1614,7 +1614,10 @@ impl Collection {
             return Ok(Forgotten::Kept);
         };
         // By its etag because the entry may have been created and deleted
-        // again since: that tombstone is a new one, and still needed.
+        // again since: that tombstone is a new one, and still needed. There is no
+        // safe way without `delete_cas`. The key is the same for every delete of
+        // this name, so a plain one can always land on a newer tombstone, however
+        // old this one is and whatever was written over it first.
         Ok(match backend.delete_cas(&tombstone_key, &etag).await {
             Ok(Cas::Ok) => Forgotten::Removed,
             Ok(Cas::Conflict) => Forgotten::Kept,

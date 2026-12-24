@@ -310,23 +310,117 @@ async fn a_time_written_anew_during_the_sweep_is_kept() {
 }
 
 #[tokio::test]
-async fn without_conditional_deletes_times_stay_and_versions_still_age_out() {
+async fn without_conditional_deletes_an_old_time_without_its_version_is_removed() {
+    for encrypted in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (inner, cipher) = Faulty::new(dir.path());
+        let cipher = if encrypted {
+            cipher
+        } else {
+            Arc::new(Cipher::disabled())
+        };
+        let backend = Unconditional(inner);
+        let version = overwritten(&backend, &cipher).await;
+        remove(&backend, &value_key(&version)).await;
+
+        sweep_older_than(&backend, &cipher, HOUR).await;
+        assert!(exists(&backend, &time_key(&version)).await, "{encrypted}");
+        let report = sweep_older_than(&backend, &cipher, Duration::ZERO).await;
+
+        assert_eq!(report, GcReport::default(), "{encrypted}");
+        assert!(!exists(&backend, &time_key(&version)).await, "{encrypted}");
+    }
+}
+
+#[tokio::test]
+async fn without_conditional_deletes_a_version_without_a_time_still_ages_out() {
     let dir = tempfile::tempdir().unwrap();
     let (inner, cipher) = Faulty::new(dir.path());
     let backend = Unconditional(inner);
-    let orphan = overwritten(&backend, &cipher).await;
-    let undated = live_etag(&backend).await.unwrap();
-    assert_eq!(put(&backend, &cipher, 3).await.unwrap(), Cas::Ok);
-    remove(&backend, &value_key(&orphan)).await;
-    remove(&backend, &time_key(&undated)).await;
+    let version = overwritten(&backend, &cipher).await;
+    remove(&backend, &time_key(&version)).await;
 
     let found = sweep_older_than(&backend, &cipher, Duration::ZERO).await;
     assert_eq!(found.history_versions_dated, 1);
     let old = sweep_older_than(&backend, &cipher, Duration::ZERO).await;
 
     assert_eq!(old.history_versions_pruned, 1);
-    assert!(!exists(&backend, &value_key(&undated)).await);
-    assert!(exists(&backend, &time_key(&orphan)).await);
+    assert!(!exists(&backend, &value_key(&version)).await);
+}
+
+#[tokio::test]
+async fn without_conditional_deletes_a_time_whose_version_comes_back_is_kept() {
+    for op in [Op::Get, Op::Delete] {
+        let dir = tempfile::tempdir().unwrap();
+        let (inner, cipher) = Faulty::new(dir.path());
+        let backend = Unconditional(Arc::clone(&inner));
+        let version = overwritten(&backend, &cipher).await;
+        let archived_at = time_of(&backend, &cipher, &version).await;
+        let (sealed, _) = backend.get(&value_key(&version)).await.unwrap();
+        remove(&backend, &value_key(&version)).await;
+
+        let (other, back) = (inner.sibling(), value_key(&version));
+        let comes_back = async move {
+            assert_eq!(other.put_cas(&back, sealed, None).await.unwrap(), Cas::Ok);
+        };
+        inner.next(op, &time_key(&version), Fault::After(Box::pin(comes_back)));
+        sweep_older_than(&backend, &cipher, Duration::ZERO).await;
+
+        assert!(!inner.has_faults(), "{op:?}: the race was never set up");
+        assert!(archived_at.is_some());
+        assert_eq!(time_of(&backend, &cipher, &version).await, archived_at, "{op:?}");
+    }
+}
+
+/// Its next writer moves that time up, which a plain delete could undo.
+#[tokio::test]
+async fn without_conditional_deletes_the_time_of_the_live_version_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (inner, cipher) = Faulty::new(dir.path());
+    let backend = Unconditional(Arc::clone(&inner));
+    assert_eq!(put(&backend, &cipher, 1).await.unwrap(), Cas::Ok);
+    let version = live_etag(&backend).await.unwrap();
+    inner.next(Op::Put, ENTRY, Fault::Fail);
+    assert!(put(&backend, &cipher, 2).await.is_err());
+    remove(&backend, &value_key(&version)).await;
+
+    sweep_older_than(&backend, &cipher, Duration::ZERO).await;
+
+    assert!(exists(&backend, &time_key(&version)).await);
+}
+
+#[tokio::test]
+async fn without_conditional_deletes_a_time_a_restore_would_replace_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (inner, cipher) = Faulty::new(dir.path());
+    let backend = Unconditional(inner);
+    let version = overwritten(&backend, &cipher).await;
+    remove(&backend, &time_key(&version)).await;
+    let found = sweep_older_than(&backend, &cipher, HOUR).await;
+    assert_eq!(found.history_versions_dated, 1);
+    remove(&backend, &value_key(&version)).await;
+
+    sweep_older_than(&backend, &cipher, Duration::ZERO).await;
+
+    assert!(exists(&backend, &time_key(&version)).await);
+}
+
+/// Every delete of a name writes the same key, so one removed blindly could be new.
+#[tokio::test]
+async fn without_conditional_deletes_an_old_tombstone_stays_and_is_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (inner, cipher) = Faulty::new(dir.path());
+    let backend = Unconditional(Arc::clone(&inner));
+    assert_eq!(put(&backend, &cipher, 1).await.unwrap(), Cas::Ok);
+    WIDGETS.delete(inner.as_ref(), &cipher, "a").await.unwrap();
+    tick().await;
+    let mut config = GcConfig::default();
+    config.tombstone_purge_age = Duration::ZERO;
+
+    let report = sweep(&backend, &cipher, &WIDGETS, &config).await.unwrap();
+
+    assert_eq!((report.tombstones_forgotten, report.tombstones_forget_failed), (0, 1));
+    WIDGETS.restore::<u32>(&backend, &cipher, "a").await.unwrap();
 }
 
 async fn overwrite(backend: &dyn Backend, key: &str, body: Vec<u8>) {

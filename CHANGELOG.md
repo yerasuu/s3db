@@ -476,6 +476,8 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   removed. It also counted those whose delete was refused, as on a store without
   conditional deletes, or that a later delete had replaced. The refused ones are now
   in `tombstones_forget_failed`, with a warning in the log, and don't stop the sweep.
+  On a store without conditional deletes old tombstones still stay: every delete of a
+  name writes the same key, so a plain delete could take the tombstone of a new one.
 
 - `gc::sweep` and `Collection::forget_history_version`: an archived version whose delete
   fails keeps the record of when it was archived, so the next sweep tries again. That
@@ -496,8 +498,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - `gc::sweep` with `history_max_age` set also deletes the record of when a version was
   archived if the version itself is gone and the record is older than that. It takes
   three reads and a conditional delete for each one. On a store without conditional
-  deletes they stay, with one warning per sweep: a plain delete could take the time of
-  a version archived at that moment.
+  deletes (R2, MinIO) it uses a plain one, since nobody writes the time of a version
+  that is gone again. The exception there is a time that a sweep wrote for a version
+  that had none: restoring a backup may replace it at that moment, so it stays, with a
+  warning in the log.
 
 - `gc::sweep` with `history_max_age` set no longer stops with an error at a record of
   when a version was archived that can't be read: damaged, sealed under another key or
