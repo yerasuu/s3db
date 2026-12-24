@@ -4,8 +4,14 @@ use s3db::payload::get_json;
 use s3db::sharded_index::*;
 
 use crate::common;
+use s3db::backend::{Cas, DeleteOutcome};
 use s3db::metrics::NoopMetrics;
+use s3db::resilience::RetryBackend;
 use s3db::{Backend, LocalBackend};
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 /// Where `ShardedIndex::new(".conf/index", "namespace", _)` keeps its epoch.
 const EPOCH_KEY: &str = ".conf/index/namespace/.shard-epoch.json";
@@ -225,4 +231,117 @@ async fn an_index_never_rebalanced_works_next_to_other_objects() {
     let (owner, _) = idx.resolve::<String>(&backend, &cipher, "a").await.unwrap();
     assert_eq!(owner.as_deref(), Some("b"));
     idx.begin_rebalance(&backend, &cipher).await.unwrap();
+}
+
+/// Has no conditional delete, so its `delete_cas` is the permanent error a
+/// driver would raise, which nothing outside the crate can build.
+#[derive(Debug)]
+struct Unsupported;
+
+#[async_trait::async_trait]
+impl Backend for Unsupported {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, _: &str) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+        unimplemented!()
+    }
+    async fn put_cas(&self, _: &str, _: Vec<u8>, _: Option<&str>) -> anyhow::Result<Cas> {
+        unimplemented!()
+    }
+    async fn delete(&self, _: &str) -> anyhow::Result<DeleteOutcome> {
+        unimplemented!()
+    }
+    async fn delete_many(&self, _: &[String]) -> anyhow::Result<DeleteOutcome> {
+        unimplemented!()
+    }
+    async fn list_prefix(&self, _: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        unimplemented!()
+    }
+    async fn get_range(&self, _: &str, _: u64, _: u64) -> anyhow::Result<Vec<u8>> {
+        unimplemented!()
+    }
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, _: &str, _: &std::path::Path) -> anyhow::Result<()> {
+        unimplemented!()
+    }
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, _: &str, _: &std::path::Path) -> anyhow::Result<()> {
+        unimplemented!()
+    }
+}
+
+/// No `delete_cas` lands: the first loses its reply, the retry conflicts, and
+/// the read that would tell why is turned down for good.
+#[derive(Debug)]
+struct ConflictThenPermanentRead {
+    inner: LocalBackend,
+    delete_cas_calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Backend for ConflictThenPermanentRead {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, key: &str) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+        if self.delete_cas_calls.load(Ordering::SeqCst) > 0 {
+            return Err(Unsupported.delete_cas(key, "").await.unwrap_err());
+        }
+        self.inner.get(key).await
+    }
+    async fn get_uncached(&self, key: &str) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+        self.inner.get_uncached(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> anyhow::Result<Cas> {
+        self.inner.put_cas(key, body, expected_etag).await
+    }
+    async fn delete_cas(&self, _: &str, _: &str) -> anyhow::Result<Cas> {
+        if self.delete_cas_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            anyhow::bail!("simulated dropped connection");
+        }
+        Ok(Cas::Conflict)
+    }
+    async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
+        self.inner.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
+        self.inner.delete_many(keys).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> anyhow::Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &std::path::Path) -> anyhow::Result<()> {
+        self.inner.put_stream(key, source).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, key: &str, dest: &std::path::Path) -> anyhow::Result<()> {
+        self.inner.get_stream(key, dest).await
+    }
+}
+
+/// `release` falls back to an unconditional delete on a permanent error from
+/// `delete_cas`. One from the confirming read must not look like that.
+#[tokio::test]
+async fn an_unconfirmed_release_does_not_delete_unconditionally() {
+    let dir = tempfile::tempdir().unwrap();
+    let (inner, cipher) = test_backend_and_cipher(dir.path());
+    let idx = ShardedIndex::new(".conf/index", "pubkey", Segment::Base64);
+    let owner = Pointer { owner: "alice".into() };
+    assert!(idx.claim_once(&inner, &cipher, "alice", &owner).await.unwrap());
+    let flaky = Arc::new(ConflictThenPermanentRead {
+        inner: common::files_backend(dir.path()),
+        delete_cas_calls: AtomicUsize::new(0),
+    });
+    let retry = RetryBackend::new(flaky, 1, Duration::from_millis(1));
+
+    let released = idx.release(&retry, &cipher, "alice").await;
+
+    assert!(released.is_err(), "{released:?}");
+    let (resolved, _) = idx.resolve::<Pointer>(&inner, &cipher, "alice").await.unwrap();
+    assert_eq!(resolved, Some(owner));
 }

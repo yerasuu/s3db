@@ -196,6 +196,75 @@ async fn an_update_whose_landed_write_cannot_be_confirmed_is_not_applied_twice()
     assert_eq!(count, Some(1));
 }
 
+/// The first `delete_cas` removes the key and loses the reply, and every read
+/// that could have told then fails.
+#[derive(Debug)]
+struct DeleteLandsUnconfirmable {
+    inner: Arc<dyn Backend>,
+    delete_cas_calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Backend for DeleteLandsUnconfirmable {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        if self.delete_cas_calls.load(Ordering::SeqCst) > 0 {
+            anyhow::bail!("simulated transient failure on the confirming read");
+        }
+        self.inner.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        self.inner.put_cas(key, body, expected_etag).await
+    }
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        if self.delete_cas_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.inner.delete_cas(key, expected_etag).await.unwrap();
+            anyhow::bail!("simulated dropped connection after the delete actually landed");
+        }
+        self.inner.delete_cas(key, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.inner.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.inner.delete_many(keys).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
+        self.inner.put_stream(key, source).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
+        self.inner.get_stream(key, dest).await
+    }
+}
+
+/// Reported as a `Conflict`, it reads as "somebody else's value is there".
+#[tokio::test]
+async fn a_delete_that_cannot_be_confirmed_is_an_error_not_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = local(dir.path());
+    inner.put_cas("k", b"v".to_vec(), None).await.unwrap();
+    let (_, etag) = inner.get("k").await.unwrap();
+    let flaky: Arc<dyn Backend> = Arc::new(DeleteLandsUnconfirmable {
+        inner,
+        delete_cas_calls: AtomicUsize::new(0),
+    });
+    let retry = RetryBackend::new(flaky, 1, Duration::from_millis(1));
+
+    let deleted = retry.delete_cas("k", &etag.unwrap()).await;
+
+    assert!(deleted.is_err(), "{deleted:?}");
+}
+
 #[tokio::test]
 async fn circuit_breaker_opens_after_consecutive_failures_and_fails_fast() {
     let dir = tempfile::tempdir().unwrap();

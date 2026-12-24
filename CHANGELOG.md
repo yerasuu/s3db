@@ -13,6 +13,9 @@
   existed, so nothing was left to deliver, and `recover_pending` could create the
   key again after somebody deleted it. A creation that got no answer at all, as
   during an outage, is still queued.
+- `RetryBackend`: a `delete_cas` that had to be retried, and whose outcome can't be
+  read back, is now an error. It was reported as `Cas::Conflict`, which says the key
+  was not the expected version, so nothing was deleted by this call.
 
 ### Transactions
 

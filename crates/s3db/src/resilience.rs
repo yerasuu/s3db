@@ -551,18 +551,25 @@ impl RetryBackend {
     /// transport failure was retried, a `Conflict` may be the first attempt
     /// having removed the key already. A key now absent is reported as
     /// `Ok`, since that is the state this delete was meant to leave; one that
-    /// still exists, or a confirming read that keeps failing, stays
-    /// `Conflict` so the caller re-reads.
+    /// still exists stays `Conflict` so the caller re-reads.
+    ///
+    /// When the confirming read fails too, that is the answer: the key may or
+    /// may not be gone. Its error is flattened into the message so that a
+    /// permanent one isn't taken for this delete's: callers read that as "no
+    /// conditional delete here" and fall back to an unconditional one.
     async fn run_delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         let mut attempt = 0;
         let mut retried_after_failure = false;
         loop {
             match self.inner.delete_cas(key, expected_etag).await {
                 Ok(Cas::Conflict) if retried_after_failure => {
-                    return Ok(match self.confirm_absent(key).await {
-                        Ok(true) => Cas::Ok,
-                        Ok(false) | Err(_) => Cas::Conflict,
-                    });
+                    return match self.confirm_absent(key).await {
+                        Ok(true) => Ok(Cas::Ok),
+                        Ok(false) => Ok(Cas::Conflict),
+                        Err(err) => Err(anyhow::anyhow!(
+                            "couldn't tell whether the delete of {key} landed: {err:#}"
+                        )),
+                    };
                 }
                 Ok(value) => return Ok(value),
                 Err(err) if crate::backend::is_permanent(&err) => return Err(err),
