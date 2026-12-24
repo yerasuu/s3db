@@ -90,6 +90,15 @@ pub enum BootstrapPolicy {
     AllowNonEmptyBucket,
 }
 
+/// What [`ensure_safe_to_initialize`] found, when it doesn't refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Initialization {
+    Safe,
+    /// Another instance stored a config after the caller found none: read that
+    /// one instead of creating another.
+    AlreadyDone,
+}
+
 /// Refuses to initialize encryption over a bucket that already has objects
 /// in it, unless `policy` says otherwise.
 ///
@@ -102,29 +111,37 @@ pub(crate) async fn ensure_safe_to_initialize(
     backend: &dyn Backend,
     policy: BootstrapPolicy,
     config_key: &str,
-) -> Result<()> {
+) -> Result<Initialization> {
     if policy == BootstrapPolicy::AllowNonEmptyBucket {
-        return Ok(());
+        return Ok(Initialization::Safe);
     }
     let existing = backend
         .list_page("", None, 3)
         .await
         .context("listing the bucket to check whether it is safe to initialize encryption")?;
-    // The config object itself can't be in the listing -- this only runs
-    // when reading it came back empty -- so any key at all means the bucket
-    // held data before encryption was ever set up here.
-    let sample: Vec<&str> = existing.entries.iter().map(|(key, _)| key.as_str()).collect();
-    if !sample.is_empty() {
-        bail!(
-            "refusing to initialize bucket encryption: {config_key} does not exist, but the bucket \
-             already holds objects (e.g. {sample:?}). Either this config was deleted -- in which \
-             case generating a new salt here would leave everything already sealed permanently \
-             unreadable, and the old config must be restored instead -- or this bucket was genuinely \
-             in use for something else first, in which case pass \
-             BootstrapPolicy::AllowNonEmptyBucket to say so explicitly."
-        );
+    if existing.entries.is_empty() {
+        return Ok(Initialization::Safe);
     }
-    Ok(())
+    // The listing is later than the caller's read, so these objects can be the
+    // config, and the first writes, of an instance that started at the same
+    // time. Read again rather than looked for in the page, which is too short to
+    // be sure to include it.
+    let (_, etag) = backend
+        .get(config_key)
+        .await
+        .with_context(|| format!("checking whether another instance has just created {config_key}"))?;
+    if etag.is_some() {
+        return Ok(Initialization::AlreadyDone);
+    }
+    let sample: Vec<&str> = existing.entries.iter().map(|(key, _)| key.as_str()).collect();
+    bail!(
+        "refusing to initialize bucket encryption: {config_key} does not exist, but the bucket \
+         already holds objects (e.g. {sample:?}). Either this config was deleted -- in which \
+         case generating a new salt here would leave everything already sealed permanently \
+         unreadable, and the old config must be restored instead -- or this bucket was genuinely \
+         in use for something else first, in which case pass \
+         BootstrapPolicy::AllowNonEmptyBucket to say so explicitly."
+    )
 }
 
 /// Refuses to wrap a key under an empty passphrase: the salt sits next to the

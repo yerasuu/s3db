@@ -2,10 +2,12 @@
 
 use s3db::bootstrap::{change_passphrase, get_or_create_cipher, migrate_unwrapped_meta, open_cipher};
 use s3db::key_rotation::get_or_create_keyring;
-use s3db::{Backend, Cas, CipherAlgorithm, DeleteOutcome, ListPage, LocalBackend, LocalEngine, LocalParams};
+use s3db::{
+    Backend, Cas, CipherAlgorithm, CompressionStrategy, DeleteOutcome, ListPage, LocalBackend, LocalEngine, LocalParams,
+};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const CONFIG_KEY: &str = ".conf/encryption.json";
 
@@ -123,4 +125,110 @@ async fn refusing_a_populated_bucket_does_not_list_all_of_it() {
     assert!(msg.contains("users/00"), "{msg}");
     let listed = backend.listed.load(Ordering::SeqCst);
     assert!(listed <= 3, "listed {listed} objects to find out there is one");
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Setup {
+    SingleKey,
+    Keyring,
+}
+
+/// Another instance sets the bucket up, and stores its first object, between
+/// this one finding no config and listing the bucket.
+#[derive(Debug)]
+struct Overtaken {
+    inner: LocalBackend,
+    winner: Setup,
+    overtaken: AtomicBool,
+}
+
+impl Overtaken {
+    fn new(root: &Path, winner: Setup) -> Self {
+        Overtaken {
+            inner: backend(root),
+            winner,
+            overtaken: AtomicBool::new(false),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for Overtaken {
+    async fn get(&self, key: &str) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+        self.inner.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> anyhow::Result<Cas> {
+        self.inner.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
+        self.inner.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
+        self.inner.delete_many(keys).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+    async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> anyhow::Result<ListPage> {
+        if !self.overtaken.swap(true, Ordering::SeqCst) {
+            match self.winner {
+                Setup::SingleKey => drop(get_or_create_cipher(&self.inner, "pw").await?),
+                Setup::Keyring => drop(get_or_create_keyring(&self.inner, "pw", &HashMap::new()).await?),
+            }
+            self.inner.put_cas("users/alice", b"sealed".to_vec(), None).await?;
+        }
+        self.inner.list_page(prefix, after, limit).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> anyhow::Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &Path) -> anyhow::Result<()> {
+        self.inner.put_stream(key, source).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, key: &str, dest: &Path) -> anyhow::Result<()> {
+        self.inner.get_stream(key, dest).await
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// The loser used to take the winner's objects for those of a bucket that lost
+/// its config, and refuse to start.
+#[tokio::test]
+async fn losing_the_race_to_set_a_bucket_up_opens_the_winners() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Overtaken::new(dir.path(), Setup::SingleKey);
+
+    let loser = get_or_create_cipher(&backend, "pw").await.unwrap();
+
+    assert!(backend.overtaken.load(Ordering::SeqCst));
+    let winner = open_cipher(&backend, "pw").await.unwrap();
+    let sealed = winner.seal("k", b"value", CompressionStrategy::None).unwrap();
+    assert_eq!(loser.open("k", &sealed).unwrap(), b"value");
+}
+
+#[tokio::test]
+async fn losing_the_race_to_set_a_keyring_up_opens_the_winners() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Overtaken::new(dir.path(), Setup::Keyring);
+
+    let loser = get_or_create_keyring(&backend, "pw", &HashMap::new()).await.unwrap();
+
+    assert!(backend.overtaken.load(Ordering::SeqCst));
+    let winner = get_or_create_keyring(&backend, "pw", &HashMap::new()).await.unwrap();
+    assert_eq!(loser.fingerprint(), winner.fingerprint());
+}
+
+/// Losing the race is no way around the passphrase.
+#[tokio::test]
+async fn losing_the_race_with_another_passphrase_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Overtaken::new(dir.path(), Setup::SingleKey);
+
+    let err = get_or_create_cipher(&backend, "other").await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("doesn't match the passphrase"), "{msg}");
 }

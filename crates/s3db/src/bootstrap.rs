@@ -88,7 +88,7 @@
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CipherAlgorithm, CompressionStrategy, EncryptionMode, KDF_VERSION, KEY_LEN, SALT_LEN};
 use crate::encryption_conf::{
-    BootstrapPolicy, CONFIG_FORMAT, authenticator, ensure_known_format, ensure_passphrase_not_empty,
+    BootstrapPolicy, CONFIG_FORMAT, Initialization, authenticator, ensure_known_format, ensure_passphrase_not_empty,
     ensure_safe_to_initialize, is_unversioned, new_bucket_id, verify,
 };
 use crate::fingerprint::{BucketFingerprint, KeyDigest};
@@ -239,7 +239,9 @@ pub async fn get_or_create_cipher_with_policy(
             // either an attacker having deleted it or an operator adopting a
             // pre-existing bucket -- indistinguishable from here, so this
             // refuses unless the caller has said which it is.
-            ensure_safe_to_initialize(backend, policy, ENCRYPTION_META_KEY).await?;
+            if ensure_safe_to_initialize(backend, policy, ENCRYPTION_META_KEY).await? == Initialization::AlreadyDone {
+                continue;
+            }
             let (meta, cipher) = new_meta(passphrase, algorithm)?;
             match put_json_plain(backend, ENCRYPTION_META_KEY, &meta, None).await? {
                 Cas::Ok => return Ok(cipher),

@@ -69,7 +69,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CipherAlgorithm, CompressionStrategy, KDF_VERSION, KEY_LEN, SALT_LEN};
 use crate::clock::now_ms;
 use crate::encryption_conf::{
-    BootstrapPolicy, CONFIG_FORMAT, authenticator, ensure_known_format, ensure_passphrase_not_empty,
+    BootstrapPolicy, CONFIG_FORMAT, Initialization, authenticator, ensure_known_format, ensure_passphrase_not_empty,
     ensure_safe_to_initialize, is_unversioned, new_bucket_id, verify,
 };
 use crate::fingerprint::{BucketFingerprint, KeyDigest};
@@ -505,7 +505,9 @@ async fn load_keyring(
             // See `ensure_safe_to_initialize`: a missing config over a
             // non-empty bucket is either deletion by something hostile or a
             // deliberate adoption, and only the caller knows which.
-            ensure_safe_to_initialize(backend, policy, ENCRYPTION_CONFIG_KEY).await?;
+            if ensure_safe_to_initialize(backend, policy, ENCRYPTION_CONFIG_KEY).await? == Initialization::AlreadyDone {
+                continue;
+            }
             let (material, cipher, wrapper, key) = new_key_material(passphrase)?;
             let mut config = EncryptionConfig {
                 format: CONFIG_FORMAT,

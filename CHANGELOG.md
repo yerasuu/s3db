@@ -50,6 +50,13 @@
   for an entry that the next `gc::sweep` deletes again. It now writes the entry
   also when it finds the deleted value already back in place.
 
+### Encryption
+
+- `get_or_create_cipher*` and `get_or_create_keyring*`: of several instances
+  starting at once on a new bucket, one could fail with "refusing to initialize
+  bucket encryption" because another had just set the bucket up. It now opens the
+  bucket with the config the other one stored.
+
 ## v0.7.1 - 2026-12-24
 
 ### Upgrading and compatibility
