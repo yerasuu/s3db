@@ -457,6 +457,45 @@ fn compat_checks_and_upgrades_a_bucket_of_v0_7_1() {
     assert!(unknown.stderr.contains("unknown step"));
 }
 
+/// v0.6.3 left no record of a migration that died early, see `tests/compat.rs`.
+#[tokio::test]
+async fn compat_check_compares_the_entries_of_the_collections_given() {
+    const FIXTURE_PASSPHRASE: &str = "compat fixture passphrase";
+    #[derive(serde::Serialize)]
+    struct Renamed {
+        total: u32,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compat/v0.6.3/redb-aes");
+    copy_dir(&fixture, dir.path());
+    {
+        let backend = LocalBackend::new(&LocalParams::new(
+            dir.path().to_string_lossy().to_string(),
+            LocalEngine::Redb,
+        ));
+        let cipher = s3db::bootstrap::open_cipher(&backend, FIXTURE_PASSPHRASE)
+            .await
+            .unwrap();
+        let _ = s3db::put_json(&backend, "widgets/w0.json", &Renamed { total: 0 }, None, &cipher)
+            .await
+            .unwrap();
+        let _ = s3db::put_json(&backend, "widgets/w1.json", &Widget { count: 1 }, None, &cipher)
+            .await
+            .unwrap();
+    }
+
+    let checked = run(
+        dir.path(),
+        Some(FIXTURE_PASSPHRASE),
+        &["compat", "check", "--quick", "--collections", "users,widgets"],
+    );
+    let text = &checked.stdout;
+    assert!(checked.success, "{text}{}", checked.stderr);
+    assert!(text.contains("Action: MixedEntryFields in widgets, 1"), "{text}");
+    assert!(text.contains("- widgets/w0.json"), "{text}");
+    assert!(!text.contains("MixedEntryFields in users"), "{text}");
+}
+
 #[test]
 fn compat_config_prints_the_file_with_its_keys_renamed() {
     let dir = tempfile::tempdir().unwrap();

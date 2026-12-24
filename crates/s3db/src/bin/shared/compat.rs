@@ -11,7 +11,10 @@ pub async fn run(backend: &Arc<dyn Backend>, cipher: Option<Cipher>, operands: &
     let (command, flags) = operands.split_first().context("compat needs check, apply or config")?;
     match command.as_str() {
         "check" => {
-            let options = CheckOptions::default().with_sealed_formats(!flags.iter().any(|flag| flag == "--quick"));
+            let collections = collections_in(flags)?;
+            let options = CheckOptions::default()
+                .with_sealed_formats(!flags.iter().any(|flag| flag == "--quick"))
+                .with_collections(&collections);
             let report = check(backend.as_ref(), cipher.as_ref(), &options).await?;
             print_check(&report);
             Ok(())
@@ -35,15 +38,17 @@ fn value_of<'a>(flags: &'a [String], flag: &str) -> Result<Option<&'a str>> {
     }
 }
 
+fn collections_in(flags: &[String]) -> Result<Vec<Collection>> {
+    let prefixes = value_of(flags, "--collections")?;
+    Ok(prefixes
+        .into_iter()
+        .flat_map(|prefixes| prefixes.split(','))
+        .map(|prefix| Collection::new_owned(prefix.to_string()))
+        .collect())
+}
+
 async fn apply_steps(backend: &dyn Backend, cipher: &Cipher, flags: &[String]) -> Result<()> {
-    let collections: Vec<Collection> = value_of(flags, "--collections")?
-        .map(|prefixes| {
-            prefixes
-                .split(',')
-                .map(|prefix| Collection::new_owned(prefix.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
+    let collections = collections_in(flags)?;
     let mut options = ApplyOptions::default()
         .with_collections(&collections)
         .with_allow_delete(flags.iter().any(|flag| flag == "--delete"));

@@ -39,6 +39,7 @@
 //! | `.conf/txn-update/` records and locks, lock names of any length | v0.4.0 to v0.7.1 | Read, also a lock under its long name; [`Step::RecoverUpdates`] |
 //! | `.conf/wal/` | v0.1.0 to v0.7.1 | Ignored; [`Step::RemoveWalRecords`] |
 //! | `<prefix>/.schema.json` with a cursor and no `pending` | v0.4.0 to v0.6.3 | **Refused** while entries are left ([`Issue::LegacyUnfinishedMigration`]) |
+//! | Entries in two shapes and no cursor: a migration that died within its first 200 entries | v0.4.0 to v0.6.3 | **Transformed again** by the same migration. [`Issue::MixedEntryFields`] finds those whose fields give it away |
 //! | `<prefix>/.schema.json` with a cursor | v0.7.0 on | Read; the same migration goes on |
 //! | Archived versions under `<prefix>/.history/` | every release | Read. `put` keeps them since v0.8.0, so a migrated collection may need `migrate_history` |
 //! | Archived versions that lost the record of their time | up to v0.7.1 | Read; `gc::sweep` dates them when it first sees them and prunes them later |
@@ -109,6 +110,7 @@ mod check;
 pub mod config;
 mod detect;
 mod release;
+mod shapes;
 
 pub use apply::{ApplyOptions, ApplyReport, HashedIndex, Step, StepOutcome, Unmigrated, apply};
 pub use check::{CheckOptions, CheckReport, Finding, Issue, Severity, check};

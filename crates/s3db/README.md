@@ -323,6 +323,8 @@ formats that are still read but weaker than the current ones, and leftovers noth
    `.conf/txn-update-aborted/`, `.conf/wal/`, `.conf/snapshots/`, `.conf/snapshots-unreadable/`,
    `.conf/reencrypted/`, `.conf/s3-delete-probe/`): what is there can't be told from its own and is left as it is.
 
+   If v0.6.3 or older may have been migrating a collection when it died, give that collection in
+   `CheckOptions::collections` (`--collections` in the shell): see below.
 4. `compat::apply(&backend, &cipher, &options)`, or `s3db-inspect compat apply`, runs the steps you choose:
 
    | Step | Does | Reuses |
@@ -342,7 +344,11 @@ formats that are still read but weaker than the current ones, and leftovers noth
    parsed tree of any format. `s3db-inspect compat config file.json` prints a JSON file converted.
 
 A migration that v0.6.3 or older left halfway is refused: finish it with that release before upgrading, or give it
-up with `migrate::abandon_migration`. A `txn::run` it left halfway is removed without touching its keys, which
+up with `migrate::abandon_migration`. But one that died within its first 200 entries left no record, so it isn't
+refused, and running it again transforms twice the entries it had rewritten. `check` reports entries with different
+fields as `MixedEntryFields`, by itself in the collections those releases had already migrated once and in the ones you
+give it. It can't find a migration that had rewritten every entry, or that kept the names of the fields. If in doubt,
+use a transform that recognises a migrated entry and answers `Rewrite::Keep`. A `txn::run` it left halfway is removed without touching its keys, which
 `check` lists so they can be looked at first.
 
 Once this release has written to a bucket, don't go back: v0.7.x can't open what was sealed with AES-256-GCM

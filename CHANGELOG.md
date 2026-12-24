@@ -682,6 +682,11 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   - Collections under `.conf/` are checked and upgraded too, their tombstones included. Only the prefixes where the
     crate keeps its own records (`.conf/backups/`, `.conf/txn/` and the others in the README) are left out: a
     collection there can't be told from them.
+  - `Issue::MixedEntryFields` warns about a `migrate_entries` of v0.6.3 or older that died within its first 200
+    entries. It left no record, and running it again transforms twice what it had rewritten. `check` compares the
+    fields of the first entries of the collections those releases had migrated before, and of the ones in
+    `CheckOptions::collections` (`compat check --collections`). One that had rewritten every entry, or that kept the
+    names of the fields, can't be found. If the entries are meant to differ, `migrate::baseline` settles it.
   - `s3db-inspect compat check`, `compat apply` and `compat config` do the same from a shell.
 - `s3db-crypto`: `Cipher::sealed_format` names the format a sealed object is in from its first bytes, without a
   key, with `SealedFormat`, `SealedWith` and `SealedLayout`.

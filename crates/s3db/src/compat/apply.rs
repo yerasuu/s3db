@@ -1,6 +1,6 @@
 //! [`apply`]: brings a bucket to what this release writes, one step at a time.
 
-use super::check::{CheckOptions, CheckReport, Finding, Kind, WAL_PREFIX, check};
+use super::check::{CheckReport, Finding, Kind, WAL_PREFIX, check_records};
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::collection::Collection;
@@ -236,10 +236,10 @@ impl ApplyReport {
     }
 }
 
-/// Runs the steps in `options` over the bucket behind `backend`. [`check`] says
+/// Runs the steps in `options` over the bucket behind `backend`. [`check`](super::check) says
 /// beforehand what they would find, without writing.
 ///
-/// **Order.** The recovery steps first. Then a preflight: [`check`] again, and
+/// **Order.** The recovery steps first. Then a preflight: [`check`](super::check) again, and
 /// if any [`Severity::Blocker`](super::Severity::Blocker) is left (a
 /// transaction too young to be taken for abandoned, a migration or a restore
 /// halfway, records of a later release) the remaining steps are
@@ -293,13 +293,7 @@ pub async fn apply(backend: &dyn Backend, cipher: &Cipher, options: &ApplyOption
     if rewriting.is_empty() {
         return Ok(report);
     }
-    // The formats objects are sealed in block nothing, so they aren't read.
-    let preflight = check(
-        backend,
-        Some(cipher),
-        &CheckOptions::default().with_sealed_formats(false),
-    )
-    .await?;
+    let preflight = check_records(backend, cipher).await?;
     report.blocked_by = preflight.blockers().cloned().collect();
     for step in rewriting {
         let outcome = if report.blocked_by.is_empty() {

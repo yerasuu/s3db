@@ -3,17 +3,18 @@
 use super::apply::Step;
 use super::detect::{Detection, Family, MAX_EXAMPLES};
 use super::release::{Era, Release, V0_1_0, V0_2_1, V0_3_0, V0_4_0, V0_6_3, V0_7_0, V0_7_1};
+use super::shapes::unlike_the_last;
 use crate::backend::Backend;
 use crate::cipher::{Cipher, SealedFormat, SealedLayout, SealedWith};
-use crate::collection::{PurgeState, Tombstone};
-use crate::migrate::SchemaState;
+use crate::collection::{Collection, PurgeState, Tombstone};
+use crate::migrate::{BASELINE_NAME, SchemaState};
 use crate::record_format::{decode_readable, ensure_known};
 use crate::snapshot;
 use crate::tombstones::{Place, parse_key};
 use anyhow::Result;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 const ENCRYPTION_CONFIG_KEY: &str = ".conf/encryption.json";
 const BACKUPS_PREFIX: &str = ".conf/backups/";
@@ -78,6 +79,19 @@ pub enum Issue {
     /// One begun by v0.6.3 or older, whose cursor doesn't say which rewrite it
     /// was making: this release refuses to go on with it.
     LegacyUnfinishedMigration,
+    /// The first entries of a collection don't all have the same fields, in a
+    /// bucket that v0.6.3 or older may have migrated. The scope is the
+    /// collection's prefix, and the examples are entries unlike the last one read.
+    ///
+    /// Those releases stored no cursor before they had gone through 200 entries.
+    /// A `migrate_entries` that died earlier left no other trace than this, and
+    /// run again it transforms a second time the entries it had rewritten. But
+    /// optional fields that aren't always stored look the same, so this is
+    /// something to look at, not proof.
+    ///
+    /// **Not found:** a migration that had rewritten every entry when it died, or
+    /// that keeps the names of the fields. Nothing in the bucket shows those.
+    MixedEntryFields,
     /// A `restore_collection` that didn't finish.
     UnfinishedRestore,
     /// Archived versions older than the migrations applied to the entries.
@@ -131,26 +145,41 @@ pub struct Finding {
 }
 
 /// What [`check`] reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
-pub struct CheckOptions {
+pub struct CheckOptions<'a> {
     /// Read the start of every object to tell the format it is sealed in: one
     /// small ranged request each. Without it, [`Issue::OlderSealedFormats`] is
     /// never found and [`Family::SealedObjects`] and [`Family::Streams`] stay
     /// empty.
     pub sealed_formats: bool,
+    /// Collections to look for [`Issue::MixedEntryFields`] in, which takes the
+    /// cipher and reads up to 201 entries of each. Those that v0.6.3 or older
+    /// recorded a migration of are found without this, if their entries are at
+    /// `<prefix>/<name>.json`. Any other has to be given: nothing in a bucket
+    /// names one that was never migrated, nor says how its keys are built.
+    pub collections: Vec<&'a Collection>,
 }
 
-impl Default for CheckOptions {
+impl Default for CheckOptions<'_> {
     fn default() -> Self {
-        CheckOptions { sealed_formats: true }
+        CheckOptions {
+            sealed_formats: true,
+            collections: Vec::new(),
+        }
     }
 }
 
-impl CheckOptions {
+impl<'a> CheckOptions<'a> {
     #[must_use]
     pub fn with_sealed_formats(mut self, sealed_formats: bool) -> Self {
         self.sealed_formats = sealed_formats;
+        self
+    }
+
+    #[must_use]
+    pub fn with_collections(mut self, collections: impl IntoIterator<Item = &'a Collection>) -> Self {
+        self.collections = collections.into_iter().collect();
         self
     }
 }
@@ -204,7 +233,8 @@ impl CheckReport {
 /// first bytes of every object unless [`CheckOptions::sealed_formats`] is off.
 /// Collections aren't named anywhere, so they are found by the records next to
 /// their entries (`.schema.json`, `.deleted/`, `.history/`, `.expiry-at/`), and
-/// one that has none isn't reported on.
+/// one that has none isn't reported on, unless it is in
+/// [`CheckOptions::collections`].
 ///
 /// A collection may be under `.conf/`, next to what this crate keeps there, and is
 /// checked like any other. Not so under a prefix that is this crate's own, such as
@@ -216,7 +246,21 @@ impl CheckReport {
 ///
 /// Only if the backend fails. A record that can't be opened or decoded is a
 /// finding.
-pub async fn check(backend: &dyn Backend, cipher: Option<&Cipher>, options: &CheckOptions) -> Result<CheckReport> {
+pub async fn check(backend: &dyn Backend, cipher: Option<&Cipher>, options: &CheckOptions<'_>) -> Result<CheckReport> {
+    let mut scan = scan(backend, cipher, options.sealed_formats).await?;
+    if let Some(cipher) = cipher {
+        scan.entry_fields(backend, cipher, &options.collections).await?;
+    }
+    Ok(scan.finish())
+}
+
+/// [`check`] without what only reading objects that aren't records would find,
+/// none of which blocks [`apply`](super::apply).
+pub(super) async fn check_records(backend: &dyn Backend, cipher: &Cipher) -> Result<CheckReport> {
+    Ok(scan(backend, Some(cipher), false).await?.finish())
+}
+
+async fn scan(backend: &dyn Backend, cipher: Option<&Cipher>, sealed_formats: bool) -> Result<Scan> {
     let mut scan = Scan::default();
     scan.detection.records_read = cipher.is_some();
     for (key, size) in backend.list_prefix("").await? {
@@ -225,12 +269,12 @@ pub async fn check(backend: &dyn Backend, cipher: Option<&Cipher>, options: &Che
             scan.encryption_config(backend).await?;
             continue;
         }
-        if options.sealed_formats {
+        if sealed_formats {
             scan.sealed_format(backend, &key, size).await?;
         }
         scan.record(backend, cipher, &key).await?;
     }
-    Ok(scan.finish())
+    Ok(scan)
 }
 
 /// The fields of a record, whatever they hold.
@@ -265,9 +309,38 @@ struct Scan {
     history: HashMap<String, History>,
     /// Collections whose migrations got ahead of their archives' own.
     history_behind: HashSet<String>,
+    /// Collections whose last migration v0.6.3 or older recorded.
+    migrated_before_v0_7: BTreeSet<String>,
+    /// Collections with nothing for [`Issue::MixedEntryFields`] to add: a
+    /// migration has its cursor stored, or this release recorded a `baseline`,
+    /// which is how the caller says that the entries are as they should be.
+    fields_explained: HashSet<String>,
+    /// No release up to v0.6.3 opens the bucket.
+    closed_to_v0_6: bool,
 }
 
 impl Scan {
+    async fn entry_fields(&mut self, backend: &dyn Backend, cipher: &Cipher, given: &[&Collection]) -> Result<()> {
+        if self.closed_to_v0_6 {
+            return Ok(());
+        }
+        let is_given = |prefix: &String| given.iter().any(|collection| collection.prefix == prefix.as_str());
+        let found: Vec<_> = std::mem::take(&mut self.migrated_before_v0_7)
+            .into_iter()
+            .filter(|prefix| !is_given(prefix))
+            .map(Collection::new_owned)
+            .collect();
+        for collection in given.iter().copied().chain(&found) {
+            if self.fields_explained.contains(collection.prefix.as_ref()) {
+                continue;
+            }
+            for key in unlike_the_last(backend, cipher, collection).await? {
+                self.find(Issue::MixedEntryFields, &collection.prefix, &key);
+            }
+        }
+        Ok(())
+    }
+
     fn find(&mut self, issue: Issue, scope: &str, example: &str) {
         let (severity, fixed_by, advice) = triage(issue);
         let found = self
@@ -304,7 +377,8 @@ impl Scan {
         };
         let has = |field: &str| config.get(field).is_some_and(|value| !value.is_null() && value != "");
         let keyring = has("active_key_id");
-        let (era, mark) = if has("format") {
+        self.closed_to_v0_6 = has("format");
+        let (era, mark) = if self.closed_to_v0_6 {
             (Era::since(V0_7_0), "has a format number and a bucket id")
         } else if has("wrapped_key") || keyring || config.get("mode").is_some_and(|mode| mode == "disabled") {
             (Era::between(V0_4_0, V0_6_3), "wrapped data key, no format number")
@@ -543,6 +617,16 @@ impl Scan {
                     };
                     self.find(issue, prefix, key);
                 }
+                let has_baseline = state
+                    .applied
+                    .last()
+                    .is_some_and(|applied| applied.name.starts_with(BASELINE_NAME));
+                if state.in_progress.is_some() || (current && has_baseline) {
+                    self.fields_explained.insert(prefix.to_string());
+                }
+                if !mark_is_v0_7(&fields) {
+                    self.migrated_before_v0_7.insert(prefix.to_string());
+                }
                 let archives_at = state.history_applied.iter().map(|applied| applied.version).max();
                 if state.version > archives_at.unwrap_or(0) {
                     self.history_behind.insert(prefix.to_string());
@@ -648,6 +732,14 @@ fn triage(issue: Issue) -> (Severity, Option<Step>, &'static str) {
             "begun by v0.6.3 or older, and this release can't tell which entries it rewrote: finish \
              it with the release that began it, or give it up with migrate::abandon_migration and \
              check the entries",
+        ),
+        Issue::MixedEntryFields => (
+            Action,
+            None,
+            "compare the examples with the rest. If a migration of v0.6.3 or older died there, don't run \
+             it again as it was: its transform has to recognise the entries it had rewritten and answer \
+             Rewrite::Keep. If they are as they should be, migrate::baseline at the version the \
+             collection is at settles this",
         ),
         Issue::UnfinishedRestore => (
             Blocker,

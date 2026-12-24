@@ -54,10 +54,14 @@ commands:
                           rewrap a bucket bootstrapped before the data key was
                           wrapped: same key, no object re-encrypted. Prints the
                           current config (keep a copy) unless --apply is given
-  compat check [--quick]  which releases wrote what is in the bucket and what it
+  compat check [--quick] [--collections p,q]
+                          which releases wrote what is in the bucket and what it
                           needs. Writes nothing. Without S3DB_PASSPHRASE, only
                           what needs no key; --quick skips reading the start of
-                          every object, and with it the sealed formats
+                          every object, and with it the sealed formats.
+                          --collections compares the fields of the first entries
+                          of these, given by prefix, for a migration that v0.6.3
+                          or older left halfway without a record
   compat apply [--steps a,b] [--collections p,q] [--max-age-secs N] [--delete]
                           run the steps (default: all but remove-wal):
                           recover-transactions, recover-updates, settle-deletes

@@ -12,15 +12,15 @@ use s3db::bootstrap::{MigrationOutcome, get_or_create_cipher_for, migrate_unwrap
 use s3db::cipher::{SealedLayout, SealedWith};
 use s3db::compat::config::{Section, upgrade_section, upgrade_tree};
 use s3db::compat::{
-    ApplyOptions, CheckOptions, CheckReport, Era, Family, HashedIndex, Issue, Release, Severity, Step, StepOutcome,
-    apply, check,
+    ApplyOptions, CheckOptions, CheckReport, Era, Family, HashedIndex, Issue, MAX_EXAMPLES, Release, Severity, Step,
+    StepOutcome, apply, check,
 };
 use s3db::index::Segment;
-use s3db::migrate::{abandon_migration, schema_state};
+use s3db::migrate::{abandon_migration, baseline, migrate_entries, schema_state};
 use s3db::{
     Backend, BackendConfig, Blob, Cipher, CipherAlgorithm, Collection, CompressionStrategy, EncryptionMode,
-    ExpiryConfig, LocalEngine, LocalParams, MultiIndex, ReadSnapshot, SecondaryIndex, Singleton, Table, TableConfig,
-    WriterAccess, build_backend,
+    ExpiryConfig, LocalEngine, LocalParams, MultiIndex, ReadSnapshot, Rewrite, SecondaryIndex, Singleton, Table,
+    TableConfig, WriterAccess, build_backend,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -39,6 +39,12 @@ struct User {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct ItemV1 {
     title: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct ItemV2 {
+    title: String,
+    stock: u32,
 }
 
 static USERS: Collection = Collection::new("users");
@@ -786,11 +792,6 @@ async fn a_bucket_of_v0_3_or_older_opens_once_its_data_key_is_wrapped() {
 
 #[tokio::test]
 async fn the_migration_v0_7_1_left_halfway_goes_on() {
-    #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-    struct ItemV2 {
-        title: String,
-        stock: u32,
-    }
     let (bucket, cipher) = open("v0.7.1/redb-aes", AES).await;
     let db = bucket.db.as_ref();
     let state = schema_state(db, &cipher, &ITEMS).await.unwrap();
@@ -926,6 +927,150 @@ async fn a_migration_v0_6_3_left_past_its_first_page_blocks() {
             .iter()
             .any(|finding| finding.issue == Issue::LegacyUnfinishedMigration)
     );
+}
+
+/// Stores entries as v0.6.3 did, archiving nothing.
+async fn store_entries<T: Serialize>(db: &dyn Backend, cipher: &Cipher, entries: &[(&str, T)]) {
+    for (key, value) in entries {
+        let (_, etag) = db.get(key).await.unwrap();
+        let stored = s3db::put_json(db, key, value, etag.as_deref(), cipher).await.unwrap();
+        assert_eq!(stored, s3db::Cas::Ok);
+    }
+}
+
+fn v1(title: &str) -> ItemV1 {
+    ItemV1 {
+        title: title.to_string(),
+    }
+}
+
+/// The migration of the fixture had rewritten its five entries when it died, which
+/// nothing shows. This takes three of them back to where one that died after two
+/// would have left them.
+#[tokio::test]
+async fn a_migration_v0_6_3_left_in_its_first_page_is_found_by_the_fields() {
+    let (bucket, cipher) = open("v0.6.3/redb-aes", AES).await;
+    let db = bucket.db.as_ref();
+    assert_eq!(schema_state(db, &cipher, &ITEMS).await.unwrap().in_progress, None);
+    let left = ["items/item-2.json", "items/item-3.json", "items/item-4.json"];
+    store_entries(db, &cipher, &left.map(|key| (key, v1("label")))).await;
+
+    let report = full_check(&bucket, &cipher).await;
+    let mixed = report.of(Issue::MixedEntryFields).next().expect("a finding");
+    assert_eq!((mixed.severity, mixed.scope.as_str()), (Severity::Action, "items"));
+    assert_eq!(mixed.count, 2);
+    assert_eq!(mixed.examples, ["items/item-0.json", "items/item-1.json"]);
+    assert!(!report.is_clean());
+
+    // It blocks nothing: no step depends on what shape an entry has.
+    let options = ApplyOptions::default()
+        .with_transaction_max_age(Duration::ZERO)
+        .with_collections([&USERS]);
+    let applied = apply(db, &cipher, &options).await.unwrap();
+    assert!(applied.blocked_by.is_empty(), "{applied:?}");
+    assert_eq!(
+        full_check(&bucket, &cipher).await.of(Issue::MixedEntryFields).count(),
+        1
+    );
+
+    // As the finding says: the transform leaves alone what was rewritten.
+    #[derive(Default, Deserialize)]
+    struct Either {
+        title: String,
+        stock: Option<u32>,
+    }
+    let migrated = migrate_entries(db, &cipher, &ITEMS, 2, "add stock", |old: Either| {
+        Ok(match old.stock {
+            Some(_) => Rewrite::Keep,
+            None => Rewrite::Write(ItemV2 {
+                title: old.title,
+                stock: 1,
+            }),
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!((migrated.unchanged, migrated.rewritten), (2, 3));
+    let after = full_check(&bucket, &cipher).await;
+    assert_eq!(after.of(Issue::MixedEntryFields).count(), 0);
+}
+
+/// No record tells of a collection that was only written with `put`, so it has to
+/// be given, with the layout of its keys.
+#[tokio::test]
+async fn a_collection_never_migrated_is_looked_at_when_given() {
+    static PLAIN: Collection = Collection::new("plain");
+    static REPOS: Collection = Collection::new_with_suffix("repos", "/.conf/config.json");
+    let (bucket, cipher) = open("v0.6.3/redb-aes", AES).await;
+    let db = bucket.db.as_ref();
+    let migrated = ItemV2::default();
+    store_entries(
+        db,
+        &cipher,
+        &[
+            ("plain/a.json", &migrated),
+            ("repos/acme/a/.conf/config.json", &migrated),
+        ],
+    )
+    .await;
+    store_entries(
+        db,
+        &cipher,
+        &[("plain/b.json", v1("b")), ("repos/acme/b/.conf/config.json", v1("b"))],
+    )
+    .await;
+    let unasked = full_check(&bucket, &cipher).await;
+    assert_eq!(unasked.of(Issue::MixedEntryFields).count(), 0);
+
+    let options = CheckOptions::default().with_collections([&PLAIN, &REPOS, &USERS]);
+    let mixed_of = |report: &CheckReport| -> Vec<_> {
+        report
+            .of(Issue::MixedEntryFields)
+            .map(|found| (found.scope.clone(), found.examples.clone()))
+            .collect()
+    };
+    let report = check(db, Some(&cipher), &options).await.unwrap();
+    let plain = ("plain".to_string(), vec!["plain/a.json".to_string()]);
+    let repos = ("repos".to_string(), vec!["repos/acme/a/.conf/config.json".to_string()]);
+    assert_eq!(mixed_of(&report), [plain, repos.clone()]);
+
+    // The way to say that the fields are meant to differ.
+    baseline(db, &cipher, &PLAIN, 0, "entries looked at").await.unwrap();
+    let report = check(db, Some(&cipher), &options).await.unwrap();
+    assert_eq!(mixed_of(&report), [repos]);
+}
+
+/// v0.6.3 stored its first cursor after 200 entries, so it can have rewritten that
+/// many without one.
+#[tokio::test]
+async fn a_whole_page_rewritten_without_a_cursor_is_found() {
+    let (bucket, cipher) = open("v0.6.3/redb-aes", AES).await;
+    let db = bucket.db.as_ref();
+    let keys: Vec<String> = (0..203).map(|n| format!("many/{n:03}.json")).collect();
+    let (rewritten, left) = keys.split_at(200);
+    let rewritten: Vec<_> = rewritten.iter().map(|key| (key.as_str(), ItemV2::default())).collect();
+    let left: Vec<_> = left.iter().map(|key| (key.as_str(), v1("left"))).collect();
+    store_entries(db, &cipher, &rewritten).await;
+    store_entries(db, &cipher, &left).await;
+
+    let many = Collection::new("many");
+    let options = CheckOptions::default().with_collections([&many]);
+    let report = check(db, Some(&cipher), &options).await.unwrap();
+    let mixed = report.of(Issue::MixedEntryFields).next().expect("a finding");
+    assert_eq!((mixed.count, mixed.examples.len()), (200, MAX_EXAMPLES));
+}
+
+/// v0.6.3 can't open a bucket created since, so it can't have left anything there.
+#[tokio::test]
+async fn entries_of_a_newer_bucket_may_have_different_fields() {
+    let (bucket, cipher) = open("v0.7.1/files-xchacha", XCHACHA).await;
+    let db = bucket.db.as_ref();
+    store_entries(db, &cipher, &[("plain/a.json", ItemV2::default())]).await;
+    store_entries(db, &cipher, &[("plain/b.json", v1("b"))]).await;
+    let plain = Collection::new("plain");
+    let options = CheckOptions::default().with_collections([&plain]);
+    let report = check(db, Some(&cipher), &options).await.unwrap();
+    assert_eq!(report.of(Issue::MixedEntryFields).count(), 0);
 }
 
 #[tokio::test]

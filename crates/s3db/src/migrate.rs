@@ -88,7 +88,7 @@ const MIGRATE_PAGE: usize = 200;
 const MAX_ENTRY_ATTEMPTS: usize = 3;
 
 /// How [`baseline`] marks the records that rewrote nothing.
-const BASELINE_NAME: &str = "baseline: ";
+pub(crate) const BASELINE_NAME: &str = "baseline: ";
 
 /// One migration that ran to completion.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,7 +467,9 @@ pub async fn abandon_migration(
 /// unfinished, or if one started by s3db 0.6.3 or older still has entries left.
 /// Those versions recorded progress once per 200 entries, so some of what is
 /// left may be rewritten already; and one that died within its first 200 left
-/// no record at all, which can't be told from a migration that never ran.
+/// no record at all, which can't be told from a migration that never ran:
+/// [`crate::compat::check`] looks for the signs of one
+/// ([`crate::compat::Issue::MixedEntryFields`]).
 pub async fn migrate_entries<Old, New, F>(
     backend: &dyn Backend,
     cipher: &Cipher,
