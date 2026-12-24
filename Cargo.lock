@@ -1815,6 +1815,7 @@ dependencies = [
  "fs4",
  "futures",
  "getrandom 0.4.4",
+ "hmac",
  "http-body",
  "http-body-util",
  "lru 0.19.2",

@@ -81,6 +81,8 @@ lru = "0.19.2"
 # Already in the tree through `aws-sigv4`: `migrate` recognizes a rewrite by it.
 # `zeroize` because `fingerprint` hashes the data key.
 sha2 = { version = "0.11.3", features = ["zeroize"] }
+# Already in the tree through `s3db-crypto`: `index_hash` names index entries by it.
+hmac = { version = "0.13.0", features = ["zeroize"] }
 redb = "5.0.1"
 tracing = "0.1.45"
 zeroize = { version = "1.9.2", features = ["serde"] }

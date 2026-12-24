@@ -47,6 +47,7 @@ mod fingerprint;
 pub mod gc;
 pub mod health;
 pub mod index;
+pub mod index_hash;
 pub mod key_rotation;
 pub mod lsm;
 pub mod maintenance;
@@ -92,6 +93,7 @@ pub use fingerprint::BucketFingerprint;
 pub use gc::{GcConfig, GcReport};
 pub use health::HealthProbe;
 pub use index::{IndexKey, SecondaryIndex, Segment};
+pub use index_hash::{INDEX_HASH_KEY, IndexHasher};
 pub use key_rotation::{KeyRing, KeyUsageReport, ReencryptReport, SkipReason};
 pub use lsm::{
     BackendRegistry, ColumnDef, ColumnStats, CompactionReport, DEFAULT_BACKEND_ID, FlushedSSTable, LsmKey,

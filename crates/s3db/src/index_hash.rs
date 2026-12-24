@@ -1,0 +1,248 @@
+//! [`IndexHasher`]: the secret behind [`crate::Segment::Hashed`], which names an
+//! index entry by a keyed hash of its value instead of by the value.
+//!
+//! The secret is random, 32 bytes, and kept at [`INDEX_HASH_KEY`], sealed under
+//! the bucket's data key like any other object. It is not derived from that key
+//! on purpose: a key rotation would then rename every entry of every index.
+//! Sealed this way, a passphrase change doesn't touch it, and after a rotation
+//! [`crate::key_rotation::reencrypt`] writes it again under the new key along
+//! with everything else.
+//!
+//! ## What that protects, and what it doesn't
+//!
+//! Whoever can list the bucket without the data key no longer reads the indexed
+//! values, nor their lengths. Still visible: which entries of one index have the
+//! same value, how many values an index has and how many members each value of a
+//! [`crate::MultiIndex`] has (enough to recognise the values of a field that has
+//! few, such as a state), member and entry names, and when each entry was
+//! written. Whoever can make the application index a value of their choice and
+//! watch the bucket learns that value's hash.
+//!
+//! Whoever holds the data key can read the secret. After a data key leaked,
+//! rotating it is not enough: the secret has to be replaced as well.
+//!
+//! ## Deleting it
+//!
+//! Without the secret no hashed entry can be found again, and one created in its
+//! place finds none of them: every lookup would miss with no error, and a unique
+//! value could be claimed a second time. So use [`IndexHasher::get_or_create`]
+//! only to set a bucket up and [`IndexHasher::open`] on every later start, which
+//! fails when there is none. Whoever hosts the bucket can still put back an
+//! older copy of the secret after a rehash, as with any other object.
+
+use crate::backend::{Backend, Cas};
+use crate::cipher::{Cipher, EncryptionMode, KEY_LEN};
+use crate::payload::{get_json_uncached, put_json};
+use crate::record_format::RecordFormat;
+use anyhow::{Context, Result, bail};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hmac::{Hmac, KeyInit, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::fmt;
+use std::sync::Arc;
+use zeroize::Zeroizing;
+
+
+/// Where a bucket's index hash secret is kept.
+pub const INDEX_HASH_KEY: &str = ".conf/index-hash.json";
+
+/// First input of every hash, so that none can be mistaken for one made
+/// elsewhere with the same secret. Changing it renames every hashed entry.
+const DOMAIN: &[u8] = b"s3db index segment v1\0";
+
+/// Creations lost to another instance before giving up.
+const MAX_ATTEMPTS: u32 = 5;
+
+/// The generation a bucket's first secret has. Its entries live in `.h1/`.
+const FIRST_GENERATION: u32 = 1;
+
+type Secret = Zeroizing<Vec<u8>>;
+
+/// What is stored at [`INDEX_HASH_KEY`].
+#[derive(Default, Serialize, Deserialize)]
+struct Stored {
+    /// Read as a failure when a later version wrote the record.
+    format: RecordFormat,
+    /// Counts the secrets this bucket has had: see [`IndexHasher::generation`].
+    generation: u32,
+    key: Secret,
+    /// The highest generation ever given out, so that the one of a rehash that
+    /// was abandoned is not used again for another secret.
+    issued: u32,
+    /// The secret a rehash under way is moving the indexes to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<Pending>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    generation: u32,
+    key: Secret,
+}
+
+/// The secret that [`crate::Segment::Hashed`] names index entries with. See the
+/// [module documentation](self) for what it hides and what it doesn't.
+///
+/// Cheap to clone: every index over hashed values holds one.
+#[derive(Clone)]
+pub struct IndexHasher {
+    /// Keyed once, when the secret is read, and cloned for each hash. With
+    /// `hmac`'s `zeroize` feature it wipes the key it holds when dropped.
+    mac: Arc<Hmac<Sha256>>,
+    generation: u32,
+}
+
+// Manual, like `Cipher`'s: a derived one would print the secret.
+impl fmt::Debug for IndexHasher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IndexHasher")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl IndexHasher {
+    /// The bucket's secret, created if it has none. Only for setting a bucket
+    /// up: afterwards use [`Self::open`], which can't replace a secret that
+    /// went missing with one that finds nothing.
+    ///
+    /// # Errors
+    ///
+    /// When `cipher` doesn't encrypt, since the secret would be stored in the
+    /// clear, and when what is stored doesn't open with it or isn't a secret.
+    pub async fn get_or_create(backend: &dyn Backend, cipher: &Cipher) -> Result<Self> {
+        ensure_encrypted(cipher)?;
+        for _ in 0..MAX_ATTEMPTS {
+            if let Some((stored, _etag)) = read(backend, cipher).await? {
+                return current(&stored);
+            }
+            let stored = Stored {
+                format: RecordFormat::CURRENT,
+                generation: FIRST_GENERATION,
+                key: random_secret()?,
+                issued: FIRST_GENERATION,
+                pending: None,
+            };
+            if put_json(backend, INDEX_HASH_KEY, &stored, None, cipher).await? == Cas::Ok {
+                return current(&stored);
+            }
+        }
+        bail!("couldn't create {INDEX_HASH_KEY}: it kept appearing and disappearing")
+    }
+
+    /// The bucket's secret. Never creates one.
+    ///
+    /// # Errors
+    ///
+    /// When the bucket has none, when `cipher` doesn't encrypt, and when what
+    /// is stored doesn't open with it or isn't a secret.
+    pub async fn open(backend: &dyn Backend, cipher: &Cipher) -> Result<Self> {
+        ensure_encrypted(cipher)?;
+        let (stored, _etag) = read(backend, cipher).await?.with_context(|| {
+            format!(
+                "{INDEX_HASH_KEY} does not exist. Either no index of this bucket was ever hashed (create the \
+                 secret with IndexHasher::get_or_create) or it was deleted, in which case it has to be restored: \
+                 a new one would find none of the entries hashed with it."
+            )
+        })?;
+        current(&stored)
+    }
+
+    /// Which of the bucket's secrets this is: `1` for the first, one more after
+    /// each rehash. The entries of generation `1` live in `.h1/` and those of a
+    /// later one in `.h1-<generation>/`, so two generations never mix.
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Refuses to go on unless this is the secret the bucket's indexes are
+    /// read with now: neither one a rehash has replaced since it was opened,
+    /// nor the one a rehash under way is still filling.
+    ///
+    /// # Errors
+    ///
+    /// Also when the stored secret can't be read.
+    pub async fn ensure_current(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
+        let stored = Self::open(backend, cipher).await?;
+        // The generation alone would take another bucket's secret for this one.
+        if stored.generation != self.generation || stored.segment("", "", b"") != self.segment("", "", b"") {
+            bail!(
+                "this IndexHasher is of generation {}, and {INDEX_HASH_KEY} now holds generation {} (a rehash \
+                 replaced it, or this one is of a rehash not completed yet): open it again",
+                self.generation,
+                stored.generation
+            );
+        }
+        Ok(())
+    }
+
+    /// The directory, under an index's own prefix, that holds the entries made
+    /// with this secret.
+    pub(crate) fn directory(&self) -> String {
+        if self.generation == FIRST_GENERATION {
+            ".h1".to_string()
+        } else {
+            format!(".h1-{}", self.generation)
+        }
+    }
+
+    /// The segment naming `value` in the index `root`/`kind`: 43 characters,
+    /// whatever the length of `value`.
+    ///
+    /// The index is part of the input so that a value indexed twice has two
+    /// unrelated names.
+    pub(crate) fn segment(&self, root: &str, kind: &str, value: &[u8]) -> String {
+        let mut mac = Hmac::<Sha256>::clone(&self.mac);
+        mac.update(DOMAIN);
+        // Each with its length: `("a", "bc")` and `("ab", "c")` must differ.
+        for part in [root, kind] {
+            mac.update(&(part.len() as u64).to_be_bytes());
+            mac.update(part.as_bytes());
+        }
+        mac.update(value);
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    }
+}
+
+fn ensure_encrypted(cipher: &Cipher) -> Result<()> {
+    if cipher.mode() == EncryptionMode::Disabled {
+        bail!(
+            "index hashing needs an encrypted bucket: without encryption {INDEX_HASH_KEY} would hold the secret in \
+             the clear, next to the entries it is meant to hide"
+        );
+    }
+    Ok(())
+}
+
+fn random_secret() -> Result<Secret> {
+    let mut key = Zeroizing::new(vec![0u8; KEY_LEN]);
+    getrandom::fill(&mut key).context("couldn't generate an index hash secret (system RNG)")?;
+    Ok(key)
+}
+
+/// What is stored, past any cache: another instance may just have created it.
+async fn read(backend: &dyn Backend, cipher: &Cipher) -> Result<Option<(Stored, String)>> {
+    let (stored, etag) = get_json_uncached::<Stored>(backend, INDEX_HASH_KEY, cipher).await?;
+    Ok(etag.map(|etag| (stored, etag)))
+}
+
+fn current(stored: &Stored) -> Result<IndexHasher> {
+    hasher(&stored.key, stored.generation)
+}
+
+fn hasher(key: &Secret, generation: u32) -> Result<IndexHasher> {
+    if key.len() != KEY_LEN {
+        bail!("{INDEX_HASH_KEY}: the secret has the wrong length");
+    }
+    let mac = Hmac::<Sha256>::new_from_slice(key)
+        .map_err(|_| anyhow::anyhow!("{INDEX_HASH_KEY}: the secret can't key a hash"))?;
+    if generation < FIRST_GENERATION {
+        bail!("{INDEX_HASH_KEY}: generation {generation} is not one this crate writes");
+    }
+    Ok(IndexHasher {
+        mac: Arc::new(mac),
+        generation,
+    })
+}
