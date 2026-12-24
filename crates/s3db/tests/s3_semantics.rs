@@ -864,7 +864,7 @@ async fn a_committed_value_whose_key_can_not_be_created_is_set_aside() {
     let op = serde_json::json!({ "key": UNLISTABLE, "value": 1, "expected_etag": null });
     assert_eq!(
         aside,
-        serde_json::json!({ "txn_id": "00", "started_at_ms": 1, "op": op })
+        serde_json::json!({ "format": 1, "txn_id": "00", "started_at_ms": 1, "op": op })
     );
 }
 
