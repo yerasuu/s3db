@@ -70,7 +70,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::payload::{get_json, get_json_uncached};
 use crate::record_format::RecordFormat;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -178,7 +178,8 @@ pub(super) async fn ensure_unleased(backend: &dyn Backend, cipher: &Cipher, root
         .with_context(|| format!("{root}: couldn't tell whether the writer lease is held"))?;
     let now = now_ms();
     if etag.is_some() && !existing.is_expired(now) {
-        bail!(
+        crate::error::fail!(
+            Conflict,
             "{root} is being written by {:?}, which holds the writer lease (renewed {}ms ago, ttl {}ms) -- \
 it can't be opened as the only writer; open it read-only to read it",
             existing.holder_id,
@@ -247,7 +248,8 @@ impl WriterLease {
             // after a clean shutdown that failed to release shouldn't have to
             // wait out its own TTL.
             if existing.holder_id != holder_id && !existing.is_expired(now) {
-                bail!(
+                crate::error::fail!(
+                    Conflict,
                     "{root} is already being written by {:?} (lease renewed {}ms ago, ttl {}ms) -- \
 an LSM table supports one writer; open it read-only to read it",
                     existing.holder_id,
@@ -271,7 +273,10 @@ an LSM table supports one writer; open it read-only to read it",
         // between, this loses rather than overwriting a lease that just went
         // live.
         let Some(new_etag) = store(backend, &key, &sealed, etag.as_deref()).await? else {
-            bail!("{root}: lost the race to acquire the writer lease, another process got it first");
+            crate::error::fail!(
+                Conflict,
+                "{root}: lost the race to acquire the writer lease, another process got it first"
+            );
         };
         Ok(WriterLease {
             root: root.to_string(),
@@ -292,11 +297,16 @@ an LSM table supports one writer; open it read-only to read it",
     /// this table. That is final: [`Self::looks_valid`] is `false` from then on
     /// and every later renewal fails too.
     ///
-    /// Any other error (its message doesn't say "lease lost") leaves open
-    /// whether the lease was extended. Calling this again settles it.
+    /// That error is an [`ErrorKind::Conflict`](crate::ErrorKind::Conflict). Any
+    /// other leaves open whether the lease was extended; calling this again
+    /// settles it.
     pub async fn renew(&mut self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         if self.lost {
-            bail!("{}: writer lease lost earlier -- stop writing this table", self.root);
+            crate::error::fail!(
+                Conflict,
+                "{}: writer lease lost earlier -- stop writing this table",
+                self.root
+            );
         }
         let now = now_ms();
         self.write_record(backend, cipher, now).await?;
@@ -346,7 +356,8 @@ an LSM table supports one writer; open it read-only to read it",
             // Before asking who has it, which can fail.
             self.lost = true;
             let (current, _etag) = get_json::<LeaseRecord>(backend, &key, cipher).await?;
-            bail!(
+            crate::error::fail!(
+                Conflict,
                 "{}: writer lease lost to {:?} -- stop writing this table",
                 self.root,
                 current.holder_id

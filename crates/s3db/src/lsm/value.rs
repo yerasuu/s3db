@@ -131,14 +131,16 @@ impl Schema {
     /// so a caller's mistake surfaces as a clear error at write time, not
     /// as silently wrong data read back later.
     pub(crate) fn validate(&self, row: &[Value]) -> anyhow::Result<()> {
-        anyhow::ensure!(
+        crate::error::check!(
+            InvalidInput,
             row.len() == self.columns.len(),
             "row has {} value(s), schema declares {}",
             row.len(),
             self.columns.len()
         );
         for (value, column) in row.iter().zip(&self.columns) {
-            anyhow::ensure!(
+            crate::error::check!(
+                InvalidInput,
                 value.kind() == column.kind,
                 "column {:?} is declared {:?}, got {:?}",
                 column.name,

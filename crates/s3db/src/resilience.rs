@@ -626,9 +626,9 @@ impl RetryBackend {
                     return match self.confirm_absent(key).await {
                         Ok(true) => Ok(Cas::Ok),
                         Ok(false) => Ok(Cas::Conflict),
-                        Err(err) => Err(anyhow::anyhow!(
+                        Err(err) => Err(crate::error::ErrorKind::Unconfirmed.tag(anyhow::anyhow!(
                             "couldn't tell whether the delete of {key} landed: {err:#}"
-                        )),
+                        ))),
                     };
                 }
                 Ok(value) => return Ok(value),
@@ -987,12 +987,15 @@ impl Lane {
 
     /// [`CircuitBreaker::admit`], with the error an open breaker fails with.
     fn admit(&self) -> Result<Admission<'_>> {
-        self.breaker.admit().with_context(|| {
-            format!(
-                "circuit breaker open for {}: too many recent failures, failing fast",
-                self.name
-            )
-        })
+        self.breaker
+            .admit()
+            .with_context(|| {
+                format!(
+                    "circuit breaker open for {}: too many recent failures, failing fast",
+                    self.name
+                )
+            })
+            .map_err(|e| crate::error::ErrorKind::Unconfirmed.tag(e))
     }
 }
 

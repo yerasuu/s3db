@@ -374,7 +374,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     }
     // Before the record is stored: it would name a key that can't be locked.
     if ops.iter().any(|op| op.key.is_empty()) {
-        bail!("run_update: an op has an empty key");
+        crate::error::fail!(InvalidInput, "run_update: an op has an empty key");
     }
     // Here and not in `seal_op`, which also finishes batches already committed:
     // refusing one of those would leave it half applied for good.
@@ -400,7 +400,10 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     // holding a key the other is waiting for.
     ops.sort_by(|a, b| a.key.cmp(&b.key));
     if let Some(duplicate) = first_duplicate_key(&ops) {
-        bail!("run_update: {duplicate:?} appears twice in one batch, which has no single outcome");
+        crate::error::fail!(
+            InvalidInput,
+            "run_update: {duplicate:?} appears twice in one batch, which has no single outcome"
+        );
     }
 
     let txn_id = random_txn_id()?;

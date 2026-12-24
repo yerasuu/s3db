@@ -11,7 +11,7 @@
 //! don't, whichever comes first.
 
 use super::files::TMP_PREFIX;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use redb::backends::FileBackend;
 use redb::{ConcurrencyMode, Database, DatabaseError, StorageBackend, StorageError};
 use std::fs::{File, TryLockError};
@@ -157,7 +157,10 @@ impl SharedFlock {
                 Err(TryLockError::Error(e)) => return Err(e).context("locking against older versions"),
             }
         }
-        bail!("a process running an older version has it open and can't share it; stop that process first")
+        crate::error::fail!(
+            Conflict,
+            "a process running an older version has it open and can't share it; stop that process first"
+        )
     }
 }
 

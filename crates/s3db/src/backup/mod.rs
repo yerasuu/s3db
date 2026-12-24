@@ -69,7 +69,7 @@ use crate::naming::{validate_path, validate_segment};
 use crate::payload::get_json;
 use crate::payload::{get_json_uncached, list_all_keys};
 use crate::record_format::RecordFormat;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,7 +210,9 @@ async fn find_backup(
 }
 
 fn already_used(backup_id: &str, prefix: &str) -> anyhow::Error {
-    anyhow!("backup id {backup_id} already names a finished backup of {prefix}, use another one")
+    crate::error::ErrorKind::Conflict.tag(anyhow!(
+        "backup id {backup_id} already names a finished backup of {prefix}, use another one"
+    ))
 }
 
 /// CAS-with-reread, not a single blind attempt: the caller means to replace
@@ -223,7 +225,10 @@ async fn write_over(backend: &dyn Backend, key: &str, sealed: &[u8], mut expecte
             Cas::Conflict => expected_etag = backend.get(key).await?.1,
         }
     }
-    bail!("{key}: too many CAS conflicts writing it (giving up after 3 attempts)")
+    crate::error::fail!(
+        Conflict,
+        "{key}: too many CAS conflicts writing it (giving up after 3 attempts)"
+    )
 }
 
 /// The name `key` belongs to among the records under `prefix`, `None` if this

@@ -469,7 +469,7 @@ pub async fn run_with_publisher(
     // Before the record is stored: no driver can read or delete such a key, so
     // nothing could ever roll that record back.
     if ops.iter().any(|op| op.key.is_empty()) {
-        bail!("txn::run: an op has an empty key");
+        crate::error::fail!(InvalidInput, "txn::run: an op has an empty key");
     }
 
     // A native transaction makes everything below unnecessary -- see

@@ -16,7 +16,7 @@ use crate::collection::Tombstone;
 use crate::payload::{delete_confirmed, get_json, get_json_uncached, put_json};
 use crate::record_format::RecordFormat;
 use crate::ttl;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Entities/tombstones restored per page, and per cursor checkpoint --
@@ -95,7 +95,10 @@ async fn checkpoint_restore(
     expected_etag: Option<&str>,
 ) -> Result<Option<String>> {
     if put_json(backend, key, progress, expected_etag, cipher).await? == Cas::Conflict {
-        bail!("restore: {key} changed underneath this run -- another restore runner is active");
+        crate::error::fail!(
+            Conflict,
+            "restore: {key} changed underneath this run -- another restore runner is active"
+        );
     }
     let (_progress, etag) = get_json::<RestoreProgress>(backend, key, cipher).await?;
     Ok(etag)
@@ -142,7 +145,8 @@ async fn restore_keys(
 async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_id: &str) -> Result<()> {
     let (names, _) = collection.list_names_page(backend, None, 1).await?;
     if let Some(name) = names.first() {
-        bail!(
+        crate::error::fail!(
+            Conflict,
             "restore: {} already holds entries ({name} among them); nothing of backup {backup_id} was written, \
              pass OnExisting::Overwrite to restore over them",
             collection.prefix
@@ -245,7 +249,8 @@ pub async fn restore_collection(
     let mut progress_etag;
     let mut progress = if existing_etag.is_some() {
         if existing.backup_id != backup_id {
-            bail!(
+            crate::error::fail!(
+                Conflict,
                 "{progress_key}: an unfinished restore of backup {} is already in progress for this \
                  collection -- finish it, or give it up with abandon_restore, before restoring a different backup here",
                 existing.backup_id
@@ -415,7 +420,10 @@ pub async fn abandon_restore(
     let (abandoned, etag) = get_json_uncached::<RestoreProgress>(dest_backend, &key, dest_cipher).await?;
     let etag = etag.with_context(|| format!("abandon_restore: {} has no unfinished restore", collection.prefix))?;
     if dest_backend.delete_cas(&key, &etag).await? == Cas::Conflict {
-        bail!("abandon_restore: {key} changed underneath this call, nothing was abandoned");
+        crate::error::fail!(
+            Conflict,
+            "abandon_restore: {key} changed underneath this call, nothing was abandoned"
+        );
     }
     Ok(abandoned)
 }

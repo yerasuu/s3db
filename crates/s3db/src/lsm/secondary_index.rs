@@ -23,7 +23,7 @@
 use super::LsmKey;
 use super::lease::WriterAccess;
 use super::table::{Table, TableConfig};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 
 const SEPARATOR: u8 = 0x00;
 
@@ -32,7 +32,8 @@ const SEPARATOR: u8 = 0x00;
 /// instead of the real separator and silently hand back the wrong
 /// primary/secondary split for this entry.
 fn ensure_no_separator(secondary: &[u8]) -> Result<()> {
-    ensure!(
+    crate::error::check!(
+        InvalidInput,
         !secondary.contains(&SEPARATOR),
         "{secondary:?}: secondary key contains a 0x00 byte, which this index reserves as its separator"
     );

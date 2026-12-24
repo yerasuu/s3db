@@ -274,7 +274,10 @@ pub(crate) async fn set_expiry_ms(
         if is_claimed(backend, collection, name, &previous_value).await?
             && !is_over(backend, &entry_key, previous_value.claim.as_ref()).await?
         {
-            anyhow::bail!("{name}: an expiry sweep is currently purging this entry; retry once it's gone");
+            crate::error::fail!(
+                Conflict,
+                "{name}: an expiry sweep is currently purging this entry; retry once it's gone"
+            );
         }
         // Due marker before the reverse one: if this process dies in between, the
         // worst case is a superseded marker that the sweep recognizes as stale,
@@ -321,7 +324,10 @@ pub(crate) async fn set_expiry_ms(
             }
         }
     }
-    anyhow::bail!("{name}: lost the race to set its expiry to {expires_at_ms}ms too many times, try again")
+    crate::error::fail!(
+        Conflict,
+        "{name}: lost the race to set its expiry to {expires_at_ms}ms too many times, try again"
+    )
 }
 
 /// Writes a due marker. Its content only has to differ from any other's: on a
@@ -343,7 +349,10 @@ async fn renew_due(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<
             return Ok(());
         }
     }
-    anyhow::bail!("{key}: kept changing while its deadline was being set, try again")
+    crate::error::fail!(
+        Conflict,
+        "{key}: kept changing while its deadline was being set, try again"
+    )
 }
 
 /// A due marker as it was before whatever decided that it can go. The same
@@ -544,7 +553,10 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
         if is_claimed(backend, collection, name, &current).await?
             && !is_over(backend, &entry_key, current.claim.as_ref()).await?
         {
-            anyhow::bail!("{name}: an expiry sweep is currently purging this entry, too late to cancel it");
+            crate::error::fail!(
+                Conflict,
+                "{name}: an expiry sweep is currently purging this entry, too late to cancel it"
+            );
         }
         // Conditional, so that a sweep claiming the entry since that read is
         // noticed. Only this marker decides: without it, a due marker left
@@ -561,7 +573,10 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
             return Ok(());
         }
     }
-    anyhow::bail!("{name}: its expiry kept changing while it was being cancelled, try again")
+    crate::error::fail!(
+        Conflict,
+        "{name}: its expiry kept changing while it was being cancelled, try again"
+    )
 }
 
 /// Cancels the deadline at `reverse_key` as it was when `etag` was read.

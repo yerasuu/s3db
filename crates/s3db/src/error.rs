@@ -1,0 +1,161 @@
+//! What went wrong, in a form a caller can branch on.
+//!
+//! Every fallible call of this crate returns [`anyhow::Error`], whose text is
+//! for people and changes between versions. [`ErrorKind::of`] reads the class of
+//! an error from anywhere in its chain, so that a caller can answer 400 or 409
+//! instead of 500, retry, or give up, without matching on a message:
+//!
+//! ```
+//! use s3db::ErrorKind;
+//!
+//! fn status(err: &anyhow::Error) -> u16 {
+//!     match ErrorKind::of(err) {
+//!         ErrorKind::InvalidInput => 400,
+//!         ErrorKind::NotFound => 404,
+//!         ErrorKind::Conflict => 409,
+//!         ErrorKind::Unconfirmed => 503,
+//!         _ => 500,
+//!     }
+//! }
+//! # assert_eq!(status(&ErrorKind::Conflict.tag(anyhow::anyhow!("taken"))), 409);
+//! ```
+//!
+//! Not every error is classified: one this crate has no class for, or one that
+//! comes from below it (the filesystem, the network, a provider's SDK), is
+//! [`ErrorKind::Other`]. Whether such an error is worth retrying is what
+//! [`crate::backend::is_permanent`] answers.
+
+use crate::backend;
+
+/// The class of an error returned by this crate. See [`ErrorKind::of`].
+///
+/// A conflict on a single conditional write is not an error: it comes back in
+/// band, as [`crate::Cas::Conflict`]. [`ErrorKind::Conflict`] is for the calls
+/// that have no such answer to give.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorKind {
+    /// The call is at fault and would fail the same way again: a name, key,
+    /// value or argument this crate doesn't accept, or a handle that can't do
+    /// what was asked of it (a write through a read-only table). Nothing was
+    /// written.
+    InvalidInput,
+    /// What the caller configured doesn't match the bucket: the passphrase or
+    /// encryption mode, a bucket never initialized or another one than the
+    /// pinned one, the wrong family of open functions, data written by a newer
+    /// version, or settings that are refused as given.
+    Config,
+    /// What was asked for isn't stored. Reads that have an in-band answer for
+    /// an absent key (`None`, a default) don't fail with this.
+    NotFound,
+    /// Someone else holds, changed or already started what this call needed: a
+    /// lease held or lost, a run already in progress, an id already taken, or a
+    /// value that kept changing until the call gave up. Reading the state again
+    /// and retrying may succeed.
+    Conflict,
+    /// The store turned the request down and will turn it down again
+    /// ([`crate::backend::is_permanent`]): a key or object it can't hold, an
+    /// operation it doesn't implement, a rejected credential.
+    Refused,
+    /// The store didn't answer or didn't confirm, so a write or a delete may or
+    /// may not have landed; or the request wasn't sent because the store has
+    /// been failing (an open circuit breaker). Retry later.
+    Unconfirmed,
+    /// Stored data can't be authenticated or decoded: damaged, truncated,
+    /// replaced, or sealed under another key. A wrong passphrase on an object
+    /// read looks the same as a damaged object.
+    Corrupt,
+    /// Not classified. See the [module documentation](self).
+    Other,
+}
+
+impl ErrorKind {
+    /// The class of `err`, read through any context added on top of it.
+    ///
+    /// The outermost class wins: a layer that reclassified an error from
+    /// below knew more about what the caller asked for.
+    #[must_use]
+    pub fn of(err: &anyhow::Error) -> Self {
+        let mut layer = err;
+        let mut permanent = None;
+        loop {
+            if let Some(tagged) = layer.downcast_ref::<Tagged>() {
+                return tagged.kind;
+            }
+            // A permanent error hides what it wraps from `downcast_ref`, so a
+            // class given below it has to be looked for by hand.
+            let Some((inner, kind)) = backend::permanent_layer(layer) else {
+                break;
+            };
+            permanent.get_or_insert(kind);
+            layer = inner;
+        }
+        if backend::is_unexplained_conflict(err) {
+            return ErrorKind::Unconfirmed;
+        }
+        permanent.unwrap_or(ErrorKind::Other)
+    }
+
+    /// Gives `err` this class, for [`ErrorKind::of`] to find. What the error
+    /// prints is unchanged, and so is [`crate::backend::is_permanent`].
+    ///
+    /// For an implementation of [`crate::Backend`] outside this crate, or a
+    /// caller's own layer, whose errors should be told apart like this crate's.
+    #[must_use]
+    pub fn tag(self, err: anyhow::Error) -> anyhow::Error {
+        anyhow::Error::new(Tagged { error: err, kind: self })
+    }
+}
+
+/// Carries an [`ErrorKind`] in an error chain without showing in it.
+#[derive(Debug)]
+struct Tagged {
+    error: anyhow::Error,
+    kind: ErrorKind,
+}
+
+impl std::fmt::Display for Tagged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for Tagged {
+    // Not the error itself: it would print twice in a `{:#}` chain.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
+}
+
+/// `downcast_ref`, also looking under the classes given on top of the error:
+/// a [`Tagged`] hides what it wraps, and what [`crate::backend`] marks must
+/// stay visible whatever class a layer above gives it.
+pub(crate) fn find<T>(mut err: &anyhow::Error) -> Option<&T>
+where
+    T: std::fmt::Display + std::fmt::Debug + Send + Sync + 'static,
+{
+    loop {
+        if let Some(found) = err.downcast_ref::<T>() {
+            return Some(found);
+        }
+        err = &err.downcast_ref::<Tagged>()?.error;
+    }
+}
+
+/// `anyhow::bail!` with an [`ErrorKind`].
+macro_rules! fail {
+    ($kind:ident, $($arg:tt)*) => {
+        return Err($crate::error::ErrorKind::$kind.tag(anyhow::anyhow!($($arg)*)))
+    };
+}
+
+/// `anyhow::ensure!` with an [`ErrorKind`].
+macro_rules! check {
+    ($kind:ident, $cond:expr, $($arg:tt)*) => {
+        if !$cond {
+            $crate::error::fail!($kind, $($arg)*);
+        }
+    };
+}
+
+pub(crate) use {check, fail};

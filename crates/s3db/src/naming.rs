@@ -28,7 +28,7 @@
 //! deletable. Only creating one is refused, by [`ensure_creatable`].
 
 use crate::backend::Backend;
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 /// Longest name a new entry or blob may have, in bytes. S3 takes keys of up to
 /// 1024, and a name shares its key with the prefix, the suffix and, once
@@ -38,7 +38,8 @@ const MAX_NEW_NAME_BYTES: usize = 512;
 /// Rejects a name too long to be given to something new.
 pub(crate) fn validate_new_name(name: &str, what: &str) -> Result<()> {
     if name.len() > MAX_NEW_NAME_BYTES {
-        bail!(
+        crate::error::fail!(
+            InvalidInput,
             "invalid {what}: it is {} bytes long, over the {MAX_NEW_NAME_BYTES}-byte limit for a new one",
             name.len()
         );
@@ -66,10 +67,11 @@ pub(crate) async fn ensure_creatable(backend: &dyn Backend, key: &str, name: &st
 /// speaks the caller's vocabulary rather than this module's.
 pub(crate) fn validate_segment(raw: &str, what: &str) -> Result<()> {
     if raw.is_empty() {
-        bail!("invalid {what}: must not be empty");
+        crate::error::fail!(InvalidInput, "invalid {what}: must not be empty");
     }
     if let Some(bad) = raw.chars().find(|&c| c == '/' || c == '\\' || c.is_control()) {
-        bail!(
+        crate::error::fail!(
+            InvalidInput,
             "invalid {what} {raw:?}: must not contain {bad:?} (it would split the object key into another namespace)"
         );
     }
@@ -79,7 +81,10 @@ pub(crate) fn validate_segment(raw: &str, what: &str) -> Result<()> {
     // behaves the same way rather than one of them failing later than the
     // rest.
     if raw == "." || raw == ".." {
-        bail!("invalid {what} {raw:?}: must not be a filesystem relative-path component");
+        crate::error::fail!(
+            InvalidInput,
+            "invalid {what} {raw:?}: must not be a filesystem relative-path component"
+        );
     }
     // A leading `.` is how this crate marks its own reserved namespaces
     // (`.history/`, `.deleted/`, `.created/`, `.conf/`), so a name is not
@@ -87,7 +92,10 @@ pub(crate) fn validate_segment(raw: &str, what: &str) -> Result<()> {
     // namespace-escape hole: every reserved namespace begins with a `.`,
     // so a name that can't start one can't reach any of them.
     if raw.starts_with('.') {
-        bail!("invalid {what} {raw:?}: a leading \".\" is reserved for this crate's own namespaces");
+        crate::error::fail!(
+            InvalidInput,
+            "invalid {what} {raw:?}: a leading \".\" is reserved for this crate's own namespaces"
+        );
     }
     Ok(())
 }
@@ -108,11 +116,14 @@ pub(crate) fn validate_segment(raw: &str, what: &str) -> Result<()> {
 /// the collection -- while `"acme/web"` stays exactly as valid as it was.
 pub(crate) fn validate_path(raw: &str, what: &str) -> Result<()> {
     if raw.is_empty() {
-        bail!("invalid {what}: must not be empty");
+        crate::error::fail!(InvalidInput, "invalid {what}: must not be empty");
     }
     for component in raw.split('/') {
         if component.is_empty() {
-            bail!("invalid {what} {raw:?}: has an empty path component (a leading, trailing, or doubled \"/\")");
+            crate::error::fail!(
+                InvalidInput,
+                "invalid {what} {raw:?}: has an empty path component (a leading, trailing, or doubled \"/\")"
+            );
         }
         validate_segment(component, what)?;
     }
@@ -124,7 +135,8 @@ pub(crate) fn validate_path(raw: &str, what: &str) -> Result<()> {
 /// `.tables/rows` works on every driver, and has to go on taking writes.
 pub(crate) fn validate_table_root(root: &str) -> Result<()> {
     if let Some(bad) = root.split('/').find(|component| matches!(*component, "" | "." | "..")) {
-        bail!(
+        crate::error::fail!(
+            InvalidInput,
             "invalid table root {root:?}: it has a {bad:?} path component, and not every backend can store objects \
              under that"
         );

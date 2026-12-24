@@ -9,7 +9,7 @@ use crate::naming::validate_path;
 use crate::payload::{get_json_uncached, put_json};
 use crate::record_format::decode_readable;
 use crate::ttl::{self, ExpiryAt};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 
 /// Everything one [`restore_collection`] call shares across every entity
@@ -266,7 +266,10 @@ pub(super) async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, key: &str, name:
             Cas::Conflict => current_etag = ctx.dest_backend.get(&dest_tombstone_key).await?.1,
         }
     }
-    bail!("{dest_tombstone_key}: too many CAS conflicts restoring it (giving up after 3 attempts)")
+    crate::error::fail!(
+        Conflict,
+        "{dest_tombstone_key}: too many CAS conflicts restoring it (giving up after 3 attempts)"
+    )
 }
 
 /// [`read_object`] for one that isn't the caller's data.

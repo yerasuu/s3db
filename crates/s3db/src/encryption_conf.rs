@@ -54,7 +54,7 @@
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::cipher::CompressionStrategy;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
@@ -135,7 +135,8 @@ pub(crate) async fn ensure_safe_to_initialize(
         return Ok(Initialization::AlreadyDone);
     }
     let sample: Vec<&str> = existing.entries.iter().map(|(key, _)| key.as_str()).collect();
-    bail!(
+    crate::error::fail!(
+        Config,
         "refusing to initialize bucket encryption: {config_key} does not exist, but the bucket \
          already holds objects (e.g. {sample:?}). Either this config was deleted -- in which \
          case generating a new salt here would leave everything already sealed permanently \
@@ -151,7 +152,8 @@ pub(crate) async fn ensure_safe_to_initialize(
 /// buckets created before this check would be locked out.
 pub(crate) fn ensure_passphrase_not_empty(passphrase: &str) -> Result<()> {
     if passphrase.is_empty() {
-        bail!(
+        crate::error::fail!(
+            Config,
             "refusing to protect an encryption key with an empty passphrase: anyone able to read the \
              bucket could derive it (set `passphrase` in the config)"
         );
@@ -163,7 +165,8 @@ pub(crate) fn ensure_passphrase_not_empty(passphrase: &str) -> Result<()> {
 /// which can only fail on one and would blame the passphrase.
 pub(crate) fn ensure_known_format(format: u32, config_key: &str) -> Result<()> {
     if format > CONFIG_FORMAT {
-        bail!(
+        crate::error::fail!(
+            Config,
             "{config_key} is in format {format}, written by a newer version of s3db: this one knows up to \
              {CONFIG_FORMAT}. Upgrade to open this bucket; nothing was changed."
         );
@@ -201,7 +204,8 @@ pub(crate) fn authenticator(cipher: &Cipher, canonical: &[u8]) -> Result<String>
 /// Checks a tag [`authenticator`] produced over the same `canonical` bytes.
 pub(crate) fn verify(cipher: &Cipher, canonical: &[u8], mac: &str, config_key: &str) -> Result<()> {
     if mac.is_empty() {
-        bail!(
+        crate::error::fail!(
+            Corrupt,
             "{config_key} carries no authentication tag. Either it predates authentication of this \
              file (in which case it needs migrating) or it was replaced by something that couldn't \
              produce one -- refusing to trust it either way."
@@ -225,9 +229,11 @@ pub(crate) fn verify(cipher: &Cipher, canonical: &[u8], mac: &str, config_key: &
              unencrypted is not the same as unauthenticated, and this check can't tell the two cases \
              apart."
         )
-    })?;
+    });
+    // `Config` for the same reason the text leads with the passphrase.
+    let opened = opened.map_err(|e| crate::error::ErrorKind::Config.tag(e))?;
     if !opened.is_empty() {
-        bail!("{config_key}: authentication tag has unexpected content");
+        crate::error::fail!(Corrupt, "{config_key}: authentication tag has unexpected content");
     }
     Ok(())
 }

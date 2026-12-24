@@ -6,6 +6,7 @@
 
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
+use crate::error::ErrorKind;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -65,14 +66,17 @@ pub(crate) fn open_json<T: DeserializeOwned + Default>(
     }
     let plain = cipher
         .open(key, &sealed)
-        .with_context(|| format!("couldn't open {key}"))?;
+        .with_context(|| format!("couldn't open {key}"))
+        .map_err(|e| ErrorKind::Corrupt.tag(e))?;
     Ok((decode(key, &plain)?, etag))
 }
 
 /// Reads back what [`encode`] made of a value.
 pub(crate) fn decode<T: DeserializeOwned>(key: &str, plain: &[u8]) -> Result<T> {
     ensure_shallow(key, plain)?;
-    crate::msgpack::from_slice(plain).with_context(|| format!("{key} is invalid"))
+    crate::msgpack::from_slice(plain)
+        .with_context(|| format!("{key} is invalid"))
+        .map_err(|e| ErrorKind::Corrupt.tag(e))
 }
 
 /// Refuses a value that reaches [`MAX_DEPTH`]. A pass of its own because the
@@ -117,7 +121,8 @@ pub(crate) fn encode<T: Serialize>(key: &str, value: &T) -> Result<Vec<u8>> {
 /// The limits of [`encode`], for a caller that serialized the value itself.
 pub(crate) fn ensure_storable(key: &str, plain: &[u8]) -> Result<()> {
     if plain.len() > MAX_OBJECT_BYTES {
-        bail!(
+        crate::error::fail!(
+            InvalidInput,
             "{key}: object is {} bytes, over this crate's {MAX_OBJECT_BYTES}-byte limit for a single object",
             plain.len()
         );
@@ -141,11 +146,16 @@ pub(crate) async fn get_json_plain<T: DeserializeOwned + Default>(
         // Only an absent key defaults, as in `get_json`: a default config has no
         // keys in it, which callers would report as an old format or a bad id.
         if etag.is_some() {
-            bail!("{key} exists but is empty: it was truncated or overwritten, restore it from a backup");
+            crate::error::fail!(
+                Corrupt,
+                "{key} exists but is empty: it was truncated or overwritten, restore it from a backup"
+            );
         }
         return Ok((T::default(), None));
     }
-    let value = serde_json::from_slice(&bytes).with_context(|| format!("{key} is invalid"))?;
+    let value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("{key} is invalid"))
+        .map_err(|e| ErrorKind::Corrupt.tag(e))?;
     Ok((value, etag))
 }
 
@@ -189,7 +199,10 @@ pub(crate) async fn delete_confirmed(backend: &dyn Backend, key: &str) -> Result
         .await
         .with_context(|| format!("deleting {key}"))?;
     if outcome.confirmed < outcome.attempted {
-        bail!("{key}: the backend didn't confirm its delete, it may still be there");
+        crate::error::fail!(
+            Unconfirmed,
+            "{key}: the backend didn't confirm its delete, it may still be there"
+        );
     }
     Ok(())
 }
@@ -294,10 +307,16 @@ const CONF_PREFIX: &str = ".conf/";
 /// [`crate::backup::delete_backup`].
 pub async fn delete_prefix(backend: &dyn Backend, prefix: &str) -> Result<SweepReport> {
     if prefix.is_empty() {
-        bail!("delete_prefix: refusing an empty prefix (it would match every object in the bucket)");
+        crate::error::fail!(
+            InvalidInput,
+            "delete_prefix: refusing an empty prefix (it would match every object in the bucket)"
+        );
     }
     if CONF_PREFIX.starts_with(prefix) || prefix.starts_with(CONF_PREFIX) {
-        bail!("delete_prefix: refusing {prefix:?}, it reaches {CONF_PREFIX} and with it the bucket's encryption key");
+        crate::error::fail!(
+            InvalidInput,
+            "delete_prefix: refusing {prefix:?}, it reaches {CONF_PREFIX} and with it the bucket's encryption key"
+        );
     }
     sweep_prefix(backend, prefix).await
 }

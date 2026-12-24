@@ -175,7 +175,8 @@ impl S3Backend {
         // Dots stay, for jurisdiction endpoints (`<id>.eu`), since the
         // suffix below still pins the domain.
         let id = &cfg.account_id;
-        anyhow::ensure!(
+        crate::error::check!(
+            Config,
             !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'),
             "R2 account_id {id:?} may only hold ASCII letters, digits, \"-\" and \".\""
         );
@@ -213,7 +214,7 @@ impl S3Backend {
     async fn start_download(&self, key: &str) -> Result<GetObjectOutput> {
         match self.client.get_object().bucket(&self.bucket).key(key).send().await {
             Ok(object) => Ok(object),
-            Err(err) if is_not_found(&err) => bail!("{key} doesn't exist in S3"),
+            Err(err) if is_not_found(&err) => crate::error::fail!(NotFound, "{key} doesn't exist in S3"),
             Err(err) => Err(err).with_context(|| format!("couldn't read {key} from S3")),
         }
     }
@@ -268,7 +269,8 @@ impl S3Backend {
             // and `HTTP://host` reaches the same cleartext endpoint while
             // sailing past a `starts_with("http://")` check.
             let is_plain_http = endpoint.len() >= 7 && endpoint[..7].eq_ignore_ascii_case("http://");
-            anyhow::ensure!(
+            crate::error::check!(
+                Config,
                 allow_insecure_http || !is_plain_http,
                 "S3 endpoint_url {endpoint:?} is plain http:// -- credentials and object bodies \
                  would ride cleartext. Use https://, or set allow_insecure_http = true to opt in \
@@ -462,7 +464,11 @@ impl Backend for S3Backend {
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
-        anyhow::ensure!(len > 0, "get_range: len must be > 0 (got 0 at offset {offset})");
+        crate::error::check!(
+            InvalidInput,
+            len > 0,
+            "get_range: len must be > 0 (got 0 at offset {offset})"
+        );
         // `Range` is an inclusive-end HTTP byte range: `len` bytes starting
         // at `offset` ends at `offset + len - 1`.
         let end = offset
@@ -761,7 +767,10 @@ impl Backend for S3Backend {
             // cancels its retry loop, so what it had left is carried over.
             attempts_left = attempts_left.saturating_sub(watch.attempts());
             if attempts_left == 0 {
-                bail!("uploading {key} to S3: it was sent in full and not answered in {limit:?}");
+                crate::error::fail!(
+                    Unconfirmed,
+                    "uploading {key} to S3: it was sent in full and not answered in {limit:?}"
+                );
             }
         }
         // `put_object` returning Ok only means the endpoint accepted and
@@ -838,7 +847,8 @@ async fn copy_body(
     if let Some(expected_len) = expected_len
         && actual_len != expected_len
     {
-        bail!(
+        crate::error::fail!(
+            Unconfirmed,
             "incomplete download of {key}: {actual_len} bytes arrived, \
              S3 declared {expected_len} (connection cut off midway)"
         );

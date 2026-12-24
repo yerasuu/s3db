@@ -1,7 +1,7 @@
 //! What an application pins to know that a bucket is still the one it set up.
 
 use crate::cipher::KEY_LEN;
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -49,7 +49,8 @@ impl BucketFingerprint {
     /// Refuses a bucket other than the pinned one.
     pub(crate) fn ensure_pinned(&self, pinned: &BucketFingerprint) -> Result<()> {
         if self != pinned {
-            bail!(
+            crate::error::fail!(
+                Config,
                 "this is not the pinned bucket: its fingerprint is {self}, and {pinned} was expected. Either \
                  another bucket under the same passphrase (or an old copy of this one's encryption config) is \
                  being served in its place, or its key was rotated after pinning it. Pin the new fingerprint \
@@ -78,7 +79,11 @@ impl FromStr for BucketFingerprint {
     fn from_str(text: &str) -> Result<Self> {
         // Checked first because `from_str_radix` also takes a leading `+`.
         if text.len() != FINGERPRINT_LEN * 2 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            bail!("a bucket fingerprint is {} hexadecimal digits", FINGERPRINT_LEN * 2);
+            crate::error::fail!(
+                InvalidInput,
+                "a bucket fingerprint is {} hexadecimal digits",
+                FINGERPRINT_LEN * 2
+            );
         }
         let mut bytes = [0u8; FINGERPRINT_LEN];
         for (byte, pair) in bytes.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {

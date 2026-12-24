@@ -249,7 +249,8 @@ impl ShardedIndex {
             Read::Uncached => get_json_uncached::<ShardEpoch>(backend, &key, cipher).await?,
         };
         if epoch.prefix_bits > MAX_PREFIX_BITS || epoch.prev_prefix_bits.is_some_and(|prev| prev >= epoch.prefix_bits) {
-            bail!(
+            crate::error::fail!(
+                Corrupt,
                 "{key} holds an impossible shard layout: {} bits, {:?} before",
                 epoch.prefix_bits,
                 epoch.prev_prefix_bits
@@ -278,7 +279,8 @@ impl ShardedIndex {
             // The first rebalance may have begun since that read.
             found = self.read_epoch(backend, cipher, Read::Uncached).await?;
             if found.1.is_none() {
-                bail!(
+                crate::error::fail!(
+                    Corrupt,
                     "{} is missing, and there are claims only a rebalanced index has: \
                      without it they can't be found, restore it from a backup",
                     self.epoch_key()
@@ -539,7 +541,8 @@ impl ShardedIndex {
                 return Ok(held == *value);
             }
         }
-        bail!(
+        crate::error::fail!(
+            Conflict,
             "{}/{}: one value was claimed and released {MAX_UPDATE_ATTEMPTS} times during one call",
             self.root,
             self.kind
@@ -611,7 +614,12 @@ impl ShardedIndex {
     pub async fn begin_rebalance(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         let (mut epoch, etag) = self.stored_epoch(backend, cipher, Read::Uncached).await?;
         if epoch.prev_prefix_bits.is_some() {
-            bail!("a rebalance is already in progress for {}/{}", self.root, self.kind);
+            crate::error::fail!(
+                Conflict,
+                "a rebalance is already in progress for {}/{}",
+                self.root,
+                self.kind
+            );
         }
         if epoch.prefix_bits >= MAX_PREFIX_BITS {
             bail!(
@@ -629,7 +637,7 @@ impl ShardedIndex {
                 *self.epoch_cache.lock().unwrap() = None;
                 Ok(())
             }
-            Cas::Conflict => bail!("shard epoch changed concurrently, retry begin_rebalance"),
+            Cas::Conflict => crate::error::fail!(Conflict, "shard epoch changed concurrently, retry begin_rebalance"),
         }
     }
 
@@ -837,7 +845,7 @@ fn open_entry(cipher: &Cipher, key: &str, sealed: &[u8]) -> Result<Stored> {
                 origin: Some(String::from_utf8_lossy(origin).into_owned()),
             }))
         }
-        _ => bail!("{key} is invalid"),
+        _ => crate::error::fail!(Corrupt, "{key} is invalid"),
     }
 }
 
@@ -925,7 +933,7 @@ async fn claim_key(
             },
         };
     }
-    bail!("{key}: kept changing while it was being claimed")
+    crate::error::fail!(Conflict, "{key}: kept changing while it was being claimed")
 }
 
 /// Whether a rebalance moved one of this claim's writes to `key`. `false` is
@@ -943,7 +951,7 @@ async fn holds_own_write(backend: &dyn Backend, cipher: &Cipher, key: &str, own:
             return Ok(false);
         }
     }
-    bail!("{key}: kept changing while it was being claimed")
+    crate::error::fail!(Conflict, "{key}: kept changing while it was being claimed")
 }
 
 /// Deletes `key` for as long as it holds `releasing`. Each delete is bound to
@@ -970,7 +978,7 @@ async fn release_entry(backend: &dyn Backend, cipher: &Cipher, key: &str, releas
             Err(error) => return Err(error),
         }
     }
-    bail!("{key}: kept changing while it was being released")
+    crate::error::fail!(Conflict, "{key}: kept changing while it was being released")
 }
 
 /// Deletes `key` only while it still holds exactly the `sealed` bytes this

@@ -77,7 +77,7 @@ use super::LsmKey;
 use super::manifest::Generation;
 use super::memtable::MemValue;
 use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::fs::TryLockError;
 use std::io::ErrorKind;
@@ -192,7 +192,8 @@ impl WalLock {
             .with_context(|| format!("opening {}", lock_path.display()))?;
         match file.try_lock() {
             Ok(()) => {}
-            Err(TryLockError::WouldBlock) => bail!(
+            Err(TryLockError::WouldBlock) => crate::error::fail!(
+                Conflict,
                 "WAL {} is already open, in this process or another -- a table's log takes one handle at a time; \
                  open the table read-only to read it",
                 path.display()
@@ -457,7 +458,8 @@ impl Wal {
             .seal(&self.aad, record, CompressionStrategy::None)
             .with_context(|| format!("sealing a WAL record for {}", self.path.display()))?;
         if sealed.len() > MAX_FRAME_LEN {
-            bail!(
+            crate::error::fail!(
+                InvalidInput,
                 "WAL record for {} is {} bytes sealed, over the {MAX_FRAME_LEN}-byte frame ceiling",
                 self.path.display(),
                 sealed.len()
@@ -603,7 +605,8 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
         let tail = &bytes[pos..];
         let Some(frame) = next_frame(tail) else {
             if !is_torn_tail(tail, cipher, aad) {
-                bail!(
+                crate::error::fail!(
+                    Corrupt,
                     "WAL {} is damaged at byte {pos}, before its end: what follows isn't a write a crash \
                      interrupted. Refusing to replay past it rather than silently dropping acknowledged writes.",
                     path.display()
@@ -647,7 +650,11 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
             // A frame that opened but doesn't parse can't come from a
             // partial write (the AEAD tag covers the whole record), so
             // this is a real inconsistency rather than the crash case.
-            None => bail!("WAL {} holds a sealed frame that isn't a valid record", path.display()),
+            None => crate::error::fail!(
+                Corrupt,
+                "WAL {} holds a sealed frame that isn't a valid record",
+                path.display()
+            ),
         }
     }
     Ok(DecodedLog {

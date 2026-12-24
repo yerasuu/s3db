@@ -3,7 +3,7 @@ use super::abandon_restore;
 use super::{MANIFEST_SUFFIX, id_prefix};
 use crate::backend::Backend;
 use crate::payload::{list_all_keys, sweep_prefix};
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 /// Deletes everything stored under `backup_id` in `backend`, for good: the backup
 /// of every collection and blobs that shares the id, finished or not.
@@ -23,7 +23,7 @@ pub async fn delete_backup(backend: &dyn Backend, backup_id: &str) -> Result<()>
     let prefix = id_prefix(backup_id)?;
     let mut manifests = list_all_keys(backend, &prefix).await?;
     if manifests.is_empty() {
-        bail!("delete_backup: nothing is stored under backup id {backup_id}");
+        crate::error::fail!(NotFound, "delete_backup: nothing is stored under backup id {backup_id}");
     }
     // An entry named `x.manifest` passes for one, which does no harm: whatever
     // backup loses it either loses its manifest too or no longer adds up to it.
@@ -31,12 +31,16 @@ pub async fn delete_backup(backend: &dyn Backend, backup_id: &str) -> Result<()>
     if !manifests.is_empty() {
         let outcome = backend.delete_many(&manifests).await?;
         if !outcome.all_confirmed() {
-            bail!("delete_backup: {backup_id}: the backend didn't confirm the delete of every manifest, call it again");
+            crate::error::fail!(
+                Unconfirmed,
+                "delete_backup: {backup_id}: the backend didn't confirm the delete of every manifest, call it again"
+            );
         }
     }
     let report = sweep_prefix(backend, &prefix).await?;
     if !report.is_complete() {
-        bail!(
+        crate::error::fail!(
+            Unconfirmed,
             "delete_backup: {backup_id}: {} objects are still there, call it again",
             report.remaining
         );

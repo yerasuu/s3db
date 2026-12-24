@@ -72,6 +72,7 @@ use crate::encryption_conf::{
     BootstrapPolicy, CONFIG_FORMAT, Initialization, authenticator, ensure_known_format, ensure_passphrase_not_empty,
     ensure_safe_to_initialize, is_unversioned, new_bucket_id, verify,
 };
+use crate::error::ErrorKind;
 use crate::fingerprint::{BucketFingerprint, KeyDigest};
 use crate::payload::{get_json_plain, put_json_plain};
 use anyhow::{Context, Result, bail};
@@ -183,7 +184,8 @@ async fn read_config(backend: &dyn Backend) -> Result<(EncryptionConfig, Option<
         return Ok((EncryptionConfig::default(), None));
     }
     if stored.get("keys").is_none() && stored.get("salt").is_some() {
-        bail!(
+        crate::error::fail!(
+            Config,
             "{ENCRYPTION_CONFIG_KEY} belongs to a single-key bucket, set up without key rotation: open it with \
              bootstrap::get_or_create_cipher or bootstrap::open_cipher instead of the keyring functions in \
              key_rotation"
@@ -264,7 +266,8 @@ impl KeyRing {
     /// edit made by anyone with bucket write access into an authentic one.
     fn ensure_current(&self, config: &EncryptionConfig) -> Result<()> {
         if self.active_key_id != config.active_key_id {
-            bail!(
+            crate::error::fail!(
+                Conflict,
                 "stale KeyRing: its active key is {}, but {ENCRYPTION_CONFIG_KEY} now names {} (another \
                  process rotated the key); reload the KeyRing and try again",
                 self.active_key_id,
@@ -350,7 +353,8 @@ impl KeyRing {
 /// key before any key's data key is unwrapped.
 fn wrapping_cipher(passphrase: &str, material: &KeyMaterial) -> Result<Cipher> {
     if material.wrapped_key.is_empty() {
-        bail!(
+        crate::error::fail!(
+            Config,
             "{ENCRYPTION_CONFIG_KEY}: key {} has no wrapped data key. It was written by a version that \
              derived its data key straight from the passphrase; it needs migrating rather than being \
              opened as-is.",
@@ -358,7 +362,8 @@ fn wrapping_cipher(passphrase: &str, material: &KeyMaterial) -> Result<Cipher> {
         );
     }
     if material.kdf_version != KDF_VERSION {
-        bail!(
+        crate::error::fail!(
+            Config,
             "{ENCRYPTION_CONFIG_KEY}: key {} was derived with KDF parameter set {} but this build uses \
              {KDF_VERSION}; re-deriving with the current parameters would produce a different key, so \
              this is refused rather than surfacing as a wrong-passphrase error.",
@@ -388,15 +393,17 @@ fn unwrap_and_verify(wrapper: &Cipher, material: &KeyMaterial) -> Result<(Cipher
     // `Vec` only frees its allocation, never wipes it -- an unwiped copy of
     // the key would otherwise sit in freed heap memory for as long as
     // something else happens to reuse that allocation.
-    let key_bytes = Zeroizing::new(wrapper.open(WRAP_AAD, &wrapped).with_context(|| {
+    let opened = wrapper.open(WRAP_AAD, &wrapped).with_context(|| {
         format!(
             "the passphrase supplied for key {} doesn't match the one used to encrypt it \
              (check the passphrase config for this key)",
             material.key_id
         )
-    })?);
+    });
+    let key_bytes = Zeroizing::new(opened.map_err(|e| ErrorKind::Config.tag(e))?);
     if key_bytes.len() != KEY_LEN {
-        bail!(
+        crate::error::fail!(
+            Corrupt,
             ".conf/encryption.json: key {} has a wrapped key of the wrong length",
             material.key_id
         );
@@ -498,7 +505,8 @@ async fn load_keyring(
 
         if etag.is_none() {
             let Some(policy) = create else {
-                bail!(
+                crate::error::fail!(
+                    Config,
                     "this bucket has no {ENCRYPTION_CONFIG_KEY}: it was never bootstrapped, or the path is wrong. \
                      Refusing to create one -- use get_or_create_keyring if initializing is actually intended"
                 );
@@ -573,7 +581,10 @@ async fn load_keyring(
             retired,
         });
     }
-    bail!("couldn't initialize bucket encryption after several attempts (high contention)")
+    crate::error::fail!(
+        Conflict,
+        "couldn't initialize bucket encryption after several attempts (high contention)"
+    )
 }
 
 /// Promotes a brand-new key (derived from `new_passphrase`) to active and
@@ -630,7 +641,10 @@ pub async fn rotate(backend: &dyn Backend, ring: &mut KeyRing, new_passphrase: &
             Cas::Conflict => continue,
         }
     }
-    bail!("couldn't rotate the encryption key after several attempts (high contention)")
+    crate::error::fail!(
+        Conflict,
+        "couldn't rotate the encryption key after several attempts (high contention)"
+    )
 }
 
 /// What [`scan_key_usage`] found out about one key.
@@ -681,7 +695,7 @@ pub async fn scan_key_usage(
     prefix: &str,
 ) -> Result<KeyUsageReport> {
     if !ring.retired.iter().any(|(id, _)| id == key_id) {
-        bail!("{key_id} isn't a retired key this KeyRing knows about");
+        crate::error::fail!(NotFound, "{key_id} isn't a retired key this KeyRing knows about");
     }
     usage(backend, ring, key_id, prefix).await
 }

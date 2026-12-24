@@ -20,7 +20,7 @@ use crate::naming::validate_segment;
 use crate::payload::{decode, delete_confirmed, get_json, get_json_uncached, put_json};
 use crate::range::as_range;
 use crate::reindex::{Entities, ReindexReport};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::borrow::Cow;
@@ -111,7 +111,7 @@ impl Segment {
         // collapses to the whole index: listing or clearing "" would reach
         // every other value's entries.
         if raw.is_empty() {
-            bail!("invalid index segment: must not be empty");
+            crate::error::fail!(InvalidInput, "invalid index segment: must not be empty");
         }
         match self {
             Segment::Raw => {
@@ -119,7 +119,10 @@ impl Segment {
                 Ok(raw.to_string())
             }
             Segment::Base64 => Ok(base64_segment(raw.as_bytes())),
-            Segment::Hashed(_) => bail!("a hashed index segment is named within its index, not on its own"),
+            Segment::Hashed(_) => crate::error::fail!(
+                InvalidInput,
+                "a hashed index segment is named within its index, not on its own"
+            ),
         }
     }
 
@@ -137,7 +140,7 @@ impl Segment {
             Segment::Raw | Segment::Base64 => self.encode(raw),
             Segment::Hashed(hasher) => {
                 if raw.is_empty() {
-                    bail!("invalid index segment: must not be empty");
+                    crate::error::fail!(InvalidInput, "invalid index segment: must not be empty");
                 }
                 Ok(hasher.segment(root, kind, raw.as_bytes()))
             }
@@ -167,7 +170,10 @@ impl Segment {
                     .context("invalid base64 segment")?;
                 String::from_utf8(bytes).context("segment bytes aren't valid utf8")
             }
-            Segment::Hashed(_) => bail!("a hashed index segment can't be turned back into its value"),
+            Segment::Hashed(_) => crate::error::fail!(
+                InvalidInput,
+                "a hashed index segment can't be turned back into its value"
+            ),
         }
     }
 }
@@ -364,7 +370,7 @@ impl SecondaryIndex {
                 Err(error) => return Err(error),
             }
         }
-        bail!("{key}: kept changing while it was being released")
+        crate::error::fail!(Conflict, "{key}: kept changing while it was being released")
     }
 
     /// Claims what every entry of `collection` should have here, for an index that
@@ -434,7 +440,10 @@ impl SecondaryIndex {
                 return Ok(held == *value);
             }
         }
-        bail!("{key} was claimed and released {MAX_UPDATE_ATTEMPTS} times during one call")
+        crate::error::fail!(
+            Conflict,
+            "{key} was claimed and released {MAX_UPDATE_ATTEMPTS} times during one call"
+        )
     }
 
     /// Same key shape as [`Self::key`], but for an [`IndexKey`] instead of
@@ -465,7 +474,7 @@ impl SecondaryIndex {
         value: &T,
     ) -> Result<bool> {
         if raw.key_bytes().is_empty() {
-            bail!("invalid index key: must not be empty");
+            crate::error::fail!(InvalidInput, "invalid index key: must not be empty");
         }
         match put_json(backend, &self.key_typed(raw), value, None, cipher).await? {
             Cas::Ok => Ok(true),
@@ -550,7 +559,8 @@ impl SecondaryIndex {
         end_raw: &str,
     ) -> Result<Vec<(String, T)>> {
         if !matches!(self.segment, Segment::Raw) {
-            bail!(
+            crate::error::fail!(
+                InvalidInput,
                 "resolve_range needs Segment::Raw -- Segment::Base64 and Segment::Hashed don't preserve the raw \
                  value's ordering"
             );

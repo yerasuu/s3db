@@ -248,7 +248,8 @@ impl Table {
         };
         // Here and not at the first flush, which would fail with rows already
         // acknowledged.
-        anyhow::ensure!(
+        crate::error::check!(
+            InvalidInput,
             config.rows_per_block > 0,
             "{}: rows_per_block is 0, so this table could never flush",
             config.root
@@ -363,22 +364,25 @@ impl Table {
     /// than a fence.
     async fn ensure_writable(&self) -> Result<()> {
         if self.read_only {
-            anyhow::bail!("{}: this table was opened read-only", self.root);
+            crate::error::fail!(InvalidInput, "{}: this table was opened read-only", self.root);
         }
         match &*self.lease.lock().await {
             LeaseState::Unleased => Ok(()),
             LeaseState::Held(lease) if lease.looks_valid() => Ok(()),
-            LeaseState::Held(lease) if lease.is_lost() => anyhow::bail!(
+            LeaseState::Held(lease) if lease.is_lost() => crate::error::fail!(
+                Conflict,
                 "{}: the writer lease of {:?} was lost to another holder -- this handle may no longer write",
                 self.root,
                 lease.holder_id()
             ),
-            LeaseState::Held(lease) => anyhow::bail!(
+            LeaseState::Held(lease) => crate::error::fail!(
+                Conflict,
                 "{}: writer lease held by {:?} has expired locally -- renew it before writing again",
                 self.root,
                 lease.holder_id()
             ),
-            LeaseState::Released => anyhow::bail!(
+            LeaseState::Released => crate::error::fail!(
+                InvalidInput,
                 "{}: this handle released its writer lease and may no longer write",
                 self.root
             ),
@@ -395,7 +399,8 @@ impl Table {
             LeaseState::Held(lease) => lease.renew(self.backend.as_ref(), &self.cipher).await,
             LeaseState::Unleased => Ok(()),
             LeaseState::Released => {
-                anyhow::bail!(
+                crate::error::fail!(
+                    InvalidInput,
                     "{}: this handle released its writer lease, there is nothing to renew",
                     self.root
                 )
@@ -452,7 +457,8 @@ impl Table {
     }
 
     fn ensure_key_fits(&self, key: &[u8]) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::check!(
+            InvalidInput,
             key.len() <= MAX_KEY_BYTES,
             "{}: the key is {} bytes long, over the {MAX_KEY_BYTES}-byte limit",
             self.root,
@@ -890,7 +896,8 @@ impl Table {
                 if let LeaseState::Held(lease) = &mut *self.lease.lock().await {
                     lease.lose();
                 }
-                anyhow::bail!(
+                crate::error::fail!(
+                    Conflict,
                     "{}: writer lease lost -- a later holder has already published, and these rows are older",
                     self.root
                 );
@@ -935,7 +942,8 @@ impl Table {
                 Cas::Conflict => continue,
             }
         }
-        anyhow::bail!(
+        crate::error::fail!(
+            Conflict,
             "couldn't update the manifest at {} after {MAX_PUBLISH_ATTEMPTS} attempts (high contention)",
             self.root
         )

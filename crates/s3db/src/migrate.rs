@@ -315,7 +315,8 @@ pub async fn require_max_known_version(
 ) -> Result<()> {
     let state = schema_state(backend, cipher, collection).await?;
     if state.version > max_known_version {
-        bail!(
+        crate::error::fail!(
+            Config,
             "{}: migration version {} is newer than this binary understands (up to {max_known_version}) -- this \
              looks like a rollback to older code after a migration already ran here; reading or writing entries \
              with a stale struct shape would silently misinterpret them, refusing to proceed",
@@ -347,13 +348,15 @@ pub async fn baseline(
     let key = state_key(collection);
     let (mut state, etag) = get_json::<SchemaState>(backend, &key, cipher).await?;
     if state.version > version {
-        bail!(
+        crate::error::fail!(
+            InvalidInput,
             "baseline: {key} is already at version {}, refusing to lower it to {version}",
             state.version
         );
     }
     if let Some(unfinished) = &state.in_progress {
-        bail!(
+        crate::error::fail!(
+            Conflict,
             "baseline: {key} has an unfinished migration for version {} ({}), finish it with migrate_entries or give \
              it up with abandon_migration",
             unfinished.version,
@@ -368,7 +371,10 @@ pub async fn baseline(
         entries_rewritten: 0,
     });
     if put_json(backend, &key, &state, etag.as_deref(), cipher).await? == Cas::Conflict {
-        bail!("baseline: {key} changed underneath this call, nothing was recorded -- read it again before retrying");
+        crate::error::fail!(
+            Conflict,
+            "baseline: {key} changed underneath this call, nothing was recorded -- read it again before retrying"
+        );
     }
     Ok(state)
 }
@@ -398,7 +404,10 @@ pub async fn abandon_migration(
     let key = state_key(collection);
     let (mut state, etag) = get_json::<SchemaState>(backend, &key, cipher).await?;
     let Some(abandoned) = state.in_progress.take_if(|progress| progress.version == version) else {
-        bail!("abandon_migration: {key} has no unfinished migration for version {version}");
+        crate::error::fail!(
+            NotFound,
+            "abandon_migration: {key} has no unfinished migration for version {version}"
+        );
     };
     // Before the cursor goes, since it is what tells what the entry was rewritten
     // from.
@@ -409,7 +418,10 @@ pub async fn abandon_migration(
     }
     rewrites::store_recent(backend, cipher, collection, &mut kept).await?;
     if put_json(backend, &key, &state, etag.as_deref(), cipher).await? == Cas::Conflict {
-        bail!("abandon_migration: {key} changed underneath this call, nothing was abandoned");
+        crate::error::fail!(
+            Conflict,
+            "abandon_migration: {key} changed underneath this call, nothing was abandoned"
+        );
     }
     Ok(abandoned)
 }
@@ -469,7 +481,10 @@ where
     F: Fn(Old) -> Result<Rewrite<New>>,
 {
     if version == 0 {
-        bail!("migrate_entries: version 0 is the never-migrated baseline, migrations start at 1");
+        crate::error::fail!(
+            InvalidInput,
+            "migrate_entries: version 0 is the never-migrated baseline, migrations start at 1"
+        );
     }
     let key = state_key(collection);
     let stored = Stored::read(backend, cipher, &key).await?;
@@ -489,7 +504,8 @@ where
     // being left alone rather than silently discarded.
     let resumed = state.in_progress.take_if(|progress| progress.version == version);
     if let Some(other) = &state.in_progress {
-        bail!(
+        crate::error::fail!(
+            Conflict,
             "migrate_entries: {key} has an unfinished migration for version {} ({}), finish it or give it up with abandon_migration",
             other.version,
             other.name
@@ -565,7 +581,10 @@ where
     F: Fn(Old) -> Result<Rewrite<New>>,
 {
     if version == 0 {
-        bail!("migrate_history: version 0 is the never-migrated baseline, migrations start at 1");
+        crate::error::fail!(
+            InvalidInput,
+            "migrate_history: version 0 is the never-migrated baseline, migrations start at 1"
+        );
     }
     let key = state_key(collection);
     let stored = Stored::read(backend, cipher, &key).await?;
@@ -599,7 +618,8 @@ where
         .history_in_progress
         .take_if(|progress| progress.version == version);
     if let Some(other) = &state.history_in_progress {
-        bail!(
+        crate::error::fail!(
+            Conflict,
             "migrate_history: {key} has an unfinished history pass for version {} ({}), finish it first",
             other.version,
             other.name
@@ -852,13 +872,19 @@ impl Record<'_> {
     async fn save(&mut self) -> Result<()> {
         let key = &self.key;
         if put_json(self.backend, key, &self.state, self.etag.as_deref(), self.cipher).await? == Cas::Conflict {
-            bail!("migrate: {key} changed underneath this run -- another migration runner is active");
+            crate::error::fail!(
+                Conflict,
+                "migrate: {key} changed underneath this run -- another migration runner is active"
+            );
         }
         // Taking whatever etag is there now without looking would let this run
         // carry on over another runner's checkpoint.
         let (stored, etag) = get_json::<SchemaState>(self.backend, key, self.cipher).await?;
         if stored != self.state {
-            bail!("migrate: {key} changed underneath this run -- another migration runner is active");
+            crate::error::fail!(
+                Conflict,
+                "migrate: {key} changed underneath this run -- another migration runner is active"
+            );
         }
         self.etag = etag;
         Ok(())

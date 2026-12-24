@@ -32,7 +32,7 @@ use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::lsm::manifest::{Manifest, ManifestEntry};
 use crate::record_format::RecordFormat;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 
 /// A table with fewer SSTables than this isn't worth compacting yet — the
@@ -164,14 +164,16 @@ async fn merge(
     for old_entry in &manifest.sstables {
         let (object, object_etag) = backend.get(&old_entry.key).await?;
         if object_etag.is_none() {
-            bail!(
+            crate::error::fail!(
+                Corrupt,
                 "manifest at {root} references {}, but it's missing from the backend -- refusing to compact \
                  over a gap instead of silently losing whatever rows it had",
                 old_entry.key
             );
         }
         // The last chance to notice: the merge replaces this object.
-        ensure!(
+        crate::error::check!(
+            Corrupt,
             object.len() as u64 == old_entry.byte_len,
             "{} is {} bytes long but the manifest at {root} says {} -- refusing to compact a damaged SSTable",
             old_entry.key,
@@ -253,7 +255,10 @@ async fn merge(
         // newly-written SSTable, if any, is simply unreferenced and left for
         // a future compaction to clean up as an orphan; nothing here corrupts
         // anything by bailing out instead of forcing the stale result in.
-        Cas::Conflict => bail!("manifest at {root} changed concurrently during compaction -- retry"),
+        Cas::Conflict => crate::error::fail!(
+            Conflict,
+            "manifest at {root} changed concurrently during compaction -- retry"
+        ),
     }
 
     // The compaction is already committed: failing here would tell the caller

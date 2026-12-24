@@ -49,7 +49,7 @@ use crate::index::Segment;
 use crate::naming::validate_path;
 use crate::payload::{SweepReport, delete_confirmed, get_json, put_json, sweep_prefix};
 use crate::reindex::{Entities, ReindexReport};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use futures::stream::{StreamExt, TryStreamExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -153,7 +153,10 @@ impl MultiIndex {
                 expected = etag;
             }
         }
-        bail!("multi_index: too many CAS conflicts adding {key} (gave up after {MAX_ADD_ATTEMPTS} attempts)")
+        crate::error::fail!(
+            Conflict,
+            "multi_index: too many CAS conflicts adding {key} (gave up after {MAX_ADD_ATTEMPTS} attempts)"
+        )
     }
 
     /// [`Self::add`] for the common case where the member name is the whole

@@ -116,7 +116,7 @@ impl Bloom {
         let Some(bytes) = bytes.strip_prefix(&MARKER) else {
             return Ok(None);
         };
-        anyhow::ensure!(bytes.len() >= 12, "bloom filter bytes too short for header");
+        crate::error::check!(Corrupt, bytes.len() >= 12, "bloom filter bytes too short for header");
         let num_bits = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
         let k = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         // [`Self::new`] can never produce either of these, so only corrupt
@@ -127,14 +127,16 @@ impl Bloom {
         // without this. `k == 0` is milder (`contains` would trivially
         // return `true` for everything, a filter that prunes nothing) but
         // is equally never something this crate wrote.
-        anyhow::ensure!(num_bits > 0, "bloom filter declares zero bits");
-        anyhow::ensure!(
+        crate::error::check!(Corrupt, num_bits > 0, "bloom filter declares zero bits");
+        crate::error::check!(
+            Corrupt,
             (1..=MAX_HASHES).contains(&k),
             "bloom filter declares {k} hash functions, expected 1 to {MAX_HASHES}"
         );
         let body = &bytes[12..];
         let expected_len = num_bits.div_ceil(64) * 8;
-        anyhow::ensure!(
+        crate::error::check!(
+            Corrupt,
             body.len() as u64 == expected_len,
             "bloom filter body length {} doesn't match expected {expected_len} bytes for {num_bits} bits",
             body.len()

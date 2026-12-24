@@ -51,7 +51,7 @@ use crate::payload::{
     MAX_OBJECT_BYTES, SweepReport, get_json, get_json_uncached, list_all_keys, put_json, sweep_prefix,
 };
 use crate::record_format::{RecordFormat, decode_readable};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -254,7 +254,8 @@ impl Blob {
         expected_etag: Option<&str>,
     ) -> Result<Cas> {
         if body.len() > self.max_total_bytes {
-            bail!(
+            crate::error::fail!(
+                InvalidInput,
                 "{}: blob is {} bytes, over this blob's {}-byte ceiling",
                 self.manifest_key(name)?,
                 body.len(),
@@ -280,7 +281,7 @@ impl Blob {
             // the same 128-bit generation, which is worth failing loudly
             // over rather than silently interleaving parts.
             if backend.put_cas(&key, sealed, None).await? == Cas::Conflict {
-                bail!("{key}: blob part already exists (generation collision)");
+                crate::error::fail!(Conflict, "{key}: blob part already exists (generation collision)");
             }
             parts = index + 1;
         }
@@ -427,7 +428,7 @@ impl Blob {
                 set.spawn(async move {
                     let (sealed, found) = backend.get(&key).await?;
                     if found.is_none() {
-                        bail!("{key}: blob part is missing");
+                        crate::error::fail!(Corrupt, "{key}: blob part is missing");
                     }
                     let plain = cipher.open(&key, &sealed)?;
                     Ok::<(u32, Vec<u8>), anyhow::Error>((index, plain))
@@ -438,7 +439,8 @@ impl Blob {
             let (index, plain) = joined.context("blob part fetch panicked")??;
             received += plain.len() as u64;
             if received > manifest.total_len {
-                bail!(
+                crate::error::fail!(
+                    Corrupt,
                     "blob {name}: its parts hold more than the {} bytes its manifest declares",
                     manifest.total_len
                 );
@@ -451,7 +453,8 @@ impl Blob {
             body.extend_from_slice(&chunk);
         }
         if body.len() as u64 != manifest.total_len {
-            bail!(
+            crate::error::fail!(
+                Corrupt,
                 "blob {name}: assembled {} bytes but its manifest declares {}",
                 body.len(),
                 manifest.total_len
@@ -526,7 +529,10 @@ impl Blob {
             }
             tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
         }
-        bail!("{manifest_key}: too many CAS conflicts (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
+        crate::error::fail!(
+            Conflict,
+            "{manifest_key}: too many CAS conflicts (gave up after {MAX_UPDATE_ATTEMPTS} attempts)"
+        )
     }
 
     /// Sweeps `retired`, which come from stored manifests: only what is a
@@ -600,7 +606,10 @@ impl Blob {
 
     fn orphan_age_ms(min_age: Duration) -> Result<u64> {
         if min_age < MIN_ORPHAN_PART_AGE {
-            bail!("an orphan sweep needs a minimum age of at least {MIN_ORPHAN_PART_AGE:?}, not {min_age:?}");
+            crate::error::fail!(
+                InvalidInput,
+                "an orphan sweep needs a minimum age of at least {MIN_ORPHAN_PART_AGE:?}, not {min_age:?}"
+            );
         }
         Ok(u64::try_from(min_age.as_millis()).unwrap_or(u64::MAX))
     }

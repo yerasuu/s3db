@@ -24,7 +24,7 @@
 use super::LsmKey;
 use super::memtable::MemValue;
 use super::value::{ColumnDef, Schema, Value, ValueKind};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -360,14 +360,16 @@ pub(crate) fn decode(schema: &Schema, plain: &[u8]) -> Result<Vec<(LsmKey, MemVa
 
 fn bail_unless_consistent(block: &TypedBlock, schema: &Schema, row_count: usize) -> Result<()> {
     if block.is_tombstone.len() != row_count {
-        bail!(
+        crate::error::fail!(
+            Corrupt,
             "typed block has {} keys but {} tombstone markers",
             row_count,
             block.is_tombstone.len()
         );
     }
     if block.columns.len() != schema.columns.len() {
-        bail!(
+        crate::error::fail!(
+            Corrupt,
             "typed block has {} column(s) but the schema declares {}",
             block.columns.len(),
             schema.columns.len()
@@ -375,7 +377,8 @@ fn bail_unless_consistent(block: &TypedBlock, schema: &Schema, row_count: usize)
     }
     for (column, def) in block.columns.iter().zip(&schema.columns) {
         if column.kind() != def.kind {
-            bail!(
+            crate::error::fail!(
+                Corrupt,
                 "typed block holds {:?} values in column {:?} but the schema declares {:?}",
                 column.kind(),
                 def.name,
@@ -384,7 +387,8 @@ fn bail_unless_consistent(block: &TypedBlock, schema: &Schema, row_count: usize)
         }
         // `ColumnData::get` indexes by row, so a short column would panic.
         if column.len() != row_count {
-            bail!(
+            crate::error::fail!(
+                Corrupt,
                 "typed block has {row_count} keys but {} value(s) in column {:?}",
                 column.len(),
                 def.name

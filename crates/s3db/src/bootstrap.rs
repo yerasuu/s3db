@@ -91,9 +91,10 @@ use crate::encryption_conf::{
     BootstrapPolicy, CONFIG_FORMAT, Initialization, authenticator, ensure_known_format, ensure_passphrase_not_empty,
     ensure_safe_to_initialize, is_unversioned, new_bucket_id, verify,
 };
+use crate::error::ErrorKind;
 use crate::fingerprint::{BucketFingerprint, KeyDigest};
 use crate::payload::{get_json_plain, put_json_plain};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
@@ -158,7 +159,8 @@ impl EncryptionMeta {
     /// them.
     fn ensure_not_keyring(&self) -> Result<()> {
         if self.wrapped_key.is_empty() && self.active_key_id.is_some() {
-            bail!(
+            crate::error::fail!(
+                Config,
                 "{ENCRYPTION_META_KEY} belongs to a bucket set up with key rotation, which holds several keys: \
                  open it with key_rotation::get_or_create_keyring instead of the single-key functions in bootstrap"
             );
@@ -221,7 +223,8 @@ pub async fn get_or_create_cipher_with_policy(
         EncryptionMode::Disabled => {
             let (_, etag) = get_json_plain::<EncryptionMeta>(backend, ENCRYPTION_META_KEY).await?;
             if etag.is_some() {
-                bail!(
+                crate::error::fail!(
+                    Config,
                     "this bucket was initialized with encryption enabled ({ENCRYPTION_META_KEY} exists), \
                      but the configured encryption mode is disabled — nothing already sealed could be \
                      read back, so this is refused instead of writing plaintext alongside it"
@@ -231,7 +234,7 @@ pub async fn get_or_create_cipher_with_policy(
         }
         // `EncryptionMode` is open to new variants: one this build doesn't know
         // must not be taken for either of the two above.
-        other => bail!("encryption mode {other:?} is not supported"),
+        other => crate::error::fail!(Config, "encryption mode {other:?} is not supported"),
     };
 
     for attempt in 0..MAX_BOOTSTRAP_RETRIES {
@@ -263,7 +266,10 @@ pub async fn get_or_create_cipher_with_policy(
 
         return open_meta(passphrase, algorithm, &meta);
     }
-    bail!("couldn't initialize bucket encryption after several attempts (high contention)")
+    crate::error::fail!(
+        Conflict,
+        "couldn't initialize bucket encryption after several attempts (high contention)"
+    )
 }
 
 /// Opens an already-bootstrapped bucket's [`Cipher`], **never creating one**.
@@ -331,7 +337,8 @@ pub async fn open_pinned_cipher(
 async fn read_existing_meta(backend: &dyn Backend) -> Result<EncryptionMeta> {
     let (meta, etag) = read_meta(backend).await?;
     if etag.is_none() {
-        bail!(
+        crate::error::fail!(
+            Config,
             "this bucket has no {ENCRYPTION_META_KEY}: it was never bootstrapped, or the path is wrong. \
              Refusing to create one -- use get_or_create_cipher if initializing is actually intended"
         );
@@ -406,7 +413,10 @@ pub async fn change_passphrase(backend: &dyn Backend, current_passphrase: &str, 
             Cas::Conflict => continue,
         }
     }
-    bail!("couldn't change the passphrase after several attempts (high contention)")
+    crate::error::fail!(
+        Conflict,
+        "couldn't change the passphrase after several attempts (high contention)"
+    )
 }
 
 /// What [`migrate_unwrapped_meta`] did.
@@ -459,7 +469,8 @@ pub async fn migrate_unwrapped_meta(
     }
     meta.ensure_not_keyring()?;
     if meta.verifier.is_empty() {
-        bail!(
+        crate::error::fail!(
+            Corrupt,
             "{ENCRYPTION_META_KEY} has neither a wrapped key nor a verifier, so there is nothing to \
              prove the passphrase against before rewriting it. Refusing to guess."
         );
@@ -480,11 +491,14 @@ pub async fn migrate_unwrapped_meta(
     let verifier = BASE64
         .decode(&meta.verifier)
         .with_context(|| format!("{ENCRYPTION_META_KEY}: invalid verifier (not base64)"))?;
-    data_cipher.open(VERIFIER_AAD, &verifier).context(
-        "the supplied passphrase doesn't open this bucket's verifier under the pre-wrapping key \
-         derivation -- either it's the wrong passphrase, or this bucket isn't in that format. \
-         Nothing was written.",
-    )?;
+    data_cipher
+        .open(VERIFIER_AAD, &verifier)
+        .context(
+            "the supplied passphrase doesn't open this bucket's verifier under the pre-wrapping key \
+             derivation -- either it's the wrong passphrase, or this bucket isn't in that format. \
+             Nothing was written.",
+        )
+        .map_err(|e| ErrorKind::Config.tag(e))?;
 
     let wrap_salt = random_salt()?;
     let wrapper = Cipher::derive(passphrase, &wrap_salt)?;
@@ -507,7 +521,8 @@ pub async fn migrate_unwrapped_meta(
         // Someone rewrote the config while this ran. Re-reading and retrying
         // would race a writer that may itself be migrating; one clear error
         // is the honest answer for a one-off operator command.
-        Cas::Conflict => bail!(
+        Cas::Conflict => crate::error::fail!(
+            Conflict,
             "{ENCRYPTION_META_KEY} changed while migrating it (another process wrote it). \
              Nothing was written by this attempt; re-run once the bucket is quiet."
         ),
@@ -573,14 +588,16 @@ fn open_identified(
 fn unwrap_data_key(passphrase: &str, meta: &EncryptionMeta) -> Result<Zeroizing<[u8; KEY_LEN]>> {
     meta.ensure_not_keyring()?;
     if meta.wrapped_key.is_empty() {
-        bail!(
+        crate::error::fail!(
+            Config,
             "{ENCRYPTION_META_KEY} has no wrapped data key. This bucket was initialized by a version \
              that derived its data key straight from the passphrase; it needs migrating (re-encrypt \
              into a freshly bootstrapped bucket) rather than being opened as-is."
         );
     }
     if meta.kdf_version != KDF_VERSION {
-        bail!(
+        crate::error::fail!(
+            Config,
             "{ENCRYPTION_META_KEY} was derived with KDF parameter set {} but this build uses {KDF_VERSION}; \
              re-deriving with the current parameters would produce a different key, so this is refused \
              rather than surfacing as a wrong-passphrase error.",
@@ -609,13 +626,18 @@ fn unwrap_data_key(passphrase: &str, meta: &EncryptionMeta) -> Result<Zeroizing<
     // `Zeroizing` immediately, not after the length check: `open` hands back a
     // plain `Vec<u8>` holding the real data key, and dropping that frees it
     // without wiping it.
-    let key_bytes = Zeroizing::new(wrapper.open(WRAP_AAD, &wrapped).context(
-        "the configured passphrase doesn't match the one used to encrypt this bucket \
-         (check `passphrase` in the config)",
-    )?);
+    let key_bytes = Zeroizing::new(
+        wrapper
+            .open(WRAP_AAD, &wrapped)
+            .context(
+                "the configured passphrase doesn't match the one used to encrypt this bucket \
+                 (check `passphrase` in the config)",
+            )
+            .map_err(|e| ErrorKind::Config.tag(e))?,
+    );
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     if key_bytes.len() != KEY_LEN {
-        bail!(".conf/encryption.json: wrapped key has the wrong length");
+        crate::error::fail!(Corrupt, ".conf/encryption.json: wrapped key has the wrong length");
     }
     key.copy_from_slice(&key_bytes);
     Ok(key)

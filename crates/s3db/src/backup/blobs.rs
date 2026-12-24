@@ -10,7 +10,7 @@ use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::index::Segment;
 use crate::payload::{get_json_uncached, put_json};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::borrow::Cow;
 use std::collections::HashSet;
 
@@ -43,7 +43,10 @@ async fn write_blob_over(blobs: &Blob, backend: &dyn Backend, cipher: &Cipher, n
             return Ok(());
         }
     }
-    bail!("blob {name}: too many CAS conflicts writing it (giving up after 3 attempts)")
+    crate::error::fail!(
+        Conflict,
+        "blob {name}: too many CAS conflicts writing it (giving up after 3 attempts)"
+    )
 }
 
 /// [`backup_collection`] for every blob under `blobs`, parts included. One
@@ -84,7 +87,10 @@ pub async fn backup_blobs(
         .into_iter()
         .find(|name| !written.contains(name))
     {
-        bail!("blob {stray}: left by another run under backup id {backup_id} and not part of this one, use another id");
+        crate::error::fail!(
+            Conflict,
+            "blob {stray}: left by another run under backup id {backup_id} and not part of this one, use another id"
+        );
     }
 
     let manifest = BackupManifest {
@@ -133,7 +139,8 @@ pub async fn restore_blobs(
 
     let mut names = view.list_names(source.backend.as_ref()).await?;
     if names.len() != manifest.entity_count {
-        bail!(
+        crate::error::fail!(
+            Corrupt,
             "restore: backup {backup_id}'s manifest accounts for {} blobs but {} were found",
             manifest.entity_count,
             names.len()
@@ -155,7 +162,8 @@ pub async fn restore_blobs(
             let mut restored = HashSet::new();
             for name in blobs.list_names(backend).await? {
                 if !known.contains(&name) || !blobs.holds(backend, cipher, &name, &backed_up(&name).await?).await? {
-                    bail!(
+                    crate::error::fail!(
+                        Conflict,
                         "restore: {} already holds blob {name}, which is not as in backup {backup_id}; \
                          nothing was written, pass OnExisting::Overwrite to restore over what is there",
                         blobs.prefix()
@@ -167,7 +175,10 @@ pub async fn restore_blobs(
             for name in names {
                 let body = backed_up(&name).await?;
                 if blobs.put_any_name(backend, cipher, &name, &body, None).await? == Cas::Conflict {
-                    bail!("restore: blob {name} was created while backup {backup_id} was being restored");
+                    crate::error::fail!(
+                        Conflict,
+                        "restore: blob {name} was created while backup {backup_id} was being restored"
+                    );
                 }
             }
         }

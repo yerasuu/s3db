@@ -549,6 +549,23 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - `SecondaryIndex::release_if_held_by`: releases a value only while it points at
   the given holder.
 - `s3db-crypto`: `Cipher::reseal_version` and `Cipher::is_reseal_of_version`.
+- `s3db::ErrorKind` and `ErrorKind::of(&error)`: the class of an error, read from
+  anywhere in its chain, so a caller no longer matches on the message. The
+  classes are `InvalidInput` (a name, key or argument that isn't accepted),
+  `Config` (wrong passphrase, bucket never initialized or not the pinned one,
+  data from a newer version), `NotFound`, `Conflict` (a lease held or lost, a
+  migration, backup or restore already running, a backup id taken, a value that
+  kept changing), `Refused` (the store will never take it), `Unconfirmed` (the
+  store didn't answer or confirm, or the circuit breaker is open), `Corrupt`
+  (stored data that doesn't authenticate or decode) and `Other` for what isn't
+  classified, which includes most errors from below the crate. The enum is
+  `#[non_exhaustive]`. Return types are unchanged (`anyhow::Error`), and so are
+  the messages. A lost race on one conditional write is still `Cas::Conflict`,
+  not an error.
+- `backend::is_permanent` and `backend::permanent` are public. A `Backend`
+  written outside the crate marks with `permanent` the errors no retry can fix,
+  which `RetryBackend`, the circuit breaker and `SpooledBackend` otherwise treat
+  as transient; `ErrorKind::tag` gives its errors a class.
 
 ### Indexes
 

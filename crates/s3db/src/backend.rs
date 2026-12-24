@@ -1,4 +1,5 @@
 use crate::config::BackendConfig;
+use crate::error::ErrorKind;
 #[cfg(feature = "streaming")]
 use anyhow::Context;
 use anyhow::Result;
@@ -52,7 +53,14 @@ impl std::error::Error for Permanent {
 /// already knows (from a status code it just checked) that retrying is
 /// pointless, right before handing the error back up to
 /// `crate::resilience::RetryBackend`.
-pub(crate) fn permanent(err: anyhow::Error) -> anyhow::Error {
+///
+/// Public for a [`Backend`] written outside this crate: without it every error
+/// of such a backend is retried, and counts against the circuit breaker, as a
+/// transient one. What the error prints is unchanged, and
+/// [`ErrorKind::of`](crate::ErrorKind::of) gives [`ErrorKind::Refused`] for it
+/// unless it was given another class.
+#[must_use]
+pub fn permanent(err: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(Permanent {
         error: err,
         why: Why::Rejected,
@@ -89,24 +97,42 @@ pub(crate) fn clash(err: anyhow::Error) -> anyhow::Error {
 
 /// `true` if `err` was tagged via [`clash`].
 pub(crate) fn is_clash(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<Permanent>().is_some_and(|p| p.why == Why::Clash)
+    crate::error::find::<Permanent>(err).is_some_and(|p| p.why == Why::Clash)
 }
 
 /// `true` if `err` was tagged via [`refused`].
 pub(crate) fn is_refused(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<Permanent>().is_some_and(|p| p.why == Why::Refused)
+    crate::error::find::<Permanent>(err).is_some_and(|p| p.why == Why::Refused)
 }
 
 /// `true` if `err` was tagged via [`refused`] or [`displaced`]: the value will
 /// never be at that key.
 pub(crate) fn is_unwritable(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<Permanent>()
-        .is_some_and(|p| matches!(p.why, Why::Refused | Why::Displaced))
+    crate::error::find::<Permanent>(err).is_some_and(|p| matches!(p.why, Why::Refused | Why::Displaced))
 }
 
-/// `true` if `err` was tagged via [`permanent`].
-pub(crate) fn is_permanent(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<Permanent>().is_some()
+/// `true` if retrying the request that ended in `err` can't succeed: the store,
+/// or the driver before sending it, turned it down for what it is (see
+/// [`permanent`]). `false` says nothing was learned, not that a retry will work:
+/// errors from below the driver (a dropped connection, a timeout, a 5xx) and
+/// every error no driver marked are `false`.
+///
+/// This is what `RetryBackend`, the circuit breaker and `SpooledBackend` decide
+/// by. It is read through any context added on top of the error.
+#[must_use]
+pub fn is_permanent(err: &anyhow::Error) -> bool {
+    crate::error::find::<Permanent>(err).is_some()
+}
+
+/// The error a [`permanent`] one wraps and the class it has when none was
+/// given, for [`ErrorKind::of`] to go on looking under it.
+pub(crate) fn permanent_layer(err: &anyhow::Error) -> Option<(&anyhow::Error, ErrorKind)> {
+    let permanent = err.downcast_ref::<Permanent>()?;
+    let kind = match permanent.why {
+        Why::Rejected | Why::Refused | Why::Clash => ErrorKind::Refused,
+        Why::Displaced => ErrorKind::Conflict,
+    };
+    Some((&permanent.error, kind))
 }
 
 /// Context of the error a write ends in when the store answered it with a
@@ -126,7 +152,7 @@ impl std::fmt::Display for UnexplainedConflict {
 
 /// `true` if `err` carries an [`UnexplainedConflict`].
 pub(crate) fn is_unexplained_conflict(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<UnexplainedConflict>().is_some()
+    crate::error::find::<UnexplainedConflict>(err).is_some()
 }
 
 /// `true` for an HTTP status a driver already checked that retrying will

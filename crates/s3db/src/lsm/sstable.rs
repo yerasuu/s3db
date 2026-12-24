@@ -288,9 +288,14 @@ pub(crate) struct Footer {
 /// object) and phase 2's ranged footer fetch (fed just the footer's own
 /// bytes), so the two paths can never disagree about what a footer means.
 fn parse_footer_plaintext(plain: &[u8]) -> Result<(Option<Bloom>, Vec<BlockIndexEntry>)> {
-    ensure!(plain.len() >= 4, "SSTable footer too short to contain a bloom length");
+    crate::error::check!(
+        Corrupt,
+        plain.len() >= 4,
+        "SSTable footer too short to contain a bloom length"
+    );
     let bloom_len = u32::from_le_bytes(plain[0..4].try_into().unwrap()) as usize;
-    ensure!(
+    crate::error::check!(
+        Corrupt,
         plain.len() >= 4 + bloom_len,
         "SSTable footer shorter than its declared bloom filter"
     );
@@ -313,10 +318,15 @@ pub(crate) fn open_footer(
     sstable_key: &str,
     object: &[u8],
 ) -> Result<Footer> {
-    ensure!(object.len() >= 8, "SSTable object too short to contain a footer length");
+    crate::error::check!(
+        Corrupt,
+        object.len() >= 8,
+        "SSTable object too short to contain a footer length"
+    );
     let (body, footer_len_bytes) = object.split_at(object.len() - 8);
     let footer_len = u64::from_le_bytes(footer_len_bytes.try_into().unwrap()) as usize;
-    ensure!(
+    crate::error::check!(
+        Corrupt,
         body.len() >= footer_len,
         "SSTable footer_len {footer_len} exceeds the {} bytes before it",
         body.len()
@@ -430,14 +440,20 @@ fn read_all_with(
     let mut pos = 0usize;
     let mut block_idx = 0usize;
     while (pos as u64) < footer.blocks_end {
-        ensure!(pos + 4 <= object.len(), "SSTable truncated mid block-length-prefix");
+        crate::error::check!(
+            Corrupt,
+            pos + 4 <= object.len(),
+            "SSTable truncated mid block-length-prefix"
+        );
         let sealed_len = u32::from_le_bytes(object[pos..pos + 4].try_into().unwrap()) as usize;
         let sealed_start = pos + 4;
-        ensure!(
+        crate::error::check!(
+            Corrupt,
             sealed_start + sealed_len <= object.len(),
             "SSTable truncated mid block payload"
         );
-        ensure!(
+        crate::error::check!(
+            Corrupt,
             footer
                 .block_index
                 .get(block_idx)
@@ -454,7 +470,8 @@ fn read_all_with(
         pos = sealed_start + sealed_len;
         block_idx += 1;
     }
-    ensure!(
+    crate::error::check!(
+        Corrupt,
         block_idx == footer.block_index.len(),
         "{sstable_key} holds {block_idx} blocks but its footer lists {}",
         footer.block_index.len()

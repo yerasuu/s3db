@@ -596,7 +596,10 @@ impl Collection {
                 }
                 tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
             }
-            bail!("too many CAS conflicts on {key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
+            crate::error::fail!(
+                Conflict,
+                "too many CAS conflicts on {key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)"
+            )
         };
         if let Err(e) = recorded.await {
             tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "couldn't record when an entry was created again");
@@ -667,7 +670,10 @@ impl Collection {
             }
             tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
         }
-        bail!("too many CAS conflicts on {key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
+        crate::error::fail!(
+            Conflict,
+            "too many CAS conflicts on {key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)"
+        )
     }
 
     /// What is recorded about the creation of `name`.
@@ -853,7 +859,10 @@ impl Collection {
             }
             tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
         }
-        bail!("too many CAS conflicts on {record_key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
+        crate::error::fail!(
+            Conflict,
+            "too many CAS conflicts on {record_key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)"
+        )
     }
 
     /// Creates the `version` archive of `name`. `false` if it already exists
@@ -928,7 +937,10 @@ impl Collection {
             }
             tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
         }
-        bail!("too many CAS conflicts on {key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
+        crate::error::fail!(
+            Conflict,
+            "too many CAS conflicts on {key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)"
+        )
     }
 
     /// Archives a value under the first of `{etag}`, `{etag}.2`, `{etag}.3`, ...
@@ -1146,7 +1158,10 @@ impl Collection {
                 }
             }
         }
-        bail!("delete: too many CAS conflicts on {key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
+        crate::error::fail!(
+            Conflict,
+            "delete: too many CAS conflicts on {key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)"
+        )
     }
 
     /// One attempt at soft-deleting the generation of `name` that `sealed` and
@@ -1405,7 +1420,10 @@ impl Collection {
                     .unwrap_or(false)
                 && !is_rewritten_from(backend, cipher, self, name, &sealed, replaced).await?
             {
-                bail!("restore: {name} holds a different value, written after the delete; it was left as it is");
+                crate::error::fail!(
+                    Conflict,
+                    "restore: {name} holds a different value, written after the delete; it was left as it is"
+                );
             }
             let resealed = cipher.seal(&key, deleted, CompressionStrategy::None)?;
             let written_at_ms = now_ms();
@@ -1417,7 +1435,10 @@ impl Collection {
             }
             tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
         }
-        bail!("restore: too many CAS conflicts writing {name} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
+        crate::error::fail!(
+            Conflict,
+            "restore: too many CAS conflicts writing {name} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)"
+        )
     }
 
     /// Every tombstone this collection currently has, with the name it
@@ -1724,7 +1745,7 @@ impl Collection {
         limit: usize,
     ) -> Result<(Vec<String>, Option<String>)> {
         if limit == 0 {
-            bail!("list_names_page: limit must be at least 1");
+            crate::error::fail!(InvalidInput, "list_names_page: limit must be at least 1");
         }
         let scan_prefix = format!("{}/", self.prefix);
         // The cursor a caller hands back is a name; the backend wants a key.
@@ -2093,7 +2114,10 @@ where
             }
         }
     }
-    bail!("update: too many CAS conflicts on {key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
+    crate::error::fail!(
+        Conflict,
+        "update: too many CAS conflicts on {key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)"
+    )
 }
 
 #[cfg(test)]

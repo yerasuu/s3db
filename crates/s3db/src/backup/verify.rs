@@ -3,7 +3,7 @@ use super::{BackupManifest, recorded_names};
 use crate::collection::{CreatedAt, Tombstone};
 use crate::payload::list_all_keys;
 use crate::ttl::{self, ExpiryAt};
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 /// What [`check_count`] calls [`BackupManifest::history_objects`].
 pub(super) const HISTORY_OBJECTS: &str = "history objects";
@@ -13,7 +13,10 @@ pub(super) const TIMES: &str = "creation times and expiry deadlines";
 
 pub(super) fn check_count(backup_id: &str, what: &str, expected: u64, found: u64) -> Result<()> {
     if found != expected {
-        bail!("restore: backup {backup_id}'s manifest accounts for {expected} {what} but {found} were found");
+        crate::error::fail!(
+            Corrupt,
+            "restore: backup {backup_id}'s manifest accounts for {expected} {what} but {found} were found"
+        );
     }
     Ok(())
 }

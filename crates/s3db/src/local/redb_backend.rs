@@ -326,7 +326,7 @@ impl Backend for RedbBackend {
             let read_txn = db.begin_read().context("beginning redb read transaction")?;
             let table = match read_txn.open_table(TABLE) {
                 Ok(table) => table,
-                Err(redb::TableError::TableDoesNotExist(_)) => anyhow::bail!("{key} doesn't exist"),
+                Err(redb::TableError::TableDoesNotExist(_)) => crate::error::fail!(NotFound, "{key} doesn't exist"),
                 Err(e) => return Err(e).context("opening redb table"),
             };
             let guard = table
@@ -338,7 +338,8 @@ impl Backend for RedbBackend {
                 .checked_add(len)
                 .with_context(|| format!("get_range: offset {offset} + len {len} overflows"))?;
             let (start, end) = (offset as usize, end as usize);
-            anyhow::ensure!(
+            crate::error::check!(
+                InvalidInput,
                 end <= body.len(),
                 "requested range {start}..{end} of {key} exceeds its {} stored bytes",
                 body.len()
@@ -604,7 +605,7 @@ impl Backend for RedbBackend {
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
         let (body, etag) = self.get(key).await?;
         if etag.is_none() {
-            bail!("{key} doesn't exist in local storage");
+            crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         }
         tokio::fs::write(dest, &body)
             .await
@@ -617,7 +618,7 @@ impl Backend for RedbBackend {
         use tokio::io::AsyncWriteExt;
         let (body, etag) = self.get(key).await?;
         if etag.is_none() {
-            bail!("{key} doesn't exist in local storage");
+            crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         }
         dest.write_all(&body)
             .await

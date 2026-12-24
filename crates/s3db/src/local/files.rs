@@ -54,7 +54,7 @@
 use super::{DB_FILENAME, next_version, redb_backend};
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, clash, displaced, is_refused, permanent, refused};
 use crate::config::LocalParams;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use redb::{DatabaseError, ReadOnlyDatabase};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -787,7 +787,7 @@ impl Backend for FilesBackend {
         validate_key(key)?;
         self.check_directory().await?;
         let Some(lock_file) = self.lock_existing(key, false).await? else {
-            bail!("{key} doesn't exist in local storage");
+            crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         };
         let data_path = self.data_path(key);
         let mut file = File::open(&data_path)
@@ -800,7 +800,10 @@ impl Backend for FilesBackend {
             .len();
         // Before allocating: an absurd `len` would abort the process.
         if offset.checked_add(len).is_none_or(|end| end > size) {
-            bail!("{key}: {len} bytes at offset {offset} are past the end of its {size} bytes");
+            crate::error::fail!(
+                InvalidInput,
+                "{key}: {len} bytes at offset {offset} are past the end of its {size} bytes"
+            );
         }
         file.seek(std::io::SeekFrom::Start(offset))
             .await
@@ -965,13 +968,13 @@ impl Backend for FilesBackend {
         validate_key(key)?;
         self.check_directory().await?;
         let Some(lock_file) = self.lock_existing(key, false).await? else {
-            bail!("{key} doesn't exist in local storage");
+            crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         };
         let data_path = self.data_path(key);
         let result = match fs::copy(&data_path, dest).await {
             Ok(_) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Err(anyhow::anyhow!("{key} doesn't exist in local storage"))
+                Err(crate::error::ErrorKind::NotFound.tag(anyhow::anyhow!("{key} doesn't exist in local storage")))
             }
             Err(e) => Err(e).with_context(|| format!("reading {}", data_path.display())),
         };
@@ -985,12 +988,14 @@ impl Backend for FilesBackend {
         validate_key(key)?;
         self.check_directory().await?;
         let Some(lock_file) = self.lock_existing(key, false).await? else {
-            bail!("{key} doesn't exist in local storage");
+            crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         };
         let data_path = self.data_path(key);
         let mut file = match File::open(&data_path).await {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("{key} doesn't exist in local storage"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                crate::error::fail!(NotFound, "{key} doesn't exist in local storage")
+            }
             Err(e) => return Err(e).with_context(|| format!("opening {}", data_path.display())),
         };
         // Not held while copying: `dest` goes at its consumer's pace, which

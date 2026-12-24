@@ -28,7 +28,7 @@
 //! flush reads the current etag and writes over whatever is there.
 
 use crate::backend::{Backend, Cas};
-use anyhow::{Result, bail};
+use anyhow::Result;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -215,7 +215,10 @@ impl WriteCoalescer {
                 return Ok(Cas::Ok);
             }
         }
-        bail!("coalescer: too many CAS conflicts flushing {key} (giving up after 3 attempts, retry scheduled)")
+        crate::error::fail!(
+            Conflict,
+            "coalescer: too many CAS conflicts flushing {key} (giving up after 3 attempts, retry scheduled)"
+        )
     }
 
     fn is_pending(&self, key: &str, write: &Write) -> bool {

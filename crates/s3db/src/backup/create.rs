@@ -9,7 +9,7 @@ use crate::collection::{Collection, CreatedAt, Tombstone};
 use crate::payload::{get_json_uncached, list_all_keys, put_json};
 use crate::record_format::RecordFormat;
 use crate::ttl;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::Serialize;
 use std::collections::HashSet;
 
@@ -159,7 +159,10 @@ pub async fn backup_collection(
         .into_iter()
         .find(|key| !written.contains(key))
     {
-        bail!("{stray}: left by another run under backup id {backup_id} and not part of this one, use another id");
+        crate::error::fail!(
+            Conflict,
+            "{stray}: left by another run under backup id {backup_id} and not part of this one, use another id"
+        );
     }
 
     let manifest = BackupManifest {
