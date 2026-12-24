@@ -25,6 +25,23 @@ const UPDATE_SET_ASIDE_PREFIX: &str = ".conf/txn-update-aborted/";
 pub(super) const WAL_PREFIX: &str = ".conf/wal/";
 const SNAPSHOTS_PREFIX: &str = ".conf/snapshots/";
 const REENCRYPTED_PREFIX: &str = ".conf/reencrypted/";
+const DELETE_PROBES_PREFIX: &str = ".conf/s3-delete-probe/";
+/// Every prefix under `.conf/` that some release has kept records at. The rest of
+/// it belongs to the application, apart from single objects of this crate whose
+/// keys look like no record of a collection. The first that matches counts.
+const OWN_PREFIXES: [&str; 11] = [
+    BACKUPS_PREFIX,
+    UPDATE_LOCKS_PREFIX,
+    UPDATE_SET_ASIDE_PREFIX,
+    UPDATE_PREFIX,
+    TXN_ABORTED_PREFIX,
+    TXN_PREFIX,
+    WAL_PREFIX,
+    SNAPSHOTS_PREFIX,
+    snapshot::UNREADABLE_PREFIX,
+    REENCRYPTED_PREFIX,
+    DELETE_PROBES_PREFIX,
+];
 /// Enough of an object for [`Cipher::sealed_format`], also behind the length
 /// that comes before the first block of an SSTable.
 const HEAD_LEN: u64 = 64;
@@ -188,6 +205,12 @@ impl CheckReport {
 /// Collections aren't named anywhere, so they are found by the records next to
 /// their entries (`.schema.json`, `.deleted/`, `.history/`, `.expiry-at/`), and
 /// one that has none isn't reported on.
+///
+/// A collection may be under `.conf/`, next to what this crate keeps there, and is
+/// checked like any other. Not so under a prefix that is this crate's own, such as
+/// `.conf/backups/` or `.conf/txn/`: a backup holds the same records as a
+/// collection, so there the two can't be told apart, and neither [`check`] nor
+/// [`apply`](super::apply) takes anything for a collection's.
 ///
 /// # Errors
 ///
@@ -718,7 +741,7 @@ fn sealed_era(format: SealedFormat) -> (Family, Era, &'static str) {
 }
 
 /// What a key is, for the ones this crate keeps records at.
-enum Kind<'a> {
+pub(super) enum Kind<'a> {
     Transaction,
     Update,
     UpdateLock,
@@ -739,32 +762,21 @@ enum Kind<'a> {
 }
 
 impl<'a> Kind<'a> {
-    fn of(key: &'a str) -> Option<Self> {
-        if let Some(rest) = key.strip_prefix(".conf/") {
-            // A backup holds copies of a collection's records, which belong to
-            // the backup and not to a collection of this bucket.
-            return if key.starts_with(BACKUPS_PREFIX) {
-                rest.ends_with(".manifest.json").then_some(Kind::BackupManifest)
-            } else if key.starts_with(UPDATE_LOCKS_PREFIX) {
-                Some(Kind::UpdateLock)
-            } else if key.starts_with(UPDATE_SET_ASIDE_PREFIX) {
-                Some(Kind::SetAside)
-            } else if key.starts_with(UPDATE_PREFIX) {
-                Some(Kind::Update)
-            } else if key.starts_with(TXN_ABORTED_PREFIX) {
-                None
-            } else if key.starts_with(TXN_PREFIX) {
-                Some(Kind::Transaction)
-            } else if key.starts_with(WAL_PREFIX) {
-                Some(Kind::WriteAhead)
-            } else if key.starts_with(SNAPSHOTS_PREFIX) {
-                Some(Kind::SnapshotLease)
-            } else if key.starts_with(snapshot::UNREADABLE_PREFIX) {
-                Some(Kind::UnreadableLease)
-            } else if key.starts_with(REENCRYPTED_PREFIX) {
-                Some(Kind::RewriteRecord)
-            } else {
-                None
+    pub(super) fn of(key: &'a str) -> Option<Self> {
+        if let Some(own) = OWN_PREFIXES.into_iter().find(|own| key.starts_with(own)) {
+            return match own {
+                // It holds copies of a collection's records, which belong to the
+                // backup and not to a collection of this bucket.
+                BACKUPS_PREFIX => key.ends_with(".manifest.json").then_some(Kind::BackupManifest),
+                UPDATE_LOCKS_PREFIX => Some(Kind::UpdateLock),
+                UPDATE_SET_ASIDE_PREFIX => Some(Kind::SetAside),
+                UPDATE_PREFIX => Some(Kind::Update),
+                TXN_PREFIX => Some(Kind::Transaction),
+                WAL_PREFIX => Some(Kind::WriteAhead),
+                SNAPSHOTS_PREFIX => Some(Kind::SnapshotLease),
+                snapshot::UNREADABLE_PREFIX => Some(Kind::UnreadableLease),
+                REENCRYPTED_PREFIX => Some(Kind::RewriteRecord),
+                _ => None,
             };
         }
         if key.contains("/.h1/") || key.contains("/.h1-") {

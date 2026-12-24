@@ -18,8 +18,9 @@ use s3db::compat::{
 use s3db::index::Segment;
 use s3db::migrate::{abandon_migration, schema_state};
 use s3db::{
-    Backend, BackendConfig, Blob, Cipher, CipherAlgorithm, Collection, EncryptionMode, ExpiryConfig, LocalEngine,
-    LocalParams, MultiIndex, ReadSnapshot, SecondaryIndex, Singleton, Table, TableConfig, WriterAccess, build_backend,
+    Backend, BackendConfig, Blob, Cipher, CipherAlgorithm, Collection, CompressionStrategy, EncryptionMode,
+    ExpiryConfig, LocalEngine, LocalParams, MultiIndex, ReadSnapshot, SecondaryIndex, Singleton, Table, TableConfig,
+    WriterAccess, build_backend,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -532,6 +533,71 @@ async fn moving_the_tombstones_of_v0_7_1_can_be_interrupted() {
         Some(user("bea@x.org", 41))
     );
     assert_eq!(tombstone_keys(db).await.len(), 1);
+}
+
+/// Everything under `from`, as the release that wrote it would have stored it under
+/// `to`.
+async fn store_also_under(db: &dyn Backend, cipher: &Cipher, from: &str, to: &str) {
+    for (key, _) in db.list_prefix(&format!("{from}/")).await.unwrap() {
+        let copy = key.replacen(from, to, 1);
+        let plain = cipher.open(&key, &db.get(&key).await.unwrap().0).unwrap();
+        let sealed = cipher.seal(&copy, &plain, CompressionStrategy::None).unwrap();
+        assert_eq!(db.put_cas(&copy, sealed, None).await.unwrap(), s3db::Cas::Ok);
+    }
+}
+
+/// An application may keep its collections next to what this crate has there.
+#[tokio::test]
+async fn collections_under_conf_are_checked_and_upgraded() {
+    static MEMBERS: Collection = Collection::new(".conf/members");
+    static PARTS: Collection = Collection::new(".conf/txn-parts");
+    let (bucket, cipher) = open("v0.7.1/files-xchacha", XCHACHA).await;
+    let db = bucket.db.as_ref();
+    store_also_under(db, &cipher, "users", ".conf/members").await;
+    store_also_under(db, &cipher, "items", ".conf/txn-parts").await;
+    let backed_up = db.list_prefix(".conf/backups/").await.unwrap();
+    assert!(backed_up.iter().any(|(key, _)| key.contains("/.deleted/")));
+
+    let report = full_check(&bucket, &cipher).await;
+    let mut expected = unfinished_since_v0_4(Issue::UnfinishedTransactions, 1);
+    expected.extend([
+        (Issue::ClaimedExpiries, "sessions", 1),
+        (Issue::UnfinishedMigration, "items", 1),
+        (Issue::PendingDeletes, ".conf/members", 1),
+        (Issue::SharedTombstones, ".conf/members", 2),
+        (Issue::HistoryBehindSchema, ".conf/txn-parts", 1),
+        (Issue::UnfinishedMigration, ".conf/txn-parts", 1),
+    ]);
+    assert_eq!(issues(&report), sorted(expected));
+
+    abandon_migration(db, &cipher, &ITEMS, 2).await.unwrap();
+    let options = ApplyOptions::default()
+        .with_transaction_max_age(Duration::ZERO)
+        .with_collections([&USERS, &MEMBERS]);
+    let blocked = apply(db, &cipher, &options).await.unwrap();
+    let blockers: Vec<_> = blocked.blocked_by.iter().map(|found| found.scope.as_str()).collect();
+    assert_eq!(blockers, [".conf/txn-parts"]);
+
+    abandon_migration(db, &cipher, &PARTS, 2).await.unwrap();
+    let applied = apply(db, &cipher, &options).await.unwrap();
+    assert_eq!(
+        applied.outcome(Step::SettleDeletes),
+        Some(&StepOutcome::Done { changed: 2 })
+    );
+    assert_eq!(
+        applied.outcome(Step::MoveTombstones),
+        Some(&StepOutcome::Done { changed: 4 })
+    );
+    let after = full_check(&bucket, &cipher).await;
+    assert_eq!(after.of(Issue::SharedTombstones).count(), 0);
+    assert_eq!(after.of(Issue::PendingDeletes).count(), 0);
+    MEMBERS.restore::<User>(db, &cipher, "bea").await.unwrap();
+    assert_eq!(
+        MEMBERS.get::<User>(db, &cipher, "bea").await.unwrap().0,
+        Some(user("bea@x.org", 41))
+    );
+    // A backup looks like a collection and isn't one.
+    assert_eq!(db.list_prefix(".conf/backups/").await.unwrap(), backed_up);
 }
 
 /// A tombstone that was moved is still older than one of this release.

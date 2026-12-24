@@ -1,6 +1,6 @@
 //! [`apply`]: brings a bucket to what this release writes, one step at a time.
 
-use super::check::{CheckOptions, CheckReport, Finding, WAL_PREFIX, check};
+use super::check::{CheckOptions, CheckReport, Finding, Kind, WAL_PREFIX, check};
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::collection::Collection;
@@ -8,7 +8,7 @@ use crate::gc::GcConfig;
 use crate::index::{SecondaryIndex, Segment};
 use crate::key_rotation::{ReencryptReport, SkipReason, reseal_older_formats};
 use crate::multi_index::MultiIndex;
-use crate::tombstones::{Moved, Place, move_shared, parse_key};
+use crate::tombstones::{Moved, move_shared};
 use anyhow::{Context, Result};
 use std::time::Duration;
 
@@ -428,8 +428,9 @@ async fn settle_deletes(
 async fn move_tombstones(backend: &dyn Backend, cipher: &Cipher, unmigrated: &mut Vec<Unmigrated>) -> Result<u64> {
     let mut changed = 0;
     for key in crate::payload::list_all_keys(backend, "").await? {
-        // As `check` does: what a backup holds is its own, in the layout it has.
-        if key.starts_with(".conf/") || !matches!(parse_key(&key), Some((_, Place::Shared { .. }))) {
+        // Exactly those `check` reports, so not what a backup holds: that is its own,
+        // in the layout it has.
+        if !matches!(Kind::of(&key), Some(Kind::Tombstone { is_shared: true, .. })) {
             continue;
         }
         let moved = move_shared(backend, cipher, &key).await;

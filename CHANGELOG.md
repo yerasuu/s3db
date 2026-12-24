@@ -679,6 +679,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
     `copy_to_hashed` on the indexes given in `ApplyOptions::hashed_indexes`, and never deletes the old entries.
   - `compat::config::upgrade_tree` and `upgrade_section` rename the configuration keys that changed, on the parsed
     tree of any format.
+  - Collections under `.conf/` are checked and upgraded too, their tombstones included. Only the prefixes where the
+    crate keeps its own records (`.conf/backups/`, `.conf/txn/` and the others in the README) are left out: a
+    collection there can't be told from them.
   - `s3db-inspect compat check`, `compat apply` and `compat config` do the same from a shell.
 - `s3db-crypto`: `Cipher::sealed_format` names the format a sealed object is in from its first bytes, without a
   key, with `SealedFormat`, `SealedWith` and `SealedLayout`.
