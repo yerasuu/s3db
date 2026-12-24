@@ -742,6 +742,45 @@ async fn an_entry_whose_expiry_was_cancelled_outlives_a_sweep_in_between() {
     }
 }
 
+/// It used to fail, and so did every attempt to finish it.
+#[tokio::test]
+async fn a_restore_replaces_a_damaged_deadline_without_conditional_deletes() {
+    for backed_up in [Some(at(1_000)), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = due_entry(dir.path()).await;
+        let refusing = NoConditionalDelete(Arc::clone(&backend));
+        if backed_up.is_none() {
+            clear_expiry(&refusing, &cipher, &SESSIONS, "a").await.unwrap();
+        }
+        let _ = backup_collection(
+            Source::new(&refusing, &cipher),
+            Destination::new(&refusing, &cipher),
+            &SESSIONS,
+            "daily",
+            BackupOptions::default(),
+        )
+        .await
+        .unwrap();
+        let (_, etag) = backend.get(DEADLINE).await.unwrap();
+        let damaged = backend.put_cas(DEADLINE, b"damaged".to_vec(), etag.as_deref()).await;
+        assert_eq!(damaged.unwrap(), Cas::Ok);
+
+        restore_collection(
+            Source::new(&refusing, &cipher),
+            Destination::new(&refusing, &cipher),
+            &SESSIONS,
+            "daily",
+            RestoreOptions::default().on_existing(OnExisting::Overwrite),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(expiry_of(&refusing, &cipher, &SESSIONS, "a").await.unwrap(), backed_up);
+        let report = sweep(&backend, &cipher, &hard()).await.unwrap();
+        assert_eq!(report.expired, u64::from(backed_up.is_some()));
+    }
+}
+
 /// It used to answer with the mark of the sweep, millions of years ahead.
 #[tokio::test]
 async fn an_entry_being_expired_is_not_reported_as_valid() {

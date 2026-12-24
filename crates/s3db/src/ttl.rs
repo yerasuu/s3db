@@ -502,7 +502,8 @@ pub(crate) async fn restore_expiry(
     let (sealed, etag) = backend.get_uncached(&key).await?;
     // Failing over one that can't be read would leave the restore unfinished for
     // good, and it is being replaced anyway. A `Conflict` is another one's, read
-    // again below. One of a later format is not damage, and stays.
+    // again below. One of a later format is not damage, and stays. It is written
+    // over, not deleted, because that is conditional on every store.
     if let Some(etag) = etag {
         let readable = match cipher.open(&key, &sealed) {
             Ok(plain) => decode_readable::<ReverseMarker>(&key, &plain)?.is_some(),
@@ -510,7 +511,7 @@ pub(crate) async fn restore_expiry(
         };
         if !readable {
             tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(name), "replacing a deadline that can't be read with the backup's");
-            let _ = backend.delete_cas(&key, &etag).await?;
+            let _ = put_cleared(backend, cipher, &key, &etag).await?;
         }
     }
     match backed_up {
@@ -586,10 +587,7 @@ async fn clear_without_delete_cas(
     reverse_key: &str,
     etag: &str,
 ) -> Result<Cas> {
-    let cleared = ExpiryAt {
-        expires_at_ms: CLEARED_MS,
-    };
-    let cas = put_json(backend, reverse_key, &cleared, Some(etag), cipher).await?;
+    let cas = put_cleared(backend, cipher, reverse_key, etag).await?;
     if cas == Cas::Ok
         && let Ok((marker, Some(etag))) = get_json_uncached::<ReverseMarker>(backend, reverse_key, cipher).await
         && marker.expires_at_ms == CLEARED_MS
@@ -597,6 +595,14 @@ async fn clear_without_delete_cas(
         drop_cleared(backend, reverse_key, &etag).await;
     }
     Ok(cas)
+}
+
+/// Writes that there is no deadline over the record `etag` names.
+async fn put_cleared(backend: &dyn Backend, cipher: &Cipher, reverse_key: &str, etag: &str) -> Result<Cas> {
+    let cleared = ExpiryAt {
+        expires_at_ms: CLEARED_MS,
+    };
+    put_json(backend, reverse_key, &cleared, Some(etag), cipher).await
 }
 
 /// Best-effort: a [`CLEARED_MS`] left behind already says that there is no
