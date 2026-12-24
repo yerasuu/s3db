@@ -604,16 +604,51 @@ async fn sweep_updates(s3: &dyn Backend) -> usize {
     swept.unwrap()
 }
 
-/// S3 takes this key, but not its lock's, which holds it in base64.
+/// S3 takes this key, but would not take a lock holding all of it in base64.
 #[tokio::test]
-async fn an_update_whose_lock_key_is_too_long_for_s3_leaves_nothing_behind() {
+async fn an_update_of_a_very_long_key_commits_and_releases_its_locks() {
     let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    let long = format!("data/{}", "k".repeat(800));
     let ops = vec![
         UpdateOp::create("data/a".into(), &1i64).unwrap(),
-        UpdateOp::create(format!("data/{}", "k".repeat(800)), &2i64).unwrap(),
+        UpdateOp::create(long.clone(), &2i64).unwrap(),
     ];
-    assert!(run_update(&*s3, &cipher(), ops).await.is_err());
-    assert_eq!(fake.keys(), Vec::<String>::new());
+    assert!(run_update(&*s3, &cipher(), ops).await.unwrap().is_committed());
+    assert_eq!(fake.keys(), ["data/a".to_owned(), long]);
+}
+
+/// S3 has no limit on a path segment, so 0.7 stored the locks of long keys in
+/// base64. A commit of its own that was cut short is still owed.
+#[tokio::test]
+async fn a_committed_update_locked_under_the_older_long_name_is_finished() {
+    let (_fake, s3) = Fake::start(Endpoint::Aws).await;
+    let long = format!("data/{}", "k".repeat(200));
+    let record = serde_json::json!({
+        "txn_id": "00",
+        "status": "Committed",
+        "started_at_ms": 1,
+        "ops": [{ "key": long, "value": 1, "expected_etag": null }],
+    });
+    put_json(&*s3, ".conf/txn-update/00.json", &record, None, &cipher())
+        .await
+        .unwrap();
+    let lock = serde_json::json!({ "txn_id": "00", "acquired_at_ms": 1 });
+    let name = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&long);
+    put_json(
+        &*s3,
+        &format!(".conf/txn-update/.locks/{name}.json"),
+        &lock,
+        None,
+        &cipher(),
+    )
+    .await
+    .unwrap();
+    // Taken, the key holds something else, so finishing it has to look at the lock.
+    put_json(&*s3, &long, &7i64, None, &cipher()).await.unwrap();
+
+    assert_eq!(sweep_updates(&*s3).await, 1);
+
+    assert_eq!(get_json::<i64>(&*s3, &long, &cipher()).await.unwrap().0, 1);
 }
 
 /// What v0.7.0 left behind for such a key.

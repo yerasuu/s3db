@@ -307,19 +307,40 @@ fn record_key(txn_id: &str) -> String {
 ///
 /// `data_key` is empty, so it can't be a key and nothing ever locked it.
 pub(crate) fn lock_key(data_key: &str) -> Result<String> {
-    let mut name = format!("{}.json", Segment::Base64.encode(data_key)?);
+    let name = base64_lock_name(data_key)?;
     // Many stores and file systems cap one path segment, and base64 of a long
     // key passes it well before the key itself does. Shorter keys keep the name
     // earlier versions gave their locks; base64 has no `.`, so the two forms
     // can't collide.
-    if name.len() > MAX_LOCK_NAME {
-        let hash: String = Sha256::digest(data_key)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        name = format!("sha256.{hash}.json");
+    if name.len() <= MAX_LOCK_NAME {
+        return Ok(format!("{TXN_PREFIX}/.locks/{name}"));
     }
-    Ok(format!("{TXN_PREFIX}/.locks/{name}"))
+    let hash: String = Sha256::digest(data_key)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(format!("{TXN_PREFIX}/.locks/sha256.{hash}.json"))
+}
+
+fn base64_lock_name(data_key: &str) -> Result<String> {
+    Ok(format!("{}.json", Segment::Base64.encode(data_key)?))
+}
+
+/// The lock on `data_key`. A key whose lock name is hashed is also looked for
+/// under the base64 one, which earlier versions stored wherever the backend took
+/// it: missing it would call a committed write of theirs finished.
+///
+/// # Errors
+///
+/// [`is_refused`] ones mean the backend can't hold that older name, so no lock
+/// was ever stored under it.
+async fn held_lock(backend: &dyn Backend, cipher: &Cipher, data_key: &str) -> Result<(LockRecord, Option<String>)> {
+    let (lock, etag) = get_json_uncached::<LockRecord>(backend, &lock_key(data_key)?, cipher).await?;
+    let older = base64_lock_name(data_key)?;
+    if etag.is_some() || older.len() <= MAX_LOCK_NAME {
+        return Ok((lock, etag));
+    }
+    get_json_uncached(backend, &format!("{TXN_PREFIX}/.locks/{older}"), cipher).await
 }
 
 /// Applies `ops` atomically, updates included.
@@ -559,8 +580,12 @@ async fn apply_if_locked(
         // The etag below turns a create into a replacement, which the `files`
         // engine lets through under an alias: that would hit another key.
         let (current_sealed, current_etag) = read_target(backend, op).await?;
-        let (lock, lock_etag) = get_json_uncached::<LockRecord>(backend, &lock_key(&op.key)?, cipher).await?;
-        if lock_etag.is_none() || lock.txn_id != txn_id {
+        let held = match held_lock(backend, cipher, &op.key).await {
+            Ok((lock, etag)) => etag.is_some() && lock.txn_id == txn_id,
+            Err(error) if is_refused(&error) => false,
+            Err(error) => return Err(error),
+        };
+        if !held {
             // Released, so this write has landed, and what the key holds now
             // is newer.
             return Ok(false);
@@ -611,7 +636,7 @@ async fn set_aside(
     cause: &anyhow::Error,
 ) -> Result<()> {
     let op = &record.ops[index];
-    match get_json_uncached::<LockRecord>(backend, &lock_key(&op.key)?, cipher).await {
+    match held_lock(backend, cipher, &op.key).await {
         // Released by an earlier sweep, once it had set the op aside. A person
         // may have resolved it since, and shouldn't find it there again.
         Ok((lock, etag)) if etag.is_none() || lock.txn_id != record.txn_id => return Ok(()),
