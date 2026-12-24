@@ -348,3 +348,41 @@ async fn stored_text_reaches_the_terminal_escaped() {
         );
     }
 }
+
+/// The way the docs give to read what a sweep set aside of a transaction.
+#[tokio::test]
+async fn shows_a_value_set_aside_and_deletes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = backend(dir.path());
+    let cipher = s3db::bootstrap::get_or_create_cipher(&backend, PASSPHRASE)
+        .await
+        .unwrap();
+    let key = "widgets//w1";
+    let record = serde_json::json!({
+        "txn_id": "00",
+        "status": "Committed",
+        "started_at_ms": 1,
+        "ops": [{ "key": key, "value": { "count": 9 }, "expected_etag": null }],
+    });
+    let lock = serde_json::json!({ "txn_id": "00", "acquired_at_ms": 1 });
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, key);
+    for (key, value) in [
+        (".conf/txn-update/00.json", record),
+        (&format!(".conf/txn-update/.locks/{encoded}.json"), lock),
+    ] {
+        s3db::put_json(&backend, key, &value, None, &cipher).await.unwrap();
+    }
+    s3db::recover_stale_updates(&backend, &cipher, std::time::Duration::ZERO)
+        .await
+        .unwrap();
+
+    let aside = ".conf/txn-update-aborted/00-0.json";
+    let ls = run(dir.path(), None, &["ls", ".conf/txn-update-aborted/"]);
+    assert!(ls.stdout.contains(aside), "{}{}", ls.stdout, ls.stderr);
+    let get = run(dir.path(), Some(PASSPHRASE), &["get", aside]);
+    assert!(get.stdout.contains(key), "{}{}", get.stdout, get.stderr);
+    assert!(get.stdout.contains("\"count\": 9"), "{}", get.stdout);
+    let rm = run(dir.path(), None, &["rm", aside, "--yes"]);
+    assert!(rm.success, "{}", rm.stderr);
+    assert_eq!(backend.get(aside).await.unwrap().1, None);
+}

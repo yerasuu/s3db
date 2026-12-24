@@ -75,6 +75,30 @@
 //! sweep. What remains is a crash after a write landed but before
 //! `Applied` did: a plain write to that key before the sweep looks the same as
 //! one made mid-transaction, and is overwritten like one.
+//!
+//! **A committed value that can never be written is set aside, not dropped.**
+//! [`run_update`] refuses a key the store can't hold before committing, but
+//! v0.7.0 and older committed some: on S3, one with a character that XML 1.0
+//! doesn't allow, which couldn't be listed; on the `files` engine, one it
+//! reserves or takes for another. The sweep stores the value of such a key in an
+//! object of its own, `.conf/txn-update-aborted/<transaction id>-<position in the
+//! batch>.json`, and only once that is confirmed does it release the key and
+//! finish the transaction. A warning in the log names the object.
+//!
+//! Nothing in this crate applies or deletes those objects afterwards: they stay
+//! until a person has looked at them and deletes them. They are sealed like every
+//! other object, so [`crate::key_rotation::reencrypt`] moves them to a new key,
+//! and [`crate::key_rotation::forget_key`] refuses while one needs the old key.
+//!
+//! - `s3db-inspect ls .conf/txn-update-aborted/` lists them, `s3db-inspect get
+//!   <object>` prints one and `s3db-inspect rm <object> --yes` deletes it.
+//! - Where that tool can't decrypt (a [`crate::key_rotation`] bucket), read one
+//!   with [`crate::get_json`] as a `serde_json::Value`, with the bucket's cipher.
+//!
+//! `op.key` and `op.value` are what the transaction had to write,
+//! `op.expected_etag` the version it replaced (`null` for a new key) and
+//! `started_at_ms` when it began. For a value that JSON can't hold, `op.packed`
+//! has its MessagePack in `bytes`.
 
 use crate::atomic::{BatchOp, BatchOutcome, as_atomic};
 use crate::backend::{Backend, Cas, before_committing, before_creating, is_permanent, is_refused};
@@ -82,7 +106,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::index::Segment;
 use crate::naming::validate_segment;
-use crate::payload::{delete_confirmed, delete_object, ensure_storable, get_json_uncached, list_all_keys};
+use crate::payload::{delete_confirmed, delete_object, encode, ensure_storable, get_json_uncached, list_all_keys};
 use crate::txn::{put_state, warn_skipped};
 use crate::typed_value::{self, Packed};
 use anyhow::{Context, Result, bail};
@@ -93,6 +117,10 @@ use std::time::Duration;
 /// Records and locks live under `.conf/`, alongside every other piece of
 /// server-side bookkeeping, never inside a caller's own prefix.
 const TXN_PREFIX: &str = ".conf/txn-update";
+
+/// Where the [`AbortedOp`]s live. Not below [`TXN_PREFIX`], where every sweep,
+/// an older version's included, would take them for records.
+const ABORTED_PREFIX: &str = ".conf/txn-update-aborted";
 
 fn random_txn_id() -> Result<String> {
     let mut bytes = [0u8; 16];
@@ -189,6 +217,15 @@ struct UpdateRecord {
 struct LockRecord {
     txn_id: String,
     acquired_at_ms: u64,
+}
+
+/// A committed write that can't be made, kept for a person to resolve. Always
+/// smaller than the record it comes from, so it can't be over the size limit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AbortedOp {
+    txn_id: String,
+    started_at_ms: u64,
+    op: UpdateOp,
 }
 
 fn record_key(txn_id: &str) -> String {
@@ -437,6 +474,50 @@ async fn apply_if_locked(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, o
     );
 }
 
+/// Stores the op at `index` of a committed record as an [`AbortedOp`], `cause`
+/// being why it can never be written. An error means that this isn't confirmed,
+/// and the record has to stay: it may hold the only copy of the value.
+async fn set_aside(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    record: &UpdateRecord,
+    index: usize,
+    cause: &anyhow::Error,
+) -> Result<()> {
+    let op = &record.ops[index];
+    match get_json_uncached::<LockRecord>(backend, &lock_key(&op.key)?, cipher).await {
+        // Released by an earlier sweep, once it had set the op aside. A person
+        // may have resolved it since, and shouldn't find it there again.
+        Ok((lock, etag)) if etag.is_none() || lock.txn_id != record.txn_id => return Ok(()),
+        Ok(_) => {}
+        // The store can't hold the lock's key either, so there never was one.
+        Err(error) if is_refused(&error) => {}
+        Err(error) => return Err(error),
+    }
+    let key = format!("{ABORTED_PREFIX}/{}-{index}.json", record.txn_id);
+    let aborted = Some(AbortedOp {
+        txn_id: record.txn_id.clone(),
+        started_at_ms: record.started_at_ms,
+        op: op.clone(),
+    });
+    if put_state(backend, &key, &aborted, None, cipher).await? == Cas::Conflict {
+        // Left by another sweep, or by one that couldn't release the lock.
+        let (stored, _) = get_json_uncached::<Option<AbortedOp>>(backend, &key, cipher).await?;
+        if encode(&key, &stored)? != encode(&key, &aborted)? {
+            bail!("{key} doesn't hold the write it is named after");
+        }
+    }
+    tracing::warn!(
+        target: "s3db::txn_update",
+        txn_id = record.txn_id,
+        key = %crate::redact::key(&op.key),
+        set_aside = key,
+        cause = %crate::redact::cause(cause.as_ref()),
+        "set aside a committed write that can never be made, to be resolved by hand"
+    );
+    Ok(())
+}
+
 /// Cleans up after a fully applied record: marks it `Applied`, releases its
 /// locks, deletes it. The mark comes first so that no crash in between leaves
 /// a record the sweep would write again.
@@ -589,6 +670,8 @@ fn first_duplicate_key(sorted: &[UpdateOp]) -> Option<&str> {
 /// that record again. Neither does a key that a committed transaction couldn't
 /// write stop its other keys: they are written and unlocked, while that one
 /// keeps its lock, and its value in the record, until a later call writes it.
+/// A value that no call could ever write is set aside instead, see the module
+/// doc, and is no failure.
 pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_age: Duration) -> Result<usize> {
     let cutoff_ms = max_age.as_millis() as u64;
     let mut recovered = 0;
@@ -634,23 +717,18 @@ async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_a
     }
     match record.status {
         UpdateStatus::Committed => {
-            let mut written = Vec::with_capacity(record.ops.len());
+            let mut settled = Vec::with_capacity(record.ops.len());
             let mut first_failure = None;
-            for op in &record.ops {
-                match apply_if_locked(backend, cipher, &record.txn_id, op).await {
-                    Ok(_) => written.push(op),
+            for (index, op) in record.ops.iter().enumerate() {
+                let outcome = match apply_if_locked(backend, cipher, &record.txn_id, op).await {
                     // Committed by a version that didn't check, or a key that
                     // was deleted since. No sweep will ever get to write it,
                     // and stopping here would keep the rest from being written.
-                    Err(error) if is_refused(&error) => {
-                        tracing::warn!(
-                            target: "s3db::txn_update",
-                            txn_id = record.txn_id,
-                            key = %crate::redact::key(&op.key),
-                            cause = %crate::redact::cause(error.as_ref()),
-                            "dropping a committed write that the store can never hold"
-                        );
-                    }
+                    Err(error) if is_refused(&error) => set_aside(backend, cipher, &record, index, &error).await,
+                    applied => applied.map(drop),
+                };
+                match outcome {
+                    Ok(()) => settled.push(op),
                     Err(error) => {
                         tracing::warn!(
                             target: "s3db::txn_update",
@@ -666,9 +744,9 @@ async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_a
             if let Some(error) = first_failure {
                 // The record stays `Committed` for the keys still owed, and the
                 // next sweep goes through all of them again. Without its lock a
-                // written key is skipped there; with it, whatever replaced this
+                // settled key is skipped there; with it, whatever replaced this
                 // value in the meantime would be overwritten.
-                for op in written {
+                for op in settled {
                     if let Err(error) = release(backend, cipher, &record.txn_id, std::slice::from_ref(op)).await {
                         warn_unfinished(&record.txn_id, &error);
                     }

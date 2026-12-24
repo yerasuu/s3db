@@ -168,7 +168,7 @@ Object keys sort as bytes — `ordinal::encode_u64`/`encode_i64` give fixed-widt
 ## Transactions
 
 - `txn::run` — several create-only writes as one all-or-nothing unit; `txn::recover_stale` sweeps a crash mid-transaction.
-- `txn_update::run_update` — the same for a mix of creates and updates, on drivers without a native transaction (`redb`'s `AtomicBackend` skips this entirely).
+- `txn_update::run_update` — the same for a mix of creates and updates, on drivers without a native transaction (`redb`'s `AtomicBackend` skips this entirely). `recover_stale_updates` finishes what a crash left; a committed value that can never be written to its key is kept under `.conf/txn-update-aborted/`, to be resolved by hand (see the module doc).
 
 ## Maintenance (all opt-in)
 

@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_AGE: Duration = Duration::from_millis(1);
+/// Where the first op of the update that [`leave_update`] leaves is set aside.
+const ASIDE: &str = ".conf/txn-update-aborted/00-0.json";
 
 fn files(root: &Path) -> Arc<dyn Backend> {
     Arc::new(LocalBackend::new(&LocalParams {
@@ -123,15 +125,58 @@ async fn an_update_creating_a_key_the_engine_refuses_writes_nothing() {
     }
 }
 
+/// The key and the value set aside for the op at `index`.
+async fn set_aside(backend: &dyn Backend, index: usize) -> (String, i64) {
+    let key = format!(".conf/txn-update-aborted/00-{index}.json");
+    let (aside, _) = get_json::<serde_json::Value>(backend, &key, &cipher()).await.unwrap();
+    let op = &aside["op"];
+    (op["key"].as_str().unwrap().into(), op["value"].as_i64().unwrap())
+}
+
 /// Its other keys are still owed their values.
 #[tokio::test]
-async fn a_committed_update_with_a_refused_key_is_finished_without_it() {
+async fn a_committed_value_with_a_refused_key_is_set_aside() {
     let dir = tempfile::tempdir().unwrap();
     let backend = files(dir.path());
     leave_update(&*backend, "Committed", &["data/x.s3dbrev", "data/z"]).await;
 
     assert_eq!(sweep_updates(&*backend).await, 1);
-    assert_eq!(keys(&*backend).await, ["data/z"]);
+    assert_eq!(keys(&*backend).await, [ASIDE, "data/z"]);
+    assert_eq!(set_aside(&*backend, 0).await, ("data/x.s3dbrev".into(), 1));
+}
+
+/// While another key holds up the update, every sweep goes over all of them.
+#[tokio::test]
+async fn a_value_set_aside_and_resolved_does_not_come_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let backend = &*backend;
+    put_json(backend, "data/m", &7i64, None, &cipher()).await.unwrap();
+    leave_update(backend, "Committed", &["data//b", "data/m/x"]).await;
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(recover_stale_updates(backend, &cipher(), MAX_AGE).await.is_err());
+    assert_eq!(set_aside(backend, 0).await, ("data//b".into(), 1));
+    backend.delete(ASIDE).await.unwrap();
+    assert!(recover_stale_updates(backend, &cipher(), MAX_AGE).await.is_err());
+
+    backend.delete("data/m").await.unwrap();
+    assert_eq!(sweep_updates(backend).await, 1);
+    assert_eq!(keys(backend).await, ["data/m/x"]);
+}
+
+/// Its lock's name doesn't fit either, so no lock says that it is still owed.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_committed_value_with_a_name_too_long_is_set_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let long = "k".repeat(300);
+    leave_update(&*backend, "Committed", &["data/z", &long]).await;
+
+    assert_eq!(sweep_updates(&*backend).await, 1);
+    assert_eq!(set_aside(&*backend, 1).await, (long, 1));
+    assert_eq!(number(&*backend, "data/z").await, 1);
 }
 
 /// `data//b` reads as `data/b`, whose value isn't this transaction's to replace.
@@ -143,8 +188,9 @@ async fn finishing_an_update_does_not_write_through_an_alias() {
     leave_update(&*backend, "Committed", &["data//b", "data/z"]).await;
 
     assert_eq!(sweep_updates(&*backend).await, 1);
-    assert_eq!(keys(&*backend).await, ["data/b", "data/z"]);
+    assert_eq!(keys(&*backend).await, [ASIDE, "data/b", "data/z"]);
     assert_eq!(number(&*backend, "data/b").await, 7);
+    assert_eq!(set_aside(&*backend, 0).await, ("data//b".into(), 1));
 }
 
 /// Stored by a release that accepted the name: replacing it still works.

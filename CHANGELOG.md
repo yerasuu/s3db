@@ -14,6 +14,16 @@
   key again after somebody deleted it. A creation that got no answer at all, as
   during an outage, is still queued.
 
+### Transactions
+
+- `recover_stale_updates` no longer discards the value of a committed
+  `run_update` that can't ever be written to its key: it is stored in
+  `.conf/txn-update-aborted/<transaction id>-<n>.json` before the transaction is
+  finished, and a warning in the log names that object. Nothing deletes it
+  afterwards: read it with `s3db-inspect get` (with `get_json` if the bucket uses a
+  `KeyRing`) and delete it once resolved. The `txn_update` module doc says what it
+  holds. `key_rotation::reencrypt` covers it.
+
 ## v0.7.1 - 2026-12-24
 
 ### Upgrading and compatibility

@@ -14,6 +14,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// Where [`crate::txn`] and [`crate::txn_update`] keep their records and locks.
+/// Not what the latter sets aside: nothing recognises that by its exact bytes,
+/// so it is rewritten like any other object.
 const TXN_PREFIXES: [&str; 2] = [".conf/txn/", ".conf/txn-update/"];
 const WRITER_LEASE_NAME: &str = "/WRITER-LEASE.json";
 

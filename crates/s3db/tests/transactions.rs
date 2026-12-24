@@ -945,3 +945,47 @@ async fn an_unreadable_record_does_not_turn_a_conflict_into_an_error() {
     assert_eq!(txn::run(&*backend, &cipher(), batch()).await.unwrap(), Cas::Conflict);
     assert_eq!(value(&backend, "data/a").await, None);
 }
+
+/// Until the value is known to be stored elsewhere, the record has its only copy.
+#[tokio::test]
+async fn a_record_stays_until_what_can_not_be_written_is_set_aside() {
+    const ASIDE: &str = ".conf/txn-update-aborted/";
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    // The engine takes it for `data/a`, and v0.7.0 committed it all the same.
+    let key = "data//a";
+    let record = serde_json::json!({
+        "txn_id": "00",
+        "status": "Committed",
+        "started_at_ms": 1,
+        "ops": [{ "key": key, "value": 5, "expected_etag": null }],
+    });
+    let lock = serde_json::json!({ "txn_id": "00", "acquired_at_ms": 1 });
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, key);
+    for (key, value) in [
+        (format!("{UPDATES}00.json"), record),
+        (format!("{UPDATES}.locks/{encoded}.json"), lock),
+    ] {
+        put_json(&*backend, &key, &value, None, &cipher()).await.unwrap();
+    }
+    let kept = keys(&backend, "").await;
+
+    backend.inject(Call::Put, ASIDE, Fault::Fail);
+    let swept = recover_stale_updates(&*backend, &cipher(), Duration::from_millis(1)).await;
+    assert!(swept.is_err());
+    assert_eq!(keys(&backend, "").await, kept);
+
+    // Stored, but the sweep dies before it lets go of the lock.
+    backend.inject(Call::DeleteCas, ".locks/", Fault::Fail);
+    let swept = recover_stale_updates(&*backend, &cipher(), Duration::from_millis(1)).await;
+    assert!(swept.is_err());
+    assert_eq!(keys(&backend, UPDATES).await, kept);
+
+    assert_eq!(sweep_updates(&backend).await, 1);
+    let aside = format!("{ASIDE}00-0.json");
+    assert_eq!(keys(&backend, "").await, [aside.as_str()]);
+    let (value, _) = get_json::<serde_json::Value>(&*backend, &aside, &cipher())
+        .await
+        .unwrap();
+    assert_eq!((&value["op"]["key"], &value["op"]["value"]), (&key.into(), &5.into()));
+}

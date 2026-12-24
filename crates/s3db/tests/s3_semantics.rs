@@ -7,7 +7,7 @@ use s3db::txn::{self, TxnOp};
 use s3db::{
     Backend, BackendConfig, Cas, Cipher, CipherAlgorithm, CircuitBreakerConfig, InMemoryMetrics, NoopMetrics,
     ResilienceConfig, ResilientBackend, RetryBackend, S3Params, UpdateOp, build_backend, build_resilient_backend,
-    put_json, recover_stale_updates, run_update,
+    get_json, put_json, recover_stale_updates, run_update,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -659,26 +659,27 @@ async fn an_update_of_a_stored_key_a_listing_could_not_carry_is_applied() {
     assert_eq!(fake.keys(), ["data/a%EF%BF%BF"]);
 }
 
-/// What v0.7.0 left behind for such a key. Its other keys are still owed their
-/// values.
-#[tokio::test]
-async fn a_committed_update_with_a_key_that_can_not_be_created_is_finished_without_it() {
-    let (fake, s3) = Fake::start(Endpoint::Aws).await;
-    let keys = ["data/a\u{ffff}", "data/b"];
+const UNLISTABLE: &str = "data/a\u{ffff}";
+/// Where the first op of the update that [`leave_update`] leaves is set aside.
+const ASIDE: &str = ".conf/txn-update-aborted/00-0.json";
+
+/// What v0.7.0 left behind of an update creating [`UNLISTABLE`] and another key.
+async fn leave_update(s3: &dyn Backend) {
+    let keys = [UNLISTABLE, "data/b"];
     let record = serde_json::json!({
         "txn_id": "00",
         "status": "Committed",
         "started_at_ms": 1,
         "ops": keys.map(|key| serde_json::json!({ "key": key, "value": 1, "expected_etag": null })),
     });
-    put_json(&*s3, ".conf/txn-update/00.json", &record, None, &cipher())
+    put_json(s3, ".conf/txn-update/00.json", &record, None, &cipher())
         .await
         .unwrap();
     for key in keys {
         let lock = serde_json::json!({ "txn_id": "00", "acquired_at_ms": 1 });
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
         put_json(
-            &*s3,
+            s3,
             &format!(".conf/txn-update/.locks/{encoded}.json"),
             &lock,
             None,
@@ -687,9 +688,44 @@ async fn a_committed_update_with_a_key_that_can_not_be_created_is_finished_witho
         .await
         .unwrap();
     }
+}
+
+/// Its other keys are still owed their values, and the record had the only copy
+/// of this one's.
+#[tokio::test]
+async fn a_committed_value_whose_key_can_not_be_created_is_set_aside() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    leave_update(&*s3).await;
 
     assert_eq!(sweep_updates(&*s3).await, 1);
-    assert_eq!(fake.keys(), ["data/b"]);
+    assert_eq!(sweep_updates(&*s3).await, 0);
+    assert_eq!(sweep(&*s3).await, 0);
+    assert_eq!(fake.keys(), [ASIDE, "data/b"]);
+    let (aside, _) = get_json::<serde_json::Value>(&*s3, ASIDE, &cipher()).await.unwrap();
+    let op = serde_json::json!({ "key": UNLISTABLE, "value": 1, "expected_etag": null });
+    assert_eq!(
+        aside,
+        serde_json::json!({ "txn_id": "00", "started_at_ms": 1, "op": op })
+    );
+}
+
+/// What is in the way here is an object that holds something else.
+#[tokio::test]
+async fn a_committed_update_stays_until_its_value_is_set_aside() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    leave_update(&*s3).await;
+    put_json(&*s3, ASIDE, &2i64, None, &cipher()).await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let swept = recover_stale_updates(&*s3, &cipher(), Duration::from_millis(1)).await;
+    assert!(swept.is_err());
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(UNLISTABLE);
+    let lock = format!(".conf/txn-update/.locks/{encoded}.json");
+    assert_eq!(fake.keys(), [ASIDE, &lock, ".conf/txn-update/00.json", "data/b"]);
+
+    s3.delete(ASIDE).await.unwrap();
+    assert_eq!(sweep_updates(&*s3).await, 1);
+    assert_eq!(fake.keys(), [ASIDE, "data/b"]);
 }
 
 /// Keys of that kind stored before still go, and don't take the batch with

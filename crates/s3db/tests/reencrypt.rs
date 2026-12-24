@@ -476,3 +476,50 @@ async fn an_object_over_the_given_size_is_reported_and_not_read() {
     assert_eq!(report.skipped, [("big".to_string(), SkipReason::TooLarge)]);
     assert_eq!(bucket.get("big").await.unwrap().0, sealed);
 }
+
+/// What a sweep sets aside of a transaction is the only copy of a value, and
+/// may stay for long: it has to outlive the key it was sealed under.
+#[tokio::test]
+#[allow(deprecated)] // the engine that has keys it can never store
+async fn a_value_set_aside_moves_to_the_new_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = LocalBackend::new(&LocalParams {
+        bucket: dir.path().to_string_lossy().into_owned(),
+        engine: LocalEngine::Files,
+    });
+    let b: &dyn Backend = &bucket;
+    let mut ring = get_or_create_keyring(b, "p1", &HashMap::new()).await.unwrap();
+    let old_cipher = ring.cipher().unwrap();
+    let key = "notes//a";
+    let record = serde_json::json!({
+        "txn_id": "00",
+        "status": "Committed",
+        "started_at_ms": 1,
+        "ops": [{ "key": key, "value": 5, "expected_etag": null }],
+    });
+    let lock = serde_json::json!({ "txn_id": "00", "acquired_at_ms": 1 });
+    let lock_key = format!(
+        ".conf/txn-update/.locks/{}.json",
+        base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, key)
+    );
+    put_json(b, ".conf/txn-update/00.json", &record, None, &old_cipher)
+        .await
+        .unwrap();
+    put_json(b, &lock_key, &lock, None, &old_cipher).await.unwrap();
+    let swept = s3db::recover_stale_updates(b, &old_cipher, Duration::ZERO).await;
+    assert_eq!(swept.unwrap(), 1);
+
+    let old = ring.active_key_id().to_string();
+    rotate(b, &mut ring, "p2").await.unwrap();
+    assert!(forget_key(b, &ring, &old).await.is_err());
+    let report = reencrypt(b, &ring, NO_LIMIT).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(report.rewritten, 1);
+    forget_key(b, &ring, &old).await.unwrap();
+
+    let aside = ".conf/txn-update-aborted/00-0.json";
+    let (value, _) = s3db::get_json::<serde_json::Value>(b, aside, ring.active_only())
+        .await
+        .unwrap();
+    assert_eq!(value["op"]["value"], 5);
+}

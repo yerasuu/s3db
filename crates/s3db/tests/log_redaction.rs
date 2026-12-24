@@ -192,3 +192,45 @@ async fn an_old_transaction_that_is_given_up_is_a_warning() {
     assert!(!logged(Level::WARN, "alice"), "{events:?}");
     assert!(logged(Level::DEBUG, "people/alice"), "{events:?}");
 }
+
+/// The object is what has to be found, and its name says nothing of the key.
+#[tokio::test]
+async fn a_value_set_aside_is_a_warning_naming_its_object() {
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let backend = LocalBackend::new(&LocalParams {
+        bucket: dir.path().to_string_lossy().into_owned(),
+        engine: LocalEngine::Files,
+    });
+    let cipher = Cipher::from_key(&[7; 32], s3db::CipherAlgorithm::default());
+    let key = "people//alice";
+    let record = serde_json::json!({
+        "txn_id": "00",
+        "status": "Committed",
+        "started_at_ms": 1,
+        "ops": [{ "key": key, "value": 1, "expected_etag": null }],
+    });
+    let lock = serde_json::json!({ "txn_id": "00", "acquired_at_ms": 1 });
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, key);
+    for (key, value) in [
+        (".conf/txn-update/00.json", record),
+        (&format!(".conf/txn-update/.locks/{encoded}.json"), lock),
+    ] {
+        s3db::put_json(&backend, key, &value, None, &cipher).await.unwrap();
+    }
+
+    s3db::recover_stale_updates(&backend, &cipher, Duration::ZERO)
+        .await
+        .unwrap();
+
+    let events = capture.0.lock().unwrap();
+    let logged = |part: &str| {
+        events
+            .iter()
+            .any(|(level, line)| *level == Level::WARN && line.contains(part))
+    };
+    assert!(logged(".conf/txn-update-aborted/00-0.json"), "{events:?}");
+    assert!(logged("people/#"), "{events:?}");
+    assert!(!logged("alice"), "{events:?}");
+}
