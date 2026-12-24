@@ -393,11 +393,38 @@ pub async fn set_ttl(
     set_expiry_ms(backend, cipher, collection, name, expires_at_ms).await
 }
 
-/// `name`'s current deadline, or `None` if it has none. One `get`.
+/// What a stored [`ReverseMarker`] says about the entry `name` holds.
+enum Deadline {
+    None,
+    At(u64),
+    /// A sweep is deleting the entry. The claim doesn't record the deadline it
+    /// replaced, only that it had passed.
+    Passed,
+}
+
+impl Deadline {
+    async fn of(backend: &dyn Backend, collection: &Collection, name: &str, marker: &ReverseMarker) -> Result<Self> {
+        if !is_claimed(backend, collection, name, marker).await? {
+            return Ok(Deadline::At(marker.expires_at_ms));
+        }
+        // A claim on an earlier entry of that name is no deadline of this one.
+        let entry_etag = backend.get_uncached(&collection.key(name)?).await?.1;
+        let covered = marker.claim.as_ref().is_none_or(|claim| claim.entry_etag == entry_etag);
+        Ok(if entry_etag.is_some() && covered {
+            Deadline::Passed
+        } else {
+            Deadline::None
+        })
+    }
+}
+
+/// `name`'s current deadline, or `None` if it has none. One `get`, and up to two
+/// more while a sweep is deleting the entry or if it was told never to expire.
 ///
-/// `None` also stands for one later than this platform's [`SystemTime`] can say.
-/// While a sweep is deleting the entry this is a time millions of years ahead,
-/// since the deadline it had is no longer stored.
+/// While a sweep is deleting the entry this is [`UNIX_EPOCH`]: the deadline has
+/// passed, but which one it was is no longer stored. Once the entry is gone, or
+/// for one written since under the same name, it is `None`, which also stands for
+/// a deadline later than this platform's [`SystemTime`] can say.
 ///
 /// Cheap enough to call on every read, so a cache in `backend` may answer it: a
 /// change made by another process can go unnoticed for the cache's TTL.
@@ -409,13 +436,19 @@ pub async fn expiry_of(
 ) -> Result<Option<SystemTime>> {
     // As what is stored there, not as `ExpiryAt`, which takes any record with a
     // deadline in it, one of a later format included.
-    let (value, etag) = get_json::<ReverseMarker>(backend, &expiry_at_key(collection, name)?, cipher).await?;
-    Ok(etag.and_then(|_| UNIX_EPOCH.checked_add(Duration::from_millis(value.expires_at_ms))))
+    let (marker, etag) = get_json::<ReverseMarker>(backend, &expiry_at_key(collection, name)?, cipher).await?;
+    if etag.is_none() {
+        return Ok(None);
+    }
+    Ok(match Deadline::of(backend, collection, name, &marker).await? {
+        Deadline::None => None,
+        Deadline::At(expires_at_ms) => UNIX_EPOCH.checked_add(Duration::from_millis(expires_at_ms)),
+        Deadline::Passed => Some(UNIX_EPOCH),
+    })
 }
 
-/// The deadline a backup keeps for `name`. Not what [`expiry_of`] says while a
-/// sweep is deleting the entry: a claim doesn't record the deadline it replaced,
-/// only that it had passed. One on an earlier entry of that name is none at all.
+/// The deadline a backup keeps for `name`: that of [`expiry_of`], except that one
+/// a sweep is acting on is the time of the backup.
 pub(crate) async fn expiry_to_back_up(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -426,16 +459,13 @@ pub(crate) async fn expiry_to_back_up(
     if etag.is_none() {
         return Ok(None);
     }
-    if !is_claimed(backend, collection, name, &marker).await? {
-        return Ok(Some(ExpiryAt {
-            expires_at_ms: marker.expires_at_ms,
-        }));
-    }
-    let entry_etag = backend.get_uncached(&collection.key(name)?).await?.1;
-    let due = entry_etag.is_some() && marker.claim.is_none_or(|claim| claim.entry_etag == entry_etag);
-    Ok(due.then(|| ExpiryAt {
-        expires_at_ms: clock::now_ms(),
-    }))
+    Ok(match Deadline::of(backend, collection, name, &marker).await? {
+        Deadline::None => None,
+        Deadline::At(expires_at_ms) => Some(ExpiryAt { expires_at_ms }),
+        Deadline::Passed => Some(ExpiryAt {
+            expires_at_ms: clock::now_ms(),
+        }),
+    })
 }
 
 /// Gives `name` the deadline it has in a backup, or none, whatever it has now.

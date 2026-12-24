@@ -490,6 +490,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   its deadline back, also if an older version left it claimed, and every sweep
   tries again. A soft expiry no longer leaves the refused delete pending, which
   `gc::sweep` could finish after the deadline had been moved.
+- TTL: `expiry_of` answers `UNIX_EPOCH`, a deadline that has passed, while a sweep
+  is deleting the entry. It used to be a time millions of years ahead, which made
+  the entry look valid. It is `None` once that entry is gone, also for one written
+  since under the same name.
 
 ### LSM tables
 

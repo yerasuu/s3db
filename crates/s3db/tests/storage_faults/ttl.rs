@@ -637,3 +637,38 @@ async fn an_entry_rewritten_too_often_while_it_expires_is_still_due() {
         assert_expires_now(&after, &cipher, &config).await;
     }
 }
+
+/// It used to answer with the mark of the sweep, millions of years ahead.
+#[tokio::test]
+async fn an_entry_being_expired_is_not_reported_as_valid() {
+    for old_claim in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = due_entry(dir.path()).await;
+        let before = SystemTime::now();
+        if old_claim {
+            put_old_claim(&backend, &cipher).await;
+        } else {
+            backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
+            fails_on_a(backend.as_ref(), &cipher, &hard()).await;
+        }
+
+        let deadline = expiry_of(backend.as_ref(), &cipher, &SESSIONS, "a").await.unwrap();
+        assert!(deadline.is_some_and(|due| due < before), "{old_claim} {deadline:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_half_done_expiry_is_no_deadline_of_the_entry_created_after_it() {
+    for (op, key, fault) in deleted_but_unfinished() {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = due_entry(dir.path()).await;
+        backend.next(op, key, fault);
+        fails_on_a(backend.as_ref(), &cipher, &hard()).await;
+
+        let deadline = expiry_of(backend.as_ref(), &cipher, &SESSIONS, "a").await.unwrap();
+        assert_eq!(deadline, None, "{op:?} {key}");
+        put(&backend, &cipher, "a", 2).await;
+        let deadline = expiry_of(backend.as_ref(), &cipher, &SESSIONS, "a").await.unwrap();
+        assert_eq!(deadline, None, "{op:?} {key}");
+    }
+}
