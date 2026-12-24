@@ -84,38 +84,6 @@
 
 The stored format doesn't change: tables, logs and history of v0.7.x open as they are.
 
-### Upgrading and compatibility
-
-- **Breaking, only with `CipherAlgorithm::Aes256Gcm`:** upgrade readers before
-  writers. Everything written with AES-256-GCM, objects and streams, now has a
-  format that v0.7.1 and older refuse to open ("unknown cipher algorithm"), never
-  returning wrong data. There is no setting to keep writing the old one, so any
-  upgraded process that writes counts as a writer: upgrade the read-only ones
-  first, then stop the old writers, `gc::sweep` and other maintenance included,
-  and start the new ones. A bucket created by this version with AES-256-GCM can't
-  be opened at all by older ones, and rolling back leaves them unable to read what
-  was written meanwhile.
-- What AES-256-GCM wrote before stays readable, and nothing has to be encrypted
-  again. It gets the new protection (see Security) when it is next written.
-- The default XChaCha20-Poly1305 and unencrypted buckets keep their formats.
-
-### Security
-
-- AES-256-GCM: every stored byte is now authenticated. 12 of the 24 bytes stored as
-  nonce were neither used nor checked, so whoever controls the storage could change
-  them, in objects and in each chunk of a stream, without an error. The contents
-  couldn't be read or altered that way, but code that compares stored bytes to
-  recognise its own write (the `WriterLease` of an LSM table, withdrawing a
-  `ShardedIndex` claim, transaction rollback) could be misled.
-
-- `backup`: `restore_collection` and `restore_blobs` refuse a destination that
-  already holds entries, before writing anything. They used to write over them. To
-  keep doing that, pass
-  `RestoreOptions::default().on_existing(OnExisting::Overwrite)`. An interrupted
-  restore, one begun by 0.7.x included, is still finished by running it again,
-  whatever the options. `restore_blobs` has no cursor: it goes on if the blobs
-  already there are the same as in the backup, and doesn't write those again.
-  After `abandon_restore`, restoring another backup needs `Overwrite`.
 - `backup`: `backup_collection`, `restore_collection`, `backup_blobs` and
   `restore_blobs` take a source and a destination of different types instead of two
   pairs of backend and cipher, and options instead of the `bool`. To upgrade:
@@ -149,6 +117,39 @@ The stored format doesn't change: tables, logs and history of v0.7.x open as the
 - `BackupManifest` has a new public field, `kind`: `Some(BackupKind::Collection)` or
   `Some(BackupKind::Blobs)`, and `None` in a backup taken by 0.7.x or earlier. Code
   that builds a `BackupManifest` has to set it. Old backups are restored as before.
+
+### Upgrading and compatibility
+
+- **Breaking, only with `CipherAlgorithm::Aes256Gcm`:** upgrade readers before
+  writers. Everything written with AES-256-GCM, objects and streams, now has a
+  format that v0.7.1 and older refuse to open ("unknown cipher algorithm"), never
+  returning wrong data. There is no setting to keep writing the old one, so any
+  upgraded process that writes counts as a writer: upgrade the read-only ones
+  first, then stop the old writers, `gc::sweep` and other maintenance included,
+  and start the new ones. A bucket created by this version with AES-256-GCM can't
+  be opened at all by older ones, and rolling back leaves them unable to read what
+  was written meanwhile.
+- What AES-256-GCM wrote before stays readable, and nothing has to be encrypted
+  again. It gets the new protection (see Security) when it is next written.
+- The default XChaCha20-Poly1305 and unencrypted buckets keep their formats.
+
+### Security
+
+- AES-256-GCM: every stored byte is now authenticated. 12 of the 24 bytes stored as
+  nonce were neither used nor checked, so whoever controls the storage could change
+  them, in objects and in each chunk of a stream, without an error. The contents
+  couldn't be read or altered that way, but code that compares stored bytes to
+  recognise its own write (the `WriterLease` of an LSM table, withdrawing a
+  `ShardedIndex` claim, transaction rollback) could be misled.
+
+- `backup`: `restore_collection` and `restore_blobs` refuse a destination that
+  already holds entries, before writing anything. They used to write over them. To
+  keep doing that, pass
+  `RestoreOptions::default().on_existing(OnExisting::Overwrite)`. An interrupted
+  restore, one begun by 0.7.x included, is still finished by running it again,
+  whatever the options. `restore_blobs` has no cursor: it goes on if the blobs
+  already there are the same as in the backup, and doesn't write those again.
+  After `abandon_restore`, restoring another backup needs `Overwrite`.
 
 ### Backups
 

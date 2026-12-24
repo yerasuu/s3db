@@ -13,7 +13,7 @@ use std::borrow::Cow;
 /// Bytes reserved for the nonce in both on-disk formats, sized for the
 /// longest nonce any supported algorithm uses. An algorithm with a shorter
 /// nonce (AES-256-GCM's 96 bits) takes the first [`CipherAlgorithm::nonce_len`]
-/// bytes; what happens to the rest is up to the [`Scheme`].
+/// bytes; what happens to the rest is up to the `Scheme`.
 ///
 /// Fixed rather than per-algorithm because the header byte that says *which*
 /// algorithm sealed an object sits immediately after this field: a
@@ -28,7 +28,7 @@ pub(crate) const NONCE_FIELD_LEN: usize = 24;
 /// sealed by different algorithms at once, which is what lets the default be
 /// rotated without re-sealing everything up front.
 ///
-/// What an object records is the [`Scheme`], since one algorithm can have been
+/// What an object records is the `Scheme`, since one algorithm can have been
 /// used in more than one way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
