@@ -142,14 +142,46 @@ Object keys are stored as they are, so listing the bucket shows:
 | `<prefix>/.expiry/<deadline>/<name>.json`, `.expiry-at/` | which entries expire, and when |
 | `<root>/<kind>/<value>.json` | each value in a `SecondaryIndex` or `ShardedIndex` (the latter under a shard directory) |
 | `<root>/<kind>/<value>/<member>.json` | every value of a `MultiIndex` with all its members: who is in which group |
+| `<root>/<kind>/.h1/<hash>.json`, `.h1/<hash>/<member>.json` | with `Segment::Hashed`: how many values an index has, which members share one and how many, but not the values |
 | `<prefix>/.parts/<name>/<time>-<random>/<part>` | when a blob was written and how many parts it has |
 | `<table>/sst/<time>-<random>.sst` | LSM table names and when each SSTable was written |
 | `.conf/backups/<id>/…` | backup ids and, again, the prefixes and names they hold |
 | `.conf/txn-update/.locks/<key>.json` | which keys a transaction holds, including one a crash left locked |
 
-Neither kind of index segment hides the value: `Segment::Raw` is the value itself and `Segment::Base64` is reversible
-encoding, not a hash. So an index on e-mail addresses lists every address. `#[derive(Entity)]` uses `Raw` unless told
-otherwise.
+`Segment::Raw` is the value itself and `Segment::Base64` is reversible encoding, not a hash: neither hides the value,
+so an index on e-mail addresses lists every address. `#[derive(Entity)]` uses `Raw` unless told otherwise.
+
+`Segment::Hashed` names each entry by a keyed hash of its value (HMAC-SHA256, 43 characters whatever the value's
+length) under a secret of the bucket, the `IndexHasher`, kept sealed at `.conf/index-hash.json`:
+
+```rust
+let hasher = IndexHasher::get_or_create(&backend, &cipher).await?; // setting the bucket up
+let hasher = IndexHasher::open(&backend, &cipher).await?;          // every later start: never creates one
+let by_email = SecondaryIndex::new("users.index", "email", Segment::Hashed(hasher.clone()));
+```
+
+With `#[entity(index(segment = "hashed"))]` the generated methods take the hasher after the cipher
+(`user.claim_email(&backend, &cipher, &hasher)`), and `User::email_index(&hasher)` takes the place of `EMAIL_INDEX`.
+What it does not hide:
+
+- that two entries of one index have the same value, how many values there are and how many members each has: enough
+  to recognise the values of a field that has few of them, such as a state or a role;
+- member names and entry names, and when each entry was written, which ties a hash to the entry written with it;
+- the hash of a value to whoever can make the application index one of their choice and watch the bucket;
+- anything to whoever holds the data key, since the secret is sealed under it. After a data key leaked, rotate it and
+  then replace the secret: `IndexHasher::begin_rehash`, make the indexes again with the hasher it returns,
+  `complete_rehash`, `clear_unhashed` (the `index_hash::rehash` module docs have the steps).
+
+A hashed index has no `resolve_range`. A passphrase change doesn't touch the secret, and after a key rotation
+`reencrypt` writes it again under the new key. A backup doesn't include it, as it doesn't include indexes. Deleting it
+loses every hashed index, which then has to be made again with `reindex`: `IndexHasher::open` fails rather than
+create another.
+
+An index that already has entries moves in two steps, with its writers stopped: `copy_to_hashed` (on the hashed
+`SecondaryIndex` or `MultiIndex`, given the segment it had) copies every entry to its hashed name, and once the
+application reads the hashed index, `clear_unhashed` deletes the old ones. Both can be run again after an
+interruption. A `ShardedIndex` is made again with `reindex` instead, then `clear_unhashed`. The old names stay in the
+provider's logs and in the old versions of a versioned bucket.
 
 Sizes are close to exact. Entries, index values and blob parts are not compressed: a sealed object is the length of its
 MessagePack form plus 41 bytes. LSM blocks may be compressed, and an SSTable shows how many blocks it has and how long
@@ -157,7 +189,7 @@ each is; row keys and values are sealed. Each sealed object also says in the cle
 whether it was compressed. `.conf/encryption.json` is not encrypted: salts, wrapped keys and, for a keyring, key ids and
 when each was retired. The provider also sees every request, so it knows which objects are read and written, and when.
 
-Put nothing secret in a name, a prefix, an index value or a member.
+Put nothing secret in a name, a prefix, a member, or an index value that isn't hashed.
 
 ### Passphrases
 

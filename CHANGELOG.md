@@ -33,6 +33,12 @@
   `with_max_total_bytes`, and read them with `prefix()`, `part_bytes()` and
   `max_total_bytes()`.
 
+- `Segment` and `SecondaryIndex` are no longer `Copy`, because the new
+  `Segment::Hashed` holds the bucket's hash secret. Clone them where they were
+  copied (`segment.clone()`, cheap), and add an arm for `Segment::Hashed(_)` to
+  any `match` on a `Segment`. Constants such as
+  `const BY_EMAIL: SecondaryIndex = SecondaryIndex::new(..)` work as before.
+
 - `run_update` names the lock of a key longer than 187 bytes by its SHA-256, so
   that it fits the 255 bytes a path segment may take. Don't run 0.7.x and 0.8.0
   writers over such keys at the same time: neither sees the other's lock. Run
@@ -518,6 +524,31 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - `SecondaryIndex::release_if_held_by`: releases a value only while it points at
   the given holder.
 - `s3db-crypto`: `Cipher::reseal_version` and `Cipher::is_reseal_of_version`.
+
+### Indexes
+
+- `Segment::Hashed(IndexHasher)` names index entries by a keyed hash of their
+  value (HMAC-SHA256), so that a listing of the bucket no longer shows the
+  indexed values or their lengths. It works on `SecondaryIndex`, `MultiIndex`
+  and `ShardedIndex`, whose shards then come from the hash too, and with
+  `#[entity(index(segment = "hashed"))]`, whose methods take the hasher after
+  the cipher. The entries live in `<root>/<kind>/.h1/`. The default stays `Raw`.
+  Still visible: equal values within one index, how many values and members
+  there are, member and entry names. `resolve_range` refuses a hashed index.
+- `IndexHasher::get_or_create` makes the bucket's secret, sealed under the data
+  key at `.conf/index-hash.json` (`INDEX_HASH_KEY`); `IndexHasher::open` reads
+  it and never creates one. An unencrypted bucket can't have one. A passphrase
+  change leaves it alone and `reencrypt` moves it to the new key after a
+  rotation.
+- `SecondaryIndex::copy_to_hashed` and `MultiIndex::copy_to_hashed` copy the
+  entries of an existing index to their hashed names, and `clear_unhashed` (also
+  on `ShardedIndex`) deletes the old layout afterwards. Both are safe to run
+  again after an interruption.
+- `IndexHasher::begin_rehash`, `complete_rehash`, `abandon_rehash` and
+  `rehash_pending` replace the secret, for after a data key leaked: the indexes
+  are made again under the new one in a directory of their own (`.h1-2/`) while
+  the old entries go on answering, and `clear_unhashed` deletes those at the
+  end. `IndexHasher::ensure_current` tells a hasher that was replaced.
 
 ### Encryption
 
