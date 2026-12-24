@@ -304,10 +304,11 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - `migrate_entries`: a `delete` that isn't confirmed, from before the migration or
   during it, is no longer lost when its entry is rewritten: `gc::sweep` recorded it
   as done and the entry stayed. The sweep now finishes it, also if the migration
-  was killed. With encryption off, that last case needs the migration resumed
-  before a sweep runs. Each rewritten entry costs one more read, and its nonce is
-  computed as in `reencrypt`. `Collection::restore` also works on such an entry
-  after the migration was killed.
+  was killed or given up with `abandon_migration`. With encryption off, the sweep
+  finds out from the migration's record, one more read, and also deletes a value
+  equal to the migrated one written before the migration is resumed. Each rewritten
+  entry costs one more read, and its nonce is computed as in `reencrypt`.
+  `Collection::restore` also works on such an entry after the migration was killed.
 
 - `gc::sweep` counts in `GcReport::tombstones_forgotten` only the tombstones it
   removed. It also counted those whose delete was refused, as on a store without

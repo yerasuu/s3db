@@ -62,7 +62,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
 use crate::clock::now_ms;
 use crate::collection::{Collection, PurgeState, Tombstone};
-use crate::payload::{encode, get_json, put_json};
+use crate::payload::{encode, get_json, get_json_uncached, put_json};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -350,10 +350,13 @@ pub async fn baseline(
 /// restoring a backup, say) unless its transform recognises a migrated value and
 /// answers [`Rewrite::Keep`]. A run still active fails at its next save.
 ///
+/// A [`Collection::delete`] still owed for the entry the run stopped at stays
+/// owed, as [`migrate_entries`] describes.
+///
 /// # Errors
 ///
-/// No migration for `version` is unfinished, or the bookkeeping changed while
-/// this ran; nothing was changed either way.
+/// No migration for `version` is unfinished, that entry or its delete can't be
+/// read, or the bookkeeping changed while this ran; nothing was abandoned then.
 pub async fn abandon_migration(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -365,6 +368,11 @@ pub async fn abandon_migration(
     let Some(abandoned) = state.in_progress.take_if(|progress| progress.version == version) else {
         bail!("abandon_migration: {key} has no unfinished migration for version {version}");
     };
+    // Before the cursor goes: with encryption off, nothing else tells what the
+    // entry was rewritten from.
+    if let Some(pending) = &abandoned.pending {
+        keep_delete_owed(backend, cipher, collection, &pending.name, pending, None).await?;
+    }
     if put_json(backend, &key, &state, etag.as_deref(), cipher).await? == Cas::Conflict {
         bail!("abandon_migration: {key} changed underneath this call, nothing was abandoned");
     }
@@ -401,10 +409,11 @@ pub async fn abandon_migration(
 /// from before the migration or during it, is still owed afterwards: the next
 /// [`crate::gc::sweep`] finishes it, and [`Collection::restore`] brings back the
 /// value as it was before the migration, like any other archive. That holds too
-/// if this is killed, except with encryption off: there, a sweep that runs before
-/// the migration is resumed takes the delete for done and the entry stays, to be
-/// deleted again. With encryption on it recognises the entry by its nonce, as
-/// [`crate::key_rotation::reencrypt`] describes.
+/// if this is killed. With encryption on, the sweep recognises the entry by its
+/// nonce, as [`crate::key_rotation::reencrypt`] describes. With encryption off it
+/// goes by [`InProgress::pending`], which only tells the contents: a value equal
+/// to the migrated one, written by somebody else before the migration is resumed,
+/// is deleted too.
 ///
 /// # Errors
 ///
@@ -870,7 +879,9 @@ where
         // what it stored, and the layer that retried may not manage to tell.
         // Unrecognized, that `New` would go through `transform` as an `Old`.
         if pending.new_digests.contains(&digest(&stored)) {
-            keep_delete_owed(record, collection, name, &pending, None).await?;
+            if matches!(record.target, Target::Entries) {
+                keep_delete_owed(backend, cipher, collection, name, &pending, None).await?;
+            }
             return Ok(if attempts == 0 {
                 EntryOutcome::RewrittenBefore
             } else {
@@ -902,11 +913,36 @@ where
         let resealed = cipher.seal(&entry_key, &new, CompressionStrategy::None)?;
         let resealed = cipher.reseal_version(&entry_key, &resealed, &etag)?;
         if backend.put_cas(&entry_key, resealed, Some(&etag)).await? == Cas::Ok {
-            keep_delete_owed(record, collection, name, &pending, Some(&sealed)).await?;
+            if matches!(record.target, Target::Entries) {
+                keep_delete_owed(backend, cipher, collection, name, &pending, Some(&sealed)).await?;
+            }
             return Ok(EntryOutcome::Rewritten);
         }
         attempts += 1;
     }
+}
+
+/// Whether `sealed`, stored at `name`, is what an unfinished migration made of
+/// the version `replaced`. Only asked with encryption off: otherwise the nonce
+/// tells, and tells it from an equal value that somebody else wrote.
+pub(crate) async fn is_unfinished_rewrite(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    name: &str,
+    sealed: &[u8],
+    replaced: &str,
+) -> Result<bool> {
+    if !matches!(cipher.mode(), EncryptionMode::Disabled) {
+        return Ok(false);
+    }
+    let (state, _) = get_json_uncached::<SchemaState>(backend, &state_key(collection), cipher).await?;
+    let pending = state.in_progress.and_then(|progress| progress.pending);
+    let Some(pending) = pending.filter(|pending| pending.name == name && pending.old_etag == replaced) else {
+        return Ok(false);
+    };
+    let plain = cipher.open(&collection.key(name)?, sealed)?;
+    Ok(pending.new_digests.contains(&digest(&plain)))
 }
 
 /// Makes a delete of `name` that wasn't confirmed be for what the entry has just
@@ -918,16 +954,13 @@ where
 ///
 /// `replaced` is the object that was rewritten, if this run did it.
 async fn keep_delete_owed(
-    record: &Record<'_>,
+    backend: &dyn Backend,
+    cipher: &Cipher,
     collection: &Collection,
     name: &str,
     rewrite: &PendingRewrite,
     replaced: Option<&[u8]>,
 ) -> Result<()> {
-    if matches!(record.target, Target::History) {
-        return Ok(());
-    }
-    let (backend, cipher) = (record.backend, record.cipher);
     let tombstone_key = collection.tombstone_key(name)?;
     let (sealed, tombstone_etag) = match backend.get_uncached(&tombstone_key).await {
         Ok(found) => found,

@@ -5,7 +5,7 @@ use crate::faulty::{Fault, Faulty, Op};
 use anyhow::Result;
 use s3db::gc::sweep;
 use s3db::key_rotation::{get_or_create_keyring, reencrypt, rotate};
-use s3db::migrate::{migrate_entries, migrate_history};
+use s3db::migrate::{abandon_migration, migrate_entries, migrate_history};
 use s3db::{Backend, Cas, Cipher, CipherAlgorithm, Collection, GcConfig, MigrationReport, PurgeState, Rewrite};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -233,7 +233,7 @@ async fn killed_with_a_delete_owed(dir: &Path, cipher: Option<Cipher>) -> Bucket
 
 #[tokio::test]
 async fn a_sweep_after_the_migration_was_killed_finishes_the_delete() {
-    for cipher in [None, aes()] {
+    for cipher in ciphers() {
         let dir = tempfile::tempdir().unwrap();
         let bucket = Bucket::new(dir.path(), cipher.clone(), &PLAIN).await;
         bucket.delete_before_rewriting("a");
@@ -300,12 +300,70 @@ async fn a_value_written_after_the_migrated_one_stays() {
 
 #[tokio::test]
 async fn an_entry_restored_after_the_migration_was_killed_stays() {
+    for cipher in ciphers() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = killed_with_a_delete_owed(dir.path(), cipher).await;
+        PLAIN.restore::<Old>(bucket.b(), &bucket.cipher, "a").await.unwrap();
+        assert!(bucket.migrate().await.unwrap().is_clean());
+        bucket.sweep().await;
+        assert_eq!(bucket.display("a").await.as_deref(), Some("A"));
+    }
+}
+
+#[tokio::test]
+async fn a_sweep_right_after_the_rewrite_finishes_the_delete() {
+    for cipher in ciphers() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = Bucket::new(dir.path(), cipher, &PLAIN).await;
+        bucket.delete_before_rewriting("a");
+        let other = bucket.other_process();
+        let sweep = async move { other.sweep().await };
+        bucket
+            .backend
+            .next(Op::Get, "people/.deleted/a.json", Fault::After(Box::pin(sweep)));
+        assert!(bucket.migrate().await.unwrap().is_clean());
+        assert!(!bucket.backend.has_faults());
+        assert_eq!(bucket.display("a").await, None);
+        assert_eq!(bucket.display("b").await.as_deref(), Some("B"));
+    }
+}
+
+#[tokio::test]
+async fn a_sweep_keeps_a_value_written_after_the_migration_was_killed() {
+    for cipher in ciphers() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = killed_with_a_delete_owed(dir.path(), cipher).await;
+        let full_name = "Another".to_string();
+        bucket.write("a", &Old { full_name }).await;
+        bucket.sweep().await;
+        assert!(bucket.migrate().await.unwrap().is_clean());
+        assert_eq!(bucket.display("a").await.as_deref(), Some("Another"));
+    }
+}
+
+/// Without the record nothing tells whether the delete is done.
+#[tokio::test]
+async fn a_sweep_that_cannot_read_the_migration_record_leaves_the_delete_owed() {
     let dir = tempfile::tempdir().unwrap();
-    let bucket = killed_with_a_delete_owed(dir.path(), None).await;
-    PLAIN.restore::<Old>(bucket.b(), &bucket.cipher, "a").await.unwrap();
-    assert!(bucket.migrate().await.unwrap().is_clean());
+    let bucket = killed_with_a_delete_owed(dir.path(), Some(Cipher::disabled())).await;
+    bucket.backend.next(Op::Get, "people/.schema.json", Fault::Fail);
     bucket.sweep().await;
+    assert!(!bucket.backend.has_faults());
     assert_eq!(bucket.display("a").await.as_deref(), Some("A"));
+    bucket.sweep().await;
+    assert_eq!(bucket.display("a").await, None);
+}
+
+/// Abandoning drops the only record of what the entry was rewritten from.
+#[tokio::test]
+async fn abandoning_a_killed_migration_keeps_the_delete_owed() {
+    for cipher in ciphers() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = killed_with_a_delete_owed(dir.path(), cipher).await;
+        abandon_migration(bucket.b(), &bucket.cipher, &PLAIN, 1).await.unwrap();
+        bucket.sweep().await;
+        assert_eq!(bucket.display("a").await, None);
+    }
 }
 
 /// The migration rewrites what a killed `reencrypt` had already rewritten.
