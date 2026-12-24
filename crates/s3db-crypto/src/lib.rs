@@ -30,9 +30,11 @@ mod cipher;
 mod compression;
 mod kdf;
 mod reseal_nonce;
+mod sealed_format;
 mod stream;
 
 pub use algorithm::{CipherAlgorithm, EncryptionMode};
 pub use cipher::Cipher;
 pub use compression::CompressionStrategy;
 pub use kdf::{KDF_VERSION, KEY_LEN, SALT_LEN};
+pub use sealed_format::{SealedFormat, SealedLayout, SealedWith};

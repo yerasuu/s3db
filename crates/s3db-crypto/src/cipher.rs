@@ -9,6 +9,7 @@ use crate::algorithm::{self, CipherAlgorithm, EncryptionMode, Keyed, NONCE_FIELD
 use crate::compression::{self, CompressionStrategy};
 use crate::kdf;
 use crate::reseal_nonce::ResealNonceKey;
+use crate::sealed_format::SealedFormat;
 use crate::stream;
 use anyhow::{Context, Result, bail};
 use std::path::Path;
@@ -670,6 +671,18 @@ impl Cipher {
     /// format a given key used. See `stream::is_stream_sealed`.
     pub fn is_stream_sealed(prefix: &[u8]) -> bool {
         stream::is_stream_sealed(prefix)
+    }
+
+    /// Which format `sealed` is in, by the bytes that name it: its first 25 are
+    /// enough. Takes no key and proves nothing: anyone who can write to the
+    /// storage can change those bytes, after which the object no longer opens.
+    /// For finding what older releases left in a bucket, see
+    /// [`SealedFormat::is_current`].
+    ///
+    /// `None` if no release wrote such an object. The parts of an LSM SSTable
+    /// are sealed one by one, so the file as a whole is in none.
+    pub fn sealed_format(sealed: &[u8]) -> Option<SealedFormat> {
+        SealedFormat::of(sealed)
     }
 }
 

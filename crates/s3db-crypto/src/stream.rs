@@ -132,6 +132,18 @@ pub(crate) fn is_stream_sealed(prefix: &[u8]) -> bool {
     prefix.starts_with(STREAM_MAGIC_PREFIX.as_slice())
 }
 
+/// The format a stream's magic names, for [`crate::Cipher::sealed_format`].
+/// `None` if `prefix` is shorter than the magic or names none.
+pub(crate) fn format_of(prefix: &[u8]) -> Option<crate::SealedFormat> {
+    let magic = prefix.get(..STREAM_MAGIC_LEN)?.try_into().ok()?;
+    let (format, sealer) = kind_from_magic(magic).ok()?;
+    let layout = match format {
+        Format::Unbound => crate::SealedLayout::UnboundStream,
+        Format::Bound => crate::SealedLayout::BoundStream,
+    };
+    Some(crate::SealedFormat::new(sealer, layout))
+}
+
 /// Streaming counterpart of [`crate::Cipher::seal`], for objects too big to
 /// want fully buffered (pack files) — bounds peak memory to roughly one
 /// chunk (see [`STREAM_CHUNK_LEN`]) regardless of `plaintext_path`'s size.

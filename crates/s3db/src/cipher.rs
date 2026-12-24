@@ -6,4 +6,7 @@
 //! dependency (`aws-sdk-s3`, ...) just to get it. Every internal `crate::cipher::...` path in this crate
 //! stays exactly as it was — only this one module changed, not its callers.
 
-pub use s3db_crypto::{Cipher, CipherAlgorithm, CompressionStrategy, EncryptionMode, KDF_VERSION, KEY_LEN, SALT_LEN};
+pub use s3db_crypto::{
+    Cipher, CipherAlgorithm, CompressionStrategy, EncryptionMode, KDF_VERSION, KEY_LEN, SALT_LEN, SealedFormat,
+    SealedLayout, SealedWith,
+};
