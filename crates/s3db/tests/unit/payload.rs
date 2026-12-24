@@ -10,7 +10,7 @@ struct Widget {
 async fn get_json_plain_stays_readable_as_plain_json() {
     let dir = tempfile::tempdir().unwrap();
     let backend = crate::local::test_support::files_backend(dir.path());
-    put_json_plain(
+    let _ = put_json_plain(
         &backend,
         "k",
         &Widget {

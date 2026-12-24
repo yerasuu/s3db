@@ -87,7 +87,7 @@ async fn indexed_field_claims_and_resolves_back_to_the_owning_entity() {
         fingerprint: None,
         is_admin: false,
     };
-    account.put(&backend, &cipher, None).await.unwrap();
+    let _ = account.put(&backend, &cipher, None).await.unwrap();
 
     assert!(account.claim_email(&backend, &cipher).await.unwrap());
     let found = Account::find_by_email(&backend, &cipher, "alice@example.com")
@@ -112,8 +112,8 @@ async fn claiming_an_already_taken_index_value_is_refused() {
         fingerprint: None,
         is_admin: false,
     };
-    alice.put(&backend, &cipher, None).await.unwrap();
-    bob.put(&backend, &cipher, None).await.unwrap();
+    let _ = alice.put(&backend, &cipher, None).await.unwrap();
+    let _ = bob.put(&backend, &cipher, None).await.unwrap();
 
     assert!(alice.claim_email(&backend, &cipher).await.unwrap());
     assert!(!bob.claim_email(&backend, &cipher).await.unwrap());
@@ -152,7 +152,7 @@ async fn base64_segment_index_round_trips_a_slash_containing_value() {
         fingerprint: Some("SHA256:abc/def+ghi".into()),
         is_admin: false,
     };
-    account.put(&backend, &cipher, None).await.unwrap();
+    let _ = account.put(&backend, &cipher, None).await.unwrap();
     assert!(account.claim_fingerprint(&backend, &cipher).await.unwrap());
     let found = Account::find_by_fingerprint(&backend, &cipher, "SHA256:abc/def+ghi")
         .await
@@ -170,7 +170,7 @@ async fn release_then_find_by_reports_missing() {
         fingerprint: None,
         is_admin: false,
     };
-    account.put(&backend, &cipher, None).await.unwrap();
+    let _ = account.put(&backend, &cipher, None).await.unwrap();
     account.claim_email(&backend, &cipher).await.unwrap();
     assert!(account.release_email(&backend, &cipher).await.unwrap());
     assert_eq!(
@@ -185,7 +185,7 @@ async fn release_then_find_by_reports_missing() {
 async fn list_keys_returns_every_stored_username_sorted() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
-    Account {
+    let _ = Account {
         username: "bob".into(),
         email: None,
         fingerprint: None,
@@ -194,7 +194,7 @@ async fn list_keys_returns_every_stored_username_sorted() {
     .put(&backend, &cipher, None)
     .await
     .unwrap();
-    Account {
+    let _ = Account {
         username: "alice".into(),
         email: None,
         fingerprint: None,
@@ -223,7 +223,7 @@ async fn default_index_root_never_leaks_into_list_keys_or_list_all() {
         fingerprint: None,
         is_admin: false,
     };
-    account.put(&backend, &cipher, None).await.unwrap();
+    let _ = account.put(&backend, &cipher, None).await.unwrap();
     account.claim_email(&backend, &cipher).await.unwrap();
 
     assert_eq!(Account::list_keys(&backend).await.unwrap(), vec!["alice".to_string()]);
@@ -271,7 +271,7 @@ async fn claim_op_is_none_for_an_unset_optional_index() {
         owner: None,
     };
     assert!(widget.owner_claim_op().unwrap().is_none());
-    widget.put(&backend, &cipher, None).await.unwrap();
+    let _ = widget.put(&backend, &cipher, None).await.unwrap();
     assert_eq!(Widget::find_by_owner(&backend, &cipher, "nobody").await.unwrap(), None);
 }
 
@@ -321,13 +321,13 @@ async fn find_by_ignores_a_claim_the_entity_has_since_moved_away_from() {
         fingerprint: None,
         is_admin: false,
     };
-    account.put(&backend, &cipher, None).await.unwrap();
+    let _ = account.put(&backend, &cipher, None).await.unwrap();
     account.claim_email(&backend, &cipher).await.unwrap();
 
     // Changed without releasing the claim, as after a failed release.
     account.email = Some("new@example.com".into());
     let (_, etag) = Account::get(&backend, &cipher, "alice").await.unwrap();
-    account.put(&backend, &cipher, etag.as_deref()).await.unwrap();
+    let _ = account.put(&backend, &cipher, etag.as_deref()).await.unwrap();
 
     assert_eq!(
         Account::find_by_email(&backend, &cipher, "old@example.com")
@@ -354,7 +354,7 @@ async fn raw_identifier_fields_derive_under_their_plain_names() {
         r#mod: "g1".into(),
         r#type: "lamp".into(),
     };
-    gadget.put(&backend, &cipher, None).await.unwrap();
+    let _ = gadget.put(&backend, &cipher, None).await.unwrap();
     assert!(gadget.claim_type(&backend, &cipher).await.unwrap());
 
     assert_eq!(
@@ -382,8 +382,8 @@ async fn releasing_a_claim_another_entity_holds_leaves_it_alone() {
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let alice = account("alice", Some("shared@example.com"));
     let bob = account("bob", Some("shared@example.com"));
-    alice.put(&backend, &cipher, None).await.unwrap();
-    bob.put(&backend, &cipher, None).await.unwrap();
+    let _ = alice.put(&backend, &cipher, None).await.unwrap();
+    let _ = bob.put(&backend, &cipher, None).await.unwrap();
     assert!(alice.claim_email(&backend, &cipher).await.unwrap());
     assert!(!bob.claim_email(&backend, &cipher).await.unwrap());
 
@@ -465,7 +465,7 @@ async fn a_struct_keeps_its_own_methods_of_the_same_name() {
     );
     assert_eq!(User::COLLECTION, "own");
 
-    Entity::put(&user, &backend, &cipher, None).await.unwrap();
+    let _ = Entity::put(&user, &backend, &cipher, None).await.unwrap();
     assert!(UserIndexes::claim_email(&user, &backend, &cipher).await.unwrap());
     assert!(user.claim_nick(&backend, &cipher).await.unwrap());
     let (stored, _) = <User as Entity>::get(&backend, &cipher, "u1").await.unwrap();
@@ -484,7 +484,7 @@ async fn generic_code_can_spawn_the_operations_of_any_entity() {
             for key in &keys {
                 let entity = T::get(from.as_ref(), &cipher, key).await.unwrap().0.unwrap();
                 assert_eq!(entity.entity_key(), key);
-                entity.put(to.as_ref(), &cipher, None).await.unwrap();
+                let _ = entity.put(to.as_ref(), &cipher, None).await.unwrap();
                 T::delete(from.as_ref(), &cipher, key).await.unwrap();
             }
             keys.len()
@@ -497,7 +497,7 @@ async fn generic_code_can_spawn_the_operations_of_any_entity() {
     let (to, _) = test_backend_and_cipher(destination.path());
     let (from, to, cipher): (Arc<dyn Backend>, Arc<dyn Backend>, _) = (Arc::new(from), Arc::new(to), Arc::new(cipher));
     let alice = account("alice", Some("alice@example.com"));
-    alice.put(from.as_ref(), &cipher, None).await.unwrap();
+    let _ = alice.put(from.as_ref(), &cipher, None).await.unwrap();
 
     assert_eq!(copy::<Account>(from.clone(), to.clone(), cipher.clone()).await, 1);
     assert!(Account::list_keys(from.as_ref()).await.unwrap().is_empty());
@@ -532,14 +532,14 @@ async fn an_entity_keeps_history_unless_it_says_otherwise() {
         page: "home".into(),
         count: 1,
     };
-    widget.put(&backend, &cipher, None).await.unwrap();
-    visits.put(&backend, &cipher, None).await.unwrap();
+    let _ = widget.put(&backend, &cipher, None).await.unwrap();
+    let _ = visits.put(&backend, &cipher, None).await.unwrap();
     widget.owner = Some("ana".into());
     visits.count = 2;
     let (_, etag) = Widget::get(&backend, &cipher, "home").await.unwrap();
-    widget.put(&backend, &cipher, etag.as_deref()).await.unwrap();
+    let _ = widget.put(&backend, &cipher, etag.as_deref()).await.unwrap();
     let (_, etag) = Visits::get(&backend, &cipher, "home").await.unwrap();
-    visits.put(&backend, &cipher, etag.as_deref()).await.unwrap();
+    let _ = visits.put(&backend, &cipher, etag.as_deref()).await.unwrap();
 
     let versions = Widget::COLLECTION.list_versions(&backend, "home").await.unwrap();
     assert_eq!(versions.len(), 1);

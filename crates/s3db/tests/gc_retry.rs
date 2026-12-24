@@ -55,7 +55,7 @@ impl Backend for Flaky {
         match fault {
             None => return self.inner.delete_cas(key, expected_etag).await,
             Some(Fault::LandsUnconfirmed) => {
-                self.inner.delete_cas(key, expected_etag).await?;
+                let _ = self.inner.delete_cas(key, expected_etag).await?;
             }
             Some(Fault::DoesNotLand) => {}
         }
@@ -174,7 +174,7 @@ async fn an_unreadable_tombstone_does_not_keep_the_others_from_being_retried() {
         let dir = tempfile::tempdir().unwrap();
         let (backend, cipher) = setup(dir.path(), engine);
         // Listed before the tombstone of "a".
-        backend
+        let _ = backend
             .put_cas("users/.deleted/0.json", b"damaged".to_vec(), None)
             .await
             .unwrap();
@@ -206,7 +206,7 @@ async fn a_tombstone_without_an_etag_deletes_nothing() {
             built.purge_state = PurgeState::Pending;
             built
         };
-        put_json(&backend, "users/.deleted/a.json", &pending, None, &cipher)
+        let _ = put_json(&backend, "users/.deleted/a.json", &pending, None, &cipher)
             .await
             .unwrap();
         create(&backend, &cipher, 2).await;
@@ -217,7 +217,7 @@ async fn a_tombstone_without_an_etag_deletes_nothing() {
 
         // Once the name is free again there is nothing left to owe.
         let (_, etag) = USERS.get::<u32>(&backend, &cipher, "a").await.unwrap();
-        backend.delete_cas("users/a.json", &etag.unwrap()).await.unwrap();
+        let _ = backend.delete_cas("users/a.json", &etag.unwrap()).await.unwrap();
         assert_eq!(sweep_now(&backend, &cipher).await, 1, "{engine:?}");
         assert_eq!(purge_state(&backend, &cipher).await, PurgeState::Purged, "{engine:?}");
     }

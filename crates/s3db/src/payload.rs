@@ -228,6 +228,7 @@ pub async fn list_all_keys(backend: &dyn Backend, prefix: &str) -> Result<Vec<St
 /// What one [`delete_prefix`] sweep did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
+#[must_use = "deletes that weren't confirmed are only reported here"]
 pub struct SweepReport {
     /// Keys handed to [`Backend::delete_many`] across every pass. A key
     /// that needed two passes is counted twice — this measures work done,

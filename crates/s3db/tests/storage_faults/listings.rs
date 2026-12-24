@@ -29,7 +29,7 @@ async fn listed(backend: &Arc<dyn Backend>, cipher: &Arc<Cipher>) -> [anyhow::Re
 async fn seeded(root: &std::path::Path) -> (Arc<Faulty>, Arc<Cipher>, [String; 2]) {
     let (backend, cipher) = Faulty::new(root);
     for (name, value) in [("ana", 1u32), ("bob", 2)] {
-        USERS.put(backend.as_ref(), &cipher, name, &value, None).await.unwrap();
+        let _ = USERS.put(backend.as_ref(), &cipher, name, &value, None).await.unwrap();
         BY_ROLE
             .add(backend.as_ref(), &cipher, "admin", name, &value)
             .await
@@ -77,7 +77,7 @@ async fn an_entry_deleted_while_listing_is_left_out() {
         let other = faulty.sibling();
         let gone = key.clone();
         let delete = Box::pin(async move {
-            other.delete(&gone).await.unwrap();
+            let _ = other.delete(&gone).await.unwrap();
         });
         faulty.next(Op::Get, &key, Fault::After(delete));
     }
@@ -103,7 +103,7 @@ async fn an_entry_a_cache_remembers_as_absent_is_not_left_out() {
         }
     }
     // Written by another process, which the caches can't know about.
-    USERS.put(store.as_ref(), &cipher, "cid", &3u32, None).await.unwrap();
+    let _ = USERS.put(store.as_ref(), &cipher, "cid", &3u32, None).await.unwrap();
     BY_ROLE
         .add(store.as_ref(), &cipher, "admin", "cid", &3u32)
         .await

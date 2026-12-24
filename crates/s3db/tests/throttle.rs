@@ -152,7 +152,7 @@ async fn out_of_range_concurrency_limits_still_let_calls_through() {
         let throttled = ThrottledBackend::new(Arc::new(Moody::default()), &config);
         tokio::time::timeout(Duration::from_secs(5), async {
             throttled.get("k").await.unwrap();
-            throttled.put_cas("k", Vec::new(), None).await.unwrap();
+            let _ = throttled.put_cas("k", Vec::new(), None).await.unwrap();
             throttled.list_prefix("").await.unwrap();
         })
         .await

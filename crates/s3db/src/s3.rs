@@ -352,7 +352,7 @@ impl S3Backend {
             }
         };
         // Best-effort, and logged by `delete` itself if it fails.
-        self.delete(key).await?;
+        let _ = self.delete(key).await?;
         supported
     }
 

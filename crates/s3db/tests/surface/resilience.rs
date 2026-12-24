@@ -67,7 +67,7 @@ impl Backend for FlakyBackend {
 async fn retry_backend_succeeds_after_transient_failures() {
     let dir = tempfile::tempdir().unwrap();
     let inner = local(dir.path());
-    inner.put_cas("k", b"v".to_vec(), None).await.unwrap();
+    let _ = inner.put_cas("k", b"v".to_vec(), None).await.unwrap();
     let flaky: Arc<dyn Backend> = Arc::new(FlakyBackend {
         inner,
         fail_next: AtomicUsize::new(2),
@@ -120,7 +120,7 @@ impl Backend for FirstWriteLandsButReportsFailure {
     }
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         if self.put_cas_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            self.inner.put_cas(key, body, expected_etag).await.unwrap();
+            let _ = self.inner.put_cas(key, body, expected_etag).await.unwrap();
             anyhow::bail!("simulated dropped connection after the write actually committed");
         }
         self.inner.put_cas(key, body, expected_etag).await
@@ -220,7 +220,7 @@ impl Backend for DeleteLandsUnconfirmable {
     }
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         if self.delete_cas_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            self.inner.delete_cas(key, expected_etag).await.unwrap();
+            let _ = self.inner.delete_cas(key, expected_etag).await.unwrap();
             anyhow::bail!("simulated dropped connection after the delete actually landed");
         }
         self.inner.delete_cas(key, expected_etag).await
@@ -252,7 +252,7 @@ impl Backend for DeleteLandsUnconfirmable {
 async fn a_delete_that_cannot_be_confirmed_is_an_error_not_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let inner = local(dir.path());
-    inner.put_cas("k", b"v".to_vec(), None).await.unwrap();
+    let _ = inner.put_cas("k", b"v".to_vec(), None).await.unwrap();
     let (_, etag) = inner.get("k").await.unwrap();
     let flaky: Arc<dyn Backend> = Arc::new(DeleteLandsUnconfirmable {
         inner,
@@ -344,7 +344,7 @@ impl Backend for WriteFailingBackend {
 async fn a_failing_write_lane_does_not_trip_the_read_lane() {
     let dir = tempfile::tempdir().unwrap();
     let inner = local(dir.path());
-    inner.put_cas("k", b"v".to_vec(), None).await.unwrap();
+    let _ = inner.put_cas("k", b"v".to_vec(), None).await.unwrap();
     let backend: Arc<dyn Backend> = Arc::new(WriteFailingBackend { inner });
     let config = {
         let mut outer = ResilienceConfig::default();
@@ -414,7 +414,7 @@ async fn a_cached_read_is_served_while_the_circuit_breaker_is_open() {
     let stack = build_resilient_backend(flaky.clone(), config, Arc::new(RecordingMetrics::default())).backend;
 
     // Write-through populates the cache with the confirmed bytes.
-    stack.put_cas("cached", b"v1".to_vec(), None).await.unwrap();
+    let _ = stack.put_cas("cached", b"v1".to_vec(), None).await.unwrap();
 
     // From here the driver fails every read.
     flaky.fail_next.store(usize::MAX, Ordering::SeqCst);
@@ -504,7 +504,7 @@ async fn a_local_inner_never_gets_spooled() {
     assert!(built.spool.is_none());
     let stack = built.backend;
 
-    stack.put_cas("k", b"v".to_vec(), None).await.unwrap();
+    let _ = stack.put_cas("k", b"v".to_vec(), None).await.unwrap();
 
     assert!(
         !local_dir.join("spool").exists(),
@@ -528,7 +528,7 @@ async fn a_non_local_inner_is_always_spooled() {
     let spool = built.spool.clone().expect("a non-local inner must always be spooled");
     let stack = built.backend;
 
-    stack.put_cas("k", b"v".to_vec(), None).await.unwrap();
+    let _ = stack.put_cas("k", b"v".to_vec(), None).await.unwrap();
 
     assert!(
         std::fs::read_dir(local_dir.join("spool")).unwrap().count() == 1,

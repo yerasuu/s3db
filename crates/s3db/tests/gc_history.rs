@@ -16,9 +16,9 @@ async fn sweep_prunes_a_deleted_entrys_history_but_keeps_it_restorable() {
     ));
     let cipher = Cipher::derive("test passphrase", &[9u8; SALT_LEN]).unwrap();
     let coll = Collection::new("widgets");
-    coll.put(&backend, &cipher, "a", &1u32, None).await.unwrap();
+    let _ = coll.put(&backend, &cipher, "a", &1u32, None).await.unwrap();
     let (_, etag) = coll.get::<u32>(&backend, &cipher, "a").await.unwrap();
-    coll.put(&backend, &cipher, "a", &2u32, etag.as_deref()).await.unwrap();
+    let _ = coll.put(&backend, &cipher, "a", &2u32, etag.as_deref()).await.unwrap();
     coll.delete(&backend, &cipher, "a").await.unwrap();
     assert_eq!(coll.list_versions(&backend, "a").await.unwrap().len(), 2);
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -60,13 +60,13 @@ async fn an_unreadable_tombstone_does_not_stop_history_pruning() {
     let coll = Collection::new("widgets");
     // "0" is listed, and so swept, before "a".
     for name in ["0", "a"] {
-        coll.put(&backend, &cipher, name, &1u32, None).await.unwrap();
+        let _ = coll.put(&backend, &cipher, name, &1u32, None).await.unwrap();
         let (_, etag) = coll.get::<u32>(&backend, &cipher, name).await.unwrap();
-        coll.put(&backend, &cipher, name, &2u32, etag.as_deref()).await.unwrap();
+        let _ = coll.put(&backend, &cipher, name, &2u32, etag.as_deref()).await.unwrap();
     }
     coll.delete(&backend, &cipher, "0").await.unwrap();
     let (_, etag) = backend.get("widgets/.deleted/0.json").await.unwrap();
-    backend
+    let _ = backend
         .put_cas("widgets/.deleted/0.json", b"damaged".to_vec(), etag.as_deref())
         .await
         .unwrap();

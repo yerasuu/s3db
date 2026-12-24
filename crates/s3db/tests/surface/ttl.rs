@@ -32,7 +32,7 @@ struct Session {
 }
 
 async fn put(backend: &LocalBackend, cipher: &Cipher, name: &str) {
-    SESSIONS
+    let _ = SESSIONS
         .put(
             backend,
             cipher,
@@ -143,7 +143,7 @@ async fn a_stale_marker_is_dropped_without_touching_the_entry() {
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     put(&backend, &cipher, "a").await;
     // A due marker with no reverse marker at all: the crash case.
-    s3db::payload::put_json(
+    let _ = s3db::payload::put_json(
         &backend,
         &format!("sessions/.expiry/{}/a.json", s3db::ordinal::encode_u64(1_000)),
         &(),
@@ -598,7 +598,7 @@ async fn a_foreign_key_under_the_expiry_namespace_is_left_alone() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     put(&backend, &cipher, "a").await;
-    backend
+    let _ = backend
         .put_cas("sessions/.expiry/not-an-ordinal/a.json", b"?".to_vec(), None)
         .await
         .unwrap();

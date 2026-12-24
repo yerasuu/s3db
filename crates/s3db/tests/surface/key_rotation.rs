@@ -154,7 +154,7 @@ async fn scan_key_usage_counts_down_as_objects_get_re_encrypted() {
 
     for name in ["widgets/a.json", "widgets/b.json"] {
         let sealed = ring.active_only().seal(name, b"v", CompressionStrategy::None).unwrap();
-        b.put_cas(name, sealed, None).await.unwrap();
+        let _ = b.put_cas(name, sealed, None).await.unwrap();
     }
     rotate(&b, &mut ring, "second").await.unwrap();
 
@@ -177,7 +177,7 @@ async fn scan_key_usage_counts_down_as_objects_get_re_encrypted() {
         .active_only()
         .seal("widgets/a.json", &plain, CompressionStrategy::None)
         .unwrap();
-    b.put_cas("widgets/a.json", resealed, etag.as_deref()).await.unwrap();
+    let _ = b.put_cas("widgets/a.json", resealed, etag.as_deref()).await.unwrap();
 
     let report = scan_key_usage(&b, &ring, &old_key_id, "widgets/").await.unwrap();
     assert_eq!(
@@ -277,8 +277,8 @@ async fn deleting_the_config_of_a_populated_bucket_refuses_to_re_key() {
         .active_only()
         .seal("users/alice.json", b"secret", CompressionStrategy::None)
         .unwrap();
-    b.put_cas("users/alice.json", sealed, None).await.unwrap();
-    b.delete(CONFIG_KEY).await.unwrap();
+    let _ = b.put_cas("users/alice.json", sealed, None).await.unwrap();
+    let _ = b.delete(CONFIG_KEY).await.unwrap();
 
     let err = get_or_create_keyring(&b, "first", &HashMap::new()).await.unwrap_err();
     assert!(format!("{err:#}").contains("refusing to initialize"), "{err:#}");

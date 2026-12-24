@@ -32,7 +32,7 @@ async fn seeded(root: &std::path::Path) {
         .await
         .unwrap();
     for n in 0..3u32 {
-        WIDGETS
+        let _ = WIDGETS
             .put(&backend, &cipher, &format!("w{n}"), &Widget { count: n }, None)
             .await
             .unwrap();
@@ -100,7 +100,7 @@ async fn local_reads_a_redb_directory() {
         LocalEngine::Redb,
     ));
     let cipher = s3db::bootstrap::get_or_create_cipher(&redb, PASSPHRASE).await.unwrap();
-    WIDGETS
+    let _ = WIDGETS
         .put(&redb, &cipher, "w1", &Widget { count: 1 }, None)
         .await
         .unwrap();
@@ -230,7 +230,7 @@ async fn verify_passes_a_bucket_with_tables_large_objects_and_leftovers() {
     let sealed = dir.path().join("sealed");
     std::fs::write(&plain, vec![7u8; 4096]).unwrap();
     cipher.seal_stream("packs/one", &plain, &sealed).await.unwrap();
-    files
+    let _ = files
         .put_cas("packs/one", std::fs::read(&sealed).unwrap(), None)
         .await
         .unwrap();
@@ -279,7 +279,7 @@ async fn an_entry_named_like_the_config_is_decrypted_and_verified() {
     seeded(dir.path()).await;
     let files = backend(dir.path());
     let cipher = s3db::bootstrap::open_cipher(&files, PASSPHRASE).await.unwrap();
-    WIDGETS
+    let _ = WIDGETS
         .put(&files, &cipher, "my-encryption", &Widget { count: 9 }, None)
         .await
         .unwrap();
@@ -311,10 +311,10 @@ async fn stored_text_reaches_the_terminal_escaped() {
         format!("widgets/line\nINJECTED{hostile}.json"),
     ];
     for key in &garbage {
-        files.put_cas(key, b"garbage".to_vec(), None).await.unwrap();
+        let _ = files.put_cas(key, b"garbage".to_vec(), None).await.unwrap();
     }
     std::fs::write(dir.path().join(format!("widgets/.s3db-tmp-{hostile}")), b"half").unwrap();
-    WIDGETS
+    let _ = WIDGETS
         .put(&files, &cipher, "text", &hostile.to_string(), None)
         .await
         .unwrap();
@@ -337,7 +337,7 @@ async fn stored_text_reaches_the_terminal_escaped() {
         outputs.push(("get garbage", out));
     }
     let forged = [&config[..], hostile.as_bytes()].concat();
-    files.put_cas(meta, forged, etag.as_deref()).await.unwrap();
+    let _ = files.put_cas(meta, forged, etag.as_deref()).await.unwrap();
     outputs.push(("get config", run(dir.path(), None, &["get", meta])));
 
     for (command, out) in outputs {
@@ -373,7 +373,7 @@ async fn shows_a_value_set_aside_and_deletes_it() {
         (".conf/txn-update/00.json", record),
         (&format!(".conf/txn-update/.locks/{encoded}.json"), lock),
     ] {
-        s3db::put_json(&backend, key, &value, None, &cipher).await.unwrap();
+        let _ = s3db::put_json(&backend, key, &value, None, &cipher).await.unwrap();
     }
     s3db::recover_stale_updates(&backend, &cipher, std::time::Duration::ZERO)
         .await

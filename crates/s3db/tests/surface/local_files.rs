@@ -33,7 +33,7 @@ async fn put_cas_create_only_conflicts_on_a_second_attempt() {
 async fn put_cas_update_requires_the_current_etag() {
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
-    b.put_cas("k", b"v1".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("k", b"v1".to_vec(), None).await.unwrap();
     let (_, etag) = b.get("k").await.unwrap();
     assert_eq!(
         b.put_cas("k", b"v2".to_vec(), Some("stale")).await.unwrap(),
@@ -48,9 +48,9 @@ async fn put_cas_update_requires_the_current_etag() {
 async fn delete_is_idempotent_and_makes_get_report_missing() {
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
-    b.put_cas("k", b"v".to_vec(), None).await.unwrap();
-    b.delete("k").await.unwrap();
-    b.delete("k").await.unwrap(); // second delete of an already-gone key: no error
+    let _ = b.put_cas("k", b"v".to_vec(), None).await.unwrap();
+    let _ = b.delete("k").await.unwrap();
+    let _ = b.delete("k").await.unwrap(); // second delete of an already-gone key: no error
     let (bytes, etag) = b.get("k").await.unwrap();
     assert!(bytes.is_empty());
     assert!(etag.is_none());
@@ -60,13 +60,15 @@ async fn delete_is_idempotent_and_makes_get_report_missing() {
 async fn list_prefix_finds_nested_keys_and_skips_sidecars() {
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
-    b.put_cas("repos/team/proj/refs.json", b"a".to_vec(), None)
+    let _ = b
+        .put_cas("repos/team/proj/refs.json", b"a".to_vec(), None)
         .await
         .unwrap();
-    b.put_cas("repos/team/proj/objects/pack/x.pack", b"bb".to_vec(), None)
+    let _ = b
+        .put_cas("repos/team/proj/objects/pack/x.pack", b"bb".to_vec(), None)
         .await
         .unwrap();
-    b.put_cas("repos/other/refs.json", b"c".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("repos/other/refs.json", b"c".to_vec(), None).await.unwrap();
 
     let mut found = b.list_prefix("repos/team/proj/").await.unwrap();
     found.sort();
@@ -125,7 +127,7 @@ async fn get_stream_errors_on_a_missing_key() {
 async fn get_range_returns_exactly_the_requested_slice() {
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
-    b.put_cas("k", b"0123456789".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("k", b"0123456789".to_vec(), None).await.unwrap();
     assert_eq!(b.get_range("k", 3, 4).await.unwrap(), b"3456");
     assert_eq!(b.get_range("k", 0, 10).await.unwrap(), b"0123456789");
 }
@@ -140,6 +142,6 @@ async fn get_range_errors_on_a_missing_key() {
 async fn get_range_errors_when_the_range_exceeds_the_stored_size() {
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
-    b.put_cas("k", b"short".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("k", b"short".to_vec(), None).await.unwrap();
     assert!(b.get_range("k", 0, 1000).await.is_err());
 }

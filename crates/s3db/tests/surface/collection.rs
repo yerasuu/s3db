@@ -33,7 +33,8 @@ async fn hash_prefix_key_nests_under_a_bucket_and_still_roundtrips() {
         "must actually nest under a bucket, not fall back to flat"
     );
 
-    coll.put(&backend, &cipher, "alice", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "alice", &Widget { count: 1 }, None)
         .await
         .unwrap();
     let (value, _etag) = coll.get::<Widget>(&backend, &cipher, "alice").await.unwrap();
@@ -72,7 +73,8 @@ async fn hash_prefix_list_names_recovers_the_bare_name() {
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets").with_hash_prefix(4);
     for (name, count) in [("alice", 1), ("bob", 2), ("carol", 3)] {
-        coll.put(&backend, &cipher, name, &Widget { count }, None)
+        let _ = coll
+            .put(&backend, &cipher, name, &Widget { count }, None)
             .await
             .unwrap();
     }
@@ -111,7 +113,8 @@ async fn put_conflicts_on_stale_etag() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
     let cas = coll
@@ -126,7 +129,8 @@ async fn delete_makes_get_report_missing() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
     coll.delete(&backend, &cipher, "a").await.unwrap();
@@ -139,7 +143,8 @@ async fn delete_writes_a_purged_tombstone_with_a_restore_etag() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
     coll.delete(&backend, &cipher, "a").await.unwrap();
@@ -217,7 +222,8 @@ async fn delete_refuses_rather_than_destroying_data_when_the_pre_delete_read_fai
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
 
@@ -241,7 +247,8 @@ async fn restore_brings_back_the_deleted_value_and_clears_the_tombstone() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
     coll.delete(&backend, &cipher, "a").await.unwrap();
@@ -265,11 +272,13 @@ async fn restore_refuses_to_replace_an_entry_created_after_the_delete() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
     coll.delete(&backend, &cipher, "a").await.unwrap();
-    coll.put(&backend, &cipher, "a", &Widget { count: 99 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 99 }, None)
         .await
         .unwrap();
 
@@ -298,13 +307,14 @@ async fn restoring_twice_is_not_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
     coll.delete(&backend, &cipher, "a").await.unwrap();
     let (tombstone, _) = backend.get("widgets/.deleted/a.json").await.unwrap();
     coll.restore::<Widget>(&backend, &cipher, "a").await.unwrap();
-    backend
+    let _ = backend
         .put_cas("widgets/.deleted/a.json", tombstone, None)
         .await
         .unwrap();
@@ -321,7 +331,8 @@ async fn restore_keeps_fields_the_type_does_not_have() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put(&backend, &cipher, "a", &Widget { count: 7 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 7 }, None)
         .await
         .unwrap();
     coll.delete(&backend, &cipher, "a").await.unwrap();
@@ -339,7 +350,8 @@ async fn list_names_and_list_all_see_every_put_item() {
     let cipher = Arc::new(cipher);
     let coll = Collection::new("widgets");
     for (name, count) in [("a", 1), ("b", 2), ("c", 3)] {
-        coll.put(backend.as_ref(), cipher.as_ref(), name, &Widget { count }, None)
+        let _ = coll
+            .put(backend.as_ref(), cipher.as_ref(), name, &Widget { count }, None)
             .await
             .unwrap();
     }
@@ -367,12 +379,14 @@ async fn list_names_page_skips_past_a_bookkeeping_only_page_instead_of_reporting
     let coll = Collection::new("widgets");
 
     for name in ["a", "b", "c"] {
-        coll.put(&backend, &cipher, name, &Widget { count: 1 }, None)
+        let _ = coll
+            .put(&backend, &cipher, name, &Widget { count: 1 }, None)
             .await
             .unwrap();
         coll.delete(&backend, &cipher, name).await.unwrap();
     }
-    coll.put(&backend, &cipher, "z", &Widget { count: 9 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "z", &Widget { count: 9 }, None)
         .await
         .unwrap();
 
@@ -391,7 +405,8 @@ async fn nested_suffix_roundtrips_and_lists_by_name() {
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new_with_suffix("repos", "/.conf/config.json");
     assert_eq!(coll.key("acme/web").unwrap(), "repos/acme/web/.conf/config.json");
-    coll.put(&backend, &cipher, "acme/web", &Widget { count: 9 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "acme/web", &Widget { count: 9 }, None)
         .await
         .unwrap();
     let (value, _etag) = coll.get::<Widget>(&backend, &cipher, "acme/web").await.unwrap();
@@ -420,7 +435,8 @@ async fn find_all_filters_by_predicate() {
     let cipher = Arc::new(cipher);
     let coll = Collection::new("widgets");
     for (name, count) in [("a", 1), ("b", 2), ("c", 3)] {
-        coll.put(backend.as_ref(), cipher.as_ref(), name, &Widget { count }, None)
+        let _ = coll
+            .put(backend.as_ref(), cipher.as_ref(), name, &Widget { count }, None)
             .await
             .unwrap();
     }
@@ -441,7 +457,7 @@ async fn singleton_put_then_get_roundtrips() {
     assert_eq!(value, Widget::default());
     assert_eq!(etag, None);
 
-    settings
+    let _ = settings
         .put(&backend, &cipher, &Widget { count: 7 }, None)
         .await
         .unwrap();
@@ -455,7 +471,8 @@ async fn put_fresh_create_archives_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
     assert_eq!(coll.list_versions(&backend, "a").await.unwrap(), Vec::<String>::new());
@@ -468,7 +485,8 @@ async fn created_at_bookkeeping_never_leaks_into_list_names_or_list_all() {
     let backend: Arc<dyn Backend> = Arc::new(backend);
     let cipher = Arc::new(cipher);
     let coll = Collection::new("widgets");
-    coll.put(backend.as_ref(), cipher.as_ref(), "a", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(backend.as_ref(), cipher.as_ref(), "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
 
@@ -484,7 +502,8 @@ async fn put_records_the_creation_time_only_on_the_first_fresh_create() {
     let coll = Collection::new("widgets");
     assert_eq!(coll.created_at(&backend, &cipher, "a").await.unwrap(), None);
 
-    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
     let created_at = coll
@@ -494,7 +513,8 @@ async fn put_records_the_creation_time_only_on_the_first_fresh_create() {
         .expect("a fresh create must record its creation time");
 
     let (_value, etag) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
-    coll.put(&backend, &cipher, "a", &Widget { count: 2 }, etag.as_deref())
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 2 }, etag.as_deref())
         .await
         .unwrap();
     assert_eq!(
@@ -509,7 +529,8 @@ async fn put_without_history_never_records_a_creation_time() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets").without_history();
-    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
     assert_eq!(coll.created_at(&backend, &cipher, "a").await.unwrap(), None);
@@ -520,13 +541,15 @@ async fn put_update_archives_the_previous_value() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
     let (_value, etag) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
     let etag = etag.unwrap();
 
-    coll.put(&backend, &cipher, "a", &Widget { count: 2 }, Some(&etag))
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 2 }, Some(&etag))
         .await
         .unwrap();
 
@@ -549,19 +572,22 @@ async fn manual_rollback_via_get_version_then_put() {
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
 
-    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
     let (_value, etag1) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
     let etag1 = etag1.unwrap();
 
-    coll.put(&backend, &cipher, "a", &Widget { count: 2 }, Some(&etag1))
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 2 }, Some(&etag1))
         .await
         .unwrap();
     let (_value, etag2) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
     let etag2 = etag2.unwrap();
 
-    coll.put(&backend, &cipher, "a", &Widget { count: 3 }, Some(&etag2))
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 3 }, Some(&etag2))
         .await
         .unwrap();
 
@@ -574,7 +600,8 @@ async fn manual_rollback_via_get_version_then_put() {
 
     let (_value, current_etag) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
     let current_etag = current_etag.unwrap();
-    coll.put(&backend, &cipher, "a", &oldest, Some(&current_etag))
+    let _ = coll
+        .put(&backend, &cipher, "a", &oldest, Some(&current_etag))
         .await
         .unwrap();
 
@@ -587,7 +614,8 @@ async fn put_conflicts_on_stale_etag_without_archiving() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
 
@@ -682,7 +710,8 @@ async fn list_all_bounds_its_fan_out_by_the_budget_and_still_returns_everything(
     let (writer, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
     for i in 0..20u32 {
-        coll.put(&writer, &cipher, &format!("w{i}"), &Widget { count: i }, None)
+        let _ = coll
+            .put(&writer, &cipher, &format!("w{i}"), &Widget { count: i }, None)
             .await
             .unwrap();
     }
@@ -755,7 +784,8 @@ async fn update_keep_writes_nothing_and_leaves_the_etag_alone() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put(&backend, &cipher, "w", &Widget { count: 7 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "w", &Widget { count: 7 }, None)
         .await
         .unwrap();
     let (_, before) = coll.get::<Widget>(&backend, &cipher, "w").await.unwrap();
@@ -874,23 +904,25 @@ async fn put_archives_across_a_shape_change() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("works");
-    coll.put(&backend, &cipher, "w", &V1 { name: "old".into() }, None)
+    let _ = coll
+        .put(&backend, &cipher, "w", &V1 { name: "old".into() }, None)
         .await
         .unwrap();
     let (_v1, etag) = coll.get::<V1>(&backend, &cipher, "w").await.unwrap();
 
-    coll.put(
-        &backend,
-        &cipher,
-        "w",
-        &V2 {
-            title: "new".into(),
-            lang: "en".into(),
-        },
-        etag.as_deref(),
-    )
-    .await
-    .unwrap();
+    let _ = coll
+        .put(
+            &backend,
+            &cipher,
+            "w",
+            &V2 {
+                title: "new".into(),
+                lang: "en".into(),
+            },
+            etag.as_deref(),
+        )
+        .await
+        .unwrap();
 
     let (current, _etag) = coll.get::<V2>(&backend, &cipher, "w").await.unwrap();
     assert_eq!(

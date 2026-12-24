@@ -34,13 +34,13 @@ async fn reused(root: &Path) -> (LocalBackend, String) {
     let (_, etag) = backend.get("docs/acct.json").await.unwrap();
     let etag = etag.unwrap();
     let archive = format!("docs/.history/acct/{etag}");
-    put_json(&backend, &format!("{archive}.json"), &1u32, None, &cipher())
+    let _ = put_json(&backend, &format!("{archive}.json"), &1u32, None, &cipher())
         .await
         .unwrap();
     let timestamp = Timestamp {
         archived_at_ms: RETIRED_AT_MS,
     };
-    put_json(&backend, &format!("{archive}.meta.json"), &timestamp, None, &cipher())
+    let _ = put_json(&backend, &format!("{archive}.meta.json"), &timestamp, None, &cipher())
         .await
         .unwrap();
     (backend, etag)
@@ -106,7 +106,7 @@ async fn an_archive_that_does_not_open_is_not_written_over() {
     let archive = format!("docs/.history/acct/{etag}.json");
     let (mut body, archive_etag) = backend.get(&archive).await.unwrap();
     *body.last_mut().unwrap() ^= 1;
-    backend
+    let _ = backend
         .put_cas(&archive, body.clone(), archive_etag.as_deref())
         .await
         .unwrap();

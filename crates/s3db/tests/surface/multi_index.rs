@@ -336,7 +336,7 @@ async fn an_entry_written_without_the_key_is_not_a_member() {
         other_key.seal(&forged, b"x", CompressionStrategy::None).unwrap(),
     ] {
         let (_, etag) = b.get(&forged).await.unwrap();
-        b.put_cas(&forged, body, etag.as_deref()).await.unwrap();
+        let _ = b.put_cas(&forged, body, etag.as_deref()).await.unwrap();
 
         assert!(roles.contains(b, &cipher, "admin", "mallory").await.is_err());
         assert!(roles.members(b, &cipher, "admin").await.is_err());

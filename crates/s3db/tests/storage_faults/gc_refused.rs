@@ -12,7 +12,7 @@ const ENTRY: &str = "widgets/a.json";
 const TOMBSTONE: &str = "widgets/.deleted/a.json";
 
 async fn create(backend: &Faulty, cipher: &Cipher, value: u32) {
-    WIDGETS.put(backend, cipher, "a", &value, None).await.unwrap();
+    let _ = WIDGETS.put(backend, cipher, "a", &value, None).await.unwrap();
 }
 
 /// Sweeps with every tombstone past both of its ages.
@@ -142,7 +142,7 @@ async fn a_purge_another_sweep_recorded_first_is_settled() {
 async fn archive_one(backend: &Faulty, cipher: &Cipher) -> (String, String) {
     create(backend, cipher, 1).await;
     let etag = backend.get(ENTRY).await.unwrap().1.unwrap();
-    WIDGETS.put(backend, cipher, "a", &2u32, Some(&etag)).await.unwrap();
+    let _ = WIDGETS.put(backend, cipher, "a", &2u32, Some(&etag)).await.unwrap();
     let archive = format!("widgets/.history/a/{etag}.json");
     (etag, archive)
 }
@@ -201,7 +201,7 @@ async fn forgetting_a_version_that_is_gone_removes_the_time_it_left() {
     let (backend, cipher) = Faulty::new(dir.path());
     let b = backend.as_ref();
     let (version, archive) = archive_one(b, &cipher).await;
-    b.delete(&archive).await.unwrap();
+    let _ = b.delete(&archive).await.unwrap();
 
     assert!(!WIDGETS.forget_history_version(b, "a", &version).await.unwrap());
     let time = WIDGETS.version_timestamp(b, &cipher, "a", &version).await.unwrap();

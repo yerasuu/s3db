@@ -141,7 +141,7 @@ fn seal(cipher: &Cipher, key: &str, record: &LeaseRecord) -> Result<Vec<u8>> {
 /// That comparison decides whatever `put_cas` answered: a driver that retried a
 /// write whose response got lost finds its own record there, a conflict.
 async fn store(backend: &dyn Backend, key: &str, sealed: &[u8], expected_etag: Option<&str>) -> Result<Option<String>> {
-    backend.put_cas(key, sealed.to_vec(), expected_etag).await?;
+    let _ = backend.put_cas(key, sealed.to_vec(), expected_etag).await?;
     let (stored, etag) = backend.get(key).await?;
     Ok(etag.filter(|_| stored == sealed))
 }
@@ -395,7 +395,7 @@ an LSM table supports one writer; open it read-only to read it",
             return Ok(());
         };
         let released = LeaseRecord::released(self.generation, self.last_opened);
-        backend
+        let _ = backend
             .put_cas(&key, seal(cipher, &key, &released)?, Some(etag))
             .await?;
         Ok(())

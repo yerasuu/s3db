@@ -87,7 +87,9 @@ impl ReadSnapshot {
             // Truncated instead, a huge duration could come out as a short one.
             max_duration_ms: u64::try_from(max_duration.as_millis()).unwrap_or(u64::MAX),
         };
-        put_json(backend, &lease_key(&lease.snapshot_id), &lease, None, cipher).await?;
+        // The id is random, so a `Conflict` is this same write, sent twice by a
+        // retry whose first answer was lost.
+        let _ = put_json(backend, &lease_key(&lease.snapshot_id), &lease, None, cipher).await?;
         Ok(ReadSnapshot { lease })
     }
 

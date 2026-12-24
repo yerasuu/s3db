@@ -93,7 +93,7 @@ async fn a_metered_backend_reports_into_it() {
     let metrics = Arc::new(InMemoryMetrics::default());
     let metered = s3db::resilience::MeteredBackend::new(raw, metrics.clone());
 
-    metered.put_cas("k", b"v".to_vec(), None).await.unwrap();
+    let _ = metered.put_cas("k", b"v".to_vec(), None).await.unwrap();
     metered.get("k").await.unwrap();
 
     let body = metrics.render_prometheus();

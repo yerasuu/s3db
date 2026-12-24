@@ -20,7 +20,7 @@ fn backend(root: &Path) -> FilesBackend {
 async fn get_waits_out_an_exclusive_lock_instead_of_racing_it() {
     let dir = tempfile::tempdir().unwrap();
     let b = std::sync::Arc::new(backend(dir.path()));
-    b.put_cas("k", b"v1".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("k", b"v1".to_vec(), None).await.unwrap();
     let etag = b.get("k").await.unwrap().1.unwrap();
 
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));

@@ -895,7 +895,8 @@ impl Collection {
             }
             if let Some(record) = &archived.times {
                 let key = self.history_timestamp_key(name, &version)?;
-                put_json(backend, &key, record, None, cipher).await?;
+                // A `Conflict` is the same times, kept by an earlier attempt.
+                let _ = put_json(backend, &key, record, None, cipher).await?;
             }
             return Ok(version);
         }
@@ -1166,7 +1167,7 @@ impl Collection {
                 ..tombstone
             };
             // A conflict is a later delete's tombstone, and that one is owed.
-            put_json(backend, &tombstone_key, &settled, tomb_etag.as_deref(), cipher).await?;
+            let _ = put_json(backend, &tombstone_key, &settled, tomb_etag.as_deref(), cipher).await?;
         }
         Ok(())
     }
@@ -1438,7 +1439,7 @@ impl Collection {
         };
         // A conflict is a restore, a sweep or a new delete, and all of them know
         // better than this.
-        put_json(backend, &self.tombstone_key(name)?, &owed, tombstone_etag, cipher).await?;
+        let _ = put_json(backend, &self.tombstone_key(name)?, &owed, tombstone_etag, cipher).await?;
         Ok(true)
     }
 

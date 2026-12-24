@@ -239,7 +239,7 @@ async fn a_damaged_time_in_the_collection_fails_the_backup() {
         };
         let error = run().await.unwrap_err();
         assert!(format!("{error:#}").contains(key), "{error:#}");
-        live.delete(key).await.unwrap();
+        let _ = live.delete(key).await.unwrap();
         run().await.unwrap();
     }
 }
@@ -261,11 +261,11 @@ async fn a_backup_with_a_time_missing_or_damaged_changes_nothing() {
             match damage {
                 "damaged" => overwrite(&live, &key, b"damaged").await,
                 _ => {
-                    live.delete(&key).await.unwrap();
+                    let _ = live.delete(&key).await.unwrap();
                 }
             }
             if damage == "invalid" {
-                put_json(&live, &key, &"not a time", None, &cipher()).await.unwrap();
+                let _ = put_json(&live, &key, &"not a time", None, &cipher()).await.unwrap();
             }
 
             let fresh = local(&dir.path().join("fresh"));
@@ -282,7 +282,7 @@ async fn age(backup: &dyn Backend, manifest: &BackupManifest, unknown: &[&str]) 
     let at = ".conf/backups/daily/users";
     for records in [".created", ".expiry-at"] {
         for key in list_all_keys(backup, &format!("{at}/{records}/")).await.unwrap() {
-            backup.delete(&key).await.unwrap();
+            let _ = backup.delete(&key).await.unwrap();
         }
     }
     let mut old = serde_json::to_value(manifest).unwrap();
@@ -311,7 +311,7 @@ async fn a_backup_from_before_times_were_included_leaves_those_there_are() {
                 .await
                 .unwrap()
             {
-                backup.delete(&key).await.unwrap();
+                let _ = backup.delete(&key).await.unwrap();
             }
         }
         age(&backup, &manifest, &unknown).await;
@@ -352,7 +352,7 @@ async fn a_restore_begun_by_an_older_version_brings_the_times_back_too() {
         "entities_restored": 1,
         "tombstones_restored": 0,
     });
-    put_json(&fresh, "users/.restore.json", &progress, None, &cipher())
+    let _ = put_json(&fresh, "users/.restore.json", &progress, None, &cipher())
         .await
         .unwrap();
 

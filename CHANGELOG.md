@@ -287,6 +287,11 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   the stored form of `.conf/encryption.json` and of an index's `.shard-epoch.json`,
   and no public function took or returned them. To upgrade, read those objects
   with a struct of your own if you did.
+- Dropping a `Cas`, a `DeleteOutcome`, an `UpdateReport`, a `MigrationReport`, a
+  `RecoveryReport` or a `SweepReport` is a compiler warning (`#[must_use]`), an
+  error under `-D warnings`: `put_cas(..).await?;` hid a `Conflict`, a write that
+  didn't happen. To upgrade, look at the value, or write `let _ = ...;` where it
+  really doesn't matter.
 
 ### Upgrading and compatibility
 

@@ -53,10 +53,10 @@ async fn records(backend: &LocalBackend) -> Vec<String> {
 async fn a_key_locked_by_another_transaction_blocks_the_batch() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = backend_and_cipher(dir.path(), LocalEngine::Files);
-    put_json(&backend, "a", &1i64, None, &cipher).await.unwrap();
+    let _ = put_json(&backend, "a", &1i64, None, &cipher).await.unwrap();
     let etag = etag_of(&backend, "a").await.unwrap();
     // Simulate another transaction holding "a".
-    put_json(&backend, &lock_key("a").unwrap(), &LockRecord::default(), None, &cipher)
+    let _ = put_json(&backend, &lock_key("a").unwrap(), &LockRecord::default(), None, &cipher)
         .await
         .unwrap();
 
@@ -87,14 +87,14 @@ async fn a_key_locked_by_another_transaction_blocks_the_batch() {
 async fn recovery_rolls_back_a_stale_preparing_record() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = backend_and_cipher(dir.path(), LocalEngine::Files);
-    put_json(&backend, "a", &1i64, None, &cipher).await.unwrap();
+    let _ = put_json(&backend, "a", &1i64, None, &cipher).await.unwrap();
     let record = UpdateRecord {
         txn_id: "dead".into(),
         status: UpdateStatus::Preparing,
         started_at_ms: 1,
         ops: vec![UpdateOp::update("a".into(), &2i64, "whatever").unwrap()],
     };
-    put_json(&backend, &record_key("dead"), &record, None, &cipher)
+    let _ = put_json(&backend, &record_key("dead"), &record, None, &cipher)
         .await
         .unwrap();
     hold_lock(&backend, &cipher, "a", "dead").await;
@@ -118,12 +118,12 @@ async fn recovery_rolls_back_a_stale_preparing_record() {
 async fn recovery_rolls_a_stale_committed_record_forward() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = backend_and_cipher(dir.path(), LocalEngine::Files);
-    put_json(&backend, "a", &1i64, None, &cipher).await.unwrap();
-    put_json(&backend, "b", &1i64, None, &cipher).await.unwrap();
+    let _ = put_json(&backend, "a", &1i64, None, &cipher).await.unwrap();
+    let _ = put_json(&backend, "b", &1i64, None, &cipher).await.unwrap();
     let a_etag = etag_of(&backend, "a").await.unwrap();
     let b_etag = etag_of(&backend, "b").await.unwrap();
     // "a" already applied before the crash, "b" did not.
-    put_json(&backend, "a", &2i64, Some(&a_etag), &cipher).await.unwrap();
+    let _ = put_json(&backend, "a", &2i64, Some(&a_etag), &cipher).await.unwrap();
     let record = UpdateRecord {
         txn_id: "half".into(),
         status: UpdateStatus::Committed,
@@ -133,7 +133,7 @@ async fn recovery_rolls_a_stale_committed_record_forward() {
             UpdateOp::update("b".into(), &2i64, &b_etag).unwrap(),
         ],
     };
-    put_json(&backend, &record_key("half"), &record, None, &cipher)
+    let _ = put_json(&backend, &record_key("half"), &record, None, &cipher)
         .await
         .unwrap();
     for key in ["a", "b"] {
@@ -170,10 +170,10 @@ async fn recovery_rolls_a_stale_committed_record_forward() {
 async fn apply_recognizes_an_op_already_applied_by_a_prior_attempt() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = backend_and_cipher(dir.path(), LocalEngine::Files);
-    put_json(&backend, "a", &1i64, None, &cipher).await.unwrap();
+    let _ = put_json(&backend, "a", &1i64, None, &cipher).await.unwrap();
     let original_etag = etag_of(&backend, "a").await.unwrap();
     // A prior (crashed) attempt already applied this exact op.
-    put_json(&backend, "a", &2i64, Some(&original_etag), &cipher)
+    let _ = put_json(&backend, "a", &2i64, Some(&original_etag), &cipher)
         .await
         .unwrap();
 
@@ -206,7 +206,7 @@ async fn recovery_leaves_a_young_transaction_alone() {
         started_at_ms: crate::txn_update::now_ms(),
         ops: vec![UpdateOp::create("a".into(), &1i64).unwrap()],
     };
-    put_json(&backend, &record_key("live"), &record, None, &cipher)
+    let _ = put_json(&backend, &record_key("live"), &record, None, &cipher)
         .await
         .unwrap();
     hold_lock(&backend, &cipher, "a", "live").await;
@@ -226,18 +226,18 @@ async fn recovery_leaves_a_young_transaction_alone() {
 async fn an_unlocked_write_is_overwritten_and_reported() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = backend_and_cipher(dir.path(), LocalEngine::Files);
-    put_json(&backend, "a", &1i64, None, &cipher).await.unwrap();
+    let _ = put_json(&backend, "a", &1i64, None, &cipher).await.unwrap();
     let a_etag = etag_of(&backend, "a").await.unwrap();
     // A committed record whose expected etag no longer matches, exactly what a
     // non-participating writer leaves behind.
-    put_json(&backend, "a", &99i64, Some(&a_etag), &cipher).await.unwrap();
+    let _ = put_json(&backend, "a", &99i64, Some(&a_etag), &cipher).await.unwrap();
     let record = UpdateRecord {
         txn_id: "raced".into(),
         status: UpdateStatus::Committed,
         started_at_ms: 1,
         ops: vec![UpdateOp::update("a".into(), &2i64, &a_etag).unwrap()],
     };
-    put_json(&backend, &record_key("raced"), &record, None, &cipher)
+    let _ = put_json(&backend, &record_key("raced"), &record, None, &cipher)
         .await
         .unwrap();
     hold_lock(&backend, &cipher, "a", "raced").await;
@@ -263,7 +263,7 @@ async fn recovery_finishes_an_abandoned_aborting_record() {
         started_at_ms: 1,
         ops: vec![UpdateOp::create("a".into(), &1i64).unwrap()],
     };
-    put_json(&backend, &record_key("swept"), &record, None, &cipher)
+    let _ = put_json(&backend, &record_key("swept"), &record, None, &cipher)
         .await
         .unwrap();
     hold_lock(&backend, &cipher, "a", "swept").await;

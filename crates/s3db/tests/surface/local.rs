@@ -36,7 +36,7 @@ async fn both_engines_delete_idempotently() {
     for engine in [LocalEngine::Files, LocalEngine::Redb] {
         let dir = tempfile::tempdir().unwrap();
         let b = backend(dir.path(), engine);
-        b.put_cas("k", b"v".to_vec(), None).await.unwrap();
+        let _ = b.put_cas("k", b"v".to_vec(), None).await.unwrap();
         assert_eq!(b.delete("k").await.unwrap().confirmed, 1);
         assert_eq!(b.delete("k").await.unwrap().confirmed, 1, "engine {engine:?}");
         let (bytes, etag) = b.get("k").await.unwrap();
@@ -50,8 +50,8 @@ async fn both_engines_delete_many_in_one_call() {
     for engine in [LocalEngine::Files, LocalEngine::Redb] {
         let dir = tempfile::tempdir().unwrap();
         let b = backend(dir.path(), engine);
-        b.put_cas("a", b"1".to_vec(), None).await.unwrap();
-        b.put_cas("b", b"2".to_vec(), None).await.unwrap();
+        let _ = b.put_cas("a", b"1".to_vec(), None).await.unwrap();
+        let _ = b.put_cas("b", b"2".to_vec(), None).await.unwrap();
         let outcome = b
             .delete_many(&["a".to_string(), "b".to_string(), "missing".to_string()])
             .await
@@ -66,13 +66,15 @@ async fn both_engines_list_prefix_ordered_and_scoped() {
     for engine in [LocalEngine::Files, LocalEngine::Redb] {
         let dir = tempfile::tempdir().unwrap();
         let b = backend(dir.path(), engine);
-        b.put_cas("repos/team/proj/refs.json", b"a".to_vec(), None)
+        let _ = b
+            .put_cas("repos/team/proj/refs.json", b"a".to_vec(), None)
             .await
             .unwrap();
-        b.put_cas("repos/team/proj/objects/pack/x.pack", b"bb".to_vec(), None)
+        let _ = b
+            .put_cas("repos/team/proj/objects/pack/x.pack", b"bb".to_vec(), None)
             .await
             .unwrap();
-        b.put_cas("repos/other/refs.json", b"c".to_vec(), None).await.unwrap();
+        let _ = b.put_cas("repos/other/refs.json", b"c".to_vec(), None).await.unwrap();
 
         let mut found = b.list_prefix("repos/team/proj/").await.unwrap();
         found.sort();
@@ -131,7 +133,7 @@ async fn both_engines_get_range_returns_the_same_slice() {
     for engine in [LocalEngine::Files, LocalEngine::Redb] {
         let dir = tempfile::tempdir().unwrap();
         let b = backend(dir.path(), engine);
-        b.put_cas("k", b"0123456789".to_vec(), None).await.unwrap();
+        let _ = b.put_cas("k", b"0123456789".to_vec(), None).await.unwrap();
         assert_eq!(b.get_range("k", 2, 5).await.unwrap(), b"23456", "engine {engine:?}");
     }
 }
@@ -182,7 +184,8 @@ async fn both_engines_page_a_prefix_in_key_order() {
         // Written out of order on purpose: a page is defined by key order,
         // not insertion order.
         for n in [3u32, 1, 5, 2, 4] {
-            b.put_cas(&format!("p/{n:04}"), vec![0u8; n as usize], None)
+            let _ = b
+                .put_cas(&format!("p/{n:04}"), vec![0u8; n as usize], None)
                 .await
                 .unwrap();
         }
@@ -221,7 +224,7 @@ async fn both_engines_agree_on_an_empty_and_a_partial_page() {
         assert!(empty.entries.is_empty(), "engine {engine:?}");
         assert_eq!(empty.next_after, None, "engine {engine:?}");
 
-        b.put_cas("p/a", b"x".to_vec(), None).await.unwrap();
+        let _ = b.put_cas("p/a", b"x".to_vec(), None).await.unwrap();
         let partial = b.list_page("p/", None, 10).await.unwrap();
         assert_eq!(partial.entries.len(), 1, "engine {engine:?}");
         assert_eq!(
@@ -245,7 +248,7 @@ async fn a_full_page_reports_whether_more_remain() {
         let dir = tempfile::tempdir().unwrap();
         let b = backend(dir.path(), engine);
         for n in 0..4u32 {
-            b.put_cas(&format!("p/{n:04}"), b"x".to_vec(), None).await.unwrap();
+            let _ = b.put_cas(&format!("p/{n:04}"), b"x".to_vec(), None).await.unwrap();
         }
 
         let full_with_more = b.list_page("p/", None, 2).await.unwrap();
@@ -273,9 +276,9 @@ async fn a_cursor_survives_the_deletion_of_the_key_it_names() {
         let dir = tempfile::tempdir().unwrap();
         let b = backend(dir.path(), engine);
         for n in 0..4u32 {
-            b.put_cas(&format!("p/{n:04}"), b"x".to_vec(), None).await.unwrap();
+            let _ = b.put_cas(&format!("p/{n:04}"), b"x".to_vec(), None).await.unwrap();
         }
-        b.delete("p/0001").await.unwrap();
+        let _ = b.delete("p/0001").await.unwrap();
 
         let page = b.list_page("p/", Some("p/0001"), 10).await.unwrap();
         assert_eq!(
@@ -297,7 +300,7 @@ async fn a_local_bucket_keeps_its_directories_and_locks_to_its_owner() {
         root.to_string_lossy().to_string(),
         LocalEngine::Files,
     ));
-    backend
+    let _ = backend
         .put_cas("repos/acme/secret-thing", b"x".to_vec(), None)
         .await
         .unwrap();

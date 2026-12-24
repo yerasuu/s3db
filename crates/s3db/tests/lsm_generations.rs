@@ -64,7 +64,7 @@ impl Backend for Bucket {
             None => self.inner.put_cas(key, body, expected_etag).await,
             Some(Fault::Refused) => bail!("connection refused"),
             Some(Fault::ReplyLost) => {
-                self.inner.put_cas(key, body, expected_etag).await?;
+                let _ = self.inner.put_cas(key, body, expected_etag).await?;
                 bail!("connection reset")
             }
         }
@@ -469,11 +469,11 @@ async fn a_lease_that_starts_over_does_not_lock_the_table() {
     for _ in 0..3 {
         publish(&a.open_as("a").await.unwrap(), "k", "v1").await;
     }
-    bucket.delete("t/WRITER-LEASE.json").await.unwrap();
+    let _ = bucket.delete("t/WRITER-LEASE.json").await.unwrap();
     let table = b.open_as("b").await.unwrap();
     publish(&table, "k", "v2").await;
     drop(table);
-    bucket.delete("t/WRITER-LEASE.json").await.unwrap();
+    let _ = bucket.delete("t/WRITER-LEASE.json").await.unwrap();
     let table = b.open_as("b").await.unwrap();
     put(&table, "k", "v3").await;
     table.release_lease().await;

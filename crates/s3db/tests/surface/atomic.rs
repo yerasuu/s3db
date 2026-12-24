@@ -268,7 +268,7 @@ async fn a_batch_through_a_cache_invalidates_what_it_touched() {
         dir.path().to_string_lossy().to_string(),
         s3db::config::LocalEngine::Redb,
     )));
-    raw.put_cas("k", b"old".to_vec(), None).await.unwrap();
+    let _ = raw.put_cas("k", b"old".to_vec(), None).await.unwrap();
     let cached: Arc<dyn Backend> = Arc::new(s3db::cache::CachedBackend::new(
         Arc::clone(&raw),
         s3db::cache::CacheConfig::default(),

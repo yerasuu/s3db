@@ -120,7 +120,7 @@ async fn a_restored_entity_is_found_again_and_keeps_its_unique_values() {
     let bob = user("bob", "bob@example.com", None);
     let gone = user("gone", "gone@example.com", None);
     for user in [&alice, &bob, &gone] {
-        user.put(&from, &c, None).await.unwrap();
+        let _ = user.put(&from, &c, None).await.unwrap();
         assert!(user.claim_email(&from, &c).await.unwrap());
         assert!(user.claim_nick(&from, &c).await.unwrap());
     }
@@ -232,7 +232,7 @@ async fn a_large_collection_is_indexed_whole() {
     let spread = Collection::new("numbers").with_hash_prefix(16);
     let index = SecondaryIndex::new("numbers.index", "square", Segment::Raw);
     for n in 0..450u64 {
-        spread.put(&b, &c, &format!("n{n}"), &n, None).await.unwrap();
+        let _ = spread.put(&b, &c, &format!("n{n}"), &n, None).await.unwrap();
     }
     let pointer = |name: &str, n: &u64| Some(((n * n).to_string(), name.to_string()));
     let report = index.reindex(&b, &c, &spread, pointer).await.unwrap();
@@ -257,7 +257,7 @@ async fn an_entry_that_cannot_be_indexed_is_an_error_naming_it() {
     let b = local(dir.path());
     put_work(&b, "good", "good", &[]).await;
     let key = WORKS.key("damaged").unwrap();
-    b.put_cas(&key, b"not sealed".to_vec(), None).await.unwrap();
+    let _ = b.put_cas(&key, b"not sealed".to_vec(), None).await.unwrap();
     let error = format!("{:#}", reindex_slugs(&b).await.unwrap_err());
     assert!(error.contains(&key), "{error}");
 }
@@ -267,7 +267,7 @@ async fn an_entry_that_cannot_be_indexed_is_an_error_naming_it() {
 async fn it_can_be_spawned() {
     let dir = tempfile::tempdir().unwrap();
     let b = local(dir.path());
-    user("alice", "alice@example.com", None)
+    let _ = user("alice", "alice@example.com", None)
         .put(&b, &cipher(), None)
         .await
         .unwrap();

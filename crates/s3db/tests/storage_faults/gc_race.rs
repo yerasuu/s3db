@@ -13,7 +13,7 @@ const ENTRY: &str = "widgets/a.json";
 async fn a_delete_during_the_history_sweep_stays_restorable() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
-    WIDGETS.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap();
+    let _ = WIDGETS.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap();
     let etag = backend.get(ENTRY).await.unwrap().1.unwrap();
     backend.next(Op::Put, ENTRY, Fault::Fail);
     let overwrite = WIDGETS.put(backend.as_ref(), &cipher, "a", &2u32, Some(&etag)).await;

@@ -534,6 +534,7 @@ pub(crate) async fn without_replay<F: Future>(write: F) -> F::Output {
 /// zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
+#[must_use = "writes that couldn't be replayed are only reported here"]
 pub struct RecoveryReport {
     /// Pending writes that landed this sweep (or were already resolved and
     /// just needed their intent record cleared).

@@ -135,14 +135,14 @@ impl Backend for Faulty {
             }
             Some(Fault::Beaten) => {
                 let (value, etag) = get_json::<Old>(self.inner.as_ref(), key, &cipher()).await?;
-                put_json(self.inner.as_ref(), key, &value, etag.as_deref(), &cipher()).await?;
+                let _ = put_json(self.inner.as_ref(), key, &value, etag.as_deref(), &cipher()).await?;
                 Ok(Cas::Conflict)
             }
             Some(Fault::Overtaken) => {
                 let result = self.inner.put_cas(key, body, expected_etag).await?;
                 let (_, etag) = self.inner.get(key).await?;
                 let theirs = SchemaState::default();
-                put_json(self.inner.as_ref(), key, &theirs, etag.as_deref(), &cipher()).await?;
+                let _ = put_json(self.inner.as_ref(), key, &theirs, etag.as_deref(), &cipher()).await?;
                 Ok(result)
             }
             None => self.inner.put_cas(key, body, expected_etag).await,
@@ -195,7 +195,7 @@ async fn people(root: &Path) -> (Arc<Faulty>, Arc<dyn Backend>, Arc<Cipher>) {
         let old = Old {
             full_name: name.to_uppercase(),
         };
-        PEOPLE.put(backend.as_ref(), &cipher, name, &old, None).await.unwrap();
+        let _ = PEOPLE.put(backend.as_ref(), &cipher, name, &old, None).await.unwrap();
     }
     (faulty, backend, cipher)
 }
@@ -259,7 +259,7 @@ async fn a_run_that_dies_on_any_write_resumes_without_repeating_one() {
                 break;
             }
             assert!(died, "{fault:?} after {skipped} writes went unnoticed");
-            rename(&backend, &cipher).await.unwrap();
+            let _ = rename(&backend, &cipher).await.unwrap();
             assert_all_migrated_once(&backend, &cipher).await;
             skipped += 1;
         }
@@ -309,7 +309,7 @@ async fn a_migration_resumes_after_its_entries_were_encrypted_again() {
         assert!(rename(&backend, &cipher).await.is_err());
 
         let cipher = reencrypt(&backend, &cipher).await;
-        rename(&backend, &cipher).await.unwrap();
+        let _ = rename(&backend, &cipher).await.unwrap();
         assert_all_migrated_once(&backend, &cipher).await;
     }
 }
@@ -323,7 +323,7 @@ async fn a_history_pass_resumes_after_its_archives_were_encrypted_again() {
         assert!(rename_history(&backend, &cipher, 1).await.is_err());
 
         let cipher = reencrypt(&backend, &cipher).await;
-        rename_history(&backend, &cipher, 1).await.unwrap();
+        let _ = rename_history(&backend, &cipher, 1).await.unwrap();
         assert_history_migrated_once(&backend, &cipher).await;
     }
 }
@@ -339,7 +339,7 @@ async fn an_entry_replaced_between_a_dead_run_and_its_resume_is_rewritten() {
     let edited = Old {
         full_name: "C2".to_string(),
     };
-    PEOPLE
+    let _ = PEOPLE
         .put(backend.as_ref(), &cipher, "c", &edited, etag.as_deref())
         .await
         .unwrap();
@@ -434,7 +434,7 @@ async fn store_page_cursor(backend: &dyn Backend, cipher: &Cipher, version: u32,
             entries_rewritten: 4,
         }),
     };
-    put_json(backend, STATE_KEY, &stored, None, cipher).await.unwrap();
+    let _ = put_json(backend, STATE_KEY, &stored, None, cipher).await.unwrap();
 }
 
 /// Every object of the collection, as stored.
@@ -456,7 +456,7 @@ async fn a_cursor_that_may_be_behind_its_rewrites_is_refused() {
     let migrated = New {
         display: "B".to_string(),
     };
-    PEOPLE
+    let _ = PEOPLE
         .put(backend.as_ref(), &cipher, "b", &migrated, etag.as_deref())
         .await
         .unwrap();
@@ -476,9 +476,9 @@ async fn a_cursor_that_may_be_behind_its_rewrites_is_refused() {
 async fn an_old_cursor_with_nothing_after_it_is_finished() {
     let dir = tempfile::tempdir().unwrap();
     let (_faulty, backend, cipher) = people(dir.path()).await;
-    rename(&backend, &cipher).await.unwrap();
+    let _ = rename(&backend, &cipher).await.unwrap();
     let (_, etag) = backend.get(STATE_KEY).await.unwrap();
-    backend.delete_cas(STATE_KEY, &etag.unwrap()).await.unwrap();
+    let _ = backend.delete_cas(STATE_KEY, &etag.unwrap()).await.unwrap();
     store_page_cursor(backend.as_ref(), &cipher, 1, "d").await;
 
     let report = rename(&backend, &cipher).await.unwrap();
@@ -663,7 +663,7 @@ async fn a_rewritten_history_restores_in_the_new_shape() {
 async fn a_second_history_pass_does_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let (_faulty, backend, cipher) = people_with_history(dir.path()).await;
-    rename_history(&backend, &cipher, 1).await.unwrap();
+    let _ = rename_history(&backend, &cipher, 1).await.unwrap();
 
     let before = raw_history(&backend).await;
     let second = rename_history(&backend, &cipher, 1).await.unwrap();
@@ -687,7 +687,7 @@ async fn a_history_pass_that_dies_on_any_write_resumes_without_repeating_one() {
                 break;
             }
             assert!(died, "{fault:?} after {skipped} writes went unnoticed");
-            rename_history(&backend, &cipher, 1).await.unwrap();
+            let _ = rename_history(&backend, &cipher, 1).await.unwrap();
             assert_history_migrated_once(&backend, &cipher).await;
             skipped += 1;
         }
@@ -721,12 +721,12 @@ async fn a_history_spanning_several_pages_is_rewritten_whole() {
         let next = Old {
             full_name: format!("A{n}"),
         };
-        PEOPLE
+        let _ = PEOPLE
             .put(backend.as_ref(), &cipher, "a", &next, etag.as_deref())
             .await
             .unwrap();
     }
-    rename(&backend, &cipher).await.unwrap();
+    let _ = rename(&backend, &cipher).await.unwrap();
 
     let report = rename_history(&backend, &cipher, 1).await.unwrap();
     assert_eq!((report.scanned, report.rewritten), (110, 110));
@@ -744,7 +744,7 @@ async fn migrating_the_entries_alone_leaves_their_history_untouched() {
     let before = raw_history(&backend).await;
     assert!(!before.is_empty());
 
-    rename(&backend, &cipher).await.unwrap();
+    let _ = rename(&backend, &cipher).await.unwrap();
     assert_eq!(raw_history(&backend).await, before);
     let state = schema_state(backend.as_ref(), &cipher, &PEOPLE).await.unwrap();
     assert!(state.history_applied.is_empty() && state.history_in_progress.is_none());
@@ -770,8 +770,8 @@ async fn a_history_pass_out_of_order_is_refused_with_nothing_rewritten() {
     assert!(err.to_string().contains("unfinished history pass"), "{err}");
     assert_eq!(raw_history(&backend).await, before);
 
-    rename_history(&backend, &cipher, 1).await.unwrap();
-    label_history(&backend, &cipher, 3).await.unwrap();
+    let _ = rename_history(&backend, &cipher, 1).await.unwrap();
+    let _ = label_history(&backend, &cipher, 3).await.unwrap();
     let before = raw_history(&backend).await;
     let err = label_history(&backend, &cipher, 2).await.unwrap_err();
     assert!(err.to_string().contains("past version 2"), "{err}");
@@ -804,7 +804,7 @@ async fn restored_label(backend: &Arc<dyn Backend>, cipher: &Arc<Cipher>, name: 
 async fn a_history_pass_over_archives_an_earlier_one_skipped_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (_faulty, backend, cipher) = people_with_history(dir.path()).await;
-    migrate_entries::<New, Newer, _>(backend.as_ref(), &cipher, &PEOPLE, 2, "label", label)
+    let _ = migrate_entries::<New, Newer, _>(backend.as_ref(), &cipher, &PEOPLE, 2, "label", label)
         .await
         .unwrap();
     let before = raw_history(&backend).await;
@@ -813,7 +813,7 @@ async fn a_history_pass_over_archives_an_earlier_one_skipped_is_refused() {
     assert!(err.contains("Run migrate_history for version 1 first"), "{err}");
     assert_eq!(raw_history(&backend).await, before);
 
-    rename_history(&backend, &cipher, 1).await.unwrap();
+    let _ = rename_history(&backend, &cipher, 1).await.unwrap();
     assert_eq!(label_history(&backend, &cipher, 2).await.unwrap().rewritten, 4);
     assert_eq!(restored_label(&backend, &cipher, "d").await, "D");
 }
@@ -823,10 +823,10 @@ async fn a_history_pass_over_archives_an_earlier_one_skipped_is_refused() {
 async fn an_earlier_migration_without_a_history_pass_only_matters_to_older_archives() {
     let dir = tempfile::tempdir().unwrap();
     let (_faulty, backend, cipher) = people(dir.path()).await;
-    rename(&backend, &cipher).await.unwrap();
+    let _ = rename(&backend, &cipher).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     PEOPLE.delete(backend.as_ref(), &cipher, "d").await.unwrap();
-    migrate_entries::<New, Newer, _>(backend.as_ref(), &cipher, &PEOPLE, 2, "label", label)
+    let _ = migrate_entries::<New, Newer, _>(backend.as_ref(), &cipher, &PEOPLE, 2, "label", label)
         .await
         .unwrap();
 
@@ -843,7 +843,7 @@ async fn an_unfinished_history_pass_survives_the_next_migration() {
     faulty.on_put(&archives(&backend).await[2], 1, Fault::FailLanded);
     assert!(rename_history(&backend, &cipher, 1).await.is_err());
 
-    migrate_entries::<New, New, _>(backend.as_ref(), &cipher, &PEOPLE, 2, "upper", |new| {
+    let _ = migrate_entries::<New, New, _>(backend.as_ref(), &cipher, &PEOPLE, 2, "upper", |new| {
         Ok(Rewrite::Write(new))
     })
     .await

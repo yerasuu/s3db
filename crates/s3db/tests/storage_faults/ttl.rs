@@ -75,7 +75,7 @@ async fn an_entry_that_cannot_be_decrypted_is_reported_and_left_unclaimed() {
         let dir = tempfile::tempdir().unwrap();
         let (backend, cipher) = due_entry(dir.path()).await;
         let (sound, etag) = backend.get(ENTRY).await.unwrap();
-        backend
+        let _ = backend
             .put_cas(ENTRY, b"damaged".to_vec(), etag.as_deref())
             .await
             .unwrap();
@@ -86,7 +86,7 @@ async fn an_entry_that_cannot_be_decrypted_is_reported_and_left_unclaimed() {
                 "claim": { "entry_etag": damaged, "takeovers": 0 },
             });
             let (_, etag) = backend.get(DEADLINE).await.unwrap();
-            put_json(backend.as_ref(), DEADLINE, &marker, etag.as_deref(), &cipher)
+            let _ = put_json(backend.as_ref(), DEADLINE, &marker, etag.as_deref(), &cipher)
                 .await
                 .unwrap();
         }
@@ -114,7 +114,7 @@ async fn an_entry_that_cannot_be_decrypted_is_reported_and_left_unclaimed() {
             .unwrap();
         assert_eq!(sweep(&backend, &cipher, &soft()).await.unwrap().unarchivable, 1);
         let (_, damaged) = backend.get(ENTRY).await.unwrap();
-        backend.put_cas(ENTRY, sound, damaged.as_deref()).await.unwrap();
+        let _ = backend.put_cas(ENTRY, sound, damaged.as_deref()).await.unwrap();
         assert_expires_now(&backend, &cipher, &soft()).await;
     }
 }
@@ -221,7 +221,7 @@ async fn a_deadline_of_never_is_not_taken_for_an_unfinished_expiry() {
         .await
         .unwrap();
     // The superseded marker is dropped best-effort; here that didn't land.
-    backend.put_cas(&old_marker[0], body, None).await.unwrap();
+    let _ = backend.put_cas(&old_marker[0], body, None).await.unwrap();
 
     let report = sweep(&backend, &cipher, &hard()).await.unwrap();
     assert_eq!((report.expired, report.stale_markers), (0, 1));
@@ -340,7 +340,7 @@ async fn put_old_claim(backend: &Faulty, cipher: &Cipher) {
     let claim = ExpiryAt {
         expires_at_ms: u64::MAX,
     };
-    put_json(backend, DEADLINE, &claim, etag.as_deref(), cipher)
+    let _ = put_json(backend, DEADLINE, &claim, etag.as_deref(), cipher)
         .await
         .unwrap();
 }
@@ -449,7 +449,7 @@ async fn a_deadline_set_again_as_a_sweep_drops_its_marker_is_met() {
                 set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", at(9_000))
                     .await
                     .unwrap();
-                backend.put_cas(&due_marker, body, None).await.unwrap();
+                let _ = backend.put_cas(&due_marker, body, None).await.unwrap();
             }
             set_again_before_its_marker_goes(&backend, &cipher, &due_marker);
             let report = sweep(&backend, &cipher, &config).await.unwrap();

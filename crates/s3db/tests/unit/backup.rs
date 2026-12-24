@@ -18,7 +18,8 @@ async fn restore_cleans_up_its_progress_marker_once_complete() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path(), 51);
     let coll = Collection::new("widgets");
-    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
     backup_collection(
@@ -30,7 +31,7 @@ async fn restore_cleans_up_its_progress_marker_once_complete() {
     )
     .await
     .unwrap();
-    backend.delete(&coll.key("a").unwrap()).await.unwrap();
+    let _ = backend.delete(&coll.key("a").unwrap()).await.unwrap();
 
     restore_collection(
         Source::new(&backend, &cipher),
@@ -67,7 +68,7 @@ async fn restore_one_tombstone_refuses_a_name_that_would_escape_the_deleted_name
         purge_state: crate::collection::PurgeState::Purged,
         restore_etag: None,
     };
-    put_json(&backend, key, &tombstone, None, &cipher).await.unwrap();
+    let _ = put_json(&backend, key, &tombstone, None, &cipher).await.unwrap();
 
     let ctx = RestoreCtx {
         backup_backend: &backend,

@@ -263,7 +263,7 @@ pub(crate) async fn set_expiry_ms(
         // that an earlier attempt at the same deadline already created it. Not
         // before the check above, which tells a claim of v0.6.3 from a deadline of
         // `u64::MAX` by the marker this would create.
-        put_due(backend, cipher, &new_due, None).await?;
+        let _ = put_due(backend, cipher, &new_due, None).await?;
         // A claim doesn't say which due marker is its own; the next sweep finds
         // that one stale.
         let old_due = if reverse_etag.is_some()
@@ -445,7 +445,7 @@ pub(crate) async fn restore_expiry(
         && let Err(e) = open_json::<ReverseMarker>(&key, (sealed, None), cipher)
     {
         tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "replacing a deadline that can't be read with the backup's");
-        backend.delete_cas(&key, &etag).await?;
+        let _ = backend.delete_cas(&key, &etag).await?;
     }
     match backed_up {
         Some(expires_at_ms) => set_expiry_ms(backend, cipher, collection, name, expires_at_ms).await,

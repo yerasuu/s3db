@@ -22,7 +22,7 @@ async fn read(backend: &Arc<Faulty>, cipher: &Arc<Cipher>, name: &str) -> Option
 /// A part no manifest names, written long ago.
 async fn orphan(backend: &Faulty, name: &str) -> String {
     let key = format!("docs/.parts/{name}/0000000000001-deadbeef/0000");
-    backend.put_cas(&key, b"orphan".to_vec(), None).await.unwrap();
+    let _ = backend.put_cas(&key, b"orphan".to_vec(), None).await.unwrap();
     key
 }
 
@@ -128,12 +128,12 @@ async fn a_blob_with_a_broken_or_forged_manifest_is_deleted_alone() {
         built.generation = "b".to_string();
         built
     };
-    put_json(backend.as_ref(), MANIFEST, &forged, None, &cipher)
+    let _ = put_json(backend.as_ref(), MANIFEST, &forged, None, &cipher)
         .await
         .unwrap();
-    DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
-    backend.put_cas(MANIFEST, b"damaged".to_vec(), None).await.unwrap();
-    DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+    let _ = DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+    let _ = backend.put_cas(MANIFEST, b"damaged".to_vec(), None).await.unwrap();
+    let _ = DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
 
     assert_eq!(DOCS.list_names(backend.as_ref()).await.unwrap(), ["a/b"]);
     assert_eq!(read(&backend, &cipher, "a/b").await.as_deref(), Some(&b"a/b"[..]));
@@ -178,7 +178,7 @@ async fn a_forged_manifest_is_an_error_whatever_sizes_it_declares() {
     let (backend, _) = Faulty::new(dir.path());
     let backend: Arc<dyn Backend> = backend;
     let cipher = Arc::new(Cipher::disabled());
-    DOCS.put(backend.as_ref(), &cipher, "a", b"real", None).await.unwrap();
+    let _ = DOCS.put(backend.as_ref(), &cipher, "a", b"real", None).await.unwrap();
     let (real, _) = DOCS.head(backend.as_ref(), &cipher, "a").await.unwrap();
     let real = real.unwrap();
 
@@ -198,7 +198,7 @@ async fn a_forged_manifest_is_an_error_whatever_sizes_it_declares() {
             built
         };
         let (_, etag) = backend.get(MANIFEST).await.unwrap();
-        put_json(backend.as_ref(), MANIFEST, &forged, etag.as_deref(), &cipher)
+        let _ = put_json(backend.as_ref(), MANIFEST, &forged, etag.as_deref(), &cipher)
             .await
             .unwrap();
         let read = DOCS.get(&backend, &cipher, "a").await;
@@ -213,7 +213,7 @@ async fn a_blob_of_many_parts_is_assembled_in_order() {
     let (backend, cipher) = Faulty::new(dir.path());
     let blob = DOCS.with_part_bytes(3);
     let body: Vec<u8> = (0..100).collect();
-    blob.put(backend.as_ref(), &cipher, "a", &body, None).await.unwrap();
+    let _ = blob.put(backend.as_ref(), &cipher, "a", &body, None).await.unwrap();
     assert_eq!(read(&backend, &cipher, "a").await, Some(body));
 }
 

@@ -220,7 +220,7 @@ struct User {
 use crate::model::{User, UserIndexes}; // UserIndexes: only outside the struct's module
 use s3db::Entity;                      // the trait and the macro
 
-user.put(&backend, &cipher, None).await?;
+let created = user.put(&backend, &cipher, None).await?; // Cas::Conflict: the name is taken
 user.claim_email(&backend, &cipher).await?;
 let found = User::find_by_email(&backend, &cipher, "ana@example.com").await?;
 ```

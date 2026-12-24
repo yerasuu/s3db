@@ -568,7 +568,7 @@ async fn a_claim_overtaken_by_several_rebalances_is_held_by_its_claimant_or_by_n
         assert_eq!(resolve(&backend, &name).await, Some(owner("first")), "{name}");
         // The next name starts from the unsharded layout again.
         index().release(&backend, &cipher(), &name).await.unwrap();
-        inner.delete("ns/name/.shard-epoch.json").await.unwrap();
+        let _ = inner.delete("ns/name/.shard-epoch.json").await.unwrap();
     }
 }
 
@@ -719,7 +719,7 @@ async fn an_impossible_shard_layout_is_an_error() {
             prefix_bits,
             prev_prefix_bits,
         };
-        put_json(backend, &format!("ns/name/{EPOCH}"), &epoch, None, &cipher())
+        let _ = put_json(backend, &format!("ns/name/{EPOCH}"), &epoch, None, &cipher())
             .await
             .unwrap();
         let (idx, cipher) = (index(), cipher());

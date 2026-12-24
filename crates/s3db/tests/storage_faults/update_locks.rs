@@ -22,7 +22,7 @@ fn lock_key(data_key: &str) -> String {
 }
 
 async fn update_op(backend: &dyn Backend, cipher: &Cipher) -> UpdateOp {
-    put_json(backend, KEY, &1u32, None, cipher).await.unwrap();
+    let _ = put_json(backend, KEY, &1u32, None, cipher).await.unwrap();
     let (_, etag) = get_json::<u32>(backend, KEY, cipher).await.unwrap();
     UpdateOp::update(KEY.into(), &2u32, &etag.unwrap()).unwrap()
 }
@@ -39,7 +39,7 @@ async fn a_lock_landing_after_its_record_is_gone_is_freed() {
         txn_id: "gone".to_string(),
         acquired_at_ms: s3db::ttl::now_ms(),
     };
-    put_json(backend, &lock_key(KEY), &late, None, &cipher).await.unwrap();
+    let _ = put_json(backend, &lock_key(KEY), &late, None, &cipher).await.unwrap();
 
     // It could still belong to a running call, until it is older than `max_age`.
     recover_stale_updates(backend, &cipher, Duration::from_secs(60))
@@ -81,7 +81,7 @@ async fn an_old_lock_with_a_young_record_is_kept() {
             .to_string(),
         acquired_at_ms: 1,
     };
-    put_json(backend.as_ref(), &lock_key(KEY), &old, etag.as_deref(), &cipher)
+    let _ = put_json(backend.as_ref(), &lock_key(KEY), &old, etag.as_deref(), &cipher)
         .await
         .unwrap();
 
@@ -97,13 +97,13 @@ async fn a_broken_lock_does_not_stop_the_sweep() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
     let broken = lock_key("a");
-    backend.put_cas(&broken, b"garbage".to_vec(), None).await.unwrap();
+    let _ = backend.put_cas(&broken, b"garbage".to_vec(), None).await.unwrap();
     for (key, txn_id) in [("b", "../../escape"), ("c", ""), ("d", "gone")] {
         let lock = Lock {
             txn_id: txn_id.to_string(),
             acquired_at_ms: 1,
         };
-        put_json(backend.as_ref(), &lock_key(key), &lock, None, &cipher)
+        let _ = put_json(backend.as_ref(), &lock_key(key), &lock, None, &cipher)
             .await
             .unwrap();
     }
@@ -137,7 +137,7 @@ async fn a_write_failing_in_the_sweep_leaves_only_its_own_key_locked() {
     for key in others {
         assert_eq!(get_json::<u32>(backend, key, &cipher).await.unwrap().0, 2, "{key}");
         assert!(backend.get(&lock_key(key)).await.unwrap().1.is_none(), "{key}");
-        backend.delete(key).await.unwrap();
+        let _ = backend.delete(key).await.unwrap();
     }
 
     assert_eq!(

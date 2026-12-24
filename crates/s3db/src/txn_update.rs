@@ -224,6 +224,7 @@ pub enum UpdateState {
 /// What [`run_update`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
+#[must_use = "`state` says whether the update was applied"]
 pub struct UpdateReport {
     pub state: UpdateState,
     /// Keys where step 5 found an unlocked writer's value instead of the one

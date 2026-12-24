@@ -132,7 +132,7 @@ async fn a_restore_that_left_its_progress_behind_is_not_complete() {
             RestoreOptions::default().on_existing(OnExisting::Overwrite),
         )
     };
-    USERS.put(backend, &cipher, "a", &1u32, None).await.unwrap();
+    let _ = USERS.put(backend, &cipher, "a", &1u32, None).await.unwrap();
     backup_collection(
         Source::new(backend, &cipher),
         Destination::new(backend, &cipher),
@@ -167,7 +167,7 @@ async fn a_restore_whose_progress_went_without_a_reply_is_complete() {
     let (backend, cipher) = Faulty::new(dir.path());
     let backend = backend.as_ref();
     let (source, destination) = (Source::new(backend, &cipher), Destination::new(backend, &cipher));
-    USERS.put(backend, &cipher, "a", &1u32, None).await.unwrap();
+    let _ = USERS.put(backend, &cipher, "a", &1u32, None).await.unwrap();
     backup_collection(source, destination, &USERS, "daily", BackupOptions::default())
         .await
         .unwrap();

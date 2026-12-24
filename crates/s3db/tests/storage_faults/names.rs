@@ -13,9 +13,9 @@ async fn the_history_of_a_name_leaves_out_the_names_nested_under_it() {
     let (backend, cipher) = Faulty::new(dir.path());
     let mut archived = Vec::new();
     for name in ["acme", "acme/web"] {
-        REPOS.put(backend.as_ref(), &cipher, name, &1u32, None).await.unwrap();
+        let _ = REPOS.put(backend.as_ref(), &cipher, name, &1u32, None).await.unwrap();
         let (_, etag) = REPOS.get::<u32>(backend.as_ref(), &cipher, name).await.unwrap();
-        REPOS
+        let _ = REPOS
             .put(backend.as_ref(), &cipher, name, &2u32, etag.as_deref())
             .await
             .unwrap();
@@ -44,7 +44,7 @@ async fn the_history_of_a_name_leaves_out_the_names_nested_under_it() {
 async fn a_page_of_no_names_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
-    REPOS.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap();
+    let _ = REPOS.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap();
 
     for after in [None, Some("a")] {
         let err = REPOS.list_names_page(backend.as_ref(), after, 0).await.unwrap_err();

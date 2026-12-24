@@ -211,7 +211,7 @@ async fn an_entry_that_cannot_be_decrypted_is_only_overwritten_without_history()
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
     let lost = Cipher::derive("another passphrase", &[1u8; s3db::cipher::SALT_LEN]).unwrap();
-    put_json(backend.as_ref(), ENTRY, &1u32, None, &lost).await.unwrap();
+    let _ = put_json(backend.as_ref(), ENTRY, &1u32, None, &lost).await.unwrap();
     let etag = backend.get(ENTRY).await.unwrap().1;
 
     let refused = COUNTERS

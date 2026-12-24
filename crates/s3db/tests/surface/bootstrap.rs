@@ -51,9 +51,9 @@ async fn deleting_the_config_of_a_populated_bucket_refuses_to_re_key() {
     let sealed = cipher
         .seal("users/alice.json", b"secret", CompressionStrategy::None)
         .unwrap();
-    backend.put_cas("users/alice.json", sealed, None).await.unwrap();
+    let _ = backend.put_cas("users/alice.json", sealed, None).await.unwrap();
 
-    backend.delete(ENCRYPTION_META_KEY).await.unwrap();
+    let _ = backend.delete(ENCRYPTION_META_KEY).await.unwrap();
 
     let err = get_or_create_cipher(&backend, "pw").await.unwrap_err();
     let msg = format!("{err:#}");
@@ -63,7 +63,7 @@ async fn deleting_the_config_of_a_populated_bucket_refuses_to_re_key() {
 #[tokio::test]
 async fn adopting_a_populated_bucket_works_when_asked_for_explicitly() {
     let (_dir, backend) = temp_backend();
-    backend
+    let _ = backend
         .put_cas("preexisting.bin", b"not ours".to_vec(), None)
         .await
         .unwrap();

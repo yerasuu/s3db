@@ -39,7 +39,8 @@ async fn discovers_lists_and_reads_a_collection() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put(&backend, &cipher, "alice", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "alice", &Widget { count: 1 }, None)
         .await
         .unwrap();
 
@@ -84,7 +85,7 @@ async fn a_raw_binary_field_becomes_a_base64_string_instead_of_failing_the_whole
         name: "alice".to_string(),
         id: vec![0xDE, 0xAD, 0xBE, 0xEF],
     };
-    coll.put(&backend, &cipher, "one", &value, None).await.unwrap();
+    let _ = coll.put(&backend, &cipher, "one", &value, None).await.unwrap();
 
     let backend: Arc<dyn Backend> = Arc::new(backend);
     let state = AppState { backend, cipher };

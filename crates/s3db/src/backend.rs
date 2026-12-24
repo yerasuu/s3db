@@ -238,6 +238,7 @@ pub(crate) async fn watch_delete<F: Future>(delete: F) -> (F::Output, Vec<String
 
 /// Result of a compare-and-swap write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a `Conflict` means the write did not land"]
 pub enum Cas {
     Ok,
     /// `key` isn't in the state the write expected, which doesn't prove that the
@@ -261,6 +262,7 @@ pub enum Cas {
 /// confirmed, same as a 200).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
+#[must_use = "`confirmed < attempted` means some keys are still there"]
 pub struct DeleteOutcome {
     pub attempted: usize,
     pub confirmed: usize,

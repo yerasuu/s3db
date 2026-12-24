@@ -310,7 +310,7 @@ async fn resolve_range_refuses_a_stored_value_nested_too_deeply() {
     let sealed = cipher
         .seal(&key, &plain, s3db::cipher::CompressionStrategy::None)
         .unwrap();
-    s3db::Backend::put_cas(&backend, &key, sealed, None).await.unwrap();
+    let _ = s3db::Backend::put_cas(&backend, &key, sealed, None).await.unwrap();
 
     let found = idx
         .resolve_range::<serde_json::Value>(&backend, &cipher, "01", "07")

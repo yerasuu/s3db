@@ -91,7 +91,7 @@ async fn recover_stale_rolls_back_an_abandoned_transaction() {
         swept_at_ms: None,
         ended: false,
     };
-    put_json(&backend, &txn_key(&record.txn_id), &record, None, &cipher)
+    let _ = put_json(&backend, &txn_key(&record.txn_id), &record, None, &cipher)
         .await
         .unwrap();
     // Simulates the real partial-apply a crashed `run` would leave behind.

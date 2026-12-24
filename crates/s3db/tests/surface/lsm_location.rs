@@ -43,7 +43,7 @@ async fn resolve_finds_a_backend_registered_under_the_locations_id() {
     let resolved = registry.resolve(&TableLocation::new("audit_log")).unwrap();
     // Same underlying backend -- a fresh write through the resolved handle
     // must be visible through the original one.
-    resolved.put_cas("k", b"v".to_vec(), None).await.unwrap();
+    let _ = resolved.put_cas("k", b"v".to_vec(), None).await.unwrap();
     assert_eq!(backend.get("k").await.unwrap().0, b"v");
 }
 

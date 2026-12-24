@@ -130,7 +130,7 @@ async fn fill(backend: &Arc<dyn Backend>, cipher: &Cipher, dir: &Path) {
         .unwrap();
     BY_ROLE.add_member(b, cipher, "admin", "ana").await.unwrap();
     BY_EMAIL.claim_once(b, cipher, "ana@example.org", &"ana").await.unwrap();
-    AVATARS.put(b, cipher, "ana", &[7; 2500], None).await.unwrap();
+    let _ = AVATARS.put(b, cipher, "ana", &[7; 2500], None).await.unwrap();
     backup_collection(
         Source::new(b, cipher),
         Destination::new(b, cipher),
@@ -151,7 +151,8 @@ async fn fill(backend: &Arc<dyn Backend>, cipher: &Cipher, dir: &Path) {
     let (plain, sealed) = (dir.join("plain"), dir.join("sealed"));
     std::fs::write(&plain, vec![3; 4 * 1024 * 1024 + 1]).unwrap();
     cipher.seal_stream("packs/1", &plain, &sealed).await.unwrap();
-    b.put_cas("packs/1", std::fs::read(&sealed).unwrap(), None)
+    let _ = b
+        .put_cas("packs/1", std::fs::read(&sealed).unwrap(), None)
         .await
         .unwrap();
 }
@@ -329,7 +330,7 @@ async fn an_object_over_the_decompression_limit_counts_and_moves_too() {
         .unwrap()
         .reseal("k", &sealed)
         .unwrap();
-    bucket.put_cas("k", sealed, None).await.unwrap();
+    let _ = bucket.put_cas("k", sealed, None).await.unwrap();
     let old = ring.active_key_id().to_string();
     rotate(bucket.as_ref(), &mut ring, "p2").await.unwrap();
 
@@ -371,7 +372,7 @@ async fn sstables_are_part_of_the_scan() {
 async fn an_object_no_key_opens_blocks_forgetting_until_told_otherwise() {
     let dir = tempfile::tempdir().unwrap();
     let (bucket, ring, old) = rotated(dir.path(), &[]).await;
-    bucket.put_cas("stray", b"not ours".to_vec(), None).await.unwrap();
+    let _ = bucket.put_cas("stray", b"not ours".to_vec(), None).await.unwrap();
 
     let usage = scan_key_usage(bucket.as_ref(), &ring, &old, "").await.unwrap();
     assert!(!usage.is_unused());
@@ -407,7 +408,7 @@ async fn forgetting_is_as_careful_once_the_ring_dropped_the_key() {
     // The archived version and the creation time are the ones left.
     let left = ring.cipher().unwrap();
     assert_eq!(get(bucket.as_ref(), &left, "a").await, Some(2));
-    bucket.delete("notes/.created/a.json").await.unwrap();
+    let _ = bucket.delete("notes/.created/a.json").await.unwrap();
     forget_key(bucket.as_ref(), &ring, &old).await.unwrap();
 }
 
@@ -430,7 +431,7 @@ async fn what_something_unfinished_relies_on_is_left_alone() {
     let b = backend.as_ref();
     let old_cipher = ring.cipher().unwrap();
     for name in ["deleted", "in-txn", "plain"] {
-        NOTES.put(b, &old_cipher, name, &1u32, None).await.unwrap();
+        let _ = NOTES.put(b, &old_cipher, name, &1u32, None).await.unwrap();
     }
     let etag = b.get("notes/deleted.json").await.unwrap().1;
     let owed = {
@@ -439,7 +440,7 @@ async fn what_something_unfinished_relies_on_is_left_alone() {
         built.purge_state = PurgeState::Pending;
         built
     };
-    put_json(b, "notes/.deleted/deleted.json", &owed, None, &old_cipher)
+    let _ = put_json(b, "notes/.deleted/deleted.json", &owed, None, &old_cipher)
         .await
         .unwrap();
     let record = Record {
@@ -449,7 +450,7 @@ async fn what_something_unfinished_relies_on_is_left_alone() {
             value: 1,
         }],
     };
-    put_json(b, ".conf/txn/1.json", &record, None, &old_cipher)
+    let _ = put_json(b, ".conf/txn/1.json", &record, None, &old_cipher)
         .await
         .unwrap();
     let mut lease = s3db::lsm::WriterLease::acquire(b, &old_cipher, "rows", "me", Duration::from_secs(60))
@@ -478,7 +479,7 @@ async fn what_something_unfinished_relies_on_is_left_alone() {
     lease.renew(b, &cipher).await.unwrap();
     assert!(NOTES.retry_pending_purge(b, &cipher, "deleted").await.unwrap());
     assert_eq!(b.get("notes/deleted.json").await.unwrap().1, None);
-    b.delete(".conf/txn/1.json").await.unwrap();
+    let _ = b.delete(".conf/txn/1.json").await.unwrap();
     let report = reencrypt(b, &ring, NO_LIMIT).await.unwrap();
     assert!(report.is_complete(), "{report:?}");
     forget_key(b, &ring, &old).await.unwrap();
@@ -490,7 +491,7 @@ async fn an_object_over_the_given_size_is_reported_and_not_read() {
     let (bucket, mut ring) = bucket(dir.path()).await;
     let big = |cipher: &Cipher, key: &str| cipher.seal(key, &[1; 5000], CompressionStrategy::None).unwrap();
     let sealed = big(ring.active_only(), "big");
-    bucket.put_cas("big", sealed.clone(), None).await.unwrap();
+    let _ = bucket.put_cas("big", sealed.clone(), None).await.unwrap();
     rotate(bucket.as_ref(), &mut ring, "p2").await.unwrap();
 
     let report = reencrypt(bucket.as_ref(), &ring, 4000).await.unwrap();
@@ -523,10 +524,10 @@ async fn a_value_set_aside_moves_to_the_new_key() {
         ".conf/txn-update/.locks/{}.json",
         base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, key)
     );
-    put_json(b, ".conf/txn-update/00.json", &record, None, &old_cipher)
+    let _ = put_json(b, ".conf/txn-update/00.json", &record, None, &old_cipher)
         .await
         .unwrap();
-    put_json(b, &lock_key, &lock, None, &old_cipher).await.unwrap();
+    let _ = put_json(b, &lock_key, &lock, None, &old_cipher).await.unwrap();
     let swept = s3db::recover_stale_updates(b, &old_cipher, Duration::ZERO).await;
     assert_eq!(swept.unwrap(), 1);
 

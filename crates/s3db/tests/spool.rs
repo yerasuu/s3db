@@ -82,7 +82,7 @@ impl Backend for Flaky {
                 self.inner.put_cas(key, body, expected_etag).await
             }
             FirstPut::LoseReply => {
-                self.inner.put_cas(key, body, expected_etag).await?;
+                let _ = self.inner.put_cas(key, body, expected_etag).await?;
                 Err(anyhow!("connection reset after the request was sent"))
             }
             FirstPut::Fail => Err(anyhow!("remote unreachable")),
@@ -217,9 +217,9 @@ async fn a_landed_create_with_a_lost_reply_is_not_resurrected_after_a_delete() {
     let put = spooled.put_cas("k", b"value".to_vec(), None).await;
     assert_eq!(put.unwrap(), Cas::Ok, "the write landed, and the caller is told so");
     // Another process, which never saw this spool, deletes the key.
-    store.delete("k").await.unwrap();
+    let _ = store.delete("k").await.unwrap();
 
-    spooled.recover_pending().await.unwrap();
+    let _ = spooled.recover_pending().await.unwrap();
     assert_eq!(store.get("k").await.unwrap().1, None, "a deleted key must stay deleted");
 }
 
@@ -235,7 +235,7 @@ async fn a_delete_through_the_spool_supersedes_a_queued_create() {
 
     assert!(spooled.put_cas("k", b"value".to_vec(), None).await.is_err());
     flaky.down.store(false, Ordering::SeqCst);
-    spooled.delete("k").await.unwrap();
+    let _ = spooled.delete("k").await.unwrap();
 
     assert_eq!(spooled.recover_pending().await.unwrap(), RecoveryReport::default());
     assert_eq!(store.get("k").await.unwrap().1, None, "a deleted key must stay deleted");

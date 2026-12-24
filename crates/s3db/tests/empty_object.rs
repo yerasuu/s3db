@@ -35,7 +35,7 @@ async fn an_emptied_object_is_an_error_not_a_default_value() {
             name: "alice".into(),
             admin: false,
         };
-        users.put(&backend, &cipher, "alice", &alice, None).await.unwrap();
+        let _ = users.put(&backend, &cipher, "alice", &alice, None).await.unwrap();
 
         let key = users.key("alice").unwrap();
         let (_, etag) = backend.get(&key).await.unwrap();
@@ -66,7 +66,7 @@ async fn an_object_that_does_not_open_is_named_in_the_error() {
     let dir = tempfile::tempdir().unwrap();
     let backend = backend(dir.path());
     let written = Cipher::from_key(&[7; 32], Default::default());
-    put_json(&backend, "users/alice", &User::default(), None, &written)
+    let _ = put_json(&backend, "users/alice", &User::default(), None, &written)
         .await
         .unwrap();
 

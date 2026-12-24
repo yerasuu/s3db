@@ -152,16 +152,16 @@ async fn a_value_set_aside_and_resolved_does_not_come_back() {
     let dir = tempfile::tempdir().unwrap();
     let backend = files(dir.path());
     let backend = &*backend;
-    put_json(backend, "data/m", &7i64, None, &cipher()).await.unwrap();
+    let _ = put_json(backend, "data/m", &7i64, None, &cipher()).await.unwrap();
     leave_update(backend, "Committed", &["data//b", "data/m/x"]).await;
 
     tokio::time::sleep(Duration::from_millis(5)).await;
     assert!(recover_stale_updates(backend, &cipher(), MAX_AGE).await.is_err());
     assert_eq!(set_aside(backend, 0).await, ("data//b".into(), 1));
-    backend.delete(ASIDE).await.unwrap();
+    let _ = backend.delete(ASIDE).await.unwrap();
     assert!(recover_stale_updates(backend, &cipher(), MAX_AGE).await.is_err());
 
-    backend.delete("data/m").await.unwrap();
+    let _ = backend.delete("data/m").await.unwrap();
     assert_eq!(sweep_updates(backend).await, 1);
     assert_eq!(keys(backend).await, ["data/m/x"]);
 }
@@ -185,7 +185,7 @@ async fn a_committed_value_with_a_name_too_long_is_set_aside() {
 async fn finishing_an_update_does_not_write_through_an_alias() {
     let dir = tempfile::tempdir().unwrap();
     let backend = files(dir.path());
-    put_json(&*backend, "data/b", &7i64, None, &cipher()).await.unwrap();
+    let _ = put_json(&*backend, "data/b", &7i64, None, &cipher()).await.unwrap();
     leave_update(&*backend, "Committed", &["data//b", "data/z"]).await;
 
     assert_eq!(sweep_updates(&*backend).await, 1);
@@ -291,7 +291,7 @@ async fn a_run_clashing_with_a_stored_key_is_undone() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let backend = files(dir.path());
-        put_json(&*backend, stored, &7i64, None, &cipher()).await.unwrap();
+        let _ = put_json(&*backend, stored, &7i64, None, &cipher()).await.unwrap();
         let ops = ["!first", key].map(|key| TxnOp::create(key.into(), &1i64).unwrap());
         assert!(txn::run(&*backend, &cipher(), ops.into()).await.is_err(), "{key}");
 
@@ -318,14 +318,14 @@ async fn a_run_creating_a_key_below_another_is_undone() {
 async fn a_committed_update_blocked_by_a_stored_key_keeps_its_value() {
     let dir = tempfile::tempdir().unwrap();
     let backend = files(dir.path());
-    put_json(&*backend, "data/a", &7i64, None, &cipher()).await.unwrap();
+    let _ = put_json(&*backend, "data/a", &7i64, None, &cipher()).await.unwrap();
     leave_update(&*backend, "Committed", &["data/a/b"]).await;
 
     tokio::time::sleep(Duration::from_millis(5)).await;
     assert!(recover_stale_updates(&*backend, &cipher(), MAX_AGE).await.is_err());
     assert_eq!(number(&*backend, "data/a").await, 7);
 
-    backend.delete("data/a").await.unwrap();
+    let _ = backend.delete("data/a").await.unwrap();
     assert_eq!(sweep_updates(&*backend).await, 1);
     assert_eq!(keys(&*backend).await, ["data/a/b"]);
     assert_eq!(number(&*backend, "data/a/b").await, 1);
@@ -338,7 +338,7 @@ async fn a_blocked_key_does_not_hold_up_the_rest_of_its_update() {
     let dir = tempfile::tempdir().unwrap();
     let backend = files(dir.path());
     let backend = &*backend;
-    put_json(backend, "data/m", &7i64, None, &cipher()).await.unwrap();
+    let _ = put_json(backend, "data/m", &7i64, None, &cipher()).await.unwrap();
     leave_update(backend, "Committed", &["data/a", "data/b", "data/m/x", "data/z"]).await;
 
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -358,13 +358,13 @@ async fn a_blocked_key_does_not_hold_up_the_rest_of_its_update() {
     let etag = backend.get("data/a").await.unwrap().1;
     let stored = put_json(backend, "data/a", &5i64, etag.as_deref(), &cipher()).await;
     assert_eq!(stored.unwrap(), Cas::Ok);
-    backend.delete("data/b").await.unwrap();
+    let _ = backend.delete("data/b").await.unwrap();
     let etag = backend.get("data/z").await.unwrap().1.unwrap();
     let newer = vec![UpdateOp::update("data/z".into(), &6i64, &etag).unwrap()];
     assert!(run_update(backend, &cipher(), newer).await.unwrap().is_committed());
     assert!(recover_stale_updates(backend, &cipher(), MAX_AGE).await.is_err());
 
-    backend.delete("data/m").await.unwrap();
+    let _ = backend.delete("data/m").await.unwrap();
     assert_eq!(sweep_updates(backend).await, 1);
     assert_eq!(keys(backend).await, ["data/a", "data/m/x", "data/z"]);
     for (key, value) in [("data/a", 5), ("data/m/x", 1), ("data/z", 6)] {
@@ -382,9 +382,9 @@ async fn a_committed_value_blocked_by_a_directory_is_set_aside() {
             let backend = &**backend;
             let stored = format!("data/{round}/b");
             let blocked = format!("data/{round}");
-            put_json(backend, &stored, &7i64, None, &cipher()).await.unwrap();
+            let _ = put_json(backend, &stored, &7i64, None, &cipher()).await.unwrap();
             if deleted {
-                backend.delete(&stored).await.unwrap();
+                let _ = backend.delete(&stored).await.unwrap();
             }
             leave_update(backend, "Committed", &[&blocked, "data/z"]).await;
 
@@ -398,7 +398,7 @@ async fn a_committed_value_blocked_by_a_directory_is_set_aside() {
             }
             assert_eq!(keys(backend).await, left);
             for key in left {
-                backend.delete(&key).await.unwrap();
+                let _ = backend.delete(&key).await.unwrap();
             }
         }
     }
@@ -424,7 +424,7 @@ async fn of_two_committed_keys_that_clash_the_lower_one_is_set_aside() {
 async fn a_key_below_one_that_was_set_aside_is_written() {
     let dir = tempfile::tempdir().unwrap();
     let backend = files(dir.path());
-    put_json(&*backend, "data/a/x", &7i64, None, &cipher()).await.unwrap();
+    let _ = put_json(&*backend, "data/a/x", &7i64, None, &cipher()).await.unwrap();
     leave_update(&*backend, "Committed", &["data/a", "data/a/b"]).await;
 
     assert_eq!(sweep_updates(&*backend).await, 1);
@@ -440,7 +440,7 @@ async fn a_value_set_aside_is_not_left_in_the_spool() {
     let dir = tempfile::tempdir().unwrap();
     let spool = tempfile::tempdir().unwrap();
     let backend = SpooledBackend::new(files(dir.path()), spool.path());
-    put_json(&backend, "data/a/x", &7i64, None, &cipher()).await.unwrap();
+    let _ = put_json(&backend, "data/a/x", &7i64, None, &cipher()).await.unwrap();
     leave_update(&backend, "Committed", &["data/a"]).await;
 
     assert_eq!(sweep_updates(&backend).await, 1);

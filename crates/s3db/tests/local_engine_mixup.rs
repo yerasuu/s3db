@@ -20,7 +20,7 @@ fn redb(root: &Path) -> RedbBackend {
 #[tokio::test]
 async fn redb_refuses_a_files_directory_and_creates_nothing_in_it() {
     let dir = tempfile::tempdir().unwrap();
-    files(dir.path())
+    let _ = files(dir.path())
         .put_cas("nested/a", b"one".to_vec(), None)
         .await
         .unwrap();
@@ -38,7 +38,7 @@ async fn redb_refuses_a_files_directory_and_creates_nothing_in_it() {
 async fn a_database_with_nothing_committed_counts_for_neither_engine() {
     let dir = tempfile::tempdir().unwrap();
     let store = files(dir.path());
-    store.put_cas("a", b"one".to_vec(), None).await.unwrap();
+    let _ = store.put_cas("a", b"one".to_vec(), None).await.unwrap();
     drop(redb::Database::create(dir.path().join("s3db.redb")).unwrap());
 
     assert_eq!(store.get("a").await.unwrap().0, b"one");
@@ -53,7 +53,7 @@ async fn files_refuses_a_redb_directory() {
     assert!(store.list_prefix("").await.unwrap().is_empty());
 
     let database = redb(dir.path());
-    database.put_cas("a", b"one".to_vec(), None).await.unwrap();
+    let _ = database.put_cas("a", b"one".to_vec(), None).await.unwrap();
     // Open by its owner, then closed, and by a `files` backend built before
     // the database existed, like a process still running during a migration.
     store.list_prefix("").await.unwrap_err();
@@ -75,7 +75,7 @@ async fn the_database_name_is_not_an_object_of_the_files_engine() {
     assert!(store.list_prefix("").await.unwrap().is_empty());
     assert_eq!(store.get("s3db.redb").await.unwrap(), (Vec::new(), None));
     store.put_cas("s3db.redb", b"x".to_vec(), None).await.unwrap_err();
-    store.delete("s3db.redb").await.unwrap();
+    let _ = store.delete("s3db.redb").await.unwrap();
     assert!(dir.path().join("s3db.redb").exists());
 }
 

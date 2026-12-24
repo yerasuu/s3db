@@ -39,8 +39,8 @@ fn run(root: &std::path::Path, args: &[&str]) -> Output {
 async fn migrate_moves_every_key_and_reads_back_identical_on_redb() {
     let dir = tempfile::tempdir().unwrap();
     let files = files_backend(dir.path());
-    files.put_cas("a", b"one".to_vec(), None).await.unwrap();
-    files.put_cas("nested/b", b"two".to_vec(), None).await.unwrap();
+    let _ = files.put_cas("a", b"one".to_vec(), None).await.unwrap();
+    let _ = files.put_cas("nested/b", b"two".to_vec(), None).await.unwrap();
 
     let out = run(dir.path(), &[]);
 
@@ -67,13 +67,13 @@ async fn migrate_keeps_etags_and_never_reissues_a_deleted_one() {
     const AHEAD: u64 = 1 << 60;
     let dir = tempfile::tempdir().unwrap();
     let files = files_backend(dir.path());
-    files.put_cas("kept", b"v1".to_vec(), None).await.unwrap();
+    let _ = files.put_cas("kept", b"v1".to_vec(), None).await.unwrap();
     let first = files.get("kept").await.unwrap().1.unwrap();
-    files.put_cas("kept", b"v2".to_vec(), Some(&first)).await.unwrap();
+    let _ = files.put_cas("kept", b"v2".to_vec(), Some(&first)).await.unwrap();
     let current = files.get("kept").await.unwrap().1.unwrap();
     std::fs::write(dir.path().join("gone"), b"old").unwrap();
     std::fs::write(dir.path().join("gone.s3dbrev"), AHEAD.to_string()).unwrap();
-    files.delete("gone").await.unwrap();
+    let _ = files.delete("gone").await.unwrap();
 
     let out = run(dir.path(), &[]);
 
@@ -84,7 +84,7 @@ async fn migrate_keeps_etags_and_never_reissues_a_deleted_one() {
         redb.put_cas("kept", b"v3".to_vec(), Some(&current)).await.unwrap(),
         Cas::Ok
     );
-    redb.put_cas("gone", b"new".to_vec(), None).await.unwrap();
+    let _ = redb.put_cas("gone", b"new".to_vec(), None).await.unwrap();
     let recreated: u64 = redb.get("gone").await.unwrap().1.unwrap().parse().unwrap();
     assert!(recreated > AHEAD, "{recreated}");
 }
@@ -93,7 +93,7 @@ async fn migrate_keeps_etags_and_never_reissues_a_deleted_one() {
 async fn dry_run_reports_the_count_but_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let files = files_backend(dir.path());
-    files.put_cas("a", b"one".to_vec(), None).await.unwrap();
+    let _ = files.put_cas("a", b"one".to_vec(), None).await.unwrap();
 
     let out = run(dir.path(), &["--dry-run"]);
 
@@ -122,7 +122,7 @@ async fn an_empty_bucket_has_nothing_to_migrate() {
 async fn migrate_loads_only_keys() {
     let dir = tempfile::tempdir().unwrap();
     let files = files_backend(dir.path());
-    files.put_cas("nested/a", b"one".to_vec(), None).await.unwrap();
+    let _ = files.put_cas("nested/a", b"one".to_vec(), None).await.unwrap();
     std::fs::write(dir.path().join(".s3db-tmp-Ab12Cd"), b"half a write").unwrap();
     std::fs::write(dir.path().join("nested/.s3db-tmp-Ef34Gh"), b"another").unwrap();
     std::fs::write(dir.path().join("s3db.redb"), b"").unwrap();
@@ -152,7 +152,7 @@ async fn migrate_prints_names_escaped() {
     std::fs::write(dir.path().join(format!(".s3db-tmp-{hostile}")), b"half").unwrap();
     std::fs::write(dir.path().join(format!(".s3db-tmp-{hostile}.s3dbrev")), b"1").unwrap();
     let files = files_backend(dir.path());
-    files.put_cas("a", b"one".to_vec(), None).await.unwrap();
+    let _ = files.put_cas("a", b"one".to_vec(), None).await.unwrap();
     let raw = |c: char| (c.is_control() && c != '\n') || c == '\u{202e}';
     let forged = |text: &str| text.lines().any(|line| line.starts_with("INJECTED"));
 
@@ -162,7 +162,7 @@ async fn migrate_prints_names_escaped() {
     assert!(out.stdout.contains("\\u{202e}"), "{:?}", out.stdout);
 
     // A key that can't be read ends the run with its name in the error.
-    files.put_cas(hostile, b"two".to_vec(), None).await.unwrap();
+    let _ = files.put_cas(hostile, b"two".to_vec(), None).await.unwrap();
     std::fs::write(dir.path().join(format!("{hostile}.s3dbrev")), b"garbage").unwrap();
     let out = run(dir.path(), &[]);
     assert!(!out.success, "{}", out.stdout);

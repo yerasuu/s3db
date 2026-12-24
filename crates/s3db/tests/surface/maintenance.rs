@@ -23,12 +23,12 @@ async fn run_sweeps_every_registered_collection() {
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let widgets = Collection::new("widgets");
     let gadgets = Collection::new("gadgets");
-    widgets
+    let _ = widgets
         .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
     widgets.delete(&backend, &cipher, "a").await.unwrap();
-    gadgets
+    let _ = gadgets
         .put(&backend, &cipher, "b", &Widget { count: 2 }, None)
         .await
         .unwrap();
@@ -59,11 +59,11 @@ async fn the_scanner_also_expires_due_entries() {
 
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
-    SESSIONS
+    let _ = SESSIONS
         .put(&backend, &cipher, "gone", &Session { token: "x".into() }, None)
         .await
         .unwrap();
-    SESSIONS
+    let _ = SESSIONS
         .put(&backend, &cipher, "kept", &Session { token: "y".into() }, None)
         .await
         .unwrap();

@@ -207,7 +207,7 @@ async fn what_it_deleted_is_migrated_with_the_rest_of_the_history() {
         let dir = tempfile::tempdir().unwrap();
         let bucket = Bucket::new(dir.path(), cipher, &PLAIN).await;
         bucket.delete_unconfirmed("a").await;
-        bucket.migrate().await.unwrap();
+        let _ = bucket.migrate().await.unwrap();
         let rename = |old: Old| Ok(Rewrite::Write(New { display: old.full_name }));
         let report = migrate_history(bucket.backend.as_ref(), &bucket.cipher, &PLAIN, 1, "rename", rename).await;
         assert!(report.unwrap().is_clean());
@@ -301,7 +301,7 @@ async fn a_value_written_after_the_migrated_one_stays() {
         bucket
             .backend
             .next(Op::Put, "people/b.json", Fault::After(Box::pin(write)));
-        bucket.migrate().await.unwrap();
+        let _ = bucket.migrate().await.unwrap();
         assert!(!bucket.backend.has_faults());
         bucket.sweep().await;
         assert_eq!(bucket.display("a").await.as_deref(), Some("A"));

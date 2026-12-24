@@ -62,7 +62,7 @@ async fn an_expired_lease_can_be_taken_over() {
         built.ttl_ms = 10;
         built
     };
-    s3db::payload::put_json(backend.as_ref(), "rows/WRITER-LEASE.json", &stale, None, &cipher)
+    let _ = s3db::payload::put_json(backend.as_ref(), "rows/WRITER-LEASE.json", &stale, None, &cipher)
         .await
         .unwrap();
 
@@ -99,7 +99,7 @@ async fn renewing_a_lease_that_was_taken_over_fails() {
     let (_record, etag) = s3db::payload::get_json::<LeaseRecord>(backend.as_ref(), "rows/WRITER-LEASE.json", &cipher)
         .await
         .unwrap();
-    s3db::payload::put_json(
+    let _ = s3db::payload::put_json(
         backend.as_ref(),
         "rows/WRITER-LEASE.json",
         &{
@@ -155,7 +155,7 @@ async fn releasing_a_lease_someone_else_now_holds_does_nothing() {
     let (_record, etag) = s3db::payload::get_json::<LeaseRecord>(backend.as_ref(), "rows/WRITER-LEASE.json", &cipher)
         .await
         .unwrap();
-    s3db::payload::put_json(
+    let _ = s3db::payload::put_json(
         backend.as_ref(),
         "rows/WRITER-LEASE.json",
         &{

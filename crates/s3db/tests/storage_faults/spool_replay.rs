@@ -153,7 +153,7 @@ async fn a_create_answered_with_an_unexplained_conflict_does_not_come_back() {
     assert!(!faulty.has_faults());
     let other = faulty.sibling();
     assert!(other.get(KEY).await.unwrap().1.is_some());
-    other.delete(KEY).await.unwrap();
+    let _ = other.delete(KEY).await.unwrap();
 
     let report = stack.spool.unwrap().recover_pending().await.unwrap();
 
@@ -176,7 +176,7 @@ async fn a_replayed_create_answered_with_an_unexplained_conflict_is_not_replayed
     let first = spool.recover_pending().await.unwrap();
     assert!(!faulty.has_faults());
     let other = faulty.sibling();
-    other.delete(KEY).await.unwrap();
+    let _ = other.delete(KEY).await.unwrap();
 
     let second = spool.recover_pending().await.unwrap();
 

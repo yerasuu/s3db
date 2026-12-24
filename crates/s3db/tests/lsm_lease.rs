@@ -423,7 +423,7 @@ async fn a_flush_does_not_publish_once_its_lease_is_lost() {
 
     let losing_the_lease = async {
         backend.arrived.acquire().await.unwrap().forget();
-        backend.inner.delete("t/WRITER-LEASE.json").await.unwrap();
+        let _ = backend.inner.delete("t/WRITER-LEASE.json").await.unwrap();
         backend.take_over().await;
         table.renew_lease().await.unwrap_err();
         backend.let_go.add_permits(1);
@@ -523,8 +523,8 @@ async fn a_single_process_writer_is_refused_when_the_lease_cannot_be_read() {
     assert!(error.contains("connection reset"), "{error}");
 
     for damaged in [b"not a lease".to_vec(), Vec::new()] {
-        backend.inner.delete("t/WRITER-LEASE.json").await.unwrap();
-        backend
+        let _ = backend.inner.delete("t/WRITER-LEASE.json").await.unwrap();
+        let _ = backend
             .inner
             .put_cas("t/WRITER-LEASE.json", damaged, None)
             .await

@@ -75,7 +75,7 @@ async fn a_second_get_is_served_from_cache() {
         inner: local(dir.path()),
         gets: AtomicUsize::new(0),
     });
-    counting.put_cas("k", b"v1".to_vec(), None).await.unwrap();
+    let _ = counting.put_cas("k", b"v1".to_vec(), None).await.unwrap();
     let cached = CachedBackend::new(counting.clone(), CacheConfig::default());
 
     cached.get("k").await.unwrap();
@@ -90,11 +90,11 @@ async fn put_cas_refreshes_the_cache_with_confirmed_bytes() {
         inner: local(dir.path()),
         gets: AtomicUsize::new(0),
     });
-    counting.put_cas("k", b"v1".to_vec(), None).await.unwrap();
+    let _ = counting.put_cas("k", b"v1".to_vec(), None).await.unwrap();
     let cached = CachedBackend::new(counting.clone(), CacheConfig::default());
     let (_, etag) = cached.get("k").await.unwrap();
 
-    cached.put_cas("k", b"v2".to_vec(), etag.as_deref()).await.unwrap();
+    let _ = cached.put_cas("k", b"v2".to_vec(), etag.as_deref()).await.unwrap();
     // The confirmed write-through refresh is the driver's only other hit --
     // not yet a fresh read after this point.
     assert_eq!(counting.gets.load(Ordering::SeqCst), 2);
@@ -115,7 +115,7 @@ async fn put_cas_conflict_invalidates_instead_of_caching() {
         inner: local(dir.path()),
         gets: AtomicUsize::new(0),
     });
-    counting.put_cas("k", b"v1".to_vec(), None).await.unwrap();
+    let _ = counting.put_cas("k", b"v1".to_vec(), None).await.unwrap();
     let cached = CachedBackend::new(counting.clone(), CacheConfig::default());
     cached.get("k").await.unwrap(); // cache: {k: v1}, gets=1
 
@@ -138,7 +138,7 @@ async fn disk_backing_survives_the_memory_cache_never_seeing_it() {
         inner: local(backend_dir.path()),
         gets: AtomicUsize::new(0),
     });
-    counting.put_cas("a/b/k", b"v1".to_vec(), None).await.unwrap();
+    let _ = counting.put_cas("a/b/k", b"v1".to_vec(), None).await.unwrap();
     let cached = CachedBackend::new(counting.clone(), {
         let mut built = CacheConfig::default();
         built.max_entries = 10;
@@ -172,7 +172,7 @@ async fn redb_backing_survives_the_memory_cache_never_seeing_it() {
         inner: local(backend_dir.path()),
         gets: AtomicUsize::new(0),
     });
-    counting.put_cas("a/b/k", b"v1".to_vec(), None).await.unwrap();
+    let _ = counting.put_cas("a/b/k", b"v1".to_vec(), None).await.unwrap();
     let cached = CachedBackend::new(counting.clone(), {
         let mut built = CacheConfig::default();
         built.max_entries = 10;
@@ -209,7 +209,7 @@ async fn redb_backing_evicts_the_least_recently_used() {
         gets: AtomicUsize::new(0),
     });
     for (k, v) in [("a", "1"), ("b", "2")] {
-        counting.put_cas(k, v.as_bytes().to_vec(), None).await.unwrap();
+        let _ = counting.put_cas(k, v.as_bytes().to_vec(), None).await.unwrap();
     }
     let cached = CachedBackend::new(counting.clone(), {
         let mut built = CacheConfig::default();
@@ -235,7 +235,7 @@ async fn entries_over_ttl_are_treated_as_a_miss() {
         inner: local(dir.path()),
         gets: AtomicUsize::new(0),
     });
-    counting.put_cas("k", b"v1".to_vec(), None).await.unwrap();
+    let _ = counting.put_cas("k", b"v1".to_vec(), None).await.unwrap();
     let cached = CachedBackend::new(counting.clone(), {
         let mut built = CacheConfig::default();
         built.max_entries = 10;
@@ -263,7 +263,7 @@ async fn max_entries_evicts_the_least_recently_used() {
         gets: AtomicUsize::new(0),
     });
     for (k, v) in [("a", "1"), ("b", "2")] {
-        counting.put_cas(k, v.as_bytes().to_vec(), None).await.unwrap();
+        let _ = counting.put_cas(k, v.as_bytes().to_vec(), None).await.unwrap();
     }
     let cached = CachedBackend::new(counting.clone(), {
         let mut built = CacheConfig::default();

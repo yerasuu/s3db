@@ -15,7 +15,7 @@ async fn serving(root: &std::path::Path) -> SocketAddr {
         LocalEngine::Files,
     )));
     let cipher = Cipher::derive("rest surface test", &[3u8; 16]).unwrap();
-    Collection::new("users")
+    let _ = Collection::new("users")
         .put(backend.as_ref(), &cipher, "alice", &"secret".to_string(), None)
         .await
         .unwrap();
@@ -176,7 +176,7 @@ async fn store_raw(root: &std::path::Path, name: &str, plain: &[u8]) {
     let cipher = Cipher::derive("rest surface test", &[3u8; 16]).unwrap();
     let key = format!("users/{name}.json");
     let sealed = cipher.seal(&key, plain, CompressionStrategy::None).unwrap();
-    backend.put_cas(&key, sealed, None).await.unwrap();
+    let _ = backend.put_cas(&key, sealed, None).await.unwrap();
 }
 
 #[tokio::test]

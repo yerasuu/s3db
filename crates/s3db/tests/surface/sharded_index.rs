@@ -196,7 +196,7 @@ async fn a_rebalanced_index_without_its_epoch_record_refuses_to_work() {
             old_handle.complete_rebalance(&backend, &cipher).await.unwrap();
         }
         let (record, _) = backend.get(EPOCH_KEY).await.unwrap();
-        backend.delete(EPOCH_KEY).await.unwrap();
+        let _ = backend.delete(EPOCH_KEY).await.unwrap();
 
         let new_handle = ShardedIndex::new(".conf/index", "namespace", Segment::Raw);
         for idx in [&old_handle, &new_handle] {
@@ -214,7 +214,7 @@ async fn a_rebalanced_index_without_its_epoch_record_refuses_to_work() {
             }
         }
 
-        backend.put_cas(EPOCH_KEY, record, None).await.unwrap();
+        let _ = backend.put_cas(EPOCH_KEY, record, None).await.unwrap();
         for name in &names {
             let (owner, _) = new_handle.resolve::<String>(&backend, &cipher, name).await.unwrap();
             assert_eq!(owner.as_ref(), Some(name));
@@ -232,7 +232,7 @@ async fn an_index_never_rebalanced_works_next_to_other_objects() {
     let nested = ShardedIndex::new("ns/name", "1", Segment::Raw);
     assert!(nested.claim_once(&backend, &cipher, "a", &"a").await.unwrap());
     for key in ["ns/name/legacy.json", "ns/name/zz/a.json", "ns/name/7/notes.txt"] {
-        backend.put_cas(key, b"other".to_vec(), None).await.unwrap();
+        let _ = backend.put_cas(key, b"other".to_vec(), None).await.unwrap();
     }
     let idx = ShardedIndex::new("ns", "name", Segment::Raw);
     assert!(idx.claim_once(&backend, &cipher, "a", &"b").await.unwrap());

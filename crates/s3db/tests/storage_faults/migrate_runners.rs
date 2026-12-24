@@ -40,7 +40,7 @@ async fn people(root: &std::path::Path) -> (Arc<Faulty>, Arc<Cipher>) {
         let old = Old {
             full_name: name.to_uppercase(),
         };
-        PEOPLE.put(backend.as_ref(), &cipher, name, &old, None).await.unwrap();
+        let _ = PEOPLE.put(backend.as_ref(), &cipher, name, &old, None).await.unwrap();
     }
     (backend, cipher)
 }
@@ -159,7 +159,7 @@ async fn a_resume_changes_the_record_before_it_reads_an_entry() {
         });
         outer
     };
-    put_json(backend.as_ref(), "people/.schema.json", &state, None, &cipher)
+    let _ = put_json(backend.as_ref(), "people/.schema.json", &state, None, &cipher)
         .await
         .unwrap();
 

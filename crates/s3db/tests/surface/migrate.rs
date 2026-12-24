@@ -30,7 +30,7 @@ struct WorkV2 {
 
 async fn seed(backend: &Arc<dyn Backend>, cipher: &Arc<Cipher>, count: u32) {
     for n in 0..count {
-        WORKS
+        let _ = WORKS
             .put(
                 backend.as_ref(),
                 cipher,
@@ -162,7 +162,7 @@ async fn an_interrupted_pass_resumes_from_its_cursor() {
     for n in 0..2 {
         let name = format!("w{n:04}");
         let (_old, etag) = WORKS.get::<WorkV1>(backend.as_ref(), &cipher, &name).await.unwrap();
-        WORKS
+        let _ = WORKS
             .put(
                 backend.as_ref(),
                 &cipher,
@@ -192,7 +192,7 @@ async fn an_interrupted_pass_resumes_from_its_cursor() {
         });
         outer
     };
-    s3db::payload::put_json(
+    let _ = s3db::payload::put_json(
         backend.as_ref(),
         &format!("{}/.schema.json", WORKS.prefix),
         &interrupted,
@@ -235,7 +235,7 @@ async fn a_cursor_from_a_different_version_is_refused_not_discarded() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     seed(&backend, &cipher, 1).await;
-    s3db::payload::put_json(
+    let _ = s3db::payload::put_json(
         backend.as_ref(),
         &format!("{}/.schema.json", WORKS.prefix),
         &{
@@ -310,7 +310,7 @@ async fn require_max_known_version_allows_a_binary_that_is_current_or_ahead() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     seed(&backend, &cipher, 2).await;
-    s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(backend.as_ref(), &cipher, &WORKS, 1, "v1", |old| {
+    let _ = s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(backend.as_ref(), &cipher, &WORKS, 1, "v1", |old| {
         Ok(Rewrite::Write(WorkV2 {
             title: old.name,
             lang: "en".to_string(),
@@ -339,7 +339,7 @@ async fn require_max_known_version_refuses_a_binary_older_than_the_recorded_migr
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     seed(&backend, &cipher, 2).await;
-    s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(backend.as_ref(), &cipher, &WORKS, 1, "v1", |old| {
+    let _ = s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(backend.as_ref(), &cipher, &WORKS, 1, "v1", |old| {
         Ok(Rewrite::Write(WorkV2 {
             title: old.name,
             lang: "en".to_string(),
@@ -413,7 +413,7 @@ async fn entries_nested_too_deeply_to_read_are_flattened_by_a_migration() {
     for name in ["kept", "deleted"] {
         let key = WORKS.key(name).unwrap();
         let sealed = cipher.seal(&key, &plain, s3db::cipher::CompressionStrategy::None);
-        backend.put_cas(&key, sealed.unwrap(), None).await.unwrap();
+        let _ = backend.put_cas(&key, sealed.unwrap(), None).await.unwrap();
     }
     WORKS.delete(backend.as_ref(), &cipher, "deleted").await.unwrap();
 

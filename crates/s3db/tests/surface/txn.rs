@@ -58,7 +58,7 @@ async fn run_with_publisher_publishes_every_op_once_committed() {
 async fn run_with_publisher_publishes_nothing_on_a_genuine_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
-    put_json(&backend, "b.json", &Widget { count: 99 }, None, &cipher)
+    let _ = put_json(&backend, "b.json", &Widget { count: 99 }, None, &cipher)
         .await
         .unwrap();
     let publisher = RecordingPublisher::default();
@@ -101,7 +101,7 @@ async fn conflicting_op_aborts_and_rolls_back_the_rest() {
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     // Pre-created with content different from what the transaction below
     // will try to write -- a genuine collision, not our own retry.
-    put_json(&backend, "b.json", &Widget { count: 99 }, None, &cipher)
+    let _ = put_json(&backend, "b.json", &Widget { count: 99 }, None, &cipher)
         .await
         .unwrap();
 
@@ -197,7 +197,7 @@ async fn happy_path_on_redb_creates_all_keys_via_the_atomic_path() {
 async fn conflicting_op_on_redb_applies_nothing_at_all() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher_with(dir.path(), s3db::config::LocalEngine::Redb);
-    put_json(&backend, "b.json", &Widget { count: 99 }, None, &cipher)
+    let _ = put_json(&backend, "b.json", &Widget { count: 99 }, None, &cipher)
         .await
         .unwrap();
 

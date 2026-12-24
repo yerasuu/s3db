@@ -93,7 +93,7 @@ async fn an_entry_stored_under_a_longer_name_stays_usable() {
     let (backend, cipher) = open(dir.path());
     let (backend, cipher) = (backend.as_ref(), cipher.as_ref());
     let name = &long_name();
-    put_json(backend, &NOTES.key(name).unwrap(), &1u32, None, cipher)
+    let _ = put_json(backend, &NOTES.key(name).unwrap(), &1u32, None, cipher)
         .await
         .unwrap();
 
@@ -144,7 +144,7 @@ async fn an_entry_stored_under_a_longer_name_stays_usable() {
 /// Stores a blob as if the limit didn't exist, by renaming a shorter one.
 async fn store_long_blob(backend: &dyn Backend, cipher: &Cipher, name: &str) {
     let source = Blob::new("source");
-    source.put(backend, cipher, "short", b"body", None).await.unwrap();
+    let _ = source.put(backend, cipher, "short", b"body", None).await.unwrap();
     let (manifest, _) = source.head(backend, cipher, "short").await.unwrap();
     let manifest = manifest.unwrap();
     let part = |root: &str, name: &str| format!("{root}/.parts/{name}/{}/0000", manifest.generation);
@@ -152,8 +152,8 @@ async fn store_long_blob(backend: &dyn Backend, cipher: &Cipher, name: &str) {
     let body = cipher.open(&part("source", "short"), &sealed).unwrap();
     let key = part("docs", name);
     let sealed = cipher.seal(&key, &body, s3db::CompressionStrategy::None).unwrap();
-    backend.put_cas(&key, sealed, None).await.unwrap();
-    put_json(backend, &DOCS.manifest_key(name).unwrap(), &manifest, None, cipher)
+    let _ = backend.put_cas(&key, sealed, None).await.unwrap();
+    let _ = put_json(backend, &DOCS.manifest_key(name).unwrap(), &manifest, None, cipher)
         .await
         .unwrap();
 }
@@ -183,7 +183,7 @@ async fn longer_names_can_be_backed_up_and_restored() {
     let (from, cipher) = open(dirs[0].path());
     let (to, _) = open(dirs[1].path());
     let name = &long_name();
-    put_json(from.as_ref(), &NOTES.key(name).unwrap(), &1u32, None, &cipher)
+    let _ = put_json(from.as_ref(), &NOTES.key(name).unwrap(), &1u32, None, &cipher)
         .await
         .unwrap();
     store_long_blob(from.as_ref(), &cipher, name).await;

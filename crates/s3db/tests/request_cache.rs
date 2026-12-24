@@ -13,7 +13,7 @@ async fn put_stream_invalidates_the_cached_body() {
         LocalEngine::Files,
     ));
     let cache = RequestCache::new(Arc::new(inner));
-    cache.put_cas("k", b"old".to_vec(), None).await.unwrap();
+    let _ = cache.put_cas("k", b"old".to_vec(), None).await.unwrap();
     assert_eq!(cache.get("k").await.unwrap().0, b"old");
 
     let source = dir.path().join("source");

@@ -52,7 +52,7 @@ fn setup(root: &Path) -> Setup {
 
 async fn write(backend: &dyn Backend, key: &str, body: &[u8]) {
     let (_, etag) = backend.get(key).await.unwrap();
-    backend.put_cas(key, body.to_vec(), etag.as_deref()).await.unwrap();
+    let _ = backend.put_cas(key, body.to_vec(), etag.as_deref()).await.unwrap();
 }
 
 #[tokio::test]
@@ -87,9 +87,9 @@ async fn an_uncached_read_goes_through_the_retries() {
 async fn an_update_with_an_outdated_etag_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(dir.path());
-    put_json(s.theirs.as_ref(), "a", &1u32, None, &s.cipher).await.unwrap();
+    let _ = put_json(s.theirs.as_ref(), "a", &1u32, None, &s.cipher).await.unwrap();
     let (_, outdated) = get_json::<u32>(s.ours.as_ref(), "a", &s.cipher).await.unwrap();
-    put_json(s.theirs.as_ref(), "a", &2u32, outdated.as_deref(), &s.cipher)
+    let _ = put_json(s.theirs.as_ref(), "a", &2u32, outdated.as_deref(), &s.cipher)
         .await
         .unwrap();
 
@@ -113,7 +113,7 @@ async fn an_update_with_an_outdated_etag_is_refused() {
 async fn an_entry_another_process_made_expire_sooner_expires() {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(dir.path());
-    SESSIONS
+    let _ = SESSIONS
         .put(s.theirs.as_ref(), &s.cipher, "a", &1u32, None)
         .await
         .unwrap();
@@ -160,7 +160,7 @@ async fn an_expiry_set_by_another_process_is_cleared() {
 async fn created_unseen(s: &Setup) {
     let ours = async || SESSIONS.get::<u32>(s.ours.as_ref(), &s.cipher, "a").await.unwrap().0;
     assert_eq!(ours().await, None);
-    SESSIONS
+    let _ = SESSIONS
         .put(s.theirs.as_ref(), &s.cipher, "a", &1u32, None)
         .await
         .unwrap();
@@ -205,7 +205,7 @@ async fn a_pending_delete_is_not_settled_by_a_cached_absence() {
         built.restore_etag = None;
         built
     };
-    put_json(s.theirs.as_ref(), "sessions/.deleted/a.json", &pending, None, &s.cipher)
+    let _ = put_json(s.theirs.as_ref(), "sessions/.deleted/a.json", &pending, None, &s.cipher)
         .await
         .unwrap();
 
@@ -271,7 +271,7 @@ async fn a_blob_another_process_created_is_deleted() {
     assert!(DOCS.head(s.ours.as_ref(), &s.cipher, "a").await.unwrap().0.is_none());
     put_blob(s.theirs.as_ref(), &s.cipher, b"v1").await;
 
-    DOCS.delete(s.ours.as_ref(), &s.cipher, "a").await.unwrap();
+    let _ = DOCS.delete(s.ours.as_ref(), &s.cipher, "a").await.unwrap();
     assert_eq!(list_all_keys(s.theirs.as_ref(), "docs/").await.unwrap(), [""; 0]);
 }
 
@@ -289,10 +289,10 @@ async fn age_blob(backend: &dyn Backend, cipher: &Cipher) {
         let sealed = cipher
             .seal(&to, &plain, s3db::cipher::CompressionStrategy::None)
             .unwrap();
-        backend.put_cas(&to, sealed, None).await.unwrap();
+        let _ = backend.put_cas(&to, sealed, None).await.unwrap();
     }
     manifest.generation = old.to_string();
-    put_json(backend, "docs/a.json", &manifest, etag.as_deref(), cipher)
+    let _ = put_json(backend, "docs/a.json", &manifest, etag.as_deref(), cipher)
         .await
         .unwrap();
 }
@@ -312,7 +312,8 @@ async fn the_orphan_sweep_keeps_the_parts_another_process_published() {
         // Old enough for the sweep, which a blob just written isn't.
         age_blob(s.theirs.as_ref(), &s.cipher).await;
 
-        DOCS.sweep_orphan_parts(s.ours.as_ref(), &s.cipher, "a", MIN_ORPHAN_PART_AGE)
+        let _ = DOCS
+            .sweep_orphan_parts(s.ours.as_ref(), &s.cipher, "a", MIN_ORPHAN_PART_AGE)
             .await
             .unwrap();
         assert_eq!(blob(&s).await.as_deref(), Some(&b"v2"[..]), "{replaces_one}");
@@ -401,13 +402,13 @@ async fn the_history_sweep_goes_by_the_time_another_process_recorded() {
         .await
         .unwrap();
     let old = serde_json::json!({ "archived_at_ms": 1 });
-    put_json(theirs, &time_key, &old, time_etag.as_deref(), &s.cipher)
+    let _ = put_json(theirs, &time_key, &old, time_etag.as_deref(), &s.cipher)
         .await
         .unwrap();
     let cached = SESSIONS.version_timestamp(s.ours.as_ref(), &s.cipher, "a", &etag).await;
     assert_eq!(cached.unwrap(), Some(1));
     let time_etag = theirs.get(&time_key).await.unwrap().1;
-    put_json(theirs, &time_key, &recorded, time_etag.as_deref(), &s.cipher)
+    let _ = put_json(theirs, &time_key, &recorded, time_etag.as_deref(), &s.cipher)
         .await
         .unwrap();
 
@@ -621,7 +622,7 @@ async fn a_restore_resumes_from_where_another_process_left_it() {
     let s = setup(dir.path());
     let (theirs, c) = (s.theirs.clone(), &s.cipher);
     overwrite(&s, 1).await;
-    SESSIONS.put(theirs.as_ref(), c, "b", &1u32, None).await.unwrap();
+    let _ = SESSIONS.put(theirs.as_ref(), c, "b", &1u32, None).await.unwrap();
     SESSIONS.delete(theirs.as_ref(), c, "b").await.unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
     let backup = setup(elsewhere.path()).theirs;
@@ -743,7 +744,7 @@ async fn a_blob_restore_reads_the_backup_that_has_the_id_now() {
 
     delete_backup(backup.theirs.as_ref(), "b1").await.unwrap();
     put_blob(source.as_ref(), c, b"v2").await;
-    DOCS.put(source.as_ref(), c, "b", b"w", None).await.unwrap();
+    let _ = DOCS.put(source.as_ref(), c, "b", b"w", None).await.unwrap();
     take().await.unwrap();
     let second = tempfile::tempdir().unwrap();
     let dest = setup(second.path());
@@ -802,12 +803,12 @@ async fn a_restore_reads_the_backup_that_has_the_id_now() {
         };
 
         // `a` lives, `b` and `d` are deleted; `d` leaves only a time and a deadline.
-        SESSIONS.put(source, c, "a", &1u32, None).await.unwrap();
+        let _ = SESSIONS.put(source, c, "a", &1u32, None).await.unwrap();
         let replaced = source.get("sessions/a.json").await.unwrap().1.unwrap();
-        SESSIONS.put(source, c, "a", &2u32, Some(&replaced)).await.unwrap();
-        SESSIONS.put(source, c, "b", &1u32, None).await.unwrap();
+        let _ = SESSIONS.put(source, c, "a", &2u32, Some(&replaced)).await.unwrap();
+        let _ = SESSIONS.put(source, c, "b", &1u32, None).await.unwrap();
         SESSIONS.delete(source, c, "b").await.unwrap();
-        SESSIONS.put(source, c, "d", &1u32, None).await.unwrap();
+        let _ = SESSIONS.put(source, c, "d", &1u32, None).await.unwrap();
         set_expiry(source, c, &SESSIONS, "d", at(FIRST)).await.unwrap();
         SESSIONS.delete_without_archive(source, c, "d").await.unwrap();
         set_expiry(source, c, &SESSIONS, "a", at(FIRST)).await.unwrap();
@@ -834,8 +835,8 @@ async fn a_restore_reads_the_backup_that_has_the_id_now() {
 
         delete_backup(backup.theirs.as_ref(), "b1").await.unwrap();
         let (_, etag) = SESSIONS.get::<u32>(source, c, "a").await.unwrap();
-        SESSIONS.put(source, c, "a", &3u32, etag.as_deref()).await.unwrap();
-        SESSIONS.put(source, c, "b", &5u32, None).await.unwrap();
+        let _ = SESSIONS.put(source, c, "a", &3u32, etag.as_deref()).await.unwrap();
+        let _ = SESSIONS.put(source, c, "b", &5u32, None).await.unwrap();
         SESSIONS.delete(source, c, "b").await.unwrap();
         for name in ["a", "d"] {
             set_expiry(source, c, &SESSIONS, name, at(SECOND)).await.unwrap();
@@ -951,7 +952,7 @@ async fn a_snapshot_reads_the_archive_as_another_process_left_it() {
 
     let archive = format!("sessions/.history/a/{etag}.json");
     let (_, archived) = s.theirs.get(&archive).await.unwrap();
-    put_json(s.theirs.as_ref(), &archive, &9u32, archived.as_deref(), &s.cipher)
+    let _ = put_json(s.theirs.as_ref(), &archive, &9u32, archived.as_deref(), &s.cipher)
         .await
         .unwrap();
     assert_eq!(seen(&s, &snap).await, Some(9));

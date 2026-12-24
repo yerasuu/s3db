@@ -62,7 +62,7 @@ async fn initializing_over_an_empty_bucket_is_allowed() {
 #[tokio::test]
 async fn initializing_over_a_bucket_that_already_has_objects_is_refused() {
     let (_dir, backend) = temp_backend();
-    backend
+    let _ = backend
         .put_cas("users/alice.json", b"sealed".to_vec(), None)
         .await
         .unwrap();
@@ -77,7 +77,7 @@ async fn initializing_over_a_bucket_that_already_has_objects_is_refused() {
 #[tokio::test]
 async fn adopting_a_non_empty_bucket_is_allowed_when_asked_for_explicitly() {
     let (_dir, backend) = temp_backend();
-    backend
+    let _ = backend
         .put_cas("users/alice.json", b"sealed".to_vec(), None)
         .await
         .unwrap();

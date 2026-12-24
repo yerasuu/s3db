@@ -41,7 +41,7 @@ async fn put_cas_create_only_conflicts_on_a_second_attempt() {
 async fn a_conflicting_put_cas_does_not_bump_the_version() {
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
-    b.put_cas("k", b"v1".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("k", b"v1".to_vec(), None).await.unwrap();
     let (_, etag1) = b.get("k").await.unwrap();
     // Losing write, wrong expected_etag -- the abort() path.
     assert_eq!(
@@ -59,7 +59,7 @@ async fn a_conflicting_put_cas_does_not_bump_the_version() {
 async fn put_cas_update_requires_the_current_etag() {
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
-    b.put_cas("k", b"v1".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("k", b"v1".to_vec(), None).await.unwrap();
     let (_, etag) = b.get("k").await.unwrap();
     assert_eq!(b.put_cas("k", b"v2".to_vec(), etag.as_deref()).await.unwrap(), Cas::Ok);
     let (bytes, _) = b.get("k").await.unwrap();
@@ -70,7 +70,7 @@ async fn put_cas_update_requires_the_current_etag() {
 async fn delete_is_idempotent_and_makes_get_report_missing() {
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
-    b.put_cas("k", b"v".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("k", b"v".to_vec(), None).await.unwrap();
     assert_eq!(b.delete("k").await.unwrap().confirmed, 1);
     assert_eq!(b.delete("k").await.unwrap().confirmed, 1);
     let (bytes, etag) = b.get("k").await.unwrap();
@@ -82,9 +82,9 @@ async fn delete_is_idempotent_and_makes_get_report_missing() {
 async fn delete_many_removes_every_key_in_one_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
-    b.put_cas("a", b"1".to_vec(), None).await.unwrap();
-    b.put_cas("b", b"2".to_vec(), None).await.unwrap();
-    b.put_cas("c", b"3".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("a", b"1".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("b", b"2".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("c", b"3".to_vec(), None).await.unwrap();
     let outcome = b.delete_many(&["a".to_string(), "b".to_string()]).await.unwrap();
     assert_eq!(outcome, DeleteOutcome::new(2, 2));
     assert!(b.get("a").await.unwrap().1.is_none());
@@ -104,7 +104,7 @@ async fn list_prefix_returns_only_matching_keys_ordered() {
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
     for key in ["ab1", "abz", "ac", "a"] {
-        b.put_cas(key, key.as_bytes().to_vec(), None).await.unwrap();
+        let _ = b.put_cas(key, key.as_bytes().to_vec(), None).await.unwrap();
     }
     let found = b.list_prefix("ab").await.unwrap();
     // redb's range scan returns keys in sorted order already -- no sort()
@@ -116,8 +116,8 @@ async fn list_prefix_returns_only_matching_keys_ordered() {
 async fn list_prefix_matches_a_key_equal_to_the_prefix_itself() {
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
-    b.put_cas("ab", b"x".to_vec(), None).await.unwrap();
-    b.put_cas("abc", b"yy".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("ab", b"x".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("abc", b"yy".to_vec(), None).await.unwrap();
     let mut found = b.list_prefix("ab").await.unwrap();
     found.sort();
     assert_eq!(found, vec![("ab".to_string(), 1), ("abc".to_string(), 2)]);
@@ -130,7 +130,7 @@ async fn list_prefix_matches_a_key_equal_to_the_prefix_itself() {
 #[tokio::test]
 async fn a_new_backend_instance_over_the_same_directory_sees_prior_writes() {
     let dir = tempfile::tempdir().unwrap();
-    backend(dir.path()).put_cas("k", b"v1".to_vec(), None).await.unwrap();
+    let _ = backend(dir.path()).put_cas("k", b"v1".to_vec(), None).await.unwrap();
     let reopened = backend(dir.path());
     let (bytes, etag) = reopened.get("k").await.unwrap();
     assert_eq!(bytes, b"v1");
@@ -158,7 +158,7 @@ async fn bulk_load_fresh_writes_every_entry_in_one_shot() {
 async fn bulk_load_fresh_refuses_a_table_that_already_has_rows() {
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
-    b.put_cas("existing", b"x".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("existing", b"x".to_vec(), None).await.unwrap();
     let err = b
         .bulk_load_fresh(vec![("new".to_string(), b"y".to_vec())])
         .await
@@ -205,8 +205,8 @@ async fn get_stream_errors_on_a_missing_key() {
 async fn commit_batch_applies_creates_updates_and_deletes_together() {
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
-    b.put_cas("to_update", b"old".to_vec(), None).await.unwrap();
-    b.put_cas("to_delete", b"gone soon".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("to_update", b"old".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("to_delete", b"gone soon".to_vec(), None).await.unwrap();
     let (_, update_etag) = b.get("to_update").await.unwrap();
 
     let outcome = b
@@ -240,7 +240,7 @@ async fn commit_batch_applies_creates_updates_and_deletes_together() {
 async fn commit_batch_applies_nothing_if_any_put_condition_fails() {
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
-    b.put_cas("existing", b"v1".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("existing", b"v1".to_vec(), None).await.unwrap();
 
     let outcome = b
         .commit_batch(vec![
@@ -294,7 +294,7 @@ async fn commit_batch_of_only_creates_matches_bulk_load_shape() {
 async fn get_range_returns_exactly_the_requested_slice() {
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
-    b.put_cas("k", b"0123456789".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("k", b"0123456789".to_vec(), None).await.unwrap();
     assert_eq!(b.get_range("k", 3, 4).await.unwrap(), b"3456");
     assert_eq!(b.get_range("k", 0, 10).await.unwrap(), b"0123456789");
 }
@@ -315,7 +315,7 @@ async fn get_range_errors_on_a_brand_new_db_with_no_table_yet() {
 async fn get_range_errors_when_the_range_exceeds_the_stored_size() {
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
-    b.put_cas("k", b"short".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("k", b"short".to_vec(), None).await.unwrap();
     assert!(b.get_range("k", 0, 1000).await.is_err());
 }
 
@@ -327,7 +327,7 @@ async fn the_bucket_directory_and_database_file_are_owner_only() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("bucket");
     let b = backend(&root);
-    b.put_cas("repos/acme/secret-thing", b"x".to_vec(), None).await.unwrap();
+    let _ = b.put_cas("repos/acme/secret-thing", b"x".to_vec(), None).await.unwrap();
 
     let mode = |p: &std::path::Path| {
         std::fs::metadata(p)

@@ -62,7 +62,8 @@ pub(super) async fn restore_one_entity(ctx: &RestoreCtx<'_>, name: &str) -> Resu
     write_over(ctx.dest_backend, &dest_key, &resealed, current_etag).await?;
     if let Some(etag) = undone {
         // A `Conflict` is that later delete's.
-        ctx.dest_backend
+        let _ = ctx
+            .dest_backend
             .delete_cas(&tombstone_key, &etag)
             .await
             .with_context(|| format!("removing {tombstone_key}, whose entry was restored"))?;
@@ -156,7 +157,7 @@ async fn restore_creation_of_absent(ctx: &RestoreCtx<'_>, key: &str, name: &str)
         .with_context(|| vanished(ctx, key))?;
     // A `Conflict` is a time the destination has already.
     let dest_key = ctx.collection.created_at_key(name)?;
-    put_json(ctx.dest_backend, &dest_key, &creation, None, ctx.dest_cipher).await?;
+    let _ = put_json(ctx.dest_backend, &dest_key, &creation, None, ctx.dest_cipher).await?;
     Ok(())
 }
 

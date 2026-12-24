@@ -101,7 +101,7 @@ async fn warnings_name_the_area_of_a_key_but_never_the_key() {
         LocalEngine::Files,
     ));
     let key = "repos/alice-secret-project";
-    local.put_cas(key, b"v".to_vec(), None).await.unwrap();
+    let _ = local.put_cas(key, b"v".to_vec(), None).await.unwrap();
     std::fs::remove_file(dir.path().join(key)).unwrap();
     std::fs::create_dir(dir.path().join(key)).unwrap();
     assert_eq!(local.delete(key).await.unwrap().confirmed, 0);
@@ -139,7 +139,7 @@ async fn a_queued_write_that_retrying_will_not_fix_is_a_warning() {
     // changes, which keeps the write queued: one to a key it could
     // never hold is set aside.
     let redb = LocalBackend::new(&params(LocalEngine::Redb));
-    redb.put_cas("seed", b"v".to_vec(), None).await.unwrap();
+    let _ = redb.put_cas("seed", b"v".to_vec(), None).await.unwrap();
     drop(redb);
     let local = LocalBackend::new(&params(LocalEngine::Files));
     let spooled = SpooledBackend::new(Arc::new(local), dir.path().join("spool"));
@@ -176,7 +176,7 @@ async fn an_old_transaction_that_is_given_up_is_a_warning() {
         "started_at_ms": 1,
         "ops": [{ "key": "people/alice", "value": 1 }],
     });
-    s3db::put_json(&backend, ".conf/txn/old.json", &record, None, &cipher)
+    let _ = s3db::put_json(&backend, ".conf/txn/old.json", &record, None, &cipher)
         .await
         .unwrap();
 
@@ -215,7 +215,7 @@ async fn a_value_set_aside_is_a_warning_naming_its_object() {
         (".conf/txn-update/00.json", record),
         (&format!(".conf/txn-update/.locks/{encoded}.json"), lock),
     ] {
-        s3db::put_json(&backend, key, &value, None, &cipher).await.unwrap();
+        let _ = s3db::put_json(&backend, key, &value, None, &cipher).await.unwrap();
     }
 
     s3db::recover_stale_updates(&backend, &cipher, Duration::ZERO)

@@ -294,7 +294,7 @@ async fn rows_stored_under_a_root_no_longer_accepted_can_still_be_read() {
     let key = "a//b/sst/1700000000000-0123456789abcdef.sst".to_string();
     let rows = [(b"k".to_vec(), MemValue::Put(b"v".to_vec()))];
     let (object, meta) = sstable::build(&test_cipher(), &key, None, &rows.into(), 500).unwrap();
-    backend.put_cas(&key, object, None).await.unwrap();
+    let _ = backend.put_cas(&key, object, None).await.unwrap();
     let sstables = vec![ManifestEntry {
         key,
         min_key: meta.min_key,
@@ -306,7 +306,7 @@ async fn rows_stored_under_a_root_no_longer_accepted_can_still_be_read() {
     }];
     // Whatever other fields a manifest gets later, as an older version wrote it.
     let manifest = std::collections::BTreeMap::from([("sstables", sstables)]);
-    crate::payload::put_json(backend.as_ref(), "a//b/MANIFEST.json", &manifest, None, &test_cipher())
+    let _ = crate::payload::put_json(backend.as_ref(), "a//b/MANIFEST.json", &manifest, None, &test_cipher())
         .await
         .unwrap();
 

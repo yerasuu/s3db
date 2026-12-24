@@ -24,7 +24,8 @@ async fn snapshot_sees_the_live_value_when_nothing_has_changed_since() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
 
@@ -52,7 +53,8 @@ async fn snapshot_sees_the_value_as_of_its_own_moment_not_later_writes() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
     let (_, etag1) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
@@ -67,7 +69,8 @@ async fn snapshot_sees_the_value_as_of_its_own_moment_not_later_writes() {
 
     // Written *after* the snapshot was opened -- must not be visible
     // through it.
-    coll.put(&backend, &cipher, "a", &Widget { count: 2 }, etag1.as_deref())
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 2 }, etag1.as_deref())
         .await
         .unwrap();
 
@@ -98,7 +101,8 @@ async fn snapshot_does_not_see_an_entity_created_after_it_was_opened() {
 
     // Created *after* the snapshot was opened, and never touched again --
     // exactly the case with no history entry to place it in time.
-    coll.put(&backend, &cipher, "brand-new", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "brand-new", &Widget { count: 1 }, None)
         .await
         .unwrap();
 
@@ -126,7 +130,8 @@ async fn snapshot_falls_back_to_the_live_value_when_creation_time_is_unknown() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
-    coll.put(&backend, &cipher, "plain", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "plain", &Widget { count: 1 }, None)
         .await
         .unwrap();
 
@@ -157,7 +162,8 @@ async fn an_expired_snapshot_is_an_error_and_not_the_live_value() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
     let (_, etag) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
@@ -166,7 +172,8 @@ async fn an_expired_snapshot_is_an_error_and_not_the_live_value() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
-    coll.put(&backend, &cipher, "a", &Widget { count: 2 }, etag.as_deref())
+    let _ = coll
+        .put(&backend, &cipher, "a", &Widget { count: 2 }, etag.as_deref())
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(60)).await;

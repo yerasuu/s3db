@@ -953,7 +953,7 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
     };
     let Stored::Claim(claim) = open_entry(cipher, old_key, &sealed)? else {
         // Left by an earlier rebalance, for an entry that was released.
-        backend.delete_cas(old_key, &old_etag).await?;
+        let _ = backend.delete_cas(old_key, &old_etag).await?;
         return Ok(true);
     };
     // A copy that is still one here is of a withdrawn write, and its claimant
@@ -962,7 +962,7 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
     let origin = claim.origin.unwrap_or_else(|| sealed_hash(&sealed));
 
     // Whether it lands or not: another run's reservation serves just as well.
-    backend
+    let _ = backend
         .put_cas(new_key, seal_reservation(cipher, new_key)?, None)
         .await?;
     let Some((existing, new_etag)) = read_uncached(backend, new_key).await? else {
@@ -976,7 +976,7 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
                 .await?
                 .is_none_or(|(_, etag)| etag != old_etag)
             {
-                backend.delete_cas(new_key, &new_etag).await?;
+                let _ = backend.delete_cas(new_key, &new_etag).await?;
                 return Ok(true);
             }
             let copy = seal_copy(cipher, new_key, &origin, &claim.value)?;
@@ -1001,7 +1001,8 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
         && stored == copy
     {
         let plain = cipher.seal(new_key, &claim.value, CompressionStrategy::None)?;
-        backend.put_cas(new_key, plain, Some(&etag)).await?;
+        // A `Conflict` is a release or a newer claim, which stand.
+        let _ = backend.put_cas(new_key, plain, Some(&etag)).await?;
     }
     Ok(true)
 }

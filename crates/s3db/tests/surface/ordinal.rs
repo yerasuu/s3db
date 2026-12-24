@@ -52,7 +52,7 @@ async fn collection_list_names_comes_back_in_numeric_order() {
     let chapters = Collection::new("chapters");
 
     for n in [1u64, 2, 9, 10, 11, 100] {
-        chapters
+        let _ = chapters
             .put(&backend, &cipher, &encode_u64(n), &Chapter { n }, None)
             .await
             .unwrap();

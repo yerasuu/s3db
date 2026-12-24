@@ -158,6 +158,7 @@ pub struct SchemaState {
 /// "entry" is one archived version, named by its object key.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
+#[must_use = "entries that couldn't be migrated are only reported here"]
 pub struct MigrationReport {
     /// `false` when this migration was already recorded as done and no entry
     /// was read or written.
