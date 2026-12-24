@@ -63,8 +63,9 @@
 //! - A `gc::sweep` of v0.7.x reads the time this release gives an archived
 //!   version that had none (`archived_at_ms: 0` with `first_seen_at_ms`) as
 //!   1970, and prunes that version at once.
-//! - A `gc::sweep` of v0.7.1 ignores what a migration of this release records
-//!   about its rewrites, and can record as done a delete that is still owed.
+//! - A `gc::sweep` of v0.7.1 ignores what a migration (`<prefix>/.rewrites/`)
+//!   and a `reencrypt` (`.conf/reencrypted/`) of this release record about
+//!   their rewrites, and can record as done a delete that is still owed.
 //! - A migration that this release began must not be resumed by v0.7.1: it
 //!   writes the cursor back without the fields it doesn't know.
 //!
@@ -81,7 +82,7 @@
 //! | A lock on a key over 187 bytes | Not seen by v0.7.x: finish every `run_update` first, then it is safe |
 //! | History kept by `put` and `update` | Read by every release; older ones just don't add to it |
 //! | Times given to archived versions that had none | **Misread** by a `gc::sweep` of v0.7.x, which prunes those versions at once |
-//! | A migration's cursor and its records under `.rewrites/` | v0.7.1 drops the new fields: **don't resume** a migration with it, and its sweeps can lose a pending delete |
+//! | A migration's cursor, its records under `.rewrites/` and those of `reencrypt` under `.conf/reencrypted/` | v0.7.1 drops the cursor's new fields: **don't resume** a migration with it. Its sweeps ignore the records and can lose a pending delete |
 //! | Index entries under `.h1/` | Not found by older releases, which look for the entries of the old layout: keep those until nothing older reads the index |
 //! | Deadlines, tombstones, backups, LSM tables | Read by v0.7.x. A backup's `kind` and `.rewrites/` are ignored |
 //! | `.conf/encryption.json` of a bucket created by v0.7.0 or later | **Not opened** by v0.6.3 or older, by design |

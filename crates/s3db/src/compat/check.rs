@@ -22,6 +22,7 @@ const UPDATE_LOCKS_PREFIX: &str = ".conf/txn-update/.locks/";
 const UPDATE_SET_ASIDE_PREFIX: &str = ".conf/txn-update-aborted/";
 pub(super) const WAL_PREFIX: &str = ".conf/wal/";
 const SNAPSHOTS_PREFIX: &str = ".conf/snapshots/";
+const REENCRYPTED_PREFIX: &str = ".conf/reencrypted/";
 /// Enough of an object for [`Cipher::sealed_format`], also behind the length
 /// that comes before the first block of an SSTable.
 const HEAD_LEN: u64 = 64;
@@ -364,6 +365,15 @@ impl Scan {
                 );
                 return Ok(());
             }
+            Kind::RewriteRecord => {
+                self.detection.add(
+                    Family::RewriteRecords,
+                    Era::since(Release::CURRENT),
+                    "kept by a migration or a reencrypt",
+                    key,
+                );
+                return Ok(());
+            }
             Kind::RestoreProgress { prefix } => {
                 self.find(Issue::UnfinishedRestore, prefix, key);
                 return Ok(());
@@ -495,6 +505,7 @@ impl Scan {
             | Kind::UpdateLock
             | Kind::SetAside
             | Kind::HashedIndexEntry
+            | Kind::RewriteRecord
             | Kind::RestoreProgress { .. } => {}
         }
         Ok(())
@@ -680,6 +691,7 @@ enum Kind<'a> {
     SetAside,
     WriteAhead,
     HashedIndexEntry,
+    RewriteRecord,
     SnapshotLease,
     BackupManifest,
     LsmManifest,
@@ -712,12 +724,17 @@ impl<'a> Kind<'a> {
                 Some(Kind::WriteAhead)
             } else if key.starts_with(SNAPSHOTS_PREFIX) {
                 Some(Kind::SnapshotLease)
+            } else if key.starts_with(REENCRYPTED_PREFIX) {
+                Some(Kind::RewriteRecord)
             } else {
                 None
             };
         }
         if key.contains("/.h1/") || key.contains("/.h1-") {
             return Some(Kind::HashedIndexEntry);
+        }
+        if key.contains("/.rewrites/") {
+            return Some(Kind::RewriteRecord);
         }
         if let Some(prefix) = key.strip_suffix("/.schema.json") {
             return Some(Kind::Schema { prefix });

@@ -409,6 +409,10 @@ async fn apply_brings_a_v0_7_1_bucket_up_to_date() {
             (Issue::WriteAheadRecords, "", 1)
         ]
     );
+    // What the reseal recorded of its rewrites says this release wrote here.
+    let records = after.detection.of(Family::RewriteRecords).next().expect("records");
+    assert!(records.era.is_current() && records.examples[0].starts_with(".conf/reencrypted/"));
+    assert!(after.detection.is_mixed());
     // The next expiry sweep finishes it, as the finding says, and then
     // nothing is left in an older format.
     let expired = s3db::ttl::expire_due(db, &cipher, &SESSIONS, SystemTime::now(), &ExpiryConfig::default())

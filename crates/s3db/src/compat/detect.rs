@@ -34,6 +34,10 @@ pub enum Family {
     /// Index entries under `.h1/`. Those of the layout every release wrote
     /// can't be told from other objects by their keys, and aren't listed.
     IndexEntries,
+    /// What a migration (`<prefix>/.rewrites/`) and `reencrypt`
+    /// (`.conf/reencrypted/`) record of the objects they wrote again, for the
+    /// deletes that were pending then. Sweeps of older releases ignore them.
+    RewriteRecords,
 }
 
 /// Objects of one [`Family`] in a format that only some releases wrote.
