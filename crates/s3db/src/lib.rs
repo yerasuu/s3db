@@ -102,7 +102,8 @@ pub use metrics::{InMemoryMetrics, MetricsRecorder, NoopMetrics, SharedMetrics};
 pub use migrate::{AppliedMigration, InProgress, MigrationReport, PendingRewrite, Rewrite, SchemaState};
 pub use multi_index::MultiIndex;
 pub use payload::{
-    MAX_OBJECT_BYTES, SweepReport, count_prefix, delete_object, delete_prefix, get_json, list_all_keys, put_json,
+    MAX_OBJECT_BYTES, PrefixUsage, SweepReport, count_prefix, delete_object, delete_prefix, get_json, list_all_keys,
+    put_json,
 };
 pub use range::RangeBackend;
 pub use reindex::{ReindexConflict, ReindexReport};

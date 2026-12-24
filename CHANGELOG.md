@@ -224,6 +224,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   )
   .await?;
   ```
+- `count_prefix` returns a `PrefixUsage { objects, bytes }` instead of a pair of
+  `u64`. To upgrade, `let (objects, bytes) = count_prefix(..).await?` becomes
+  `let PrefixUsage { objects, bytes } = count_prefix(..).await?`, and `.0` and `.1`
+  become `.objects` and `.bytes`.
 
 ### Upgrading and compatibility
 

@@ -26,7 +26,7 @@ mod msgpack;
 mod shared;
 
 use anyhow::{Context, Result, anyhow, bail};
-use s3db::{Backend, BackendConfig, Cipher, Collection, build_backend};
+use s3db::{Backend, BackendConfig, Cipher, Collection, PrefixUsage, build_backend};
 use shared::printable;
 use std::sync::Arc;
 
@@ -195,7 +195,7 @@ async fn ls(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
 
 async fn count(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
     let prefix = operand(operands, 0, "<prefix>")?;
-    let (objects, bytes) = s3db::count_prefix(backend.as_ref(), prefix).await?;
+    let PrefixUsage { objects, bytes } = s3db::count_prefix(backend.as_ref(), prefix).await?;
     println!("{objects} object(s), {bytes} byte(s) under {prefix:?}");
     Ok(())
 }

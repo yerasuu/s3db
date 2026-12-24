@@ -279,8 +279,14 @@ async fn count_prefix_counts_keys_and_bytes() {
     backend.put_cas("c/2", vec![0u8; 25], None).await.unwrap();
     backend.put_cas("other/1", vec![0u8; 99], None).await.unwrap();
 
-    assert_eq!(count_prefix(&backend, "c/").await.unwrap(), (2, 35));
-    assert_eq!(count_prefix(&backend, "nothing/").await.unwrap(), (0, 0));
+    assert_eq!(
+        count_prefix(&backend, "c/").await.unwrap(),
+        PrefixUsage { objects: 2, bytes: 35 }
+    );
+    assert_eq!(
+        count_prefix(&backend, "nothing/").await.unwrap(),
+        PrefixUsage::default()
+    );
 }
 
 /// A sweep must page rather than hold every key at once — asserted by capping
@@ -349,7 +355,7 @@ async fn delete_prefix_and_count_prefix_go_through_pages_not_one_big_listing() {
             .unwrap();
     }
 
-    assert_eq!(count_prefix(&backend, "work/").await.unwrap().0, 25);
+    assert_eq!(count_prefix(&backend, "work/").await.unwrap().objects, 25);
     let report = delete_prefix(&backend, "work/").await.unwrap();
 
     assert!(report.is_complete(), "{report:?}");

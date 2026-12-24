@@ -289,7 +289,7 @@ impl MultiIndex {
     pub async fn count_unverified(&self, backend: &dyn Backend, raw: &str) -> Result<u64> {
         Ok(crate::payload::count_prefix(backend, &self.members_prefix(raw)?)
             .await?
-            .0)
+            .objects)
     }
 
     /// Whether `member` has `raw`, going by an entry sealed with `cipher`'s key

@@ -337,12 +337,19 @@ pub(crate) async fn sweep_prefix(backend: &dyn Backend, prefix: &str) -> Result<
             return Ok(report);
         }
         if confirmed_this_pass == 0 {
-            report.remaining = count_prefix(backend, prefix).await?.0 as usize;
+            report.remaining = count_prefix(backend, prefix).await?.objects as usize;
             return Ok(report);
         }
     }
-    report.remaining = count_prefix(backend, prefix).await?.0 as usize;
+    report.remaining = count_prefix(backend, prefix).await?.objects as usize;
     Ok(report)
+}
+
+/// What [`count_prefix`] found.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrefixUsage {
+    pub objects: u64,
+    pub bytes: u64,
 }
 
 /// How many objects live under `prefix`, and how many bytes they occupy.
@@ -354,20 +361,19 @@ pub(crate) async fn sweep_prefix(backend: &dyn Backend, prefix: &str) -> Result<
 /// enough to justify one. For a count that *is* hot, keep a counter with
 /// [`crate::Collection::update`] instead: this is still O(number of keys) in
 /// requests, every call.
-pub async fn count_prefix(backend: &dyn Backend, prefix: &str) -> Result<(u64, u64)> {
-    let mut count = 0u64;
-    let mut bytes = 0u64;
+pub async fn count_prefix(backend: &dyn Backend, prefix: &str) -> Result<PrefixUsage> {
+    let mut usage = PrefixUsage::default();
     let mut after: Option<String> = None;
     loop {
         let page = backend.list_page(prefix, after.as_deref(), SWEEP_PAGE_KEYS).await?;
-        count += page.entries.len() as u64;
-        bytes += page.entries.iter().map(|(_key, size)| *size).sum::<u64>();
+        usage.objects += page.entries.len() as u64;
+        usage.bytes += page.entries.iter().map(|(_key, size)| *size).sum::<u64>();
         match page.next_after {
             // Paged so that counting a huge prefix costs one page of memory
             // rather than one entry per key -- the count itself is the answer,
             // there was never a reason to hold the keys to produce it.
             Some(next) => after = Some(next),
-            None => return Ok((count, bytes)),
+            None => return Ok(usage),
         }
     }
 }
