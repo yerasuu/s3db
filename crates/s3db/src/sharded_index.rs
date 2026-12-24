@@ -63,7 +63,9 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
 use crate::index::Segment;
 use crate::metrics::{MetricsRecorder, escape_label_value};
-use crate::payload::{decode, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, put_json};
+use crate::payload::{
+    SweepReport, decode, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, put_json,
+};
 use crate::record_format::RecordFormat;
 use crate::reindex::{Entities, ReindexReport};
 use crate::shard::shard_of;
@@ -587,6 +589,19 @@ impl ShardedIndex {
             epoch = now;
         }
         Err(self.epoch_kept_changing())
+    }
+
+    /// Deletes everything this index holds outside its hashed layout: the
+    /// shards and the epoch it had before it was hashed, and those of an
+    /// earlier secret after a rehash. A sharded index gets to its hashed layout
+    /// through [`Self::reindex`], with writers stopped; this is the step after
+    /// the application reads it. Run it again until the report is complete.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::SecondaryIndex::clear_unhashed`].
+    pub async fn clear_unhashed(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<SweepReport> {
+        crate::hashed_copy::clear_unhashed(backend, cipher, &self.root, &self.kind, &self.segment).await
     }
 
     /// Doubles `prefix_bits`, keeping the old layout (`prev_prefix_bits`)

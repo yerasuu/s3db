@@ -1,0 +1,353 @@
+//! An index that already has entries becomes a hashed one in two steps, each of
+//! which can be interrupted and run again.
+
+use anyhow::{Result, bail};
+use s3db::{
+    Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, IndexHasher, LocalBackend, LocalEngine,
+    LocalParams, MultiIndex, SecondaryIndex, Segment, ShardedIndex, list_all_keys,
+};
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// A local bucket whose conditional writes can run out.
+#[derive(Debug)]
+struct Bucket {
+    inner: LocalBackend,
+    writes_left: AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl Backend for Bucket {
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.inner.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        let left = self.writes_left.load(Ordering::SeqCst);
+        if left == 0 {
+            bail!("no more writes");
+        }
+        self.writes_left.store(left - 1, Ordering::SeqCst);
+        self.inner.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.inner.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.inner.delete_many(keys).await
+    }
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        self.inner.delete_cas(key, expected_etag).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &Path) -> Result<()> {
+        self.inner.put_stream(key, source).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
+        self.inner.get_stream(key, dest).await
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+fn bucket(root: &Path) -> Bucket {
+    Bucket {
+        inner: LocalBackend::new(&LocalParams::new(
+            root.to_string_lossy().into_owned(),
+            LocalEngine::Redb,
+        )),
+        writes_left: AtomicU32::new(u32::MAX),
+    }
+}
+
+fn cipher() -> Cipher {
+    Cipher::from_key(&[2; 32], CipherAlgorithm::default())
+}
+
+async fn hasher(backend: &dyn Backend) -> IndexHasher {
+    IndexHasher::get_or_create(backend, &cipher()).await.unwrap()
+}
+
+fn emails(segment: Segment) -> SecondaryIndex {
+    SecondaryIndex::new("users.index", "email", segment)
+}
+
+fn roles(segment: Segment) -> MultiIndex {
+    MultiIndex::new("users.index", "role", segment)
+}
+
+fn address(n: usize) -> String {
+    format!("user{n}@example.org")
+}
+
+#[tokio::test]
+async fn a_unique_index_is_copied_then_cleared_whatever_its_entries_hold() {
+    for plain in [Segment::Raw, Segment::Base64] {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bucket(dir.path());
+        let c = cipher();
+        let old = emails(plain.clone());
+        for n in 0..5 {
+            assert!(old.claim_once(&b, &c, &address(n), &format!("u{n}")).await.unwrap());
+        }
+        assert!(
+            old.claim_inline(&b, &c, "inline", &"u9".to_string(), &9u32)
+                .await
+                .unwrap()
+        );
+        let new = emails(Segment::Hashed(hasher(&b).await));
+
+        let report = new.copy_to_hashed(&b, &c, plain.clone()).await.unwrap();
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!((report.checked, report.copied), (6, 6));
+
+        // Both layouts answer until the old one is cleared.
+        for n in 0..5 {
+            let expected = Some(format!("u{n}"));
+            assert_eq!(old.resolve::<String>(&b, &c, &address(n)).await.unwrap().0, expected);
+            assert_eq!(new.resolve::<String>(&b, &c, &address(n)).await.unwrap().0, expected);
+        }
+        assert_eq!(
+            new.resolve_inline::<String, u32>(&b, &c, "inline").await.unwrap(),
+            Some(9)
+        );
+        assert!(!new.claim_once(&b, &c, &address(0), &"thief".to_string()).await.unwrap());
+
+        let again = new.copy_to_hashed(&b, &c, plain.clone()).await.unwrap();
+        assert!(again.is_complete(), "{again:?}");
+        assert_eq!((again.checked, again.copied), (6, 0));
+
+        let cleared = new.clear_unhashed(&b, &c).await.unwrap();
+        assert!(cleared.is_complete(), "{cleared:?}");
+        assert_eq!(cleared.confirmed, 6);
+        let keys = list_all_keys(&b, "users.index/").await.unwrap();
+        assert_eq!(keys.len(), 6, "{keys:?}");
+        for key in &keys {
+            assert!(key.starts_with("users.index/email/.h1/"), "{key}");
+        }
+        assert_eq!(old.resolve::<String>(&b, &c, &address(0)).await.unwrap().0, None);
+        assert_eq!(
+            new.resolve::<String>(&b, &c, &address(4)).await.unwrap().0.as_deref(),
+            Some("u4")
+        );
+        assert_eq!(new.clear_unhashed(&b, &c).await.unwrap().attempted, 0);
+    }
+}
+
+#[tokio::test]
+async fn typed_keys_are_copied_from_their_base64_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let old = SecondaryIndex::new("users.index", "uid", Segment::Raw);
+    for uid in [7u64, u64::MAX] {
+        assert!(old.claim_once_typed(&b, &c, &uid, &uid.to_string()).await.unwrap());
+    }
+    let new = SecondaryIndex::new("users.index", "uid", Segment::Hashed(hasher(&b).await));
+
+    let report = new.copy_to_hashed(&b, &c, Segment::Base64).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(report.copied, 2);
+    assert_eq!(
+        new.resolve_typed::<String>(&b, &c, &u64::MAX).await.unwrap().0,
+        Some(u64::MAX.to_string())
+    );
+}
+
+#[tokio::test]
+async fn an_interrupted_copy_is_finished_by_the_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let old = emails(Segment::Base64);
+    for n in 0..8 {
+        assert!(old.claim_once(&b, &c, &address(n), &n).await.unwrap());
+    }
+    let new = emails(Segment::Hashed(hasher(&b).await));
+
+    b.writes_left.store(3, Ordering::SeqCst);
+    assert!(new.copy_to_hashed(&b, &c, Segment::Base64).await.is_err());
+    b.writes_left.store(u32::MAX, Ordering::SeqCst);
+    for n in 0..8 {
+        assert_eq!(old.resolve::<usize>(&b, &c, &address(n)).await.unwrap().0, Some(n));
+    }
+
+    let report = new.copy_to_hashed(&b, &c, Segment::Base64).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!((report.checked, report.copied), (8, 5));
+    for n in 0..8 {
+        assert_eq!(new.resolve::<usize>(&b, &c, &address(n)).await.unwrap().0, Some(n));
+    }
+}
+
+#[tokio::test]
+async fn what_the_copy_cannot_vouch_for_is_reported_and_not_copied() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let old = emails(Segment::Base64);
+    assert!(old.claim_once(&b, &c, "ana@example.org", &1u32).await.unwrap());
+    assert!(old.claim_once(&b, &c, "eve@example.org", &2u32).await.unwrap());
+    let new = emails(Segment::Hashed(hasher(&b).await));
+    // Claimed in the hashed index by somebody else before the copy.
+    assert!(new.claim_once(&b, &c, "eve@example.org", &666u32).await.unwrap());
+    // Written without the key: a pointer for a value nobody claimed.
+    let forged = old.key("root@example.org").unwrap();
+    let (stolen, _) = b.get(&old.key("ana@example.org").unwrap()).await.unwrap();
+    assert_eq!(b.put_cas(&forged, stolen, None).await.unwrap(), Cas::Ok);
+    // Not names this index gives.
+    let stray = "users.index/email/not base64!.json".to_string();
+    let nested = "users.index/email/0/nested.json".to_string();
+    for key in [&stray, &nested] {
+        assert_eq!(b.put_cas(key, b"x".to_vec(), None).await.unwrap(), Cas::Ok);
+    }
+
+    let report = new.copy_to_hashed(&b, &c, Segment::Base64).await.unwrap();
+    assert!(!report.is_complete());
+    assert_eq!((report.checked, report.copied), (5, 1));
+    assert_eq!(report.conflicts, [old.key("eve@example.org").unwrap()]);
+    let mut skipped = report.skipped.clone();
+    skipped.sort();
+    let mut expected = vec![forged, stray, nested];
+    expected.sort();
+    assert_eq!(skipped, expected);
+    assert_eq!(
+        new.resolve::<u32>(&b, &c, "eve@example.org").await.unwrap().0,
+        Some(666)
+    );
+    assert_eq!(new.resolve::<u32>(&b, &c, "root@example.org").await.unwrap().0, None);
+    assert_eq!(new.resolve::<u32>(&b, &c, "ana@example.org").await.unwrap().0, Some(1));
+}
+
+#[tokio::test]
+async fn a_multi_index_is_copied_with_its_members_and_payloads() {
+    for plain in [Segment::Raw, Segment::Base64] {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bucket(dir.path());
+        let c = cipher();
+        let old = roles(plain.clone());
+        old.add_member(&b, &c, "admin", "ana").await.unwrap();
+        old.add(&b, &c, "admin", "team/eve", &5u32).await.unwrap();
+        old.add_member(&b, &c, "guest", "joe").await.unwrap();
+        let new = roles(Segment::Hashed(hasher(&b).await));
+
+        let report = new.copy_to_hashed(&b, &c, plain.clone()).await.unwrap();
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!((report.checked, report.copied), (3, 3));
+        assert_eq!(new.members(&b, &c, "admin").await.unwrap(), ["ana", "team/eve"]);
+        assert_eq!(new.payload::<u32>(&b, &c, "admin", "team/eve").await.unwrap(), Some(5));
+        assert_eq!(old.members(&b, &c, "guest").await.unwrap(), ["joe"]);
+
+        assert!(new.clear_unhashed(&b, &c).await.unwrap().is_complete());
+        assert!(old.members_unverified(&b, "admin").await.unwrap().is_empty());
+        assert_eq!(new.members(&b, &c, "guest").await.unwrap(), ["joe"]);
+        for key in list_all_keys(&b, "users.index/").await.unwrap() {
+            assert!(key.starts_with("users.index/role/.h1/"), "{key}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn copying_and_clearing_refuse_an_index_they_would_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let h = hasher(&b).await;
+    let plain = emails(Segment::Raw);
+    assert!(plain.claim_once(&b, &c, "ana", &1u32).await.unwrap());
+    let new = emails(Segment::Hashed(h.clone()));
+    assert!(new.claim_once(&b, &c, "ana", &1u32).await.unwrap());
+
+    assert!(plain.copy_to_hashed(&b, &c, Segment::Raw).await.is_err());
+    assert!(
+        new.copy_to_hashed(&b, &c, Segment::Hashed(h.clone())).await.is_err(),
+        "a hash doesn't say its value"
+    );
+    for refused in [
+        plain.clear_unhashed(&b, &c).await,
+        roles(Segment::Base64).clear_unhashed(&b, &c).await,
+        ShardedIndex::new("users.index", "email", Segment::Raw)
+            .clear_unhashed(&b, &c)
+            .await,
+    ] {
+        assert!(refused.is_err());
+    }
+
+    // While a rehash is under way, and with the secret it replaced.
+    let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
+    assert!(new.clear_unhashed(&b, &c).await.is_err());
+    assert!(
+        emails(Segment::Hashed(next.clone()))
+            .clear_unhashed(&b, &c)
+            .await
+            .is_err()
+    );
+    assert!(
+        emails(Segment::Hashed(next.clone()))
+            .claim_once(&b, &c, "ana", &1u32)
+            .await
+            .unwrap()
+    );
+    IndexHasher::complete_rehash(&b, &c).await.unwrap();
+    assert!(
+        new.clear_unhashed(&b, &c).await.is_err(),
+        "its entries are the old ones now"
+    );
+    assert_eq!(list_all_keys(&b, "users.index/").await.unwrap().len(), 3);
+
+    // With the current one: the plain entry and the old generation go.
+    let current = emails(Segment::Hashed(IndexHasher::open(&b, &c).await.unwrap()));
+    let cleared = current.clear_unhashed(&b, &c).await.unwrap();
+    assert!(cleared.is_complete() && cleared.confirmed == 2, "{cleared:?}");
+    let keys = list_all_keys(&b, "users.index/").await.unwrap();
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert!(keys[0].starts_with("users.index/email/.h1-2/"), "{keys:?}");
+    assert_eq!(current.resolve::<u32>(&b, &c, "ana").await.unwrap().0, Some(1));
+}
+
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct User {
+    email: String,
+}
+
+/// A sharded index has no copy: it is made again from the entries, and then the
+/// plain layout goes, shards and epoch included.
+#[tokio::test]
+async fn a_sharded_index_is_made_again_hashed_and_its_plain_layout_cleared() {
+    const USERS: Collection = Collection::new("users");
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let old = ShardedIndex::new("users.index", "email", Segment::Base64);
+    for n in 0..12 {
+        let user = User { email: address(n) };
+        assert_eq!(USERS.put(&b, &c, &format!("u{n}"), &user, None).await.unwrap(), Cas::Ok);
+        assert!(old.claim_once(&b, &c, &address(n), &format!("u{n}")).await.unwrap());
+    }
+    old.begin_rebalance(&b, &c).await.unwrap();
+    old.complete_rebalance(&b, &c).await.unwrap();
+
+    let new = ShardedIndex::new("users.index", "email", Segment::Hashed(hasher(&b).await));
+    let pointers = |name: &str, user: &User| Some((user.email.clone(), name.to_string()));
+    let report = new.reindex(&b, &c, &USERS, pointers).await.unwrap();
+    assert_eq!((report.entities, report.indexed), (12, 12), "{report:?}");
+    assert!(new.clear_unhashed(&b, &c).await.unwrap().is_complete());
+
+    let keys = list_all_keys(&b, "users.index/").await.unwrap();
+    for key in &keys {
+        assert!(key.starts_with("users.index/email/.h1/"), "{key}");
+    }
+    let entries = keys.iter().filter(|key| !key.ends_with("/.shard-epoch.json")).count();
+    assert_eq!(entries, 12, "{keys:?}");
+    for n in 0..12 {
+        let found = new.resolve::<String>(&b, &c, &address(n)).await.unwrap().0;
+        assert_eq!(found, Some(format!("u{n}")));
+    }
+}

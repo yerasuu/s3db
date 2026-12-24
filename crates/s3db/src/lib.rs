@@ -46,6 +46,7 @@ pub mod encryption_conf;
 pub mod entity;
 mod fingerprint;
 pub mod gc;
+pub mod hashed_copy;
 pub mod health;
 pub mod index;
 pub mod index_hash;
@@ -92,6 +93,7 @@ pub use collection::{Collection, KeyEntropy, MAX_UPDATE_ATTEMPTS, PurgeState, Si
 pub use config::{BackendConfig, LocalEngine, LocalParams, R2Params, S3Params};
 pub use fingerprint::BucketFingerprint;
 pub use gc::{GcConfig, GcReport};
+pub use hashed_copy::HashedCopyReport;
 pub use health::HealthProbe;
 pub use index::{IndexKey, SecondaryIndex, Segment};
 pub use index_hash::{INDEX_HASH_KEY, IndexHasher};

@@ -1,0 +1,306 @@
+//! Moving an index that already has entries to [`Segment::Hashed`], in two
+//! steps that can each be run again: `copy_to_hashed` gives every entry of the
+//! old layout a hashed twin, and `clear_unhashed` deletes the old layout once
+//! the application reads the new one.
+//!
+//! Between the two, readers of either layout find every entry. Writers have to
+//! be stopped from the copy until they use the hashed index: a value claimed or
+//! released in one layout meanwhile is not followed in the other.
+//!
+//! The copy works from the entries of the index alone, so it also moves those
+//! that no collection can give back: `claim_inline`, `claim_once_typed`, and
+//! pointers written by hand. A [`crate::ShardedIndex`] has no copy: make it
+//! again with `reindex` and clear the old layout.
+//!
+//! Hashing doesn't undo what the old names already gave away: they stay in the
+//! storage provider's logs and in the old versions of a versioned bucket.
+
+use crate::backend::{Backend, Cas};
+use crate::cipher::{Cipher, CompressionStrategy};
+use crate::index::{SecondaryIndex, Segment};
+use crate::index_hash::IndexHasher;
+use crate::multi_index::MultiIndex;
+use crate::payload::SweepReport;
+use anyhow::{Context, Result, bail};
+
+/// Keys listed at a time.
+const PAGE_KEYS: usize = 1000;
+
+/// What one `copy_to_hashed` did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[must_use = "entries that weren't copied are only reported here"]
+pub struct HashedCopyReport {
+    /// Entries of the old layout looked at.
+    pub checked: u64,
+    /// Entries this run wrote under their hash. The rest of [`Self::checked`]
+    /// already had their copy, or are in one of the lists below.
+    pub copied: u64,
+    /// Keys of old entries whose hashed name holds something else: the value
+    /// was claimed in the hashed index while this one still had it. Both are
+    /// left as they are.
+    pub conflicts: Vec<String>,
+    /// Keys under the index's prefix that aren't entries of the old layout as
+    /// described, or don't open: not copied, and `clear_unhashed` would delete
+    /// them.
+    pub skipped: Vec<String>,
+}
+
+impl HashedCopyReport {
+    /// `true` when every entry of the old layout has its hashed copy.
+    pub fn is_complete(&self) -> bool {
+        self.conflicts.is_empty() && self.skipped.is_empty()
+    }
+}
+
+impl SecondaryIndex {
+    /// Copies every entry this index has under `from`, the segment it used
+    /// until now, to its hashed name. `self` is the index as it will be:
+    /// same `root` and `kind`, with [`Segment::Hashed`].
+    ///
+    /// Nothing is deleted or changed in the old layout. Run it with writers
+    /// stopped, again after an interruption, and until the report is complete;
+    /// then switch the application to this index and call
+    /// [`Self::clear_unhashed`].
+    ///
+    /// Entries made with `claim_once_typed` are base64 whatever the segment
+    /// was: for an index that only has those, pass [`Segment::Base64`]. One
+    /// under [`Segment::Raw`] that mixes them with `&str` values can't be told
+    /// apart and is not for this.
+    ///
+    /// # Errors
+    ///
+    /// When this index isn't hashed or `from` is, and when the bucket can't be
+    /// read or written. What was copied before an error stays copied.
+    pub async fn copy_to_hashed(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        from: Segment,
+    ) -> Result<HashedCopyReport> {
+        let copy = HashedCopy::new(self.root, self.kind, &self.segment, &from)?;
+        copy.run(backend, cipher, split_pointer).await
+    }
+
+    /// Deletes every entry of this index that isn't under its hashed names:
+    /// the layout [`Self::copy_to_hashed`] copied from, and the entries of an
+    /// earlier secret after a rehash. Run it again until the report is
+    /// complete.
+    ///
+    /// # Errors
+    ///
+    /// When this index isn't hashed, when its [`IndexHasher`] isn't the
+    /// bucket's current one (see [`IndexHasher::ensure_current`]) or a rehash
+    /// is under way, and when the bucket can't be listed.
+    pub async fn clear_unhashed(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<SweepReport> {
+        clear_unhashed(backend, cipher, self.root, self.kind, &self.segment).await
+    }
+}
+
+impl MultiIndex {
+    /// [`SecondaryIndex::copy_to_hashed`] for the memberships of this index,
+    /// payloads included.
+    ///
+    /// # Errors
+    ///
+    /// As [`SecondaryIndex::copy_to_hashed`].
+    pub async fn copy_to_hashed(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        from: Segment,
+    ) -> Result<HashedCopyReport> {
+        let copy = HashedCopy::new(&self.root, &self.kind, &self.segment, &from)?;
+        copy.run(backend, cipher, split_membership).await
+    }
+
+    /// [`SecondaryIndex::clear_unhashed`] for this index.
+    ///
+    /// # Errors
+    ///
+    /// As [`SecondaryIndex::clear_unhashed`].
+    pub async fn clear_unhashed(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<SweepReport> {
+        clear_unhashed(backend, cipher, &self.root, &self.kind, &self.segment).await
+    }
+}
+
+/// `<value>.json`: the value, and the suffix.
+fn split_pointer(name: &str) -> Option<(&str, &str)> {
+    let value = name.strip_suffix(".json").filter(|value| !value.contains('/'))?;
+    Some((value, ".json"))
+}
+
+/// `<value>/<member>.json`: the value, and the rest with its `/`.
+fn split_membership(name: &str) -> Option<(&str, &str)> {
+    let (value, _member) = name.split_once('/')?;
+    name.ends_with(".json").then(|| name.split_at(value.len()))
+}
+
+/// One index being copied from its old layout to its hashed one.
+struct HashedCopy<'a> {
+    root: &'a str,
+    kind: &'a str,
+    hasher: &'a IndexHasher,
+    from: &'a Segment,
+}
+
+enum Copied {
+    Written,
+    AlreadyThere,
+    Conflict,
+    Unreadable,
+}
+
+impl<'a> HashedCopy<'a> {
+    fn new(root: &'a str, kind: &'a str, to: &'a Segment, from: &'a Segment) -> Result<Self> {
+        let Segment::Hashed(hasher) = to else {
+            bail!("copy_to_hashed: {root}/{kind} isn't a hashed index, there is nowhere to copy to");
+        };
+        if matches!(from, Segment::Hashed(_)) {
+            bail!("copy_to_hashed: copies from Segment::Raw or Segment::Base64; a hashed entry doesn't say its value");
+        }
+        Ok(HashedCopy {
+            root,
+            kind,
+            hasher,
+            from,
+        })
+    }
+
+    /// `split` takes what follows the index's prefix in a key and gives the
+    /// encoded value and whatever comes after it, or `None` for a key that
+    /// isn't an entry.
+    async fn run(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        split: fn(&str) -> Option<(&str, &str)>,
+    ) -> Result<HashedCopyReport> {
+        let old = self.from.directory(self.root, self.kind);
+        let new = Segment::Hashed(self.hasher.clone()).directory(self.root, self.kind);
+        let mut report = HashedCopyReport::default();
+        let mut after: Option<String> = None;
+        loop {
+            let page = backend.list_page(&old, after.as_deref(), PAGE_KEYS).await?;
+            for (key, _size) in &page.entries {
+                let Some(name) = key.strip_prefix(&old) else { continue };
+                // The hashed directories and a sharded layout's epoch: no
+                // value starts with a `.`.
+                if name.starts_with('.') {
+                    continue;
+                }
+                report.checked += 1;
+                let value = split(name).and_then(|(encoded, rest)| Some((self.value(encoded)?, rest)));
+                let Some((value, rest)) = value else {
+                    report.skipped.push(key.clone());
+                    continue;
+                };
+                let new_key = format!("{new}{}{rest}", self.hasher.segment(self.root, self.kind, &value));
+                match copy_entry(backend, cipher, key, &new_key).await? {
+                    Copied::Written => report.copied += 1,
+                    Copied::AlreadyThere => {}
+                    Copied::Conflict => report.conflicts.push(key.clone()),
+                    Copied::Unreadable => report.skipped.push(key.clone()),
+                }
+            }
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => return Ok(report),
+            }
+        }
+    }
+
+    /// The bytes that were indexed as `encoded`, `None` if it isn't a name the
+    /// old segment gives.
+    fn value(&self, encoded: &str) -> Option<Vec<u8>> {
+        if encoded.is_empty() {
+            return None;
+        }
+        match self.from {
+            Segment::Raw => Some(encoded.as_bytes().to_vec()),
+            Segment::Base64 => {
+                use base64::Engine;
+                let value = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded).ok()?;
+                (!value.is_empty()).then_some(value)
+            }
+            Segment::Hashed(_) => None,
+        }
+    }
+}
+
+/// Seals what `old_key` holds for `new_key`, unless something is there.
+async fn copy_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_key: &str) -> Result<Copied> {
+    let (sealed, etag) = backend.get_uncached(old_key).await?;
+    if etag.is_none() {
+        // Released since the listing: nothing to copy.
+        return Ok(Copied::AlreadyThere);
+    }
+    // Sealed for its key by a holder of the data key, or it says nothing
+    // about who has the value: a name alone can be written by anybody.
+    let Ok(plain) = cipher.open(old_key, &sealed) else {
+        return Ok(Copied::Unreadable);
+    };
+    let copy = cipher.seal(new_key, &plain, CompressionStrategy::None)?;
+    if backend.put_cas(new_key, copy, None).await? == Cas::Ok {
+        return Ok(Copied::Written);
+    }
+    let (there, etag) = backend.get_uncached(new_key).await?;
+    if etag.is_none() {
+        bail!("{new_key} was refused as existing and is gone: writers have to be stopped during the copy");
+    }
+    let there = cipher
+        .open(new_key, &there)
+        .with_context(|| format!("couldn't open {new_key}"))?;
+    Ok(if there == plain {
+        Copied::AlreadyThere
+    } else {
+        Copied::Conflict
+    })
+}
+
+/// Deletes what the index `root`/`kind` holds outside the directory of
+/// `segment`, which has to be the bucket's current hashed one.
+pub(crate) async fn clear_unhashed(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    root: &str,
+    kind: &str,
+    segment: &Segment,
+) -> Result<SweepReport> {
+    let Segment::Hashed(hasher) = segment else {
+        bail!("clear_unhashed: {root}/{kind} isn't a hashed index, this would delete all of it");
+    };
+    // With a secret that was replaced, or one not in use yet, the entries the
+    // application reads are the ones this would delete.
+    hasher.ensure_current(backend, cipher).await?;
+    if IndexHasher::rehash_pending(backend, cipher).await? {
+        bail!(
+            "clear_unhashed: a rehash is under way, and this would delete what it has made so far: complete or \
+             abandon it first"
+        );
+    }
+    let all = format!("{root}/{kind}/");
+    let keep = segment.directory(root, kind);
+    let mut report = SweepReport::default();
+    let mut after: Option<String> = None;
+    loop {
+        let page = backend.list_page(&all, after.as_deref(), PAGE_KEYS).await?;
+        let keys: Vec<String> = page
+            .entries
+            .into_iter()
+            .map(|(key, _size)| key)
+            .filter(|key| !key.starts_with(&keep))
+            .collect();
+        if !keys.is_empty() {
+            let outcome = backend.delete_many(&keys).await?;
+            report.attempted += keys.len();
+            report.confirmed += outcome.confirmed;
+        }
+        match page.next_after {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    report.remaining = report.attempted - report.confirmed.min(report.attempted);
+    Ok(report)
+}
