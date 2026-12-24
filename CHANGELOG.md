@@ -4,6 +4,8 @@
 
 ### Breaking changes
 
+- `ttl::now_ms` and `ExpiryAt` are no longer public: the TTL calls take
+  `SystemTime` and `Duration`, and `expiry_of` reads a deadline.
 - The duration keys of the configuration are named after their unit, and the
   config types reject keys they don't know instead of ignoring them. The values
   are still milliseconds and the Rust fields keep their names; nothing stored in

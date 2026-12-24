@@ -4,11 +4,17 @@ use s3db::backup::{
 };
 use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry, set_ttl};
 use s3db::{
-    Backend, Cas, Cipher, Collection, DeleteOutcome, ExpiryAt, ExpiryConfig, ExpiryReport, GcConfig,
-    MAX_UPDATE_ATTEMPTS, get_json, list_all_keys, put_json,
+    Backend, Cas, Cipher, Collection, DeleteOutcome, ExpiryConfig, ExpiryReport, GcConfig, MAX_UPDATE_ATTEMPTS,
+    get_json, list_all_keys, put_json,
 };
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The deadline record as it is stored.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ExpiryAt {
+    expires_at_ms: u64,
+}
 
 const SESSIONS: Collection = Collection::new("sessions");
 const ENTRY: &str = "sessions/a.json";

@@ -9,6 +9,12 @@ use s3db::LocalBackend;
 use s3db::payload::{get_json, put_json};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// The deadline record as it is stored.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ExpiryAt {
+    expires_at_ms: u64,
+}
+
 /// Where `SESSIONS` keeps the deadline of entry `a`.
 const REVERSE_KEY_OF_A: &str = "sessions/.expiry-at/a.json";
 /// The deadline a sweep writes to claim an entry it is about to purge.

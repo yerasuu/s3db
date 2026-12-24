@@ -3,7 +3,7 @@
 use s3db::backup::{
     BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
 };
-use s3db::ttl::{clear_expiry, expire_due, expiry_of, now_ms, set_expiry};
+use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry};
 use s3db::{
     Backend, BackupManifest, Cas, Cipher, CipherAlgorithm, Collection, ExpiryConfig, LocalBackend, LocalEngine,
     LocalParams, RestorePhase, list_all_keys, put_json,
@@ -84,6 +84,11 @@ async fn overwrite(backend: &dyn Backend, key: &str, body: &[u8]) {
     let (_, etag) = backend.get(key).await.unwrap();
     let cas = backend.put_cas(key, body.to_vec(), etag.as_deref()).await;
     assert_eq!(cas.unwrap(), Cas::Ok);
+}
+
+fn now_ms() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.unwrap().as_millis() as u64
 }
 
 /// `kept` and `gone` have both times, and `gone` is deleted; `plain` has none.

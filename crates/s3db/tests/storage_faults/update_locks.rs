@@ -27,6 +27,11 @@ async fn update_op(backend: &dyn Backend, cipher: &Cipher) -> UpdateOp {
     UpdateOp::update(KEY.into(), &2u32, &etag.unwrap()).unwrap()
 }
 
+fn now_ms() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.unwrap().as_millis() as u64
+}
+
 /// The request that took the lock reports an error, and only gets to the
 /// storage once the sweep has rolled the transaction back.
 #[tokio::test]
@@ -37,7 +42,7 @@ async fn a_lock_landing_after_its_record_is_gone_is_freed() {
     let op = update_op(backend, &cipher).await;
     let late = Lock {
         txn_id: "gone".to_string(),
-        acquired_at_ms: s3db::ttl::now_ms(),
+        acquired_at_ms: now_ms(),
     };
     let _ = put_json(backend, &lock_key(KEY), &late, None, &cipher).await.unwrap();
 

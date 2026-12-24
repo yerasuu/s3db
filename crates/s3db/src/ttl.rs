@@ -86,16 +86,11 @@ const CLAIMED_FOR_PURGE_MS: u64 = u64::MAX;
 /// never comes.
 const CLEARED_MS: u64 = u64::MAX - 1;
 
-/// Milliseconds since the Unix epoch, `0` on a clock set before it.
-pub fn now_ms() -> u64 {
-    clock::now_ms()
-}
-
 /// One entry's current deadline as it is stored, at
 /// `<prefix>/.expiry-at/<name>.json`. [`expiry_of`] reads it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExpiryAt {
-    pub expires_at_ms: u64,
+pub(crate) struct ExpiryAt {
+    pub(crate) expires_at_ms: u64,
 }
 
 /// What is really stored where [`ExpiryAt`] says: the same, plus the claim of
