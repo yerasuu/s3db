@@ -1,11 +1,12 @@
 //! What `gc::sweep` makes of an archived version without its time and of a time
-//! without its version, also when either is only half written.
+//! without its version, also when either is only half written or can't be read.
 
 use crate::faulty::{Fault, Faulty, Op};
 use anyhow::Result;
 use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_collection, restore_collection};
 use s3db::gc::sweep;
-use s3db::{Backend, Cas, Cipher, Collection, DeleteOutcome, GcConfig, GcReport, ReadSnapshot};
+use s3db::{Backend, Cas, Cipher, Collection, CompressionStrategy, DeleteOutcome, GcConfig, GcReport, ReadSnapshot};
+use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -297,7 +298,7 @@ async fn a_time_written_anew_during_the_sweep_is_kept() {
     let (other, other_cipher, time) = (backend.sibling(), Arc::clone(&cipher), time_key(&version));
     let redates = async move {
         let etag = other.get(&time).await.unwrap().1;
-        let record = serde_json::json!({ "archived_at_ms": 7 });
+        let record = json!({ "archived_at_ms": 7 });
         let cas = s3db::put_json(other.as_ref(), &time, &record, etag.as_deref(), &other_cipher).await;
         assert_eq!(cas.unwrap(), Cas::Ok);
     };
@@ -326,4 +327,94 @@ async fn without_conditional_deletes_times_stay_and_versions_still_age_out() {
     assert_eq!(old.history_versions_pruned, 1);
     assert!(!exists(&backend, &value_key(&undated)).await);
     assert!(exists(&backend, &time_key(&orphan)).await);
+}
+
+async fn overwrite(backend: &dyn Backend, key: &str, body: Vec<u8>) {
+    let etag = backend.get(key).await.unwrap().1;
+    assert!(etag.is_some(), "{key} is missing");
+    assert_eq!(backend.put_cas(key, body, etag.as_deref()).await.unwrap(), Cas::Ok);
+}
+
+/// What may be found where a time should be, besides a time.
+const UNREADABLE: [&str; 5] = ["damaged", "empty", "another key", "another shape", "newer format"];
+
+/// The bytes of such a record, to be stored at `key`.
+fn unreadable(what: &str, cipher: &Cipher, key: &str) -> Vec<u8> {
+    let sealed = |cipher: &Cipher, record: serde_json::Value| {
+        let plain = rmp_serde::to_vec_named(&record).unwrap();
+        cipher.seal(key, &plain, CompressionStrategy::None).unwrap()
+    };
+    match what {
+        "damaged" => b"damaged".to_vec(),
+        "empty" => Vec::new(),
+        "another key" => {
+            let other = Cipher::from_key(&[9; 32], s3db::CipherAlgorithm::default());
+            sealed(&other, json!({ "archived_at_ms": 1 }))
+        }
+        "another shape" => sealed(cipher, json!({ "archived_at_ms": "x" })),
+        "newer format" => sealed(cipher, json!({ "format": 2, "archived_at_ms": 1, "added_later": "x" })),
+        _ => unreachable!("{what}"),
+    }
+}
+
+/// `b` is listed, and so swept, after `a`.
+async fn overwritten_after_a(backend: &dyn Backend, cipher: &Cipher) {
+    for value in [1u32, 2] {
+        let etag = backend.get("widgets/b.json").await.unwrap().1;
+        let put = WIDGETS.put(backend, cipher, "b", &value, etag.as_deref()).await;
+        assert_eq!(put.unwrap(), Cas::Ok);
+    }
+}
+
+#[tokio::test]
+async fn a_time_that_cannot_be_read_keeps_its_version_and_does_not_stop_the_sweep() {
+    for what in UNREADABLE {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        let version = overwritten(backend.as_ref(), &cipher).await;
+        let key = time_key(&version);
+        overwrite(backend.as_ref(), &key, unreadable(what, &cipher, &key)).await;
+        let before = backend.get(&key).await.unwrap();
+        overwritten_after_a(backend.as_ref(), &cipher).await;
+
+        for pruned in [1, 0] {
+            let report = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+            assert_eq!(
+                (report.history_times_unreadable, report.history_versions_pruned),
+                (1, pruned),
+                "{what}"
+            );
+            assert_eq!(report.history_versions_dated, 0, "{what}");
+        }
+
+        assert_eq!(backend.get(&key).await.unwrap(), before, "{what}");
+        let kept = WIDGETS
+            .get_version::<u32>(backend.as_ref(), &cipher, "a", &version)
+            .await;
+        assert_eq!(kept.unwrap(), Some(1), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_time_that_cannot_be_read_and_has_no_version_is_reported_until_it_is_removed_by_hand() {
+    for what in UNREADABLE {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        let version = overwritten(backend.as_ref(), &cipher).await;
+        let key = time_key(&version);
+        overwrite(backend.as_ref(), &key, unreadable(what, &cipher, &key)).await;
+        let before = backend.get(&key).await.unwrap();
+        remove(backend.as_ref(), &value_key(&version)).await;
+
+        for _ in 0..2 {
+            let report = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+            assert_eq!(report.history_times_unreadable, 1, "{what}");
+        }
+        assert_eq!(backend.get(&key).await.unwrap(), before, "{what}");
+
+        let had_value = WIDGETS.forget_history_version(backend.as_ref(), "a", &version).await;
+        assert!(!had_value.unwrap(), "{what}");
+        let report = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+        assert_eq!(report, GcReport::default(), "{what}");
+    }
 }

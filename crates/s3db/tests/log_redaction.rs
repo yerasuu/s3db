@@ -191,6 +191,44 @@ async fn an_old_transaction_that_is_given_up_is_a_warning() {
     assert!(logged(Level::DEBUG, "people/alice"), "{events:?}");
 }
 
+/// The version it belongs to is kept forever, which nothing else tells.
+#[tokio::test]
+async fn a_history_time_that_cannot_be_read_is_a_warning() {
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let backend = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    ));
+    let cipher = Cipher::from_key(&[7; 32], s3db::CipherAlgorithm::default());
+    for file in ["v1.json", "v1.meta.json", "v2.meta.json"] {
+        let key = format!("people/.history/alice/{file}");
+        assert_eq!(backend.put_cas(&key, b"damaged".to_vec(), None).await.unwrap(), Cas::Ok);
+    }
+    let mut config = s3db::GcConfig::default();
+    config.history_max_age = Some(Duration::ZERO);
+
+    let people = s3db::Collection::new("people");
+    let report = s3db::gc::sweep(&backend, &cipher, &people, &config).await.unwrap();
+
+    assert_eq!(report.history_times_unreadable, 2);
+    let events = capture.0.lock().unwrap();
+    let warnings: Vec<_> = events.iter().filter(|(level, _)| *level == Level::WARN).collect();
+    let reported = |(_, line): &&&(Level, String)| line.contains("couldn't read the time of an archived version");
+    assert_eq!(warnings.iter().filter(reported).count(), 2, "{warnings:?}");
+    assert!(!warnings.iter().any(|(_, line)| line.contains("alice")), "{warnings:?}");
+    for version in ["v1", "v2"] {
+        let key = format!("people/.history/alice/{version}.meta.json");
+        assert!(
+            events
+                .iter()
+                .any(|(level, line)| *level == Level::DEBUG && line.contains(&key)),
+            "{events:?}"
+        );
+    }
+}
+
 /// The object is what has to be found, and its name says nothing of the key.
 #[tokio::test]
 async fn a_value_set_aside_is_a_warning_naming_its_object() {

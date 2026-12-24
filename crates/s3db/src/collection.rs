@@ -10,7 +10,8 @@ use crate::clock::now_ms;
 use crate::migrate::rewrites::is_rewritten_from;
 use crate::naming::{ensure_creatable, validate_path};
 use crate::payload::{
-    decode, delete_best_effort, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, put_json,
+    decode, delete_best_effort, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, open_json,
+    put_json,
 };
 use crate::record_format::{RecordFormat, decode_readable};
 use anyhow::{Context, Result, bail};
@@ -105,6 +106,18 @@ impl HistoryTimestamp {
     pub(crate) fn aged_from_ms(&self) -> u64 {
         self.first_seen_at_ms.unwrap_or(self.archived_at_ms)
     }
+}
+
+/// What is stored as the times of one version, for a sweep: it may neither take
+/// a record it can't read for a missing one nor stop at it.
+pub(crate) enum StoredTimes {
+    Missing,
+    Found {
+        times: HistoryTimestamp,
+        etag: String,
+    },
+    /// Damaged, sealed under another key or of a later format.
+    Unreadable(anyhow::Error),
 }
 
 /// One archived value, on its way to an archive.
@@ -788,7 +801,7 @@ impl Collection {
 
     /// The time recorded at `record_key` and the record's etag. One that doesn't
     /// open places nothing in time, so it is as good as none.
-    pub(crate) async fn recorded_times(
+    async fn recorded_times(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
@@ -1010,6 +1023,24 @@ impl Collection {
         let key = self.history_timestamp_key(name, etag)?;
         let (times, found) = get_json_uncached::<HistoryTimestamp>(backend, &key, cipher).await?;
         Ok(found.map(|_| times))
+    }
+
+    /// The times of the `etag` version of `name` as they are in the bucket now. An
+    /// error is one of the backend: a record it did return is never one.
+    pub(crate) async fn stored_times(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        etag: &str,
+    ) -> Result<StoredTimes> {
+        let key = self.history_timestamp_key(name, etag)?;
+        let found = backend.get_uncached(&key).await?;
+        Ok(match open_json::<HistoryTimestamp>(&key, found, cipher) {
+            Ok((times, Some(etag))) => StoredTimes::Found { times, etag },
+            Ok((_, None)) => StoredTimes::Missing,
+            Err(error) => StoredTimes::Unreadable(error),
+        })
     }
 
     /// [`Self::version_timestamp`], with the creation time next to it.

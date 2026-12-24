@@ -499,6 +499,14 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   deletes they stay, with one warning per sweep: a plain delete could take the time of
   a version archived at that moment.
 
+- `gc::sweep` with `history_max_age` set no longer stops with an error at a record of
+  when a version was archived that can't be read: damaged, sealed under another key or
+  written by a newer version. One was enough for no history after it to be pruned
+  again, and one whose version is gone was left without a word. The sweep goes on,
+  keeps the record and its version as they are, counts it in the new
+  `GcReport::history_times_unreadable` and logs a warning.
+  `Collection::forget_history_version` removes both, if you decide to.
+
 - `Collection::retry_pending_purge` no longer answers `true`, nor `gc::sweep` counts
   the delete in `tombstones_purged_now`, when a `restore` or a new `delete` changed
   the tombstone before the purge was recorded.
