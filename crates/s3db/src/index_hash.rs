@@ -19,7 +19,7 @@
 //! watch the bucket learns that value's hash.
 //!
 //! Whoever holds the data key can read the secret. After a data key leaked,
-//! rotating it is not enough: the secret has to be replaced as well.
+//! rotating it is not enough: [`rehash`] replaces the secret.
 //!
 //! ## Deleting it
 //!
@@ -44,6 +44,7 @@ use std::fmt;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
+pub mod rehash;
 
 /// Where a bucket's index hash secret is kept.
 pub const INDEX_HASH_KEY: &str = ".conf/index-hash.json";
