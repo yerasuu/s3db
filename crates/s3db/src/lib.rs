@@ -42,6 +42,7 @@ pub mod coalescer;
 pub mod collection;
 pub mod config;
 pub mod encryption_conf;
+pub mod entity;
 mod fingerprint;
 pub mod gc;
 pub mod health;
@@ -117,10 +118,10 @@ pub use spool::{RecoveryReport, SpooledBackend};
 pub use ttl::{ExpiryAt, ExpiryConfig, ExpiryReport};
 pub use txn_update::{UpdateOp, UpdateReport, recover_stale_updates, run_update};
 
-/// ORM-style shortcut: `#[derive(Entity)]` generates the `Collection`/
-/// `SecondaryIndex` boilerplate a hand-written entity would otherwise repeat
-/// per struct. See `s3db_macros` for the attribute grammar
-/// (`#[entity(collection = "...")]`, `#[entity(key)]`, `#[entity(index)]`).
+pub use entity::Entity;
+/// Implements [`trait@Entity`] for a struct, plus a `<Struct>Indexes` trait with
+/// the methods of its `#[entity(index)]` fields. One `use s3db::Entity;` imports
+/// this macro and the trait.
 pub use s3db_macros::Entity;
 
 pub use local::{FilesBackend, LocalBackend, RedbBackend};

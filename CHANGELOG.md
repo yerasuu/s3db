@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- `#[derive(Entity)]` generates trait methods instead of inherent ones, so they no
+  longer collide with the struct's own. `get`, `put`, `create_op`, `delete`,
+  `list_keys`, `write_key` and `COLLECTION` are in the new trait `s3db::Entity`;
+  the methods of the `#[entity(index)]` fields and their `<FIELD>_INDEX` constants
+  are in a trait generated next to the struct, with its visibility and named after
+  it: `UserIndexes` for `User`. To upgrade:
+  - Calls stay the same, except `release_<field>` below. Where they are made, add
+    `use s3db::Entity;` (the same import as the macro's) and, for index methods
+    outside the struct's module, `use crate::model::{User, UserIndexes};`.
+  - A struct with a method of its own of the same name, which didn't compile,
+    now does, and `user.put(...)` is its own: `Entity::put(&user, ...)` is the
+    trait's.
+  - The struct has to be `Send` and `Sync`.
+  - The crate has to depend on `s3db` under that name: the generated code says
+    `::s3db`, no longer whatever `s3db` is in scope. It no longer needs `anyhow`.
+- The generated `release_<field>` takes the cipher, as in
+  `user.release_email(&backend, &cipher)`, and returns `bool`. It used to free the
+  claim without looking at whose it was, so an entity whose `claim_<field>` had
+  returned `false` freed the real owner's. It now leaves another entity's claim
+  alone and returns `false`. `User::EMAIL_INDEX.release(&backend, raw)` still
+  frees it whoever holds it.
+
 ### Backends
 
 - `s3`/`r2`: `put_stream` waits at most 380 s for the answer to a file it has
@@ -70,6 +94,10 @@
 
 ### New APIs
 
+- `s3db::Entity`, the trait `#[derive(Entity)]` implements, for code generic over
+  entities. `Entity::entity_key` is the `#[entity(key)]` field.
+- `SecondaryIndex::release_if_held_by`: releases a value only while it points at
+  the given holder.
 - `s3db-crypto`: `Cipher::reseal_version` and `Cipher::is_reseal_of_version`.
 
 ### Encryption

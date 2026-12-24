@@ -201,7 +201,7 @@ let backend = s3db::resilience::build_resilient_backend(raw_backend, config, met
 - **`Blob`** — a value spanning several objects past the 256 KiB single-object cap, still addressed and CAS'd as one thing.
 - **`SecondaryIndex`** / **`MultiIndex`** — unique and non-unique lookup pointers. `MultiIndex` opens every entry it counts as a member; its `*_unverified` calls go by key names alone, which anyone who can write to the bucket can create, so never decide on access with them. `reindex`, on these two and on `ShardedIndex`, makes an index again from the entries of its collection.
 - **`ShardedIndex`** — `SecondaryIndex` that spreads across shards for a hot index, with online, two-phase rebalancing. Behind a `CachedBackend`, `resolve` can see another process's changes up to one cache TTL late; claims and releases read past the cache.
-- **`#[derive(Entity)]`** (from `s3db-macros`) — generates the `Collection`/`SecondaryIndex`/claim-resolve-release boilerplate above from field attributes. Its `put` and `delete` don't claim or release indexes: call `claim_<field>`/`release_<field>` yourself. `reindex_<field>` claims the field for every stored entity.
+- **`#[derive(Entity)]`** (from `s3db-macros`) — implements the `s3db::Entity` trait (`get`, `put`, `delete`, `list_keys`, …) and generates the claim, resolve, release and reindex methods of each index as a second trait, `UserIndexes` for `User`. Its `put` and `delete` don't claim or release indexes: call `claim_<field>`/`release_<field>` yourself. `release_<field>` leaves a value another entity holds alone and returns `false`. `reindex_<field>` claims the field for every stored entity.
 
 ```rust
 #[derive(Serialize, Deserialize, Default, Entity)]
@@ -213,6 +213,17 @@ struct User {
     email: Option<String>,
 }
 ```
+
+```rust
+use crate::model::{User, UserIndexes}; // UserIndexes: only outside the struct's module
+use s3db::Entity;                      // the trait and the macro
+
+user.put(&backend, &cipher, None).await?;
+user.claim_email(&backend, &cipher).await?;
+let found = User::find_by_email(&backend, &cipher, "ana@example.com").await?;
+```
+
+A method of the struct's own with the same name wins; `Entity::put(&user, …)` is then the trait's.
 
 Object keys sort as bytes — `ordinal::encode_u64`/`encode_i64` give fixed-width names so numeric order matches lexicographic order.
 

@@ -30,6 +30,42 @@ async fn an_index_claim_that_is_still_there_was_not_released() {
     assert_eq!(left, (None, None));
 }
 
+/// The holder is read before the delete, so a claim that changes hands in
+/// between must survive it.
+#[tokio::test]
+async fn a_claim_taken_over_during_its_release_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let key = BY_EMAIL.key("a").unwrap();
+    BY_EMAIL
+        .claim_once(backend.as_ref(), &cipher, "a", &1u32)
+        .await
+        .unwrap();
+    let (other, other_cipher) = (backend.sibling(), cipher.clone());
+    let takeover = async move {
+        BY_EMAIL.release(other.as_ref(), "a").await.unwrap();
+        assert!(
+            BY_EMAIL
+                .claim_once(other.as_ref(), &other_cipher, "a", &2u32)
+                .await
+                .unwrap()
+        );
+    };
+    backend.next(Op::DeleteCas, &key, Fault::After(Box::pin(takeover)));
+
+    let released = BY_EMAIL.release_if_held_by(backend.as_ref(), &cipher, "a", &1u32).await;
+    assert!(!released.unwrap());
+    let (held, _) = BY_EMAIL.resolve::<u32>(backend.as_ref(), &cipher, "a").await.unwrap();
+    assert_eq!(held, Some(2));
+
+    backend.next(Op::DeleteCas, &key, Fault::Fail);
+    let failed = BY_EMAIL.release_if_held_by(backend.as_ref(), &cipher, "a", &2u32).await;
+    assert!(failed.is_err());
+    let retried = BY_EMAIL.release_if_held_by(backend.as_ref(), &cipher, "a", &2u32).await;
+    assert!(retried.unwrap());
+    assert!(!backend.has_faults());
+}
+
 #[tokio::test]
 async fn a_member_that_is_still_there_was_not_removed() {
     const BY_GENRE: MultiIndex = MultiIndex::new("idx", "genre", Segment::Raw);

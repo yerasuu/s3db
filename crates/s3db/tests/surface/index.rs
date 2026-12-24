@@ -1,7 +1,7 @@
 use s3db::cipher::Cipher;
 use s3db::index::*;
 
-use s3db::LocalBackend;
+use s3db::{Backend, DeleteOutcome, LocalBackend};
 
 fn test_backend_and_cipher(root: &std::path::Path) -> (LocalBackend, Cipher) {
     test_backend_and_cipher_with(root, s3db::config::LocalEngine::Files)
@@ -381,4 +381,60 @@ async fn resolve_range_refuses_a_base64_segment() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("Segment::Raw"), "got: {err}");
+}
+
+/// A store like R2, where `delete_cas` is the permanent error of
+/// [`Backend::delete_cas`]'s provided body.
+#[derive(Debug)]
+struct NoConditionalDelete(LocalBackend);
+
+#[async_trait::async_trait]
+impl Backend for NoConditionalDelete {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, key: &str) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+        self.0.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> anyhow::Result<s3db::Cas> {
+        self.0.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
+        self.0.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
+        self.0.delete_many(keys).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        self.0.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> anyhow::Result<Vec<u8>> {
+        self.0.get_range(key, offset, len).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn put_stream(&self, key: &str, source: &std::path::Path) -> anyhow::Result<()> {
+        self.0.put_stream(key, source).await
+    }
+    #[cfg(feature = "streaming")]
+    async fn get_stream(&self, key: &str, dest: &std::path::Path) -> anyhow::Result<()> {
+        self.0.get_stream(key, dest).await
+    }
+}
+
+#[tokio::test]
+async fn a_checked_release_works_without_conditional_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (inner, cipher) = test_backend_and_cipher(dir.path());
+    let backend = NoConditionalDelete(inner);
+    let idx = SecondaryIndex::new(".conf/index", "email", Segment::Raw);
+    let (alice, bob) = (Pointer { owner: "alice".into() }, Pointer { owner: "bob".into() });
+    assert!(idx.claim_once(&backend, &cipher, "a", &alice).await.unwrap());
+
+    assert!(!idx.release_if_held_by(&backend, &cipher, "a", &bob).await.unwrap());
+    let (held, _) = idx.resolve::<Pointer>(&backend, &cipher, "a").await.unwrap();
+    assert_eq!(held.as_ref(), Some(&alice));
+
+    assert!(idx.release_if_held_by(&backend, &cipher, "a", &alice).await.unwrap());
+    let left = idx.resolve::<Pointer>(&backend, &cipher, "a").await.unwrap();
+    assert_eq!(left, (None, None));
 }

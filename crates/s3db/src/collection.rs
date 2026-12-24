@@ -288,7 +288,7 @@ impl Collection {
     /// first, so reusing the same `buf` across many calls (a hot loop doing
     /// several `get`/`put` calls against this one `Collection`) reuses its
     /// existing heap allocation instead of allocating anew each time.
-    /// `#[derive(Entity)]`-generated types expose this as `T::write_key`.
+    /// [`crate::Entity::write_key`] is the same for an entity type.
     ///
     /// `buf` is left cleared, not half-written, if `name` is rejected.
     pub fn write_key(&self, buf: &mut String, name: &str) -> Result<()> {

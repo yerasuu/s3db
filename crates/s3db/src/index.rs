@@ -9,7 +9,7 @@
 //! ([`crate::range::RangeBackend`]) underneath, which today only
 //! [`crate::local::RedbBackend`] gives.
 
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, is_permanent};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
 use crate::naming::validate_segment;
@@ -256,7 +256,8 @@ impl SecondaryIndex {
         }
     }
 
-    /// Frees `raw`. Releasing one nobody claimed is not an error.
+    /// Frees `raw`, whoever holds it: see [`Self::release_if_held_by`] to check
+    /// first. Releasing one nobody claimed is not an error.
     ///
     /// # Errors
     ///
@@ -264,6 +265,54 @@ impl SecondaryIndex {
     /// safe unless somebody else could have claimed it since.
     pub async fn release(&self, backend: &dyn Backend, raw: &str) -> Result<()> {
         delete_confirmed(backend, &self.key(raw)?).await
+    }
+
+    /// Frees `raw` only while it points at `holder`, so that whoever lost the
+    /// claim can't free the winner's. `false` if it points at something else,
+    /// which is left alone; `true` once `holder` doesn't have it, also when
+    /// nobody had claimed it.
+    ///
+    /// On a backend without [`Backend::delete_cas`] the pointer is checked just
+    /// before a plain delete: a claim made between those two requests is lost.
+    ///
+    /// A claim that failed and is still queued in a [`crate::SpooledBackend`]
+    /// isn't there to be seen, so it stays queued; [`Self::release`] drops it.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::release`], and when the pointer can't be read as a `T`.
+    pub async fn release_if_held_by<T>(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        raw: &str,
+        holder: &T,
+    ) -> Result<bool>
+    where
+        T: DeserializeOwned + Default + PartialEq,
+    {
+        let key = self.key(raw)?;
+        for _ in 0..MAX_UPDATE_ATTEMPTS {
+            let (held, etag) = get_json_uncached::<T>(backend, &key, cipher).await?;
+            let Some(etag) = etag else { return Ok(true) };
+            if held != *holder {
+                return Ok(false);
+            }
+            match backend.delete_cas(&key, &etag).await {
+                Ok(Cas::Ok) => return Ok(true),
+                // Released, or rewritten by `reencrypt` with the same pointer.
+                Ok(Cas::Conflict) => {}
+                // Refusing would leave every claim on such a backend unreleasable.
+                Err(error) if is_permanent(&error) => {
+                    if backend.get_uncached(&key).await?.1 == Some(etag) {
+                        delete_confirmed(backend, &key).await?;
+                        return Ok(true);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        bail!("{key}: kept changing while it was being released")
     }
 
     /// Claims what every entry of `collection` should have here, for an index that
