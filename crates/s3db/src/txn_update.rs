@@ -45,6 +45,11 @@
 //! back in [`UpdateReport::overwrote_unlocked`] rather than being swallowed. A
 //! caller that never mixes the two never sees it.
 //!
+//! The `files` engine of [`crate::LocalBackend`] can't hold both `a` and `a/b`, so
+//! there overwriting isn't enough. A transaction reserves the place of its keys as
+//! it commits: until it ends, creating a key that clashes with one of them fails,
+//! for a plain write too.
+//!
 //! Every check here reads past the caches ([`Backend::get_uncached`]): what
 //! another process wrote is precisely what they are looking for.
 //!
@@ -81,7 +86,8 @@
 //! v0.7.0 and older committed some: on S3, one with a character that XML 1.0
 //! doesn't allow, which couldn't be listed; on the `files` engine, one it
 //! reserves or takes for another, `a` where there are keys below it (`a/b`), and
-//! `a/b` in the same batch as `a`. An `a/b` below somebody else's `a` waits
+//! `a/b` in the same batch as `a`. v0.7.1 still committed the last two if both
+//! keys were created at the same time. An `a/b` below somebody else's `a` waits
 //! instead, locked, since deleting that one makes room for it.
 //!
 //! The sweep stores the value of such a key in an object of its own,
@@ -106,7 +112,7 @@
 
 use crate::atomic::{BatchOp, BatchOutcome, as_atomic};
 use crate::backend::{
-    Backend, Cas, before_committing, before_creating, finishing, is_permanent, is_refused, is_unwritable,
+    Backend, Cas, before_committing, before_creating, finishing, is_clash, is_permanent, is_refused, is_unwritable,
 };
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
@@ -185,7 +191,10 @@ impl UpdateOp {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpdateReport {
     /// `false` means nothing was written at all: a key was locked by another
-    /// transaction, or an expected etag no longer matched.
+    /// transaction, or an expected etag no longer matched. Or, on the `files`
+    /// engine, somebody else was creating a key that can't be stored next to one
+    /// of these (`a` and `a/b`); if it still is there, trying again fails with an
+    /// error that says so.
     pub applied: bool,
     /// Keys where step 5 found an unlocked writer's value instead of the one
     /// step 3 verified, and overwrote it. Empty in every deployment that
@@ -252,7 +261,7 @@ fn record_key(txn_id: &str) -> String {
 /// # Errors
 ///
 /// `data_key` is empty, so it can't be a key and nothing ever locked it.
-fn lock_key(data_key: &str) -> Result<String> {
+pub(crate) fn lock_key(data_key: &str) -> Result<String> {
     Ok(format!(
         "{TXN_PREFIX}/.locks/{}.json",
         Segment::Base64.encode(data_key)?
@@ -386,12 +395,19 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
         status: UpdateStatus::Committed,
         ..record.clone()
     };
-    match put_state(backend, &key, &committed, record_etag.as_deref(), cipher).await? {
-        Cas::Ok => {}
+    let commit = put_state(backend, &key, &committed, record_etag.as_deref(), cipher);
+    match before_committing(keys, commit).await {
+        Ok(Cas::Ok) => {}
+        // Somebody took the place of a key since phase 3, or is about to.
+        Err(error) if is_clash(&error) => {
+            abandon(backend, cipher, &record, record.ops.len()).await;
+            return Ok(UpdateReport::default());
+        }
+        Err(error) => return Err(error),
         // The only thing that moves this record's etag is a sweep flipping it
         // to `Aborting`, having decided this transaction was dead. It owns the
         // rollback from here.
-        Cas::Conflict => {
+        Ok(Cas::Conflict) => {
             if let Err(error) = release(backend, cipher, &txn_id, &record.ops).await {
                 warn_unfinished(&txn_id, &error);
             }

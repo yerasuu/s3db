@@ -34,6 +34,8 @@ enum Why {
     Refused,
     /// See [`displaced`].
     Displaced,
+    /// See [`clash`].
+    Clash,
 }
 
 impl std::fmt::Display for Permanent {
@@ -76,6 +78,20 @@ pub(crate) fn displaced(err: anyhow::Error) -> anyhow::Error {
         error: err,
         why: Why::Displaced,
     })
+}
+
+/// [`permanent`], for a key that can't be created next to another one, stored or
+/// about to be. Nothing was written.
+pub(crate) fn clash(err: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(Permanent {
+        error: err,
+        why: Why::Clash,
+    })
+}
+
+/// `true` if `err` was tagged via [`clash`].
+pub(crate) fn is_clash(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Permanent>().is_some_and(|p| p.why == Why::Clash)
 }
 
 /// `true` if `err` was tagged via [`refused`].
@@ -134,7 +150,8 @@ tokio::task_local! {
     static RETRIED_ABOVE: ();
     /// Set while a key is read by [`before_creating`].
     static BEFORE_CREATING: ();
-    /// The keys given to [`before_committing`] while it reads one of them.
+    /// The keys given to [`before_committing`] while it reads one of them, or
+    /// writes the record that commits them.
     static COMMITTING: Arc<[String]>;
     /// The keys given to [`finishing`] while it writes one of them.
     static FINISHING: Arc<[String]>;
@@ -176,16 +193,20 @@ pub(crate) fn is_before_creating() -> bool {
 
 /// Runs `read`, the read of a key about to be created by a batch that isn't
 /// committed yet: `keys`, all of its keys in order. The driver fails, with a
-/// [`permanent`] error, if it can't store this one next to what it holds or to the rest of `keys`.
+/// [`clash`] error, if it can't store this one next to what it holds or to the rest of `keys`.
+///
+/// Or runs the write that commits the batch: the driver first makes sure that
+/// from then on nobody can take the place of any of `keys`, all of them locked
+/// by now, and fails with that same error, nothing written, if somebody has.
 ///
 /// Not [`refused`], since deleting the other key can make room for it, and only
 /// before the commit point: recovery has to keep a committed value it can't
 /// write yet.
-pub(crate) async fn before_committing<F: Future>(keys: Arc<[String]>, read: F) -> F::Output {
-    COMMITTING.scope(keys, read).await
+pub(crate) async fn before_committing<F: Future>(keys: Arc<[String]>, call: F) -> F::Output {
+    COMMITTING.scope(keys, call).await
 }
 
-/// The batch of the [`before_committing`] the read being run comes from.
+/// The batch of the [`before_committing`] the call being run comes from.
 pub(crate) fn committing() -> Option<Arc<[String]>> {
     COMMITTING.try_with(Arc::clone).ok()
 }

@@ -44,9 +44,15 @@
 //! object. Releases up to 0.6.3 accepted those, so what they stored under such
 //! a key stays readable and conditionally writable: see [`refuse_reserved`]
 //! and [`refuse_alias`].
+//!
+//! A path is a file or a directory, never both, so `a` and `a/b` can't both be
+//! objects. Between a [`crate::run_update`] committing and writing its keys, a
+//! directory holds the place of `a/b`, and the transaction's lock that of `a`,
+//! which every writer looks at before making a directory: see
+//! [`FilesBackend::reserve`] and [`FilesBackend::create_parents`].
 
 use super::{DB_FILENAME, next_version, redb_backend};
-use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, displaced, permanent, refused};
+use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, clash, displaced, is_refused, permanent, refused};
 use crate::config::LocalParams;
 use anyhow::{Context, Result, bail};
 use redb::{DatabaseError, ReadOnlyDatabase};
@@ -223,13 +229,13 @@ impl FilesBackend {
             if batch.binary_search_by(|other| other.as_str().cmp(parent)).is_ok()
                 || holds_object(&self.data_path(parent)).await?
             {
-                return Err(permanent(anyhow::anyhow!(
+                return Err(clash(anyhow::anyhow!(
                     "can't create {key:?}: the `files` engine can't hold it together with {parent:?}"
                 )));
             }
         }
         if self.is_directory(key).await? {
-            return Err(permanent(directory_in_the_way(key)));
+            return Err(clash(directory_in_the_way(key)));
         }
         Ok(())
     }
@@ -255,6 +261,77 @@ impl FilesBackend {
         if self.is_directory(key).await? {
             return Err(displaced(directory_in_the_way(key)));
         }
+        Ok(())
+    }
+
+    /// Fails if a transaction is about to write a key that `key` would be below,
+    /// told by its lock. Not one in `batch` (sorted), whose locks are the caller's.
+    async fn refuse_locked_above(&self, key: &str, batch: &[String]) -> Result<()> {
+        for (end, _) in key.match_indices('/') {
+            let parent = &key[..end];
+            // With a directory there it is too late for that key.
+            if batch.binary_search_by(|other| other.as_str().cmp(parent)).is_err()
+                && !self.is_directory(parent).await?
+                && self.is_locked_by_transaction(parent).await?
+            {
+                return Err(clash(anyhow::anyhow!(
+                    "can't create {key:?}: the `files` engine can't hold it together with {parent:?}, which a transaction is writing"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn is_locked_by_transaction(&self, key: &str) -> Result<bool> {
+        let lock = crate::txn_update::lock_key(key)?;
+        // Without a counter it is what a crash left of one, held by nobody.
+        match exists(&self.data_path(&lock)).await {
+            Ok(found) => Ok(found && exists(&self.rev_path(&lock)).await?),
+            // A name too long for a lock, so `key` can't have one.
+            Err(error) if is_refused(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Creates the directory of `key`, unless that takes the place of a key that
+    /// a transaction other than `batch`'s has locked.
+    ///
+    /// Before the key's own lock is taken: that one is in the directory, and
+    /// [`Self::raise_floor`] takes the floor's while holding a key's.
+    async fn create_parents(&self, key: &str, batch: &[String]) -> Result<()> {
+        let Some((parent, _)) = key.rsplit_once('/') else {
+            return Ok(());
+        };
+        if self.is_directory(parent).await? {
+            return Ok(());
+        }
+        // Looking for the lock and creating the directory have to be one step
+        // for `reserve`. The floor's lock because the bucket has no other.
+        let lock_file = lock_key(&self.lock_path(FLOOR_KEY), true).await?;
+        self.refuse_locked_above(key, batch).await?;
+        create_dir_private(&self.data_path(parent)).await?;
+        drop(lock_file);
+        Ok(())
+    }
+
+    /// Makes sure that no other key takes the place of those of `batch` (sorted
+    /// and locked), which is about to be committed, or fails if one has.
+    ///
+    /// Of two transactions that clash, the one with the lower key gives way to the
+    /// lock of the other, unless it was here first and left its directory.
+    async fn reserve(&self, batch: &[String]) -> Result<()> {
+        // Whoever creates a directory after this has seen the locks of `batch`,
+        // and what was created before is seen here.
+        let lock_file = lock_key(&self.lock_path(FLOOR_KEY), true).await?;
+        for key in batch {
+            self.refuse_clash(key, batch).await?;
+            self.refuse_locked_above(key, batch).await?;
+        }
+        // Once all of them are known to fit: a directory is never removed.
+        for (parent, _) in batch.iter().filter_map(|key| key.rsplit_once('/')) {
+            create_dir_private(&self.data_path(parent)).await?;
+        }
+        drop(lock_file);
         Ok(())
     }
 
@@ -739,15 +816,22 @@ impl Backend for FilesBackend {
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         validate_key(key)?;
         self.check_directory().await?;
-        if expected_etag.is_none() {
+        let lock_file = if expected_etag.is_none() {
             ensure_creatable(key)?;
-            if let Some(batch) = crate::backend::finishing_batch() {
-                self.refuse_displaced(key, &batch).await?;
+            let batch = crate::backend::finishing_batch();
+            if let Some(batch) = &batch {
+                self.refuse_displaced(key, batch).await?;
             }
-        } else if self.is_internal(key).await? {
-            return Ok(Cas::Conflict);
-        }
-        let lock_file = lock_key(&self.lock_path(key), true).await?;
+            self.create_parents(key, batch.as_deref().unwrap_or_default()).await?;
+            lock_key(&self.lock_path(key), true).await?
+        } else {
+            // Not there, so it doesn't have that version. Its directory must not
+            // be created to find out: it could take the place of another key.
+            match self.lock_existing(key, true).await? {
+                Some(lock_file) => lock_file,
+                None => return Ok(Cas::Conflict),
+            }
+        };
         let rev_path = self.rev_path(key);
         let counter = read_rev(&rev_path).await?;
         // A delete that died halfway leaves a counter with no body. `get`
@@ -759,6 +843,9 @@ impl Backend for FilesBackend {
         };
         if expected_etag != current_etag.as_deref() {
             return Ok(Cas::Conflict);
+        }
+        if let Some(batch) = crate::backend::committing() {
+            self.reserve(&batch).await?;
         }
         let next = self.version_after(counter).await?;
         write_atomic(&self.data_path(key), &body).await?;
@@ -863,6 +950,7 @@ impl Backend for FilesBackend {
         validate_key(key)?;
         self.check_directory().await?;
         ensure_creatable(key)?;
+        self.create_parents(key, &[]).await?;
         let lock_file = lock_key(&self.lock_path(key), true).await?;
         let rev_path = self.rev_path(key);
         let next = self.version_after(read_rev(&rev_path).await?).await?;

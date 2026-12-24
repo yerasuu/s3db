@@ -29,6 +29,13 @@
 - `files` engine: a committed `run_update` of v0.7.1 or older no longer stays
   unfinished for good when it creates `a` where `a/b` is or was stored, or both of
   them. Its value is set aside as above and the transaction finished.
+- `files` engine: a `run_update` creating `a` while something else creates `a/b`,
+  or the other way round, no longer commits a value it can't write, which stayed
+  locked or was set aside. One of the two wins. A `run_update` that loses writes
+  nothing and returns `applied: false`, or the error that names the other key;
+  any other write that loses fails. That includes creating `a/b` while a
+  transaction holds the lock of `a`: a lock left by a crash has to be released by
+  `recover_stale_updates` first.
 
 ### Collections and maintenance
 
