@@ -99,7 +99,7 @@ async fn an_empty_typed_value_cannot_be_claimed_but_an_old_claim_can_be_released
 
         put_json(&b, &index.key_typed(""), &7u8, None, &c).await.unwrap();
         assert_eq!(index.resolve_typed::<u8>(&b, &c, "").await.unwrap().0, Some(7));
-        index.try_release_typed(&b, "").await.unwrap();
+        index.release_typed(&b, "").await.unwrap();
         assert_eq!(index.resolve_typed::<u8>(&b, &c, "").await.unwrap().0, None);
     }
 }

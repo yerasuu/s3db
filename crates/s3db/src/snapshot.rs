@@ -31,7 +31,7 @@ use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{Collection, HistoryTimestamp};
-use crate::payload::{delete_object, get_json, get_json_uncached, list_all_keys, open_json, put_json};
+use crate::payload::{delete_best_effort, get_json, get_json_uncached, list_all_keys, open_json, put_json};
 use anyhow::Result;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -96,7 +96,7 @@ impl ReadSnapshot {
     /// called and the lease simply expires on its own via `max_duration`),
     /// a GC sweep is free to prune whatever this snapshot was pinning.
     pub async fn close(&self, backend: &dyn Backend) {
-        delete_object(backend, &lease_key(&self.snapshot_id)).await;
+        delete_best_effort(backend, &lease_key(&self.snapshot_id)).await;
     }
 
     /// `name`'s value as of this snapshot's moment.
@@ -198,7 +198,7 @@ pub(crate) async fn prune_expired_leases(backend: &dyn Backend, cipher: &Cipher)
     };
     for key in keys {
         match get_json::<SnapshotLease>(backend, &key, cipher).await {
-            Ok((lease, Some(_))) if !is_live(&lease, now) => delete_object(backend, &key).await,
+            Ok((lease, Some(_))) if !is_live(&lease, now) => delete_best_effort(backend, &key).await,
             Ok(_) => {}
             Err(e) => {
                 tracing::warn!(target: "s3db::snapshot", key = %crate::redact::key(&key), cause = %crate::redact::cause(e.as_ref()), "couldn't read a snapshot lease")

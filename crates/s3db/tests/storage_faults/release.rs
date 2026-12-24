@@ -22,10 +22,10 @@ async fn an_index_claim_that_is_still_there_was_not_released() {
     backend.next(Op::Delete, &BY_EMAIL.key_typed(&7u64), Fault::Fail);
 
     assert!(BY_EMAIL.release(backend, "a").await.is_err());
-    assert!(BY_EMAIL.try_release_typed(backend, &7u64).await.is_err());
+    assert!(BY_EMAIL.release_typed(backend, &7u64).await.is_err());
 
     BY_EMAIL.release(backend, "a").await.unwrap();
-    BY_EMAIL.try_release_typed(backend, &7u64).await.unwrap();
+    BY_EMAIL.release_typed(backend, &7u64).await.unwrap();
     let left = BY_EMAIL.resolve::<u32>(backend, &cipher, "a").await.unwrap();
     assert_eq!(left, (None, None));
     let left = BY_EMAIL.resolve_typed::<u32>(backend, &cipher, &7u64).await.unwrap();
@@ -77,12 +77,12 @@ async fn a_member_that_is_still_there_was_not_removed() {
     BY_GENRE.add_member(backend, &cipher, "action", "work").await.unwrap();
     backend.next(Op::Delete, "idx/genre/action/work.json", Fault::Fail);
 
-    assert!(BY_GENRE.try_remove(backend, "action", "work").await.is_err());
+    assert!(BY_GENRE.remove(backend, "action", "work").await.is_err());
     assert!(BY_GENRE.contains(backend, &cipher, "action", "work").await.unwrap());
-    BY_GENRE.try_remove(backend, "action", "work").await.unwrap();
+    BY_GENRE.remove(backend, "action", "work").await.unwrap();
     assert!(!BY_GENRE.contains(backend, &cipher, "action", "work").await.unwrap());
 
-    assert!(BY_GENRE.try_remove(backend, "action", "../work").await.is_err());
+    assert!(BY_GENRE.remove(backend, "action", "../work").await.is_err());
 }
 
 #[tokio::test]

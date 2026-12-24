@@ -126,14 +126,14 @@ async fn remove_drops_one_membership_and_leaves_the_rest() {
             .unwrap();
     }
 
-    BY_GENRE.remove(backend.as_ref(), "action", "work-a").await;
+    BY_GENRE.remove(backend.as_ref(), "action", "work-a").await.unwrap();
 
     assert_eq!(
         BY_GENRE.members(backend.as_ref(), &cipher, "action").await.unwrap(),
         vec!["work-b"]
     );
     // Removing something that isn't there is a no-op, not an error.
-    BY_GENRE.remove(backend.as_ref(), "action", "work-a").await;
+    BY_GENRE.remove(backend.as_ref(), "action", "work-a").await.unwrap();
     assert_eq!(BY_GENRE.count(backend.as_ref(), &cipher, "action").await.unwrap(), 1);
 }
 
@@ -350,7 +350,7 @@ async fn an_entry_written_without_the_key_is_not_a_member() {
         assert_eq!(roles.count_unverified(b, "admin").await.unwrap(), 2);
     }
 
-    roles.try_remove(b, "admin", "mallory").await.unwrap();
+    roles.remove(b, "admin", "mallory").await.unwrap();
     assert_eq!(roles.members(b, &cipher, "admin").await.unwrap(), ["alice"]);
     assert_eq!(roles.count(b, &cipher, "admin").await.unwrap(), 1);
 }

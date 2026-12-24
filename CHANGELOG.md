@@ -92,6 +92,17 @@
     none may now need `migrate_history` too.
   - `Collection` has a private field: build it with `new`, `new_with_suffix` or
     `new_owned`, not with a literal.
+- Deletes no longer hide that they failed: `SecondaryIndex::release_typed` and
+  `MultiIndex::remove` return `Result<()>`, an error meaning that the claim or the
+  member may still be there. `SecondaryIndex::try_release_typed` and
+  `MultiIndex::try_remove`, which did this, are gone. `delete_object` returns
+  `Result<DeleteOutcome>` instead of nothing. To upgrade:
+  - Rename `try_release_typed` to `release_typed` and `try_remove` to `remove`: the
+    arguments are the same.
+  - Where you called the short names or `delete_object`, handle the result, or
+    write `let _ = index.remove(...).await;` to go on ignoring it.
+  - After `delete_object(...).await?` the key can still be there: it is gone if
+    the outcome's `confirmed` equals its `attempted`.
 
 The stored format doesn't change: tables, logs and history of v0.7.x open as they are.
 

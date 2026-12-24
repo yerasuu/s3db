@@ -4,7 +4,7 @@
 //! [`put_json`] is MessagePack now, but the function names/signatures stay
 //! the same, so nothing above this module noticed the switch.
 
-use crate::backend::{Backend, Cas, ListPage, is_permanent};
+use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -163,16 +163,31 @@ pub(crate) async fn put_json_plain<T: Serialize>(
 
 /// [`Backend::delete`], as a free function so most call sites read the same
 /// as [`get_json`]/[`put_json`] instead of needing the trait itself in
-/// scope.
-pub async fn delete_object(backend: &dyn Backend, key: &str) {
-    let _ = backend.delete(key).await;
+/// scope. Deleting a key that isn't there counts as confirmed.
+///
+/// `Ok` alone doesn't mean that `key` is gone: a driver can say that a delete
+/// didn't land in the [`DeleteOutcome`], with `confirmed < attempted`.
+///
+/// # Errors
+///
+/// `key` may still be there, or not: the reply may be all that was lost.
+/// Deleting it again is safe unless somebody else could have written it since.
+pub async fn delete_object(backend: &dyn Backend, key: &str) -> Result<DeleteOutcome> {
+    backend.delete(key).await
 }
 
-/// [`delete_object`] for a caller about to report that `key` is gone. A driver
-/// says that a delete didn't land in its [`crate::DeleteOutcome`], not with an
-/// error, so the outcome has to be looked at too.
+/// [`delete_object`] for leftovers that something else copes with or deletes
+/// later, so that one staying behind must not fail the caller's operation.
+pub(crate) async fn delete_best_effort(backend: &dyn Backend, key: &str) {
+    let _ = delete_object(backend, key).await;
+}
+
+/// [`delete_object`] for a caller about to report that `key` is gone, which
+/// takes an unconfirmed delete for a failed one.
 pub(crate) async fn delete_confirmed(backend: &dyn Backend, key: &str) -> Result<()> {
-    let outcome = backend.delete(key).await.with_context(|| format!("deleting {key}"))?;
+    let outcome = delete_object(backend, key)
+        .await
+        .with_context(|| format!("deleting {key}"))?;
     if outcome.confirmed < outcome.attempted {
         bail!("{key}: the backend didn't confirm its delete, it may still be there");
     }

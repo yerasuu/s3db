@@ -70,7 +70,7 @@ async fn typed_key_release_removes_the_entry() {
     idx.claim_once_typed(&backend, &cipher, &id, &Pointer { owner: "alice".into() })
         .await
         .unwrap();
-    idx.release_typed(&backend, &id).await;
+    idx.release_typed(&backend, &id).await.unwrap();
     let (resolved, _) = idx.resolve_typed::<Pointer>(&backend, &cipher, &id).await.unwrap();
     assert_eq!(resolved, None);
 }

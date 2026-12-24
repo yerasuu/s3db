@@ -128,7 +128,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::index::Segment;
 use crate::naming::validate_segment;
-use crate::payload::{delete_object, delete_unchanged, encode, ensure_storable, get_json_uncached, list_all_keys};
+use crate::payload::{delete_best_effort, delete_unchanged, encode, ensure_storable, get_json_uncached, list_all_keys};
 use crate::spool::without_replay;
 use crate::txn::{put_state, warn_skipped};
 use crate::typed_value::{self, Packed};
@@ -633,7 +633,7 @@ async fn finish(backend: &dyn Backend, cipher: &Cipher, record: &UpdateRecord) -
         warn_unfinished(&record.txn_id, &error);
     }
     release(backend, cipher, &record.txn_id, &record.ops).await?;
-    delete_object(backend, &key).await;
+    delete_best_effort(backend, &key).await;
     Ok(())
 }
 
@@ -655,7 +655,7 @@ async fn mark_applied(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Resu
 /// its first `held` ops.
 async fn abandon(backend: &dyn Backend, cipher: &Cipher, record: &UpdateRecord, held: usize) {
     match release(backend, cipher, &record.txn_id, &record.ops[..held]).await {
-        Ok(()) => delete_object(backend, &record_key(&record.txn_id)).await,
+        Ok(()) => delete_best_effort(backend, &record_key(&record.txn_id)).await,
         // The record is what lets the sweep find the lock left behind.
         Err(error) => warn_unfinished(&record.txn_id, &error),
     }
@@ -862,13 +862,13 @@ async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_a
                 return Ok(false);
             }
             release(backend, cipher, &aborting.txn_id, &aborting.ops).await?;
-            delete_object(backend, key).await;
+            delete_best_effort(backend, key).await;
         }
         // Already applied, or a previous sweep claimed it and died before
         // finishing: either way only the cleanup is missing.
         UpdateStatus::Applied | UpdateStatus::Aborting => {
             release(backend, cipher, &record.txn_id, &record.ops).await?;
-            delete_object(backend, key).await;
+            delete_best_effort(backend, key).await;
         }
     }
     Ok(true)

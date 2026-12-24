@@ -31,7 +31,7 @@ use std::borrow::Cow;
 ///
 /// Implement this for your own id type (a uid newtype, ...) to use
 /// [`SecondaryIndex::claim_once_typed`]/[`SecondaryIndex::resolve_typed`]/
-/// [`SecondaryIndex::try_release_typed`] with it directly.
+/// [`SecondaryIndex::release_typed`] with it directly.
 pub trait IndexKey {
     fn key_bytes(&self) -> Cow<'_, [u8]>;
 }
@@ -430,18 +430,12 @@ impl SecondaryIndex {
         Ok((etag.is_some().then_some(value), etag))
     }
 
-    /// Best-effort [`Self::try_release_typed`]: a release that failed goes
-    /// unnoticed, and `raw` stays claimed.
-    pub async fn release_typed(&self, backend: &dyn Backend, raw: &(impl IndexKey + ?Sized)) {
-        let _ = self.try_release_typed(backend, raw).await;
-    }
-
     /// [`Self::release`], for an [`IndexKey`] `raw`.
     ///
     /// # Errors
     ///
     /// Same as [`Self::release`].
-    pub async fn try_release_typed(&self, backend: &dyn Backend, raw: &(impl IndexKey + ?Sized)) -> Result<()> {
+    pub async fn release_typed(&self, backend: &dyn Backend, raw: &(impl IndexKey + ?Sized)) -> Result<()> {
         delete_confirmed(backend, &self.key_typed(raw)).await
     }
 

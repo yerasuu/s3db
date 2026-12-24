@@ -365,3 +365,26 @@ async fn delete_prefix_and_count_prefix_go_through_pages_not_one_big_listing() {
         "a page must stay within the sweep page size, saw {widest}"
     );
 }
+
+#[tokio::test]
+async fn delete_object_tells_a_delete_that_landed_from_one_that_did_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, _cipher) = test_backend_and_cipher(dir.path());
+    backend.put_cas("k", b"body".to_vec(), None).await.unwrap();
+    let outcome = |confirmed| s3db::backend::DeleteOutcome {
+        attempted: 1,
+        confirmed,
+    };
+
+    assert_eq!(delete_object(&backend, "k").await.unwrap(), outcome(1));
+    assert_eq!(backend.get("k").await.unwrap().1, None);
+    // Already gone is what was asked for.
+    assert_eq!(delete_object(&backend, "k").await.unwrap(), outcome(1));
+    assert!(delete_object(&backend, "../k").await.is_err());
+
+    let refusing = NeverDeletesBackend {
+        inner: backend,
+        passes: Default::default(),
+    };
+    assert_eq!(delete_object(&refusing, "k").await.unwrap(), outcome(0));
+}

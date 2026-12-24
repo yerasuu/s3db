@@ -163,7 +163,7 @@ impl MultiIndex {
     ///
     /// Only adds, as [`Self::add`] does: a membership already there gets the new
     /// payload, so an interrupted run is simply run again, and one no entry has
-    /// any more stays until [`Self::clear`] or [`Self::try_remove`]. Nothing else
+    /// any more stays until [`Self::clear`] or [`Self::remove`]. Nothing else
     /// may write to the collection meanwhile, or a member can be added after the
     /// entry gave the value up.
     ///
@@ -197,19 +197,12 @@ impl MultiIndex {
         Ok(report)
     }
 
-    /// Best-effort [`Self::try_remove`]: a delete that doesn't land goes
-    /// unnoticed and leaves a stale member that a later remove (or
-    /// [`Self::clear`]) cleans up, not a wrong answer elsewhere.
-    pub async fn remove(&self, backend: &dyn Backend, raw: &str, member: &str) {
-        let _ = self.try_remove(backend, raw, member).await;
-    }
-
     /// Drops one membership. Removing one that isn't there is not an error.
     ///
     /// # Errors
     ///
     /// `member` may still be listed under `raw`; removing it again is safe.
-    pub async fn try_remove(&self, backend: &dyn Backend, raw: &str, member: &str) -> Result<()> {
+    pub async fn remove(&self, backend: &dyn Backend, raw: &str, member: &str) -> Result<()> {
         delete_confirmed(backend, &self.entry_key(raw, member)?).await
     }
 

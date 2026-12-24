@@ -80,7 +80,9 @@ use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome, as_atomic};
 use crate::backend::{Backend, Cas, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::payload::{delete_object, delete_unchanged, ensure_storable, get_json_uncached, list_all_keys, put_json};
+use crate::payload::{
+    delete_best_effort, delete_unchanged, ensure_storable, get_json_uncached, list_all_keys, put_json,
+};
 use crate::spool::without_replay;
 use crate::typed_value::{self, Packed};
 use anyhow::{Result, bail};
@@ -272,9 +274,9 @@ pub(crate) fn aborted_key(record_key: &str) -> Option<String> {
 /// going on meanwhile leaves at worst a trace that names nothing.
 async fn forget_attempt(backend: &dyn Backend, txn_id: &str) {
     let record_key = txn_key(txn_id);
-    delete_object(backend, &record_key).await;
+    delete_best_effort(backend, &record_key).await;
     if let Some(aborted_key) = aborted_key(&record_key) {
-        delete_object(backend, &aborted_key).await;
+        delete_best_effort(backend, &aborted_key).await;
     }
 }
 
@@ -558,7 +560,7 @@ async fn apply_recorded(
     };
     match put_state(backend, &record_key, &committed, record_etag.as_deref(), cipher).await? {
         Cas::Ok => {
-            delete_object(backend, &record_key).await;
+            delete_best_effort(backend, &record_key).await;
             for event in pending_events {
                 publisher.published(event).await; // fire-and-forget, already committed
             }
@@ -626,7 +628,7 @@ async fn give_up_unhashed(backend: &dyn Backend, record_key: &str, record: &TxnR
         "gave up a transaction left unfinished by v0.6.3 or older, keeping its keys: \
          the batch may be half applied and need cleaning up by hand"
     );
-    delete_object(backend, record_key).await;
+    delete_best_effort(backend, record_key).await;
 }
 
 /// Sweeps `.conf/txn/` for transactions that have been `Preparing` for
@@ -717,7 +719,7 @@ async fn retire_record(backend: &dyn Backend, cipher: &Cipher, key: &str, record
         // about to, has already stored it.
         let _ = put_state(backend, &aborted_key, &attempt, None, cipher).await?;
     }
-    delete_object(backend, key).await;
+    delete_best_effort(backend, key).await;
     Ok(())
 }
 
@@ -735,7 +737,7 @@ async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_a
         // best-effort delete, and left here every later sweep and every
         // contended create would read it again.
         TxnStatus::Committed => {
-            delete_object(backend, key).await;
+            delete_best_effort(backend, key).await;
             Ok(false)
         }
         // The sweep that claimed it died, or couldn't delete the record.

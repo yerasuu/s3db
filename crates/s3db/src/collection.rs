@@ -8,7 +8,7 @@ use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::naming::{ensure_creatable, validate_path};
-use crate::payload::{decode, delete_object, encode, get_json, get_json_uncached, list_all_keys, put_json};
+use crate::payload::{decode, delete_best_effort, encode, get_json, get_json_uncached, list_all_keys, put_json};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1365,8 +1365,8 @@ impl Collection {
     /// companion timestamp -- for a maintenance sweep pruning old
     /// versions. Never touches `name`'s live object.
     pub async fn forget_history_version(&self, backend: &dyn Backend, name: &str, version: &str) -> Result<()> {
-        delete_object(backend, &self.history_key(name, version)?).await;
-        delete_object(backend, &self.history_timestamp_key(name, version)?).await;
+        delete_best_effort(backend, &self.history_key(name, version)?).await;
+        delete_best_effort(backend, &self.history_timestamp_key(name, version)?).await;
         Ok(())
     }
 
