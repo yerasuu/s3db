@@ -5,6 +5,7 @@ use anyhow::{Result, bail};
 use s3db::lsm::WriterLease;
 use s3db::{
     Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, RequestCache, Table, TableConfig,
+    WriterAccess,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -282,6 +283,20 @@ async fn a_lease_taken_over_after_an_interrupted_renewal_is_lost() {
     }
 }
 
+/// A copy renewed on its own leaves the table with the stale one. Stops
+/// compiling, for want of which impl to take, if the lease becomes `Clone`.
+#[test]
+fn a_lease_cannot_be_cloned() {
+    struct AnyType;
+    struct Clones;
+    trait NotClone<Which> {
+        fn check() {}
+    }
+    impl<T> NotClone<AnyType> for T {}
+    impl<T: Clone> NotClone<Clones> for T {}
+    <WriterLease as NotClone<_>>::check();
+}
+
 /// It would leave the table unguarded while looking guarded.
 #[tokio::test]
 async fn a_lease_for_another_table_is_refused_when_opening() {
@@ -291,12 +306,14 @@ async fn a_lease_for_another_table_is_refused_when_opening() {
     let config = |root: &str| TableConfig::new(backend.clone(), cipher(), root, wal.clone());
 
     let lease = backend.acquire(TTL).await.unwrap();
-    let opened = Table::open(config("other").with_writer_lease(lease.clone())).await;
+    let opened = Table::open(config("other"), WriterAccess::Leased(lease)).await;
     let error = opened.err().expect("opened with a lease for another table").to_string();
     assert!(error.contains("another table"), "{error}");
     assert!(!wal.exists());
 
-    let table = Table::open(config("t").with_writer_lease(lease)).await.unwrap();
+    // Refusing it took the lease with it, and its holder is given it again.
+    let lease = backend.acquire(TTL).await.unwrap();
+    let table = Table::open(config("t"), WriterAccess::Leased(lease)).await.unwrap();
     table.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
 }
 
@@ -321,8 +338,8 @@ async fn renewing_a_lease_keeps_the_time_it_was_acquired_at() {
 
 async fn leased_table(backend: &Arc<Overtaken>, dir: &Path) -> Table {
     let lease = backend.acquire(TTL).await.unwrap();
-    let config = TableConfig::new(backend.clone(), cipher(), "t", dir.join("t.wal")).with_writer_lease(lease);
-    Table::open(config).await.unwrap()
+    let config = TableConfig::new(backend.clone(), cipher(), "t", dir.join("t.wal"));
+    Table::open(config, WriterAccess::Leased(lease)).await.unwrap()
 }
 
 /// Its last renewal is still recent by its own clock, which is no reason to go

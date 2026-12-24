@@ -21,7 +21,8 @@
 //!
 //! - **One writer**, holding a [`WriterLease`]. A second process trying to
 //!   acquire one is refused, loudly, at startup — rather than silently
-//!   becoming the corruption above.
+//!   becoming the corruption above. Opening a table to write takes the lease,
+//!   or [`WriterAccess::SingleProcess`] to say that no other process will.
 //! - **Any number of readers**, via [`Table::open_read_only`](super::Table::open_read_only),
 //!   which never creates a WAL and refuses writes, so a reader can't drift
 //!   into being an accidental second writer. A reader sees everything that has
@@ -143,8 +144,26 @@ async fn store(backend: &dyn Backend, key: &str, sealed: &[u8], expected_etag: O
     Ok(etag.filter(|_| stored == sealed))
 }
 
+/// What keeps a second writer off a [`Table`](super::Table): what
+/// [`Table::open`](super::Table::open) asks for, since nothing else can tell.
+#[derive(Debug)]
+pub enum WriterAccess {
+    /// This process holds the table's lease, and any other one that asks for it
+    /// is refused.
+    Leased(WriterLease),
+    /// Nothing checks. Only for a table that no other process can ever write: two
+    /// writers silently corrupt it. It doesn't look at whether somebody holds the
+    /// lease either.
+    SingleProcess,
+}
+
 /// A held writer lease. Renew it on a timer; stop writing if renewal fails.
-#[derive(Debug, Clone)]
+///
+/// Not `Clone`: a copy renewed apart from the one a table was opened with leaves
+/// that one behind, and the table stops writing. Once the table has it,
+/// [`Table::renew_lease`](super::Table::renew_lease) and
+/// [`Table::release_lease`](super::Table::release_lease) are how to reach it.
+#[derive(Debug)]
 pub struct WriterLease {
     root: String,
     holder_id: String,

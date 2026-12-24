@@ -1,5 +1,5 @@
 use super::*;
-use crate::lsm::{LsmKey, Table, TableConfig, manifest};
+use crate::lsm::{LsmKey, Table, TableConfig, WriterAccess, manifest};
 use std::sync::Arc;
 
 fn test_backend(root: &std::path::Path) -> Arc<dyn crate::backend::Backend> {
@@ -14,7 +14,7 @@ fn test_cipher() -> crate::cipher::Cipher {
 async fn open_table(dir: &std::path::Path, wal: &str, threshold: usize) -> Table {
     let config =
         TableConfig::new(test_backend(dir), test_cipher(), "rows", dir.join(wal)).with_flush_threshold_bytes(threshold);
-    Table::open(config).await.unwrap()
+    Table::open(config, WriterAccess::SingleProcess).await.unwrap()
 }
 
 async fn sstable_count(dir: &std::path::Path) -> usize {

@@ -33,7 +33,7 @@
 //! fetch exactly the sealed footer in one `get_range` call, then exactly
 //! the one block it needs in a second — never the whole object.
 //!
-//! [`build`] is the only way to produce one of these (always from a full,
+//! `build` is the only way to produce one of these (always from a full,
 //! already-sorted memtable drain); `read_all`/`open_footer` are the two
 //! read primitives everything above this module composes: a full linear
 //! scan (used by the phase-3 compactor to merge whole tables) or a
@@ -130,7 +130,7 @@ pub struct BlockIndexEntry {
 /// for it (`byte_len - 8 - footer_len .. byte_len - 8`) without a
 /// preliminary fetch just to learn how big the footer is.
 #[derive(Debug, Clone, PartialEq)]
-pub struct SSTableMeta {
+pub(crate) struct SSTableMeta {
     pub min_key: LsmKey,
     pub max_key: LsmKey,
     pub row_count: usize,
@@ -139,9 +139,8 @@ pub struct SSTableMeta {
     pub block_index: Vec<BlockIndexEntry>,
 }
 
-/// Serializes `rows` (must be non-empty and already sorted — exactly what
-/// [`super::Memtable::drain_sorted`] gives) into one SSTable object, sealing
-/// every `rows_per_block` entries, or fewer if they reach `MAX_BLOCK_BYTES`
+/// Serializes `rows` (must be non-empty — a flush checks the memtable first)
+/// into one SSTable object, sealing every `rows_per_block` entries, or fewer if they reach `MAX_BLOCK_BYTES`
 /// before, into their own encrypted block under
 /// `sstable_key` (the S3 key this object is about to be written to — bound
 /// into every unit's AAD, so it must be decided before calling this, not
@@ -152,7 +151,7 @@ pub struct SSTableMeta {
 /// bytes don't decode as `Vec<Value>` matching `schema` (see
 /// `typed_block::encode`) -- `panic`s instead for the invariants a caller
 /// controls directly (a non-empty, already-sorted memtable drain).
-pub fn build(
+pub(crate) fn build(
     cipher: &Cipher,
     sstable_key: &str,
     schema: Option<&Schema>,

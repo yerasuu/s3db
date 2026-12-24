@@ -6,11 +6,11 @@
 //! "one entity = one S3 object = one request" hits the partition-request
 //! ceiling `docs/s3db.md` documents no matter how the keys are spread.
 //!
-//! The parts: [`Wal`] (local durability so [`Table::put`]
-//! acks without touching the bucket), [`Memtable`] (in-memory order, no
+//! The parts: `wal` (local durability so [`Table::put`]
+//! acks without touching the bucket), `memtable` (in-memory order, no
 //! network round trip), [`sstable`] (serializing a full memtable into one
 //! immutable, per-block-encrypted object per flush — the move that turns
-//! "N requests for N rows" into "one request per flush"), [`manifest`] (the
+//! "N requests for N rows" into "one request per flush"), `manifest` (the
 //! CAS-controlled record of which SSTables currently exist), [`Table::get`]
 //! (memtable first, then the manifest's SSTables newest-to-oldest, each
 //! one's bloom filter and block index driving targeted
@@ -44,7 +44,7 @@ pub mod compactor;
 pub mod lease;
 mod location;
 pub mod maintenance;
-pub mod manifest;
+mod manifest;
 mod memtable;
 pub mod query;
 mod secondary_index;
@@ -55,17 +55,15 @@ pub mod value;
 mod wal;
 
 pub use compactor::{CompactionReport, compact, should_compact};
-pub use lease::{LeaseRecord, WriterLease};
+pub use lease::{LeaseRecord, WriterAccess, WriterLease};
 pub use location::{BackendRegistry, DEFAULT_BACKEND_ID, TableLocation};
 pub use maintenance::{LsmMaintenanceConfig, LsmMaintenanceReport, tick};
-pub use manifest::{Generation, Manifest, ManifestEntry};
-pub use memtable::{MemValue, Memtable};
+pub use memtable::MemValue;
 pub use query::Predicate;
 pub use secondary_index::SecondaryLsmIndex;
 pub use table::{FlushedSSTable, Table, TableConfig};
 pub use typed_block::ColumnStats;
 pub use value::{ColumnDef, Schema, Value, ValueKind};
-pub use wal::Wal;
 
 /// A row's sort key in an LSM [`Table`] — arbitrary bytes, ordering is
 /// whatever `Ord` on `Vec<u8>` gives (plain byte-lexicographic). Same

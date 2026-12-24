@@ -2,7 +2,9 @@
 //! published since, and never less than what it still owes after a crash.
 
 use anyhow::{Result, bail};
-use s3db::lsm::{Wal, WriterLease};
+mod forged_log;
+
+use s3db::lsm::{WriterAccess, WriterLease};
 use s3db::{Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, Table, TableConfig};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -118,11 +120,11 @@ impl Host {
     }
 
     async fn open(&self) -> Table {
-        Table::open(self.config()).await.unwrap()
+        Table::open(self.config(), WriterAccess::SingleProcess).await.unwrap()
     }
 
     async fn refusal(&self) -> String {
-        let refused = Table::open(self.config()).await.err();
+        let refused = Table::open(self.config(), WriterAccess::SingleProcess).await.err();
         format!("{:#}", refused.expect("replayed the log"))
     }
 }
@@ -292,11 +294,9 @@ async fn a_log_survives_a_compaction_made_since() {
 }
 
 /// As older versions left it: rows, and nothing on what they follow.
-async fn unmarked_log(path: &Path) {
-    let mut wal = Wal::open(path.to_path_buf(), cipher(), "t\0lsm-wal".into())
-        .await
-        .unwrap();
-    wal.append_put(b"k", b"v1").await.unwrap();
+fn unmarked_log(path: &Path) {
+    let rows = [(b"k".to_vec(), b"v1".to_vec())];
+    std::fs::write(path, forged_log::log_of(&cipher(), "t", &rows)).unwrap();
 }
 
 #[tokio::test]
@@ -304,8 +304,8 @@ async fn the_log_of_an_older_version_is_replayed_until_the_table_moves_on() {
     let dir = tempfile::tempdir().unwrap();
     let bucket = Bucket::new(dir.path());
     let (a, b) = (Host::new(&bucket, dir.path(), "a"), Host::new(&bucket, dir.path(), "b"));
-    unmarked_log(&a.wal).await;
-    unmarked_log(&b.wal).await;
+    unmarked_log(&a.wal);
+    unmarked_log(&b.wal);
     let table = a.open().await;
     assert_eq!(get(&table, "k").await.as_deref(), Some("v1"));
     publish(&table, "k", "v2").await;
@@ -385,7 +385,7 @@ impl Host {
     }
 
     async fn open_as(&self, holder: &str) -> Result<Table> {
-        Table::open(self.config().with_writer_lease(self.lease(holder).await)).await
+        Table::open(self.config(), WriterAccess::Leased(self.lease(holder).await)).await
     }
 }
 
@@ -410,11 +410,10 @@ async fn a_log_from_before_another_leaseholder_is_refused() {
         table.release_lease().await;
         drop(table);
 
-        let refused = a.lease("a").await;
-        let answer = Table::open(a.config().with_writer_lease(refused.clone())).await;
+        let answer = a.open_as("a").await;
         let error = format!("{:#}", answer.err().expect("replayed over the next writer's rows"));
         assert!(error.contains("a.wal"), "{error}");
-        refused.release(bucket.as_ref(), &cipher()).await;
+        a.lease("a").await.release(bucket.as_ref(), &cipher()).await;
 
         // Having been refused, it doesn't count as a writer in between.
         let table = b.open_as("b").await.unwrap();

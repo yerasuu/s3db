@@ -24,7 +24,7 @@
 | 4 | Done | One `ShardEpoch` for the whole index, not one per shard. |
 | 5 | Done | The order is now `Metered -> Spooled -> Cached -> Retry -> Throttled -> driver`, in `resilience.rs` (there is no `resilience/mod.rs`). |
 | 6 | Done | `CachedBackend` holds raw bytes. |
-| 7 | Superseded | `wal.rs` exists but is deprecated in favour of `spool.rs`. |
+| 7 | Superseded | By `spool.rs`. `wal.rs` was removed in 0.8.0. |
 | 8 | Done | `SnapshotLease`, honoured by `gc::sweep`. |
 | 9 | Done | No `CompressingBackend`; compression is a parameter of `Cipher::seal`. |
 | 10 | Done | `DeleteOutcome`. |

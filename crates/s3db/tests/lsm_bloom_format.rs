@@ -1,7 +1,7 @@
 //! An SSTable's stored bloom filter never hides a row, whichever version of
 //! this crate, or of Rust, wrote it.
 
-use s3db::{Backend, Cas, Cipher, LocalBackend, LocalEngine, LocalParams, Table, TableConfig};
+use s3db::{Backend, Cas, Cipher, LocalBackend, LocalEngine, LocalParams, Table, TableConfig, WriterAccess};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -47,7 +47,7 @@ async fn rows_under_a_filter_from_an_older_version_are_all_found() {
             "t",
             dir.path().join("t.wal"),
         );
-        let table = Table::open(config).await.unwrap();
+        let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
         for i in 0..20 {
             let found = table.get(format!("key{i:02}").as_bytes()).await.unwrap();
             assert_eq!(found, Some(format!("value {i}").into_bytes()), "{fixture}: key{i:02}");

@@ -73,25 +73,13 @@ impl Memtable {
         self.entries.is_empty()
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     pub fn approx_bytes(&self) -> usize {
         self.approx_bytes
     }
 
-    /// Ascending-by-key, since `BTreeMap` iteration always is -- this is
-    /// exactly the order [`super::sstable::build`] needs its rows in.
-    pub fn drain_sorted(&mut self) -> BTreeMap<LsmKey, MemValue> {
-        self.approx_bytes = 0;
-        std::mem::take(&mut self.entries)
-    }
-
-    /// Undoes a [`Self::drain_sorted`] whose rows never actually made it
-    /// durable (an SSTable write or manifest append failed after the
-    /// drain). Unlike a plain restore, this has to account for writes that
-    /// landed here in the meantime -- `older`'s drain happened, then this
+    /// Puts back rows a flush took that never actually made it durable (an
+    /// SSTable write or manifest append failed after the drain). Unlike a plain
+    /// restore, this has to account for writes that landed here in the meantime -- `older`'s drain happened, then this
     /// memtable's own lock was released for the failed attempt's network
     /// I/O (see `Table::flush`), so a key `older` shares with something
     /// already back in `self.entries` keeps that newer value; `older`'s
@@ -140,3 +128,7 @@ impl Memtable {
             .collect()
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/lsm/memtable.rs"]
+mod tests;

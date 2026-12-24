@@ -15,7 +15,7 @@
 //! dropped. A leveled scheme (merge only the oldest few, keep newer ones
 //! untouched) would need to keep expired-but-not-provably-safe tombstones
 //! around instead — real, but not something anything here has asked for
-//! yet. [`ManifestEntry::level`] stays `0` for every SSTable this produces
+//! yet. `ManifestEntry::level` stays `0` for every SSTable this produces
 //! as a result: there's only one tier.
 //!
 //! Not called automatically by [`super::Table`] on any schedule — same

@@ -21,6 +21,7 @@
 //! [`crate::ordinal::encode_i64`] of it instead, which sort the same way.
 
 use super::LsmKey;
+use super::lease::WriterAccess;
 use super::table::{Table, TableConfig};
 use anyhow::{Context, Result, ensure};
 
@@ -93,10 +94,11 @@ pub struct SecondaryLsmIndex {
 impl SecondaryLsmIndex {
     /// `config`'s `root` should be a dedicated prefix (e.g. `"{base_root}/by_status"`)
     /// distinct from the base table's own -- they're two independent
-    /// [`Table`]s, sharing a bucket but nothing else.
-    pub async fn open(config: TableConfig) -> Result<Self> {
+    /// [`Table`]s, sharing a bucket but nothing else. So `access`, as in
+    /// [`Table::open`], can't be the base table's lease: this one needs its own.
+    pub async fn open(config: TableConfig, access: WriterAccess) -> Result<Self> {
         Ok(SecondaryLsmIndex {
-            table: Table::open(config).await?,
+            table: Table::open(config, access).await?,
         })
     }
 

@@ -73,7 +73,6 @@ pub mod ttl;
 pub mod txn;
 pub mod txn_update;
 mod typed_value;
-pub mod wal;
 
 mod local;
 mod s3;
@@ -95,8 +94,8 @@ pub use index::{IndexKey, SecondaryIndex, Segment};
 pub use key_rotation::{EncryptionConfig, KeyMaterial, KeyRing, KeyUsageReport, ReencryptReport, SkipReason};
 pub use lsm::{
     BackendRegistry, ColumnDef, ColumnStats, CompactionReport, DEFAULT_BACKEND_ID, FlushedSSTable, LsmKey,
-    LsmMaintenanceConfig, LsmMaintenanceReport, Manifest, ManifestEntry, MemValue, Memtable, Predicate, Schema,
-    SecondaryLsmIndex, Table, TableConfig, TableLocation, Value, ValueKind, compact, should_compact,
+    LsmMaintenanceConfig, LsmMaintenanceReport, MemValue, Predicate, Schema, SecondaryLsmIndex, Table, TableConfig,
+    TableLocation, Value, ValueKind, WriterAccess, WriterLease, compact, should_compact,
 };
 pub use maintenance::{MaintenanceReport, MaintenanceScanner};
 pub use metrics::{InMemoryMetrics, MetricsRecorder, NoopMetrics, SharedMetrics};

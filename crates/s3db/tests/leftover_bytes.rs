@@ -5,19 +5,16 @@
 //! Mostly with encryption disabled: otherwise such damage doesn't get past
 //! authentication.
 
-use s3db::lsm::sstable;
 use s3db::migrate::migrate_entries;
 use s3db::{
-    Backend, Cas, Cipher, Collection, CompressionStrategy, LocalBackend, LocalEngine, LocalParams, ManifestEntry,
-    MemValue, Rewrite, Table, TableConfig, get_json, put_json,
+    Backend, Cas, Cipher, Collection, CompressionStrategy, LocalBackend, LocalEngine, LocalParams, Rewrite, Table,
+    TableConfig, WriterAccess, get_json, put_json,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 const MANIFEST: &str = "t/MANIFEST.json";
-const SSTABLE: &str = "t/sst/1700000000000-0123456789abcdef.sst";
 
 /// Nonce and header, ahead of the plaintext of an object that isn't encrypted.
 const SEALED_PREFIX: usize = 24 + 1;
@@ -26,7 +23,18 @@ const SEALED_PREFIX: usize = 24 + 1;
 /// entry behind as leftovers.
 #[derive(Default, Serialize, Deserialize)]
 struct OldManifest {
-    sstables: Vec<ManifestEntry>,
+    sstables: Vec<OldEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct OldEntry {
+    key: String,
+    min_key: Vec<u8>,
+    max_key: Vec<u8>,
+    byte_len: u64,
+    footer_len: u64,
+    level: u32,
+    flushed_at_ms: u64,
 }
 
 fn bucket(dir: &Path) -> Arc<dyn Backend> {
@@ -50,35 +58,28 @@ async fn flip_list(backend: &dyn Backend, key: &str, at: usize) {
     overwrite(backend, key, body).await;
 }
 
-/// A table of one row whose manifest is as v0.6.3 wrote it.
-async fn old_table(backend: &dyn Backend, cipher: &Cipher) {
-    let rows = BTreeMap::from([(b"a".to_vec(), MemValue::Put(vec![1]))]);
-    let (object, meta) = sstable::build(cipher, SSTABLE, None, &rows, 10).unwrap();
-    overwrite(backend, SSTABLE, object).await;
-    let manifest = OldManifest {
-        sstables: vec![ManifestEntry {
-            key: SSTABLE.into(),
-            min_key: meta.min_key,
-            max_key: meta.max_key,
-            byte_len: meta.byte_len,
-            footer_len: meta.footer_len,
-            level: 0,
-            flushed_at_ms: 1,
-        }],
-    };
-    assert_eq!(
-        put_json(backend, MANIFEST, &manifest, None, cipher).await.unwrap(),
-        Cas::Ok
-    );
+/// A table of one row whose manifest is as v0.6.3 wrote it. Returns the key of
+/// its SSTable.
+async fn old_table(backend: &Arc<dyn Backend>, cipher: &Cipher, dir: &Path) -> String {
+    let config = TableConfig::new(backend.clone(), cipher.clone(), "t", dir.join("old.wal"));
+    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    table.put(b"a".to_vec(), vec![1]).await.unwrap();
+    let flushed = table.flush().await.unwrap().unwrap();
+    let (manifest, etag) = get_json::<OldManifest>(backend.as_ref(), MANIFEST, cipher)
+        .await
+        .unwrap();
+    let written = put_json(backend.as_ref(), MANIFEST, &manifest, etag.as_deref(), cipher).await;
+    assert_eq!(written.unwrap(), Cas::Ok);
+    flushed.key
 }
 
 #[tokio::test]
 async fn one_flipped_bit_does_not_empty_a_manifest() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = (bucket(dir.path()), Cipher::disabled());
-    old_table(backend.as_ref(), &cipher).await;
+    old_table(&backend, &cipher, dir.path()).await;
     let config = || TableConfig::new(backend.clone(), cipher.clone(), "t", dir.path().join("t.wal"));
-    let table = Table::open(config()).await.unwrap();
+    let table = Table::open(config(), WriterAccess::SingleProcess).await.unwrap();
     assert_eq!(table.get(b"a").await.unwrap(), Some(vec![1]));
 
     let list = SEALED_PREFIX + 1 + 1 + "sstables".len();
@@ -89,10 +90,10 @@ async fn one_flipped_bit_does_not_empty_a_manifest() {
     table.put(b"b".to_vec(), vec![2]).await.unwrap();
     assert!(table.flush().await.is_err(), "would drop the first SSTable for good");
     drop(table);
-    assert!(Table::open(config()).await.is_err());
+    assert!(Table::open(config(), WriterAccess::SingleProcess).await.is_err());
 
     flip_list(backend.as_ref(), MANIFEST, list).await;
-    let table = Table::open(config()).await.unwrap();
+    let table = Table::open(config(), WriterAccess::SingleProcess).await.unwrap();
     table.flush().await.unwrap().unwrap();
     assert_eq!(table.scan(None, None).await.unwrap().len(), 2);
 }
@@ -101,12 +102,12 @@ async fn one_flipped_bit_does_not_empty_a_manifest() {
 async fn one_flipped_bit_does_not_empty_a_block() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = (bucket(dir.path()), Cipher::disabled());
-    old_table(backend.as_ref(), &cipher).await;
+    let sstable = old_table(&backend, &cipher, dir.path()).await;
     // Past the length of the first block.
-    flip_list(backend.as_ref(), SSTABLE, 4 + SEALED_PREFIX).await;
+    flip_list(backend.as_ref(), &sstable, 4 + SEALED_PREFIX).await;
 
     let config = TableConfig::new(backend.clone(), cipher.clone(), "t", dir.path().join("t.wal"));
-    let table = Table::open(config).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
     assert!(table.get(b"a").await.is_err());
     assert!(table.scan(None, None).await.is_err());
     table.put(b"b".to_vec(), vec![2]).await.unwrap();

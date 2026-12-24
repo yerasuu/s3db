@@ -2,7 +2,7 @@
 //! `flush` and `compact`, which drop the WAL and the source SSTables on the
 //! strength of having written them.
 
-use s3db::{Backend, Cipher, LocalBackend, LocalEngine, LocalParams, Table, TableConfig};
+use s3db::{Backend, Cipher, LocalBackend, LocalEngine, LocalParams, Table, TableConfig, WriterAccess};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -12,9 +12,12 @@ async fn open_table(root: &Path) -> Table {
         engine: LocalEngine::Redb,
     }));
     let cipher = Cipher::from_key(&[7; 32], Default::default());
-    Table::open(TableConfig::new(backend, cipher, "t", root.join("wal/t.wal")))
-        .await
-        .unwrap()
+    Table::open(
+        TableConfig::new(backend, cipher, "t", root.join("wal/t.wal")),
+        WriterAccess::SingleProcess,
+    )
+    .await
+    .unwrap()
 }
 
 #[tokio::test]

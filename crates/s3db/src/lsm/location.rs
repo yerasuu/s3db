@@ -27,7 +27,7 @@ pub const DEFAULT_BACKEND_ID: &str = "primary";
 /// different `root`s (see `Table`'s own module doc).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableLocation {
-    pub backend_id: &'static str,
+    pub backend_id: String,
     pub root: String,
 }
 
@@ -36,13 +36,13 @@ impl TableLocation {
     /// deployment genuinely spreads tables across more than one backend.
     pub fn new(root: impl Into<String>) -> Self {
         TableLocation {
-            backend_id: DEFAULT_BACKEND_ID,
+            backend_id: DEFAULT_BACKEND_ID.to_string(),
             root: root.into(),
         }
     }
 
-    pub fn with_backend_id(mut self, backend_id: &'static str) -> Self {
-        self.backend_id = backend_id;
+    pub fn with_backend_id(mut self, backend_id: impl Into<String>) -> Self {
+        self.backend_id = backend_id.into();
         self
     }
 }
@@ -54,7 +54,7 @@ impl TableLocation {
 /// means.
 #[derive(Default)]
 pub struct BackendRegistry {
-    backends: HashMap<&'static str, Arc<dyn Backend>>,
+    backends: HashMap<String, Arc<dyn Backend>>,
 }
 
 impl BackendRegistry {
@@ -65,14 +65,14 @@ impl BackendRegistry {
     /// Registers `backend` under `id`, replacing whatever (if anything)
     /// was there before -- useful for a test or a hot-reconfigure to swap
     /// one backend for another without rebuilding the whole registry.
-    pub fn register(&mut self, id: &'static str, backend: Arc<dyn Backend>) -> &mut Self {
-        self.backends.insert(id, backend);
+    pub fn register(&mut self, id: impl Into<String>, backend: Arc<dyn Backend>) -> &mut Self {
+        self.backends.insert(id.into(), backend);
         self
     }
 
     pub fn resolve(&self, location: &TableLocation) -> Result<Arc<dyn Backend>> {
         self.backends
-            .get(location.backend_id)
+            .get(&location.backend_id)
             .cloned()
             .with_context(|| format!("no backend registered under id {:?}", location.backend_id))
     }

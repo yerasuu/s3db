@@ -5,13 +5,6 @@
 //! "cleared" leaves the write on local disk for [`SpooledBackend::recover_pending`]
 //! to finish, instead of losing it silently.
 //!
-//! [`crate::wal`] already exists and looks similar, but solves a different
-//! problem: it records intent *remotely* (on the same backend that might be
-//! the one failing) purely to tell an ambiguous error apart from "never
-//! started," and it deliberately never retries. This module is the actual
-//! delivery guarantee — local disk, and retried automatically once a
-//! recovery sweep runs.
-//!
 //! [`SpooledBackend::recover_pending`] replays the *exact* original
 //! `(key, expected_etag, body)` as a compare-and-swap, after checking whether
 //! the key already holds that exact body (then the write landed and only its
@@ -84,9 +77,8 @@
 //! twice, once by its retry and once by the replay; that is the delivery
 //! guarantee this module gives.
 //!
-//! Not run automatically: like [`crate::wal::recover_stale`] and
-//! [`crate::txn_update::recover_stale_updates`], calling
-//! [`SpooledBackend::recover_pending`] at startup and periodically is the
+//! Not run automatically: like [`crate::txn_update::recover_stale_updates`],
+//! calling [`SpooledBackend::recover_pending`] at startup and periodically is the
 //! embedding application's job — this crate has no scheduler of its own.
 //!
 //! One `redb` file per [`SpooledBackend`] instance, not one per directory:

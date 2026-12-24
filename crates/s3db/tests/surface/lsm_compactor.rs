@@ -2,7 +2,7 @@ use crate::common;
 use s3db::backend::Backend;
 use s3db::cipher::Cipher;
 use s3db::lsm::compactor::*;
-use s3db::lsm::{Table, TableConfig};
+use s3db::lsm::{Table, TableConfig, WriterAccess};
 use std::sync::Arc;
 
 fn test_backend(root: &std::path::Path) -> Arc<dyn Backend> {
@@ -21,12 +21,10 @@ async fn compact_of_zero_or_one_sstable_is_a_no_op() {
     let report = compact(backend.as_ref(), &cipher, "t", None, 500).await.unwrap();
     assert_eq!(report, CompactionReport::default());
 
-    let table = Table::open(TableConfig::new(
-        backend.clone(),
-        cipher.clone(),
-        "t",
-        dir.path().join("t.wal"),
-    ))
+    let table = Table::open(
+        TableConfig::new(backend.clone(), cipher.clone(), "t", dir.path().join("t.wal")),
+        WriterAccess::SingleProcess,
+    )
     .await
     .unwrap();
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
@@ -41,12 +39,10 @@ async fn compact_of_zero_or_one_sstable_is_a_no_op() {
 async fn compact_merges_several_sstables_into_one_keeping_the_newest_value() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = (test_backend(dir.path()), test_cipher());
-    let table = Table::open(TableConfig::new(
-        backend.clone(),
-        cipher.clone(),
-        "t",
-        dir.path().join("t.wal"),
-    ))
+    let table = Table::open(
+        TableConfig::new(backend.clone(), cipher.clone(), "t", dir.path().join("t.wal")),
+        WriterAccess::SingleProcess,
+    )
     .await
     .unwrap();
 
@@ -74,9 +70,12 @@ async fn table_compact_and_should_compact_delegate_correctly() {
     let dir = tempfile::tempdir().unwrap();
     let backend = test_backend(dir.path());
     let cipher = test_cipher();
-    let table = Table::open(TableConfig::new(backend, cipher, "t", dir.path().join("t.wal")))
-        .await
-        .unwrap();
+    let table = Table::open(
+        TableConfig::new(backend, cipher, "t", dir.path().join("t.wal")),
+        WriterAccess::SingleProcess,
+    )
+    .await
+    .unwrap();
     assert!(!table.should_compact().await.unwrap());
 
     for i in 0..2u32 {

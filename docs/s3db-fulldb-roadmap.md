@@ -5,8 +5,8 @@
 > a reference: `crates/s3db/src/lsm/` and its module docs are authoritative.
 > Two things to know before relying on it. The drivers that exist are S3, R2
 > and the two local engines (`files`, `redb`); there is no Azure or GCS
-> driver. A `Table` has a single writer, which `WriterLease` enforces when
-> the caller takes one (`lsm/lease.rs`); other processes use
+> driver. A `Table` has a single writer, which `WriterLease` enforces
+> unless the caller opts out when opening it (`lsm/lease.rs`); other processes use
 > `Table::open_read_only` and see only what has been flushed.
 >
 > Restricción que se mantiene, sin negociar: **solo object storage
@@ -56,9 +56,7 @@ ganó en la industria para este problema exacto.
 
 **1. WAL local** (proceso, disco o memoria del propio binario). Cada
 write entra acá primero — ack rápido al caller sin tocar S3 por write
-individual. Implementado en `crates/s3db/src/lsm/wal.rs`; es independiente de
-`crates/s3db/src/wal.rs` (intención de escritura para diagnóstico, hoy
-deprecado), que sigue existiendo.
+individual. Implementado en `crates/s3db/src/lsm/wal.rs`.
 
 **2. Memtable** — `BTreeMap<Key, Row>` en memoria, acumula writes desde
 el último flush. Da orden real sin ningún request de red.
@@ -182,7 +180,7 @@ elegido explícitamente:
 
 ```rust
 pub struct TableLocation {
-    backend_id: &'static str,   // clave en un BackendRegistry, default "primary"
+    backend_id: String,         // clave en un BackendRegistry, default "primary"
     root: String,               // prefijo/bucket lógico de esa tabla
 }
 ```
@@ -193,7 +191,7 @@ mismo lugar donde ya vive la fuente de verdad, no una capa nueva
 paralela.
 
 > **Implementado** (fase 6) en `crates/s3db/src/lsm/location.rs`.
-> `BackendRegistry` es un `HashMap<&'static str, Arc<dyn Backend>>`
+> `BackendRegistry` es un `HashMap<String, Arc<dyn Backend>>`
 > construido una vez al levantar el proceso; `resolve`/`table_config`
 > traducen un `TableLocation` al `Arc<dyn Backend>` real y al
 > `TableConfig` que `Table::open`/`SecondaryLsmIndex::open` ya esperaban,

@@ -14,7 +14,7 @@ fn test_cipher() -> Cipher {
 async fn open_table(dir: &std::path::Path) -> Table {
     let backend = test_backend(dir);
     let config = TableConfig::new(backend, test_cipher(), "audit_log", dir.join("table.wal"));
-    Table::open(config).await.unwrap()
+    Table::open(config, WriterAccess::SingleProcess).await.unwrap()
 }
 
 /// Parks every `put_cas` until the test opens the gate, so "while the flush is
@@ -97,7 +97,7 @@ async fn flush_records_the_sstable_in_the_manifest() {
         "audit_log",
         dir.path().join("table.wal"),
     );
-    let table = Table::open(config).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
     let flushed = table.flush().await.unwrap().unwrap();
 
@@ -126,7 +126,7 @@ async fn a_flushed_object_is_encrypted_and_decodes_back_to_the_same_rows() {
         "audit_log",
         dir.path().join("table.wal"),
     );
-    let table = Table::open(config).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
     table.put(b"a".to_vec(), b"secret value".to_vec()).await.unwrap();
     let flushed = table.flush().await.unwrap().unwrap();
 
@@ -165,7 +165,7 @@ async fn a_flushed_typed_blocks_column_stats_reflect_its_rows() {
     let cipher = test_cipher();
     let config = TableConfig::new(backend.clone(), cipher.clone(), "people", dir.path().join("table.wal"))
         .with_schema(people_schema());
-    let table = Table::open(config).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
     table
         .put_typed(b"a".to_vec(), vec![Value::Int64(30), Value::Text("charlie".into())])
         .await
@@ -240,7 +240,7 @@ async fn two_concurrent_flushes_do_not_clobber_each_others_wal_rotation() {
         "audit_log",
         dir.path().join("table.wal"),
     );
-    let table = Arc::new(Table::open(config).await.unwrap());
+    let table = Arc::new(Table::open(config, WriterAccess::SingleProcess).await.unwrap());
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
 
     let table_1 = Arc::clone(&table);
@@ -281,4 +281,36 @@ async fn two_concurrent_flushes_do_not_clobber_each_others_wal_rotation() {
     );
     assert_eq!(table.get(b"a").await.unwrap(), Some(b"1".to_vec()));
     assert_eq!(table.get(b"b").await.unwrap(), Some(b"2".to_vec()));
+}
+
+/// `redb` keys are plain strings, so an older version could fill such a table.
+#[tokio::test]
+async fn rows_stored_under_a_root_no_longer_accepted_can_still_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend: Arc<dyn Backend> = Arc::new(crate::local::LocalBackend::new(&crate::config::LocalParams {
+        bucket: dir.path().join("bucket").to_string_lossy().into_owned(),
+        engine: crate::config::LocalEngine::Redb,
+    }));
+    let key = "a//b/sst/1700000000000-0123456789abcdef.sst".to_string();
+    let rows = [(b"k".to_vec(), MemValue::Put(b"v".to_vec()))];
+    let (object, meta) = sstable::build(&test_cipher(), &key, None, &rows.into(), 500).unwrap();
+    backend.put_cas(&key, object, None).await.unwrap();
+    let sstables = vec![ManifestEntry {
+        key,
+        min_key: meta.min_key,
+        max_key: meta.max_key,
+        byte_len: meta.byte_len,
+        footer_len: meta.footer_len,
+        level: 0,
+        flushed_at_ms: 1_700_000_000_000,
+    }];
+    // Whatever other fields a manifest gets later, as an older version wrote it.
+    let manifest = std::collections::BTreeMap::from([("sstables", sstables)]);
+    crate::payload::put_json(backend.as_ref(), "a//b/MANIFEST.json", &manifest, None, &test_cipher())
+        .await
+        .unwrap();
+
+    let config = TableConfig::new(backend, test_cipher(), "a//b", dir.path().join("table.wal"));
+    let table = Table::open_read_only(config).await.unwrap();
+    assert_eq!(table.get(b"k").await.unwrap(), Some(b"v".to_vec()));
 }

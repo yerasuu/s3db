@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use s3db::lsm::tick;
 use s3db::{
     Backend, CacheConfig, CachedBackend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams,
-    LsmMaintenanceConfig, Table, TableConfig,
+    LsmMaintenanceConfig, Table, TableConfig, WriterAccess,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,9 +24,12 @@ fn bucket(dir: &Path) -> Arc<dyn Backend> {
 }
 
 async fn open(backend: Arc<dyn Backend>, dir: &Path) -> Table {
-    Table::open(TableConfig::new(backend, cipher(), "t", dir.join("t.wal")))
-        .await
-        .unwrap()
+    Table::open(
+        TableConfig::new(backend, cipher(), "t", dir.join("t.wal")),
+        WriterAccess::SingleProcess,
+    )
+    .await
+    .unwrap()
 }
 
 /// One SSTable per key.
@@ -244,7 +247,9 @@ async fn a_table_behind_a_cache_survives_a_compaction_made_elsewhere() {
     let reader = |name: &str| TableConfig::new(cached(), cipher(), "t", dir.path().join(name));
     let gets = Table::open_read_only(reader("gets.wal")).await.unwrap();
     let scans = Table::open_read_only(reader("scans.wal")).await.unwrap();
-    let compacts = Table::open(reader("compacts.wal")).await.unwrap();
+    let compacts = Table::open(reader("compacts.wal"), WriterAccess::SingleProcess)
+        .await
+        .unwrap();
     for table in [&gets, &scans, &compacts] {
         assert_eq!(table.scan(None, None).await.unwrap().len(), 2);
     }
@@ -274,7 +279,7 @@ async fn an_sstable_with_blocks_cut_out_stops_the_compaction() {
         let dir = tempfile::tempdir().unwrap();
         let backend = bucket(dir.path());
         let config = TableConfig::new(backend.clone(), cipher(), "t", dir.path().join("t.wal")).with_rows_per_block(1);
-        let table = Table::open(config).await.unwrap();
+        let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
         for key in ["a", "b"] {
             table.put(key.into(), b"old".to_vec()).await.unwrap();
         }

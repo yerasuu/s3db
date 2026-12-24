@@ -1,6 +1,6 @@
 //! A `SecondaryLsmIndex` reaches the bucket, and the processes that read it.
 
-use s3db::lsm::{WriterLease, tick};
+use s3db::lsm::{WriterAccess, WriterLease, tick};
 use s3db::{
     Backend, Cipher, LocalBackend, LocalEngine, LocalParams, LsmMaintenanceConfig, SecondaryLsmIndex, TableConfig,
 };
@@ -27,7 +27,9 @@ fn config(dir: &Path, wal: &str) -> TableConfig {
 #[tokio::test]
 async fn an_index_is_published_and_read_from_another_handle() {
     let dir = tempfile::tempdir().unwrap();
-    let writer = SecondaryLsmIndex::open(config(dir.path(), "writer.wal")).await.unwrap();
+    let writer = SecondaryLsmIndex::open(config(dir.path(), "writer.wal"), WriterAccess::SingleProcess)
+        .await
+        .unwrap();
     let reader = SecondaryLsmIndex::open_read_only(config(dir.path(), "reader.wal"))
         .await
         .unwrap();
@@ -55,7 +57,9 @@ async fn an_index_is_published_and_read_from_another_handle() {
     // What was flushed is in the bucket, so the next start has nothing to
     // replay.
     drop(writer);
-    let writer = SecondaryLsmIndex::open(config(dir.path(), "writer.wal")).await.unwrap();
+    let writer = SecondaryLsmIndex::open(config(dir.path(), "writer.wal"), WriterAccess::SingleProcess)
+        .await
+        .unwrap();
     assert!(writer.table().is_empty().await);
     assert_eq!(writer.lookup(b"closed").await.unwrap(), [b"row0".to_vec()]);
 }
@@ -78,7 +82,7 @@ async fn an_index_can_renew_and_release_its_writer_lease() {
     let lease = WriterLease::acquire(bucket(dir.path()).as_ref(), &cipher(), "rows/by_status", "me", ttl)
         .await
         .unwrap();
-    let index = SecondaryLsmIndex::open(config(dir.path(), "writer.wal").with_writer_lease(lease))
+    let index = SecondaryLsmIndex::open(config(dir.path(), "writer.wal"), WriterAccess::Leased(lease))
         .await
         .unwrap();
     index.table().renew_lease().await.unwrap();

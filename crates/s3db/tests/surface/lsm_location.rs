@@ -47,6 +47,17 @@ async fn resolve_finds_a_backend_registered_under_the_locations_id() {
     assert_eq!(backend.get("k").await.unwrap().0, b"v");
 }
 
+/// The ids may come from a config file, not only from the program's own text.
+#[test]
+fn a_backend_id_known_only_at_run_time_resolves() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = format!("tier-{}", dir.path().display());
+    let mut registry = BackendRegistry::new();
+    registry.register(id.clone(), test_backend(dir.path()));
+    let location = TableLocation::new("audit_log").with_backend_id(id);
+    assert!(registry.resolve(&location).is_ok());
+}
+
 /// Two locations sharing one `root` string but different `backend_id`s
 /// must land in genuinely separate backends -- routing at the manifest
 /// level only works if this holds.
@@ -66,6 +77,7 @@ async fn two_locations_with_the_same_root_on_different_backends_never_collide() 
                 dir_a.path().join("a.wal"),
             )
             .unwrap(),
+        WriterAccess::SingleProcess,
     )
     .await
     .unwrap();
@@ -77,6 +89,7 @@ async fn two_locations_with_the_same_root_on_different_backends_never_collide() 
                 dir_b.path().join("b.wal"),
             )
             .unwrap(),
+        WriterAccess::SingleProcess,
     )
     .await
     .unwrap();
@@ -101,7 +114,7 @@ async fn table_config_is_usable_to_open_and_round_trip_a_table() {
             dir.path().join("t.wal"),
         )
         .unwrap();
-    let table = Table::open(config).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
     assert_eq!(table.get(b"a").await.unwrap(), Some(b"1".to_vec()));
 }

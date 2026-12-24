@@ -9,7 +9,8 @@ use s3db::key_rotation::{
 use s3db::ttl::{expiry_of, set_expiry};
 use s3db::{
     Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy, DeleteOutcome, LocalBackend,
-    LocalEngine, LocalParams, MultiIndex, PurgeState, SecondaryIndex, Segment, Table, TableConfig, Tombstone, put_json,
+    LocalEngine, LocalParams, MultiIndex, PurgeState, SecondaryIndex, Segment, Table, TableConfig, Tombstone,
+    WriterAccess, put_json,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -111,7 +112,9 @@ async fn get(backend: &dyn Backend, cipher: &Cipher, name: &str) -> Option<u32> 
 
 async fn table(backend: &Arc<dyn Backend>, cipher: &Cipher, dir: &Path) -> Table {
     let config = TableConfig::new(Arc::clone(backend), cipher.clone(), "rows", dir.join("rows.wal"));
-    Table::open(config.with_rows_per_block(2)).await.unwrap()
+    Table::open(config.with_rows_per_block(2), WriterAccess::SingleProcess)
+        .await
+        .unwrap()
 }
 
 /// One of everything this crate stores.

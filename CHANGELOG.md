@@ -26,6 +26,37 @@
   alone and returns `false`. `User::EMAIL_INDEX.release(&backend, raw)` still
   frees it whoever holds it.
 
+- LSM tables: `Table::open` and `SecondaryLsmIndex::open` take a second argument,
+  `WriterAccess`, that says what keeps a second writer off the table, since two of
+  them silently corrupt it. `TableConfig::lease` and
+  `TableConfig::with_writer_lease` are gone. To upgrade:
+  - `Table::open(config.with_writer_lease(lease))` becomes
+    `Table::open(config, WriterAccess::Leased(lease))`.
+  - `Table::open(config)` becomes `Table::open(config, WriterAccess::SingleProcess)`
+    if no other process can ever write that table, which checks as little as
+    before. Otherwise acquire a `WriterLease`, a different one for each table and
+    index, and renew it on a timer with `Table::renew_lease`.
+  - `open_read_only` doesn't change.
+- `WriterLease` is no longer `Clone`. Renew the lease of an open table with
+  `Table::renew_lease` instead of through a copy, which left the table with a stale
+  one. If `Table::open` fails, acquire the lease again: the same holder id gets it at
+  once.
+- The `wal` module is gone: `put_cas_with_wal`, deprecated since v0.6.0, and
+  `recover_stale`. Use `SpooledBackend`, which `build_resilient_backend` already
+  adds, or plain `Backend::put_cas`. If you ever called `put_cas_with_wal`, its
+  leftover records are under `.conf/wal/` and nothing reads them any more:
+  `delete_prefix(backend, ".conf/wal/")` removes them, and no data with them.
+- LSM internals are no longer exported: `Manifest`, `ManifestEntry`, `Generation`
+  and the `lsm::manifest` module, `Memtable`, `lsm::Wal`, `lsm::sstable::build` and
+  `SSTableMeta`. `Table` is the way to read and write a table;
+  `lsm::sstable::BlockIndexEntry` stays.
+- `TableLocation::backend_id` is a `String`. `TableLocation::with_backend_id` and
+  `BackendRegistry::register` take anything that converts into one, so ids can come
+  from a config file. Compare the field with `==` as before, or borrow it where you
+  need a `&str`.
+
+The stored format doesn't change: tables and logs of v0.7.x open as they are.
+
 ### Backends
 
 - `s3`/`r2`: `put_stream` waits at most 380 s for the answer to a file it has

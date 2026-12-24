@@ -3,8 +3,9 @@
 //! damage, not to a crash: somebody has to hear about it, and the file has to
 //! stay for them to examine.
 
-use s3db::lsm::Wal;
-use s3db::{Backend, Cipher, LocalBackend, LocalEngine, LocalParams, Table, TableConfig};
+mod forged_log;
+
+use s3db::{Backend, Cipher, LocalBackend, LocalEngine, LocalParams, Table, TableConfig, WriterAccess};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -47,14 +48,11 @@ fn cipher() -> Cipher {
 }
 
 /// Leaves a log of five rows set aside, and returns how long it is.
-async fn interrupted_flush(wal: &Path) -> u64 {
-    let mut log = Wal::open(wal.to_path_buf(), cipher(), "t\0lsm-wal".into())
-        .await
-        .unwrap();
-    for i in 0..5 {
-        log.append_put(&[i], &[i]).await.unwrap();
-    }
-    std::fs::metadata(log.rotate().await.unwrap()).unwrap().len()
+fn interrupted_flush(rotating: &Path) -> u64 {
+    let rows: Vec<_> = (0..5).map(|i| (vec![i], vec![i])).collect();
+    let log = forged_log::log_of(&cipher(), "t", &rows);
+    std::fs::write(rotating, &log).unwrap();
+    log.len() as u64
 }
 
 async fn rows_and_warnings(dir: &Path) -> (usize, Vec<String>) {
@@ -64,9 +62,12 @@ async fn rows_and_warnings(dir: &Path) -> (usize, Vec<String>) {
     }));
     let warnings = Warnings::default();
     let _guard = tracing::subscriber::set_default(warnings.clone());
-    let table = Table::open(TableConfig::new(backend, cipher(), "t", dir.join("t.wal")))
-        .await
-        .unwrap();
+    let table = Table::open(
+        TableConfig::new(backend, cipher(), "t", dir.join("t.wal")),
+        WriterAccess::SingleProcess,
+    )
+    .await
+    .unwrap();
     let rows = table.scan(None, None).await.unwrap().len();
     let warnings = warnings.0.lock().unwrap().clone();
     (rows, warnings)
@@ -101,7 +102,7 @@ async fn a_damaged_log_set_aside_is_kept_and_never_replayed_or_replaced() {
     for name in ["t.wal.damaged-1", "t.wal.damaged-2"] {
         // Sealed anew each time, so no two of these files are alike.
         let _ = std::fs::remove_file(&wal);
-        let len = interrupted_flush(&wal).await;
+        let len = interrupted_flush(&rotating);
         expected.push((name.to_string(), damage(&rotating, len)));
 
         let (rows, warnings) = rows_and_warnings(dir.path()).await;
@@ -115,35 +116,11 @@ async fn a_damaged_log_set_aside_is_kept_and_never_replayed_or_replaced() {
     assert_eq!(kept_logs(dir.path()), expected);
 }
 
-/// A running table folds the log of its last failed flush by itself, and the
-/// rotation that follows takes the name the damaged one had.
-#[tokio::test]
-async fn a_log_damaged_while_the_table_is_open_is_kept_too() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut log = Wal::open(dir.path().join("t.wal"), cipher(), "t\0lsm-wal".into())
-        .await
-        .unwrap();
-    for i in 0..5 {
-        log.append_put(&[i], &[i]).await.unwrap();
-    }
-    let rotating = log.rotate().await.unwrap();
-    let len = std::fs::metadata(&rotating).unwrap().len();
-    let damaged = damage(&rotating, len);
-    log.append_put(b"later", b"1").await.unwrap();
-
-    log.rotate().await.unwrap();
-    assert_eq!(kept_logs(dir.path()), [("t.wal.damaged-1".to_string(), damaged)]);
-    log.append_put(b"last", b"1").await.unwrap();
-    drop(log);
-    assert_eq!(rows_and_warnings(dir.path()).await, (3, Vec::new()));
-}
-
 #[tokio::test]
 async fn a_damaged_end_of_a_log_set_aside_is_reported() {
     let dir = tempfile::tempdir().unwrap();
-    let wal = dir.path().join("t.wal");
-    let len = interrupted_flush(&wal).await;
     let rotating = dir.path().join("t.wal.rotating");
+    let len = interrupted_flush(&rotating);
     let kept = len * 2 / 5 - 3; // the first record and part of the second
     let file = std::fs::OpenOptions::new().write(true).open(&rotating).unwrap();
     file.set_len(kept).unwrap();
@@ -162,7 +139,7 @@ async fn a_damaged_end_of_a_log_set_aside_is_reported() {
 #[tokio::test]
 async fn a_whole_log_set_aside_is_recovered_without_a_warning() {
     let dir = tempfile::tempdir().unwrap();
-    interrupted_flush(&dir.path().join("t.wal")).await;
+    interrupted_flush(&dir.path().join("t.wal.rotating"));
     assert_eq!(rows_and_warnings(dir.path()).await, (5, Vec::new()));
     assert_eq!(kept_logs(dir.path()), []);
 }

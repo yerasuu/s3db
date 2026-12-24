@@ -1,7 +1,7 @@
 //! Local, per-[`super::Table`] write-ahead log — every [`super::Table::put`]/
 //! [`super::Table::delete`] lands here (and is `fsync`'d) before it's
 //! acknowledged, so a crash between writes and the next flush loses
-//! nothing: [`Wal::replay`] on [`super::Table::open`] reconstructs the
+//! nothing: [`Wal::recover`] on [`super::Table::open`] reconstructs the
 //! memtable exactly as it stood. `docs/s3db-fulldb-roadmap.md`: "ack rápido
 //! al caller sin tocar S3 por write individual."
 //!
@@ -32,7 +32,7 @@
 //! table's own root prefix, so a WAL file moved to another table's path
 //! fails to open rather than replaying someone else's rows.
 //!
-//! [`Wal::replay`] stops at a *torn tail* rather than erroring -- the one
+//! [`Wal::recover`] stops at a *torn tail* rather than erroring -- the one
 //! way a crash can corrupt this file is a truncated write in progress at the
 //! moment of the crash, always at the very end, and stopping there recovers
 //! everything before it instead of losing the whole log over its last,
@@ -46,7 +46,7 @@
 //!
 //! A torn tail has to be cut off before anything is appended after it:
 //! left in place, its length prefix would swallow the next acknowledged
-//! frames. [`Wal::open`] does that for a tail a crash left, and every append
+//! frames. [`Wal::recover`] does that for a tail a crash left, and every append
 //! does it for one an earlier failed or cancelled append left.
 //!
 //! [`Wal::rotate`] lets [`super::Table::flush`] hand off the current file to
@@ -367,24 +367,17 @@ pub struct Wal {
 }
 
 /// The AAD every frame of the WAL for the table rooted at `root` is sealed
-/// under. A free function so [`Wal::replay`] can build it without a `Wal`.
+/// under.
 pub fn wal_aad(root: &str) -> String {
     format!("{root}\0lsm-wal")
 }
 
 impl Wal {
-    /// Opens (creating if missing, and any missing parent directories)
-    /// `path` for appending, cutting off a torn tail first (see this
-    /// module's doc comment). Errors on a log [`Self::replay`] would refuse,
-    /// leaving the file untouched, and while another handle has it open.
-    pub async fn open(path: PathBuf, cipher: Cipher, aad: String) -> Result<Self> {
-        let lock = WalLock::acquire(&path).await?;
-        Ok(Self::recover(lock, path, cipher, aad).await?.wal)
-    }
-
-    /// [`Self::open`] plus what [`Self::replay`] would return, from a single
-    /// read of the file -- so the tail that gets cut off is exactly the one
-    /// the returned rows stop at. `lock` is the one on `path`.
+    /// Opens (creating if missing) `path` for appending, cutting off a torn tail
+    /// first (see this module's doc comment), and returns the state it
+    /// describes, from a single read of the file -- so the tail that gets cut
+    /// off is exactly the one the returned rows stop at. Errors on a damaged
+    /// log, leaving the file untouched. `lock` is the one on `path`.
     pub(super) async fn recover(lock: WalLock, path: PathBuf, cipher: Cipher, aad: String) -> Result<RecoveredWal> {
         let mut options = OpenOptions::new();
         options.create(true).append(true);
@@ -580,18 +573,6 @@ impl Wal {
         self.intact_len = 0;
         self.ensure_dir_synced().await?;
         Ok(rotating)
-    }
-
-    /// Replays `path` into an ordered map of the state it describes — a
-    /// missing file (nothing was ever written, or a prior `reset` already
-    /// cleared it) replays to empty, not an error.
-    pub async fn replay(path: &Path, cipher: &Cipher, aad: &str) -> Result<BTreeMap<LsmKey, MemValue>> {
-        let bytes = match fs::read(path).await {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(e) => return Err(e).with_context(|| format!("reading WAL {}", path.display())),
-        };
-        Ok(decode_log(path, &bytes, cipher, aad)?.rows)
     }
 }
 
@@ -800,7 +781,7 @@ enum Record {
 
 /// Parses one record from the start of `buf`, returning it and the bytes it
 /// takes — `None` if `buf` doesn't hold a complete record (the
-/// truncation case [`Wal::replay`]'s doc describes).
+/// truncation case [`Wal::recover`]'s doc describes).
 fn parse_record(buf: &[u8]) -> Option<(usize, Record)> {
     let (&tag, rest) = buf.split_first()?;
     if tag == TAG_MARK {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::lsm::{Table, TableConfig};
+use crate::lsm::{Table, TableConfig, WriterAccess};
 use std::sync::Arc;
 
 fn test_backend(root: &std::path::Path) -> Arc<dyn Backend> {
@@ -22,12 +22,10 @@ fn should_compact_respects_the_threshold() {
 async fn compact_drops_tombstones_for_keys_fully_covered_by_the_merge() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = (test_backend(dir.path()), test_cipher());
-    let table = Table::open(TableConfig::new(
-        backend.clone(),
-        cipher.clone(),
-        "t",
-        dir.path().join("t.wal"),
-    ))
+    let table = Table::open(
+        TableConfig::new(backend.clone(), cipher.clone(), "t", dir.path().join("t.wal")),
+        WriterAccess::SingleProcess,
+    )
     .await
     .unwrap();
 
@@ -53,12 +51,10 @@ async fn compact_drops_tombstones_for_keys_fully_covered_by_the_merge() {
 async fn compact_deletes_the_old_sstable_objects() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = (test_backend(dir.path()), test_cipher());
-    let table = Table::open(TableConfig::new(
-        backend.clone(),
-        cipher.clone(),
-        "t",
-        dir.path().join("t.wal"),
-    ))
+    let table = Table::open(
+        TableConfig::new(backend.clone(), cipher.clone(), "t", dir.path().join("t.wal")),
+        WriterAccess::SingleProcess,
+    )
     .await
     .unwrap();
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();

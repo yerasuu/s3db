@@ -9,12 +9,12 @@
 //! object.
 
 use super::compactor::{self, CompactionReport};
-use super::lease::WriterLease;
+use super::lease::{WriterAccess, WriterLease};
 use super::manifest::{self, Generation, Manifest, ManifestEntry};
-use super::memtable::MemValue;
+use super::memtable::{MemValue, Memtable};
 use super::value::{Schema, Value};
-use super::wal::{RecoveredWal, WalLock};
-use super::{LsmKey, Memtable, Wal, query, sstable, typed_block};
+use super::wal::{RecoveredWal, Wal, WalLock};
+use super::{LsmKey, query, sstable, typed_block};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::naming::validate_table_root;
@@ -75,15 +75,6 @@ pub struct TableConfig {
     /// exist under it, any more than there's one for retroactively
     /// re-encoding old blocks.
     pub schema: Option<Schema>,
-    /// The writer lease this table holds, if the caller took one.
-    ///
-    /// `None` (the default) keeps the historical behaviour: this process
-    /// writes, and nothing checks whether another one is doing the same. That
-    /// is safe for a single-process deployment and silently corrupting for any
-    /// other — see [`super::lease`] for what two writers actually do to a
-    /// table's history, and why the answer is a lease rather than a
-    /// coordination protocol.
-    pub lease: Option<WriterLease>,
 }
 
 impl TableConfig {
@@ -96,7 +87,6 @@ impl TableConfig {
             flush_threshold_bytes: DEFAULT_FLUSH_THRESHOLD_BYTES,
             rows_per_block: DEFAULT_ROWS_PER_BLOCK,
             schema: None,
-            lease: None,
         }
     }
 
@@ -112,16 +102,6 @@ impl TableConfig {
 
     pub fn with_schema(mut self, schema: Schema) -> Self {
         self.schema = Some(schema);
-        self
-    }
-
-    /// Gates this table's writes on a [`WriterLease`] — see
-    /// [`super::lease`]. The caller still has to renew it
-    /// ([`Table::renew_lease`]); a lease that stops being renewed makes this
-    /// table refuse writes rather than keep them coming from a process another
-    /// one has taken over from.
-    pub fn with_writer_lease(mut self, lease: WriterLease) -> Self {
-        self.lease = Some(lease);
         self
     }
 }
@@ -212,10 +192,10 @@ pub struct Table {
 /// This handle's relationship to a [`WriterLease`].
 ///
 /// `Unleased` and `Released` are deliberately different states, not one
-/// `Option::None`: the first means nobody ever asked for a lease, so writes go
-/// unguarded exactly as they always did, and the second means this handle gave
-/// up the right to write. Collapsing them would make `release_lease` *restore*
-/// permission instead of revoking it.
+/// `Option::None`: the first means the table was opened with
+/// [`WriterAccess::SingleProcess`], so its writes go unguarded, and the second
+/// means this handle gave up the right to write. Collapsing them would make
+/// `release_lease` *restore* permission instead of revoking it.
 #[derive(Debug)]
 enum LeaseState {
     Unleased,
@@ -231,10 +211,16 @@ impl Table {
     /// interrupted mid-checkpoint (see `super::wal`'s module doc) before
     /// replaying, so that gets recovered too, not just plain writes.
     ///
+    /// `access` is what keeps a second writer off the table, which would silently
+    /// corrupt it: a [`WriterLease`], to renew on a timer with
+    /// [`Self::renew_lease`], or [`WriterAccess::SingleProcess`] if nothing else
+    /// can ever write it. A lease that isn't renewed makes this handle refuse
+    /// writes once it expires.
+    ///
     /// Fails if another handle, in this process or another, has the same
     /// [`TableConfig::wal_path`] open; dropping that one is what frees it. Also
     /// fails, before touching the log, if [`TableConfig::root`] is invalid or
-    /// [`TableConfig::lease`] was acquired for another root.
+    /// the lease was acquired for another root.
     ///
     /// Also fails, giving up none of them, if the log holds rows from before a
     /// flush that isn't its own: another writer has published since, or the log
@@ -245,11 +231,18 @@ impl Table {
     /// on from it would drop what was flushed since. Telling takes reading the
     /// manifest, so opening needs the bucket to be reachable.
     ///
-    /// With a [`TableConfig::lease`], a write to it records that the table was
+    /// With a lease, a write to it records that the table was
     /// opened, and rows logged under an earlier lease are refused too once another
     /// holder has opened it (see [`super::lease`]). Fails if the lease was taken
     /// over.
-    pub async fn open(mut config: TableConfig) -> Result<Self> {
+    ///
+    /// A lease given to an `open` that fails isn't released, so other holders have
+    /// to wait until it expires; its own can acquire it again at once.
+    pub async fn open(config: TableConfig, access: WriterAccess) -> Result<Self> {
+        let mut lease = match access {
+            WriterAccess::Leased(lease) => Some(lease),
+            WriterAccess::SingleProcess => None,
+        };
         // Here and not at the first flush, which would fail with rows already
         // acknowledged.
         anyhow::ensure!(
@@ -259,7 +252,7 @@ impl Table {
         );
         validate_table_root(&config.root)?;
         // It would look guarded while nothing kept a second writer off this root.
-        if let Some(lease) = &config.lease {
+        if let Some(lease) = &lease {
             anyhow::ensure!(
                 lease.root() == config.root,
                 "{}: the writer lease given was acquired for another table, {:?}",
@@ -276,12 +269,12 @@ impl Table {
         let (manifest, _) = manifest::load(config.backend.as_ref(), &config.cipher, &config.root).await?;
         super::wal::heal_rotating_wal(&config.wal_path, &config.cipher, &aad).await?;
         let mut recovered = Wal::recover(lock, config.wal_path.clone(), config.cipher.clone(), aad).await?;
-        settle_generation(&mut recovered, &manifest.generation, config.lease.as_mut())
+        settle_generation(&mut recovered, &manifest.generation, lease.as_mut())
             .await
             .with_context(|| format!("{}: opening the log {}", config.root, config.wal_path.display()))?;
         // After the log says it: dying in between, the other way round, would
         // leave this writer's own rows looking like someone else's leftovers.
-        let writer = match &mut config.lease {
+        let writer = match &mut lease {
             Some(lease) => {
                 lease.record_opened(config.backend.as_ref(), &config.cipher).await?;
                 lease.last_opened()
@@ -308,7 +301,7 @@ impl Table {
                 flushing: None,
             }),
             read_only: false,
-            lease: Mutex::new(match config.lease {
+            lease: Mutex::new(match lease {
                 Some(lease) => LeaseState::Held(lease),
                 None => LeaseState::Unleased,
             }),
@@ -800,9 +793,10 @@ impl Table {
     /// chance to run any: failed or cancelled, the rows stay readable, stay
     /// replayable, and go out with the next flush.
     ///
-    /// Fails without uploading anything when the manifest has no room for one
-    /// more SSTable (see [`super::manifest`]): [`Self::compact`], then flush
-    /// again.
+    /// Fails without uploading anything when the manifest, one object of at most
+    /// 256 KiB, has no room for one more SSTable: [`Self::compact`], then flush
+    /// again. It holds over a thousand with short keys, about fifteen with the
+    /// longest ones.
     pub async fn flush(&self) -> Result<Option<FlushedSSTable>> {
         self.ensure_writable().await?;
         // Held for this whole call, including the network I/O below --

@@ -52,7 +52,7 @@ pub struct ManifestEntry {
 }
 
 /// How far a table has got: what its manifest says of the last flush, and what
-/// a [`super::Wal`] says of the flush the rows after it follow.
+/// a [`super::wal::Wal`] says of the flush the rows after it follow.
 ///
 /// A log replays as the newest data there is, so it must not outlive a flush it
 /// had no part in. The default is a table that never flushed, or not since
