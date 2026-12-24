@@ -370,6 +370,13 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   tries again. A soft expiry no longer leaves the refused delete pending, which
   `gc::sweep` could finish after the deadline had been moved.
 
+### LSM tables
+
+- `WriterLease::acquire` and `WriterLease::current`, and so `Table::lease_holder`,
+  read the lease from the store instead of a cache. A cache holding an older
+  record could refuse a lease that was free or report an earlier holder, at the
+  cost of one uncached read each.
+
 ### New APIs
 
 - `s3db::Entity`, the trait `#[derive(Entity)]` implements, for code generic over

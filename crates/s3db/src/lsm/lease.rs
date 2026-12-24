@@ -233,7 +233,9 @@ impl WriterLease {
     ) -> Result<Self> {
         let key = lease_key(root);
         let now = now_ms();
-        let (existing, etag) = get_json::<LeaseRecord>(backend, &key, cipher).await?;
+        // A cache may hold a lease since released, or none since taken, and the
+        // refusal or the CAS below would rest on it.
+        let (existing, etag) = get_json_uncached::<LeaseRecord>(backend, &key, cipher).await?;
 
         if etag.is_some() {
             // Re-acquiring one's own lease is allowed: a writer restarting
@@ -429,7 +431,8 @@ an LSM table supports one writer; open it read-only to read it",
     /// Reads whatever lease is stored for `root`, without touching it — for an
     /// operator asking "who is writing this table?".
     pub async fn current(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<Option<LeaseRecord>> {
-        let (record, etag) = get_json::<LeaseRecord>(backend, &lease_key(root), cipher).await?;
+        // Asked about a lease other processes replace, which no cache hears of.
+        let (record, etag) = get_json_uncached::<LeaseRecord>(backend, &lease_key(root), cipher).await?;
         Ok(etag
             .filter(|_| record != LeaseRecord::released(record.generation, record.last_opened))
             .map(|_| record))

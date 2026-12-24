@@ -228,6 +228,50 @@ async fn a_lease_is_released_through_a_cache_that_holds_an_older_one() {
     assert_eq!(backend.holder().await, None);
 }
 
+/// The cache saw another holder's lease, or none, before it changed behind it.
+#[tokio::test]
+async fn a_lease_is_acquired_through_a_cache_that_holds_an_older_one() {
+    for held_when_cached in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(Overtaken::new(dir.path(), "nobody"));
+        let cache = RequestCache::new(backend.clone());
+        let other = async || {
+            WriterLease::acquire(backend.as_ref(), &cipher(), "t", "other", TTL)
+                .await
+                .unwrap()
+        };
+        let lease = if held_when_cached {
+            let lease = other().await;
+            cache.get("t/WRITER-LEASE.json").await.unwrap();
+            lease
+        } else {
+            assert!(cache.get("t/WRITER-LEASE.json").await.unwrap().1.is_none());
+            other().await
+        };
+        lease.release(backend.as_ref(), &cipher()).await;
+
+        WriterLease::acquire(&cache, &cipher(), "t", "first", TTL)
+            .await
+            .unwrap_or_else(|e| panic!("held when cached: {held_when_cached}: {e:#}"));
+        assert_eq!(backend.holder().await.as_deref(), Some("first"));
+    }
+}
+
+#[tokio::test]
+async fn the_holder_reported_through_a_cache_is_the_current_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(Overtaken::new(dir.path(), "second"));
+    let cache = RequestCache::new(backend.clone());
+    let _lease = backend.acquire(EXPIRED).await.unwrap();
+    let holder = async || {
+        let current = WriterLease::current(&cache, &cipher(), "t").await.unwrap();
+        current.map(|record| record.holder_id)
+    };
+    assert_eq!(holder().await.as_deref(), Some("first"));
+    backend.take_over().await;
+    assert_eq!(holder().await.as_deref(), Some("second"));
+}
+
 #[tokio::test]
 async fn an_undisputed_lease_is_renewed_and_released() {
     let dir = tempfile::tempdir().unwrap();
