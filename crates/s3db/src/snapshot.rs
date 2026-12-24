@@ -162,9 +162,15 @@ impl ReadSnapshot {
     /// O(versions of `name`) -- this walks every archived version, since
     /// they aren't necessarily contiguous or bisectable (a version with no
     /// companion timestamp is simply skipped, not treated as an ordering
-    /// pivot).
+    /// pivot). So is one whose timestamp is damaged or sealed under another key, with
+    /// a warning in the log. If that was the version live at `as_of_ms`, a newer value
+    /// comes back instead, or `None` if `name` was deleted since.
     ///
     /// # Errors
+    ///
+    /// [`crate::ErrorKind::Config`] when a newer version of this crate wrote the
+    /// timestamp of any version of `name`: skipping it could give the wrong value, and
+    /// that newer version reads it.
     ///
     /// Also once the snapshot's `max_duration` is over, even if that happens
     /// during this call: the version wanted may have been pruned, and a newer
@@ -200,10 +206,7 @@ impl ReadSnapshot {
         let versions = collection.list_versions(backend, name).await?;
         let mut earliest_after: Option<(HistoryTimestamp, String)> = None;
         for version in versions {
-            let Some(times) = collection
-                .version_times_uncached(backend, cipher, name, &version)
-                .await?
-            else {
+            let Some(times) = collection.version_times(backend, cipher, name, &version).await? else {
                 continue;
             };
             if times.archived_at_ms <= as_of_ms {

@@ -244,6 +244,24 @@ async fn a_delete_from_before_the_migration_is_still_finished() {
     }
 }
 
+/// The delete moves to the rewritten entry, and the time of what it deleted with it.
+#[tokio::test]
+async fn a_delete_whose_time_is_damaged_does_not_stop_the_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path(), None, &PLAIN).await;
+    bucket.delete_unconfirmed("a").await;
+    let [version] = PLAIN.list_versions(bucket.b(), "a").await.unwrap().try_into().unwrap();
+    let time = format!("people/.history/a/{version}.meta.json");
+    let (_, etag) = bucket.backend.get(&time).await.unwrap();
+    let damaged = bucket.backend.put_cas(&time, b"damaged".to_vec(), etag.as_deref());
+    assert_eq!(damaged.await.unwrap(), Cas::Ok);
+
+    assert!(bucket.migrate().await.unwrap().is_clean());
+
+    bucket.assert_a_is_deleted_by_the_sweep("B").await;
+    PLAIN.restore::<Old>(bucket.b(), &bucket.cipher, "a").await.unwrap();
+}
+
 #[tokio::test]
 async fn what_it_deleted_is_migrated_with_the_rest_of_the_history() {
     for cipher in ciphers() {

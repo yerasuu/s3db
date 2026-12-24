@@ -5,7 +5,7 @@ use crate::faulty::{Fault, Faulty, Op, Unconditional};
 use anyhow::Result;
 use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_collection, restore_collection};
 use s3db::gc::sweep;
-use s3db::{Backend, Cas, Cipher, Collection, CompressionStrategy, GcConfig, GcReport, ReadSnapshot};
+use s3db::{Backend, Cas, Cipher, Collection, CompressionStrategy, ErrorKind, GcConfig, GcReport, ReadSnapshot};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
@@ -404,6 +404,16 @@ fn unreadable(what: &str, cipher: &Cipher, key: &str) -> Vec<u8> {
     }
 }
 
+/// How many unreadable times a sweep is to report as damaged and as newer, when
+/// `what` is the only one.
+fn reported_as(what: &str) -> (usize, usize) {
+    if what == "newer format" { (0, 1) } else { (1, 0) }
+}
+
+fn unreadable_times(report: &GcReport) -> (usize, usize) {
+    (report.history_times_unreadable, report.history_times_newer_format)
+}
+
 /// `b` is listed, and so swept, after `a`.
 async fn overwritten_after_a(backend: &dyn Backend, cipher: &Cipher) {
     for value in [1u32, 2] {
@@ -426,11 +436,8 @@ async fn a_time_that_cannot_be_read_keeps_its_version_and_does_not_stop_the_swee
 
         for pruned in [1, 0] {
             let report = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
-            assert_eq!(
-                (report.history_times_unreadable, report.history_versions_pruned),
-                (1, pruned),
-                "{what}"
-            );
+            assert_eq!(unreadable_times(&report), reported_as(what), "{what}");
+            assert_eq!(report.history_versions_pruned, pruned, "{what}");
             assert_eq!(report.history_versions_dated, 0, "{what}");
         }
 
@@ -455,7 +462,7 @@ async fn a_time_that_cannot_be_read_and_has_no_version_is_reported_until_it_is_r
 
         for _ in 0..2 {
             let report = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
-            assert_eq!(report.history_times_unreadable, 1, "{what}");
+            assert_eq!(unreadable_times(&report), reported_as(what), "{what}");
         }
         assert_eq!(backend.get(&key).await.unwrap(), before, "{what}");
 
@@ -464,4 +471,84 @@ async fn a_time_that_cannot_be_read_and_has_no_version_is_reported_until_it_is_r
         let report = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
         assert_eq!(report, GcReport::default(), "{what}");
     }
+}
+
+#[tokio::test]
+async fn a_time_that_cannot_be_read_is_an_unknown_one() {
+    for what in UNREADABLE {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        let version = overwritten(backend.as_ref(), &cipher).await;
+        let key = time_key(&version);
+        overwrite(backend.as_ref(), &key, unreadable(what, &cipher, &key)).await;
+        let before = backend.get(&key).await.unwrap();
+
+        let time = WIDGETS
+            .version_timestamp(backend.as_ref(), &cipher, "a", &version)
+            .await;
+
+        assert_eq!(time.unwrap(), None, "{what}");
+        assert_eq!(backend.get(&key).await.unwrap(), before, "{what}");
+    }
+}
+
+/// A store that doesn't answer says nothing of the time.
+#[tokio::test]
+async fn a_time_the_store_does_not_answer_for_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let version = overwritten(backend.as_ref(), &cipher).await;
+    backend.next(Op::Get, &time_key(&version), Fault::Fail);
+    let time = WIDGETS
+        .version_timestamp(backend.as_ref(), &cipher, "a", &version)
+        .await;
+    assert!(time.is_err());
+}
+
+/// The version a snapshot wants has its own time, and an older one a bad one.
+#[tokio::test]
+async fn a_snapshot_reads_past_a_damaged_time_but_not_past_a_newer_one() {
+    for what in UNREADABLE {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        let version = overwritten(backend.as_ref(), &cipher).await;
+        let key = time_key(&version);
+        overwrite(backend.as_ref(), &key, unreadable(what, &cipher, &key)).await;
+        let before = backend.get(&key).await.unwrap();
+        tick().await;
+        let snapshot = ReadSnapshot::open(backend.as_ref(), &cipher, HOUR).await.unwrap();
+        tick().await;
+        assert_eq!(put(backend.as_ref(), &cipher, 3).await.unwrap(), Cas::Ok);
+
+        let read = snapshot.get::<u32>(backend.as_ref(), &cipher, &WIDGETS, "a").await;
+
+        if what == "newer format" {
+            let error = read.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{error:#}");
+            assert!(format!("{error:#}").contains("newer version of s3db"), "{error:#}");
+        } else {
+            assert_eq!(read.unwrap(), Some(2), "{what}");
+        }
+        assert_eq!(backend.get(&key).await.unwrap(), before, "{what}");
+    }
+}
+
+/// Replacing the live value moves up the time an earlier attempt left.
+#[tokio::test]
+async fn a_newer_time_of_the_live_version_is_not_written_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    assert_eq!(put(backend.as_ref(), &cipher, 1).await.unwrap(), Cas::Ok);
+    let version = live_etag(backend.as_ref()).await.unwrap();
+    backend.next(Op::Put, ENTRY, Fault::Fail);
+    assert!(put(backend.as_ref(), &cipher, 2).await.is_err());
+    let key = time_key(&version);
+    overwrite(backend.as_ref(), &key, unreadable("newer format", &cipher, &key)).await;
+    let before = backend.get(&key).await.unwrap();
+
+    let error = put(backend.as_ref(), &cipher, 2).await.unwrap_err();
+
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{error:#}");
+    assert_eq!(backend.get(&key).await.unwrap(), before);
+    assert_eq!(live_etag(backend.as_ref()).await, Some(version));
 }

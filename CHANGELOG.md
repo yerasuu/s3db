@@ -560,9 +560,25 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   when a version was archived that can't be read: damaged, sealed under another key or
   written by a newer version. One was enough for no history after it to be pruned
   again, and one whose version is gone was left without a word. The sweep goes on,
-  keeps the record and its version as they are, counts it in the new
-  `GcReport::history_times_unreadable` and logs a warning.
-  `Collection::forget_history_version` removes both, if you decide to.
+  keeps the record and its version as they are and logs a warning. The new
+  `GcReport::history_times_unreadable` counts the damaged ones and those under another
+  key: `Collection::forget_history_version` removes both record and version, if you
+  decide to. `GcReport::history_times_newer_format` counts those of a newer version:
+  leave them, and sweep with that version.
+- A record like that no longer fails the reads that go by it:
+  - `Collection::version_timestamp` answers `None`, with a warning in the log.
+  - `ReadSnapshot::get` passes over a version whose record is damaged or under another
+    key, with a warning, as over one without any. If that was the version the snapshot
+    wanted, a newer value comes back. A record of a newer version is still an error,
+    now `ErrorKind::Config`, since that version can read it.
+  - `migrate_entries` and `key_rotation::reencrypt` no longer fail when they carry over
+    an unconfirmed delete whose record is damaged. One of a newer version still stops
+    them.
+  - `migrate_history` after a migration that had no history pass still refuses, since
+    nothing tells the shape of that version. The error now says which history pass to
+    run first, which gets past it.
+- What fails because a newer version wrote one of this crate's own records is
+  `ErrorKind::Config` in more places, instead of `ErrorKind::Other`.
 
 - `Collection::retry_pending_purge` no longer answers `true`, nor `gc::sweep` counts
   the delete in `tombstones_purged_now`, when a `restore` or a new `delete` changed

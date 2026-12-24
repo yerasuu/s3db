@@ -132,14 +132,18 @@ pub struct GcReport {
     pub history_versions_dated: usize,
     /// Those for which that couldn't be recorded. The next sweep tries again.
     pub history_versions_date_failed: usize,
-    /// Records of when a version was archived that can't be read: damaged, sealed
-    /// under another key or written by a newer version of this crate. They stay as
-    /// they are, and so does the version of each, if there still is one: nothing
-    /// tells its age. Every sweep counts them again.
+    /// Records of when a version was archived that can't be read because they are
+    /// damaged or sealed under another key. They stay as they are, and so does the
+    /// version of each, if there still is one: nothing tells its age. Every sweep
+    /// counts them again.
     ///
     /// [`Collection::forget_history_version`] removes such a record and its version,
     /// for good. The full keys are in the log at debug level.
     pub history_times_unreadable: usize,
+    /// Those a newer version of this crate wrote, not counted in
+    /// [`Self::history_times_unreadable`]. They and their versions stay as well, but
+    /// nothing is wrong with them: leave them alone and sweep with that version.
+    pub history_times_newer_format: usize,
     /// Snapshot leases that can't be read and are still honoured: this sweep pruned
     /// no archived version that one of them may protect, which for a lease of v0.7.1
     /// or older is any version. See [`GcConfig::unreadable_lease_max_age`].
@@ -228,9 +232,14 @@ pub async fn sweep(
                         }
                         continue;
                     }
-                    StoredTimes::Unreadable(error) => {
+                    StoredTimes::Damaged(error) => {
                         report.history_times_unreadable += 1;
                         warn_unreadable_time(collection, &name, &error);
+                        continue;
+                    }
+                    StoredTimes::NewerFormat(error) => {
+                        report.history_times_newer_format += 1;
+                        warn_newer_time(collection, &name, &error);
                         continue;
                     }
                 };
@@ -274,9 +283,14 @@ pub async fn sweep(
                         forget_orphan_time(backend, cipher, collection, &name, &version, (&times, &etag)).await
                     }
                     Ok(StoredTimes::Found { .. } | StoredTimes::Missing) => Ok(()),
-                    Ok(StoredTimes::Unreadable(error)) => {
+                    Ok(StoredTimes::Damaged(error)) => {
                         report.history_times_unreadable += 1;
                         warn_unreadable_time(collection, &name, &error);
+                        Ok(())
+                    }
+                    Ok(StoredTimes::NewerFormat(error)) => {
+                        report.history_times_newer_format += 1;
+                        warn_newer_time(collection, &name, &error);
                         Ok(())
                     }
                     Err(error) => Err(error),
@@ -376,6 +390,11 @@ async fn date_version(
 /// only goes out at debug level.
 fn warn_unreadable_time(collection: &Collection, name: &str, error: &anyhow::Error) {
     tracing::warn!(target: "s3db::gc", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't read the time of an archived version, kept as it is");
+}
+
+/// Apart from [`warn_unreadable_time`], whose remedy would delete a good record.
+fn warn_newer_time(collection: &Collection, name: &str, error: &anyhow::Error) {
+    tracing::warn!(target: "s3db::gc", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "a newer version of s3db wrote the time of an archived version, kept as it is: sweep with that version");
 }
 
 /// Deletes the time of a `version` that isn't there and wasn't live before `found`,

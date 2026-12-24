@@ -69,7 +69,7 @@
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
 use crate::clock::now_ms;
-use crate::collection::Collection;
+use crate::collection::{Collection, StoredTimes};
 use crate::payload::{encode, get_json, put_json};
 use crate::record_format::RecordFormat;
 use crate::tombstones::{self, Filed};
@@ -570,6 +570,11 @@ where
 /// shape before `Old`. Run the earlier version's history pass first. If there
 /// are archives from after that migration too, its `transform` has to answer
 /// [`Rewrite::Keep`] for those.
+///
+/// A date that can't be read counts as none. If that is the only reason to refuse,
+/// the error is [`crate::ErrorKind::Corrupt`], or [`crate::ErrorKind::Config`] for a date that a
+/// newer version of this crate wrote. The way out is the same, and that pass reads
+/// no dates unless a still earlier one is missing too.
 pub async fn migrate_history<Old, New, F>(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -665,10 +670,20 @@ async fn ensure_no_older_archives(
     let Some(skipped) = skipped else {
         return Ok(());
     };
+    let mut unreadable = None;
     for name in collection.list_history_names(backend).await? {
         for etag in collection.list_versions(backend, &name).await? {
-            let archived_at = collection.version_timestamp(backend, cipher, &name, &etag).await?;
-            if archived_at.is_none_or(|at| at <= skipped.applied_at_ms) {
+            let archived_at_ms = match collection.stored_times(backend, cipher, &name, &etag).await? {
+                StoredTimes::Found { times, .. } if times.first_seen_at_ms.is_none() => Some(times.archived_at_ms),
+                StoredTimes::Found { .. } | StoredTimes::Missing => None,
+                // Not refused for yet: another archive may be known to be too old,
+                // which says more than this.
+                StoredTimes::Damaged(error) | StoredTimes::NewerFormat(error) => {
+                    unreadable.get_or_insert((name.clone(), error));
+                    continue;
+                }
+            };
+            if archived_at_ms.is_none_or(|at| at <= skipped.applied_at_ms) {
                 bail!(
                     "migrate_history: {} has archived versions of {name:?} from before version {} ({}), whose history \
                      pass never ran, so they are not in the shape version {version} starts from. Run migrate_history \
@@ -681,7 +696,15 @@ async fn ensure_no_older_archives(
             }
         }
     }
-    Ok(())
+    let Some((name, error)) = unreadable else {
+        return Ok(());
+    };
+    Err(error.context(format!(
+        "migrate_history: {} has an archived version of {name:?} whose date can't be read, so it may be from before \
+         version {} ({}), whose history pass never ran. Run migrate_history for version {} first, with a transform \
+         that keeps what is already in its shape",
+        collection.prefix, skipped.version, skipped.name, skipped.version,
+    )))
 }
 
 /// Which objects a pass goes over, and so which cursor it owns.

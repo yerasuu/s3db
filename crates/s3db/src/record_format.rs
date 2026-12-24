@@ -7,7 +7,7 @@
 //! means stores a higher number, and this one then refuses the record instead of
 //! reading the fields it knows and writing it back without the rest.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -65,7 +65,7 @@ struct Stored {
 ///
 /// # Errors
 ///
-/// One a later version wrote isn't damage. Taking it for that would have the
+/// [`crate::ErrorKind::Config`] for one a later version wrote, which isn't damage. Taking it for that would have the
 /// caller replace or step over a record that means something.
 pub(crate) fn decode_readable<T: DeserializeOwned>(key: &str, plain: &[u8]) -> Result<Option<T>> {
     if let Ok(record) = crate::msgpack::from_slice::<T>(plain) {
@@ -79,7 +79,7 @@ pub(crate) fn decode_readable<T: DeserializeOwned>(key: &str, plain: &[u8]) -> R
 /// into something other than its own type, which would not refuse it.
 pub(crate) fn ensure_known(key: &str, plain: &[u8]) -> Result<()> {
     match crate::msgpack::from_slice::<Stored>(plain) {
-        Ok(Stored { format }) if format > CURRENT => bail!("{key}: {}", newer(format)),
+        Ok(Stored { format }) if format > CURRENT => crate::error::fail!(Config, "{key}: {}", newer(format)),
         // Whatever else is wrong with it is for the caller's own decoding.
         Ok(_) | Err(_) => Ok(()),
     }

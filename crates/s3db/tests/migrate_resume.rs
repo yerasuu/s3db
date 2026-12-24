@@ -5,8 +5,8 @@
 use anyhow::{Result, bail};
 use s3db::migrate::{abandon_migration, baseline, migrate_entries, migrate_history, schema_state};
 use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy, DeleteOutcome, LocalBackend, LocalEngine,
-    LocalParams, MigrationReport, Rewrite, SchemaState, get_json, list_all_keys, put_json,
+    Backend, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy, DeleteOutcome, ErrorKind, LocalBackend,
+    LocalEngine, LocalParams, MigrationReport, Rewrite, SchemaState, get_json, list_all_keys, put_json,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -832,6 +832,51 @@ async fn an_earlier_migration_without_a_history_pass_only_matters_to_older_archi
 
     assert_eq!(label_history(&backend, &cipher, 2).await.unwrap().rewritten, 1);
     assert_eq!(restored_label(&backend, &cipher, "d").await, "D");
+}
+
+/// Nothing tells which shape such an archive is in, and a wrong guess would destroy
+/// it. The history pass that was skipped needs no dates.
+#[tokio::test]
+async fn an_archive_whose_time_cannot_be_read_needs_the_history_pass_that_was_skipped() {
+    for (newer, kind) in [(false, ErrorKind::Corrupt), (true, ErrorKind::Config)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_faulty, backend, cipher) = people(dir.path()).await;
+        let _ = rename(&backend, &cipher).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        PEOPLE.delete(backend.as_ref(), &cipher, "d").await.unwrap();
+        let _ = migrate_entries::<New, Newer, _>(backend.as_ref(), &cipher, &PEOPLE, 2, "label", label)
+            .await
+            .unwrap();
+        let mut times = list_all_keys(backend.as_ref(), HISTORY).await.unwrap();
+        times.retain(|key| key.ends_with(".meta.json"));
+        let [time] = times.try_into().unwrap();
+        let (_, etag) = backend.get(&time).await.unwrap();
+        let record = serde_json::json!({ "format": 2, "archived_at_ms": 1 });
+        let replaced = if newer {
+            put_json(backend.as_ref(), &time, &record, etag.as_deref(), &cipher).await
+        } else {
+            backend.put_cas(&time, b"damaged".to_vec(), etag.as_deref()).await
+        };
+        assert_eq!(replaced.unwrap(), Cas::Ok);
+        let before = raw_history(&backend).await;
+
+        let error = label_history(&backend, &cipher, 2).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), kind, "{error:#}");
+        let told = error.to_string();
+        assert!(told.contains("Run migrate_history for version 1 first"), "{told}");
+        assert_eq!(raw_history(&backend).await, before);
+
+        // It was archived after version 1, so it is in that shape already.
+        let kept = migrate_history::<Old, New, _>(backend.as_ref(), &cipher, &PEOPLE, 1, "rename", |old| {
+            assert_eq!(old.full_name, "");
+            Ok(Rewrite::Keep)
+        })
+        .await;
+        assert!(kept.unwrap().is_clean());
+        assert_eq!(raw_history(&backend).await, before);
+        assert_eq!(label_history(&backend, &cipher, 2).await.unwrap().rewritten, 1);
+        assert_eq!(restored_label(&backend, &cipher, "d").await, "D");
+    }
 }
 
 /// An unfinished history pass and a later migration of the entries share the

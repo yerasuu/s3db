@@ -7,13 +7,14 @@ use crate::backend::{Backend, Cas};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
+use crate::error::ErrorKind;
 use crate::migrate::rewrites::is_rewritten_from;
 use crate::naming::{ensure_creatable, validate_path};
 use crate::payload::{
     decode, delete_best_effort, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, open_json,
     put_json,
 };
-use crate::record_format::{RecordFormat, decode_readable};
+use crate::record_format::{RecordFormat, decode_readable, ensure_known};
 use crate::tombstones::{self, Filed, Filings};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
@@ -121,7 +122,7 @@ impl HistoryTimestamp {
     }
 }
 
-/// What is stored as the times of one version, for a sweep: it may neither take
+/// What is stored as the times of one version, for a caller that may neither take
 /// a record it can't read for a missing one nor stop at it.
 pub(crate) enum StoredTimes {
     Missing,
@@ -129,8 +130,28 @@ pub(crate) enum StoredTimes {
         times: HistoryTimestamp,
         etag: String,
     },
-    /// Damaged, sealed under another key or of a later format.
-    Unreadable(anyhow::Error),
+    /// Damaged or sealed under another key, which can't be told apart.
+    Damaged(anyhow::Error),
+    /// Written by a later version of this crate, which can read it.
+    NewerFormat(anyhow::Error),
+}
+
+impl StoredTimes {
+    /// Of the object read at `key`.
+    fn open(key: &str, (sealed, etag): (Vec<u8>, Option<String>), cipher: &Cipher) -> Self {
+        // Asked first: the decoding error of a later format would only say that the
+        // record is invalid.
+        if let Ok(plain) = cipher.open(key, &sealed)
+            && let Err(error) = ensure_known(key, &plain)
+        {
+            return StoredTimes::NewerFormat(error);
+        }
+        match open_json::<HistoryTimestamp>(key, (sealed, etag), cipher) {
+            Ok((times, Some(etag))) => StoredTimes::Found { times, etag },
+            Ok((_, None)) => StoredTimes::Missing,
+            Err(error) => StoredTimes::Damaged(ErrorKind::Corrupt.tag(error)),
+        }
+    }
 }
 
 /// One archived value, on its way to an archive.
@@ -1004,6 +1025,10 @@ impl Collection {
     /// version like that. For a version that is still live, the last attempt to
     /// replace or delete it. [`crate::snapshot::ReadSnapshot`] uses this to find the
     /// version that was live as of a given moment.
+    ///
+    /// Also `None`, with a warning in the log, if the timestamp can't be read: damaged,
+    /// sealed under another key or written by a newer version of this crate.
+    /// [`crate::gc::sweep`] tells how many there are.
     pub async fn version_timestamp(
         &self,
         backend: &dyn Backend,
@@ -1011,25 +1036,49 @@ impl Collection {
         name: &str,
         etag: &str,
     ) -> Result<Option<u64>> {
-        let times = self.version_times(backend, cipher, name, etag).await?;
-        Ok(times
-            .filter(|times| times.first_seen_at_ms.is_none())
-            .map(|times| times.archived_at_ms))
+        let key = self.history_timestamp_key(name, etag)?;
+        Ok(match StoredTimes::open(&key, backend.get(&key).await?, cipher) {
+            StoredTimes::Found { times, .. } => times.first_seen_at_ms.is_none().then_some(times.archived_at_ms),
+            StoredTimes::Missing => None,
+            StoredTimes::Damaged(error) | StoredTimes::NewerFormat(error) => {
+                self.warn_undated(name, &error);
+                None
+            }
+        })
     }
 
-    /// [`Self::version_times`] for deciding by them whether to prune or to show
-    /// that version: a failed attempt to replace it leaves an earlier time than
-    /// the real one, which another process moves once it does replace it.
-    pub(crate) async fn version_times_uncached(
+    /// The times of the `etag` version of `name`, for deciding by them which version
+    /// to show or to bring back. Uncached: a failed attempt to replace a version leaves
+    /// an earlier time than the real one, which another process moves once it does
+    /// replace it.
+    ///
+    /// A damaged record is as good as none, as in [`Self::recorded_times`].
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Config`] for a record of a later format. It does place the version
+    /// in time, so going on without it could give the wrong one, and a version of this
+    /// crate that reads it is all it takes.
+    pub(crate) async fn version_times(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
         etag: &str,
     ) -> Result<Option<HistoryTimestamp>> {
-        let key = self.history_timestamp_key(name, etag)?;
-        let (times, found) = get_json_uncached::<HistoryTimestamp>(backend, &key, cipher).await?;
-        Ok(found.map(|_| times))
+        match self.stored_times(backend, cipher, name, etag).await? {
+            StoredTimes::Found { times, .. } => Ok(Some(times)),
+            StoredTimes::Missing => Ok(None),
+            StoredTimes::Damaged(error) => {
+                self.warn_undated(name, &error);
+                Ok(None)
+            }
+            StoredTimes::NewerFormat(error) => Err(error),
+        }
+    }
+
+    fn warn_undated(&self, name: &str, error: &anyhow::Error) {
+        tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't read when a version was archived, taking it as unknown");
     }
 
     /// The times of the `etag` version of `name` as they are in the bucket now. An
@@ -1043,24 +1092,7 @@ impl Collection {
     ) -> Result<StoredTimes> {
         let key = self.history_timestamp_key(name, etag)?;
         let found = backend.get_uncached(&key).await?;
-        Ok(match open_json::<HistoryTimestamp>(&key, found, cipher) {
-            Ok((times, Some(etag))) => StoredTimes::Found { times, etag },
-            Ok((_, None)) => StoredTimes::Missing,
-            Err(error) => StoredTimes::Unreadable(error),
-        })
-    }
-
-    /// [`Self::version_timestamp`], with the creation time next to it.
-    pub(crate) async fn version_times(
-        &self,
-        backend: &dyn Backend,
-        cipher: &Cipher,
-        name: &str,
-        etag: &str,
-    ) -> Result<Option<HistoryTimestamp>> {
-        let (record, found) =
-            get_json::<HistoryTimestamp>(backend, &self.history_timestamp_key(name, etag)?, cipher).await?;
-        Ok(found.map(|_| record))
+        Ok(StoredTimes::open(&key, found, cipher))
     }
 
     /// Soft-delete: archives whatever value currently lives at `name` (so

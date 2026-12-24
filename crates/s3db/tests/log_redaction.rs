@@ -206,19 +206,27 @@ async fn a_history_time_that_cannot_be_read_is_a_warning() {
         let key = format!("people/.history/alice/{file}");
         assert_eq!(backend.put_cas(&key, b"damaged".to_vec(), None).await.unwrap(), Cas::Ok);
     }
+    let newer = "people/.history/alice/v3.meta.json";
+    let record = serde_json::json!({ "format": 2, "archived_at_ms": 1 });
+    let _ = s3db::put_json(&backend, newer, &record, None, &cipher).await.unwrap();
     let mut config = s3db::GcConfig::default();
     config.history_max_age = Some(Duration::ZERO);
 
     let people = s3db::Collection::new("people");
     let report = s3db::gc::sweep(&backend, &cipher, &people, &config).await.unwrap();
 
-    assert_eq!(report.history_times_unreadable, 2);
+    assert_eq!(
+        (report.history_times_unreadable, report.history_times_newer_format),
+        (2, 1)
+    );
     let events = capture.0.lock().unwrap();
     let warnings: Vec<_> = events.iter().filter(|(level, _)| *level == Level::WARN).collect();
     let reported = |(_, line): &&&(Level, String)| line.contains("couldn't read the time of an archived version");
     assert_eq!(warnings.iter().filter(reported).count(), 2, "{warnings:?}");
+    let newer = |(_, line): &&&(Level, String)| line.contains("a newer version of s3db wrote the time");
+    assert_eq!(warnings.iter().filter(newer).count(), 1, "{warnings:?}");
     assert!(!warnings.iter().any(|(_, line)| line.contains("alice")), "{warnings:?}");
-    for version in ["v1", "v2"] {
+    for version in ["v1", "v2", "v3"] {
         let key = format!("people/.history/alice/{version}.meta.json");
         assert!(
             events
