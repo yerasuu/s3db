@@ -188,6 +188,16 @@ The stored format doesn't change: tables, logs and history of v0.7.x open as the
   `is_committed()` where `applied` was read. A `run_update` that committed and then
   couldn't write every key returns `Unfinished` instead of an error, which looked
   like nothing had happened and invited running it again.
+
+- `txn::run` and `txn::recover_stale` now undo a batch on endpoints that don't
+  honour `If-Match` on `DELETE`, such as MinIO and R2. There, a batch that lost
+  returned an error and left the keys it had created, and its record stayed under
+  `.conf/txn/`, with `recover_stale` failing on it every time. `recover_stale` now
+  clears what is stuck, those keys included. Such an endpoint can't check and
+  delete in one step, so each key is read again and then deleted: whatever is
+  written to it between those two requests, for instance by a retry of the same
+  batch, is deleted instead.
+
 - `recover_stale_updates` no longer discards the value of a committed
   `run_update` that can't ever be written to its key: it is stored in
   `.conf/txn-update-aborted/<transaction id>-<n>.json` before the transaction is

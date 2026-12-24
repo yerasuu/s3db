@@ -62,12 +62,25 @@
 //! No creation time is recorded for the entries it creates, unlike with
 //! [`crate::Collection::put`]: a [`crate::snapshot::ReadSnapshot`] opened before
 //! the transaction may show them.
+//!
+//! # Without conditional deletes
+//!
+//! Undoing a write deletes its key only while it holds the bytes that attempt
+//! wrote. On a store that doesn't honour `If-Match` on `DELETE` (R2, MinIO) that
+//! is checked by reading the key again right before a plain delete, and **what is
+//! written to the key between those two requests is deleted instead.** It can be:
+//!
+//! - a retry of the same batch taking the key over, which then reports success
+//!   with that key missing;
+//! - an update of the value by a caller that read it before it was undone;
+//! - a new create, if somebody else (another sweep, or the attempt itself)
+//!   deleted the key first.
 
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome, as_atomic};
 use crate::backend::{Backend, Cas, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::payload::{delete_object, ensure_storable, get_json_uncached, list_all_keys, put_json};
+use crate::payload::{delete_object, delete_unchanged, ensure_storable, get_json_uncached, list_all_keys, put_json};
 use crate::spool::without_replay;
 use crate::typed_value::{self, Packed};
 use anyhow::{Result, bail};
@@ -568,7 +581,8 @@ async fn apply_recorded(
 /// Deletes whichever of an attempt's `writes` landed and nobody has rewritten
 /// since. Idempotent, and safe to run from several places at once: the hash ties
 /// each key to this one attempt, and the conditional delete covers a write
-/// landing between the read and the delete.
+/// landing between the read and the delete. Without conditional deletes there is
+/// a window left, see this module's doc.
 ///
 /// A failed delete is an error, not something to skip: the caller must keep
 /// the record, which is all a later sweep has to finish the job with.
@@ -587,8 +601,9 @@ async fn rollback_own(backend: &dyn Backend, writes: impl IntoIterator<Item = Ow
         };
         let Some(etag) = etag else { continue };
         if sealed_hash(&sealed) == write.sealed_hash {
-            // A conflict means the key has just changed hands or is gone.
-            let _ = backend.delete_cas(&write.key, &etag).await?;
+            // Refusing on a backend without conditional deletes would leave the
+            // batch half applied, and its record, for good.
+            delete_unchanged(backend, &write.key, &etag).await?;
         }
     }
     Ok(())

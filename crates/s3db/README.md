@@ -51,7 +51,7 @@ the default encryption.
 | `r2` | `R2Params { bucket, account_id, access_key_id, secret_access_key }` |
 | `local` | `LocalParams { bucket, engine }` — a filesystem directory, `engine = "redb"` (single file, real ACID CAS, shareable between processes) or `"files"`, deprecated but still the default when omitted |
 
-`s3` and `r2` check once per backend, on the first `Backend::delete_cas`, that the endpoint honours `If-Match` on `DELETE`. They write, and then remove, one small object under `.conf/s3-delete-probe/`, so the credentials need access to that prefix. Where the endpoint doesn't, `delete_cas` returns an error instead of deleting unconditionally, and so does what depends on it: `Collection::delete`, `Blob::delete`, `ShardedIndex::complete_rebalance`, `expire_due` and transaction rollback. Cloudflare doesn't list that condition as supported on R2, so expect it there.
+`s3` and `r2` check once per backend, on the first `Backend::delete_cas`, that the endpoint honours `If-Match` on `DELETE`. They write, and then remove, one small object under `.conf/s3-delete-probe/`, so the credentials need access to that prefix. Where the endpoint doesn't, `delete_cas` returns an error instead of deleting unconditionally, and so does what depends on it: `Collection::delete`, `Blob::delete`, `ShardedIndex::complete_rebalance` and `expire_due`. Transaction rollback works there, with a small window: see [Transactions](#transactions). Cloudflare doesn't list that condition as supported on R2, so expect it there.
 
 Each engine refuses a directory holding the other's data, so switching needs `s3db-local-migrate`. Stop every writer before running it, or writes made meanwhile can be left behind. With `engine = "redb"` several processes, and several backends in one process, can have the directory open and write to it; write transactions take turns. A process running v0.6.3 or older has it to itself: whichever comes second, it or this version, gets an error. That also holds between processes of this version where the filesystem has no byte-range locks or the directory isn't writable. Reads through a cache can miss another process's writes for its TTL.
 
@@ -231,6 +231,7 @@ Object keys sort as bytes — `ordinal::encode_u64`/`encode_i64` give fixed-widt
 
 - `txn::run` — several create-only writes as one all-or-nothing unit; `txn::recover_stale` sweeps a crash mid-transaction.
 - `txn_update::run_update` — the same for a mix of creates and updates, on drivers without a native transaction (`redb`'s `AtomicBackend` skips this entirely). `recover_stale_updates` finishes what a crash left; a committed value that can never be written to its key is kept under `.conf/txn-update-aborted/`, to be resolved by hand (see the module doc).
+- On an endpoint without conditional deletes (R2, MinIO), undoing a `txn::run` reads each key again and then deletes it. Whatever is written to the key between those two requests, for instance by a retry of the same batch, is deleted instead.
 
 Neither keeps history: the values a transaction replaces are gone, and it doesn't record when it creates an entry.
 

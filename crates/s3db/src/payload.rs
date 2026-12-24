@@ -4,7 +4,7 @@
 //! [`put_json`] is MessagePack now, but the function names/signatures stay
 //! the same, so nothing above this module noticed the switch.
 
-use crate::backend::{Backend, Cas, ListPage};
+use crate::backend::{Backend, Cas, ListPage, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -177,6 +177,26 @@ pub(crate) async fn delete_confirmed(backend: &dyn Backend, key: &str) -> Result
         bail!("{key}: the backend didn't confirm its delete, it may still be there");
     }
     Ok(())
+}
+
+/// Deletes `key` as it was when `etag` was read, and leaves it alone if it has
+/// changed since.
+///
+/// On a backend without [`Backend::delete_cas`] that is only checked just before
+/// a plain delete, so what is written between those two requests is deleted
+/// instead. Nothing short of a conditional delete closes that: only for a caller
+/// that is worse off leaving the key there.
+pub(crate) async fn delete_unchanged(backend: &dyn Backend, key: &str, etag: &str) -> Result<()> {
+    match backend.delete_cas(key, etag).await {
+        Ok(_) => Ok(()),
+        Err(error) if is_permanent(&error) => {
+            if backend.get_uncached(key).await?.1.as_deref() != Some(etag) {
+                return Ok(());
+            }
+            delete_confirmed(backend, key).await
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// [`Backend::list_prefix`], keys only — what most prefix-scans need.

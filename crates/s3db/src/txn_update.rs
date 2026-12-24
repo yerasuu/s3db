@@ -128,7 +128,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::index::Segment;
 use crate::naming::validate_segment;
-use crate::payload::{delete_confirmed, delete_object, encode, ensure_storable, get_json_uncached, list_all_keys};
+use crate::payload::{delete_object, delete_unchanged, encode, ensure_storable, get_json_uncached, list_all_keys};
 use crate::spool::without_replay;
 use crate::txn::{put_state, warn_skipped};
 use crate::typed_value::{self, Packed};
@@ -706,23 +706,12 @@ async fn release(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, ops: &[Up
 
 /// Deletes the lock at `key` as it was when `etag` was read.
 ///
-/// On a backend without [`Backend::delete_cas`] that is only checked just
-/// before the delete: a lock released and taken again between those two
-/// requests is still deleted, and its owner loses its exclusion. Nothing short
-/// of a conditional delete closes that.
+/// On a backend without [`Backend::delete_cas`], a lock released and taken again
+/// within the window of [`delete_unchanged`] is still deleted, and its owner loses
+/// its exclusion. Not deleting at all isn't an option: a lock that is never
+/// released blocks its key for good.
 async fn delete_lock(backend: &dyn Backend, key: &str, etag: &str) -> Result<()> {
-    match backend.delete_cas(key, etag).await {
-        Ok(_) => Ok(()),
-        // A backend without conditional deletes. Not deleting at all isn't an
-        // option: a lock that is never released blocks its key for good.
-        Err(error) if is_permanent(&error) => {
-            if backend.get_uncached(key).await?.1.as_deref() != Some(etag) {
-                return Ok(());
-            }
-            delete_confirmed(backend, key).await
-        }
-        Err(error) => Err(error),
-    }
+    delete_unchanged(backend, key, etag).await
 }
 
 /// Deletes the lock at `key` if it is older than `max_age_ms` and its
