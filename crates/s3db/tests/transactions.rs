@@ -703,6 +703,22 @@ async fn a_lock_that_could_not_be_released_is_released_by_the_sweep() {
     assert_eq!(value(&backend, "data/a").await, Some(1));
 }
 
+/// A lock named after the whole key would pass the 255 bytes one segment may
+/// take, here and on stores such as MinIO.
+#[tokio::test]
+async fn a_long_key_can_be_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Faulty::new(dir.path());
+    let key = format!("data/{}end", "abcdefghij/".repeat(20));
+    let op = UpdateOp::create(key.clone(), &1i64).unwrap();
+
+    let report = run_update(&*backend, &cipher(), vec![op]).await.unwrap();
+
+    assert!(report.is_committed());
+    assert_eq!(value(&backend, &key).await, Some(1));
+    assert!(keys(&backend, ".conf/txn-update/.locks/").await.is_empty());
+}
+
 /// Two sweeps find the same orphan lock. The slower one, on a backend without
 /// conditional deletes, must not delete the lock taken once the other freed it.
 #[tokio::test]

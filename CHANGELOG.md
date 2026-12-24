@@ -12,6 +12,11 @@
   `with_max_total_bytes`, and read them with `prefix()`, `part_bytes()` and
   `max_total_bytes()`.
 
+- `run_update` names the lock of a key longer than 187 bytes by its SHA-256, so
+  that it fits the 255 bytes a path segment may take. Don't run 0.7.x and 0.8.0
+  writers over such keys at the same time: neither sees the other's lock. Run
+  `recover_stale_updates` before upgrading.
+
 - `#[derive(Entity)]` generates trait methods instead of inherent ones, so they no
   longer collide with the struct's own. `get`, `put`, `create_op`, `delete`,
   `list_keys`, `write_key` and `COLLECTION` are in the new trait `s3db::Entity`;

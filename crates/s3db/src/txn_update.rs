@@ -134,6 +134,7 @@ use crate::txn::{put_state, warn_skipped};
 use crate::typed_value::{self, Packed};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -144,6 +145,9 @@ const TXN_PREFIX: &str = ".conf/txn-update";
 /// Where the [`AbortedOp`]s live. Not below [`TXN_PREFIX`], where every sweep,
 /// an older version's included, would take them for records.
 const ABORTED_PREFIX: &str = ".conf/txn-update-aborted";
+
+/// Longest single path segment a lock can be relied on to take.
+const MAX_LOCK_NAME: usize = 255;
 
 fn random_txn_id() -> Result<String> {
     let mut bytes = [0u8; 16];
@@ -275,7 +279,8 @@ impl UpdateRecord {
     }
 }
 
-/// One held key, at `.conf/txn-update/.locks/<base64 key>.json`.
+/// One held key, at `.conf/txn-update/.locks/<base64 key>.json`, or
+/// `.locks/sha256.<hex>.json` where that name would be too long.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct LockRecord {
     txn_id: String,
@@ -302,10 +307,19 @@ fn record_key(txn_id: &str) -> String {
 ///
 /// `data_key` is empty, so it can't be a key and nothing ever locked it.
 pub(crate) fn lock_key(data_key: &str) -> Result<String> {
-    Ok(format!(
-        "{TXN_PREFIX}/.locks/{}.json",
-        Segment::Base64.encode(data_key)?
-    ))
+    let mut name = format!("{}.json", Segment::Base64.encode(data_key)?);
+    // Many stores and file systems cap one path segment, and base64 of a long
+    // key passes it well before the key itself does. Shorter keys keep the name
+    // earlier versions gave their locks; base64 has no `.`, so the two forms
+    // can't collide.
+    if name.len() > MAX_LOCK_NAME {
+        let hash: String = Sha256::digest(data_key)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        name = format!("sha256.{hash}.json");
+    }
+    Ok(format!("{TXN_PREFIX}/.locks/{name}"))
 }
 
 /// Applies `ops` atomically, updates included.
