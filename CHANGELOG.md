@@ -278,6 +278,10 @@ The stored format doesn't change: tables, logs and history of v0.7.x open as the
   conditional deletes, or that a later delete had replaced. The refused ones are now
   in `tombstones_forget_failed`, with a warning in the log, and don't stop the sweep.
 
+- `Collection::retry_pending_purge` no longer answers `true`, nor `gc::sweep` counts
+  the delete in `tombstones_purged_now`, when a `restore` or a new `delete` changed
+  the tombstone before the purge was recorded.
+
 - `gc::sweep` no longer prunes a version that is replaced while it runs, if an
   earlier attempt to replace it had failed longer than `history_max_age` ago. A
   `ReadSnapshot` opened in between lost it and answered with the newer value.

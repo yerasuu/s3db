@@ -1308,7 +1308,12 @@ impl Collection {
                 purge_state: PurgeState::Purged,
                 ..tombstone
             };
-            put_json(backend, &tombstone_key, &purged, tomb_etag.as_deref(), cipher).await?;
+            if put_json(backend, &tombstone_key, &purged, tomb_etag.as_deref(), cipher).await? == Cas::Conflict {
+                // Another sweep may have settled it, but a restore may also have
+                // undone the delete, or a new one be owed.
+                let (current, etag) = get_json_uncached::<Tombstone>(backend, &tombstone_key, cipher).await?;
+                return Ok(etag.is_some() && current.purge_state == PurgeState::Purged);
+            }
         }
         Ok(gone)
     }

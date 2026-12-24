@@ -3,7 +3,7 @@
 
 use crate::faulty::{Fault, Faulty, Op};
 use s3db::gc::sweep;
-use s3db::{Cipher, Collection, GcConfig, GcReport};
+use s3db::{Cipher, Collection, GcConfig, GcReport, PurgeState};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -90,4 +90,49 @@ async fn owe_a_delete(backend: &Faulty, cipher: &Cipher) {
     create(backend, cipher, 1).await;
     backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
     assert!(WIDGETS.delete(backend, cipher, "a").await.is_err());
+}
+
+#[tokio::test]
+async fn a_purge_undone_before_it_is_recorded_is_not_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    owe_a_delete(&backend, &cipher).await;
+
+    let (other, other_cipher) = (backend.sibling(), cipher.clone());
+    let restore = async move {
+        WIDGETS
+            .restore::<u32>(other.as_ref(), &other_cipher, "a")
+            .await
+            .unwrap()
+    };
+    backend.next(Op::Put, TOMBSTONE, Fault::After(Box::pin(restore)));
+    let report = sweep_now(&backend, &cipher).await;
+
+    assert_eq!((report.tombstones_retried, report.tombstones_purged_now), (1, 0));
+    let restored = WIDGETS.get::<u32>(backend.as_ref(), &cipher, "a").await.unwrap().0;
+    assert_eq!(restored, Some(1));
+}
+
+#[tokio::test]
+async fn a_purge_another_sweep_recorded_first_is_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    owe_a_delete(&backend, &cipher).await;
+
+    let (other, other_cipher) = (backend.sibling(), cipher.clone());
+    let retry = async move {
+        let settled = WIDGETS.retry_pending_purge(other.as_ref(), &other_cipher, "a").await;
+        assert!(settled.unwrap());
+    };
+    backend.next(Op::Put, TOMBSTONE, Fault::After(Box::pin(retry)));
+
+    assert!(
+        WIDGETS
+            .retry_pending_purge(backend.as_ref(), &cipher, "a")
+            .await
+            .unwrap()
+    );
+    assert!(!backend.has_faults());
+    let tombstones = WIDGETS.list_tombstones(backend.as_ref(), &cipher).await.unwrap();
+    assert_eq!(tombstones[0].1.purge_state, PurgeState::Purged);
 }
