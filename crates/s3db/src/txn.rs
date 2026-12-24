@@ -77,7 +77,7 @@
 //!   deleted the key first.
 
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome, as_atomic};
-use crate::backend::{Backend, Cas, is_refused};
+use crate::backend::{Backend, Cas, is_permanent, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::payload::{
@@ -538,7 +538,26 @@ async fn apply_recorded(
 
     let mut pending_events = Vec::with_capacity(record.ops.len());
     for (index, (op, body)) in record.ops.iter().zip(sealed).enumerate() {
-        if !create_or_take_over(backend, cipher, &record, record_etag.as_deref(), op, body).await? {
+        let created = match create_or_take_over(backend, cipher, &record, record_etag.as_deref(), op, body).await {
+            Ok(created) => created,
+            Err(error) => {
+                // The store is answering, so there is no reason to leave the
+                // batch half applied until a sweep. The record stays even so:
+                // an attempt whose reply was lost may still land.
+                if is_permanent(&error)
+                    && let Err(undo) = rollback_own(backend, record.writes().take(index + 1)).await
+                {
+                    tracing::warn!(
+                        target: "s3db::txn",
+                        record_key,
+                        cause = %crate::redact::cause(undo.as_ref()),
+                        "couldn't undo a failed transaction, leaving it to recover_stale"
+                    );
+                }
+                return Err(error);
+            }
+        };
+        if !created {
             // Somebody else's data is there -- undo what this attempt created
             // up to here and give up. This op is included in case its write
             // did land and only the reply was lost.
@@ -596,7 +615,7 @@ async fn rollback_own(backend: &dyn Backend, writes: impl IntoIterator<Item = Ow
         }
         let (sealed, etag) = match backend.get_uncached(&write.key).await {
             Ok(read) => read,
-            // A key the store can't hold (too long for S3), so the write was
+            // A key the store can't hold (too long, say), so the write was
             // turned down as well. Failing here would keep the record for good.
             Err(error) if is_refused(&error) => continue,
             Err(error) => return Err(error),

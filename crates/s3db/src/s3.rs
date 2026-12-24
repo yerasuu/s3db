@@ -111,6 +111,9 @@ const DELETE_BATCH_SIZE: usize = 1000;
 const MAX_SINGLE_PUT_BYTES: u64 = 5 << 30;
 /// The longest key S3 and R2 take, in bytes of UTF-8.
 const MAX_KEY_BYTES: usize = 1024;
+/// The longest part of a key between slashes that RustFS and MinIO take, each
+/// one being a directory on their disks.
+const MAX_SEGMENT_BYTES: usize = 255;
 /// Where [`S3Backend::probe_conditional_delete`] puts its objects.
 const DELETE_PROBE_PREFIX: &str = ".conf/s3-delete-probe";
 /// Shaped like a real etag, so that an endpoint which validates the header
@@ -442,7 +445,7 @@ impl Backend for S3Backend {
                 let permanent = status_is_permanent(&err);
                 // Asked all the same, in case the endpoint takes longer keys
                 // and an earlier version stored one.
-                let never_stored = permanent && !fits(key) && matches!(raw_status(&err), Some(400 | 414));
+                let never_stored = permanent && rejects_key(key, &err);
                 let err = anyhow::Error::new(err).context(format!("couldn't read {key} from S3"));
                 if never_stored {
                     return Err(crate::backend::refused(err));
@@ -898,6 +901,30 @@ fn xml_can_carry(key: &str) -> bool {
 
 fn fits(key: &str) -> bool {
     key.len() <= MAX_KEY_BYTES
+}
+
+/// Whether `key` has a shape that S3 takes and servers keeping objects in files
+/// may turn down.
+fn is_risky_as_path(key: &str) -> bool {
+    key.contains(char::is_control)
+        || key
+            .split('/')
+            .any(|segment| matches!(segment, "" | "." | "..") || segment.len() > MAX_SEGMENT_BYTES)
+}
+
+/// Whether the failed read of `key` says that the store can't hold such a key,
+/// so that nothing was ever written there. Its caller forgets the key, so
+/// anything less clear has to be a no.
+///
+/// RustFS calls this `InvalidArgument`, a code others also use for credentials
+/// or headers they don't like, so there the key has to look the part as well.
+fn rejects_key<E: ProvideErrorMetadata>(key: &str, err: &SdkError<E, HttpResponse>) -> bool {
+    match (raw_status(err), err.code()) {
+        (Some(400 | 414), _) if !fits(key) => true,
+        (Some(400), Some("KeyTooLongError" | "XMinioInvalidObjectName")) => true,
+        (Some(400), Some("InvalidArgument")) => is_risky_as_path(key),
+        _ => false,
+    }
 }
 
 /// Checked here because S3's own answer is a 400, which doesn't tell the spool

@@ -281,6 +281,15 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   written to it between those two requests, for instance by a retry of the same
   batch, is deleted instead.
 
+- A key that the server rejects no longer leaves a transaction stuck. RustFS and
+  MinIO take at most 255 bytes between slashes, less than a name can have here,
+  and RustFS also turns down empty, `.` and `..` parts and some control characters.
+  With such a key in the batch, `txn::run` failed but left the other keys it had
+  created, `run_update` failed but left its record, and `recover_stale` and
+  `recover_stale_updates` then failed on that record every time. Both sweeps now
+  clear what is stuck. A `run` that fails because the server rejects a request
+  undoes the batch at once instead of waiting for a sweep.
+
 - `recover_stale_updates` no longer discards the value of a committed
   `run_update` that can't ever be written to its key: it is stored in
   `.conf/txn-update-aborted/<transaction id>-<n>.json` before the transaction is

@@ -417,6 +417,13 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
                     )
                 });
             }
+            // Turned down, for one by a server that can't hold the lock's key.
+            // This lock is looked for too, in case an attempt before the
+            // rejected one did land; if that can't be told, the record stays.
+            Err(error) if is_permanent(&error) => {
+                abandon(backend, cipher, &record, held + 1).await;
+                return Err(error);
+            }
             Err(error) => return Err(error),
         }
     }
@@ -704,7 +711,7 @@ async fn release(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, ops: &[Up
         let Ok(key) = lock_key(&op.key) else { continue };
         let (lock, etag) = match get_json_uncached::<LockRecord>(backend, &key, cipher).await {
             Ok(read) => read,
-            // A key the store can't hold (too long for S3), so the lock was
+            // A key the store can't hold (too long, say), so the lock was
             // turned down as well. Failing here would keep the record for good.
             Err(error) if is_refused(&error) => continue,
             Err(error) => return Err(error),

@@ -42,6 +42,9 @@ enum Endpoint {
     /// The first request fails with this status and code, the rest are
     /// answered as AWS does.
     FailsOnce(u16, &'static str),
+    /// Requests for a key with more than 255 bytes between slashes, as on
+    /// RustFS and MinIO, or with "rejected" in it, fail with this status and code.
+    RejectsKeys(u16, &'static str),
     /// Every key of a batch delete fails with this code.
     KeyErrors(&'static str),
 }
@@ -155,6 +158,11 @@ impl Fake {
         }
         match self.endpoint {
             Endpoint::Fails(status, code) => return error(status, code),
+            Endpoint::RejectsKeys(status, code)
+                if request.key.contains("rejected") || request.key.split('/').any(|part| part.len() > 255) =>
+            {
+                return error(status, code);
+            }
             Endpoint::FailsOnce(status, code) if self.count("") == 1 => return error(status, code),
             _ => {}
         }
@@ -624,6 +632,121 @@ async fn a_dead_update_whose_lock_key_is_too_long_for_s3_is_rolled_back() {
 
     assert_eq!(sweep_updates(&*s3).await, 1);
     assert_eq!(fake.keys(), Vec::<String>::new());
+}
+
+/// How RustFS, MinIO and AWS say that they can't hold a key.
+const KEY_REJECTIONS: [&str; 3] = ["InvalidArgument", "XMinioInvalidObjectName", "KeyTooLongError"];
+
+/// Rejected by servers that keep each part of a key as a file. The first sorts
+/// after `data/good`, the other key of its batch, and the second before it.
+fn long_segments() -> [String; 2] {
+    ["data/z", "data/A"].map(|start| format!("{start}{}", "n".repeat(300)))
+}
+
+#[tokio::test]
+async fn a_transaction_with_a_key_the_server_rejects_is_undone() {
+    for code in KEY_REJECTIONS {
+        for key in long_segments() {
+            let (fake, s3) = Fake::start(Endpoint::RejectsKeys(400, code)).await;
+            let ops = vec![
+                TxnOp::create("data/good".into(), &1i64).unwrap(),
+                TxnOp::create(key, &2i64).unwrap(),
+            ];
+            assert!(txn::run(&*s3, &cipher(), ops).await.is_err(), "{code}");
+            assert!(!fake.keys().contains(&"data/good".to_string()), "{code}");
+
+            assert_eq!(sweep(&*s3).await, 1, "{code}");
+            assert_eq!(sweep(&*s3).await, 0, "{code}");
+            assert_eq!(fake.keys(), Vec::<String>::new(), "{code}");
+        }
+    }
+}
+
+/// Leaves what a `run` that died before creating `key` would.
+async fn leave_transaction(s3: &dyn Backend, key: &str) {
+    let record = serde_json::json!({
+        "txn_id": "00",
+        "status": "Preparing",
+        "started_at_ms": 1,
+        "ops": [{ "key": key, "value": 1 }],
+        "sealed_hashes": ["0"],
+    });
+    put_json(s3, ".conf/txn/00.json", &record, None, &cipher())
+        .await
+        .unwrap();
+}
+
+/// The shapes RustFS turns down, all of them with `InvalidArgument`.
+#[tokio::test]
+async fn a_dead_transaction_with_a_key_the_server_rejects_does_not_fail_the_sweeps() {
+    let [long, _] = long_segments();
+    for key in [&long, "data//rejected", "data/../rejected", "data/a\nrejected"] {
+        let (fake, s3) = Fake::start(Endpoint::RejectsKeys(400, "InvalidArgument")).await;
+        leave_transaction(&*s3, key).await;
+        assert_eq!(sweep(&*s3).await, 1, "{key:?}");
+        assert_eq!(sweep(&*s3).await, 0, "{key:?}");
+        assert_eq!(fake.keys(), [".conf/txn-aborted/00.json"], "{key:?}");
+    }
+}
+
+/// None of these says that the key can't be there, and without the record
+/// nothing would ever undo it.
+#[tokio::test]
+async fn a_read_that_fails_for_another_reason_keeps_the_transaction() {
+    let [long, _] = long_segments();
+    for (status, code, key) in [
+        (403, "AccessDenied", long.as_str()),
+        (400, "AuthorizationHeaderMalformed", &long),
+        (400, "RequestTimeout", &long),
+        (503, "SlowDown", &long),
+        (400, "InvalidArgument", "data/rejected"),
+    ] {
+        let (fake, s3) = Fake::start(Endpoint::RejectsKeys(status, code)).await;
+        let s3 = retrying(s3);
+        leave_transaction(&s3, key).await;
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let swept = txn::recover_stale(&s3, &cipher(), Duration::from_millis(1)).await;
+            assert!(swept.is_err(), "{status} {code}");
+        }
+        assert_eq!(fake.keys(), [".conf/txn/00.json"], "{status} {code}");
+    }
+}
+
+#[tokio::test]
+async fn an_update_with_a_key_the_server_rejects_leaves_nothing_behind() {
+    for code in KEY_REJECTIONS {
+        for key in long_segments() {
+            let (fake, s3) = Fake::start(Endpoint::RejectsKeys(400, code)).await;
+            let ops = vec![
+                UpdateOp::create("data/good".into(), &1i64).unwrap(),
+                UpdateOp::create(key, &2i64).unwrap(),
+            ];
+            assert!(run_update(&*s3, &cipher(), ops).await.is_err(), "{code}");
+            assert_eq!(fake.keys(), Vec::<String>::new(), "{code}");
+        }
+    }
+}
+
+/// What earlier versions left behind for such a key.
+#[tokio::test]
+async fn a_dead_update_with_a_key_the_server_rejects_is_rolled_back() {
+    for code in KEY_REJECTIONS {
+        let (fake, s3) = Fake::start(Endpoint::RejectsKeys(400, code)).await;
+        let [key, _] = long_segments();
+        let record = serde_json::json!({
+            "txn_id": "00",
+            "status": "Preparing",
+            "started_at_ms": 1,
+            "ops": [{ "key": key, "value": 1, "expected_etag": null }],
+        });
+        put_json(&*s3, ".conf/txn-update/00.json", &record, None, &cipher())
+            .await
+            .unwrap();
+
+        assert_eq!(sweep_updates(&*s3).await, 1, "{code}");
+        assert_eq!(fake.keys(), Vec::<String>::new(), "{code}");
+    }
 }
 
 /// Found out while applying, it would be too late: the transaction is committed
