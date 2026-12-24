@@ -34,6 +34,7 @@
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::collection::Collection;
+use crate::error::ErrorKind;
 use crate::naming::validate_path;
 use anyhow::{Context, Result};
 use axum::Router;
@@ -93,9 +94,18 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(message) => (StatusCode::NOT_FOUND, message),
             // The full chain can carry object keys and backend/endpoint details; this server has no
             // auth, so log it and hand the client nothing to enumerate.
+            // The class only picks the status and a fixed text: it tells a client whether to
+            // retry or change the request, and nothing about what is stored or where.
             ApiError::Internal(err) => {
                 tracing::error!(target: "s3db::rest", cause = %crate::redact::cause(err.as_ref()), "request failed");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string())
+                let (status, message) = match ErrorKind::of(&err) {
+                    ErrorKind::InvalidInput => (StatusCode::BAD_REQUEST, "invalid request"),
+                    ErrorKind::NotFound => (StatusCode::NOT_FOUND, "not found"),
+                    ErrorKind::Conflict => (StatusCode::CONFLICT, "conflict"),
+                    ErrorKind::Unconfirmed => (StatusCode::SERVICE_UNAVAILABLE, "store unavailable"),
+                    _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+                };
+                (status, message.to_string())
             }
         };
         (status, Json(serde_json::json!({ "error": message }))).into_response()

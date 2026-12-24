@@ -547,6 +547,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 
 ### New APIs
 
+- The REST browser answers 400, 404, 409 or 503 when the class of a failure
+  (`ErrorKind`) says so, instead of 500 for every one. The body stays a fixed
+  text that names nothing stored.
 - `GcConfig`, `ExpiryConfig`, `ResilienceConfig`, `CircuitBreakerConfig`,
   `CacheConfig` and `LsmMaintenanceConfig` have a `with_<field>` setter for each
   field: `GcConfig::default().with_history_max_age(Some(age))`.

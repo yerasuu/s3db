@@ -3,7 +3,10 @@
 #![cfg(feature = "rest")]
 #![allow(deprecated)]
 
-use s3db::{Backend, Cipher, Collection, CompressionStrategy, LocalBackend, LocalEngine, LocalParams};
+use s3db::{
+    Backend, Cas, Cipher, Collection, CompressionStrategy, DeleteOutcome, ErrorKind, LocalBackend, LocalEngine,
+    LocalParams,
+};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -214,4 +217,73 @@ async fn a_value_nested_too_deeply_is_an_error_not_a_stack_overflow() {
 
     assert!(ordinary.starts_with("HTTP/1.1 200"), "{ordinary:.300}");
     assert!(hostile.starts_with("HTTP/1.1 500"), "{hostile:.300}");
+}
+
+/// A store whose reads fail with the class the key is named after.
+#[derive(Debug)]
+struct Failing(LocalBackend);
+
+#[async_trait::async_trait]
+impl Backend for Failing {
+    async fn get(&self, key: &str) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+        let kind = match key {
+            "users/input.json" => ErrorKind::InvalidInput,
+            "users/missing.json" => ErrorKind::NotFound,
+            "users/conflict.json" => ErrorKind::Conflict,
+            "users/unconfirmed.json" => ErrorKind::Unconfirmed,
+            "users/corrupt.json" => ErrorKind::Corrupt,
+            _ => return self.0.get(key).await,
+        };
+        Err(kind.tag(anyhow::anyhow!("internal detail about {key}")))
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> anyhow::Result<Cas> {
+        self.0.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
+        self.0.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
+        self.0.delete_many(keys).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        self.0.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> anyhow::Result<Vec<u8>> {
+        self.0.get_range(key, offset, len).await
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[tokio::test]
+async fn the_class_of_a_failure_picks_the_status_and_nothing_else_leaks() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().to_string(),
+        LocalEngine::Files,
+    ));
+    let cipher = Cipher::derive("rest surface test", &[3u8; 16]).unwrap();
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    tokio::spawn(s3db::rest::serve(Arc::new(Failing(store)), cipher, addr));
+    while TcpStream::connect(addr).await.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    for (name, status) in [
+        ("input", "400"),
+        ("missing", "404"),
+        ("conflict", "409"),
+        ("unconfirmed", "503"),
+        ("corrupt", "500"),
+    ] {
+        let response = get(addr, &format!("/collections/users/{name}"), Some("localhost")).await;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{name}: {response:?}"
+        );
+        assert!(!response.contains("internal detail"), "{name}: {response:?}");
+    }
 }
