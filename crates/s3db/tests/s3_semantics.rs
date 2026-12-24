@@ -655,7 +655,7 @@ async fn an_update_of_a_stored_key_a_listing_could_not_carry_is_applied() {
     let (fake, s3) = Fake::start(Endpoint::Aws).await;
     let etag = fake.store("data/a%EF%BF%BF", b"old");
     let ops = vec![UpdateOp::update("data/a\u{ffff}".into(), &2i64, &etag).unwrap()];
-    assert!(run_update(&*s3, &cipher(), ops).await.unwrap().applied);
+    assert!(run_update(&*s3, &cipher(), ops).await.unwrap().is_committed());
     assert_eq!(fake.keys(), ["data/a%EF%BF%BF"]);
 }
 

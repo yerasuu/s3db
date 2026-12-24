@@ -107,7 +107,7 @@ async fn an_update_stores_what_a_put_would() {
             UpdateOp::update(key("a"), &peer(2), &etag).unwrap(),
             UpdateOp::create(key("b"), &peer(3)).unwrap(),
         ];
-        assert!(run_update(&backend, &cipher, ops).await.unwrap().applied);
+        assert!(run_update(&backend, &cipher, ops).await.unwrap().is_committed());
         assert_eq!(read(&backend, &cipher, "a").await.0, peer(2));
         assert_eq!(read(&backend, &cipher, "b").await.0, peer(3));
     }
@@ -142,7 +142,7 @@ async fn an_op_keeps_its_type_through_serialization() {
     let (backend, cipher) = open(dir.path(), LocalEngine::Redb);
     let queued = serde_json::to_string(&UpdateOp::create(key("a"), &peer(1)).unwrap()).unwrap();
     let ops = vec![serde_json::from_str(&queued).unwrap()];
-    assert!(run_update(&backend, &cipher, ops).await.unwrap().applied);
+    assert!(run_update(&backend, &cipher, ops).await.unwrap().is_committed());
     assert_eq!(read(&backend, &cipher, "a").await.0, peer(1));
 }
 

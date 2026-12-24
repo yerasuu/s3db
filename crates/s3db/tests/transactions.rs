@@ -6,8 +6,8 @@ use anyhow::{Result, bail};
 use s3db::key_rotation::{SkipReason, get_or_create_keyring, reencrypt, rotate};
 use s3db::txn::{self, TxnOp};
 use s3db::{
-    Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, UpdateOp, get_json, put_json,
-    recover_stale_updates, run_update,
+    Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, UpdateOp, UpdateState, get_json,
+    put_json, recover_stale_updates, run_update,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -594,7 +594,7 @@ async fn an_update_swept_before_it_read_its_record_does_not_commit() {
         )
         .await;
 
-        assert_eq!((report.applied, swept), (false, 1), "{sweep_stops_at:?}");
+        assert_eq!((report.is_committed(), swept), (false, 1), "{sweep_stops_at:?}");
         assert_eq!(value(&backend, "data/a").await, Some(1));
         assert!(keys(&backend, UPDATES).await.is_empty());
     }
@@ -609,7 +609,7 @@ async fn a_lock_that_could_not_be_released_is_released_by_the_sweep() {
     backend.inject(Call::DeleteCas, ".locks/", Fault::Unsupported);
     backend.inject(Call::Delete, ".locks/", Fault::Fail);
     let op = UpdateOp::create("data/a".into(), &1i64).unwrap();
-    assert!(run_update(&*backend, &cipher(), vec![op]).await.unwrap().applied);
+    assert!(run_update(&*backend, &cipher(), vec![op]).await.unwrap().is_committed());
     assert_eq!(keys(&backend, ".conf/txn-update/.locks/").await.len(), 1);
 
     assert_eq!(sweep_updates(&backend).await, 1);
@@ -680,7 +680,7 @@ async fn sweeping_a_finished_update_keeps_newer_writes() {
     // Every unconditional delete, so this holds however the locks are released.
     backend.inject(Call::Delete, ".conf/txn-update/", Fault::Fail);
     backend.inject(Call::Delete, ".conf/txn-update/", Fault::Fail);
-    assert!(run_update(&*backend, &cipher(), vec![op]).await.unwrap().applied);
+    assert!(run_update(&*backend, &cipher(), vec![op]).await.unwrap().is_committed());
     assert!(!keys(&backend, UPDATES).await.is_empty(), "the record is still there");
     backend.faults.lock().unwrap().clear();
     put(&backend, "data/a", 999).await;
@@ -702,7 +702,7 @@ async fn sweeping_a_finished_update_that_kept_its_lock_keeps_newer_writes() {
     backend.inject(Call::Get, ".locks/", Fault::Fail);
     backend.inject(Call::Delete, ".conf/txn-update/", Fault::Fail);
     backend.inject(Call::Delete, ".conf/txn-update/", Fault::Fail);
-    assert!(run_update(&*backend, &cipher(), vec![op]).await.unwrap().applied);
+    assert!(run_update(&*backend, &cipher(), vec![op]).await.unwrap().is_committed());
     assert_eq!(
         keys(&backend, UPDATES).await.len(),
         2,
@@ -783,7 +783,7 @@ async fn sweeping_a_record_keeps_a_lock_it_never_took() {
     assert_eq!(keys(&backend, ".conf/txn-update/.locks/").await.len(), 1);
 
     resume.add_permits(1);
-    assert!(live.await.unwrap().unwrap().applied);
+    assert!(live.await.unwrap().unwrap().is_committed());
     assert_eq!(value(&backend, "data/a").await, Some(2));
     assert!(keys(&backend, UPDATES).await.is_empty());
 }
@@ -802,7 +802,8 @@ async fn a_swept_update_keeps_a_type_json_cannot_hold() {
     ];
     // `a` is written, `b` isn't.
     backend.inject(Call::Put, "data/b", Fault::Fail);
-    assert!(run_update(&*backend, &cipher(), ops).await.is_err());
+    let report = run_update(&*backend, &cipher(), ops).await.unwrap();
+    assert_eq!(report.state, UpdateState::Unfinished);
     let written = etag(&backend, "data/a").await;
 
     tokio::time::sleep(Duration::from_millis(5)).await;

@@ -145,6 +145,11 @@ The stored format doesn't change: tables and logs of v0.7.x open as they are.
 
 ### Transactions
 
+- **Breaking:** `UpdateReport` has `state: UpdateState` (`NotApplied`, `Applied`,
+  `Unfinished`) in place of `applied: bool`, and is `#[non_exhaustive]`; use
+  `is_committed()` where `applied` was read. A `run_update` that committed and then
+  couldn't write every key returns `Unfinished` instead of an error, which looked
+  like nothing had happened and invited running it again.
 - `recover_stale_updates` no longer discards the value of a committed
   `run_update` that can't ever be written to its key: it is stored in
   `.conf/txn-update-aborted/<transaction id>-<n>.json` before the transaction is

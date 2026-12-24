@@ -115,7 +115,7 @@ pub use sharded_index::{ShardEpoch, ShardedIndex};
 pub use snapshot::{ReadSnapshot, SnapshotLease};
 pub use spool::{RecoveryReport, SpooledBackend};
 pub use ttl::{ExpiryAt, ExpiryConfig, ExpiryReport};
-pub use txn_update::{UpdateOp, UpdateReport, recover_stale_updates, run_update};
+pub use txn_update::{UpdateOp, UpdateReport, UpdateState, recover_stale_updates, run_update};
 
 pub use entity::Entity;
 /// Implements [`trait@Entity`] for a struct, plus a `<Struct>Indexes` trait with

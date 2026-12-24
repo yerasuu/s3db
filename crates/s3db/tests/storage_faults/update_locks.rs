@@ -1,6 +1,8 @@
 use crate::faulty::{Fault, Faulty, Op};
 use base64::Engine;
-use s3db::{Backend, Cipher, UpdateOp, get_json, list_all_keys, put_json, recover_stale_updates, run_update};
+use s3db::{
+    Backend, Cipher, UpdateOp, UpdateState, get_json, list_all_keys, put_json, recover_stale_updates, run_update,
+};
 use serde::Serialize;
 use std::time::Duration;
 
@@ -43,12 +45,17 @@ async fn a_lock_landing_after_its_record_is_gone_is_freed() {
     recover_stale_updates(backend, &cipher, Duration::from_secs(60))
         .await
         .unwrap();
-    assert!(!run_update(backend, &cipher, vec![op.clone()]).await.unwrap().applied);
+    assert!(
+        !run_update(backend, &cipher, vec![op.clone()])
+            .await
+            .unwrap()
+            .is_committed()
+    );
 
     tokio::time::sleep(Duration::from_millis(5)).await;
     let recovered = recover_stale_updates(backend, &cipher, Duration::ZERO).await.unwrap();
     assert_eq!(recovered, 0, "there was no record to finish");
-    assert!(run_update(backend, &cipher, vec![op]).await.unwrap().applied);
+    assert!(run_update(backend, &cipher, vec![op]).await.unwrap().is_committed());
     assert_eq!(get_json::<u32>(backend, KEY, &cipher).await.unwrap().0, 2);
 }
 
@@ -61,7 +68,8 @@ async fn an_old_lock_with_a_young_record_is_kept() {
     let op = update_op(backend.as_ref(), &cipher).await;
     // Dies with its record committed and nothing applied.
     backend.next(Op::Put, KEY, Fault::Fail);
-    assert!(run_update(backend.as_ref(), &cipher, vec![op]).await.is_err());
+    let report = run_update(backend.as_ref(), &cipher, vec![op]).await.unwrap();
+    assert_eq!(report.state, UpdateState::Unfinished);
 
     let (_, etag) = backend.get(&lock_key(KEY)).await.unwrap();
     let records = list_all_keys(backend.as_ref(), BOOKKEEPING).await.unwrap();
@@ -118,7 +126,8 @@ async fn a_write_failing_in_the_sweep_leaves_only_its_own_key_locked() {
     ops.extend(others.map(|key| UpdateOp::create(key.into(), &2u32).unwrap()));
     // Dies with its record committed and nothing applied.
     backend.next(Op::Put, others[0], Fault::Fail);
-    assert!(run_update(backend, &cipher, ops).await.is_err());
+    let report = run_update(backend, &cipher, ops).await.unwrap();
+    assert_eq!(report.state, UpdateState::Unfinished);
 
     tokio::time::sleep(Duration::from_millis(5)).await;
     backend.next(Op::Put, KEY, Fault::Fail);
@@ -137,4 +146,49 @@ async fn a_write_failing_in_the_sweep_leaves_only_its_own_key_locked() {
     );
     assert_eq!(list_all_keys(backend, "").await.unwrap(), [KEY]);
     assert_eq!(get_json::<u32>(backend, KEY, &cipher).await.unwrap().0, 2);
+}
+
+/// Past the commit point an error would read as "nothing happened".
+#[tokio::test]
+async fn a_write_failing_after_the_commit_is_reported_as_unfinished() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let op = update_op(backend.as_ref(), &cipher).await;
+    backend.next(Op::Put, KEY, Fault::Fail);
+
+    let report = run_update(backend.as_ref(), &cipher, vec![op]).await.unwrap();
+    assert_eq!(report.state, UpdateState::Unfinished);
+    assert!(report.is_committed());
+
+    recover_stale_updates(backend.as_ref(), &cipher, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(get_json::<u32>(backend.as_ref(), KEY, &cipher).await.unwrap().0, 2);
+}
+
+/// The commit point can be written and its reply lost.
+#[tokio::test]
+async fn a_commit_whose_reply_is_lost_is_not_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let op = update_op(backend.as_ref(), &cipher).await;
+    // The record's name is only known once it is written, before the locks.
+    let inner = backend.clone();
+    backend.next(
+        Op::Put,
+        &lock_key(KEY),
+        Fault::After(Box::pin(async move {
+            let records = list_all_keys(inner.as_ref(), BOOKKEEPING).await.unwrap();
+            inner.next(Op::Put, &records[0], Fault::LandThenFail);
+        })),
+    );
+
+    let report = run_update(backend.as_ref(), &cipher, vec![op]).await.unwrap();
+    assert_eq!(report.state, UpdateState::Unfinished);
+    assert!(!backend.has_faults());
+
+    recover_stale_updates(backend.as_ref(), &cipher, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(get_json::<u32>(backend.as_ref(), KEY, &cipher).await.unwrap().0, 2);
 }

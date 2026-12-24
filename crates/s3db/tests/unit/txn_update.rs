@@ -68,7 +68,7 @@ async fn a_key_locked_by_another_transaction_blocks_the_batch() {
     .await
     .unwrap();
 
-    assert!(!report.applied, "{report:?}");
+    assert!(!report.is_committed(), "{report:?}");
     assert_eq!(value_at(&backend, &cipher, "a").await, Some(1));
     assert_eq!(
         locks(&backend).await.len(),
@@ -185,7 +185,8 @@ async fn apply_recognizes_an_op_already_applied_by_a_prior_attempt() {
     };
     hold_lock(&backend, &cipher, "a", "retry").await;
 
-    let overwrote = apply(&backend, &cipher, &record).await.unwrap();
+    let mut overwrote = Vec::new();
+    apply(&backend, &cipher, &record, &mut overwrote).await.unwrap();
 
     assert!(
         overwrote.is_empty(),

@@ -201,7 +201,7 @@ async fn an_update_of_a_key_stored_under_a_reserved_name_is_applied() {
     std::fs::write(dir.path().join("x.s3dblock.s3dbrev"), "7").unwrap();
     let backend = files(dir.path());
     let ops = vec![UpdateOp::update("x.s3dblock".into(), &2i64, "7").unwrap()];
-    assert!(run_update(&*backend, &cipher(), ops).await.unwrap().applied);
+    assert!(run_update(&*backend, &cipher(), ops).await.unwrap().is_committed());
     assert_eq!(number(&*backend, "x.s3dblock").await, 2);
 }
 
@@ -227,7 +227,7 @@ async fn an_update_whose_lock_has_a_name_too_long_leaves_nothing_behind() {
     let dir = tempfile::tempdir().unwrap();
     let backend = files(dir.path());
     let longest = vec![UpdateOp::create("k".repeat(180), &1i64).unwrap()];
-    assert!(run_update(&*backend, &cipher(), longest).await.unwrap().applied);
+    assert!(run_update(&*backend, &cipher(), longest).await.unwrap().is_committed());
 
     assert_update_writes_nothing(&"k".repeat(181)).await;
     assert_update_writes_nothing("data/nul\0").await;
@@ -360,7 +360,7 @@ async fn a_blocked_key_does_not_hold_up_the_rest_of_its_update() {
     backend.delete("data/b").await.unwrap();
     let etag = backend.get("data/z").await.unwrap().1.unwrap();
     let newer = vec![UpdateOp::update("data/z".into(), &6i64, &etag).unwrap()];
-    assert!(run_update(backend, &cipher(), newer).await.unwrap().applied);
+    assert!(run_update(backend, &cipher(), newer).await.unwrap().is_committed());
     assert!(recover_stale_updates(backend, &cipher(), MAX_AGE).await.is_err());
 
     backend.delete("data/m").await.unwrap();

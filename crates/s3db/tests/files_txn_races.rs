@@ -151,7 +151,7 @@ async fn create(backend: &dyn Backend, writer: Writer, key: &str) -> bool {
             let ops = vec![UpdateOp::create(key.into(), &2i64).unwrap()];
             run_update(backend, &cipher(), ops)
                 .await
-                .is_ok_and(|report| report.applied)
+                .is_ok_and(|report| report.is_committed())
         }
         Writer::Run => {
             let ops = vec![TxnOp::create(key.into(), &2i64).unwrap()];
@@ -254,7 +254,7 @@ async fn a_key_deleted_while_it_is_updated_is_not_replaced_by_one_below_it() {
     };
 
     let ops = vec![UpdateOp::update("data/a".into(), &3i64, &etag).unwrap()];
-    assert!(run_update(&racing, &cipher(), ops).await.unwrap().applied);
+    assert!(run_update(&racing, &cipher(), ops).await.unwrap().is_committed());
     assert_eq!(get_json::<i64>(&*backend, "data/a", &cipher()).await.unwrap().0, 3);
     assert_nothing_left(&*backend, &["data/a"], "").await;
 }
@@ -267,7 +267,12 @@ async fn an_update_that_loses_reserves_nothing() {
     let (racing, created) = interrupted(&backend, Step::Commit, Writer::Plain, "data/z");
     let ops = ["data/a/b", "data/z/b"].map(|key| UpdateOp::create(key.into(), &1i64).unwrap());
 
-    assert!(!run_update(&*racing, &cipher(), ops.into()).await.unwrap().applied);
+    assert!(
+        !run_update(&*racing, &cipher(), ops.into())
+            .await
+            .unwrap()
+            .is_committed()
+    );
     assert_eq!(*created.lock().unwrap(), Some(true));
     assert!(create(&*backend, Writer::Plain, "data/a").await);
     assert_nothing_left(&*backend, &["data/a", "data/z"], "").await;

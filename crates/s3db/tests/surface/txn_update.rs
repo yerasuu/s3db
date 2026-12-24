@@ -57,7 +57,7 @@ async fn updates_two_existing_keys_together() {
         .await
         .unwrap();
 
-        assert!(report.applied, "engine {engine:?}: {report:?}");
+        assert!(report.is_committed(), "engine {engine:?}: {report:?}");
         assert!(report.overwrote_unlocked.is_empty(), "engine {engine:?}");
         assert_eq!(value_at(&backend, &cipher, "a").await, Some(2), "engine {engine:?}");
         assert_eq!(value_at(&backend, &cipher, "b").await, Some(2), "engine {engine:?}");
@@ -93,7 +93,7 @@ async fn a_stale_expected_etag_applies_nothing() {
         .await
         .unwrap();
 
-        assert!(!report.applied, "engine {engine:?}: {report:?}");
+        assert!(!report.is_committed(), "engine {engine:?}: {report:?}");
         assert_eq!(
             value_at(&backend, &cipher, "a").await,
             Some(1),
@@ -123,7 +123,7 @@ async fn creates_and_updates_mix_in_one_batch() {
     .await
     .unwrap();
 
-    assert!(report.applied, "{report:?}");
+    assert!(report.is_committed(), "{report:?}");
     assert_eq!(value_at(&backend, &cipher, "existing").await, Some(2));
     assert_eq!(value_at(&backend, &cipher, "fresh").await, Some(7));
 }
@@ -145,7 +145,7 @@ async fn a_create_op_conflicts_when_the_key_already_exists() {
     .await
     .unwrap();
 
-    assert!(!report.applied, "{report:?}");
+    assert!(!report.is_committed(), "{report:?}");
     assert_eq!(value_at(&backend, &cipher, "taken").await, Some(1));
     assert_eq!(
         value_at(&backend, &cipher, "free").await,
@@ -181,7 +181,7 @@ async fn an_empty_batch_succeeds_without_bookkeeping() {
 
     let report = run_update(&backend, &cipher, Vec::new()).await.unwrap();
 
-    assert!(report.applied);
+    assert!(report.is_committed());
     assert!(list_all_keys(&backend, ".conf/").await.unwrap().is_empty());
 }
 
@@ -216,7 +216,7 @@ async fn only_one_of_two_overlapping_transactions_applies() {
     }
     let mut applied = 0;
     while let Some(joined) = set.join_next().await {
-        if joined.unwrap().unwrap().applied {
+        if joined.unwrap().unwrap().is_committed() {
             applied += 1;
         }
     }

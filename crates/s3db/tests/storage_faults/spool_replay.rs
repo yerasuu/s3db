@@ -84,7 +84,12 @@ async fn the_lock_of_a_rolled_back_update_does_not_come_back() {
     assert_eq!(recovered.unwrap(), 1);
 
     assert_nothing_left(&s).await;
-    assert!(run_update(&s.backend, &s.cipher, vec![op]).await.unwrap().applied);
+    assert!(
+        run_update(&s.backend, &s.cipher, vec![op])
+            .await
+            .unwrap()
+            .is_committed()
+    );
 }
 
 /// Without an intent to compare with, a lost reply still has to be told from a

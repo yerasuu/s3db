@@ -192,20 +192,50 @@ impl UpdateOp {
     }
 }
 
+/// How far a [`run_update`] got.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UpdateState {
+    /// Nothing was written at all: a key was locked by another transaction, or
+    /// an expected etag no longer matched. Or, on the `files` engine, somebody
+    /// else was creating a key that can't be stored next to one of these (`a`
+    /// and `a/b`); if it still is there, trying again fails with an error that
+    /// says so.
+    #[default]
+    NotApplied,
+    /// Every key holds its new value.
+    Applied,
+    /// The transaction happened, but not every key could be written yet. Don't
+    /// run it again nor compensate for it: [`recover_stale_updates`] finishes
+    /// it, setting aside a value that can never be written (see the module
+    /// doc). Until then its unwritten keys stay locked.
+    Unfinished,
+}
+
 /// What [`run_update`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UpdateReport {
-    /// `false` means nothing was written at all: a key was locked by another
-    /// transaction, or an expected etag no longer matched. Or, on the `files`
-    /// engine, somebody else was creating a key that can't be stored next to one
-    /// of these (`a` and `a/b`); if it still is there, trying again fails with an
-    /// error that says so.
-    pub applied: bool,
+    pub state: UpdateState,
     /// Keys where step 5 found an unlocked writer's value instead of the one
     /// step 3 verified, and overwrote it. Empty in every deployment that
     /// doesn't mix plain writes with transactions over the same keys — see the
-    /// module doc.
+    /// module doc. With [`UpdateState::Unfinished`], only those written so far.
     pub overwrote_unlocked: Vec<String>,
+}
+
+impl UpdateReport {
+    /// Whether the transaction happened, finished or not.
+    pub fn is_committed(&self) -> bool {
+        self.state != UpdateState::NotApplied
+    }
+
+    fn of(state: UpdateState) -> Self {
+        UpdateReport {
+            state,
+            overwrote_unlocked: Vec::new(),
+        }
+    }
 }
 
 /// `Preparing`: locks taken, nothing applied — recovery rolls this back.
@@ -281,12 +311,15 @@ pub(crate) fn lock_key(data_key: &str) -> Result<String> {
 /// Each value has the limits of [`crate::put_json`],
 /// [`crate::MAX_OBJECT_BYTES`] among them. Without a native transaction the
 /// batch as a whole has them too, since it is recorded in one object.
+///
+/// An error means the transaction didn't happen, with one exception: if the
+/// write of the commit point fails and the record can't be read back, whether it
+/// happened is unknown, and [`recover_stale_updates`] settles it either way.
+/// Once it is known to be committed, a failure is reported as
+/// [`UpdateState::Unfinished`], not as an error.
 pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<UpdateOp>) -> Result<UpdateReport> {
     if ops.is_empty() {
-        return Ok(UpdateReport {
-            applied: true,
-            overwrote_unlocked: Vec::new(),
-        });
+        return Ok(UpdateReport::of(UpdateState::Applied));
     }
     // Before the record is stored: it would name a key that can't be locked.
     if ops.iter().any(|op| op.key.is_empty()) {
@@ -307,10 +340,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
             });
         }
         return Ok(match atomic.commit_batch(batch).await? {
-            BatchOutcome::Applied => UpdateReport {
-                applied: true,
-                overwrote_unlocked: Vec::new(),
-            },
+            BatchOutcome::Applied => UpdateReport::of(UpdateState::Applied),
             BatchOutcome::Conflict => UpdateReport::default(),
         });
     }
@@ -408,7 +438,18 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
             abandon(backend, cipher, &record, record.ops.len()).await;
             return Ok(UpdateReport::default());
         }
-        Err(error) => return Err(error),
+        // The write may have landed all the same, and then the transaction has
+        // happened: an error would invite the caller to run it again.
+        Err(error) => {
+            let landed = get_json_uncached::<UpdateRecord>(backend, &key, cipher)
+                .await
+                .is_ok_and(|(stored, etag)| etag.is_some() && stored.status == UpdateStatus::Committed);
+            if !landed {
+                return Err(error);
+            }
+            warn_unfinished(&txn_id, &error);
+            return Ok(UpdateReport::of(UpdateState::Unfinished));
+        }
         // The only thing that moves this record's etag is a sweep flipping it
         // to `Aborting`, having decided this transaction was dead. It owns the
         // rollback from here.
@@ -421,14 +462,21 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     }
 
     // Phase 5: apply, then let go.
-    let overwrote_unlocked = apply(backend, cipher, &committed).await?;
+    let mut overwrote_unlocked = Vec::new();
+    if let Err(error) = apply(backend, cipher, &committed, &mut overwrote_unlocked).await {
+        warn_unfinished(&txn_id, &error);
+        return Ok(UpdateReport {
+            state: UpdateState::Unfinished,
+            overwrote_unlocked,
+        });
+    }
     // Everything is written, so a failure from here on is not the caller's:
     // the record stays and the sweep finishes the cleanup.
     if let Err(error) = finish(backend, cipher, &committed).await {
         warn_unfinished(&txn_id, &error);
     }
     Ok(UpdateReport {
-        applied: true,
+        state: UpdateState::Applied,
         overwrote_unlocked,
     })
 }
@@ -443,11 +491,15 @@ async fn read_target(backend: &dyn Backend, op: &UpdateOp) -> Result<(Vec<u8>, O
     }
 }
 
-/// Writes every op of a record this call has just committed, returning the
-/// keys whose expected etag had moved and were overwritten anyway.
-async fn apply(backend: &dyn Backend, cipher: &Cipher, record: &UpdateRecord) -> Result<Vec<String>> {
+/// Writes every op of a record this call has just committed, adding to
+/// `overwrote` the keys whose expected etag had moved and were overwritten anyway.
+async fn apply(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    record: &UpdateRecord,
+    overwrote: &mut Vec<String>,
+) -> Result<()> {
     let keys = record.keys();
-    let mut overwrote = Vec::new();
     for op in &record.ops {
         let sealed = seal_op(cipher, op)?;
         // Phase 3 verified this etag under the lock, so it normally matches.
@@ -457,7 +509,7 @@ async fn apply(backend: &dyn Backend, cipher: &Cipher, record: &UpdateRecord) ->
             overwrote.push(op.key.clone());
         }
     }
-    Ok(overwrote)
+    Ok(())
 }
 
 /// Writes one op of a committed record that may already be applied, only

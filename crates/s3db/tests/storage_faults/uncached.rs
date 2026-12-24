@@ -88,7 +88,12 @@ async fn an_update_with_an_outdated_etag_is_refused() {
         .unwrap();
 
     let op = UpdateOp::update("a".into(), &3u32, &outdated.unwrap()).unwrap();
-    assert!(!run_update(s.ours.as_ref(), &s.cipher, vec![op]).await.unwrap().applied);
+    assert!(
+        !run_update(s.ours.as_ref(), &s.cipher, vec![op])
+            .await
+            .unwrap()
+            .is_committed()
+    );
     assert_eq!(
         get_json::<u32>(s.theirs.as_ref(), "a", &s.cipher).await.unwrap().0,
         2,
