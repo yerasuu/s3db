@@ -4,7 +4,8 @@ use crate::faulty::{Fault, Faulty, Op};
 use s3db::gc::sweep;
 use s3db::{
     Backend, BatchOutcome, Cas, Cipher, CipherAlgorithm, Collection, GcConfig, LocalBackend, LocalEngine, LocalParams,
-    ReadSnapshot, SecondaryIndex, Segment, Singleton, Update, list_all_keys, put_json, put_with_index,
+    PointerPut, ReadSnapshot, RowPut, SecondaryIndex, Segment, Singleton, Update, list_all_keys, put_json,
+    put_with_index,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -54,14 +55,18 @@ async fn put_claimed(collection: &Collection, backend: &dyn Backend, cipher: &Ci
     put_with_index(
         backend,
         cipher,
-        collection,
-        "a",
-        &value,
-        etag.as_deref(),
-        &index,
-        &raw,
-        &"a",
-        None,
+        RowPut {
+            collection,
+            name: "a",
+            value: &value,
+            expected_etag: etag.as_deref(),
+        },
+        PointerPut {
+            index: &index,
+            raw: &raw,
+            pointer: &"a",
+            expected_etag: None,
+        },
     )
     .await
     .unwrap()

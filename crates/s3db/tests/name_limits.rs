@@ -1,7 +1,7 @@
 //! A name over the limit can't be given to anything new, and whatever an
 //! earlier version stored under one stays as usable as before.
 
-use s3db::atomic::{BatchOutcome, put_with_index};
+use s3db::atomic::{BatchOutcome, PointerPut, RowPut, put_with_index};
 use s3db::backup::{
     BackupOptions, BlobSource, Destination, RestoreOptions, Source, backup_blobs, backup_collection, restore_blobs,
     restore_collection,
@@ -58,7 +58,23 @@ async fn nothing_is_created_under_a_name_over_the_limit() {
         assert_too_long(created.unwrap_err());
         assert_too_long(DOCS.put(backend, cipher, name, b"body", None).await.unwrap_err());
         let index = SecondaryIndex::new("by", "value", Segment::Raw);
-        let created = put_with_index(backend, cipher, &NOTES, name, &1u32, None, &index, "one", &1u32, None).await;
+        let created = put_with_index(
+            backend,
+            cipher,
+            RowPut {
+                collection: &NOTES,
+                name,
+                value: &1u32,
+                expected_etag: None,
+            },
+            PointerPut {
+                index: &index,
+                raw: "one",
+                pointer: &1u32,
+                expected_etag: None,
+            },
+        )
+        .await;
         assert_too_long(created.unwrap_err());
     }
     assert!(list_all_keys(backend, "").await.unwrap().is_empty());
@@ -103,14 +119,18 @@ async fn an_entry_stored_under_a_longer_name_stays_usable() {
     let batch = put_with_index(
         backend,
         cipher,
-        &NOTES,
-        name,
-        &4u32,
-        etag.as_deref(),
-        &index,
-        "four",
-        &1u32,
-        None,
+        RowPut {
+            collection: &NOTES,
+            name,
+            value: &4u32,
+            expected_etag: etag.as_deref(),
+        },
+        PointerPut {
+            index: &index,
+            raw: "four",
+            pointer: &1u32,
+            expected_etag: None,
+        },
     )
     .await;
     assert_eq!(batch.unwrap(), BatchOutcome::Applied);

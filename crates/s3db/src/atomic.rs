@@ -82,6 +82,25 @@ pub(crate) fn as_atomic(backend: &dyn Backend) -> Option<&dyn AtomicBackend> {
     backend.as_atomic()
 }
 
+/// The entry [`put_with_index`] writes.
+pub struct RowPut<'a, T> {
+    pub collection: &'a Collection,
+    pub name: &'a str,
+    pub value: &'a T,
+    /// As in [`Backend::put_cas`]: `None` means "must not exist yet".
+    pub expected_etag: Option<&'a str>,
+}
+
+/// The index pointer [`put_with_index`] writes along with the entry.
+pub struct PointerPut<'a, P> {
+    pub index: &'a SecondaryIndex,
+    /// The indexed value, as [`SecondaryIndex::resolve`] takes it.
+    pub raw: &'a str,
+    pub pointer: &'a P,
+    /// As in [`Backend::put_cas`]: `None` means "must not exist yet".
+    pub expected_etag: Option<&'a str>,
+}
+
 /// Writes one [`Collection`] entry and claims one [`SecondaryIndex`]
 /// pointer for it inside a single [`AtomicBackend::commit_batch`] call —
 /// `docs/s3db-local-mode.md` phase 5: "row and index entry in the same
@@ -93,12 +112,11 @@ pub(crate) fn as_atomic(backend: &dyn Backend) -> Option<&dyn AtomicBackend> {
 /// transaction closes that window entirely: a reader either sees both writes
 /// or neither, never one without the other.
 ///
-/// `expected_etag`/`index_expected_etag` follow the same convention as
-/// [`Backend::put_cas`] (`None` = "must not exist yet") — this covers both
-/// a fresh create and an update of an existing row+pointer pair, unlike
+/// Each side has its own `expected_etag`, so this covers both a fresh create
+/// and an update of an existing row+pointer pair, unlike
 /// [`crate::txn::TxnOp`]'s create-only protocol.
 ///
-/// Only the pointer for `index_raw` is written. An update that changes the
+/// Only the pointer for [`PointerPut::raw`] is written. An update that changes the
 /// indexed value leaves the old value's pointer in place, still resolving to
 /// this row: [`SecondaryIndex::release`] it afterwards.
 ///
@@ -114,36 +132,33 @@ pub(crate) fn as_atomic(backend: &dyn Backend) -> Option<&dyn AtomicBackend> {
 /// this function exists for; a caller on a backend without this capability
 /// has to decide for itself whether a non-atomic two-write fallback is
 /// acceptable for its own use case, this function won't silently offer one.
-#[allow(clippy::too_many_arguments)]
 pub async fn put_with_index<T: Serialize, P: Serialize>(
     backend: &dyn Backend,
     cipher: &Cipher,
-    collection: &Collection,
-    name: &str,
-    value: &T,
-    expected_etag: Option<&str>,
-    index: &SecondaryIndex,
-    index_raw: &str,
-    pointer: &P,
-    index_expected_etag: Option<&str>,
+    row: RowPut<'_, T>,
+    pointer: PointerPut<'_, P>,
 ) -> Result<BatchOutcome> {
     let atomic = as_atomic(backend).ok_or_else(|| {
         anyhow::anyhow!("this backend has no native transaction capability (see docs/s3db-local-mode.md)")
     })?;
 
-    let row_key = collection.key(name)?;
-    if expected_etag.is_none() {
-        ensure_creatable(backend, &row_key, name, "entity name").await?;
+    let row_key = row.collection.key(row.name)?;
+    if row.expected_etag.is_none() {
+        ensure_creatable(backend, &row_key, row.name, "entity name").await?;
     }
-    let row_sealed = cipher.seal(&row_key, &encode(&row_key, value)?, CompressionStrategy::None)?;
+    let row_sealed = cipher.seal(&row_key, &encode(&row_key, row.value)?, CompressionStrategy::None)?;
 
-    let index_key = index.key(index_raw)?;
-    let index_sealed = cipher.seal(&index_key, &encode(&index_key, pointer)?, CompressionStrategy::None)?;
+    let index_key = pointer.index.key(pointer.raw)?;
+    let index_sealed = cipher.seal(
+        &index_key,
+        &encode(&index_key, pointer.pointer)?,
+        CompressionStrategy::None,
+    )?;
 
     // Outside the batch: an archive of a value that ends up not being replaced
     // does no harm, and it may already exist.
-    if let Some(etag) = expected_etag
-        && collection.archive_replaced(backend, cipher, name, etag).await? == Cas::Conflict
+    if let Some(etag) = row.expected_etag
+        && row.collection.archive_replaced(backend, cipher, row.name, etag).await? == Cas::Conflict
     {
         return Ok(BatchOutcome::Conflict);
     }
@@ -153,17 +168,19 @@ pub async fn put_with_index<T: Serialize, P: Serialize>(
             BatchOp::Put {
                 key: row_key,
                 body: row_sealed,
-                expected_etag: expected_etag.map(str::to_string),
+                expected_etag: row.expected_etag.map(str::to_string),
             },
             BatchOp::Put {
                 key: index_key,
                 body: index_sealed,
-                expected_etag: index_expected_etag.map(str::to_string),
+                expected_etag: pointer.expected_etag.map(str::to_string),
             },
         ])
         .await?;
-    if expected_etag.is_none() && outcome == BatchOutcome::Applied {
-        collection.record_creation(backend, cipher, name, written_at_ms).await;
+    if row.expected_etag.is_none() && outcome == BatchOutcome::Applied {
+        row.collection
+            .record_creation(backend, cipher, row.name, written_at_ms)
+            .await;
     }
     Ok(outcome)
 }

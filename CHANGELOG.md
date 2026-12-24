@@ -208,6 +208,22 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - `BackupManifest` has a new public field, `kind`: `Some(BackupKind::Collection)` or
   `Some(BackupKind::Blobs)`, and `None` in a backup taken by 0.7.x or earlier. Code
   that builds a `BackupManifest` has to set it. Old backups are restored as before.
+- `put_with_index` takes what it writes as a `RowPut` and a `PointerPut` instead of
+  eight arguments in a row, where two strings or two etags could be swapped and
+  still compile. To upgrade:
+
+  ```rust
+  // 0.7
+  put_with_index(&db, &cipher, &USERS, "ana", &ana, None, &BY_EMAIL, "ana@x.org", &"ana", None).await?;
+  // Now
+  put_with_index(
+      &db,
+      &cipher,
+      RowPut { collection: &USERS, name: "ana", value: &ana, expected_etag: None },
+      PointerPut { index: &BY_EMAIL, raw: "ana@x.org", pointer: &"ana", expected_etag: None },
+  )
+  .await?;
+  ```
 
 ### Upgrading and compatibility
 

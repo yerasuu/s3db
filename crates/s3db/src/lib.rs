@@ -77,7 +77,7 @@ mod typed_value;
 mod local;
 mod s3;
 
-pub use atomic::{AtomicBackend, BatchOp, BatchOutcome, put_with_index};
+pub use atomic::{AtomicBackend, BatchOp, BatchOutcome, PointerPut, RowPut, put_with_index};
 pub use backend::{Backend, Cas, DeleteOutcome, ListPage, build_backend};
 pub use backup::{BackupConsistency, BackupKind, BackupManifest, RestorePhase, RestoreProgress};
 pub use batch_loader::{BatchLoader, MemoryBudget};
