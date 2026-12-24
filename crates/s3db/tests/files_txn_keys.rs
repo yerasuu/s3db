@@ -6,7 +6,7 @@ use base64::Engine;
 use s3db::txn::{self, TxnOp};
 use s3db::{
     Backend, Cas, Cipher, CipherAlgorithm, LocalBackend, LocalEngine, LocalParams, NoopMetrics, ResilienceConfig,
-    UpdateOp, build_resilient_backend, get_json, put_json, recover_stale_updates, run_update,
+    SpooledBackend, UpdateOp, build_resilient_backend, get_json, put_json, recover_stale_updates, run_update,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -369,4 +369,80 @@ async fn a_blocked_key_does_not_hold_up_the_rest_of_its_update() {
     for (key, value) in [("data/a", 5), ("data/m/x", 1), ("data/z", 6)] {
         assert_eq!(number(backend, key).await, value, "{key}");
     }
+}
+
+/// Deleting what is in the way wouldn't help: its directory stays.
+#[tokio::test]
+async fn a_committed_value_blocked_by_a_directory_is_set_aside() {
+    for deleted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = tempfile::tempdir().unwrap();
+        for (round, backend) in bare_and_decorated(dir.path(), spool.path()).iter().enumerate() {
+            let backend = &**backend;
+            let stored = format!("data/{round}/b");
+            let blocked = format!("data/{round}");
+            put_json(backend, &stored, &7i64, None, &cipher()).await.unwrap();
+            if deleted {
+                backend.delete(&stored).await.unwrap();
+            }
+            leave_update(backend, "Committed", &[&blocked, "data/z"]).await;
+
+            assert_eq!(sweep_updates(backend).await, 1);
+            assert_eq!(sweep_updates(backend).await, 0);
+            assert_eq!(set_aside(backend, 0).await, (blocked, 1));
+            let mut left = vec![ASIDE.to_string(), "data/z".to_string()];
+            if !deleted {
+                left.insert(1, stored.clone());
+                assert_eq!(number(backend, &stored).await, 7);
+            }
+            assert_eq!(keys(backend).await, left);
+            for key in left {
+                backend.delete(&key).await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn of_two_committed_keys_that_clash_the_lower_one_is_set_aside() {
+    for lower in ["data/a/b", "data/a/b/c"] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = files(dir.path());
+        leave_update(&*backend, "Committed", &["data/a", "data/a.x", lower]).await;
+
+        assert_eq!(sweep_updates(&*backend).await, 1);
+        assert_eq!(sweep_updates(&*backend).await, 0);
+        let aside = ".conf/txn-update-aborted/00-2.json";
+        assert_eq!(keys(&*backend).await, [aside, "data/a", "data/a.x"]);
+        assert_eq!(set_aside(&*backend, 2).await, (lower.into(), 1));
+    }
+}
+
+/// With the upper one set aside, nothing is in the way of the lower one.
+#[tokio::test]
+async fn a_key_below_one_that_was_set_aside_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    put_json(&*backend, "data/a/x", &7i64, None, &cipher()).await.unwrap();
+    leave_update(&*backend, "Committed", &["data/a", "data/a/b"]).await;
+
+    assert_eq!(sweep_updates(&*backend).await, 1);
+    assert_eq!(keys(&*backend).await, [ASIDE, "data/a/b", "data/a/x"]);
+    assert_eq!(set_aside(&*backend, 0).await, ("data/a".into(), 1));
+    assert_eq!(number(&*backend, "data/a/b").await, 1);
+}
+
+/// It would be in the way of the replay of a spool as well, which had it queued
+/// for whenever the directory went.
+#[tokio::test]
+async fn a_value_set_aside_is_not_left_in_the_spool() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = tempfile::tempdir().unwrap();
+    let backend = SpooledBackend::new(files(dir.path()), spool.path());
+    put_json(&backend, "data/a/x", &7i64, None, &cipher()).await.unwrap();
+    leave_update(&backend, "Committed", &["data/a"]).await;
+
+    assert_eq!(sweep_updates(&backend).await, 1);
+    assert_eq!(set_aside(&backend, 0).await, ("data/a".into(), 1));
+    assert_eq!(backend.recover_pending().await.unwrap().still_pending, 0);
 }

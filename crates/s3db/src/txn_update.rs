@@ -80,10 +80,14 @@
 //! [`run_update`] refuses a key the store can't hold before committing, but
 //! v0.7.0 and older committed some: on S3, one with a character that XML 1.0
 //! doesn't allow, which couldn't be listed; on the `files` engine, one it
-//! reserves or takes for another. The sweep stores the value of such a key in an
-//! object of its own, `.conf/txn-update-aborted/<transaction id>-<position in the
-//! batch>.json`, and only once that is confirmed does it release the key and
-//! finish the transaction. A warning in the log names the object.
+//! reserves or takes for another, `a` where there are keys below it (`a/b`), and
+//! `a/b` in the same batch as `a`. An `a/b` below somebody else's `a` waits
+//! instead, locked, since deleting that one makes room for it.
+//!
+//! The sweep stores the value of such a key in an object of its own,
+//! `.conf/txn-update-aborted/<transaction id>-<position in the batch>.json`, and
+//! only once that is confirmed does it release the key and finish the
+//! transaction. A warning in the log names the object.
 //!
 //! Nothing in this crate applies or deletes those objects afterwards: they stay
 //! until a person has looked at them and deletes them. They are sealed like every
@@ -101,12 +105,15 @@
 //! has its MessagePack in `bytes`.
 
 use crate::atomic::{BatchOp, BatchOutcome, as_atomic};
-use crate::backend::{Backend, Cas, before_committing, before_creating, is_permanent, is_refused};
+use crate::backend::{
+    Backend, Cas, before_committing, before_creating, finishing, is_permanent, is_refused, is_unwritable,
+};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::index::Segment;
 use crate::naming::validate_segment;
 use crate::payload::{delete_confirmed, delete_object, encode, ensure_storable, get_json_uncached, list_all_keys};
+use crate::spool::without_replay;
 use crate::txn::{put_state, warn_skipped};
 use crate::typed_value::{self, Packed};
 use anyhow::{Context, Result, bail};
@@ -210,6 +217,13 @@ struct UpdateRecord {
     status: UpdateStatus,
     started_at_ms: u64,
     ops: Vec<UpdateOp>,
+}
+
+impl UpdateRecord {
+    /// In order, as `ops` are since before the record was first stored.
+    fn keys(&self) -> Arc<[String]> {
+        self.ops.iter().map(|op| op.key.clone()).collect()
+    }
 }
 
 /// One held key, at `.conf/txn-update/.locks/<base64 key>.json`.
@@ -345,7 +359,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     }
 
     // Phase 3: the etags the caller expected must still hold.
-    let keys: Arc<[String]> = record.ops.iter().map(|op| op.key.clone()).collect();
+    let keys = record.keys();
     for op in &record.ops {
         let read = read_target(backend, op);
         let read = match op.expected_etag {
@@ -411,12 +425,13 @@ async fn read_target(backend: &dyn Backend, op: &UpdateOp) -> Result<(Vec<u8>, O
 /// Writes every op of a record this call has just committed, returning the
 /// keys whose expected etag had moved and were overwritten anyway.
 async fn apply(backend: &dyn Backend, cipher: &Cipher, record: &UpdateRecord) -> Result<Vec<String>> {
+    let keys = record.keys();
     let mut overwrote = Vec::new();
     for op in &record.ops {
         let sealed = seal_op(cipher, op)?;
         // Phase 3 verified this etag under the lock, so it normally matches.
         if backend.put_cas(&op.key, sealed, op.expected_etag.as_deref()).await? == Cas::Conflict
-            && apply_if_locked(backend, cipher, &record.txn_id, op).await?
+            && apply_if_locked(backend, cipher, &record.txn_id, op, &keys).await?
         {
             overwrote.push(op.key.clone());
         }
@@ -425,11 +440,17 @@ async fn apply(backend: &dyn Backend, cipher: &Cipher, record: &UpdateRecord) ->
 }
 
 /// Writes one op of a committed record that may already be applied, only
-/// while the op's lock still names `txn_id`. Returns whether it replaced a
-/// value other than the one phase 3 verified.
+/// while the op's lock still names `txn_id`. `keys` are those of its batch, in
+/// order. Returns whether it replaced a value other than the one phase 3 verified.
 ///
 /// Idempotent, which is what lets recovery run it again.
-async fn apply_if_locked(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, op: &UpdateOp) -> Result<bool> {
+async fn apply_if_locked(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    txn_id: &str,
+    op: &UpdateOp,
+    keys: &Arc<[String]>,
+) -> Result<bool> {
     for _attempt in 0..2 {
         // Read before checking the lock, never after: another transaction can
         // only write this key once the lock is released, so if the lock is
@@ -460,7 +481,13 @@ async fn apply_if_locked(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, o
         // transaction is committed and a half-applied result is not an
         // option, so it wins -- and says so.
         let sealed = seal_op(cipher, op)?;
-        if backend.put_cas(&op.key, sealed, current_etag.as_deref()).await? == Cas::Ok {
+        let write = finishing(
+            Arc::clone(keys),
+            backend.put_cas(&op.key, sealed, current_etag.as_deref()),
+        );
+        // The record is what this is tried again from. Replayed on its own, it
+        // could land after a sweep has set the value aside.
+        if without_replay(write).await? == Cas::Ok {
             return Ok(current_etag != op.expected_etag);
         }
     }
@@ -719,12 +746,13 @@ async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_a
         UpdateStatus::Committed => {
             let mut settled = Vec::with_capacity(record.ops.len());
             let mut first_failure = None;
+            let keys = record.keys();
             for (index, op) in record.ops.iter().enumerate() {
-                let outcome = match apply_if_locked(backend, cipher, &record.txn_id, op).await {
+                let outcome = match apply_if_locked(backend, cipher, &record.txn_id, op, &keys).await {
                     // Committed by a version that didn't check, or a key that
                     // was deleted since. No sweep will ever get to write it,
                     // and stopping here would keep the rest from being written.
-                    Err(error) if is_refused(&error) => set_aside(backend, cipher, &record, index, &error).await,
+                    Err(error) if is_unwritable(&error) => set_aside(backend, cipher, &record, index, &error).await,
                     applied => applied.map(drop),
                 };
                 match outcome {

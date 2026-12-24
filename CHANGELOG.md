@@ -23,6 +23,9 @@
   afterwards: read it with `s3db-inspect get` (with `get_json` if the bucket uses a
   `KeyRing`) and delete it once resolved. The `txn_update` module doc says what it
   holds. `key_rotation::reencrypt` covers it.
+- `files` engine: a committed `run_update` of v0.7.1 or older no longer stays
+  unfinished for good when it creates `a` where `a/b` is or was stored, or both of
+  them. Its value is set aside as above and the transaction finished.
 
 ## v0.7.1 - 2026-12-24
 

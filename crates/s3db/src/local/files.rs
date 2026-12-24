@@ -46,7 +46,7 @@
 //! and [`refuse_alias`].
 
 use super::{DB_FILENAME, next_version, redb_backend};
-use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, permanent, refused};
+use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, displaced, permanent, refused};
 use crate::config::LocalParams;
 use anyhow::{Context, Result, bail};
 use redb::{DatabaseError, ReadOnlyDatabase};
@@ -228,15 +228,40 @@ impl FilesBackend {
                 )));
             }
         }
-        if metadata(&self.data_path(key))
-            .await?
-            .is_some_and(|found| found.is_dir())
-        {
-            return Err(permanent(anyhow::anyhow!(
-                "can't create {key:?}: the `files` engine has a directory of that name, for the keys under it"
-            )));
+        if self.is_directory(key).await? {
+            return Err(permanent(directory_in_the_way(key)));
         }
         Ok(())
+    }
+
+    /// Fails if `key`, of a committed `batch` (sorted), can't be created and
+    /// never will: nothing removes a directory, and a key of its own batch above
+    /// it is there to stay as much as this one would be. Below somebody else's
+    /// key it can still wait for a delete.
+    ///
+    /// Only goes by what is stored, unlike [`Self::refuse_clash`]: the other key
+    /// of the batch may be the one that is never written.
+    async fn refuse_displaced(&self, key: &str, batch: &[String]) -> Result<()> {
+        for (end, _) in key.match_indices('/') {
+            let parent = &key[..end];
+            if batch.binary_search_by(|other| other.as_str().cmp(parent)).is_ok()
+                && holds_object(&self.data_path(parent)).await?
+            {
+                return Err(displaced(anyhow::anyhow!(
+                    "can't create {key:?}: the `files` engine can't hold it together with {parent:?}, of the same batch"
+                )));
+            }
+        }
+        if self.is_directory(key).await? {
+            return Err(displaced(directory_in_the_way(key)));
+        }
+        Ok(())
+    }
+
+    async fn is_directory(&self, key: &str) -> Result<bool> {
+        Ok(metadata(&self.data_path(key))
+            .await?
+            .is_some_and(|found| found.is_dir()))
     }
 
     /// Whether `key` names one of this engine's own files instead of an
@@ -436,6 +461,10 @@ fn refuse_alias(key: &str) -> Result<()> {
 fn ensure_creatable(key: &str) -> Result<()> {
     refuse_alias(key)?;
     refuse_reserved(key)
+}
+
+fn directory_in_the_way(key: &str) -> anyhow::Error {
+    anyhow::anyhow!("can't create {key:?}: the `files` engine has a directory of that name, for the keys under it")
 }
 
 async fn exists(path: &Path) -> Result<bool> {
@@ -712,6 +741,9 @@ impl Backend for FilesBackend {
         self.check_directory().await?;
         if expected_etag.is_none() {
             ensure_creatable(key)?;
+            if let Some(batch) = crate::backend::finishing_batch() {
+                self.refuse_displaced(key, &batch).await?;
+            }
         } else if self.is_internal(key).await? {
             return Ok(Cas::Conflict);
         }

@@ -23,8 +23,17 @@ use tokio::io::AsyncWriteExt;
 #[derive(Debug)]
 struct Permanent {
     error: anyhow::Error,
+    why: Why,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// The request, or the state of something that can be put right.
+    Rejected,
     /// See [`refused`].
-    refused: bool,
+    Refused,
+    /// See [`displaced`].
+    Displaced,
 }
 
 impl std::fmt::Display for Permanent {
@@ -46,7 +55,7 @@ impl std::error::Error for Permanent {
 pub(crate) fn permanent(err: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(Permanent {
         error: err,
-        refused: false,
+        why: Why::Rejected,
     })
 }
 
@@ -56,13 +65,29 @@ pub(crate) fn permanent(err: anyhow::Error) -> anyhow::Error {
 pub(crate) fn refused(err: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(Permanent {
         error: err,
-        refused: true,
+        why: Why::Refused,
+    })
+}
+
+/// [`permanent`], for a write inside [`finishing`] to a key that others have
+/// taken the place of, in a way that no later attempt will find mended.
+pub(crate) fn displaced(err: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(Permanent {
+        error: err,
+        why: Why::Displaced,
     })
 }
 
 /// `true` if `err` was tagged via [`refused`].
 pub(crate) fn is_refused(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<Permanent>().is_some_and(|p| p.refused)
+    err.downcast_ref::<Permanent>().is_some_and(|p| p.why == Why::Refused)
+}
+
+/// `true` if `err` was tagged via [`refused`] or [`displaced`]: the value will
+/// never be at that key.
+pub(crate) fn is_unwritable(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Permanent>()
+        .is_some_and(|p| matches!(p.why, Why::Refused | Why::Displaced))
 }
 
 /// `true` if `err` was tagged via [`permanent`].
@@ -111,6 +136,8 @@ tokio::task_local! {
     static BEFORE_CREATING: ();
     /// The keys given to [`before_committing`] while it reads one of them.
     static COMMITTING: Arc<[String]>;
+    /// The keys given to [`finishing`] while it writes one of them.
+    static FINISHING: Arc<[String]>;
 }
 
 /// Tells the decorators above a driver that a delete it is reporting as
@@ -161,6 +188,18 @@ pub(crate) async fn before_committing<F: Future>(keys: Arc<[String]>, read: F) -
 /// The batch of the [`before_committing`] the read being run comes from.
 pub(crate) fn committing() -> Option<Arc<[String]>> {
     COMMITTING.try_with(Arc::clone).ok()
+}
+
+/// Runs `write`, which writes a key of a batch that is already committed:
+/// `keys`, all of its keys in order. The driver fails with a [`displaced`] error
+/// if the key can't be created and waiting won't change it.
+pub(crate) async fn finishing<F: Future>(keys: Arc<[String]>, write: F) -> F::Output {
+    FINISHING.scope(keys, write).await
+}
+
+/// The batch of the [`finishing`] the write being run comes from.
+pub(crate) fn finishing_batch() -> Option<Arc<[String]>> {
+    FINISHING.try_with(Arc::clone).ok()
 }
 
 /// Runs `delete` and returns the keys it gave [`report_transient_delete`],

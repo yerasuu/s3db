@@ -66,8 +66,9 @@
 //! [`crate::txn_update`]) keeps its own record of what to finish or undo, and
 //! its recovery may roll back a write that reported an error: replaying that
 //! write afterwards would bring back half a transaction, or a lock nobody
-//! holds. So its records, its locks and the keys [`crate::txn::run`] creates
-//! leave no intent here; they still get the read-back above.
+//! holds. So its records, its locks, the keys [`crate::txn::run`] creates and
+//! those [`crate::recover_stale_updates`] finishes leave no intent here; they
+//! still get the read-back above.
 //!
 //! What it can't rule out: a write whose outcome stayed unknown (every attempt
 //! at the remote call failed without an answer and so did the read-back, or the
