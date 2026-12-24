@@ -248,6 +248,16 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   may still be queued. The spool files it doesn't look into, those modified less
   than a minute ago or held open by another backend or sweep, are counted in
   `RecoveryReport::skipped_files`; run another sweep later for them.
+- `SpooledBackend`: a write to a key that the server rejects, such as one with
+  more than 255 bytes between slashes on RustFS or MinIO, is no longer queued. The
+  caller got the error, but the write stayed in the spool for good, retried by
+  every `recover_pending`. Any other failed write is still queued.
+- `SpooledBackend::recover_pending` sets aside a queued write that the store can
+  never hold, instead of retrying it for ever or, if the key was over 1024 bytes,
+  dropping it. It is moved to a JSON file in the `rejected` directory of the spool,
+  with its key, expected etag and body (in base64, sealed if it was); a warning
+  names the file and the new `RecoveryReport::set_aside` counts it. Nothing deletes
+  it afterwards: store the value under another key and delete the file.
 - A sweep that adopted a spool file and couldn't deliver all of it made the file
   look new, so sweeps in the following minute left it out. They now count and
   retry it.

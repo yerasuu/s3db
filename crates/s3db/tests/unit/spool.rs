@@ -48,7 +48,7 @@ async fn a_pending_entry_with_no_matching_write_is_completed_by_recovery() {
         RecoveryReport {
             resolved: 1,
             still_pending: 0,
-            skipped_files: 0
+            ..RecoveryReport::default()
         }
     );
     assert_eq!(own_pending(&spooled).await, 0);
@@ -88,7 +88,7 @@ async fn a_write_that_already_landed_resolves_via_conflict_without_touching_data
         RecoveryReport {
             resolved: 1,
             still_pending: 0,
-            skipped_files: 0
+            ..RecoveryReport::default()
         },
         "a Conflict on replay means this write is already resolved, not a failure"
     );
@@ -134,7 +134,7 @@ async fn an_orphaned_spool_file_is_replayed_and_removed() {
         RecoveryReport {
             resolved: 1,
             still_pending: 0,
-            skipped_files: 0
+            ..RecoveryReport::default()
         }
     );
     assert_eq!(survivor.inner.get("k").await.unwrap().0, b"value");

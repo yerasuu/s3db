@@ -49,6 +49,12 @@
 //! (`U+FFFE`, `U+FFFF`, most control characters): an endpoint that ignores
 //! `encoding-type=url` couldn't list its prefix, and no batch delete can name
 //! it.
+//!
+//! RustFS and MinIO take fewer keys than S3: at most 255 bytes between slashes
+//! and, on RustFS, no empty, `.` or `..` part and not every control character.
+//! That is left for the server to say. When its answer to a
+//! [`Backend::put_cas`] is about the key, the write counts as refused as well,
+//! so [`crate::SpooledBackend`] doesn't keep it.
 
 #[cfg(feature = "streaming")]
 mod upload;
@@ -526,10 +532,12 @@ impl Backend for S3Backend {
             Err(err) if expected_etag.is_some() && is_not_found(&err) => Ok(Cas::Conflict),
             Err(err) => {
                 let permanent = status_is_permanent(&err);
-                tag_if(
-                    permanent,
-                    Err(err).with_context(|| format!("couldn't write {key} to S3")),
-                )
+                let rejected = permanent && rejects_key(key, &err);
+                let err = anyhow::Error::new(err).context(format!("couldn't write {key} to S3"));
+                if rejected {
+                    return Err(crate::backend::refused(err));
+                }
+                tag_if(permanent, Err(err))
             }
         }
     }
@@ -912,9 +920,9 @@ fn is_risky_as_path(key: &str) -> bool {
             .any(|segment| matches!(segment, "" | "." | "..") || segment.len() > MAX_SEGMENT_BYTES)
 }
 
-/// Whether the failed read of `key` says that the store can't hold such a key,
-/// so that nothing was ever written there. Its caller forgets the key, so
-/// anything less clear has to be a no.
+/// Whether the failed read or write of `key` says that the store can't hold such
+/// a key, so that nothing was ever written there, nor will be. The callers forget
+/// the key, or stop retrying the write, so anything less clear has to be a no.
 ///
 /// RustFS calls this `InvalidArgument`, a code others also use for credentials
 /// or headers they don't like, so there the key has to look the part as well.
@@ -927,9 +935,8 @@ fn rejects_key<E: ProvideErrorMetadata>(key: &str, err: &SdkError<E, HttpRespons
     }
 }
 
-/// Checked here because S3's own answer is a 400, which doesn't tell the spool
-/// that the write is not worth keeping: other 400s, a wrong clock's or a wrong
-/// region's, can be put right.
+/// Checked here so that the answer doesn't depend on reaching the endpoint: a
+/// write queued during an outage would only be found impossible after it.
 fn ensure_fits(key: &str) -> Result<()> {
     if fits(key) {
         return Ok(());

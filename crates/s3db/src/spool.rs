@@ -14,10 +14,20 @@
 //! Either way there's nothing left to redo, so both `Ok` and `Conflict` clear
 //! the intent. An `Err` leaves it for the next sweep, also one that retrying
 //! alone won't fix (a `403`, say), which is logged as a warning: credentials or a
-//! clock can be put right, and the write is still owed then. The exception is a
-//! write the driver refuses to send because the store can never hold it, such as
-//! one to a key too long for S3: it doesn't stay queued, and one that an earlier
-//! version queued is dropped with a warning.
+//! clock can be put right, and the write is still owed then.
+//!
+//! The exception is a write that the store can never hold, such as one to a key
+//! too long for S3, or one that the server rejects for its shape (RustFS and MinIO
+//! take at most 255 bytes between slashes). `put_cas` returns the error and
+//! doesn't queue it. One found in the queue, left there by an earlier version or
+//! by a process that died before it had the answer, is set aside: a sweep moves it
+//! to a file of its own in the `rejected` directory of the spool, logs that file as
+//! a warning and counts it in [`RecoveryReport::set_aside`]. Nothing reads or
+//! deletes that file afterwards. It is JSON, with the `key`, the `expected_etag`
+//! (`null` for a creation) and the `body` in base64, exactly as `put_cas` was given
+//! them; a sealed body only opens under that same key ([`crate::Cipher::open`]).
+//! Store its value under another key, or call `put_cas` with it again if the server
+//! takes the key by now, and then delete the file.
 //!
 //! A creation (`expected_etag = None`) isn't kept either once the store has
 //! answered it with a conflict, even if [`crate::resilience::RetryBackend`]
@@ -111,9 +121,12 @@
 
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage};
 use anyhow::{Context, Result};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -121,6 +134,8 @@ use tokio::sync::{Notify, OnceCell};
 
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_writes");
 const DB_EXTENSION: &str = "redb";
+/// Directory under the spool's root for the writes the store can never hold.
+const REJECTED_DIR: &str = "rejected";
 
 /// A sibling file younger than this is left alone by recovery even when it
 /// opens: `redb` creates the file before it takes the lock, so a brand-new
@@ -132,6 +147,14 @@ struct PendingWrite {
     key: String,
     expected_etag: Option<String>,
     body: Vec<u8>,
+}
+
+/// A [`PendingWrite`] as [`WriteSpool::set_aside`] stores it, for a person to read.
+#[derive(Serialize)]
+struct RejectedWrite<'a> {
+    key: &'a str,
+    expected_etag: Option<&'a str>,
+    body: String,
 }
 
 fn random_op_id() -> Result<String> {
@@ -215,15 +238,54 @@ impl WriteSpool {
         }
     }
 
+    fn owned_name(&self, id: &str) -> String {
+        match &self.owner {
+            Some(owner) => format!("{owner}-{id}"),
+            None => id.to_string(),
+        }
+    }
+
+    /// Stores `pending` in a file of its own, and returns its path. It is on
+    /// disk for good by then, so the intent, maybe the only copy left, can be
+    /// cleared. Doing it again after a crash in between replaces the file.
+    async fn set_aside(&self, op_id: &str, pending: PendingWrite) -> Result<PathBuf> {
+        let root = self.root.clone();
+        let dir = root.join(REJECTED_DIR);
+        let path = dir.join(format!("{}.json", self.owned_name(op_id)));
+        tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+            let rejected = RejectedWrite {
+                key: &pending.key,
+                expected_etag: pending.expected_etag.as_deref(),
+                body: BASE64.encode(&pending.body),
+            };
+            let json = serde_json::to_vec(&rejected).context("serializing a rejected write")?;
+            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+            // Created readable by its owner only, like the spool files.
+            let mut file = tempfile::NamedTempFile::new_in(&dir)
+                .with_context(|| format!("creating a file in {}", dir.display()))?;
+            file.write_all(&json)
+                .and_then(|()| file.as_file().sync_all())
+                .with_context(|| format!("writing {}", file.path().display()))?;
+            file.persist(&path)
+                .with_context(|| format!("moving a file to {}", path.display()))?;
+            // The names have to survive a power cut too, the directory's own included.
+            #[cfg(unix)]
+            for named_in in [&dir, &root] {
+                std::fs::File::open(named_in)
+                    .and_then(|handle| handle.sync_all())
+                    .with_context(|| format!("syncing {}", named_in.display()))?;
+            }
+            Ok(path)
+        })
+        .await
+        .context("setting a rejected write aside panicked")?
+    }
+
     async fn database(&self) -> Result<&Arc<Database>> {
         let (_, db) = self
             .own
             .get_or_try_init(|| async {
-                let id = random_op_id()?;
-                let stem = match &self.owner {
-                    Some(owner) => format!("{owner}-{id}"),
-                    None => id,
-                };
+                let stem = self.owned_name(&random_op_id()?);
                 let path = self.root.join(format!("{stem}.{DB_EXTENSION}"));
                 let root = self.root.clone();
                 tokio::task::spawn_blocking(move || -> Result<(PathBuf, Arc<Database>)> {
@@ -481,10 +543,12 @@ pub struct RecoveryReport {
     /// entries that can't be decoded, and a spool file that can't be read
     /// counts as one: it may hold more, or none. Those don't resolve by
     /// themselves, the log names them.
-    ///
-    /// A write dropped because the store can never hold it is in neither count,
-    /// only in the log.
     pub still_pending: usize,
+    /// Pending writes that the store can never hold, moved out of the queue this
+    /// sweep. Each is now a file in the `rejected` directory of the spool, which
+    /// the log names, and waits there for a person: later sweeps neither retry
+    /// nor count it. See the [module documentation](self).
+    pub set_aside: usize,
     /// Sibling spool files this sweep did not look into: modified less than a
     /// minute ago, so possibly still being set up by their creator, or held open
     /// by a running backend or another sweep. Files, not writes: each may hold
@@ -602,16 +666,22 @@ impl SpooledBackend {
                 continue;
             };
             let key = crate::redact::key(&pending.key);
-            match self.redo(pending).await {
+            match self.redo(&pending).await {
                 Ok(()) => {
                     clear_intent_in(Arc::clone(&db), op_id).await?;
                     report.resolved += 1;
                 }
-                // Queued by a version that sent it all the same.
-                Err(e) if crate::backend::is_refused(&e) => {
-                    tracing::warn!(target: "s3db::spool", op_id, key, cause = %crate::redact::cause(e.as_ref()), "dropping a pending write that the store can never hold");
-                    clear_intent_in(Arc::clone(&db), op_id).await?;
-                }
+                Err(e) if crate::backend::is_refused(&e) => match self.spool.set_aside(&op_id, pending).await {
+                    Ok(path) => {
+                        tracing::warn!(target: "s3db::spool", op_id, key, set_aside = %path.display(), cause = %crate::redact::cause(e.as_ref()), "set aside a pending write that the store can never hold, to be resolved by hand");
+                        clear_intent_in(Arc::clone(&db), op_id).await?;
+                        report.set_aside += 1;
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "s3db::spool", op_id, key, cause = %crate::redact::cause(e.as_ref()), "couldn't set aside a pending write that the store can never hold: it stays queued");
+                        still_pending += 1;
+                    }
+                },
                 Err(e) if crate::backend::is_permanent(&e) => {
                     tracing::warn!(target: "s3db::spool", op_id, key, cause = %crate::redact::cause(e.as_ref()), "pending write rejected: it stays queued, but retrying alone won't fix it");
                     still_pending += 1;
@@ -626,7 +696,7 @@ impl SpooledBackend {
         Ok(still_pending)
     }
 
-    async fn redo(&self, pending: PendingWrite) -> Result<()> {
+    async fn redo(&self, pending: &PendingWrite) -> Result<()> {
         let creates = pending.expected_etag.is_none();
         match self.holds(&pending.key, &pending.body).await {
             Ok(true) => return Ok(()),
@@ -638,7 +708,7 @@ impl SpooledBackend {
         }
         let replayed = self
             .inner
-            .put_cas(&pending.key, pending.body, pending.expected_etag.as_deref())
+            .put_cas(&pending.key, pending.body.clone(), pending.expected_etag.as_deref())
             .await;
         match replayed {
             Err(e) if !(creates && crate::backend::is_unexplained_conflict(&e)) => Err(e),
@@ -730,8 +800,9 @@ impl Backend for SpooledBackend {
     /// Records the intent, then forwards to `inner`. On `Err`, reads the key
     /// back first: a write that landed with its reply lost returns
     /// `Ok(Cas::Ok)`, and only one whose outcome is still unknown, or that
-    /// didn't land, stays queued for [`SpooledBackend::recover_pending`], except
-    /// a creation the store answered with a conflict: the key already existed.
+    /// didn't land, stays queued for [`SpooledBackend::recover_pending`]. Two are
+    /// not: a creation the store answered with a conflict, as the key already
+    /// existed, and a write that the store can never hold.
     /// Transaction state is never queued, see this module's doc comment.
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         if NO_REPLAY.try_with(|()| ()).is_ok() {
@@ -750,7 +821,7 @@ impl Backend for SpooledBackend {
                 self.spool.clear_intent(&op_id).await?;
                 Ok(cas)
             }
-            // Never sent, so a replay could only be turned down again.
+            // A replay could only be turned down again.
             Err(e) if crate::backend::is_refused(&e) => {
                 self.spool.clear_intent(&op_id).await?;
                 Err(e)

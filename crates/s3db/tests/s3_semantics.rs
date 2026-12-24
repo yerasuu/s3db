@@ -6,8 +6,8 @@ use base64::Engine;
 use s3db::txn::{self, TxnOp};
 use s3db::{
     Backend, BackendConfig, Cas, Cipher, CipherAlgorithm, CircuitBreakerConfig, InMemoryMetrics, NoopMetrics,
-    ResilienceConfig, ResilientBackend, RetryBackend, S3Params, UpdateOp, build_backend, build_resilient_backend,
-    get_json, put_json, recover_stale_updates, run_update,
+    RecoveryReport, ResilienceConfig, ResilientBackend, RetryBackend, S3Params, UpdateOp, build_backend,
+    build_resilient_backend, get_json, put_json, recover_stale_updates, run_update,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -997,9 +997,9 @@ fn spooling(s3: Arc<dyn Backend>, dir: &Path) -> ResilientBackend {
 
 /// Leaves a write that failed in the spool under `dir`, as a process that died
 /// a while ago would have, and returns its file.
-async fn leave_a_pending_write(s3: Arc<dyn Backend>, dir: &Path) -> PathBuf {
+async fn leave_a_pending_write(s3: Arc<dyn Backend>, dir: &Path, key: &str) -> PathBuf {
     let stack = spooling(s3, dir);
-    assert!(stack.backend.put_cas("k", b"v".to_vec(), None).await.is_err());
+    assert!(stack.backend.put_cas(key, b"v".to_vec(), None).await.is_err());
     drop(stack);
     let mut files = std::fs::read_dir(dir.join("spool")).unwrap();
     let file = files.next().unwrap().unwrap().path();
@@ -1007,6 +1007,15 @@ async fn leave_a_pending_write(s3: Arc<dyn Backend>, dir: &Path) -> PathBuf {
     let handle = std::fs::File::options().write(true).open(&file).unwrap();
     handle.set_modified(old).unwrap();
     file
+}
+
+/// Renames a spool file as earlier versions would have named it, for any store
+/// to adopt.
+fn disown(file: &Path) -> PathBuf {
+    let name = file.file_name().unwrap().to_str().unwrap();
+    let unnamed = file.with_file_name(name.rsplit('-').next().unwrap());
+    std::fs::rename(file, &unnamed).unwrap();
+    unnamed
 }
 
 async fn recover(s3: Arc<dyn Backend>, dir: &Path) -> (usize, usize) {
@@ -1021,7 +1030,7 @@ async fn a_backend_replays_only_the_spooled_writes_meant_for_its_store() {
     let (first, first_s3) = Fake::start(Endpoint::FailsOnce(500, "InternalError")).await;
     let (second, second_s3) = Fake::start(Endpoint::Aws).await;
     let dir = tempfile::tempdir().unwrap();
-    leave_a_pending_write(first_s3.clone(), dir.path()).await;
+    leave_a_pending_write(first_s3.clone(), dir.path(), "k").await;
 
     assert_eq!(recover(second_s3, dir.path()).await, (0, 0));
     assert!(second.keys().is_empty());
@@ -1036,11 +1045,104 @@ async fn a_spool_file_that_names_no_store_is_still_replayed() {
     let (_first, first_s3) = Fake::start(Endpoint::FailsOnce(500, "InternalError")).await;
     let (second, second_s3) = Fake::start(Endpoint::Aws).await;
     let dir = tempfile::tempdir().unwrap();
-    let file = leave_a_pending_write(first_s3, dir.path()).await;
-    let name = file.file_name().unwrap().to_str().unwrap();
-    let unnamed = name.rsplit('-').next().unwrap();
-    std::fs::rename(&file, file.with_file_name(unnamed)).unwrap();
+    let file = leave_a_pending_write(first_s3, dir.path(), "k").await;
+    disown(&file);
 
     assert_eq!(recover(second_s3, dir.path()).await, (1, 0));
     assert_eq!(second.keys(), ["k"]);
+}
+
+/// The caller has the error, and no replay could ever end otherwise.
+#[tokio::test]
+async fn a_write_to_a_key_the_server_rejects_is_not_queued() {
+    let [long, _] = long_segments();
+    let shapes = [&long, "data//rejected", "data/../rejected", "data/a\nrejected"].map(|key| ("InvalidArgument", key));
+    let codes = [("XMinioInvalidObjectName", "data/rejected"), ("KeyTooLongError", &long)];
+    for (code, key) in shapes.into_iter().chain(codes) {
+        for expected_etag in [None, Some("\"v1\"")] {
+            let (fake, s3) = Fake::start(Endpoint::RejectsKeys(400, code)).await;
+            let dir = tempfile::tempdir().unwrap();
+            let stack = spooling(s3, dir.path());
+            let put = stack.backend.put_cas(key, b"v".to_vec(), expected_etag).await;
+            assert!(
+                format!("{:#}", put.unwrap_err()).contains("couldn't write"),
+                "{code} {key:?}"
+            );
+
+            let sent = fake.count("");
+            let report = stack.spool.unwrap().recover_pending().await.unwrap();
+            assert_eq!(report, RecoveryReport::default(), "{code} {key:?}");
+            assert_eq!(fake.count(""), sent, "{code} {key:?}");
+        }
+    }
+}
+
+/// None of these says that the key can't be there: the write is still owed.
+#[tokio::test]
+async fn a_write_that_fails_for_another_reason_stays_queued() {
+    let [long, _] = long_segments();
+    for (status, code, key) in [
+        (403, "AccessDenied", long.as_str()),
+        (400, "AuthorizationHeaderMalformed", &long),
+        (400, "RequestTimeout", &long),
+        (503, "SlowDown", &long),
+        (400, "InvalidArgument", "data/rejected"),
+    ] {
+        let (_fake, s3) = Fake::start(Endpoint::RejectsKeys(status, code)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let stack = spooling(s3, dir.path());
+        assert!(stack.backend.put_cas(key, b"v".to_vec(), None).await.is_err());
+        let spool = stack.spool.unwrap();
+        for _ in 0..2 {
+            let report = spool.recover_pending().await.unwrap();
+            assert_eq!((report.still_pending, report.set_aside), (1, 0), "{status} {code}");
+        }
+    }
+}
+
+/// Queued by an earlier version, or by a process that died before the answer.
+/// Nobody else may have the value, so it is kept, but not tried again.
+#[tokio::test]
+async fn a_queued_write_to_a_key_the_server_rejects_is_set_aside() {
+    let [long, _] = long_segments();
+    let (_down, down) = Fake::start(Endpoint::Fails(500, "InternalError")).await;
+    let (fake, s3) = Fake::start(Endpoint::RejectsKeys(400, "InvalidArgument")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let queued = disown(&leave_a_pending_write(down, dir.path(), &long).await);
+
+    let spool = spooling(s3, dir.path()).spool.unwrap();
+    let report = spool.recover_pending().await.unwrap();
+    assert_eq!((report.resolved, report.still_pending, report.set_aside), (0, 0, 1));
+    assert!(!queued.exists());
+
+    let mut kept = std::fs::read_dir(dir.path().join("spool/rejected")).unwrap();
+    let kept = std::fs::read(kept.next().unwrap().unwrap().path()).unwrap();
+    let kept: serde_json::Value = serde_json::from_slice(&kept).unwrap();
+    let body = base64::engine::general_purpose::STANDARD.encode(b"v");
+    assert_eq!(
+        kept,
+        serde_json::json!({ "key": long, "expected_etag": null, "body": body })
+    );
+
+    let sent = fake.count("");
+    assert_eq!(spool.recover_pending().await.unwrap(), RecoveryReport::default());
+    assert_eq!(fake.count(""), sent);
+}
+
+/// The spool then has the only copy.
+#[tokio::test]
+async fn a_rejected_write_that_can_not_be_set_aside_stays_queued() {
+    let [long, _] = long_segments();
+    let (_down, down) = Fake::start(Endpoint::Fails(500, "InternalError")).await;
+    let (_fake, s3) = Fake::start(Endpoint::RejectsKeys(400, "InvalidArgument")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let queued = disown(&leave_a_pending_write(down, dir.path(), &long).await);
+    std::fs::write(dir.path().join("spool/rejected"), b"in the way").unwrap();
+
+    let spool = spooling(s3, dir.path()).spool.unwrap();
+    for _ in 0..2 {
+        let report = spool.recover_pending().await.unwrap();
+        assert_eq!((report.still_pending, report.set_aside), (1, 0));
+    }
+    assert!(queued.exists());
 }

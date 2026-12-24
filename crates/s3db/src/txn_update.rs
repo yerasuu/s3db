@@ -427,20 +427,21 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
                 abandon(backend, cipher, &record, held).await;
                 return Ok(UpdateReport::default());
             }
-            // Never sent, so unlike after any other failure there is no lock
-            // that could still land and need the record to be found.
+            // The store can't hold the lock's key, so unlike after any other
+            // failure there is no lock that could still land and need the record
+            // to be found.
             Err(error) if is_refused(&error) => {
                 abandon(backend, cipher, &record, held).await;
                 return Err(error).with_context(|| {
                     format!(
-                        "run_update: {:?} can't be locked, its lock's key is a third longer than its own",
+                        "run_update: {:?} can't be locked, the store rejects its lock's key",
                         op.key
                     )
                 });
             }
-            // Turned down, for one by a server that can't hold the lock's key.
-            // This lock is looked for too, in case an attempt before the
-            // rejected one did land; if that can't be told, the record stays.
+            // Turned down for another reason, credentials for one. This lock is
+            // looked for too, in case an attempt before the rejected one did land;
+            // if that can't be told, the record stays.
             Err(error) if is_permanent(&error) => {
                 abandon(backend, cipher, &record, held + 1).await;
                 return Err(error);

@@ -139,7 +139,8 @@ async fn a_queued_write_that_retrying_will_not_fix_is_a_warning() {
         engine,
     };
     // Data of the other engine makes this one refuse until the configuration
-    // changes, which keeps the write queued: a key it could never hold is dropped.
+    // changes, which keeps the write queued: one to a key it could
+    // never hold is set aside.
     let redb = LocalBackend::new(&params(LocalEngine::Redb));
     redb.put_cas("seed", b"v".to_vec(), None).await.unwrap();
     drop(redb);

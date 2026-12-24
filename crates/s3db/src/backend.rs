@@ -62,7 +62,7 @@ pub(crate) fn permanent(err: anyhow::Error) -> anyhow::Error {
 }
 
 /// [`permanent`], for a key or a value the store can never hold: a write the
-/// driver didn't send, or a read the store turned down for that. Nothing is
+/// driver didn't send, or a request the store turned down for that. Nothing is
 /// left to find out about it, or to replay.
 pub(crate) fn refused(err: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(Permanent {

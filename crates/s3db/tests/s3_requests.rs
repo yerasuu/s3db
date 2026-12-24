@@ -265,7 +265,7 @@ async fn a_write_to_a_key_too_long_for_s3_does_not_stay_queued() {
 /// backend, which can't store the key either but doesn't know it never will.
 #[tokio::test]
 #[allow(deprecated)]
-async fn a_queued_write_to_a_key_too_long_for_s3_is_dropped() {
+async fn a_queued_write_to_a_key_too_long_for_s3_is_set_aside() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("spool");
     let params = |engine| LocalParams {
@@ -289,10 +289,13 @@ async fn a_queued_write_to_a_key_too_long_for_s3_is_dropped() {
         .unwrap();
 
     let (backend, _) = server(key_too_long).await;
-    let report = SpooledBackend::new(Arc::new(backend), &root).recover_pending().await;
+    let spooled = SpooledBackend::new(Arc::new(backend), &root);
+    let report = spooled.recover_pending().await.unwrap();
 
-    assert_eq!(report.unwrap(), RecoveryReport::default());
-    assert_eq!(files().count(), 0);
+    assert_eq!((report.resolved, report.still_pending, report.set_aside), (0, 0, 1));
+    assert!(!left[0].exists());
+    assert_eq!(std::fs::read_dir(root.join("rejected")).unwrap().count(), 1);
+    assert_eq!(spooled.recover_pending().await.unwrap(), RecoveryReport::default());
 }
 
 #[tokio::test]
