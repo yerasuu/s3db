@@ -48,7 +48,7 @@ use crate::clock;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, SoftPurge, UPDATE_BASE_BACKOFF};
 use crate::naming::validate_path;
 use crate::ordinal;
-use crate::payload::{delete_unchanged, get_json, get_json_uncached, put_json};
+use crate::payload::{delete_best_effort, delete_unchanged, get_json, get_json_uncached, put_json};
 use crate::record_format::{RecordFormat, decode_readable};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -207,10 +207,11 @@ pub(crate) fn expiry_at_key(collection: &Collection, name: &str) -> Result<Strin
 
 /// Schedules `name` for removal at or after `expires_at`.
 ///
-/// Re-scheduling is supported: the deadline this replaces is dropped, so an
-/// entry never has two live due markers. Nothing here changes the entry
-/// itself, so scheduling an expiry for a name that doesn't exist yet is
-/// allowed — [`expire_due`] will simply find nothing to remove.
+/// Re-scheduling is supported: the deadline this replaces no longer counts. Its
+/// due marker is dropped too, except on a backend without [`Backend::delete_cas`]
+/// (R2, MinIO), where it stays until [`expire_due`] comes to it. Nothing here
+/// changes the entry itself, so scheduling an expiry for a name that doesn't
+/// exist yet is allowed — [`expire_due`] will simply find nothing to remove.
 ///
 /// # Errors
 ///
@@ -363,12 +364,62 @@ impl DueMarkerSeen {
         Ok(DueMarkerSeen { key, etag })
     }
 
-    /// Best-effort: a stale marker left behind is dropped by the next sweep.
+    /// Best-effort: a stale marker left behind is dropped by the first sweep after
+    /// its deadline. On a backend without [`Backend::delete_cas`] that is always
+    /// so. A plain delete here could hit the marker of the same deadline set again,
+    /// and a process dying right then would leave an entry that never expires.
     async fn drop(&self, backend: &dyn Backend) {
         if let Some(etag) = &self.etag {
             let _ = backend.delete_cas(&self.key, etag).await;
         }
     }
+
+    /// [`Self::drop`] for a sweep that found the marker, filed under `deadline`,
+    /// stale. Without conditional deletes it goes with a plain one, or every later
+    /// sweep would find it again.
+    ///
+    /// What makes that safe is the look at the deadline afterwards. Whoever sets
+    /// this one again stores it before renewing the marker, so either the renewal
+    /// comes after the delete, or the deadline is seen here and the marker put back.
+    async fn drop_stale(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        reverse_key: &str,
+        deadline: u64,
+    ) -> Result<DueMarker> {
+        let Some(etag) = &self.etag else {
+            return Ok(DueMarker::Stale);
+        };
+        match backend.delete_cas(&self.key, etag).await {
+            Err(e) if is_permanent(&e) => {}
+            _ => return Ok(DueMarker::Stale),
+        }
+        match backend.get_uncached(&self.key).await {
+            Ok((_, current)) if current.as_ref() == Some(etag) => {}
+            _ => return Ok(DueMarker::Stale),
+        }
+        delete_best_effort(backend, &self.key).await;
+        let in_force = match get_json_uncached::<ReverseMarker>(backend, reverse_key, cipher).await {
+            Ok((current, etag)) => etag.is_some() && needs_due_marker(&current, deadline),
+            // A marker too many is only stale; one too few is an entry that never expires.
+            Err(_) => true,
+        };
+        if !in_force {
+            return Ok(DueMarker::Stale);
+        }
+        renew_due(backend, cipher, &self.key)
+            .await
+            .context("its deadline was set again and couldn't be scheduled, set it once more")?;
+        Ok(DueMarker::Kept)
+    }
+}
+
+/// Whether the due marker filed under `deadline` is what brings a sweep to the
+/// entry `current` belongs to: its deadline is that one, or a sweep has claimed it
+/// and may never finish.
+fn needs_due_marker(current: &ReverseMarker, deadline: u64) -> bool {
+    [CLAIMED_FOR_PURGE_MS, deadline].contains(&current.expires_at_ms)
 }
 
 /// Whether a sweep has claimed the entry `marker` belongs to.
@@ -627,6 +678,12 @@ async fn drop_cleared(backend: &dyn Backend, reverse_key: &str, etag: &str) {
 /// re-scheduling safe: the reverse marker, not the due marker, is the
 /// authority on when an entry expires.
 ///
+/// On a backend without [`Backend::delete_cas`] such a marker goes with a plain
+/// delete, and is put back if its deadline turns out to have been set again
+/// meanwhile. Only a sweep cut off between those requests, just as somebody sets
+/// that same deadline, already past, can leave an entry that has a deadline and
+/// doesn't expire; setting it again schedules it.
+///
 /// An entry that couldn't be expired doesn't stop the ones after it, and is **not
 /// an error of this call**: it is in [`ExpiryReport::failures`]. Its markers stay
 /// in place, so the next sweep picks it up where this one left it. An entry that
@@ -707,15 +764,13 @@ async fn expire_one(
     let (current, etag) = get_json_uncached::<ReverseMarker>(backend, &reverse_key, cipher).await?;
     let Some(etag) = etag else {
         // Cleared, or never existed.
-        due_marker.drop(backend).await;
-        return Ok(DueMarker::Stale);
+        return due_marker.drop_stale(backend, cipher, &reverse_key, deadline).await;
     };
     let claimed = is_claimed(backend, collection, name, &current).await?;
     if !claimed && current.expires_at_ms != deadline {
         // Re-scheduled: this due marker is stale, and nothing else here has
         // been touched, so there's nothing to race.
-        due_marker.drop(backend).await;
-        return Ok(DueMarker::Stale);
+        return due_marker.drop_stale(backend, cipher, &reverse_key, deadline).await;
     }
 
     let (_, entry_etag) = backend.get_uncached(&entry_key).await?;
@@ -754,11 +809,13 @@ async fn expire_one(
     // This due marker is what brings a later sweep back to the entry, so it only
     // goes once the deadline really moved: another sweep's claim may never be
     // finished by the sweep that wrote it.
-    if etag.is_some() && [CLAIMED_FOR_PURGE_MS, deadline].contains(&current.expires_at_ms) {
+    if etag.is_some() && needs_due_marker(&current, deadline) {
         return Ok(DueMarker::Kept);
     }
-    purge.due_marker.drop(backend).await;
-    Ok(DueMarker::Stale)
+    purge
+        .due_marker
+        .drop_stale(backend, cipher, &reverse_key, deadline)
+        .await
 }
 
 /// The deletion of one entry whose reverse marker holds this sweep's claim.

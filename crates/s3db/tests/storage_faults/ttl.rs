@@ -742,6 +742,77 @@ async fn an_entry_whose_expiry_was_cancelled_outlives_a_sweep_in_between() {
     }
 }
 
+/// They used to stay for good, counted again by every sweep.
+#[tokio::test]
+async fn markers_of_old_deadlines_go_without_conditional_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = due_entry(dir.path()).await;
+    let refusing = NoConditionalDelete(Arc::clone(&backend));
+    put(&backend, &cipher, "b", 2).await;
+    set_expiry(&refusing, &cipher, &SESSIONS, "b", at(1_000)).await.unwrap();
+    clear_expiry(&refusing, &cipher, &SESSIONS, "b").await.unwrap();
+    for deadline in [1_500, 9_000] {
+        set_expiry(&refusing, &cipher, &SESSIONS, "a", at(deadline))
+            .await
+            .unwrap();
+    }
+
+    for stale in [3, 0] {
+        let report = expire_due(&refusing, &cipher, &SESSIONS, at(2_000), &hard())
+            .await
+            .unwrap();
+        assert_eq!((report.stale_markers, report.expired), (stale, 0), "{report:?}");
+        assert!(report.failures.is_empty(), "{report:?}");
+    }
+    assert_eq!(list_all_keys(&refusing, "sessions/.expiry/").await.unwrap().len(), 1);
+    assert_eq!(
+        expiry_of(&refusing, &cipher, &SESSIONS, "a").await.unwrap(),
+        Some(at(9_000))
+    );
+    let report = expire_due(backend.as_ref(), &cipher, &SESSIONS, at(9_000), &hard()).await;
+    assert_eq!(report.unwrap().expired, 1);
+    assert_eq!(value(&backend, &cipher, "b").await, Some(2));
+}
+
+/// A plain delete takes whatever is there, the marker of a deadline that has just
+/// been set again included.
+#[tokio::test]
+async fn a_deadline_set_again_is_met_without_conditional_deletes() {
+    for by in ["set", "clear", "sweep", "sweep that can't look again"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = due_entry(dir.path()).await;
+        let refusing = NoConditionalDelete(Arc::clone(&backend));
+        let due_marker = due_marker(&backend).await;
+        if by.starts_with("sweep") {
+            set_expiry(&refusing, &cipher, &SESSIONS, "a", at(9_000)).await.unwrap();
+        }
+        set_again_before_its_marker_goes(&backend, &cipher, &due_marker);
+        match by {
+            "set" => set_expiry(&refusing, &cipher, &SESSIONS, "a", at(9_000)).await.unwrap(),
+            "clear" => clear_expiry(&refusing, &cipher, &SESSIONS, "a").await.unwrap(),
+            _ => {
+                if by != "sweep" {
+                    backend.next(Op::Get, DEADLINE, Fault::After(Box::pin(async {})));
+                    backend.next(Op::Get, DEADLINE, Fault::Fail);
+                }
+                let report = expire_due(&refusing, &cipher, &SESSIONS, at(2_000), &hard())
+                    .await
+                    .unwrap();
+                assert_eq!(report, ExpiryReport::default(), "{by}");
+            }
+        }
+
+        // Where that marker was left alone, nobody has set the deadline again yet.
+        let other = backend.sibling();
+        if !by.starts_with("sweep") {
+            set_expiry(other.as_ref(), &cipher, &SESSIONS, "a", at(1_000))
+                .await
+                .unwrap();
+        }
+        assert_expires_now(&other, &cipher, &hard()).await;
+    }
+}
+
 /// It used to fail, and so did every attempt to finish it.
 #[tokio::test]
 async fn a_restore_replaces_a_damaged_deadline_without_conditional_deletes() {

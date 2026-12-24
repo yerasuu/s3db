@@ -546,6 +546,11 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - TTL: restoring a backup over a deadline that can't be read works on a store
   without conditional deletes (R2, MinIO). The restore failed there, and so did
   every attempt to finish it.
+- TTL: on a store without conditional deletes, `expire_due` removes the due markers
+  (`<prefix>/.expiry/`) of deadlines that were replaced or cancelled. They were never
+  removed, and every sweep counted them again in `ExpiryReport::stale_markers`. Each
+  one stays until the first sweep after its deadline, which also clears those left by
+  older versions.
 - TTL: `expiry_of` answers `UNIX_EPOCH`, a deadline that has passed, while a sweep
   is deleting the entry. It used to be a time millions of years ahead, which made
   the entry look valid. It is `None` once that entry is gone, also for one written
