@@ -28,7 +28,9 @@
   holds. `key_rotation::reencrypt` covers it.
 - `files` engine: a committed `run_update` of v0.7.1 or older no longer stays
   unfinished for good when it creates `a` where `a/b` is or was stored, or both of
-  them. Its value is set aside as above and the transaction finished.
+  them. Its value is set aside as above and the transaction finished. A `SpooledBackend` built by
+  hand may still hold that write and deliver it once the path is free: look at
+  the key before resolving the object.
 - `files` engine: a `run_update` creating `a` while something else creates `a/b`,
   or the other way round, no longer commits a value it can't write, which stayed
   locked or was set aside. One of the two wins. A `run_update` that loses writes

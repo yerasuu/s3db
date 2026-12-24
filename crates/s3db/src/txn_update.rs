@@ -105,6 +105,11 @@
 //! - Where that tool can't decrypt (a [`crate::key_rotation`] bucket), read one
 //!   with [`crate::get_json`] as a `serde_json::Value`, with the bucket's cipher.
 //!
+//! Look at the key before resolving one. A [`crate::SpooledBackend`] built by hand
+//! over `files` may still hold the same write, queued by v0.7.1 or older, and
+//! `recover_pending` writes it once the path is free. If the key already has the
+//! value, only the object is left to delete.
+//!
 //! `op.key` and `op.value` are what the transaction had to write,
 //! `op.expected_etag` the version it replaced (`null` for a new key) and
 //! `started_at_ms` when it began. For a value that JSON can't hold, `op.packed`
