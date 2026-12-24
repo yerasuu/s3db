@@ -30,6 +30,7 @@ pub enum BackendConfig {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct S3Params {
     /// The literal S3 bucket name — deliberately a separate field from
     /// whatever local name a caller's config uses to refer to this entry.
@@ -70,6 +71,7 @@ impl std::fmt::Debug for S3Params {
 /// `endpoint_url`/`region`/`path_style` to fill in by hand, R2's account id
 /// determines all three.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct R2Params {
     /// The literal R2 bucket name — same reasoning as [`S3Params::bucket`].
     pub bucket: String,
@@ -95,6 +97,7 @@ impl std::fmt::Debug for R2Params {
 /// see `crate::local`'s module doc for the CAS/single-machine tradeoffs
 /// that come with it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LocalParams {
     /// Filesystem directory this driver reads/writes under — same `bucket`
     /// field name every other driver uses for its own physical storage

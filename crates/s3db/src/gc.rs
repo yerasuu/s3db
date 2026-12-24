@@ -22,17 +22,18 @@ use crate::snapshot;
 use anyhow::Result;
 use std::time::Duration;
 
+/// In a config file each age is its field's name plus `_ms`, in milliseconds.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct GcConfig {
     /// How long a tombstone can sit `Pending` before a sweep retries the
     /// underlying delete.
-    #[serde(with = "crate::serde_duration")]
+    #[serde(rename = "tombstone_retry_age_ms", with = "crate::serde_duration")]
     pub tombstone_retry_age: Duration,
     /// How long after the delete a sweep keeps a `Purged` tombstone before
     /// removing the record. This is also how long [`Collection::restore`] works:
     /// it needs the tombstone.
-    #[serde(with = "crate::serde_duration")]
+    #[serde(rename = "tombstone_purge_age_ms", with = "crate::serde_duration")]
     pub tombstone_purge_age: Duration,
     /// If `Some`, prunes `.history/` entries older than this -- `None`
     /// (the default) leaves history pruning to whatever else already
@@ -40,7 +41,7 @@ pub struct GcConfig {
     /// and [`Collection::update`] replace goes to `.history/`, so without it a
     /// collection grows by one object per write, plus a small record. The values
     /// of deleted entries stay there too: a delete is not erasure.
-    #[serde(with = "crate::serde_duration::optional")]
+    #[serde(rename = "history_max_age_ms", with = "crate::serde_duration::optional")]
     pub history_max_age: Option<Duration>,
 }
 

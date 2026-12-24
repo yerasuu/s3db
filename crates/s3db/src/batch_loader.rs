@@ -23,7 +23,7 @@ use tokio::task::JoinSet;
 /// accumulate without limit until it returns. The size cap is also applied
 /// when this crate writes an object, not when it reads one.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MemoryBudget {
     pub max_buffer_bytes: usize,
 }

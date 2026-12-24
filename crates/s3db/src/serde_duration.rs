@@ -6,7 +6,8 @@
 //! — technically a duration, practically unwritable by hand and impossible to
 //! skim. Every one of these fields is a timeout, an age, or a backoff, and the
 //! natural unit for all of them is milliseconds, so that is what the config
-//! surface uses.
+//! surface uses, with keys ending in `_ms`: a bare `ttl = 30` reads as seconds
+//! and was taken as 30 ms.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::time::Duration;

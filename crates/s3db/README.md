@@ -56,8 +56,10 @@ the default encryption.
 Each engine refuses a directory holding the other's data, so switching needs `s3db-local-migrate`. Stop every writer before running it, or writes made meanwhile can be left behind. With `engine = "redb"` several processes, and several backends in one process, can have the directory open and write to it; write transactions take turns. A process running v0.6.3 or older has it to itself: whichever comes second, it or this version, gets an error. That also holds between processes of this version where the filesystem has no byte-range locks or the directory isn't writable. Reads through a cache can miss another process's writes for its TTL.
 
 The tuning types (`ResilienceConfig`, `CacheConfig`, `GcConfig`, `ExpiryConfig`, `LsmMaintenanceConfig`,
-`MemoryBudget`, `EncryptionMode`) are all `Deserialize`, so one file can carry them. `BackendConfig` only reads the
-backend keys and ignores the rest: flatten it into your own struct and pass each section where it belongs.
+`MemoryBudget`, `EncryptionMode`) are all `Deserialize`, so one file can carry them: flatten `BackendConfig` into your
+own struct and pass each section where it belongs. Durations are in milliseconds and their keys end in `_ms`. A key
+none of these types knows is an error, not a default, and that includes any key next to the flattened backend that your
+struct doesn't name.
 
 ```rust
 #[derive(serde::Deserialize)]
@@ -188,7 +190,7 @@ let backend = s3db::resilience::build_resilient_backend(raw_backend, config, met
 
 `MeteredBackend -> SpooledBackend -> CachedBackend -> RetryBackend -> ThrottledBackend -> driver`. Spooling (durable local write-intent) is unconditional for any driver that isn't already `local` — see `resilience`/`spool`'s module docs for the composition order and why. `cache::TypedCache<T>` is the opt-in alternative that caches decrypted values instead of raw bytes.
 
-**Reads can be stale across processes.** The stack always caches raw bytes, and nothing tells it about writes made elsewhere, so a `get` can return a replaced or deleted version for up to `resilience.cache.ttl` (30 s by default). A CAS write on a stale etag still comes back `Cas::Conflict`, but do not act on a `get` alone, as in a permission check or a check before an unconditional `delete`: use a backend without this cache, or set `ttl = 0`.
+**Reads can be stale across processes.** The stack always caches raw bytes, and nothing tells it about writes made elsewhere, so a `get` can return a replaced or deleted version for up to `resilience.cache.ttl` (30 s by default). A CAS write on a stale etag still comes back `Cas::Conflict`, but do not act on a `get` alone, as in a permission check or a check before an unconditional `delete`: use a backend without this cache, or set `ttl_ms = 0`.
 
 **An `Err` from a conditional write may still have been applied.** The S3/R2 driver gives `put_cas` and `delete_cas` a single attempt. `RetryBackend` (part of the stack above) retries and re-reads to recognise its own write; with the bare driver from `build_backend`, as in the quickstart, re-read before retrying.
 

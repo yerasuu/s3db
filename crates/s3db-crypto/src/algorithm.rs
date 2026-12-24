@@ -278,10 +278,9 @@ impl Sealer {
 /// `algorithm`) or `mode = "disabled"`. Deliberately tagged rather than a bare
 /// bool, because "off" has to be spelled out — see [`Self::Disabled`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
+#[serde(tag = "mode", rename_all = "snake_case", from = "EncryptionModeKeys")]
 pub enum EncryptionMode {
     Enabled {
-        #[serde(default)]
         algorithm: CipherAlgorithm,
     },
     /// No AEAD, no key derivation, no passphrase required — objects are
@@ -291,6 +290,27 @@ pub enum EncryptionMode {
     /// undetectably. Only for a caller that genuinely doesn't want
     /// encryption-at-rest, not as a performance knob.
     Disabled,
+}
+
+/// What [`EncryptionMode`] is read through: serde lets a unit variant of a
+/// tagged enum carry any key, and only a struct variant refuses them.
+#[derive(serde::Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum EncryptionModeKeys {
+    Enabled {
+        #[serde(default)]
+        algorithm: CipherAlgorithm,
+    },
+    Disabled {},
+}
+
+impl From<EncryptionModeKeys> for EncryptionMode {
+    fn from(keys: EncryptionModeKeys) -> Self {
+        match keys {
+            EncryptionModeKeys::Enabled { algorithm } => EncryptionMode::Enabled { algorithm },
+            EncryptionModeKeys::Disabled {} => EncryptionMode::Disabled,
+        }
+    }
 }
 
 impl Default for EncryptionMode {

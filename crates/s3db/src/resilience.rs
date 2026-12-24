@@ -90,7 +90,7 @@ use tokio::sync::Semaphore;
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 /// Every field is optional in a config file: whatever a caller omits comes from
 /// [`Default`], so a config only ever spells out what it actually changes.
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ResilienceConfig {
     /// Local directory this stack's on-disk state lives under — today just
     /// `local_dir/spool` for [`crate::spool::SpooledBackend`]'s durable
@@ -113,8 +113,8 @@ pub struct ResilienceConfig {
     pub max_concurrent_put: usize,
     pub max_concurrent_list: usize,
     pub max_retries: u32,
-    /// Milliseconds in a config file — see `crate::serde_duration`.
-    #[serde(with = "crate::serde_duration")]
+    /// `base_backoff_ms` in a config file — see `crate::serde_duration`.
+    #[serde(rename = "base_backoff_ms", with = "crate::serde_duration")]
     pub base_backoff: Duration,
     pub circuit_breaker: CircuitBreakerConfig,
     pub cache: CacheConfig,
@@ -702,16 +702,16 @@ impl Backend for RetryBackend {
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CircuitBreakerConfig {
     /// Consecutive real failures before the breaker opens: never a
     /// `Cas::Conflict`, nor a request the driver knows can't succeed however
     /// often it is retried (bad request, denied access, ...).
     pub failure_threshold: u32,
     /// How long the breaker stays open (failing fast, not even calling the
-    /// inner backend) before letting one trial call through. Milliseconds in a
-    /// config file.
-    #[serde(with = "crate::serde_duration")]
+    /// inner backend) before letting one trial call through. `open_duration_ms`
+    /// in a config file.
+    #[serde(rename = "open_duration_ms", with = "crate::serde_duration")]
     pub open_duration: Duration,
 }
 

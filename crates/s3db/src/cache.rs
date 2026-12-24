@@ -68,7 +68,7 @@ const CACHE_DB_FILENAME: &str = "s3db-cache.redb";
 /// What a killed process leaves behind is removed by the next cache to start
 /// on the same `dir`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", from = "CacheBackingKeys")]
 pub enum CacheBacking {
     /// In memory, no filesystem I/O of its own.
     #[default]
@@ -92,6 +92,26 @@ pub enum CacheBacking {
     Redb { dir: PathBuf },
 }
 
+/// What [`CacheBacking`] is read through: serde lets a unit variant of a tagged
+/// enum carry any key, and only a struct variant refuses them.
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum CacheBackingKeys {
+    Memory {},
+    Disk { dir: PathBuf },
+    Redb { dir: PathBuf },
+}
+
+impl From<CacheBackingKeys> for CacheBacking {
+    fn from(keys: CacheBackingKeys) -> Self {
+        match keys {
+            CacheBackingKeys::Memory {} => CacheBacking::Memory,
+            CacheBackingKeys::Disk { dir } => CacheBacking::Disk { dir },
+            CacheBackingKeys::Redb { dir } => CacheBacking::Redb { dir },
+        }
+    }
+}
+
 /// Sizing for either cache. `max_entries` bounds the number of entries in both.
 /// `max_bytes` is an optional bound on the bytes [`CachedBackend`] holds,
 /// enforced on every insert, and an object larger than it is not cached;
@@ -99,15 +119,15 @@ pub enum CacheBacking {
 /// byte bound, 10,000 entries) and objects of up to
 /// [`crate::payload::MAX_OBJECT_BYTES`], a full cache can take about 2.5 GiB.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CacheConfig {
     pub max_entries: usize,
     pub max_bytes: Option<usize>,
     /// How long after it was read an object may still be served, and so how
     /// long a write made by another process can go unnoticed (see this
     /// module's doc). Zero never serves a cached object.
-    /// Milliseconds in a config file — see `crate::serde_duration`.
-    #[serde(with = "crate::serde_duration")]
+    /// `ttl_ms` in a config file — see `crate::serde_duration`.
+    #[serde(rename = "ttl_ms", with = "crate::serde_duration")]
     pub ttl: Duration,
     pub backing: CacheBacking,
 }

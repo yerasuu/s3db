@@ -9,9 +9,11 @@
 //! guarantee that a config file keeps working.
 
 use s3db::{
-    BackendConfig, CacheConfig, CipherAlgorithm, EncryptionMode, ExpiryConfig, GcConfig, LsmMaintenanceConfig,
-    MemoryBudget, ResilienceConfig,
+    BackendConfig, CacheBacking, CacheConfig, CipherAlgorithm, CircuitBreakerConfig, CompressionStrategy,
+    EncryptionMode, ExpiryConfig, GcConfig, LsmMaintenanceConfig, MemoryBudget, ResilienceConfig,
 };
+use serde::de::DeserializeOwned;
+use std::time::Duration;
 
 #[derive(Debug, serde::Deserialize)]
 struct AppConfig {
@@ -47,15 +49,15 @@ algorithm = "aes256_gcm"
 
 [resilience]
 max_concurrent_get = 128
-base_backoff = 250
+base_backoff_ms = 250
 
 [resilience.cache]
 max_entries = 500
-ttl = 5000
+ttl_ms = 5000
 
 [gc]
-tombstone_retry_age = 30000
-history_max_age = 86400000
+tombstone_retry_age_ms = 30000
+history_max_age_ms = 86400000
 
 [expiry]
 soft = true
@@ -165,4 +167,113 @@ mode = "enabled"
 "#;
     let err = toml::from_str::<AppConfig>(text).unwrap_err().to_string();
     assert!(err.contains("postgres") || err.contains("variant"), "{err}");
+}
+
+/// The error of reading `text` as a `T`, which has to fail: a key nobody reads
+/// would leave its setting at the default without a word.
+fn rejection<T: DeserializeOwned + std::fmt::Debug>(text: &str) -> String {
+    toml::from_str::<T>(text).expect_err(text).to_string()
+}
+
+fn assert_unknown<T: DeserializeOwned + std::fmt::Debug>(text: &str, key: &str) {
+    let err = rejection::<T>(text);
+    assert!(err.contains(&format!("unknown field `{key}`")), "{text}: {err}");
+}
+
+#[test]
+fn duration_keys_are_named_after_their_unit() {
+    let ms = Duration::from_millis;
+    let gc: GcConfig =
+        toml::from_str("tombstone_retry_age_ms = 1\ntombstone_purge_age_ms = 2\nhistory_max_age_ms = 3").unwrap();
+    assert_eq!(gc.tombstone_retry_age, ms(1));
+    assert_eq!(gc.tombstone_purge_age, ms(2));
+    assert_eq!(gc.history_max_age, Some(ms(3)));
+    let resilience: ResilienceConfig =
+        toml::from_str("base_backoff_ms = 4\n[circuit_breaker]\nopen_duration_ms = 5\n[cache]\nttl_ms = 6").unwrap();
+    assert_eq!(resilience.base_backoff, ms(4));
+    assert_eq!(resilience.circuit_breaker.open_duration, ms(5));
+    assert_eq!(resilience.cache.ttl, ms(6));
+
+    // What is written out reads back.
+    let rendered = toml::to_string(&resilience).unwrap();
+    let back: ResilienceConfig = toml::from_str(&rendered).unwrap();
+    assert_eq!(back.circuit_breaker.open_duration, ms(5), "{rendered}");
+    let rendered = toml::to_string(&gc).unwrap();
+    let back: GcConfig = toml::from_str(&rendered).unwrap();
+    assert_eq!(back.history_max_age, Some(ms(3)), "{rendered}");
+}
+
+#[test]
+fn the_old_duration_keys_are_rejected() {
+    for key in ["tombstone_retry_age", "tombstone_purge_age", "history_max_age"] {
+        assert_unknown::<GcConfig>(&format!("{key} = 30"), key);
+    }
+    assert_unknown::<ResilienceConfig>("base_backoff = 30", "base_backoff");
+    assert_unknown::<CircuitBreakerConfig>("open_duration = 30", "open_duration");
+    assert_unknown::<CacheConfig>("ttl = 0", "ttl");
+    assert_unknown::<ResilienceConfig>("[cache]\nttl = 0", "ttl");
+    assert_unknown::<ResilienceConfig>("[circuit_breaker]\nopen_duration = 30", "open_duration");
+}
+
+#[test]
+fn an_unknown_key_is_rejected_in_every_config_type() {
+    assert_unknown::<GcConfig>("histroy_max_age_ms = 30", "histroy_max_age_ms");
+    assert_unknown::<ResilienceConfig>("max_retry = 1", "max_retry");
+    assert_unknown::<CircuitBreakerConfig>("threshold = 1", "threshold");
+    assert_unknown::<CacheConfig>("max_entry = 1", "max_entry");
+    assert_unknown::<ExpiryConfig>("sofft = true", "sofft");
+    assert_unknown::<LsmMaintenanceConfig>("flsh = false", "flsh");
+    assert_unknown::<MemoryBudget>("max_bytes = 1", "max_bytes");
+
+    let s3 = "driver = 's3'\nbucket = 'b'\naccess_key_id = 'a'\nsecret_access_key = 's'\n";
+    assert_unknown::<BackendConfig>(&format!("{s3}path_stile = true"), "path_stile");
+    let r2 = "driver = 'r2'\nbucket = 'b'\naccount_id = 'i'\naccess_key_id = 'a'\nsecret_access_key = 's'\n";
+    assert_unknown::<BackendConfig>(&format!("{r2}region = 'auto'"), "region");
+    // `engine` misspelt used to open the directory with the `files` engine.
+    assert_unknown::<BackendConfig>("driver = 'local'\nbucket = '/b'\nengin = 'redb'", "engin");
+
+    assert_unknown::<EncryptionMode>("mode = 'enabled'\nalgoritm = 'aes256_gcm'", "algoritm");
+    assert_unknown::<EncryptionMode>("mode = 'disabled'\nalgorithm = 'aes256_gcm'", "algorithm");
+    assert_unknown::<CompressionStrategy>("compression = 'none'\nthreshold_bytes = 1", "threshold_bytes");
+    assert_unknown::<CompressionStrategy>("compression = 'auto'\nthreshold_bytes = 1\nlevel = 3", "level");
+    assert_unknown::<CacheBacking>("kind = 'memory'\ndir = '/c'", "dir");
+    assert_unknown::<CacheBacking>("kind = 'disk'\ndir = '/c'\nmax = 1", "max");
+    assert_unknown::<CacheBacking>("kind = 'redb'\ndir = '/c'\nmax = 1", "max");
+}
+
+/// The variants without settings are read through their own types, which have to
+/// agree with what is written out.
+#[test]
+fn every_tagged_policy_reads_back_what_it_writes() {
+    for backing in [
+        CacheBacking::Memory,
+        CacheBacking::Disk { dir: "/c".into() },
+        CacheBacking::Redb { dir: "/c".into() },
+    ] {
+        let rendered = toml::to_string(&backing).unwrap();
+        assert_eq!(
+            toml::from_str::<CacheBacking>(&rendered).unwrap(),
+            backing,
+            "{rendered}"
+        );
+    }
+    for compression in [
+        CompressionStrategy::None,
+        CompressionStrategy::Auto { threshold_bytes: 7 },
+    ] {
+        let rendered = toml::to_string(&compression).unwrap();
+        assert_eq!(
+            toml::from_str::<CompressionStrategy>(&rendered).unwrap(),
+            compression,
+            "{rendered}"
+        );
+    }
+}
+
+/// An application flattens the backend into its own struct: the keys that struct
+/// names stay its own, and any other is refused rather than dropped.
+#[test]
+fn a_flattened_backend_refuses_keys_nobody_names() {
+    let text = "driver = 'local'\nbucket = '/b'\nlisten = ':1'\n[encryption]\nmode = 'enabled'";
+    assert_unknown::<AppConfig>(text, "listen");
 }

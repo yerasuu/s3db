@@ -4,6 +4,27 @@
 
 ### Breaking changes
 
+- The duration keys of the configuration are named after their unit, and the
+  config types reject keys they don't know instead of ignoring them. The values
+  are still milliseconds and the Rust fields keep their names; nothing stored in
+  the bucket changes. To upgrade, rename in your config files:
+
+  | Section | Old key | New key |
+  |---|---|---|
+  | `GcConfig` | `tombstone_retry_age` | `tombstone_retry_age_ms` |
+  | `GcConfig` | `tombstone_purge_age` | `tombstone_purge_age_ms` |
+  | `GcConfig` | `history_max_age` | `history_max_age_ms` |
+  | `ResilienceConfig` | `base_backoff` | `base_backoff_ms` |
+  | `CircuitBreakerConfig` | `open_duration` | `open_duration_ms` |
+  | `CacheConfig` | `ttl` | `ttl_ms` |
+
+  An old name is now an error, as is any other unknown key, in `GcConfig`,
+  `ExpiryConfig`, `ResilienceConfig`, `CircuitBreakerConfig`, `CacheConfig`,
+  `CacheBacking`, `LsmMaintenanceConfig`, `MemoryBudget`, `BackendConfig` (and so
+  the `--config` file of `s3db-inspect`), `S3Params`, `R2Params`, `LocalParams`,
+  `EncryptionMode` and `CompressionStrategy`. A `BackendConfig` flattened into
+  your own struct gets every key that struct doesn't name, so it now refuses
+  them; don't flatten a second catch-all next to it.
 - `Blob::sweep_orphan_parts` and `sweep_all_orphan_parts` take the minimum age as
   a `Duration` and return an error below `MIN_ORPHAN_PART_AGE` (60 s): a smaller
   one could remove the parts of an upload in flight, leaving a blob that can't be
