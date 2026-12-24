@@ -232,6 +232,14 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   `baseline`, instead of `&Arc`s, and `migrate_entries` no longer asks for an `Old`
   that is `Send + 'static`. To upgrade, pass `backend.as_ref()` for an
   `Arc<dyn Backend>`; `&cipher` stays as it was.
+- `ReadSnapshot::get` is an error once the snapshot's `max_duration` is over, also if
+  that happens during the read. `gc::sweep` may have pruned the version by then, and
+  the newer value came back as the snapshot's. To upgrade, open snapshots for as
+  long as they are read, and open another one when the read fails for this.
+- `ReadSnapshot::close` takes the snapshot by value, so it can't be read afterwards,
+  and returns `Result<()>`: an error if the lease's delete failed or wasn't
+  confirmed. To upgrade, handle it, or write `let _ = snapshot.close(&backend).await;`
+  to leave the lease to expire on its own.
 
 ### Upgrading and compatibility
 

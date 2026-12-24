@@ -25,14 +25,17 @@
 //! hard cap, not a suggestion -- this is deliberately not a mechanism for
 //! "long-lived" snapshots (that's what a real point-in-time backup restore
 //! is for); it only exists to stop a GC sweep that happens to run mid-read
-//! from yanking a version out from under an in-flight [`ReadSnapshot`].
+//! from yanking a version out from under an in-flight [`ReadSnapshot`]. Past it,
+//! [`ReadSnapshot::get`] is an error.
 
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{Collection, HistoryTimestamp};
-use crate::payload::{delete_best_effort, get_json, get_json_uncached, list_all_keys, open_json, put_json};
-use anyhow::Result;
+use crate::payload::{
+    delete_best_effort, delete_confirmed, get_json, get_json_uncached, list_all_keys, open_json, put_json,
+};
+use anyhow::{Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -66,37 +69,54 @@ pub struct SnapshotLease {
 /// A best-effort, time-bounded point-in-time view -- see this module's own
 /// doc comment for exactly what guarantee that is (and isn't).
 pub struct ReadSnapshot {
-    snapshot_id: String,
-    as_of_ms: u64,
+    lease: SnapshotLease,
 }
 
 impl ReadSnapshot {
     /// Registers a [`SnapshotLease`] and returns a snapshot fixed at this
     /// moment. `max_duration` is a hard cap enforced by callers pruning
-    /// `.history/` (see this module's doc comment) -- not configurable
-    /// beyond whatever this caller passes, and not extendable once open.
+    /// `.history/` (see this module's doc comment), and by [`Self::get`] -- not
+    /// configurable beyond whatever this caller passes, and not extendable once
+    /// open.
     pub async fn open(backend: &dyn Backend, cipher: &Cipher, max_duration: Duration) -> Result<Self> {
         let snapshot_id = random_snapshot_id()?;
-        let as_of_ms = now_ms();
         let lease = SnapshotLease {
-            snapshot_id: snapshot_id.clone(),
-            timestamp_ms: as_of_ms,
-            max_duration_ms: max_duration.as_millis() as u64,
+            snapshot_id,
+            timestamp_ms: now_ms(),
+            // Truncated instead, a huge duration could come out as a short one.
+            max_duration_ms: u64::try_from(max_duration.as_millis()).unwrap_or(u64::MAX),
         };
-        put_json(backend, &lease_key(&snapshot_id), &lease, None, cipher).await?;
-        Ok(ReadSnapshot { snapshot_id, as_of_ms })
+        put_json(backend, &lease_key(&lease.snapshot_id), &lease, None, cipher).await?;
+        Ok(ReadSnapshot { lease })
     }
 
     pub fn snapshot_id(&self) -> &str {
-        &self.snapshot_id
+        &self.lease.snapshot_id
     }
 
-    /// Releases the lease -- best-effort, same tolerance as every other
-    /// cleanup step in this crate. Once this returns (or even if it's never
-    /// called and the lease simply expires on its own via `max_duration`),
-    /// a GC sweep is free to prune whatever this snapshot was pinning.
-    pub async fn close(&self, backend: &dyn Backend) {
-        delete_best_effort(backend, &lease_key(&self.snapshot_id)).await;
+    /// Releases the lease: from here on a GC sweep is free to prune whatever
+    /// this snapshot was pinning. If it's never called, the lease expires on its
+    /// own via `max_duration`.
+    ///
+    /// # Errors
+    ///
+    /// When the lease's delete fails or isn't confirmed. The lease may still be
+    /// there, holding back a sweep until it expires. There is nothing to retry:
+    /// the first [`crate::gc::sweep`] after that deletes it.
+    pub async fn close(self, backend: &dyn Backend) -> Result<()> {
+        delete_confirmed(backend, &lease_key(self.snapshot_id())).await
+    }
+
+    /// A sweep prunes by the same clock and the same [`is_live`].
+    fn ensure_live(&self) -> Result<()> {
+        if !is_live(&self.lease, now_ms()) {
+            bail!(
+                "snapshot {} has expired: it was opened for {} ms, and versions it needs may be gone since",
+                self.lease.snapshot_id,
+                self.lease.max_duration_ms
+            );
+        }
+        Ok(())
     }
 
     /// `name`'s value as of this snapshot's moment.
@@ -124,6 +144,12 @@ impl ReadSnapshot {
     /// they aren't necessarily contiguous or bisectable (a version with no
     /// companion timestamp is simply skipped, not treated as an ordering
     /// pivot).
+    ///
+    /// # Errors
+    ///
+    /// Also once the snapshot's `max_duration` is over, even if that happens
+    /// during this call: the version wanted may have been pruned, and a newer
+    /// value would come back in its place. Open another snapshot, for longer.
     pub async fn get<T: Serialize + DeserializeOwned + Default>(
         &self,
         backend: &dyn Backend,
@@ -131,6 +157,22 @@ impl ReadSnapshot {
         collection: &Collection,
         name: &str,
     ) -> Result<Option<T>> {
+        self.ensure_live()?;
+        let value = self.read(backend, cipher, collection, name).await;
+        // Again, and before looking at a failure: a sweep that found the lease
+        // expired may have pruned under this very read.
+        self.ensure_live()?;
+        value
+    }
+
+    async fn read<T: Serialize + DeserializeOwned + Default>(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        collection: &Collection,
+        name: &str,
+    ) -> Result<Option<T>> {
+        let as_of_ms = self.lease.timestamp_ms;
         // Before listing the versions: a value that replaces this one from here
         // on archives it first, so it is in the listing. Not opened yet, since
         // it may have another shape than the version wanted.
@@ -145,7 +187,7 @@ impl ReadSnapshot {
             else {
                 continue;
             };
-            if times.archived_at_ms <= self.as_of_ms {
+            if times.archived_at_ms <= as_of_ms {
                 continue; // retired at or before the snapshot point -- not live at as_of_ms
             }
             if earliest_after
@@ -160,7 +202,7 @@ impl ReadSnapshot {
             Some((times, _)) => times.created_at_ms,
             None => collection.last_created_at(backend, cipher, name).await?,
         };
-        if created_at_ms.is_some_and(|created_at_ms| created_at_ms > self.as_of_ms) {
+        if created_at_ms.is_some_and(|created_at_ms| created_at_ms > as_of_ms) {
             return Ok(None); // didn't exist yet at as_of_ms
         }
         if let Some((_, version)) = earliest_after {

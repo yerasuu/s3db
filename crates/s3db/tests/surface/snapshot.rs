@@ -141,22 +141,59 @@ async fn close_removes_the_lease_record() {
     let snap = ReadSnapshot::open(&backend, &cipher, Duration::from_secs(60))
         .await
         .unwrap();
-    let (_, etag) = get_json::<SnapshotLease>(
-        &backend,
-        &format!(".conf/snapshots/{}.json", snap.snapshot_id()),
-        &cipher,
-    )
-    .await
-    .unwrap();
+    let lease = format!(".conf/snapshots/{}.json", snap.snapshot_id());
+    let (_, etag) = get_json::<SnapshotLease>(&backend, &lease, &cipher).await.unwrap();
     assert!(etag.is_some());
 
-    snap.close(&backend).await;
-    let (_, etag) = get_json::<SnapshotLease>(
-        &backend,
-        &format!(".conf/snapshots/{}.json", snap.snapshot_id()),
-        &cipher,
-    )
-    .await
-    .unwrap();
+    snap.close(&backend).await.unwrap();
+    let (_, etag) = get_json::<SnapshotLease>(&backend, &lease, &cipher).await.unwrap();
     assert!(etag.is_none());
+}
+
+/// Once the lease is over a sweep prunes the version the snapshot needs, and what
+/// is left to answer with is the newer value.
+#[tokio::test]
+async fn an_expired_snapshot_is_an_error_and_not_the_live_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher(dir.path());
+    let coll = Collection::new("widgets");
+    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+        .await
+        .unwrap();
+    let (_, etag) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
+
+    let snap = ReadSnapshot::open(&backend, &cipher, Duration::from_millis(50))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    coll.put(&backend, &cipher, "a", &Widget { count: 2 }, etag.as_deref())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let config = s3db::GcConfig {
+        history_max_age: Some(Duration::ZERO),
+        ..s3db::GcConfig::default()
+    };
+    let report = s3db::gc::sweep(&backend, &cipher, &coll, &config).await.unwrap();
+    assert_eq!(report.history_versions_pruned, 1);
+
+    let read = snap.get::<Widget>(&backend, &cipher, &coll, "a").await;
+    let error = read.unwrap_err().to_string();
+    assert!(error.contains("expired"), "{error}");
+    snap.close(&backend).await.unwrap();
+}
+
+/// As milliseconds, this one doesn't fit the lease.
+#[tokio::test]
+async fn a_snapshot_opened_for_ever_does_not_expire() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher(dir.path());
+    let coll = Collection::new("widgets");
+    // 2^64 + 384 ms, of which a cast to u64 keeps the 384.
+    let snap = ReadSnapshot::open(&backend, &cipher, Duration::from_secs(u64::MAX / 1000 + 1))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let read = snap.get::<Widget>(&backend, &cipher, &coll, "a").await;
+    assert_eq!(read.unwrap(), None);
 }

@@ -435,3 +435,35 @@ async fn a_value_under_a_reused_etag_keeps_its_own_creation_time_after_a_cut_off
         assert_eq!(retired_at.unwrap(), Some(1_000));
     }
 }
+
+#[tokio::test]
+async fn a_lease_that_could_not_be_removed_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let snapshot = open(&backend, &cipher).await;
+    let lease = format!(".conf/snapshots/{}.json", snapshot.snapshot_id());
+
+    backend.next(Op::Delete, &lease, Fault::Fail);
+    assert!(snapshot.close(backend.as_ref()).await.is_err());
+    assert!(backend.get(&lease).await.unwrap().1.is_some());
+}
+
+/// The lease is still good when the read starts, and over once the live value is
+/// in: a sweep may have pruned the older version before it was listed.
+#[tokio::test]
+async fn a_snapshot_that_expires_during_the_read_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let coll = Collection::new("late");
+    coll.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap();
+    let snapshot = ReadSnapshot::open(backend.as_ref(), &cipher, Duration::from_millis(500))
+        .await
+        .unwrap();
+
+    let wait = tokio::time::sleep(Duration::from_millis(600));
+    backend.next(Op::Get, "late/a.json", Fault::After(Box::pin(wait)));
+    let read = snapshot.get::<u32>(backend.as_ref(), &cipher, &coll, "a").await;
+    let error = read.unwrap_err().to_string();
+    assert!(error.contains("expired"), "{error}");
+    assert!(!backend.has_faults());
+}
