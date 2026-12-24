@@ -142,6 +142,15 @@ pub struct ExpiryConfig {
     pub soft: bool,
 }
 
+impl ExpiryConfig {
+    /// Sets [`Self::soft`].
+    #[must_use]
+    pub fn with_soft(mut self, soft: bool) -> Self {
+        self.soft = soft;
+        self
+    }
+}
+
 impl Default for ExpiryConfig {
     fn default() -> Self {
         ExpiryConfig { soft: true }

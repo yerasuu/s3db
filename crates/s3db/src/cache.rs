@@ -134,6 +134,36 @@ pub struct CacheConfig {
     pub backing: CacheBacking,
 }
 
+impl CacheConfig {
+    /// Sets [`Self::max_entries`].
+    #[must_use]
+    pub fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries;
+        self
+    }
+
+    /// Sets [`Self::max_bytes`].
+    #[must_use]
+    pub fn with_max_bytes(mut self, max_bytes: Option<usize>) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Sets [`Self::ttl`].
+    #[must_use]
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
+    /// Sets [`Self::backing`].
+    #[must_use]
+    pub fn with_backing(mut self, backing: CacheBacking) -> Self {
+        self.backing = backing;
+        self
+    }
+}
+
 impl Default for CacheConfig {
     fn default() -> Self {
         CacheConfig {

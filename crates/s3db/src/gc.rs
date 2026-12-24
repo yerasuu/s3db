@@ -47,6 +47,29 @@ pub struct GcConfig {
     pub history_max_age: Option<Duration>,
 }
 
+impl GcConfig {
+    /// Sets [`Self::tombstone_retry_age`].
+    #[must_use]
+    pub fn with_tombstone_retry_age(mut self, tombstone_retry_age: Duration) -> Self {
+        self.tombstone_retry_age = tombstone_retry_age;
+        self
+    }
+
+    /// Sets [`Self::tombstone_purge_age`].
+    #[must_use]
+    pub fn with_tombstone_purge_age(mut self, tombstone_purge_age: Duration) -> Self {
+        self.tombstone_purge_age = tombstone_purge_age;
+        self
+    }
+
+    /// Sets [`Self::history_max_age`].
+    #[must_use]
+    pub fn with_history_max_age(mut self, history_max_age: Option<Duration>) -> Self {
+        self.history_max_age = history_max_age;
+        self
+    }
+}
+
 impl Default for GcConfig {
     fn default() -> Self {
         GcConfig {

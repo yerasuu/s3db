@@ -510,6 +510,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 
 ### New APIs
 
+- `GcConfig`, `ExpiryConfig`, `ResilienceConfig`, `CircuitBreakerConfig`,
+  `CacheConfig` and `LsmMaintenanceConfig` have a `with_<field>` setter for each
+  field: `GcConfig::default().with_history_max_age(Some(age))`.
 - `s3db::Entity`, the trait `#[derive(Entity)]` implements, for code generic over
   entities. `Entity::entity_key` is the `#[entity(key)]` field.
 - `SecondaryIndex::release_if_held_by`: releases a value only while it points at

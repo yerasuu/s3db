@@ -42,6 +42,29 @@ pub struct LsmMaintenanceConfig {
     pub flush_even_if_small: bool,
 }
 
+impl LsmMaintenanceConfig {
+    /// Sets [`Self::flush`].
+    #[must_use]
+    pub fn with_flush(mut self, flush: bool) -> Self {
+        self.flush = flush;
+        self
+    }
+
+    /// Sets [`Self::compact`].
+    #[must_use]
+    pub fn with_compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
+    }
+
+    /// Sets [`Self::flush_even_if_small`].
+    #[must_use]
+    pub fn with_flush_even_if_small(mut self, flush_even_if_small: bool) -> Self {
+        self.flush_even_if_small = flush_even_if_small;
+        self
+    }
+}
+
 impl Default for LsmMaintenanceConfig {
     fn default() -> Self {
         LsmMaintenanceConfig {

@@ -121,6 +121,64 @@ pub struct ResilienceConfig {
     pub cache: CacheConfig,
 }
 
+impl ResilienceConfig {
+    /// Sets [`Self::local_dir`].
+    #[must_use]
+    pub fn with_local_dir(mut self, local_dir: PathBuf) -> Self {
+        self.local_dir = local_dir;
+        self
+    }
+
+    /// Sets [`Self::max_concurrent_get`].
+    #[must_use]
+    pub fn with_max_concurrent_get(mut self, max_concurrent_get: usize) -> Self {
+        self.max_concurrent_get = max_concurrent_get;
+        self
+    }
+
+    /// Sets [`Self::max_concurrent_put`].
+    #[must_use]
+    pub fn with_max_concurrent_put(mut self, max_concurrent_put: usize) -> Self {
+        self.max_concurrent_put = max_concurrent_put;
+        self
+    }
+
+    /// Sets [`Self::max_concurrent_list`].
+    #[must_use]
+    pub fn with_max_concurrent_list(mut self, max_concurrent_list: usize) -> Self {
+        self.max_concurrent_list = max_concurrent_list;
+        self
+    }
+
+    /// Sets [`Self::max_retries`].
+    #[must_use]
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
+    /// Sets [`Self::base_backoff`].
+    #[must_use]
+    pub fn with_base_backoff(mut self, base_backoff: Duration) -> Self {
+        self.base_backoff = base_backoff;
+        self
+    }
+
+    /// Sets [`Self::circuit_breaker`].
+    #[must_use]
+    pub fn with_circuit_breaker(mut self, circuit_breaker: CircuitBreakerConfig) -> Self {
+        self.circuit_breaker = circuit_breaker;
+        self
+    }
+
+    /// Sets [`Self::cache`].
+    #[must_use]
+    pub fn with_cache(mut self, cache: CacheConfig) -> Self {
+        self.cache = cache;
+        self
+    }
+}
+
 impl Default for ResilienceConfig {
     fn default() -> Self {
         ResilienceConfig {
@@ -716,6 +774,22 @@ pub struct CircuitBreakerConfig {
     /// in a config file.
     #[serde(rename = "open_duration_ms", with = "crate::serde_duration")]
     pub open_duration: Duration,
+}
+
+impl CircuitBreakerConfig {
+    /// Sets [`Self::failure_threshold`].
+    #[must_use]
+    pub fn with_failure_threshold(mut self, failure_threshold: u32) -> Self {
+        self.failure_threshold = failure_threshold;
+        self
+    }
+
+    /// Sets [`Self::open_duration`].
+    #[must_use]
+    pub fn with_open_duration(mut self, open_duration: Duration) -> Self {
+        self.open_duration = open_duration;
+        self
+    }
 }
 
 impl Default for CircuitBreakerConfig {

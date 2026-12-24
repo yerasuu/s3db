@@ -2,7 +2,10 @@
 //! them as struct literals. These are the ways left to build the ones a caller
 //! has to build.
 
-use s3db::{BackendConfig, DeleteOutcome, ListPage, LocalEngine, LocalParams, R2Params, S3Params};
+use s3db::{
+    BackendConfig, CircuitBreakerConfig, DeleteOutcome, GcConfig, ListPage, LocalEngine, LocalParams, R2Params,
+    S3Params,
+};
 
 fn as_json(config: BackendConfig) -> serde_json::Value {
     serde_json::to_value(config).unwrap()
@@ -46,4 +49,17 @@ fn a_backend_written_outside_the_crate_can_build_what_it_returns() {
 
     let outcome = DeleteOutcome::new(3, 2);
     assert_eq!((outcome.attempted, outcome.confirmed), (3, 2));
+}
+
+/// Each setter changes its field and leaves the rest at the default.
+#[test]
+fn a_config_is_built_from_its_default() {
+    let age = std::time::Duration::from_secs(7);
+    let gc = GcConfig::default().with_history_max_age(Some(age));
+    assert_eq!(gc.history_max_age, Some(age));
+    assert_eq!(gc.tombstone_retry_age, GcConfig::default().tombstone_retry_age);
+
+    let breaker = CircuitBreakerConfig::default().with_failure_threshold(9);
+    assert_eq!(breaker.failure_threshold, 9);
+    assert_eq!(breaker.open_duration, CircuitBreakerConfig::default().open_duration);
 }
