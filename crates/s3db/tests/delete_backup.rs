@@ -90,9 +90,7 @@ async fn back_up_all(from: &Arc<dyn Backend>, to: &dyn Backend, ids: &[&str]) {
         (&USERS, "gone"),
         (&HOOKS, "push"),
     ] {
-        let cas = collection
-            .put_versioned(from.as_ref(), &cipher, name, &1u32, None)
-            .await;
+        let cas = collection.put(from.as_ref(), &cipher, name, &1u32, None).await;
         assert_eq!(cas.unwrap(), Cas::Ok);
         set_expiry(from.as_ref(), &cipher, collection, name, now_ms() + 3_600_000)
             .await

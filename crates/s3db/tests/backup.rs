@@ -321,9 +321,13 @@ async fn a_restored_entry_loses_the_tombstone_of_a_later_delete() {
         list_all_keys(&live, "users/.deleted/").await.unwrap(),
         [damaged, "users/.deleted/earlier.json"]
     );
-    let deleted = USERS.list_versions(&live, "later").await.unwrap().remove(0);
-    let deleted = USERS.get_version::<u32>(&live, &cipher(), "later", &deleted).await;
-    assert_eq!(deleted.unwrap(), Some(4));
+    let mut archived = Vec::new();
+    for version in USERS.list_versions(&live, "later").await.unwrap() {
+        let value = USERS.get_version::<u32>(&live, &cipher(), "later", &version).await;
+        archived.push(value.unwrap().unwrap());
+    }
+    archived.sort_unstable();
+    assert_eq!(archived, [3, 4], "the one overwritten and the one deleted");
 }
 
 /// `kept` overwritten twice and `gone` deleted, in a new bucket.
@@ -332,9 +336,7 @@ async fn with_history(root: &Path) -> LocalBackend {
     for (name, values) in [("kept", 1..=3u32), ("gone", 4..=5)] {
         for value in values {
             let (_, etag) = backend.get(&USERS.key(name).unwrap()).await.unwrap();
-            let cas = USERS
-                .put_versioned(&backend, &cipher(), name, &value, etag.as_deref())
-                .await;
+            let cas = USERS.put(&backend, &cipher(), name, &value, etag.as_deref()).await;
             assert_eq!(cas.unwrap(), Cas::Ok);
         }
     }
@@ -653,7 +655,8 @@ async fn collections_with_nested_prefixes_share_a_backup_id() {
 /// Moves a backup of `repos/hooks` to where 0.6.3 and earlier wrote it.
 #[tokio::test]
 async fn a_nested_backup_from_an_older_version_is_still_found() {
-    const HOOKS: Collection = Collection::new("repos/hooks");
+    // Those versions recorded no creation time.
+    const HOOKS: Collection = Collection::new("repos/hooks").without_history();
     let dir = tempfile::tempdir().unwrap();
     let (live, backup) = (local(&dir.path().join("live")), local(&dir.path().join("backup")));
     put(&live, &HOOKS, "push", 2).await;

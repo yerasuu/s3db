@@ -173,7 +173,7 @@ This only concerns AES-256-GCM. Its 96-bit nonce is random, so one key must not 
 times; the default XChaCha20-Poly1305 has a 192-bit nonce and no limit is applied to it. A `Cipher` refuses to seal past
 2^32, but the count lives in memory: its clones share it, while every process, every restart and every `Cipher` built
 anew (another `get_or_create_cipher` or `KeyRing`) starts at zero. N writers can therefore seal N times as much under
-the same data key without any of them noticing. Every seal counts, among them each write attempt, each 4 MiB chunk of a
+the same data key without any of them noticing. Every seal counts, among them each write attempt, the two that archiving a replaced value takes, each 4 MiB chunk of a
 stream and each LSM log record.
 
 To bound the total, persist `Cipher::nonces_issued` and restore it with `Cipher::seed_nonces_issued` before sealing
@@ -196,12 +196,12 @@ let backend = s3db::resilience::build_resilient_backend(raw_backend, config, met
 
 ## Storage primitives
 
-- **`Collection`** — one object per entity, CAS'd, with `update` (CAS retry loop), `put_versioned` (history), soft-`delete`/`restore` (tombstones).
-- **`Singleton`** — same shape, one fixed key.
+- **`Collection`** — one object per entity, CAS'd, with `update` (CAS retry loop), history, soft-`delete`/`restore` (tombstones). `put`, `update` and `put_with_index` archive the value they replace, readable with `list_versions`/`get_version`. That takes two more reads and two more writes per overwrite, and one more write per creation, and archived values pile up until `GcConfig::history_max_age`, unset by default, prunes them. `Collection::new("…").without_history()` turns it off for that collection: use it for counters and other values rewritten all the time. While the store can't be reached an overwrite fails before it is sent, so the spool holds nothing of it; creations are still spooled.
+- **`Singleton`** — same shape, one fixed key, no history.
 - **`Blob`** — a value spanning several objects past the 256 KiB single-object cap, still addressed and CAS'd as one thing.
 - **`SecondaryIndex`** / **`MultiIndex`** — unique and non-unique lookup pointers. `MultiIndex` opens every entry it counts as a member; its `*_unverified` calls go by key names alone, which anyone who can write to the bucket can create, so never decide on access with them. `reindex`, on these two and on `ShardedIndex`, makes an index again from the entries of its collection.
 - **`ShardedIndex`** — `SecondaryIndex` that spreads across shards for a hot index, with online, two-phase rebalancing. Behind a `CachedBackend`, `resolve` can see another process's changes up to one cache TTL late; claims and releases read past the cache.
-- **`#[derive(Entity)]`** (from `s3db-macros`) — implements the `s3db::Entity` trait (`get`, `put`, `delete`, `list_keys`, …) and generates the claim, resolve, release and reindex methods of each index as a second trait, `UserIndexes` for `User`. Its `put` and `delete` don't claim or release indexes: call `claim_<field>`/`release_<field>` yourself. `release_<field>` leaves a value another entity holds alone and returns `false`. `reindex_<field>` claims the field for every stored entity.
+- **`#[derive(Entity)]`** (from `s3db-macros`) — implements the `s3db::Entity` trait (`get`, `put`, `delete`, `list_keys`, …) and generates the claim, resolve, release and reindex methods of each index as a second trait, `UserIndexes` for `User`. `#[entity(collection = "…", without_history)]` turns its history off. Its `put` and `delete` don't claim or release indexes: call `claim_<field>`/`release_<field>` yourself. `release_<field>` leaves a value another entity holds alone and returns `false`. `reindex_<field>` claims the field for every stored entity.
 
 ```rust
 #[derive(Serialize, Deserialize, Default, Entity)]
@@ -232,17 +232,20 @@ Object keys sort as bytes — `ordinal::encode_u64`/`encode_i64` give fixed-widt
 - `txn::run` — several create-only writes as one all-or-nothing unit; `txn::recover_stale` sweeps a crash mid-transaction.
 - `txn_update::run_update` — the same for a mix of creates and updates, on drivers without a native transaction (`redb`'s `AtomicBackend` skips this entirely). `recover_stale_updates` finishes what a crash left; a committed value that can never be written to its key is kept under `.conf/txn-update-aborted/`, to be resolved by hand (see the module doc).
 
+Neither keeps history: the values a transaction replaces are gone, and it doesn't record when it creates an entry.
+
 ## Maintenance (all opt-in)
 
 - `migrate` — versioned schema rewrites per collection, resumable from a stored cursor. Stop writers while one runs. `baseline` refuses while a migration is unfinished; `abandon_migration` gives one up, leaving the collection half rewritten. Archived versions keep the old shape unless `migrate_history` rewrites them too, which destroys the originals.
 - `gc::sweep` / `MaintenanceScanner` — tombstone purge, history pruning, expiry, run together across every registered collection.
 - `ttl` — deadline-in-the-key expiry, identical on every driver.
 - `backup::backup_collection`/`restore_collection` — logical backup/restore, fuzzy-snapshot consistency. `backup_blobs`/`restore_blobs` do the same for a `Blob`. A restore refuses a destination that already holds entries unless `RestoreOptions` say `OnExisting::Overwrite`; keep writers out until it returns. An interrupted `restore_collection` goes on where it was when run again; if its backup is damaged by then, `abandon_restore` gives it up, leaving the collection half restored, so that another backup can be restored over it. `delete_backup` deletes everything under one backup id. Archived versions, creation times and expiry deadlines are included; indexes, LSM tables and the encryption config are not: keep `.conf/encryption.json` safe separately. After restoring into another bucket, run `reindex` on each index before letting writers in: until then lookups by an indexed value find nothing, and a unique value can be claimed by somebody else.
-- `snapshot::ReadSnapshot` — best-effort, time-bounded point-in-time reads over a collection's history. Only `put_versioned` and `delete` keep one: after a `put`, an `update` or a transaction, a snapshot returns the newer value.
+- `snapshot::ReadSnapshot` — best-effort, time-bounded point-in-time reads over a collection's history. Transactions and collections `without_history` keep none: after one of their writes a snapshot returns the newer value.
 - `key_rotation` — rotate the data key and its passphrase without losing access to what's already encrypted: pass `KeyRing::cipher()` to everything, and take a new one after `rotate`. `reencrypt` then moves the whole bucket to the new key and `forget_key` drops the old one, refusing while any object may still need it. Flush LSM tables and drain spools first; their local files aren't covered. It is chosen when the bucket is created: a keyring bucket is not interchangeable with a `bootstrap` one, and `bootstrap::change_passphrase` does not work on it.
 - `spool` — local write-intent journal, already wired in by `build_resilient_backend` for non-local drivers; replaying what a crash left is your call (`SpooledBackend::recover_pending`).
 
-Deleted entries stay restorable until garbage collection purges them, and archived versions can outlive them:
+Deleted entries stay restorable until garbage collection purges them, and archived versions, of every value replaced
+since the entry was created, can outlive them, also after `delete_without_archive` or a hard expiry:
 do not treat `delete` as erasure.
 
 ## LSM tables (opt-in)

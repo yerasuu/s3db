@@ -71,10 +71,11 @@ async fn lists_counts_and_decrypts() {
     let ls = run(dir.path(), Some(PASSPHRASE), &["ls", ""]);
     assert!(ls.success, "{}", ls.stderr);
     assert!(ls.stdout.contains("widgets/w1.json"), "{}", ls.stdout);
-    assert!(ls.stdout.contains("5 object(s)"), "{}", ls.stdout);
+    assert!(ls.stdout.contains("8 object(s)"), "{}", ls.stdout);
 
+    // Three widgets, when each was created, and the schema.
     let count = run(dir.path(), Some(PASSPHRASE), &["count", "widgets/"]);
-    assert!(count.stdout.starts_with("4 object(s)"), "{}", count.stdout);
+    assert!(count.stdout.starts_with("7 object(s)"), "{}", count.stdout);
 
     let names = run(dir.path(), Some(PASSPHRASE), &["names", "widgets"]);
     assert_eq!(

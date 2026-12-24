@@ -54,8 +54,35 @@
   `BackendRegistry::register` take anything that converts into one, so ids can come
   from a config file. Compare the field with `==` as before, or borrow it where you
   need a `&str`.
+- `Collection::put` and `Collection::update` (and with them `Entity::put`) and
+  `put_with_index` always keep history: the value they replace is archived first,
+  so that `ReadSnapshot`, `list_versions` and `get_version` see it, and creations
+  record their time. `Collection::put_versioned`, which did this, is gone.
+  Transactions (`txn::run`, `run_update`, `commit_batch`) and `Singleton` keep
+  none, as before. To upgrade:
+  - Replace `put_versioned` with `put`: the arguments are the same.
+  - **History grows without bound by default**: one object with the whole old
+    value, plus a small record, for each overwrite. `GcConfig::history_max_age` is
+    still `None`: set it and run `gc::sweep`, or add `.without_history()` to the
+    collection, `#[entity(collection = "…", without_history)]` with the derive.
+  - Each overwrite makes two more reads and two more writes, and each creation one
+    more write. For counters and other values rewritten all the time use
+    `without_history()`, which keeps `put` and `update` as they were in v0.7.x.
+    Every process writing to the collection has to use it.
+  - An overwrite is now an error, with nothing written, if the old value can't be
+    archived. That includes one that can't be decrypted: overwrite it through
+    `without_history()`. During an outage it also means that `SpooledBackend`
+    queues creations but no longer overwrites, which fail before they are sent:
+    retry them.
+  - Values replaced by `put` and `update` now outlive the entry, also after
+    `delete_without_archive` or an expiry that isn't `soft`. Where they must not,
+    use `without_history()`, or remove them with `forget_history_version`.
+  - `migrate_entries` leaves archives in the old shape, so collections that had
+    none may now need `migrate_history` too.
+  - `Collection` has a private field: build it with `new`, `new_with_suffix` or
+    `new_owned`, not with a literal.
 
-The stored format doesn't change: tables and logs of v0.7.x open as they are.
+The stored format doesn't change: tables, logs and history of v0.7.x open as they are.
 
 ### Upgrading and compatibility
 
@@ -198,6 +225,10 @@ The stored format doesn't change: tables and logs of v0.7.x open as they are.
   before a sweep runs. Each rewritten entry costs one more read, and its nonce is
   computed as in `reencrypt`. `Collection::restore` also works on such an entry
   after the migration was killed.
+
+- `gc::sweep` no longer prunes a version that is replaced while it runs, if an
+  earlier attempt to replace it had failed longer than `history_max_age` ago. A
+  `ReadSnapshot` opened in between lost it and answered with the newer value.
 
 ### New APIs
 

@@ -16,9 +16,7 @@ async fn a_delete_during_the_history_sweep_stays_restorable() {
     WIDGETS.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap();
     let etag = backend.get(ENTRY).await.unwrap().1.unwrap();
     backend.next(Op::Put, ENTRY, Fault::Fail);
-    let overwrite = WIDGETS
-        .put_versioned(backend.as_ref(), &cipher, "a", &2u32, Some(&etag))
-        .await;
+    let overwrite = WIDGETS.put(backend.as_ref(), &cipher, "a", &2u32, Some(&etag)).await;
     assert!(overwrite.is_err());
     tokio::time::sleep(Duration::from_millis(5)).await;
 
@@ -43,7 +41,8 @@ async fn a_delete_during_the_history_sweep_stays_restorable() {
         Some(1)
     );
 
-    // Once the entry moves on, the archive is as prunable as any other.
+    // Once the entry moves on, the archive is as prunable as any other, and as
+    // that of the restored value.
     let etag = backend.get(ENTRY).await.unwrap().1;
     let cas = WIDGETS
         .put(backend.as_ref(), &cipher, "a", &3u32, etag.as_deref())
@@ -52,5 +51,5 @@ async fn a_delete_during_the_history_sweep_stays_restorable() {
     assert_eq!(cas, Cas::Ok);
     tokio::time::sleep(Duration::from_millis(5)).await;
     let report = sweep(backend.as_ref(), &cipher, &WIDGETS, &config).await.unwrap();
-    assert_eq!(report.history_versions_pruned, 1);
+    assert_eq!(report.history_versions_pruned, 2);
 }

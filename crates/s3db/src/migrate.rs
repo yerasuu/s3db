@@ -54,7 +54,9 @@
 //! leaves everything under `.history/` as it was written, because an archive is
 //! the only copy of the value it holds and rewriting it destroys the original.
 //! [`migrate_history`] does it for a caller that accepts that, with its own
-//! cursor and its own record in [`SchemaState`].
+//! cursor and its own record in [`SchemaState`]. Every collection written with
+//! [`Collection::put`] or [`Collection::update`] has archives, unless it is
+//! [`Collection::without_history`]. The passes themselves archive nothing.
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};

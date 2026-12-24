@@ -7,8 +7,8 @@ use crate::backend::{Backend, Cas};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::naming::{ensure_creatable, validate_new_name, validate_path};
-use crate::payload::{decode, delete_object, get_json, get_json_uncached, list_all_keys, put_json};
+use crate::naming::{ensure_creatable, validate_path};
+use crate::payload::{decode, delete_object, encode, get_json, get_json_uncached, list_all_keys, put_json};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -90,7 +90,7 @@ pub(crate) struct HistoryObject<'a> {
 }
 
 /// Companion record at `{prefix}/.created/{name}.json` -- see
-/// [`Collection::put_versioned`]/[`Collection::created_at`].
+/// [`Collection::put`]/[`Collection::created_at`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct CreatedAt {
     /// The first time ever. Releases up to 0.6.3 know no other.
@@ -237,6 +237,7 @@ pub struct Collection {
     /// repo's own storage prefix rather than sitting flat next to it).
     pub suffix: &'static str,
     pub entropy: KeyEntropy,
+    keeps_history: bool,
 }
 
 impl Collection {
@@ -245,6 +246,7 @@ impl Collection {
             prefix: Cow::Borrowed(prefix),
             suffix: ".json",
             entropy: KeyEntropy::None,
+            keeps_history: true,
         }
     }
 
@@ -253,6 +255,7 @@ impl Collection {
             prefix: Cow::Borrowed(prefix),
             suffix,
             entropy: KeyEntropy::None,
+            keeps_history: true,
         }
     }
 
@@ -261,6 +264,7 @@ impl Collection {
             prefix: Cow::Owned(prefix),
             suffix: ".json",
             entropy: KeyEntropy::None,
+            keeps_history: true,
         }
     }
 
@@ -268,6 +272,23 @@ impl Collection {
     /// definition site as [`Self::new`]: `Collection::new("...").with_hash_prefix(256)`.
     pub const fn with_hash_prefix(mut self, buckets: u32) -> Self {
         self.entropy = KeyEntropy::HashPrefix { buckets };
+        self
+    }
+
+    /// Makes [`Self::put`], [`Self::update`] and [`crate::put_with_index`] write
+    /// over values without archiving them and without recording when entries are
+    /// created, which saves the requests [`Self::put`] lists. Chainable like
+    /// [`Self::with_hash_prefix`]. For values rewritten all the time, such as
+    /// counters, where every write would leave a version behind.
+    ///
+    /// A [`crate::snapshot::ReadSnapshot`] can then return a value newer than its
+    /// moment. [`Self::delete`] still archives what it deletes, since
+    /// [`Self::restore`] needs it, and versions already archived stay.
+    ///
+    /// It is a property of this handle, not of what is stored: every process
+    /// writing to the collection has to use it.
+    pub const fn without_history(mut self) -> Self {
+        self.keeps_history = false;
         self
     }
 
@@ -361,11 +382,22 @@ impl Collection {
     /// Compare-and-swap write. `expected_etag = None` means "must not exist
     /// yet".
     ///
+    /// The value it replaces is archived first, under the etag it had, and
+    /// [`Self::get_version`] reads it back by that etag. That is what
+    /// [`crate::snapshot::ReadSnapshot`] sees the past by. An overwrite so costs
+    /// two more reads (the live value and its creation time) and two more writes
+    /// (the archive and its time) than one [`Self::without_history`], and a
+    /// creation one more write. Archived values stay until something prunes them:
+    /// see [`crate::GcConfig::history_max_age`], off by default.
+    ///
     /// # Errors
     ///
     /// Besides a failed write, when it would create an entry whose name is
     /// longer than 512 bytes. One already stored under such a name can still be
     /// read, overwritten, deleted and restored.
+    ///
+    /// Also when the value to be replaced can't be archived, one that can't be
+    /// decrypted among them: nothing was overwritten then.
     pub async fn put<T: Serialize>(
         &self,
         backend: &dyn Backend,
@@ -378,62 +410,79 @@ impl Collection {
         if expected_etag.is_none() {
             ensure_creatable(backend, &key, name, "entity name").await?;
         }
-        put_json(backend, &key, value, expected_etag, cipher).await
+        // Before the archive: a value that can't be stored replaces nothing.
+        let sealed = cipher.seal(&key, &encode(&key, value)?, CompressionStrategy::None)?;
+        if let Some(etag) = expected_etag
+            && self.archive_replaced(backend, cipher, name, etag).await? == Cas::Conflict
+        {
+            return Ok(Cas::Conflict);
+        }
+        let written_at_ms = now_ms();
+        let cas = backend.put_cas(&key, sealed, expected_etag).await?;
+        if expected_etag.is_none() && cas == Cas::Ok {
+            self.record_creation(backend, cipher, name, written_at_ms).await;
+        }
+        Ok(cas)
     }
 
-    /// Same compare-and-swap write as [`Self::put`], but archives whatever
-    /// value it's about to overwrite first — under the etag it had, so
-    /// [`Self::get_version`] can later fetch it back by that same etag.
-    /// `expected_etag = None` (fresh create) has nothing to archive, since
-    /// there's no prior value.
-    pub async fn put_versioned<T: Serialize>(
+    /// Archives the value `name` holds under `etag`, which the caller is about to
+    /// write over. `Conflict` if it doesn't hold that version: there is nothing
+    /// to write over then. Does nothing [`Self::without_history`].
+    ///
+    /// The write has to wait for this: [`crate::snapshot::ReadSnapshot::get`]
+    /// falls back to the live value when no version was archived after its moment,
+    /// so the new one must not be live before the old one is archived.
+    pub(crate) async fn archive_replaced(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
-        value: &T,
-        expected_etag: Option<&str>,
+        etag: &str,
     ) -> Result<Cas> {
-        if let Some(etag) = expected_etag {
-            let key = self.key(name)?;
-            // Uncached: against an older cached etag this would skip the archive,
-            // and the write below, checked by the store, would go through.
-            let (sealed, current_etag) = backend.get_uncached(&key).await?;
-            if current_etag.as_deref() == Some(etag) {
-                // Archived as bytes -- opened under the entry's key, resealed
-                // under the archive's -- not by deserializing into `T`. `T`
-                // here is the *new* value's type, and the value being archived
-                // is the old one: reading it as `T` failed outright whenever a
-                // field had been renamed or added without a default, which is
-                // exactly the write that most needs its predecessor kept.
-                // `Self::delete` already archived this way; this now matches it.
-                let plaintext = cipher.open(&key, &sealed)?;
-                // The `put` below waits for this: `ReadSnapshot::get` falls
-                // back to the live value whenever it finds no archived version
-                // retired after its `as_of_ms`, so a racing snapshot read must
-                // never observe the new value live before this archive has
-                // actually landed.
-                self.archive_version(backend, cipher, name, etag, &plaintext).await?;
-            }
+        if !self.keeps_history {
+            return Ok(Cas::Ok);
         }
-        let written_at_ms = now_ms();
-        let cas = self.put(backend, cipher, name, value, expected_etag).await?;
-        if expected_etag.is_none() && cas == Cas::Ok {
-            // A fresh create that actually landed -- see
-            // `Self::record_created_at`'s own doc comment for why this
-            // matters to `crate::snapshot::ReadSnapshot`.
+        let key = self.key(name)?;
+        // Uncached: an older cached version would pass for a conflict.
+        let (sealed, live_etag) = backend.get_uncached(&key).await?;
+        if live_etag.as_deref() != Some(etag) {
+            return Ok(Cas::Conflict);
+        }
+        // As bytes, not through the caller's type: that is the new value's, and
+        // the old one may not have its shape.
+        let plaintext = cipher.open(&key, &sealed).with_context(|| {
+            format!(
+                "{name} can't be decrypted, so no copy of it can be archived and it was not overwritten; \
+                 a collection without_history overwrites it"
+            )
+        })?;
+        self.archive_version(backend, cipher, name, etag, &plaintext)
+            .await
+            .with_context(|| format!("archiving {name} before overwriting it; it was not overwritten"))?;
+        Ok(Cas::Ok)
+    }
+
+    /// Records that `name` was created at `at_ms`, now that it is stored. Does
+    /// nothing [`Self::without_history`].
+    ///
+    /// Without it an entry created after a snapshot, and with no archived version
+    /// to rule that out, would pass for one that already existed. `at_ms` is
+    /// taken before the entry is written, so no version of it is older than that.
+    /// Best-effort, since the entry is stored by now.
+    pub(crate) async fn record_creation(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, at_ms: u64) {
+        if !self.keeps_history {
+            return;
+        }
+        let recorded = async {
             let record = CreatedAt {
-                created_at_ms: written_at_ms,
+                created_at_ms: at_ms,
                 last_created_at_ms: None,
             };
-            if !matches!(
-                put_json(backend, &self.created_at_key(name)?, &record, None, cipher).await,
-                Ok(Cas::Ok)
-            ) {
-                self.record_created_at(backend, cipher, name, written_at_ms).await;
-            }
+            put_json(backend, &self.created_at_key(name)?, &record, None, cipher).await
+        };
+        if !matches!(recorded.await, Ok(Cas::Ok)) {
+            self.record_created_at(backend, cipher, name, at_ms).await;
         }
-        Ok(cas)
     }
 
     /// Where [`Self::created_at_key`] puts every creation time.
@@ -447,15 +496,9 @@ impl Collection {
     }
 
     /// Records that `name`, which has a creation time already, was created again
-    /// at `at_ms` -- closes [`crate::snapshot::ReadSnapshot::get`]'s one
-    /// documented phantom-read gap: without this, an entity created after a
-    /// snapshot's `as_of_ms` and never modified since has no `.history/`
-    /// entry to rule that out, and would incorrectly appear to have
-    /// already existed at that moment.
-    ///
-    /// `at_ms` is taken before the entry is written, so no version of it is
-    /// older than that. Best-effort, since the entry is stored by now: without
-    /// this record `ReadSnapshot::get` takes the entry for the one before it.
+    /// at `at_ms`, taken before the entry was written. Best-effort, as
+    /// [`Self::record_creation`]: without this record `ReadSnapshot::get` takes
+    /// the entry for the one before it.
     async fn record_created_at(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, at_ms: u64) {
         let recorded = async {
             let key = self.created_at_key(name)?;
@@ -568,10 +611,9 @@ impl Collection {
         Ok(etag.map(|_| record.last()))
     }
 
-    /// When `name` was first created via [`Self::put_versioned`], if known
-    /// -- `None` if it was never recorded (written only via plain
-    /// [`Self::put`], created before this tracking existed, or its record
-    /// couldn't be written). Deleting the entry and creating it again doesn't
+    /// When `name` was first created, if known -- `None` if it was never recorded
+    /// (created [`Self::without_history`], by a transaction, or with `put` or
+    /// `update` before 0.8.0, or its record couldn't be written). Deleting the entry and creating it again doesn't
     /// change it.
     pub async fn created_at(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<Option<u64>> {
         let record = self.creation(backend, cipher, name).await?;
@@ -600,8 +642,8 @@ impl Collection {
     /// Records when the `etag` version of `name` was archived, alongside
     /// the archive itself -- a companion object, not a field on the
     /// archive's own payload, so this stays entirely orthogonal to what `T`
-    /// is (both [`Self::put_versioned`]'s archiving and
-    /// [`Self::archive_for_delete`]'s can write one the same way).
+    /// is (both [`Self::archive_replaced`] and
+    /// [`Self::archive_for_delete`] can write one the same way).
     ///
     /// Written before the version is replaced or deleted, and an error keeps
     /// that from happening: [`crate::snapshot::ReadSnapshot`] would answer with
@@ -913,6 +955,10 @@ impl Collection {
     /// bring it back. This is what removes an entry [`Self::delete`] refuses
     /// because it can't be decrypted -- damaged, or sealed under a key that is
     /// lost. Its tombstone records the delete, with nothing to restore.
+    ///
+    /// That is about the value it deletes. The ones [`Self::put`] and
+    /// [`Self::update`] had replaced before stay archived: remove them with
+    /// [`Self::list_versions`] and [`Self::forget_history_version`].
     ///
     /// # Errors
     ///
@@ -1363,13 +1409,15 @@ impl Collection {
     /// hand back a value that was never stored. That guarantee is what the
     /// `T: Clone` bound pays for: `mutate` works on a copy.
     ///
-    /// A new entry's name has the same limit as in [`Self::put`].
+    /// The value replaced is archived, at the cost and with the errors of
+    /// [`Self::put`], and a new entry's name has the same limit. Answering
+    /// [`Update::Keep`] costs nothing but the read.
     pub async fn update<T, F>(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, mutate: F) -> Result<T>
     where
         T: Clone + Serialize + DeserializeOwned + Default,
         F: FnMut(&mut T) -> Result<Update>,
     {
-        update_at_key(backend, cipher, &self.key(name)?, Some(name), mutate).await
+        update_at_key(backend, cipher, &self.key(name)?, Some((self, name)), mutate).await
     }
 
     /// Every name currently stored, in ascending name order.
@@ -1559,7 +1607,7 @@ impl Collection {
     /// Every archived etag for `name`, sorted. One ending in `.2`, `.3` and so
     /// on is an older value that had the same etag as a later one. There is deliberately no
     /// "rollback" method — restoring an old version is just [`Self::get_version`]
-    /// followed by [`Self::put_versioned`], composed by the caller.
+    /// followed by [`Self::put`], composed by the caller.
     pub async fn list_versions(&self, backend: &dyn Backend, name: &str) -> Result<Vec<String>> {
         let scan_prefix = format!("{}/", self.history_prefix(name)?);
         let mut etags: Vec<String> = list_all_keys(backend, &scan_prefix)
@@ -1691,7 +1739,7 @@ impl Collection {
 
 /// A single JSON object at one fixed key — no name dimension, unlike
 /// [`Collection`]. For server-wide config where there's exactly one of the
-/// thing, not a set of them.
+/// thing, not a set of them. It keeps no history: what a write replaces is gone.
 #[derive(Debug, Clone, Copy)]
 pub struct Singleton {
     pub key: &'static str,
@@ -1737,13 +1785,14 @@ impl Singleton {
 
 /// The CAS read-modify-write loop behind [`Collection::update`] and
 /// [`Singleton::update`] -- the two differ only in how they arrive at a
-/// key, so the retry contract lives here once instead of in both. `name` is the
-/// caller-supplied part of it, if it has one.
+/// key and in whether they keep history, so the retry contract lives here once
+/// instead of in both. `entry` is the collection and the name `key` is for, if
+/// it is one's.
 async fn update_at_key<T, F>(
     backend: &dyn Backend,
     cipher: &Cipher,
     key: &str,
-    name: Option<&str>,
+    entry: Option<(&Collection, &str)>,
     mut mutate: F,
 ) -> Result<T>
 where
@@ -1761,12 +1810,11 @@ where
         if mutate(&mut next)? == Update::Keep {
             return Ok(stored);
         }
-        if let Some(name) = name
-            && etag.is_none()
-        {
-            validate_new_name(name, "entity name")?;
-        }
-        match put_json(backend, key, &next, etag.as_deref(), cipher).await? {
+        let written = match entry {
+            Some((collection, name)) => collection.put(backend, cipher, name, &next, etag.as_deref()).await?,
+            None => put_json(backend, key, &next, etag.as_deref(), cipher).await?,
+        };
+        match written {
             Cas::Ok => return Ok(next),
             // Someone else wrote between our read and our put, so the value
             // `mutate` just produced was derived from stale input and gets

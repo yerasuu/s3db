@@ -14,10 +14,11 @@ use syn::{Data, DeriveInput, Fields, Lit, Meta, parse_macro_input};
 
 /// Container attribute: `#[entity(collection = "...")]`, optional
 /// `#[entity(suffix = "...")]` (defaults to `.json`, same as
-/// `Collection::new`).
+/// `Collection::new`) and `#[entity(without_history)]`.
 struct ContainerArgs {
     collection: String,
     suffix: Option<String>,
+    without_history: bool,
 }
 
 /// One `#[entity(index)]`/`#[entity(index(segment = "base64"))]` field —
@@ -75,7 +76,8 @@ enum Segment {
 /// Attributes:
 ///
 /// - `#[entity(collection = "...")]` on the struct, required, with an optional
-///   `suffix = "..."` (default `.json`).
+///   `suffix = "..."` (default `.json`), and `without_history` for `put` not to
+///   archive the values it replaces (`Collection::without_history`).
 /// - `#[entity(key)]` on one field, required: the entry's name.
 /// - `#[entity(index)]` on any field, for a unique secondary index, optionally
 ///   `index(segment = "base64", root = "...", kind = "...", pointer_field = "...")`.
@@ -218,6 +220,11 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let collection = match &container.suffix {
         Some(suffix) => quote! { ::s3db::Collection::new_with_suffix(#collection_prefix, #suffix) },
         None => quote! { ::s3db::Collection::new(#collection_prefix) },
+    };
+    let collection = if container.without_history {
+        quote! { #collection.without_history() }
+    } else {
+        collection
     };
     let indexes = expand_indexes(&input, collection_prefix, &index_fields);
 
@@ -468,6 +475,7 @@ fn to_camel(field_name: &str) -> String {
 fn parse_container_args(input: &DeriveInput) -> syn::Result<ContainerArgs> {
     let mut collection = None;
     let mut suffix = None;
+    let mut without_history = false;
     for attr in &input.attrs {
         if !attr.path().is_ident("entity") {
             continue;
@@ -491,10 +499,19 @@ fn parse_container_args(input: &DeriveInput) -> syn::Result<ContainerArgs> {
                 suffix = Some(lit.value());
                 return Ok(());
             }
-            Err(meta.error("unsupported #[entity(...)] key, expected \"collection\" or \"suffix\""))
+            if meta.path.is_ident("without_history") {
+                without_history = true;
+                return Ok(());
+            }
+            Err(meta
+                .error("unsupported #[entity(...)] key, expected \"collection\", \"suffix\" or \"without_history\""))
         })?;
     }
     let collection = collection
         .ok_or_else(|| syn::Error::new_spanned(input, "#[derive(Entity)] requires #[entity(collection = \"...\")]"))?;
-    Ok(ContainerArgs { collection, suffix })
+    Ok(ContainerArgs {
+        collection,
+        suffix,
+        without_history,
+    })
 }

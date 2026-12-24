@@ -84,9 +84,7 @@ async fn an_overwritten_value_is_archived_under_its_own_etag() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, etag) = reused(dir.path()).await;
 
-    let cas = DOCS
-        .put_versioned(&backend, &cipher(), "acct", &3u32, Some(&etag))
-        .await;
+    let cas = DOCS.put(&backend, &cipher(), "acct", &3u32, Some(&etag)).await;
     assert_eq!(cas.unwrap(), Cas::Ok);
     assert_both_kept(&backend, &etag).await;
 

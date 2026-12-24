@@ -100,7 +100,7 @@ async fn bucket(dir: &Path) -> (Arc<Bucket>, KeyRing) {
 async fn put(backend: &dyn Backend, cipher: &Cipher, collection: &Collection, name: &str, value: u32) {
     let (_, etag) = collection.get::<u32>(backend, cipher, name).await.unwrap();
     let cas = collection
-        .put_versioned(backend, cipher, name, &value, etag.as_deref())
+        .put(backend, cipher, name, &value, etag.as_deref())
         .await
         .unwrap();
     assert_eq!(cas, Cas::Ok);

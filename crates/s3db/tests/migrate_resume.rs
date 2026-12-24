@@ -588,7 +588,7 @@ async fn people_with_history(root: &Path) -> (Arc<Faulty>, Arc<dyn Backend>, Arc
             full_name: next.to_string(),
         };
         let cas = PEOPLE
-            .put_versioned(backend.as_ref(), &cipher, name, &next, etag.as_deref())
+            .put(backend.as_ref(), &cipher, name, &next, etag.as_deref())
             .await
             .unwrap();
         assert_eq!(cas, Cas::Ok);
@@ -722,7 +722,7 @@ async fn a_history_spanning_several_pages_is_rewritten_whole() {
             full_name: format!("A{n}"),
         };
         PEOPLE
-            .put_versioned(backend.as_ref(), &cipher, "a", &next, etag.as_deref())
+            .put(backend.as_ref(), &cipher, "a", &next, etag.as_deref())
             .await
             .unwrap();
     }

@@ -7,11 +7,15 @@
 //! for a full-bucket backup, just at the single-entity scale a snapshot
 //! actually operates at.
 //!
-//! It only sees the past of what was replaced with
-//! [`Collection::put_versioned`] or removed with [`Collection::delete`], the
-//! two that archive. [`Collection::put`], [`Collection::update`], transactions
-//! and [`Collection::delete_without_archive`] keep no history: a snapshot
-//! opened before one of them answers with the newer value, or with none.
+//! It sees the past of what [`Collection::put`], [`Collection::update`],
+//! [`crate::put_with_index`] and [`Collection::delete`] replaced or removed,
+//! since they archive it. These keep no history: transactions
+//! ([`crate::txn::run`], [`crate::run_update`],
+//! [`crate::AtomicBackend::commit_batch`]), a collection
+//! [`Collection::without_history`], [`Collection::delete_without_archive`], an
+//! expiry that isn't [`crate::ExpiryConfig::soft`], and `put` and `update`
+//! before 0.8.0. A snapshot opened before one of them answers with the newer
+//! value, or with none.
 //!
 //! A [`ReadSnapshot`] only works for as long as the versions it needs stay
 //! in `.history/` -- nothing here prevents pruning by itself.
@@ -107,10 +111,9 @@ impl ReadSnapshot {
     /// snapshot was taken, so the current live value is the answer -- *unless* the version
     /// found, archived or live, belongs to an entry that didn't exist yet at
     /// `as_of_ms`: created after it, or created again after a delete. The
-    /// creation time [`Collection::put_versioned`] and [`Collection::restore`]
-    /// record rules that phantom read out. Where it isn't known (written only
-    /// via plain [`Collection::put`], or by a release up to 0.6.3) the version
-    /// found is the answer all the same.
+    /// creation time [`Collection::put`] and [`Collection::restore`]
+    /// record rules that phantom read out. Where it isn't known (see
+    /// [`Collection::created_at`]) the version found is the answer all the same.
     ///
     /// Every read goes past the caches ([`Backend::get_uncached`]): what another
     /// process wrote before the snapshot was opened is part of it, and the time

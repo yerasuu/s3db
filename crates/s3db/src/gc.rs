@@ -36,9 +36,10 @@ pub struct GcConfig {
     pub tombstone_purge_age: Duration,
     /// If `Some`, prunes `.history/` entries older than this -- `None`
     /// (the default) leaves history pruning to whatever else already
-    /// manages it (or never, if nothing does). Until something prunes them,
-    /// the values of deleted entries stay in `.history/`: a delete is not
-    /// erasure.
+    /// manages it (or never, if nothing does). Every value [`Collection::put`]
+    /// and [`Collection::update`] replace goes to `.history/`, so without it a
+    /// collection grows by one object per write, plus a small record. The values
+    /// of deleted entries stay there too: a delete is not erasure.
     #[serde(with = "crate::serde_duration::optional")]
     pub history_max_age: Option<Duration>,
 }
@@ -65,7 +66,7 @@ pub struct GcReport {
 /// each pass does; safe to call repeatedly and concurrently with normal
 /// traffic -- every step here is the same best-effort, idempotent operation
 /// `Collection` itself already exposes, just driven periodically instead of
-/// only at the moment of the original `delete`/`put_versioned` call.
+/// only at the moment of the original `delete`/`put` call.
 ///
 /// # Errors
 ///
@@ -109,8 +110,18 @@ pub async fn sweep(
         let leases = snapshot::list_leases(backend, cipher).await?;
         let max_age_ms = max_age.as_millis() as u64;
         for name in collection.list_history_names(backend).await? {
-            let mut live_etag = None;
+            // An overwrite or a delete that didn't land leaves the live value
+            // archived under the time of that attempt. The next one finds that
+            // archive instead of writing its own, and moves the time up before
+            // the value goes. So the live etag is read before any time: a version
+            // that isn't live by then never is again, and its time is final. And
+            // before any tombstone, since whoever deleted it has already stored
+            // theirs.
+            let (_, live_etag) = backend.get_uncached(&collection.key(&name)?).await?;
             for version in collection.list_versions(backend, &name).await? {
+                if live_etag.as_ref() == Some(&version) {
+                    continue;
+                }
                 // Every read that a version is pruned by is uncached: another
                 // process may have archived or deleted the entry since.
                 let Some(HistoryTimestamp { archived_at_ms, .. }) = collection
@@ -128,20 +139,6 @@ pub async fn sweep(
                 });
                 if protected {
                     continue; // a live ReadSnapshot might still need this version
-                }
-                // An overwrite or a delete that didn't land leaves the live
-                // value archived, and the next `delete` finds that archive
-                // instead of writing its own. It may do so after the tombstone
-                // is read below and before the version goes, so the only safe
-                // answer is to keep it. Read once and before any tombstone: a
-                // value that isn't live by then never is again, and whoever
-                // deleted it has already stored the tombstone.
-                let live_etag = match &live_etag {
-                    Some(etag) => etag,
-                    None => live_etag.insert(backend.get_uncached(&collection.key(&name)?).await?.1),
-                };
-                if live_etag.as_ref() == Some(&version) {
-                    continue;
                 }
                 // Read here and not from the list taken above: a `delete`
                 // may have landed since. An archive can be older than the

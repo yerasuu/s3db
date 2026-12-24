@@ -115,6 +115,10 @@ pub struct ExpiryConfig {
     /// a TTL exists to reclaim space, and archiving the value it was told to
     /// get rid of reclaims none of it. Turn it on for data whose expiry is a
     /// retention policy rather than a cleanup.
+    ///
+    /// Either way the values the entry had before its last one stay archived,
+    /// until [`crate::GcConfig::history_max_age`] or unless the collection is
+    /// [`Collection::without_history`].
     pub soft: bool,
 }
 

@@ -84,11 +84,11 @@ async fn sweep_prunes_old_history_when_enabled() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put_versioned(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
     let (_, etag) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
-    coll.put_versioned(&backend, &cipher, "a", &Widget { count: 2 }, etag.as_deref())
+    coll.put(&backend, &cipher, "a", &Widget { count: 2 }, etag.as_deref())
         .await
         .unwrap();
     assert_eq!(coll.list_versions(&backend, "a").await.unwrap().len(), 1);
@@ -111,7 +111,7 @@ async fn sweep_never_prunes_history_a_live_snapshot_still_needs() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put_versioned(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
     let (_, etag) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
@@ -120,7 +120,7 @@ async fn sweep_never_prunes_history_a_live_snapshot_still_needs() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
-    coll.put_versioned(&backend, &cipher, "a", &Widget { count: 2 }, etag.as_deref())
+    coll.put(&backend, &cipher, "a", &Widget { count: 2 }, etag.as_deref())
         .await
         .unwrap();
 

@@ -45,6 +45,11 @@
 //! back in [`UpdateReport::overwrote_unlocked`] rather than being swallowed. A
 //! caller that never mixes the two never sees it.
 //!
+//! **No history.** Unlike [`crate::Collection::put`], a transaction doesn't
+//! archive the values it replaces nor record when it creates an entry: they are
+//! gone once it commits, and a [`crate::snapshot::ReadSnapshot`] opened before it
+//! answers with the new ones.
+//!
 //! The `files` engine of [`crate::LocalBackend`] can't hold both `a` and `a/b`, so
 //! there overwriting isn't enough. A transaction reserves the place of its keys as
 //! it commits: until it ends, creating a key that clashes with one of them fails,

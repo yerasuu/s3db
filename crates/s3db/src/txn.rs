@@ -58,6 +58,10 @@
 //! whole `.conf/txn/` bookkeeping trail. `TxnOp` itself stays create-only
 //! either way — a caller that specifically wants an atomic *update* batch
 //! calls [`crate::atomic::AtomicBackend::commit_batch`] directly.
+//!
+//! No creation time is recorded for the entries it creates, unlike with
+//! [`crate::Collection::put`]: a [`crate::snapshot::ReadSnapshot`] opened before
+//! the transaction may show them.
 
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome, as_atomic};
 use crate::backend::{Backend, Cas, is_refused};

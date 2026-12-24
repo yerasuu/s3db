@@ -21,10 +21,7 @@ async fn etag(backend: &Faulty) -> Option<String> {
 
 async fn put(backend: &Faulty, cipher: &Cipher, value: u32) {
     let etag = etag(backend).await;
-    let cas = USERS
-        .put_versioned(backend, cipher, "a", &value, etag.as_deref())
-        .await
-        .unwrap();
+    let cas = USERS.put(backend, cipher, "a", &value, etag.as_deref()).await.unwrap();
     assert_eq!(cas, Cas::Ok);
     tick().await;
 }
@@ -73,9 +70,7 @@ async fn a_failed_overwrite_does_not_date_the_one_that_lands_later() {
     put(&backend, &cipher, 1).await;
     let old = etag(&backend).await;
     backend.next(Op::Put, ENTRY, Fault::Fail);
-    let failed = USERS
-        .put_versioned(backend.as_ref(), &cipher, "a", &2u32, old.as_deref())
-        .await;
+    let failed = USERS.put(backend.as_ref(), &cipher, "a", &2u32, old.as_deref()).await;
     assert!(failed.is_err());
     tick().await;
 
@@ -132,7 +127,7 @@ async fn a_losing_overwrite_does_not_move_the_time_of_the_one_that_won() {
     let record = format!("users/.history/a/{old}.meta.json");
     backend.next(Op::Put, &record, Fault::After(Box::pin(wins)));
     let lost = USERS
-        .put_versioned(backend.as_ref(), &cipher, "a", &3u32, Some(&old))
+        .put(backend.as_ref(), &cipher, "a", &3u32, Some(&old))
         .await
         .unwrap();
     assert_eq!(lost, Cas::Conflict);
@@ -152,9 +147,7 @@ async fn an_overwrite_that_cannot_date_the_old_version_leaves_it() {
     let snapshot = open(&backend, &cipher).await;
     backend.next(Op::Put, &format!("users/.history/a/{old}.meta.json"), Fault::Fail);
 
-    let failed = USERS
-        .put_versioned(backend.as_ref(), &cipher, "a", &2u32, Some(&old))
-        .await;
+    let failed = USERS.put(backend.as_ref(), &cipher, "a", &2u32, Some(&old)).await;
     assert!(failed.is_err());
     put(&backend, &cipher, 2).await;
     assert_eq!(seen(&snapshot, &backend, &cipher).await, Some(1));
@@ -308,9 +301,7 @@ async fn a_value_archived_under_a_reused_etag_is_not_in_the_snapshot() {
                 backend.next(Op::Put, &key, Fault::After(Box::pin(async {})));
             }
             backend.next(Op::Put, &key, Fault::Fail);
-            let failed = USERS
-                .put_versioned(backend.as_ref(), &cipher, "a", &2u32, Some(&reused))
-                .await;
+            let failed = USERS.put(backend.as_ref(), &cipher, "a", &2u32, Some(&reused)).await;
             assert!(failed.is_err(), "{failure:?}");
             assert!(!backend.has_faults(), "{failure:?}");
             assert_eq!(seen(&snapshot, &backend, &cipher).await, Some(1), "{failure:?}");
@@ -419,7 +410,7 @@ async fn a_value_under_a_reused_etag_keeps_its_own_creation_time_after_a_cut_off
             USERS.delete(backend.as_ref(), &cipher, "a").await
         } else {
             USERS
-                .put_versioned(backend.as_ref(), &cipher, "a", &3u32, Some(&etag))
+                .put(backend.as_ref(), &cipher, "a", &3u32, Some(&etag))
                 .await
                 .map(|_| ())
         };

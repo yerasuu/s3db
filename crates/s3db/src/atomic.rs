@@ -13,8 +13,9 @@
 //! insert itself into it (see that method for why the caches must do the
 //! latter).
 
-use crate::backend::Backend;
+use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
+use crate::clock::now_ms;
 use crate::collection::Collection;
 use crate::index::SecondaryIndex;
 use crate::naming::ensure_creatable;
@@ -101,6 +102,10 @@ pub(crate) fn as_atomic(backend: &dyn Backend) -> Option<&dyn AtomicBackend> {
 /// indexed value leaves the old value's pointer in place, still resolving to
 /// this row: [`SecondaryIndex::release`] it afterwards.
 ///
+/// The row it replaces is archived just before the transaction, at the cost and
+/// with the errors of [`Collection::put`], unless the collection is
+/// [`Collection::without_history`]. The pointer keeps no history.
+///
 /// Either value has the limits of [`crate::put_json`], [`crate::MAX_OBJECT_BYTES`]
 /// among them.
 ///
@@ -135,7 +140,15 @@ pub async fn put_with_index<T: Serialize, P: Serialize>(
     let index_key = index.key(index_raw)?;
     let index_sealed = cipher.seal(&index_key, &encode(&index_key, pointer)?, CompressionStrategy::None)?;
 
-    atomic
+    // Outside the batch: an archive of a value that ends up not being replaced
+    // does no harm, and it may already exist.
+    if let Some(etag) = expected_etag
+        && collection.archive_replaced(backend, cipher, name, etag).await? == Cas::Conflict
+    {
+        return Ok(BatchOutcome::Conflict);
+    }
+    let written_at_ms = now_ms();
+    let outcome = atomic
         .commit_batch(vec![
             BatchOp::Put {
                 key: row_key,
@@ -148,5 +161,9 @@ pub async fn put_with_index<T: Serialize, P: Serialize>(
                 expected_etag: index_expected_etag.map(str::to_string),
             },
         ])
-        .await
+        .await?;
+    if expected_etag.is_none() && outcome == BatchOutcome::Applied {
+        collection.record_creation(backend, cipher, name, written_at_ms).await;
+    }
+    Ok(outcome)
 }

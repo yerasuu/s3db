@@ -27,7 +27,7 @@ fn cipher() -> Cipher {
 }
 
 async fn create(backend: &dyn Backend, name: &str, value: u32) {
-    let cas = USERS.put_versioned(backend, &cipher(), name, &value, None).await;
+    let cas = USERS.put(backend, &cipher(), name, &value, None).await;
     assert_eq!(cas.unwrap(), Cas::Ok);
 }
 
@@ -92,7 +92,10 @@ async fn bucket(root: &Path) -> (LocalBackend, u64) {
         expire_at(&backend, name, at).await;
     }
     USERS.delete(&backend, &cipher(), "gone").await.unwrap();
-    let cas = USERS.put(&backend, &cipher(), "plain", &1u32, None).await;
+    let cas = USERS
+        .without_history()
+        .put(&backend, &cipher(), "plain", &1u32, None)
+        .await;
     assert_eq!(cas.unwrap(), Cas::Ok);
     // So that a time recorded by the restore can't pass for the original.
     tokio::time::sleep(Duration::from_millis(5)).await;

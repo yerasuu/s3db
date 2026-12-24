@@ -511,3 +511,38 @@ async fn generic_code_can_spawn_the_operations_of_any_entity() {
     });
     assert_eq!(found.await.unwrap().unwrap().username, "alice");
 }
+
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize, Entity)]
+#[entity(collection = "visits", without_history)]
+struct Visits {
+    #[entity(key)]
+    page: String,
+    count: u64,
+}
+
+#[tokio::test]
+async fn an_entity_keeps_history_unless_it_says_otherwise() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher(dir.path());
+    let mut widget = Widget {
+        id: "home".into(),
+        owner: None,
+    };
+    let mut visits = Visits {
+        page: "home".into(),
+        count: 1,
+    };
+    widget.put(&backend, &cipher, None).await.unwrap();
+    visits.put(&backend, &cipher, None).await.unwrap();
+    widget.owner = Some("ana".into());
+    visits.count = 2;
+    let (_, etag) = Widget::get(&backend, &cipher, "home").await.unwrap();
+    widget.put(&backend, &cipher, etag.as_deref()).await.unwrap();
+    let (_, etag) = Visits::get(&backend, &cipher, "home").await.unwrap();
+    visits.put(&backend, &cipher, etag.as_deref()).await.unwrap();
+
+    let versions = Widget::COLLECTION.list_versions(&backend, "home").await.unwrap();
+    assert_eq!(versions.len(), 1);
+    let versions = Visits::COLLECTION.list_versions(&backend, "home").await.unwrap();
+    assert!(versions.is_empty());
+}

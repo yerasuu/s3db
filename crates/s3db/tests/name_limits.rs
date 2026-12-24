@@ -49,12 +49,6 @@ async fn nothing_is_created_under_a_name_over_the_limit() {
     for name in [&long_name(), &accented, &nested] {
         assert_eq!(name.len(), LIMIT + 1);
         assert_too_long(NOTES.put(backend, cipher, name, &1u32, None).await.unwrap_err());
-        assert_too_long(
-            NOTES
-                .put_versioned(backend, cipher, name, &1u32, None)
-                .await
-                .unwrap_err(),
-        );
         let created = NOTES
             .update(backend, cipher, name, |value: &mut u32| {
                 *value = 1;
@@ -95,7 +89,7 @@ async fn an_entry_stored_under_a_longer_name_stays_usable() {
         NOTES.put(backend, cipher, name, &2u32, None).await.unwrap(),
         Cas::Conflict
     );
-    let overwritten = NOTES.put_versioned(backend, cipher, name, &2u32, etag.as_deref()).await;
+    let overwritten = NOTES.put(backend, cipher, name, &2u32, etag.as_deref()).await;
     assert_eq!(overwritten.unwrap(), Cas::Ok);
     let updated = NOTES
         .update(backend, cipher, name, |value: &mut u32| {

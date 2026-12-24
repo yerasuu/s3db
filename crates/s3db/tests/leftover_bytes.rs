@@ -130,7 +130,7 @@ async fn an_entry_with_leftovers_is_neither_read_nor_migrated() {
     let cipher = Arc::new(Cipher::from_key(&[7; 32], Default::default()));
     let value = Tags { tags: vec!["a".into()] };
     DOCS.put(backend.as_ref(), &cipher, "one", &value, None).await.unwrap();
-    let (key, _size) = backend.list_prefix("docs/").await.unwrap().remove(0);
+    let key = DOCS.key("one").unwrap();
     let mut plain = rmp_serde::to_vec_named(&value).unwrap();
     plain.push(0xc0);
     let damaged = cipher.seal(&key, &plain, CompressionStrategy::None).unwrap();

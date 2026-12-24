@@ -13,13 +13,10 @@ async fn the_history_of_a_name_leaves_out_the_names_nested_under_it() {
     let (backend, cipher) = Faulty::new(dir.path());
     let mut archived = Vec::new();
     for name in ["acme", "acme/web"] {
-        REPOS
-            .put_versioned(backend.as_ref(), &cipher, name, &1u32, None)
-            .await
-            .unwrap();
+        REPOS.put(backend.as_ref(), &cipher, name, &1u32, None).await.unwrap();
         let (_, etag) = REPOS.get::<u32>(backend.as_ref(), &cipher, name).await.unwrap();
         REPOS
-            .put_versioned(backend.as_ref(), &cipher, name, &2u32, etag.as_deref())
+            .put(backend.as_ref(), &cipher, name, &2u32, etag.as_deref())
             .await
             .unwrap();
         archived.push((name, etag.unwrap()));

@@ -225,7 +225,7 @@ async fn an_overwrite_archives_the_value_another_process_wrote() {
     assert_eq!(cached, Some(1), "the caches are in play");
 
     let cas = SESSIONS
-        .put_versioned(s.ours.as_ref(), &s.cipher, "a", &3u32, Some(&etag))
+        .put(s.ours.as_ref(), &s.cipher, "a", &3u32, Some(&etag))
         .await
         .unwrap();
     assert_eq!(cas, Cas::Ok);
@@ -332,9 +332,7 @@ async fn the_history_sweep_keeps_the_archive_of_a_live_value_it_had_not_seen() {
     SESSIONS.get::<u32>(s.ours.as_ref(), &s.cipher, "a").await.unwrap();
     let etag = overwrite(&s, 2).await;
     theirs.next(Op::Put, "sessions/a.json", Fault::Fail);
-    let failed = SESSIONS
-        .put_versioned(theirs.as_ref(), &s.cipher, "a", &3u32, Some(&etag))
-        .await;
+    let failed = SESSIONS.put(theirs.as_ref(), &s.cipher, "a", &3u32, Some(&etag)).await;
     assert!(failed.is_err());
 
     let (other, cipher) = (theirs.clone(), s.cipher.clone());
@@ -354,7 +352,7 @@ async fn the_history_sweep_goes_by_the_time_another_process_recorded() {
     let s = setup(dir.path());
     let theirs = s.theirs.as_ref();
     let etag = overwrite(&s, 1).await;
-    let cas = SESSIONS.put_versioned(theirs, &s.cipher, "a", &2u32, Some(&etag)).await;
+    let cas = SESSIONS.put(theirs, &s.cipher, "a", &2u32, Some(&etag)).await;
     assert_eq!(cas.unwrap(), Cas::Ok);
     let time_key = format!("sessions/.history/a/{etag}.meta.json");
     let (recorded, time_etag) = get_json::<serde_json::Value>(theirs, &time_key, &s.cipher)
@@ -562,7 +560,7 @@ async fn a_backup_holds_the_creation_time_another_process_recorded() {
     let theirs = s.theirs.as_ref();
     let unseen = SESSIONS.created_at(s.ours.as_ref(), &s.cipher, "a").await.unwrap();
     assert_eq!(unseen, None);
-    let cas = SESSIONS.put_versioned(theirs, &s.cipher, "a", &1u32, None).await;
+    let cas = SESSIONS.put(theirs, &s.cipher, "a", &1u32, None).await;
     assert_eq!(cas.unwrap(), Cas::Ok);
     let created = SESSIONS.created_at(theirs, &s.cipher, "a").await.unwrap();
     assert!(created.is_some());
@@ -762,15 +760,12 @@ async fn a_restore_reads_the_backup_that_has_the_id_now() {
         };
 
         // `a` lives, `b` and `d` are deleted; `d` leaves only a time and a deadline.
-        SESSIONS.put_versioned(source, c, "a", &1u32, None).await.unwrap();
+        SESSIONS.put(source, c, "a", &1u32, None).await.unwrap();
         let replaced = source.get("sessions/a.json").await.unwrap().1.unwrap();
-        SESSIONS
-            .put_versioned(source, c, "a", &2u32, Some(&replaced))
-            .await
-            .unwrap();
-        SESSIONS.put_versioned(source, c, "b", &1u32, None).await.unwrap();
+        SESSIONS.put(source, c, "a", &2u32, Some(&replaced)).await.unwrap();
+        SESSIONS.put(source, c, "b", &1u32, None).await.unwrap();
         SESSIONS.delete(source, c, "b").await.unwrap();
-        SESSIONS.put_versioned(source, c, "d", &1u32, None).await.unwrap();
+        SESSIONS.put(source, c, "d", &1u32, None).await.unwrap();
         set_expiry(source, c, &SESSIONS, "d", FIRST).await.unwrap();
         SESSIONS.delete_without_archive(source, c, "d").await.unwrap();
         set_expiry(source, c, &SESSIONS, "a", FIRST).await.unwrap();
@@ -797,11 +792,8 @@ async fn a_restore_reads_the_backup_that_has_the_id_now() {
 
         delete_backup(backup.theirs.as_ref(), "b1").await.unwrap();
         let (_, etag) = SESSIONS.get::<u32>(source, c, "a").await.unwrap();
-        SESSIONS
-            .put_versioned(source, c, "a", &3u32, etag.as_deref())
-            .await
-            .unwrap();
-        SESSIONS.put_versioned(source, c, "b", &5u32, None).await.unwrap();
+        SESSIONS.put(source, c, "a", &3u32, etag.as_deref()).await.unwrap();
+        SESSIONS.put(source, c, "b", &5u32, None).await.unwrap();
         SESSIONS.delete(source, c, "b").await.unwrap();
         for name in ["a", "d"] {
             set_expiry(source, c, &SESSIONS, name, SECOND).await.unwrap();
@@ -849,9 +841,7 @@ async fn seen(s: &Setup, snap: &ReadSnapshot) -> Option<u32> {
 }
 
 async fn replace(s: &Setup, etag: Option<&str>, value: u32) {
-    let cas = SESSIONS
-        .put_versioned(s.theirs.as_ref(), &s.cipher, "a", &value, etag)
-        .await;
+    let cas = SESSIONS.put(s.theirs.as_ref(), &s.cipher, "a", &value, etag).await;
     assert_eq!(cas.unwrap(), Cas::Ok);
 }
 
@@ -866,7 +856,7 @@ async fn a_snapshot_goes_by_the_time_another_process_recorded() {
         if attempt_failed {
             s.theirs.next(Op::Put, "sessions/a.json", Fault::Fail);
             let failed = SESSIONS
-                .put_versioned(s.theirs.as_ref(), &s.cipher, "a", &2u32, Some(&etag))
+                .put(s.theirs.as_ref(), &s.cipher, "a", &2u32, Some(&etag))
                 .await;
             assert!(failed.is_err());
         }

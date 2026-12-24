@@ -52,7 +52,7 @@ async fn snapshot_sees_the_value_as_of_its_own_moment_not_later_writes() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    coll.put_versioned(&backend, &cipher, "a", &Widget { count: 1 }, None)
+    coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
         .await
         .unwrap();
     let (_, etag1) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
@@ -67,7 +67,7 @@ async fn snapshot_sees_the_value_as_of_its_own_moment_not_later_writes() {
 
     // Written *after* the snapshot was opened -- must not be visible
     // through it.
-    coll.put_versioned(&backend, &cipher, "a", &Widget { count: 2 }, etag1.as_deref())
+    coll.put(&backend, &cipher, "a", &Widget { count: 2 }, etag1.as_deref())
         .await
         .unwrap();
 
@@ -81,7 +81,7 @@ async fn snapshot_sees_the_value_as_of_its_own_moment_not_later_writes() {
 
 /// The one documented phantom-read gap: an entity created *after* the
 /// snapshot's own moment, never modified since, has no `.history/` entry to
-/// rule it out. `Collection::created_at` (recorded by `put_versioned` at
+/// rule it out. `Collection::created_at` (recorded by `put` at
 /// first create) is what closes it.
 #[tokio::test]
 async fn snapshot_does_not_see_an_entity_created_after_it_was_opened() {
@@ -98,7 +98,7 @@ async fn snapshot_does_not_see_an_entity_created_after_it_was_opened() {
 
     // Created *after* the snapshot was opened, and never touched again --
     // exactly the case with no history entry to place it in time.
-    coll.put_versioned(&backend, &cipher, "brand-new", &Widget { count: 1 }, None)
+    coll.put(&backend, &cipher, "brand-new", &Widget { count: 1 }, None)
         .await
         .unwrap();
 
@@ -113,15 +113,14 @@ async fn snapshot_does_not_see_an_entity_created_after_it_was_opened() {
     assert_eq!(live, Some(Widget { count: 1 }));
 }
 
-/// A plain `Collection::put` (no versioning, no creation tracking) can't be
-/// ruled out either way -- `created_at` is `None`, so this falls back to
+/// An entry created without history (no creation time) can't be ruled out either way -- `created_at` is `None`, so this falls back to
 /// the live value exactly as it did before this fix, not a new false
 /// negative.
 #[tokio::test]
 async fn snapshot_falls_back_to_the_live_value_when_creation_time_is_unknown() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
-    let coll = Collection::new("widgets");
+    let coll = Collection::new("widgets").without_history();
 
     let snap = ReadSnapshot::open(&backend, &cipher, Duration::from_secs(60))
         .await

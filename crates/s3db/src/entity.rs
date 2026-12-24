@@ -36,7 +36,8 @@ pub trait Entity: Serialize + DeserializeOwned + Default + Send + Sync {
     }
 
     /// Compare-and-swap write. `expected_etag = None` means "must not exist
-    /// yet" -- see [`Collection::put`]. Claims no index.
+    /// yet" -- see [`Collection::put`], also for the history it keeps. Claims no
+    /// index.
     fn put(
         &self,
         backend: &dyn Backend,
