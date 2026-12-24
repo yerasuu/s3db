@@ -5,9 +5,11 @@
 //! equivalent of opening a `psql` shell. A caller migrating off a relational
 //! database gives that up on the day of the cutover; this gives it back.
 //!
-//! Read-only apart from `rm`, `rebind` and `migrate-bootstrap`, which need
-//! `--yes` or `--apply`: `rm` deletes an object, `rebind` writes one back
-//! re-sealed and `migrate-bootstrap` rewrites `.conf/encryption.json`.
+//! Read-only apart from `rm`, `rebind`, `migrate-bootstrap` and `compat apply`.
+//! The first three need `--yes` or `--apply`: `rm` deletes an object, `rebind`
+//! writes one back re-sealed and `migrate-bootstrap` rewrites
+//! `.conf/encryption.json`. `compat apply` runs the steps of
+//! [`s3db::compat::apply`], and deletes only with `--delete`.
 //!
 //! The commands that decrypt (`rebind` among them) work only on a single-key
 //! bucket with encryption enabled: not on a `key_rotation` keyring one, nor on
@@ -21,6 +23,8 @@
 //! `S3DB_PASSPHRASE` and never from an argument: an
 //! argument lands in shell history and in every `ps` listing on the machine.
 
+#[path = "shared/compat.rs"]
+mod compat;
 #[path = "../msgpack.rs"]
 mod msgpack;
 mod shared;
@@ -50,6 +54,19 @@ commands:
                           rewrap a bucket bootstrapped before the data key was
                           wrapped: same key, no object re-encrypted. Prints the
                           current config (keep a copy) unless --apply is given
+  compat check [--quick]  which releases wrote what is in the bucket and what it
+                          needs. Writes nothing. Without S3DB_PASSPHRASE, only
+                          what needs no key; --quick skips reading the start of
+                          every object, and with it the sealed formats
+  compat apply [--steps a,b] [--collections p,q] [--max-age-secs N] [--delete]
+                          run the steps (default: all but remove-wal):
+                          recover-transactions, recover-updates, settle-deletes
+                          (on the collections given by prefix), reseal,
+                          remove-wal (needs --delete). Transactions younger than
+                          --max-age-secs (default 300) are left, and block the rest
+  compat config <file.json>
+                          print a JSON config with the keys of older releases
+                          renamed; the file isn't changed
 
 backend:
   --local <dir>           a `local` driver directory, of either engine
@@ -83,6 +100,13 @@ fn printable_error(text: &str) -> String {
 
 async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The one command that reads a file instead of a bucket.
+    if let [command, sub, path] = args.as_slice()
+        && command == "compat"
+        && sub == "config"
+    {
+        return compat::convert_config(path);
+    }
     let (backend, rest) = parse_backend(&args).await?;
     let Some((command, operands)) = rest.split_first() else {
         bail!("{USAGE}");
@@ -98,6 +122,14 @@ async fn run() -> Result<()> {
         "rm" => rm(&backend, operands).await,
         "rebind" => rebind(&backend, operands).await,
         "migrate-bootstrap" => migrate_bootstrap(&backend, operands).await,
+        "compat" => {
+            // `check` also works without the key, on what needs none.
+            let cipher = match std::env::var_os("S3DB_PASSPHRASE") {
+                Some(_) => Some(cipher_for(&backend).await?),
+                None => None,
+            };
+            compat::run(&backend, cipher, operands).await
+        }
         "--help" | "-h" | "help" => {
             println!("{USAGE}");
             Ok(())

@@ -389,3 +389,91 @@ async fn shows_a_value_set_aside_and_deletes_it() {
     assert!(rm.success, "{}", rm.stderr);
     assert_eq!(backend.get(aside).await.unwrap().1, None);
 }
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A bucket that v0.7.1 wrote and left work halfway in, see `tests/compat.rs`.
+#[test]
+fn compat_checks_and_upgrades_a_bucket_of_v0_7_1() {
+    const FIXTURE_PASSPHRASE: &str = "compat fixture passphrase";
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compat/v0.7.1/files-xchacha");
+    copy_dir(&fixture, dir.path());
+    let before = std::fs::read(dir.path().join("users/ana.json")).unwrap();
+
+    let checked = run(dir.path(), Some(FIXTURE_PASSPHRASE), &["compat", "check"]);
+    let text = &checked.stdout;
+    assert!(checked.success, "{text}");
+    for expected in [
+        "Blocker: UnfinishedTransactions",
+        "Blocker: UnfinishedMigration in items",
+        "Optional: WriteAheadRecords",
+        "[compat apply --steps recover-updates]",
+        "a release at or before v0.7.1 wrote here",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    assert_eq!(std::fs::read(dir.path().join("users/ana.json")).unwrap(), before);
+
+    // Without the key it still lists what needs none.
+    let keyless = run(dir.path(), None, &["compat", "check", "--quick"]);
+    let text = &keyless.stdout;
+    assert!(keyless.success && text.contains("records weren't opened"), "{text}");
+    assert!(text.contains("WriteAheadRecords"), "{text}");
+
+    // The migration still blocks: the command says so and fails.
+    let blocked = run(
+        dir.path(),
+        Some(FIXTURE_PASSPHRASE),
+        &["compat", "apply", "--max-age-secs", "0", "--collections", "users"],
+    );
+    let text = &blocked.stdout;
+    assert!(!blocked.success, "{text}");
+    assert!(text.contains("recover-updates        done, 1 changed"), "{text}");
+    assert!(text.contains("settle-deletes         REFUSED"), "{text}");
+
+    let steps = run(
+        dir.path(),
+        Some(FIXTURE_PASSPHRASE),
+        &["compat", "apply", "--steps", "remove-wal", "--delete"],
+    );
+    assert!(!steps.success, "the migration blocks this step too");
+    let unknown = run(
+        dir.path(),
+        Some(FIXTURE_PASSPHRASE),
+        &["compat", "apply", "--steps", "everything"],
+    );
+    assert!(unknown.stderr.contains("unknown step"));
+}
+
+#[test]
+fn compat_config_prints_the_file_with_its_keys_renamed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.json");
+    std::fs::write(&path, r#"{"gc": {"history_max_age": 5000}, "session": {"ttl": 3}}"#).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_s3db-inspect"))
+        .args(["compat", "config", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let printed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(printed["gc"]["history_max_age_ms"], 5000);
+    assert_eq!(printed["session"]["ttl"], 3);
+    let notes = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        notes.contains("renamed history_max_age to history_max_age_ms"),
+        "{notes}"
+    );
+    assert!(notes.contains("left session.ttl"), "{notes}");
+}
