@@ -8,7 +8,7 @@
 
 use crate::backend::Backend;
 use crate::cipher::Cipher;
-use crate::payload::{MAX_OBJECT_BYTES, get_json};
+use crate::payload::{MAX_OBJECT_BYTES, get_json, get_json_uncached};
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
@@ -123,7 +123,15 @@ impl BatchLoader {
         for key in keys {
             // No result at all is a fetch task that panicked, not a missing key.
             let result = loaded.remove(&key).context("its fetch died");
-            out.push(result.flatten().with_context(|| format!("couldn't load {key}"))?);
+            let value = match result.flatten() {
+                // A cache may still remember as absent a key created since, so
+                // only the store can say a listed one was deleted.
+                Ok(None) => get_json_uncached::<T>(backend.as_ref(), &key, cipher)
+                    .await
+                    .map(|(value, etag)| etag.is_some().then_some(value)),
+                other => other,
+            };
+            out.push(value.with_context(|| format!("couldn't load {key}"))?);
         }
         Ok(out)
     }

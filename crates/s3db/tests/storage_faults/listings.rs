@@ -4,7 +4,7 @@
 use crate::faulty::{Fault, Faulty, Op};
 use s3db::batch_loader::MemoryBudget;
 use s3db::cipher::SALT_LEN;
-use s3db::{Backend, Cipher, Collection, MultiIndex, Segment};
+use s3db::{Backend, CacheConfig, CachedBackend, Cipher, Collection, MultiIndex, RequestCache, Segment};
 use std::sync::Arc;
 
 static USERS: Collection = Collection::new("users");
@@ -86,4 +86,32 @@ async fn an_entry_deleted_while_listing_is_left_out() {
         assert_eq!(listing.unwrap(), [1]);
     }
     assert!(!faulty.has_faults());
+}
+
+#[tokio::test]
+async fn an_entry_a_cache_remembers_as_absent_is_not_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (faulty, cipher, _) = seeded(dir.path()).await;
+    let store: Arc<dyn Backend> = faulty;
+    let caches: [Arc<dyn Backend>; 2] = [
+        Arc::new(CachedBackend::new(Arc::clone(&store), CacheConfig::default())),
+        Arc::new(RequestCache::new(Arc::clone(&store))),
+    ];
+    for cache in &caches {
+        for key in [USERS.key("cid").unwrap(), BY_ROLE.entry_key("admin", "cid").unwrap()] {
+            assert_eq!(cache.get(&key).await.unwrap().1, None);
+        }
+    }
+    // Written by another process, which the caches can't know about.
+    USERS.put(store.as_ref(), &cipher, "cid", &3u32, None).await.unwrap();
+    BY_ROLE
+        .add(store.as_ref(), &cipher, "admin", "cid", &3u32)
+        .await
+        .unwrap();
+
+    for cache in &caches {
+        for listing in listed(cache, &cipher).await {
+            assert_eq!(listing.unwrap(), [1, 2, 3]);
+        }
+    }
 }

@@ -39,6 +39,10 @@
 
 ### Collections and maintenance
 
+- `Collection::list_all`, `find_all` and `MultiIndex::members_with` no longer leave
+  out, without an error, an entry that `CachedBackend` or `RequestCache` remembers as
+  absent, read before another process created it. A listed key that reads as
+  missing is now read again from the store.
 - A `delete` that isn't confirmed is no longer lost when `key_rotation::reencrypt`
   rewrites the entry just before the delete is recorded: the entry stayed, with
   its delete taken for done. Each delete reads the entry once more for this.
