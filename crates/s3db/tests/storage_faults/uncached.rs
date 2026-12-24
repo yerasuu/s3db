@@ -5,6 +5,7 @@ use crate::faulty::{Fault, Faulty, Op};
 use s3db::backup::{backup_blobs, backup_collection, delete_backup, restore_blobs, restore_collection};
 use s3db::gc::sweep;
 use s3db::migrate::migrate_entries;
+use s3db::snapshot::ReadSnapshot;
 use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry};
 use s3db::{
     Backend, Blob, Cas, Cipher, Collection, ExpiryConfig, GcConfig, NoopMetrics, PurgeState, RequestCache,
@@ -717,4 +718,96 @@ async fn a_restore_reads_the_backup_that_has_the_id_now() {
         SESSIONS.restore::<u32>(to, c, "b").await.unwrap();
         assert_eq!(SESSIONS.get::<u32>(to, c, "b").await.unwrap().0, Some(5), "{resumed}");
     }
+}
+
+/// A snapshot taken now, with what the other process does next later than it.
+async fn snapshot(s: &Setup) -> ReadSnapshot {
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let snap = ReadSnapshot::open(s.ours.as_ref(), &s.cipher, Duration::from_secs(60))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    snap
+}
+
+async fn seen(s: &Setup, snap: &ReadSnapshot) -> Option<u32> {
+    let got = snap.get::<u32>(s.ours.as_ref(), &s.cipher, &SESSIONS, "a").await;
+    got.unwrap()
+}
+
+async fn replace(s: &Setup, etag: Option<&str>, value: u32) {
+    let cas = SESSIONS
+        .put_versioned(s.theirs.as_ref(), &s.cipher, "a", &value, etag)
+        .await;
+    assert_eq!(cas.unwrap(), Cas::Ok);
+}
+
+/// Cached, the time of the version is missing or is that of an attempt to
+/// replace it that didn't land, and either way the newer value is taken.
+#[tokio::test]
+async fn a_snapshot_goes_by_the_time_another_process_recorded() {
+    for attempt_failed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = setup(dir.path());
+        let etag = overwrite(&s, 1).await;
+        if attempt_failed {
+            s.theirs.next(Op::Put, "sessions/a.json", Fault::Fail);
+            let failed = SESSIONS
+                .put_versioned(s.theirs.as_ref(), &s.cipher, "a", &2u32, Some(&etag))
+                .await;
+            assert!(failed.is_err());
+        }
+        let cached = SESSIONS.version_timestamp(s.ours.as_ref(), &s.cipher, "a", &etag).await;
+        assert_eq!(cached.unwrap().is_some(), attempt_failed);
+
+        let snap = snapshot(&s).await;
+        replace(&s, Some(&etag), 2).await;
+        assert_eq!(seen(&s, &snap).await, Some(1), "attempt failed: {attempt_failed}");
+    }
+}
+
+#[tokio::test]
+async fn a_snapshot_sees_what_another_process_wrote_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    let etag = overwrite(&s, 1).await;
+    SESSIONS.get::<u32>(s.ours.as_ref(), &s.cipher, "a").await.unwrap();
+    replace(&s, Some(&etag), 2).await;
+
+    let snap = snapshot(&s).await;
+    assert_eq!(seen(&s, &snap).await, Some(2));
+}
+
+#[tokio::test]
+async fn a_snapshot_does_not_see_what_another_process_created_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    let cached = SESSIONS.created_at(s.ours.as_ref(), &s.cipher, "a").await;
+    assert_eq!(cached.unwrap(), None);
+
+    let snap = snapshot(&s).await;
+    replace(&s, None, 1).await;
+    assert_eq!(seen(&s, &snap).await, None);
+}
+
+/// An etag used again gets its archive written over, as `local` buckets from
+/// 0.6.3 have.
+#[tokio::test]
+async fn a_snapshot_reads_the_archive_as_another_process_left_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    let etag = overwrite(&s, 1).await;
+    let snap = snapshot(&s).await;
+    replace(&s, Some(&etag), 2).await;
+    let cached = SESSIONS
+        .get_version::<u32>(s.ours.as_ref(), &s.cipher, "a", &etag)
+        .await;
+    assert_eq!(cached.unwrap(), Some(1));
+
+    let archive = format!("sessions/.history/a/{etag}.json");
+    let (_, archived) = s.theirs.get(&archive).await.unwrap();
+    put_json(s.theirs.as_ref(), &archive, &9u32, archived.as_deref(), &s.cipher)
+        .await
+        .unwrap();
+    assert_eq!(seen(&s, &snap).await, Some(9));
 }

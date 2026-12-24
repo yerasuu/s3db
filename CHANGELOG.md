@@ -15,6 +15,10 @@
 
 ### Fixes
 
+- With a cache in front of the bucket, `ReadSnapshot::get` no longer shows a
+  value replaced before the snapshot was opened, or one written or created after
+  it, because of what this process had cached. It now reads each version's time
+  from the bucket every time.
 - With a cache in front of the bucket, `backup_collection` no longer copies what
   another process has replaced, or misses what it has created, and
   `restore_collection` no longer resumes from an outdated cursor, which wrote a

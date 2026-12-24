@@ -17,7 +17,7 @@
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
-use crate::collection::{Collection, PurgeState};
+use crate::collection::{Collection, HistoryTimestamp, PurgeState};
 use crate::snapshot;
 use anyhow::Result;
 use std::time::Duration;
@@ -113,8 +113,8 @@ pub async fn sweep(
             for version in collection.list_versions(backend, &name).await? {
                 // Every read that a version is pruned by is uncached: another
                 // process may have archived or deleted the entry since.
-                let Some(archived_at_ms) = collection
-                    .version_timestamp_uncached(backend, cipher, &name, &version)
+                let Some(HistoryTimestamp { archived_at_ms, .. }) = collection
+                    .version_times_uncached(backend, cipher, &name, &version)
                     .await?
                 else {
                     continue; // no companion timestamp -- can't safely judge its age, leave it

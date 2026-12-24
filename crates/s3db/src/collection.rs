@@ -542,15 +542,16 @@ impl Collection {
     }
 
     /// When `name` was last created, whether for the first time or after a
-    /// delete. `None` as in [`Self::created_at`].
+    /// delete. `None` as in [`Self::created_at`]. Uncached, or a snapshot would
+    /// show an entry another process has created since it was opened.
     pub(crate) async fn last_created_at(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
     ) -> Result<Option<u64>> {
-        let record = self.creation(backend, cipher, name).await?;
-        Ok(record.map(|record| record.last()))
+        let (record, etag) = get_json_uncached::<CreatedAt>(backend, &self.created_at_key(name)?, cipher).await?;
+        Ok(etag.map(|_| record.last()))
     }
 
     /// When `name` was first created via [`Self::put_versioned`], if known
@@ -835,18 +836,19 @@ impl Collection {
         Ok(times.map(|times| times.archived_at_ms))
     }
 
-    /// [`Self::version_timestamp`] for deciding whether to prune that version: a
-    /// failed attempt to replace it leaves an earlier time than the real one.
-    pub(crate) async fn version_timestamp_uncached(
+    /// [`Self::version_times`] for deciding by them whether to prune or to show
+    /// that version: a failed attempt to replace it leaves an earlier time than
+    /// the real one, which another process moves once it does replace it.
+    pub(crate) async fn version_times_uncached(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
         etag: &str,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<HistoryTimestamp>> {
         let key = self.history_timestamp_key(name, etag)?;
         let (times, found) = get_json_uncached::<HistoryTimestamp>(backend, &key, cipher).await?;
-        Ok(found.map(|_| times.archived_at_ms))
+        Ok(found.map(|_| times))
     }
 
     /// [`Self::version_timestamp`], with the creation time next to it.

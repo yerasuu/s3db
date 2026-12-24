@@ -27,7 +27,7 @@ use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{Collection, HistoryTimestamp};
-use crate::payload::{delete_object, get_json, list_all_keys, open_json, put_json};
+use crate::payload::{delete_object, get_json, get_json_uncached, list_all_keys, open_json, put_json};
 use anyhow::Result;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -112,6 +112,11 @@ impl ReadSnapshot {
     /// via plain [`Collection::put`], or by a release up to 0.6.3) the version
     /// found is the answer all the same.
     ///
+    /// Every read goes past the caches ([`Backend::get_uncached`]): what another
+    /// process wrote before the snapshot was opened is part of it, and the time
+    /// of a version can be moved, or its archive written over, after this process
+    /// read it.
+    ///
     /// O(versions of `name`) -- this walks every archived version, since
     /// they aren't necessarily contiguous or bisectable (a version with no
     /// companion timestamp is simply skipped, not treated as an ordering
@@ -127,11 +132,14 @@ impl ReadSnapshot {
         // on archives it first, so it is in the listing. Not opened yet, since
         // it may have another shape than the version wanted.
         let live_key = collection.key(name)?;
-        let live = backend.get(&live_key).await?;
+        let live = backend.get_uncached(&live_key).await?;
         let versions = collection.list_versions(backend, name).await?;
         let mut earliest_after: Option<(HistoryTimestamp, String)> = None;
         for version in versions {
-            let Some(times) = collection.version_times(backend, cipher, name, &version).await? else {
+            let Some(times) = collection
+                .version_times_uncached(backend, cipher, name, &version)
+                .await?
+            else {
                 continue;
             };
             if times.archived_at_ms <= self.as_of_ms {
@@ -153,7 +161,9 @@ impl ReadSnapshot {
             return Ok(None); // didn't exist yet at as_of_ms
         }
         if let Some((_, version)) = earliest_after {
-            return collection.get_version(backend, cipher, name, &version).await;
+            let key = collection.history_key(name, &version)?;
+            let (value, etag) = get_json_uncached::<T>(backend, &key, cipher).await?;
+            return Ok(etag.is_some().then_some(value));
         }
 
         // No version was retired after `as_of_ms`, and `name` either
