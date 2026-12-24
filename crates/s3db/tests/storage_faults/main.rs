@@ -6,6 +6,7 @@ mod coalescer;
 mod collection_delete;
 mod faulty;
 mod gc_race;
+mod gc_refused;
 mod history;
 mod listings;
 mod migrate_deletes;

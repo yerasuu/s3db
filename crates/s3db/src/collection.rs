@@ -190,6 +190,15 @@ pub(crate) enum SoftPurge {
     Raced,
 }
 
+/// How one [`Collection::try_forget_tombstone`] ended.
+pub(crate) enum Forgotten {
+    Removed,
+    /// There was no `Purged` tombstone, or somebody changed or removed it first.
+    Kept,
+    /// The delete failed, so whether it landed is unknown.
+    Unconfirmed(anyhow::Error),
+}
+
 /// Deletes the object at `key` only if it still is the generation `etag`
 /// names, or what `reencrypt` or a migration rewrote that one as; `true` once
 /// neither is there.
@@ -1348,17 +1357,44 @@ impl Collection {
     /// on a `Pending` tombstone: removing the record while the underlying
     /// delete still isn't confirmed would destroy the one durable sign that
     /// a retry is still owed.
-    pub async fn forget_tombstone(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<()> {
+    ///
+    /// `true` if this call removed the record. `false` if there was nothing for
+    /// it to remove: no tombstone, a `Pending` one, or one that a restore, a new
+    /// delete or another sweep changed or removed first.
+    ///
+    /// # Errors
+    ///
+    /// When the tombstone can't be read, or its delete isn't confirmed: the
+    /// record may still be there. On a backend without [`Backend::delete_cas`]
+    /// it always is.
+    pub async fn forget_tombstone(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<bool> {
+        match self.try_forget_tombstone(backend, cipher, name).await? {
+            Forgotten::Removed => Ok(true),
+            Forgotten::Kept => Ok(false),
+            Forgotten::Unconfirmed(error) => Err(error.context(format!("removing the tombstone of {name}"))),
+        }
+    }
+
+    /// [`Self::forget_tombstone`], telling a refused delete from a failed read:
+    /// a sweep goes on after the first.
+    pub(crate) async fn try_forget_tombstone(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+    ) -> Result<Forgotten> {
         let tombstone_key = self.tombstone_key(name)?;
         let (tombstone, etag) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await?;
-        if let Some(etag) = etag
-            && tombstone.purge_state == PurgeState::Purged
-        {
-            // By its etag because the entry may have been created and deleted
-            // again since: that tombstone is a new one, and still needed.
-            let _ = backend.delete_cas(&tombstone_key, &etag).await;
-        }
-        Ok(())
+        let Some(etag) = etag.filter(|_| tombstone.purge_state == PurgeState::Purged) else {
+            return Ok(Forgotten::Kept);
+        };
+        // By its etag because the entry may have been created and deleted
+        // again since: that tombstone is a new one, and still needed.
+        Ok(match backend.delete_cas(&tombstone_key, &etag).await {
+            Ok(Cas::Ok) => Forgotten::Removed,
+            Ok(Cas::Conflict) => Forgotten::Kept,
+            Err(error) => Forgotten::Unconfirmed(error),
+        })
     }
 
     /// Best-effort removal of one archived history version and its

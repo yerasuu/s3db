@@ -92,6 +92,7 @@
     none may now need `migrate_history` too.
   - `Collection` has a private field: build it with `new`, `new_with_suffix` or
     `new_owned`, not with a literal.
+
 - Deletes no longer hide that they failed: `SecondaryIndex::release_typed` and
   `MultiIndex::remove` return `Result<()>`, an error meaning that the claim or the
   member may still be there. `SecondaryIndex::try_release_typed` and
@@ -103,6 +104,12 @@
     write `let _ = index.remove(...).await;` to go on ignoring it.
   - After `delete_object(...).await?` the key can still be there: it is gone if
     the outcome's `confirmed` equals its `attempted`.
+
+- `Collection::forget_tombstone` returns `bool`, whether it removed the tombstone,
+  and an error if the delete was refused or not confirmed. It used to answer `Ok(())`
+  whatever happened. Where a backend without `Backend::delete_cas` is expected, handle
+  that error. `GcReport` has a new public field, `tombstones_forget_failed`: code that
+  builds or destructures one has to name it.
 
 The stored format doesn't change: tables, logs and history of v0.7.x open as they are.
 
@@ -265,6 +272,11 @@ The stored format doesn't change: tables, logs and history of v0.7.x open as the
   before a sweep runs. Each rewritten entry costs one more read, and its nonce is
   computed as in `reencrypt`. `Collection::restore` also works on such an entry
   after the migration was killed.
+
+- `gc::sweep` counts in `GcReport::tombstones_forgotten` only the tombstones it
+  removed. It also counted those whose delete was refused, as on a store without
+  conditional deletes, or that a later delete had replaced. The refused ones are now
+  in `tombstones_forget_failed`, with a warning in the log, and don't stop the sweep.
 
 - `gc::sweep` no longer prunes a version that is replaced while it runs, if an
   earlier attempt to replace it had failed longer than `history_max_age` ago. A

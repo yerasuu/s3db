@@ -17,7 +17,7 @@
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
-use crate::collection::{Collection, HistoryTimestamp, PurgeState};
+use crate::collection::{Collection, Forgotten, HistoryTimestamp, PurgeState};
 use crate::snapshot;
 use anyhow::Result;
 use std::time::Duration;
@@ -58,7 +58,12 @@ impl Default for GcConfig {
 pub struct GcReport {
     pub tombstones_retried: usize,
     pub tombstones_purged_now: usize,
+    /// Tombstone records this sweep removed.
     pub tombstones_forgotten: usize,
+    /// Tombstone records past [`GcConfig::tombstone_purge_age`] whose removal the
+    /// backend refused or didn't confirm. The next sweep tries again; on a backend
+    /// without [`Backend::delete_cas`] none is ever removed.
+    pub tombstones_forget_failed: usize,
     pub history_versions_pruned: usize,
 }
 
@@ -73,6 +78,9 @@ pub struct GcReport {
 /// A tombstone that can't be read doesn't stop the rest of the sweep: the first
 /// such failure is returned once it is over. The history of that entry is kept,
 /// since nothing tells which version [`Collection::restore`] needs.
+///
+/// A tombstone whose delete or removal the backend refuses is not an error: it
+/// shows in the [`GcReport`], and as a warning in the log.
 pub async fn sweep(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -98,8 +106,16 @@ pub async fn sweep(
                 if now.saturating_sub(tombstone.deleted_at_ms) <= config.tombstone_purge_age.as_millis() as u64 {
                     continue;
                 }
-                collection.forget_tombstone(backend, cipher, &name).await?;
-                report.tombstones_forgotten += 1;
+                match collection.try_forget_tombstone(backend, cipher, &name).await? {
+                    Forgotten::Removed => report.tombstones_forgotten += 1,
+                    Forgotten::Kept => {}
+                    // Not an error of the sweep: where the backend has no
+                    // conditional delete, no sweep would ever succeed again.
+                    Forgotten::Unconfirmed(error) => {
+                        report.tombstones_forget_failed += 1;
+                        tracing::warn!(target: "s3db::gc", collection = %collection.prefix, name = %crate::redact::name(&name), cause = %crate::redact::cause(error.as_ref()), "couldn't remove an old tombstone");
+                    }
+                }
             }
         }
     }
