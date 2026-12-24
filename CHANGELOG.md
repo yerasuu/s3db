@@ -168,6 +168,11 @@
   that error. `GcReport` has a new public field, `tombstones_forget_failed`: code that
   builds or destructures one has to name it.
 
+- `Collection::forget_history_version` returns `bool`, whether there was such a version
+  to remove, and an error if its delete was refused or not confirmed: the version may
+  still be there. It used to answer `Ok(())` whatever happened. `GcReport` has another
+  new public field, `history_versions_prune_failed`.
+
 The stored format doesn't change: tables, logs, history and deadlines of v0.7.x open as they are.
 
 - `backup`: `backup_collection`, `restore_collection`, `backup_blobs` and
@@ -354,6 +359,14 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   removed. It also counted those whose delete was refused, as on a store without
   conditional deletes, or that a later delete had replaced. The refused ones are now
   in `tombstones_forget_failed`, with a warning in the log, and don't stop the sweep.
+
+- `gc::sweep` and `Collection::forget_history_version`: an archived version whose delete
+  fails keeps the record of when it was archived, so the next sweep tries again. That
+  record was removed anyway, and without it no sweep ever pruned the version. The sweep
+  counts it in `GcReport::history_versions_prune_failed`, with a warning in the log, and
+  no longer in `history_versions_pruned`. Each version pruned costs one more list
+  request. Versions that already lost their record are still not pruned: remove them
+  with `list_versions` and `forget_history_version`.
 
 - `Collection::retry_pending_purge` no longer answers `true`, nor `gc::sweep` counts
   the delete in `tombstones_purged_now`, when a `restore` or a new `delete` changed

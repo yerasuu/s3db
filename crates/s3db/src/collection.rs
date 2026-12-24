@@ -9,7 +9,9 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::migrate::is_unfinished_rewrite;
 use crate::naming::{ensure_creatable, validate_path};
-use crate::payload::{decode, delete_best_effort, encode, get_json, get_json_uncached, list_all_keys, put_json};
+use crate::payload::{
+    decode, delete_best_effort, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, put_json,
+};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1441,13 +1443,33 @@ impl Collection {
         })
     }
 
-    /// Best-effort removal of one archived history version and its
-    /// companion timestamp -- for a maintenance sweep pruning old
-    /// versions. Never touches `name`'s live object.
-    pub async fn forget_history_version(&self, backend: &dyn Backend, name: &str, version: &str) -> Result<()> {
-        delete_best_effort(backend, &self.history_key(name, version)?).await;
-        delete_best_effort(backend, &self.history_timestamp_key(name, version)?).await;
-        Ok(())
+    /// Removes one archived version of `name` for good, and the record of when
+    /// it was archived. Never touches `name`'s live object.
+    ///
+    /// `true` if the version was there and is gone. `false` if there was none;
+    /// a time record left without its version is removed all the same. Two calls
+    /// for one version at the same time may both answer `true`.
+    ///
+    /// Failing to remove the time record is no error: it holds nothing of the
+    /// value, and calling this again removes it.
+    ///
+    /// # Errors
+    ///
+    /// When the backend can't be asked for the version, or doesn't confirm its
+    /// delete: it may still be there. Its time is kept then, so that
+    /// [`crate::gc::sweep`] can still tell its age and tries again.
+    pub async fn forget_history_version(&self, backend: &dyn Backend, name: &str, version: &str) -> Result<bool> {
+        let key = self.history_key(name, version)?;
+        let timestamp_key = self.history_timestamp_key(name, version)?;
+        // A delete is confirmed for an absent key too. Listed instead of read, so
+        // as not to download a value only to delete it.
+        let found = backend
+            .list_page(&key, None, 1)
+            .await
+            .with_context(|| format!("looking for {key} before deleting it"))?;
+        delete_confirmed(backend, &key).await?;
+        delete_best_effort(backend, &timestamp_key).await;
+        Ok(found.entries.first().is_some_and(|(first, _)| *first == key))
     }
 
     /// Read-modify-write of one entry under CAS, retrying the read when it

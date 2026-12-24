@@ -1,9 +1,9 @@
-//! What `gc::sweep` counts when the store refuses a request, or somebody else
-//! changes the tombstone first.
+//! What `gc::sweep` counts and leaves to the next one when the store refuses a
+//! request, or somebody else gets there first.
 
 use crate::faulty::{Fault, Faulty, Op};
 use s3db::gc::sweep;
-use s3db::{Cipher, Collection, GcConfig, GcReport, PurgeState};
+use s3db::{Backend, Cipher, Collection, GcConfig, GcReport, PurgeState};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -135,4 +135,73 @@ async fn a_purge_another_sweep_recorded_first_is_settled() {
     assert!(!backend.has_faults());
     let tombstones = WIDGETS.list_tombstones(backend.as_ref(), &cipher).await.unwrap();
     assert_eq!(tombstones[0].1.purge_state, PurgeState::Purged);
+}
+
+/// Overwrites `a` and returns the archived version and its key.
+async fn archive_one(backend: &Faulty, cipher: &Cipher) -> (String, String) {
+    create(backend, cipher, 1).await;
+    let etag = backend.get(ENTRY).await.unwrap().1.unwrap();
+    WIDGETS.put(backend, cipher, "a", &2u32, Some(&etag)).await.unwrap();
+    let archive = format!("widgets/.history/a/{etag}.json");
+    (etag, archive)
+}
+
+/// Sweeps with every archived version past its age.
+async fn prune_now(backend: &Faulty, cipher: &Cipher) -> (usize, usize) {
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let config = GcConfig {
+        history_max_age: Some(Duration::ZERO),
+        ..GcConfig::default()
+    };
+    let report = sweep(backend, cipher, &WIDGETS, &config).await.unwrap();
+    assert!(!backend.has_faults(), "the sweep never got to the injected fault");
+    (report.history_versions_pruned, report.history_versions_prune_failed)
+}
+
+#[tokio::test]
+async fn a_version_the_store_does_not_delete_is_pruned_by_the_next_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let (version, archive) = archive_one(&backend, &cipher).await;
+
+    backend.next(Op::Delete, &archive, Fault::Fail);
+    assert_eq!(prune_now(&backend, &cipher).await, (0, 1));
+    assert_eq!(WIDGETS.list_versions(backend.as_ref(), "a").await.unwrap(), [version]);
+
+    assert_eq!(prune_now(&backend, &cipher).await, (1, 0));
+    assert!(WIDGETS.list_versions(backend.as_ref(), "a").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn forgetting_a_version_says_whether_it_was_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let b = backend.as_ref();
+    let (version, archive) = archive_one(b, &cipher).await;
+    let time = async || WIDGETS.version_timestamp(b, &cipher, "a", &version).await.unwrap();
+
+    backend.next(Op::Delete, &archive, Fault::Fail);
+    assert!(WIDGETS.forget_history_version(b, "a", &version).await.is_err());
+    assert!(time().await.is_some());
+
+    assert!(WIDGETS.forget_history_version(b, "a", &version).await.unwrap());
+    assert_eq!(time().await, None);
+    assert!(
+        !WIDGETS.forget_history_version(b, "a", &version).await.unwrap(),
+        "already gone"
+    );
+}
+
+/// As when the delete of the value landed and only its reply was lost.
+#[tokio::test]
+async fn forgetting_a_version_that_is_gone_removes_the_time_it_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let b = backend.as_ref();
+    let (version, archive) = archive_one(b, &cipher).await;
+    b.delete(&archive).await.unwrap();
+
+    assert!(!WIDGETS.forget_history_version(b, "a", &version).await.unwrap());
+    let time = WIDGETS.version_timestamp(b, &cipher, "a", &version).await.unwrap();
+    assert_eq!(time, None);
 }

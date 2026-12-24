@@ -65,7 +65,11 @@ pub struct GcReport {
     /// backend refused or didn't confirm. The next sweep tries again; on a backend
     /// without [`Backend::delete_cas`] none is ever removed.
     pub tombstones_forget_failed: usize,
+    /// Archived versions this sweep removed.
     pub history_versions_pruned: usize,
+    /// Archived versions past [`GcConfig::history_max_age`] whose removal failed or
+    /// wasn't confirmed. The next sweep tries again those still there.
+    pub history_versions_prune_failed: usize,
 }
 
 /// Runs one sweep over `collection`. See this module's doc comment for what
@@ -80,8 +84,9 @@ pub struct GcReport {
 /// such failure is returned once it is over. The history of that entry is kept,
 /// since nothing tells which version [`Collection::restore`] needs.
 ///
-/// A tombstone whose delete or removal the backend refuses is not an error: it
-/// shows in the [`GcReport`], and as a warning in the log.
+/// A tombstone whose delete or removal the backend refuses is not an error, nor is
+/// an archived version it doesn't remove: they show in the [`GcReport`], and as a
+/// warning in the log.
 pub async fn sweep(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -170,8 +175,14 @@ pub async fn sweep(
                 if tombstone.and_then(|t| t.restore_etag).as_ref() == Some(&version) {
                     continue;
                 }
-                collection.forget_history_version(backend, &name, &version).await?;
-                report.history_versions_pruned += 1;
+                match collection.forget_history_version(backend, &name, &version).await {
+                    Ok(true) => report.history_versions_pruned += 1,
+                    Ok(false) => {} // another sweep got here first
+                    Err(error) => {
+                        report.history_versions_prune_failed += 1;
+                        tracing::warn!(target: "s3db::gc", collection = %collection.prefix, name = %crate::redact::name(&name), cause = %crate::redact::cause(error.as_ref()), "couldn't remove an old archived version");
+                    }
+                }
             }
         }
     }
