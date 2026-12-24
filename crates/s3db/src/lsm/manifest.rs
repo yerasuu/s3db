@@ -65,8 +65,8 @@ pub struct Generation {
     /// Drawn for each flush: two writers that start from the same manifest both
     /// count theirs as the next one. All zeros in the default.
     pub flush_id: [u8; 16],
-    /// [`super::LeaseRecord::generation`] of whoever wrote it, zero without a
-    /// lease. In a manifest, the highest there has been.
+    /// [`super::LeaseRecord::generation`] of whoever wrote it, zero if it
+    /// was v0.7.x or older, or had no lease then. In a manifest, the highest there has been.
     pub writer: u64,
 }
 

@@ -83,11 +83,21 @@
     timer with `Table::renew_lease`.
   - `open_read_only` doesn't change.
 - LSM tables: opening with `WriterAccess::SingleProcess` fails while another
-  writer holds a live lease on the table, or if the lease can't be read, at the
-  cost of one uncached read per open. An expired, released or absent lease opens
-  as before. A process that stops using a lease has to release it
-  (`Table::release_lease`) or wait out its TTL. It only looks when opening: a
-  lease acquired afterwards doesn't notice this writer.
+  writer holds a live lease on the table, or if the lease can't be read. An
+  expired, released or absent lease opens as before. A process that stops using a
+  lease has to release it (`Table::release_lease`) or wait out its TTL.
+- LSM tables: a `WriterAccess::SingleProcess` writer is replaced by whoever opens
+  the table after it, with a lease or without. It stores no lease that would have
+  to be renewed or that a crash would leave behind, so it doesn't keep the next
+  writer out; but two of them no longer mix their rows unnoticed:
+  - The next `flush` or `renew_lease` of the earlier handle fails with
+    `ErrorKind::Conflict` and publishes nothing, and the handle refuses writes from
+    then on. Rows it acknowledged since its last flush stay in its log.
+  - That log is refused at `Table::open`, even if the later writer never flushed.
+    Flush before moving a table to another host or `wal_path`.
+  - Opening writes `{root}/WRITER-LEASE.json` twice, and each flush reads it once.
+    `renew_lease`, which did nothing on such a table, reads it too.
+  - Processes on v0.7.x don't look at any of this: stop them first.
 - `WriterLease` is no longer `Clone`. Renew the lease of an open table with
   `Table::renew_lease` instead of through a copy, which left the table with a stale
   one. If `Table::open` fails, acquire the lease again: the same holder id gets it at

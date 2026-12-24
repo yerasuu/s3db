@@ -718,6 +718,7 @@ async fn a_second_handle_on_the_same_log_is_refused_until_the_first_is_gone() {
         .await
         .unwrap();
     let mut other = config(bucket(dir.path()), dir.path());
+    other.root = "other".to_string();
     other.wal_path = dir.path().join("other.wal");
     Table::open(other, WriterAccess::SingleProcess).await.unwrap();
 
@@ -848,16 +849,15 @@ async fn a_large_torn_tail_does_not_make_opening_slow() {
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
     table.put(b"big".to_vec(), vec![7; 8 * 1024 * 1024]).await.unwrap();
     drop(table);
+    // Before opening it again, which adds to the log after the large row.
+    let log = std::fs::read(wal_path(dir.path())).unwrap();
 
     let start = Instant::now();
     drop(open(dir.path()).await);
     let undamaged = start.elapsed();
 
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(wal_path(dir.path()))
-        .unwrap();
-    file.set_len(file.metadata().unwrap().len() - 10).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(wal_path(dir.path()), &log[..log.len() - 10]).unwrap();
     let start = Instant::now();
     let table = open(dir.path()).await;
     let torn = start.elapsed();

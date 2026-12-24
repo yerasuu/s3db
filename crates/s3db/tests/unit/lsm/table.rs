@@ -54,6 +54,10 @@ impl Backend for FaultyPutCas {
         self.inner.get(key).await
     }
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        // Opening the table writes too, to its lease.
+        if key.ends_with("/WRITER-LEASE.json") {
+            return self.inner.put_cas(key, body, expected_etag).await;
+        }
         if let Some(gate) = &self.gate {
             gate.entered.add_permits(1);
             // Dropped at once: one permit opens the gate for good.

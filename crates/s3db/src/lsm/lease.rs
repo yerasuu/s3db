@@ -23,7 +23,8 @@
 //!   acquire one is refused, loudly, at startup — rather than silently
 //!   becoming the corruption above. Opening a table to write takes the lease,
 //!   or [`WriterAccess::SingleProcess`] to say that no other process will,
-//!   which is refused while the bucket shows a live lease.
+//!   which is refused while the bucket shows a live lease, and stops writing at
+//!   its next flush if another writer opened the table after all.
 //! - **Any number of readers**, via [`Table::open_read_only`](super::Table::open_read_only),
 //!   which never creates a WAL and refuses writes, so a reader can't drift
 //!   into being an accidental second writer. A reader sees everything that has
@@ -54,9 +55,10 @@
 //!
 //! # What a writer that comes back finds
 //!
-//! Each acquisition is a new *generation*, and a table opened under one says so
-//! in its log, in the lease, and in the manifest of every flush. So once another
-//! holder has opened the table:
+//! Each acquisition is a new *generation*, and so is each
+//! [`WriterAccess::SingleProcess`] open. A table opened under one says so in its
+//! log, in the lease, and in the manifest of every flush. So once another writer
+//! has opened the table:
 //!
 //! - rows left unflushed in an earlier one's log are refused when it opens the
 //!   table again, whether the other one flushed or not: they would replace newer
@@ -64,6 +66,8 @@
 //! - an earlier one that is still running, unaware, can't publish on top of a
 //!   flush of the later one. That much is a fence, since the manifest is written
 //!   by CAS; only a flush that lands before the later one's first is not caught.
+//!   A `SingleProcess` one, with no renewal to learn it from, also reads the
+//!   stored lease before publishing, so that one is caught as well.
 
 use crate::backend::Backend;
 use crate::cipher::{Cipher, CompressionStrategy};
@@ -83,7 +87,8 @@ fn lease_key(root: &str) -> String {
 /// and a table copied or backed up should carry it (or visibly not).
 ///
 /// A released one stays, held by nobody and long expired, because the next
-/// holder needs its generation. Versions that don't know that take it over like
+/// holder needs its generation. [`WriterAccess::SingleProcess`] leaves the same,
+/// with its own generation. Versions that don't know that take it over like
 /// any expired lease, and start the generations over.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -157,37 +162,31 @@ pub enum WriterAccess {
     /// This process holds the table's lease, and any other one that asks for it
     /// is refused.
     Leased(WriterLease),
-    /// Only for a table that no other process can ever write: two writers
-    /// silently corrupt it.
+    /// Only for a table that no other process writes. Needs no renewal, and so
+    /// keeps nobody out: the last writer to open the table has it.
     ///
-    /// Opening reads the stored lease once, past any cache, and fails while it is
-    /// live, whoever holds it, or if it can't be read. So a process that used a
-    /// lease and didn't release it has to wait out its TTL before it can open
-    /// the table this way. That is all that is checked: nothing is stored, so a
-    /// lease acquired afterwards, or another `SingleProcess` writer, goes
-    /// unnoticed.
+    /// Opening fails while the stored lease is live, whoever holds it, or if it
+    /// can't be read. So a process that used a lease and didn't release it has to
+    /// wait out its TTL before it can open the table this way. A process that
+    /// opened it this way and died leaves nothing to wait for.
+    ///
+    /// Opening also records that this writer had the table. If another one opens
+    /// it afterwards, with a lease or like this, the earlier handle finds out at
+    /// its next [`Table::flush`](super::Table::flush) or
+    /// [`Table::renew_lease`](super::Table::renew_lease), which fails with an
+    /// [`ErrorKind::Conflict`](crate::ErrorKind::Conflict) and publishes nothing;
+    /// it refuses every write from then on. Rows it acknowledged since its last
+    /// flush stay in its log, which no longer opens.
     SingleProcess,
 }
 
-/// What [`WriterAccess::SingleProcess`] rests on, as far as the bucket can tell.
-pub(super) async fn ensure_unleased(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<()> {
-    let key = lease_key(root);
-    // A cache may still say there is none, from before another process took it.
-    let (existing, etag) = get_json_uncached::<LeaseRecord>(backend, &key, cipher)
+/// The last generation whose writer opened the table, as the bucket has it now:
+/// how one that renews nothing learns that it was replaced.
+pub(super) async fn stored_last_opened(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<u64> {
+    let (record, _) = get_json_uncached::<LeaseRecord>(backend, &lease_key(root), cipher)
         .await
-        .with_context(|| format!("{root}: couldn't tell whether the writer lease is held"))?;
-    let now = now_ms();
-    if etag.is_some() && !existing.is_expired(now) {
-        crate::error::fail!(
-            Conflict,
-            "{root} is being written by {:?}, which holds the writer lease (renewed {}ms ago, ttl {}ms) -- \
-it can't be opened as the only writer; open it read-only to read it",
-            existing.holder_id,
-            now.saturating_sub(existing.renewed_at_ms),
-            existing.ttl_ms
-        );
-    }
-    Ok(())
+        .with_context(|| format!("{root}: couldn't tell whether another writer has opened the table"))?;
+    Ok(record.last_opened)
 }
 
 /// A held writer lease. Renew it on a timer; stop writing if renewal fails.
@@ -268,11 +267,49 @@ an LSM table supports one writer; open it read-only to read it",
             generation: existing.generation + 1,
             last_opened: existing.last_opened,
         };
+        Self::take(backend, cipher, root, record, ttl, etag.as_deref()).await
+    }
+
+    /// Takes a generation for [`WriterAccess::SingleProcess`], or refuses if
+    /// someone holds a live lease.
+    ///
+    /// What it stores is an expired lease held by nobody, because nothing will
+    /// renew it: it can't keep the next writer out. It is only for opening the
+    /// table, which records that it did.
+    pub(super) async fn claim(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<Self> {
+        // A cache may still say there is none, from before another process took it.
+        let (existing, etag) = get_json_uncached::<LeaseRecord>(backend, &lease_key(root), cipher)
+            .await
+            .with_context(|| format!("{root}: couldn't tell whether the writer lease is held"))?;
+        let now = now_ms();
+        if etag.is_some() && !existing.is_expired(now) {
+            crate::error::fail!(
+                Conflict,
+                "{root} is being written by {:?}, which holds the writer lease (renewed {}ms ago, ttl {}ms) -- \
+it can't be opened as the only writer; open it read-only to read it",
+                existing.holder_id,
+                now.saturating_sub(existing.renewed_at_ms),
+                existing.ttl_ms
+            );
+        }
+        let record = LeaseRecord::released(existing.generation + 1, existing.last_opened);
+        Self::take(backend, cipher, root, record, Duration::ZERO, etag.as_deref()).await
+    }
+
+    /// Stores `record` in place of the one read as `expected_etag`: if another
+    /// process acquired in between, this loses rather than overwriting a lease
+    /// that just went live.
+    async fn take(
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        root: &str,
+        record: LeaseRecord,
+        ttl: Duration,
+        expected_etag: Option<&str>,
+    ) -> Result<Self> {
+        let key = lease_key(root);
         let sealed = seal(cipher, &key, &record)?;
-        // CAS against exactly what was read: if another process acquired in
-        // between, this loses rather than overwriting a lease that just went
-        // live.
-        let Some(new_etag) = store(backend, &key, &sealed, etag.as_deref()).await? else {
+        let Some(etag) = store(backend, &key, &sealed, expected_etag).await? else {
             crate::error::fail!(
                 Conflict,
                 "{root}: lost the race to acquire the writer lease, another process got it first"
@@ -280,12 +317,12 @@ an LSM table supports one writer; open it read-only to read it",
         };
         Ok(WriterLease {
             root: root.to_string(),
-            holder_id: holder_id.to_string(),
+            holder_id: record.holder_id,
             ttl,
-            acquired_at_ms: now,
-            etag: Some(new_etag),
+            acquired_at_ms: record.acquired_at_ms,
+            etag: Some(etag),
             unconfirmed: None,
-            renewed_at_ms: now,
+            renewed_at_ms: record.renewed_at_ms,
             lost: false,
             generation: record.generation,
             last_opened: record.last_opened,

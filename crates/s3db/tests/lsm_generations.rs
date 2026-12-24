@@ -5,7 +5,9 @@ use anyhow::{Result, bail};
 mod forged_log;
 
 use s3db::lsm::{WriterAccess, WriterLease};
-use s3db::{Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, Table, TableConfig};
+use s3db::{
+    Backend, Cas, Cipher, DeleteOutcome, ErrorKind, LocalBackend, LocalEngine, LocalParams, Table, TableConfig,
+};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -503,4 +505,106 @@ async fn a_late_flush_of_the_previous_leaseholder_does_not_condemn_the_next_ones
     assert_eq!(get(&second, "k").await.as_deref(), Some("new"));
     second.flush().await.unwrap().unwrap();
     assert_eq!(get(&second, "k").await.as_deref(), Some("new"));
+}
+
+/// Opens `host` the second time around: under a lease, or without one again.
+async fn open_after(host: &Host, leased: bool) -> Table {
+    match leased {
+        true => host.open_as("later").await.unwrap(),
+        false => host.open().await,
+    }
+}
+
+fn assert_replaced<T>(answer: Result<T>) {
+    let error = answer.err().expect("the replaced writer went on");
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{error:#}");
+}
+
+/// The later one hasn't published, so only its having opened the table shows.
+#[tokio::test]
+async fn a_writer_without_a_lease_stops_once_another_one_opens_the_table() {
+    for leased in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = Bucket::new(dir.path());
+        let (a, b) = (Host::new(&bucket, dir.path(), "a"), Host::new(&bucket, dir.path(), "b"));
+        let earlier = a.open().await;
+        publish(&earlier, "published", "a").await;
+        put(&earlier, "k", "old").await;
+
+        let later = open_after(&b, leased).await;
+        put(&later, "k", "new").await;
+        let manifest = stored_manifest(&bucket).await;
+        assert_replaced(earlier.flush().await);
+        assert_eq!(stored_manifest(&bucket).await, manifest, "leased: {leased}");
+        assert_replaced(earlier.put(b"k".to_vec(), b"older".to_vec()).await);
+        assert_replaced(earlier.delete(b"k".to_vec()).await);
+        assert_replaced(earlier.compact().await);
+        assert_replaced(earlier.renew_lease().await);
+
+        later.flush().await.unwrap().unwrap();
+        assert_eq!(get(&later, "k").await.as_deref(), Some("new"), "leased: {leased}");
+        assert_eq!(get(&later, "published").await.as_deref(), Some("a"));
+    }
+}
+
+#[tokio::test]
+async fn a_timer_tells_a_writer_without_a_lease_that_it_was_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path());
+    let (a, b) = (Host::new(&bucket, dir.path(), "a"), Host::new(&bucket, dir.path(), "b"));
+    let earlier = a.open().await;
+    earlier.renew_lease().await.unwrap();
+    let _later = b.open_as("later").await.unwrap();
+    assert_replaced(earlier.renew_lease().await);
+    assert_replaced(earlier.put(b"k".to_vec(), b"v".to_vec()).await);
+}
+
+#[tokio::test]
+async fn the_log_of_a_replaced_writer_without_a_lease_is_refused() {
+    for leased in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = Bucket::new(dir.path());
+        let (a, b) = (Host::new(&bucket, dir.path(), "a"), Host::new(&bucket, dir.path(), "b"));
+        put(&a.open().await, "k", "old").await;
+
+        let later = open_after(&b, leased).await;
+        put(&later, "k", "new").await;
+        later.release_lease().await;
+        drop(later);
+        assert!(a.refusal().await.contains("a.wal"), "leased: {leased}");
+
+        // Having been refused, it replaced nobody.
+        assert_eq!(get(&b.open().await, "k").await.as_deref(), Some("new"));
+    }
+}
+
+/// Neither of them opened the table, so they are no reason to stop.
+#[tokio::test]
+async fn an_open_that_fails_does_not_replace_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path());
+    let (a, b) = (Host::new(&bucket, dir.path(), "a"), Host::new(&bucket, dir.path(), "b"));
+    put(&b.open().await, "k", "old").await;
+    let table = a.open().await;
+    put(&table, "k", "new").await;
+
+    a.refusal().await;
+    b.refusal().await;
+    table.flush().await.unwrap().unwrap();
+    assert_eq!(get(&table, "k").await.as_deref(), Some("new"));
+}
+
+/// A crash leaves nothing to wait for, with a lease or without.
+#[tokio::test]
+async fn a_dead_writer_without_a_lease_blocks_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path());
+    let host = Host::new(&bucket, dir.path(), "a");
+    put(&host.open().await, "k", "v").await;
+    let holder = WriterLease::current(bucket.as_ref(), &cipher(), "t").await.unwrap();
+    assert_eq!(holder, None);
+
+    assert_eq!(get(&host.open().await, "k").await.as_deref(), Some("v"));
+    let table = host.open_as("a").await.unwrap();
+    assert_eq!(get(&table, "k").await.as_deref(), Some("v"));
 }
