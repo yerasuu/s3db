@@ -144,22 +144,46 @@ impl ShardedIndex {
         }
     }
 
+    /// Where this index keeps its shards and its epoch, ending in `/`. A hashed
+    /// index has a directory of its own, so it shares neither with entries
+    /// made before it was hashed.
+    fn directory(&self) -> String {
+        self.segment.directory(&self.root, &self.kind)
+    }
+
     fn epoch_key(&self) -> String {
-        format!("{}/{}/.shard-epoch.json", self.root, self.kind)
+        format!("{}.shard-epoch.json", self.directory())
     }
 
     fn shard_prefix(&self, shard: u32, prefix_bits: u8) -> String {
         let width = prefix_bits.div_ceil(4).max(1) as usize;
-        format!("{}/{}/{shard:0width$x}/", self.root, self.kind)
+        format!("{}{shard:0width$x}/", self.directory())
     }
 
     fn key_for(&self, raw: &str, prefix_bits: u8) -> Result<String> {
-        let shard = shard_of(raw, prefix_bits);
-        Ok(format!(
-            "{}{}.json",
-            self.shard_prefix(shard, prefix_bits),
-            self.segment.encode(raw)?
-        ))
+        let name = self.segment.name(&self.root, &self.kind, raw)?;
+        // The shard of a hashed entry comes from its hash: taken from the
+        // value, as for the other segments, the shard's name would publish
+        // some bits of an unkeyed hash of it.
+        let placed_by = match self.segment {
+            Segment::Hashed(_) => &name,
+            Segment::Raw | Segment::Base64 => raw,
+        };
+        Ok(self.key_named(&name, placed_by, prefix_bits))
+    }
+
+    fn key_named(&self, name: &str, placed_by: &str, prefix_bits: u8) -> String {
+        let shard = shard_of(placed_by, prefix_bits);
+        format!("{}{name}.json", self.shard_prefix(shard, prefix_bits))
+    }
+
+    /// [`Self::key_for`] of the entry a listing shows as `name`, which is all
+    /// a rebalance has of it.
+    fn key_for_listed(&self, name: &str, prefix_bits: u8) -> Result<String> {
+        match self.segment {
+            Segment::Hashed(_) => Ok(self.key_named(name, name, prefix_bits)),
+            Segment::Raw | Segment::Base64 => self.key_for(&self.segment.decode(name)?, prefix_bits),
+        }
     }
 
     /// Every key `raw` can live under in `epoch`, in the order a reader must
@@ -266,7 +290,7 @@ impl ShardedIndex {
     /// Whether any claim lies outside shard `0` of the layout an index starts
     /// with.
     async fn has_sharded_claims(&self, backend: &dyn Backend) -> Result<bool> {
-        let root = format!("{}/{}/", self.root, self.kind);
+        let root = self.directory();
         // `/` is the character right before `0`, so everything in `0/` sorts
         // before this and every other shard, `00/` included, after it.
         let after = format!("{root}00");
@@ -283,13 +307,10 @@ impl ShardedIndex {
         let Some((_shard, encoded)) = key.strip_prefix(root).and_then(|rest| rest.split_once('/')) else {
             return false;
         };
-        let Some(Ok(raw)) = encoded
-            .strip_suffix(".json")
-            .map(|segment| self.segment.decode(segment))
-        else {
+        let Some(name) = encoded.strip_suffix(".json") else {
             return false;
         };
-        (1..=MAX_PREFIX_BITS).any(|bits| self.key_for(&raw, bits).is_ok_and(|at| at == key))
+        (1..=MAX_PREFIX_BITS).any(|bits| self.key_for_listed(name, bits).is_ok_and(|at| at == key))
     }
 
     fn epoch_kept_changing(&self) -> anyhow::Error {
@@ -639,12 +660,11 @@ impl ShardedIndex {
                         .strip_prefix(&prefix)
                         .and_then(|s| s.strip_suffix(".json"))
                         .with_context(|| format!("{old_key}: doesn't match this index's own key shape"))?;
-                    let raw = self.segment.decode(segment_encoded)?;
-                    let new_key = self.key_for(&raw, epoch.prefix_bits)?;
+                    let new_key = self.key_for_listed(segment_encoded, epoch.prefix_bits)?;
                     if new_key == old_key {
                         continue; // this entry's shard didn't actually change
                     }
-                    if self.key_for(&raw, prev_bits)? != old_key {
+                    if self.key_for_listed(segment_encoded, prev_bits)? != old_key {
                         // Not where the old layout keeps this segment, so
                         // nothing resolves it: a write stranded by an earlier
                         // rebalance. Moving it could displace the real entry.
