@@ -1,7 +1,7 @@
 //! [`reencrypt`]: what makes a retired key one that nothing needs any more.
 
 use super::rewrites::Rewrites;
-use super::{ENCRYPTION_CONFIG_KEY, KeyRing, stored, stream_start};
+use super::{ENCRYPTION_CONFIG_KEY, KeyRing, set_aside, stored, stream_start};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
@@ -17,6 +17,7 @@ use anyhow::Result;
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 /// Where [`crate::txn`] and [`crate::txn_update`] keep their records and locks.
 /// Not what the latter sets aside: nothing recognises that by its exact bytes,
@@ -91,12 +92,25 @@ pub struct ReencryptReport {
     /// Objects no key in the ring opens: damaged, never sealed by this crate,
     /// or sealed with an AAD other than their own key. Left as they are.
     pub unreadable: Vec<String>,
+    /// Files with a write that the spool set aside (see [`crate::spool`]), sealed
+    /// again under the active key. Not in the other counts, which are of objects.
+    pub set_aside_rewritten: u64,
+    /// Such files left for another run: [`SkipReason::TooLarge`] ones, and
+    /// [`SkipReason::Contended`] ones, changed or removed while they were read.
+    pub set_aside_skipped: Vec<(PathBuf, SkipReason)>,
+    /// Such files that no key in the ring opens, or that aren't in the form the
+    /// spool gives them. Left as they are.
+    pub set_aside_unreadable: Vec<PathBuf>,
 }
 
 impl ReencryptReport {
-    /// `true` when every object in the bucket is under the active key.
+    /// `true` when every object in the bucket is under the active key, and so is
+    /// every write that this backend's spool set aside.
     pub fn is_complete(&self) -> bool {
-        self.skipped.is_empty() && self.unreadable.is_empty()
+        self.skipped.is_empty()
+            && self.unreadable.is_empty()
+            && self.set_aside_skipped.is_empty()
+            && self.set_aside_unreadable.is_empty()
     }
 }
 
@@ -149,7 +163,14 @@ impl ReencryptReport {
 /// about three times over while it is rewritten. Up to 50 of the size of an entry
 /// are held at once.
 ///
-/// **What isn't in the bucket isn't covered**: the rows in the local log of an
+/// **The writes that a spool set aside** are sealed again too, each in its file,
+/// after the bucket: those of the spool under `backend`, so pass the one that
+/// [`crate::build_resilient_backend`] returned. A decorator of your own around it,
+/// or a bare driver, hides them. Those on other machines, or in another directory,
+/// take a run from there. `max_object_bytes` applies to the size of the file, a
+/// third more than its value.
+///
+/// **What else isn't in the bucket isn't covered**: the rows in the local log of an
 /// [`crate::lsm::Table`], and writes waiting in a spool. Flush every table and
 /// let the spools drain before forgetting a key.
 pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: u64) -> Result<ReencryptReport> {
@@ -175,8 +196,9 @@ pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: 
     // older doesn't look at them. After an error as well, because the next run
     // finds them already rewritten.
     let kept = rewrites.keep_deletes_owed(backend, &cipher).await;
-    let report = report?;
+    let mut report = report?;
     kept?;
+    set_aside::reencrypt(backend, ring, &cipher, max_object_bytes, &mut report).await?;
     Ok(report)
 }
 
@@ -362,7 +384,7 @@ impl Run<'_> {
         Ok(Some(Look::Outdated(Rewrite {
             key: key.to_string(),
             old_sealed: digest(&sealed),
-            resealed: stored::reseal(self.cipher, key, &sealed, &etag).await?,
+            resealed: stored::reseal(self.cipher, key, &sealed, Some(&etag)).await?,
             etag,
         })))
     }

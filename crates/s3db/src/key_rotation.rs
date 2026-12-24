@@ -44,7 +44,9 @@
 //!    whatever it writes still needs the old one.
 //! 3. Flush every LSM table and let every spool drain: both hold data on local
 //!    disk under the old key, where the next step doesn't see it.
-//! 4. [`reencrypt`], again if its report isn't complete.
+//! 4. [`reencrypt`], again if its report isn't complete. It also seals again the
+//!    writes that the spool of the backend it gets has set aside (see
+//!    [`crate::spool`]), so run it once from every machine that has a spool.
 //! 5. [`forget_key`]. Up to here, whoever holds the old key can still forge
 //!    objects that the ring accepts.
 //!
@@ -80,10 +82,12 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use zeroize::Zeroizing;
 
 mod reencrypt;
 mod rewrites;
+mod set_aside;
 pub(crate) mod stored;
 
 pub(crate) use reencrypt::reseal_older_formats;
@@ -659,13 +663,23 @@ pub struct KeyUsageReport {
     /// telling what they need: damaged, never sealed by this crate, or sealed
     /// with an AAD other than their own key.
     pub unreadable: Vec<String>,
+    /// Files with a write that the spool set aside (see [`crate::spool`]) and this
+    /// key sealed. Not counted in the fields above, which are about objects.
+    pub set_aside_under_this_key: Vec<PathBuf>,
+    /// Such files that no key in the ring opens, or that aren't in the form the
+    /// spool gives them. The latter are here whatever prefix was scanned, as they
+    /// don't say what their key is.
+    pub set_aside_unreadable: Vec<PathBuf>,
 }
 
 impl KeyUsageReport {
-    /// `true` when every object checked is known not to need the key. That says
-    /// nothing about prefixes that weren't scanned.
+    /// `true` when everything checked is known not to need the key. That says
+    /// nothing about prefixes that weren't scanned, nor other machines' spools.
     pub fn is_unused(&self) -> bool {
-        self.still_encrypted_under_this_key == 0 && self.unreadable.is_empty()
+        self.still_encrypted_under_this_key == 0
+            && self.unreadable.is_empty()
+            && self.set_aside_under_this_key.is_empty()
+            && self.set_aside_unreadable.is_empty()
     }
 }
 
@@ -677,8 +691,9 @@ impl KeyUsageReport {
 /// crate is sealed: entries and all the records around them, indexes, blobs,
 /// backups, [`Cipher::seal_stream`] objects and LSM SSTables, whose blocks and
 /// footer are checked one by one. `.conf/encryption.json` isn't encrypted and
-/// isn't counted. Data that isn't in the bucket isn't seen: the local log of an
-/// [`crate::lsm::Table`] and writes waiting in a spool.
+/// isn't counted. The writes that a spool set aside are checked too if it is the
+/// one under `backend`, as for [`reencrypt`]. No other data outside the bucket is
+/// seen: the local log of an [`crate::lsm::Table`] and writes waiting in a spool.
 ///
 /// Genuinely expensive: unlike a metadata lookup, there is no stored
 /// marker of which key sealed a given object (AEAD ciphertext carries no
@@ -735,6 +750,7 @@ async fn usage(backend: &dyn Backend, ring: &KeyRing, key_id: &str, prefix: &str
             report.unreadable.push(key);
         }
     }
+    set_aside::usage(backend, own, &others, prefix, &mut report).await?;
     Ok(report)
 }
 
@@ -760,7 +776,8 @@ pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec
 ///
 /// **Have every process load the ring again first**, and flush LSM tables and
 /// spools: this can't see what another process is about to write with the old
-/// key, nor what is only on local disk. See the module doc for the whole order.
+/// key, nor what is only on local disk, except the writes that the spool under
+/// `backend` set aside. See the module doc for the whole order.
 ///
 /// A no-op (`Ok(())`) if `key_id` is already gone or was never retired. Doesn't
 /// touch the in-memory `KeyRing`: [`KeyRing::forget_retired`] is separate, and
@@ -768,10 +785,11 @@ pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec
 ///
 /// # Errors
 ///
-/// Changing nothing: when an object needs the key, or can't be opened with any
-/// other ([`reencrypt`] takes care of the former, [`forget_key_unchecked`] is
-/// for when the latter are known not to matter), when another process rotated
-/// since `ring` was loaded, or when the stored config doesn't authenticate.
+/// Changing nothing: when an object, or a write that the spool set aside, needs the
+/// key or can't be opened with any other ([`reencrypt`] takes care of the former,
+/// [`forget_key_unchecked`] is for when the latter are known not to matter), when
+/// another process rotated since `ring` was loaded, or when the stored config
+/// doesn't authenticate.
 pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> Result<()> {
     let (config, etag) = read_config(backend).await?;
     if etag.is_none() || without_key(ring, config, key_id)?.is_none() {
@@ -780,9 +798,25 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
     let report = usage(backend, ring, key_id, "").await?;
     if !report.is_unused() {
         let example = report.unreadable.first();
+        let mut set_aside = String::new();
+        if let Some(path) = report.set_aside_under_this_key.first() {
+            set_aside = format!(
+                " Of the writes its spool set aside, {} are still encrypted under it (run reencrypt; {}, for one).",
+                report.set_aside_under_this_key.len(),
+                path.display()
+            );
+        }
+        if let Some(path) = report.set_aside_unreadable.first() {
+            set_aside.push_str(&format!(
+                " Of the writes its spool set aside, {} can't be opened with any other key ({}, for one): move \
+                 those files elsewhere if they no longer matter.",
+                report.set_aside_unreadable.len(),
+                path.display()
+            ));
+        }
         bail!(
             "refusing to forget {key_id}: of {} objects, {} are still encrypted under it (run reencrypt) and {} \
-             can't be opened with any other key{}. forget_key_unchecked skips this check",
+             can't be opened with any other key{}.{set_aside} forget_key_unchecked skips this check",
             report.checked,
             report.still_encrypted_under_this_key,
             report.unreadable.len(),
@@ -792,8 +826,8 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
     forget_key_unchecked(backend, ring, key_id).await
 }
 
-/// [`forget_key`] without looking at a single object. **Whatever still needs
-/// the key is lost for good.** For a bucket with objects that no key opens and
+/// [`forget_key`] without looking at a single object or file. **Whatever still
+/// needs the key is lost for good.** For a bucket with objects that no key opens and
 /// that are known not to matter, or when a leaked key has to go at any price.
 pub async fn forget_key_unchecked(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> Result<()> {
     for _ in 0..MAX_BOOTSTRAP_RETRIES {

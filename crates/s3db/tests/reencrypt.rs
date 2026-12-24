@@ -9,11 +9,11 @@ use s3db::key_rotation::{
 use s3db::ttl::{expire_due, expiry_of, set_expiry};
 use s3db::{
     Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy, DeleteOutcome, ExpiryConfig,
-    LocalBackend, LocalEngine, LocalParams, MultiIndex, PurgeState, SecondaryIndex, Segment, Table, TableConfig,
-    Tombstone, WriterAccess, put_json,
+    LocalBackend, LocalEngine, LocalParams, MultiIndex, PurgeState, RequestCache, SecondaryIndex, Segment,
+    SpooledBackend, Table, TableConfig, Tombstone, WriterAccess, put_json,
 };
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -585,4 +585,101 @@ async fn an_entry_claimed_by_an_expiry_sweep_is_left_for_it() {
     assert_eq!(get(b, &cipher, "due").await, None);
     let again = reencrypt(b, &ring, NO_LIMIT).await.unwrap();
     assert!(again.is_complete(), "{again:?}");
+}
+
+/// Leaves `write` in `spool` as a sweep does a write that the store can never hold.
+fn set_aside(spool: &Path, file: &str, write: &serde_json::Value) -> PathBuf {
+    let path = spool.join("rejected").join(file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, write.to_string()).unwrap();
+    path
+}
+
+fn rejected_write(cipher: &Cipher, key: &str) -> serde_json::Value {
+    let body = cipher.seal(key, b"v", CompressionStrategy::None).unwrap();
+    let body = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body);
+    serde_json::json!({ "key": key, "expected_etag": "\"e\"", "body": body })
+}
+
+/// The value of a file, if `cipher` opens it.
+fn value_of(cipher: &Cipher, path: &Path) -> Option<Vec<u8>> {
+    let write: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let body = write["body"].as_str().unwrap();
+    let body = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body).unwrap();
+    cipher.open(write["key"].as_str().unwrap(), &body).ok()
+}
+
+#[tokio::test]
+async fn a_write_set_aside_keeps_everything_but_its_seal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bucket, mut ring) = bucket(dir.path()).await;
+    let old = ring.active_key_id().to_string();
+    let old_cipher = ring.active_only().clone();
+    rotate(bucket.as_ref(), &mut ring, "p2").await.unwrap();
+    let spool = dir.path().join("spool");
+    let backend = RequestCache::new(Arc::new(SpooledBackend::new(bucket.clone(), &spool)));
+    let mut write = rejected_write(&old_cipher, "notes/a.json");
+    write["note"] = "ask Ana".into();
+    let path = set_aside(&spool, "0a.json", &write);
+    let current = set_aside(&spool, "0b.json", &rejected_write(ring.active_only(), "notes/b.json"));
+    let current_before = std::fs::read(&current).unwrap();
+    assert!(value_of(&old_cipher, &path).is_some());
+
+    let usage = |prefix| scan_key_usage(&backend, &ring, &old, prefix);
+    assert_eq!(
+        usage("notes/").await.unwrap().set_aside_under_this_key,
+        std::slice::from_ref(&path)
+    );
+    assert!(usage("users/").await.unwrap().is_unused());
+
+    let report = reencrypt(&backend, &ring, 10).await.unwrap();
+    let skipped = [
+        (path.clone(), SkipReason::TooLarge),
+        (current.clone(), SkipReason::TooLarge),
+    ];
+    assert_eq!(report.set_aside_skipped, skipped);
+    assert!(!report.is_complete());
+
+    let report = reencrypt(&backend, &ring, NO_LIMIT).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(report.set_aside_rewritten, 1);
+    assert_eq!(value_of(ring.active_only(), &path).unwrap(), b"v");
+    let after: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    write["body"] = after["body"].clone();
+    assert_eq!(after, write);
+    assert_eq!(std::fs::read(&current).unwrap(), current_before);
+    assert_eq!(std::fs::read_dir(spool.join("rejected")).unwrap().count(), 2);
+    forget_key(&backend, &ring, &old).await.unwrap();
+}
+
+/// They may hold what somebody still wants, so they are reported, never touched.
+#[tokio::test]
+async fn a_write_set_aside_that_no_key_opens_blocks_forgetting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bucket, ring, old) = rotated(dir.path(), &[]).await;
+    let spool = dir.path().join("spool");
+    let backend = SpooledBackend::new(bucket.clone(), &spool);
+    let stranger = Cipher::from_key(&Cipher::random_key().unwrap(), CipherAlgorithm::default());
+    let foreign = rejected_write(&stranger, "notes/a.json");
+    // Named for a store that isn't this one, whose keys are its own.
+    set_aside(&spool, "s3-0123456789abcdef-0c.json", &foreign);
+    let report = reencrypt(&backend, &ring, NO_LIMIT).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+
+    let sealed = set_aside(&spool, "0a.json", &foreign);
+    let damaged = set_aside(&spool, "0b.json", &serde_json::json!({ "key": "notes/b.json" }));
+    let both = [sealed.clone(), damaged.clone()];
+    let before = both.clone().map(|path| std::fs::read(path).unwrap());
+    let report = reencrypt(&backend, &ring, NO_LIMIT).await.unwrap();
+    assert_eq!(report.set_aside_unreadable, both);
+    assert!(!report.is_complete());
+    let usage = scan_key_usage(&backend, &ring, &old, "").await.unwrap();
+    assert_eq!(usage.set_aside_unreadable, both);
+    let refused = forget_key(&backend, &ring, &old).await.unwrap_err();
+    assert!(format!("{refused:#}").contains("0a.json"), "{refused:#}");
+    assert_eq!(both.map(|path| std::fs::read(path).unwrap()), before);
+
+    std::fs::remove_file(sealed).unwrap();
+    std::fs::remove_file(damaged).unwrap();
+    forget_key(&backend, &ring, &old).await.unwrap();
 }

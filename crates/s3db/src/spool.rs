@@ -22,10 +22,13 @@
 //! doesn't queue it. One found in the queue, left there by an earlier version or
 //! by a process that died before it had the answer, is set aside: a sweep moves it
 //! to a file of its own in the `rejected` directory of the spool, logs that file as
-//! a warning and counts it in [`RecoveryReport::set_aside`]. Nothing reads or
-//! deletes that file afterwards. It is JSON, with the `key`, the `expected_etag`
+//! a warning and counts it in [`RecoveryReport::set_aside`]. No sweep looks at that
+//! file again and nothing deletes it. It is JSON, with the `key`, the `expected_etag`
 //! (`null` for a creation) and the `body` in base64, exactly as `put_cas` was given
 //! them; a sealed body only opens under that same key ([`crate::Cipher::open`]).
+//! After a key rotation, [`crate::key_rotation::reencrypt`] seals the body again
+//! under the new data key, and [`crate::key_rotation::forget_key`] refuses while a
+//! file still needs the old one; both only see the spool of the backend they get.
 //! Store its value under another key, or call `put_cas` with it again if the server
 //! takes the key by now, and then delete the file.
 //!
@@ -121,21 +124,20 @@
 
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage};
 use anyhow::{Context, Result};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Notify, OnceCell};
 
+mod rejected;
+
+pub(crate) use rejected::{Rejected, RejectedFile, spool_of};
+
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_writes");
 const DB_EXTENSION: &str = "redb";
-/// Directory under the spool's root for the writes the store can never hold.
-const REJECTED_DIR: &str = "rejected";
 
 /// A sibling file younger than this is left alone by recovery even when it
 /// opens: `redb` creates the file before it takes the lock, so a brand-new
@@ -147,14 +149,6 @@ struct PendingWrite {
     key: String,
     expected_etag: Option<String>,
     body: Vec<u8>,
-}
-
-/// A [`PendingWrite`] as [`WriteSpool::set_aside`] stores it, for a person to read.
-#[derive(Serialize)]
-struct RejectedWrite<'a> {
-    key: &'a str,
-    expected_etag: Option<&'a str>,
-    body: String,
 }
 
 fn random_op_id() -> Result<String> {
@@ -243,42 +237,6 @@ impl WriteSpool {
             Some(owner) => format!("{owner}-{id}"),
             None => id.to_string(),
         }
-    }
-
-    /// Stores `pending` in a file of its own, and returns its path. It is on
-    /// disk for good by then, so the intent, maybe the only copy left, can be
-    /// cleared. Doing it again after a crash in between replaces the file.
-    async fn set_aside(&self, op_id: &str, pending: PendingWrite) -> Result<PathBuf> {
-        let root = self.root.clone();
-        let dir = root.join(REJECTED_DIR);
-        let path = dir.join(format!("{}.json", self.owned_name(op_id)));
-        tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-            let rejected = RejectedWrite {
-                key: &pending.key,
-                expected_etag: pending.expected_etag.as_deref(),
-                body: BASE64.encode(&pending.body),
-            };
-            let json = serde_json::to_vec(&rejected).context("serializing a rejected write")?;
-            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-            // Created readable by its owner only, like the spool files.
-            let mut file = tempfile::NamedTempFile::new_in(&dir)
-                .with_context(|| format!("creating a file in {}", dir.display()))?;
-            file.write_all(&json)
-                .and_then(|()| file.as_file().sync_all())
-                .with_context(|| format!("writing {}", file.path().display()))?;
-            file.persist(&path)
-                .with_context(|| format!("moving a file to {}", path.display()))?;
-            // The names have to survive a power cut too, the directory's own included.
-            #[cfg(unix)]
-            for named_in in [&dir, &root] {
-                std::fs::File::open(named_in)
-                    .and_then(|handle| handle.sync_all())
-                    .with_context(|| format!("syncing {}", named_in.display()))?;
-            }
-            Ok(path)
-        })
-        .await
-        .context("setting a rejected write aside panicked")?
     }
 
     async fn database(&self) -> Result<&Arc<Database>> {

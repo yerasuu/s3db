@@ -84,6 +84,10 @@ impl RequestCache {
         }
     }
 
+    pub(crate) fn inner(&self) -> &dyn Backend {
+        self.inner.as_ref()
+    }
+
     /// A poisoned lock is still good: each entry is inserted or removed whole,
     /// and panicking again from [`PendingWrite::drop`] would abort.
     fn reads(&self) -> MutexGuard<'_, Reads> {

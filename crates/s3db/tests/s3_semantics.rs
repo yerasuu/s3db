@@ -3,13 +3,14 @@
 //! machine.
 
 use base64::Engine;
+use s3db::key_rotation::{forget_key, get_or_create_keyring, reencrypt, rotate};
 use s3db::txn::{self, TxnOp};
 use s3db::{
-    Backend, BackendConfig, Cas, Cipher, CipherAlgorithm, CircuitBreakerConfig, InMemoryMetrics, NoopMetrics,
-    RecoveryReport, ResilienceConfig, ResilientBackend, RetryBackend, S3Params, UpdateOp, build_backend,
+    Backend, BackendConfig, Cas, Cipher, CipherAlgorithm, CircuitBreakerConfig, CompressionStrategy, InMemoryMetrics,
+    NoopMetrics, RecoveryReport, ResilienceConfig, ResilientBackend, RetryBackend, S3Params, UpdateOp, build_backend,
     build_resilient_backend, get_json, put_json, recover_stale_updates, run_update,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1002,8 +1003,12 @@ fn spooling(s3: Arc<dyn Backend>, dir: &Path) -> ResilientBackend {
 /// Leaves a write that failed in the spool under `dir`, as a process that died
 /// a while ago would have, and returns its file.
 async fn leave_a_pending_write(s3: Arc<dyn Backend>, dir: &Path, key: &str) -> PathBuf {
+    leave_a_pending_body(s3, dir, key, b"v".to_vec()).await
+}
+
+async fn leave_a_pending_body(s3: Arc<dyn Backend>, dir: &Path, key: &str, body: Vec<u8>) -> PathBuf {
     let stack = spooling(s3, dir);
-    assert!(stack.backend.put_cas(key, b"v".to_vec(), None).await.is_err());
+    assert!(stack.backend.put_cas(key, body, None).await.is_err());
     drop(stack);
     let mut files = std::fs::read_dir(dir.join("spool")).unwrap();
     let file = files.next().unwrap().unwrap().path();
@@ -1131,6 +1136,50 @@ async fn a_queued_write_to_a_key_the_server_rejects_is_set_aside() {
     let sent = fake.count("");
     assert_eq!(spool.recover_pending().await.unwrap(), RecoveryReport::default());
     assert_eq!(fake.count(""), sent);
+}
+
+/// Nobody else may have the value, and it may wait for a person long after the key
+/// it was sealed under is due to go.
+#[tokio::test]
+async fn a_write_set_aside_follows_a_key_rotation() {
+    let (_down, down) = Fake::start(Endpoint::Fails(500, "InternalError")).await;
+    let (_fake, s3) = Fake::start(Endpoint::RejectsKeys(400, "InvalidArgument")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut ring = get_or_create_keyring(s3.as_ref(), "p1", &HashMap::new()).await.unwrap();
+    let old = ring.active_key_id().to_string();
+    let [key, _] = long_segments();
+    let sealed = ring.active_only().seal(&key, b"v", CompressionStrategy::None).unwrap();
+    disown(&leave_a_pending_body(down, dir.path(), &key, sealed).await);
+
+    let stack = spooling(s3, dir.path());
+    let backend = stack.backend.as_ref();
+    let report = stack.spool.as_ref().unwrap().recover_pending().await.unwrap();
+    assert_eq!(report.set_aside, 1);
+
+    rotate(backend, &mut ring, "p2").await.unwrap();
+    // Everything in the bucket is under the new key already.
+    let refused = forget_key(backend, &ring, &old).await.unwrap_err();
+    assert!(format!("{refused:#}").contains("rejected"), "{refused:#}");
+
+    let report = reencrypt(backend, &ring, u64::MAX).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(report.set_aside_rewritten, 1);
+    let report = reencrypt(backend, &ring, u64::MAX).await.unwrap();
+    assert_eq!(report.set_aside_rewritten, 0);
+    forget_key(backend, &ring, &old).await.unwrap();
+
+    // As a new process that was never told the old passphrase.
+    let ring = get_or_create_keyring(backend, "p2", &HashMap::new()).await.unwrap();
+    let kept = std::fs::read_dir(dir.path().join("spool/rejected")).unwrap();
+    let kept = kept.map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(&kept[0]).unwrap()).unwrap();
+    assert_eq!(kept["key"], key);
+    assert_eq!(kept["expected_etag"], serde_json::Value::Null);
+    let body = base64::engine::general_purpose::STANDARD
+        .decode(kept["body"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(ring.cipher().unwrap().open(&key, &body).unwrap(), b"v");
 }
 
 /// The spool then has the only copy.

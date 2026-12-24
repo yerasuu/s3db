@@ -394,6 +394,15 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   with its key, expected etag and body (in base64, sealed if it was); a warning
   names the file and the new `RecoveryReport::set_aside` counts it. Nothing deletes
   it afterwards: store the value under another key and delete the file.
+- Those files follow a key rotation. `key_rotation::reencrypt` seals them again
+  under the new data key, and `scan_key_usage` and `forget_key` check them, so a key
+  that one still needs isn't forgotten. They look at the spool of the backend they
+  are given: pass the one from `build_resilient_backend`, without a decorator of your
+  own around it, and run `reencrypt` from every machine that has a spool. New fields:
+  `ReencryptReport::{set_aside_rewritten, set_aside_skipped, set_aside_unreadable}`
+  and `KeyUsageReport::{set_aside_under_this_key, set_aside_unreadable}`, which
+  `is_complete` and `is_unused` take into account. A file that no key opens makes
+  `forget_key` refuse, as such an object does: move it elsewhere if it doesn't matter.
 - A sweep that adopted a spool file and couldn't deliver all of it made the file
   look new, so sweeps in the following minute left it out. They now count and
   retry it.

@@ -760,6 +760,10 @@ impl CachedBackend {
         CachedBackend { inner, config, store }
     }
 
+    pub(crate) fn inner(&self) -> &dyn Backend {
+        self.inner.as_ref()
+    }
+
     async fn get_fresh(&self, key: &str) -> Option<(Vec<u8>, Option<String>)> {
         self.store.get_fresh(key).await
     }

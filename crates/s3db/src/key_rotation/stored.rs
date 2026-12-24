@@ -91,15 +91,18 @@ pub(super) async fn needs(cipher: &Cipher, key: &str, object: &[u8]) -> bool {
 /// it had. `cipher` has to open it, see [`opens`].
 ///
 /// One that is sealed whole, as every entry of a collection is, can be told
-/// later to come from the version `etag`: see [`super::reencrypt`].
-pub(super) async fn reseal(cipher: &Cipher, key: &str, object: &[u8], etag: &str) -> Result<Vec<u8>> {
+/// later to come from the version `etag`, if given: see [`super::reencrypt`].
+pub(super) async fn reseal(cipher: &Cipher, key: &str, object: &[u8], etag: Option<&str>) -> Result<Vec<u8>> {
     if Cipher::is_stream_sealed(object) {
         let mut resealed = Vec::with_capacity(object.len());
         cipher.reseal_stream(key, &mut &*object, &mut resealed).await?;
         return Ok(resealed);
     }
     if cipher.authenticates(key, object) {
-        return cipher.reseal_version(key, object, etag);
+        return match etag {
+            Some(etag) => cipher.reseal_version(key, object, etag),
+            None => cipher.reseal(key, object),
+        };
     }
     let units = sstable_units(key, object).with_context(|| format!("{key}: not in a format this crate writes"))?;
     // Written over the original so that every offset and length stays true:
