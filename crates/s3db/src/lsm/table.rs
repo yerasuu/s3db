@@ -9,7 +9,7 @@
 //! object.
 
 use super::compactor::{self, CompactionReport};
-use super::lease::{WriterAccess, WriterLease};
+use super::lease::{WriterAccess, WriterLease, ensure_unleased};
 use super::manifest::{self, Generation, Manifest, ManifestEntry};
 use super::memtable::{MemValue, Memtable};
 use super::value::{Schema, Value};
@@ -215,7 +215,8 @@ impl Table {
     /// corrupt it: a [`WriterLease`], to renew on a timer with
     /// [`Self::renew_lease`], or [`WriterAccess::SingleProcess`] if nothing else
     /// can ever write it. A lease that isn't renewed makes this handle refuse
-    /// writes once it expires.
+    /// writes once it expires. `SingleProcess` fails, before touching the log,
+    /// while the bucket holds a live lease or one that can't be read.
     ///
     /// Fails if another handle, in this process or another, has the same
     /// [`TableConfig::wal_path`] open; dropping that one is what frees it. Also
@@ -259,6 +260,8 @@ impl Table {
                 config.root,
                 lease.root()
             );
+        } else {
+            ensure_unleased(config.backend.as_ref(), &config.cipher, &config.root).await?;
         }
         // Every WAL frame is sealed under this table's own key — see
         // `super::wal`'s module doc for why the log can't sit in the clear.

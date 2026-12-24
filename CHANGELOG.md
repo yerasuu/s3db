@@ -49,10 +49,16 @@
   - `Table::open(config.with_writer_lease(lease))` becomes
     `Table::open(config, WriterAccess::Leased(lease))`.
   - `Table::open(config)` becomes `Table::open(config, WriterAccess::SingleProcess)`
-    if no other process can ever write that table, which checks as little as
-    before. Otherwise acquire a `WriterLease`, a different one for each table and
-    index, and renew it on a timer with `Table::renew_lease`.
+    if no other process can ever write that table. Otherwise acquire a
+    `WriterLease`, a different one for each table and index, and renew it on a
+    timer with `Table::renew_lease`.
   - `open_read_only` doesn't change.
+- LSM tables: opening with `WriterAccess::SingleProcess` fails while another
+  writer holds a live lease on the table, or if the lease can't be read, at the
+  cost of one uncached read per open. An expired, released or absent lease opens
+  as before. A process that stops using a lease has to release it
+  (`Table::release_lease`) or wait out its TTL. It only looks when opening: a
+  lease acquired afterwards doesn't notice this writer.
 - `WriterLease` is no longer `Clone`. Renew the lease of an open table with
   `Table::renew_lease` instead of through a copy, which left the table with a stale
   one. If `Table::open` fails, acquire the lease again: the same holder id gets it at

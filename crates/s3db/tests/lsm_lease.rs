@@ -414,3 +414,79 @@ async fn releasing_waits_for_a_flush_under_way() {
     assert!(flushed.unwrap().is_some());
     assert_eq!(backend.holder().await, None);
 }
+
+fn unleased(backend: Arc<dyn Backend>, dir: &Path) -> TableConfig {
+    TableConfig::new(backend, cipher(), "t", dir.join("single.wal"))
+}
+
+async fn refusal(backend: Arc<dyn Backend>, dir: &Path) -> String {
+    let opened = Table::open(unleased(backend, dir), WriterAccess::SingleProcess).await;
+    format!("{:#}", opened.err().expect("opened as the only writer"))
+}
+
+/// Saying that no other process writes the table is no reason to believe it
+/// while the bucket names one that does.
+#[tokio::test]
+async fn a_single_process_writer_is_refused_while_a_lease_is_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(Overtaken::new(dir.path(), "nobody"));
+    let _lease = backend.acquire(TTL).await.unwrap();
+
+    let error = refusal(backend.clone(), dir.path()).await;
+    assert!(error.contains("first") && error.contains("lease"), "{error}");
+    assert!(!dir.path().join("single.wal").exists());
+}
+
+/// The cache saw no lease before another process took one.
+#[tokio::test]
+async fn a_cached_absent_lease_does_not_hide_a_live_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(Overtaken::new(dir.path(), "nobody"));
+    let cache = Arc::new(RequestCache::new(backend.clone()));
+    assert!(cache.get("t/WRITER-LEASE.json").await.unwrap().1.is_none());
+    let _lease = backend.acquire(TTL).await.unwrap();
+
+    let error = refusal(cache, dir.path()).await;
+    assert!(error.contains("first"), "{error}");
+}
+
+#[tokio::test]
+async fn a_single_process_writer_opens_once_no_lease_is_live() {
+    for released in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(Overtaken::new(dir.path(), "nobody"));
+        let lease = backend.acquire(if released { TTL } else { EXPIRED }).await.unwrap();
+        if released {
+            lease.release(backend.as_ref(), &cipher()).await;
+        } else {
+            // Past the millisecond the lease was written in, which still counts.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let table = Table::open(unleased(backend, dir.path()), WriterAccess::SingleProcess)
+            .await
+            .unwrap_or_else(|e| panic!("released: {released}: {e:#}"));
+        table.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
+    }
+}
+
+/// Not knowing who holds it is not the same as nobody holding it.
+#[tokio::test]
+async fn a_single_process_writer_is_refused_when_the_lease_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(Overtaken::new(dir.path(), "nobody"));
+    backend.fail_next_read.store(true, Ordering::SeqCst);
+    let error = refusal(backend.clone(), dir.path()).await;
+    assert!(error.contains("connection reset"), "{error}");
+
+    for damaged in [b"not a lease".to_vec(), Vec::new()] {
+        backend.inner.delete("t/WRITER-LEASE.json").await.unwrap();
+        backend
+            .inner
+            .put_cas("t/WRITER-LEASE.json", damaged, None)
+            .await
+            .unwrap();
+        let error = refusal(backend.clone(), dir.path()).await;
+        assert!(error.contains("WRITER-LEASE.json"), "{error}");
+    }
+    assert!(!dir.path().join("single.wal").exists());
+}

@@ -22,7 +22,8 @@
 //! - **One writer**, holding a [`WriterLease`]. A second process trying to
 //!   acquire one is refused, loudly, at startup — rather than silently
 //!   becoming the corruption above. Opening a table to write takes the lease,
-//!   or [`WriterAccess::SingleProcess`] to say that no other process will.
+//!   or [`WriterAccess::SingleProcess`] to say that no other process will,
+//!   which is refused while the bucket shows a live lease.
 //! - **Any number of readers**, via [`Table::open_read_only`](super::Table::open_read_only),
 //!   which never creates a WAL and refuses writes, so a reader can't drift
 //!   into being an accidental second writer. A reader sees everything that has
@@ -67,7 +68,7 @@
 use crate::backend::Backend;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::payload::get_json;
+use crate::payload::{get_json, get_json_uncached};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -151,10 +152,36 @@ pub enum WriterAccess {
     /// This process holds the table's lease, and any other one that asks for it
     /// is refused.
     Leased(WriterLease),
-    /// Nothing checks. Only for a table that no other process can ever write: two
-    /// writers silently corrupt it. It doesn't look at whether somebody holds the
-    /// lease either.
+    /// Only for a table that no other process can ever write: two writers
+    /// silently corrupt it.
+    ///
+    /// Opening reads the stored lease once, past any cache, and fails while it is
+    /// live, whoever holds it, or if it can't be read. So a process that used a
+    /// lease and didn't release it has to wait out its TTL before it can open
+    /// the table this way. That is all that is checked: nothing is stored, so a
+    /// lease acquired afterwards, or another `SingleProcess` writer, goes
+    /// unnoticed.
     SingleProcess,
+}
+
+/// What [`WriterAccess::SingleProcess`] rests on, as far as the bucket can tell.
+pub(super) async fn ensure_unleased(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<()> {
+    let key = lease_key(root);
+    // A cache may still say there is none, from before another process took it.
+    let (existing, etag) = get_json_uncached::<LeaseRecord>(backend, &key, cipher)
+        .await
+        .with_context(|| format!("{root}: couldn't tell whether the writer lease is held"))?;
+    let now = now_ms();
+    if etag.is_some() && !existing.is_expired(now) {
+        bail!(
+            "{root} is being written by {:?}, which holds the writer lease (renewed {}ms ago, ttl {}ms) -- \
+it can't be opened as the only writer; open it read-only to read it",
+            existing.holder_id,
+            now.saturating_sub(existing.renewed_at_ms),
+            existing.ttl_ms
+        );
+    }
+    Ok(())
 }
 
 /// A held writer lease. Renew it on a timer; stop writing if renewal fails.
