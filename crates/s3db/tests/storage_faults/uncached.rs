@@ -651,7 +651,7 @@ async fn a_restore_resumes_from_where_another_process_left_it() {
     dest.theirs.next(Op::Put, "sessions/a.json", Fault::Fail);
     assert!(restore(dest.theirs.as_ref()).await.is_err());
     dest.ours.get("sessions/.restore.json").await.unwrap();
-    dest.theirs.next(Op::Put, "sessions/.deleted/b.json", Fault::Fail);
+    dest.theirs.next(Op::Put, "sessions/.deleted/.by-hash/*", Fault::Fail);
     assert!(restore(dest.theirs.as_ref()).await.is_err());
     overwrite(&dest, 2).await;
 

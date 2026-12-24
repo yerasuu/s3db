@@ -182,8 +182,7 @@
 
 - `Collection::forget_tombstone` returns `bool`, whether it removed the tombstone,
   and an error if the delete was refused or not confirmed. It used to answer `Ok(())`
-  whatever happened. Where a backend without `Backend::delete_cas` is expected, handle
-  that error. `GcReport` has a new public field, `tombstones_forget_failed`: code that
+  whatever happened. `GcReport` has a new public field, `tombstones_forget_failed`: code that
   builds or destructures one has to name it.
 
 - `Collection::forget_history_version` returns `bool`, whether there was such a version
@@ -317,6 +316,21 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 
 ### Upgrading and compatibility
 
+- **Storage format:** every delete stores its tombstone under a key of its own,
+  `<prefix>/.deleted/.by-hash/<SHA-256 of the name>/<order>-<random>.json`, instead of
+  all those of a name sharing `<prefix>/.deleted/<name>.json`. So a plain delete can't
+  take the tombstone of another delete, and stores without conditional deletes can
+  remove old ones. To upgrade:
+  - Stop every process of v0.7.x first. It doesn't find the new tombstones: its
+    `restore` says there is nothing to restore, and its `gc::sweep` fails when it gets
+    to one that is due. One that it writes afterwards counts as older than any new one.
+  - Nothing else is needed. The tombstones already there are read as before by every
+    call, and `compat::apply` moves them to keys of their own with
+    `Step::MoveTombstones` (`move-tombstones` in `s3db-inspect`), run by default.
+    There is no way back to the old keys.
+  - Backups keep the layout they had. Those of older releases are restored as before.
+  - If you read `.deleted/` yourself, use `Collection::list_tombstones`: the key no
+    longer says the name, which is in the record.
 - The crate's own records now store a format number, `format: 1`: transaction
   records and their locks, tombstones, migration state, writer and snapshot leases,
   deadlines, creation and archive times, backup and blob manifests, restore
@@ -500,10 +514,23 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 
 - `gc::sweep` counts in `GcReport::tombstones_forgotten` only the tombstones it
   removed. It also counted those whose delete was refused, as on a store without
-  conditional deletes, or that a later delete had replaced. The refused ones are now
+  conditional deletes. The refused ones are now
   in `tombstones_forget_failed`, with a warning in the log, and don't stop the sweep.
-  On a store without conditional deletes old tombstones still stay: every delete of a
-  name writes the same key, so a plain delete could take the tombstone of a new one.
+- Old tombstones are removed on stores without conditional deletes too (R2, MinIO), by
+  `gc::sweep` and `Collection::forget_tombstone`. Every delete of a name wrote the same
+  key there, so none could be removed safely, and each stayed for good with a warning in
+  every sweep.
+- `Collection::restore` returns an error if the tombstone is still there afterwards. It
+  ignored a refused delete, which on those stores left every restored entry recorded as
+  deleted. The entry is back all the same, and calling it again removes the tombstone.
+- `Collection::delete_without_archive` works on an entry whose name is too long to have
+  `.json` after it, as in a collection with a suffix like `/.conf/config.json` on the
+  `files` engine.
+- Requests: `delete` lists the tombstones of the name where it read one, and sends one
+  more request if there were any. `restore`, `forget_tombstone` and
+  `retry_pending_purge` need one read and one listing more. So does each archived version that a sweep prunes, and
+  each entry that a backup is restored over; a migration needs one listing more per
+  entry it rewrites. `gc::sweep` and `list_tombstones` cost the same as before.
 
 - `gc::sweep` and `Collection::forget_history_version`: an archived version whose delete
   fails keeps the record of when it was archived, so the next sweep tries again. That
@@ -639,10 +666,12 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   - `compat::check` reads a bucket, writes nothing, and reports which releases wrote each kind of record and
     object (`Detection`, also for a bucket several releases wrote to) and what that asks for (`Finding`, each a
     `Blocker`, an `Action`, `Optional` or `Info`). Without a cipher it reports what needs no key.
-  - `compat::apply` runs the steps chosen, each an operation the crate already had: `RecoverTransactions`,
-    `RecoverUpdates`, `SettleDeletes`, `ResealOlderFormats`, `RemoveWalRecords` and `HashIndexes`. It rewrites nothing while a
+  - `compat::apply` runs the steps chosen, most of them operations the crate already had: `RecoverTransactions`,
+    `RecoverUpdates`, `SettleDeletes`, `MoveTombstones`, `ResealOlderFormats`, `RemoveWalRecords` and `HashIndexes`. It rewrites nothing while a
     transaction, a migration or a restore is unfinished, deletes only with `allow_delete`, lists what it couldn't
     bring up to date, and is resumed by running it again.
+  - `MoveTombstones` gives a key of its own to each tombstone of v0.7.1 and older, which `check` reports as
+    `Issue::SharedTombstones`.
   - `ResealOlderFormats` is new: it seals again, in the current format, what v0.7.1 and older wrote with
     AES-256-GCM and the streams of v0.6.3 and older. Until now they only got the current protection when
     something happened to write them again.
@@ -656,7 +685,7 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - Before the first write of this release to a bucket, stop every process of an older one, sweeps included. A
   `gc::sweep` of v0.7.x takes the time this release gives an archived version that had none for 1970 and prunes
   the version at once, and one of v0.7.1 ignores what migrations and `reencrypt` record about their rewrites,
-  so it can record a pending delete as done. Don't resume with v0.7.1 a migration this release began: it writes
+  so it can record a pending delete as done. None of them finds the tombstones of this release. Don't resume with v0.7.1 a migration this release began: it writes
   the cursor back without its new fields.
 - `key_rotation::reencrypt` leaves an entry that an expiry sweep claimed and didn't finish deleting, with the
   new `SkipReason::ExpiryClaimed`. Sealed again, the entry looked like a new one with no deadline and never

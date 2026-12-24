@@ -80,7 +80,8 @@ impl Faulty {
         })
     }
 
-    /// Applies `fault` to the next `op` on `key`, once.
+    /// Applies `fault` to the next `op` on `key`, once. A `key` ending in `*` is
+    /// any that starts with the rest.
     pub fn next(&self, op: Op, key: &str, fault: Fault) {
         self.faults.lock().unwrap().push((op, key.to_string(), fault));
     }
@@ -93,7 +94,10 @@ impl Faulty {
     async fn before(&self, op: Op, key: &str) -> Result<Reply> {
         let fault = {
             let mut faults = self.faults.lock().unwrap();
-            let hit = faults.iter().position(|(on, at, _)| *on == op && at == key);
+            let hit = faults.iter().position(|(on, at, _)| {
+                let is_key = at.strip_suffix('*').map_or(at == key, |start| key.starts_with(start));
+                *on == op && is_key
+            });
             hit.map(|index| faults.remove(index).2)
         };
         match fault {
@@ -160,5 +164,34 @@ impl Backend for Faulty {
     #[cfg(feature = "streaming")]
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
         self.inner.get_stream(key, dest).await
+    }
+}
+
+/// A store as R2 may be: `delete_cas` is the one the trait provides.
+#[derive(Debug)]
+pub struct Unconditional(pub Arc<Faulty>);
+
+#[async_trait::async_trait]
+impl Backend for Unconditional {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.0.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        self.0.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.0.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.0.delete_many(keys).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.0.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.0.get_range(key, offset, len).await
     }
 }

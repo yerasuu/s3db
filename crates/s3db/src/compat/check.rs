@@ -9,6 +9,7 @@ use crate::collection::{PurgeState, Tombstone};
 use crate::migrate::SchemaState;
 use crate::record_format::{decode_readable, ensure_known};
 use crate::snapshot;
+use crate::tombstones::{Place, parse_key};
 use anyhow::Result;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -66,6 +67,8 @@ pub enum Issue {
     HistoryBehindSchema,
     /// Deletes recorded and not confirmed.
     PendingDeletes,
+    /// Tombstones at the key that, up to v0.7.1, all the deletes of a name shared.
+    SharedTombstones,
     /// Objects sealed in a format this release reads and no longer writes.
     OlderSealedFormats,
     /// Leftovers of the `wal` module, removed in v0.8.0.
@@ -474,8 +477,13 @@ impl Scan {
                 let (era, mark) = era_of(V0_3_0, Some(("generation", V0_7_0)));
                 self.detection.add(Family::LsmManifests, era, mark, key);
             }
-            Kind::Tombstone { prefix } => {
-                let (era, mark) = era_of(V0_1_0, None);
+            Kind::Tombstone { prefix, is_shared } => {
+                let (era, mark) = if is_shared {
+                    self.find(Issue::SharedTombstones, prefix, key);
+                    (Era::between(V0_1_0, V0_7_1), "one key for every delete of a name")
+                } else {
+                    (Era::since(Release::CURRENT), "a key for each delete")
+                };
                 self.detection.add(Family::Tombstones, era, mark, key);
                 match decode_readable::<Tombstone>(key, &plain) {
                     Ok(Some(tombstone)) if tombstone.purge_state == PurgeState::Pending => {
@@ -634,6 +642,12 @@ fn triage(issue: Issue) -> (Severity, Option<Step>, &'static str) {
             Some(Step::SettleDeletes),
             "gc::sweep on the collection finishes them",
         ),
+        Issue::SharedTombstones => (
+            Optional,
+            Some(Step::MoveTombstones),
+            "still read and swept. Moved, each can be removed without a conditional delete, and the \
+             releases that wrote them can't restore those entries",
+        ),
         Issue::OlderSealedFormats => (
             Optional,
             Some(Step::ResealOlderFormats),
@@ -717,7 +731,7 @@ enum Kind<'a> {
     BackupManifest,
     LsmManifest,
     Schema { prefix: &'a str },
-    Tombstone { prefix: &'a str },
+    Tombstone { prefix: &'a str, is_shared: bool },
     ExpiryMark { prefix: &'a str },
     RestoreProgress { prefix: &'a str },
     HistoryVersion { prefix: &'a str, version: &'a str },
@@ -769,7 +783,8 @@ impl<'a> Kind<'a> {
             return Some(Kind::LsmManifest);
         }
         if let Some((prefix, _name)) = key.split_once("/.deleted/") {
-            return Some(Kind::Tombstone { prefix });
+            let is_shared = matches!(parse_key(key), Some((_, Place::Shared { .. })));
+            return Some(Kind::Tombstone { prefix, is_shared });
         }
         if let Some((prefix, _name)) = key.split_once("/.expiry-at/") {
             return Some(Kind::ExpiryMark { prefix });

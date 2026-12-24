@@ -1,6 +1,6 @@
 //! [`reencrypt`]: what makes a retired key one that nothing needs any more.
 
-use super::rewrites::{Rewrites, tombstone_of};
+use super::rewrites::Rewrites;
 use super::{ENCRYPTION_CONFIG_KEY, KeyRing, stored, stream_start};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
@@ -11,6 +11,7 @@ use crate::migrate::rewrites::{OwedDelete, REWRITES_PER_OBJECT, all_made_of, pru
 use crate::migrate::{PendingRewrite, digest};
 use crate::payload::MAX_OBJECT_BYTES;
 use crate::record_format::{decode_readable, ensure_known};
+use crate::tombstones;
 use crate::txn::{ABORTED_PREFIX, AbortedAttempt, aborted_key, sealed_hash};
 use anyhow::Result;
 use serde::Deserialize;
@@ -477,7 +478,7 @@ impl Held {
             // and no sweep looks for the entries next to them: holding those back
             // would keep this from ever finishing.
             let in_backup = key.starts_with(BACKUPS_PREFIX);
-            let tombstone_of = tombstone_of(key).filter(|_| !in_backup);
+            let tombstone_of = tombstones::parse_key(key).filter(|_| !in_backup);
             let expiry_mark_of = expiry_mark_of(key).filter(|_| !in_backup);
             let is_txn = TXN_PREFIXES.iter().any(|prefix| key.starts_with(prefix));
             let mut is_aborted = key.starts_with(ABORTED_PREFIX);
@@ -514,8 +515,11 @@ impl Held {
                 }
                 continue;
             }
-            if let Some((collection, name)) = tombstone_of {
-                let Some(tombstone) = decode_readable::<Tombstone>(&key, &plain)? else {
+            if let Some((collection, place)) = tombstone_of {
+                let tombstone = decode_readable::<Tombstone>(&key, &plain)?;
+                let Some((name, tombstone)) =
+                    tombstone.and_then(|found| Some((tombstones::name_at(place, &found)?.to_string(), found)))
+                else {
                     held.oldest_owed_ms = Some(0);
                     continue;
                 };
@@ -527,7 +531,7 @@ impl Held {
                     held.oldest_owed_ms = Some(oldest.min(deleted_at_ms));
                     held.pending_deletes.push(OwedDelete {
                         collection: format!("{collection}/"),
-                        name: name.to_string(),
+                        name,
                         etag: etag.clone(),
                         deleted_at_ms,
                     });

@@ -67,7 +67,7 @@ async fn restore_one_tombstone_refuses_a_name_that_would_escape_the_deleted_name
         format: crate::RecordFormat::CURRENT,
         deleted_at_ms: 1,
         purge_state: crate::collection::PurgeState::Purged,
-        restore_etag: None,
+        ..Tombstone::default()
     };
     let _ = put_json(&backend, key, &tombstone, None, &cipher).await.unwrap();
 

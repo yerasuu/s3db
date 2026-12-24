@@ -18,7 +18,7 @@
 
 | § | Status | In the code |
 |---|--------|-------------|
-| 1 | Done | `PurgeState` on `Tombstone`, retried by `gc::sweep`. Fields differ: `deleted_at_ms`, `purge_state`, `restore_etag`. |
+| 1 | Done | `PurgeState` on `Tombstone`, retried by `gc::sweep`. Fields differ: `deleted_at_ms`, `purge_state`, `restore_etag`. Each delete stores its own, under `.deleted/.by-hash/<SHA-256 of the name>/`. |
 | 2 | Done | `Collection::restore` removes the tombstone. |
 | 3 | Done | With its own CAS retry loop, not `cas_with_reread`. |
 | 4 | Done | One `ShardEpoch` for the whole index, not one per shard. |

@@ -4,7 +4,10 @@
 use crate::faulty::{Fault, Faulty, Op};
 use s3db::gc::sweep;
 use s3db::key_rotation::{KeyRing, ReencryptReport, SkipReason, get_or_create_keyring, reencrypt, rotate};
-use s3db::{Backend, Cas, Cipher, Collection, GcConfig, LocalEngine, LocalParams, PurgeState, RedbBackend, Tombstone};
+use s3db::{
+    Backend, Cas, Cipher, Collection, GcConfig, LocalEngine, LocalParams, PurgeState, RedbBackend, Tombstone, get_json,
+    put_json,
+};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -139,6 +142,37 @@ async fn a_sweep_during_the_run_does_not_settle_it_for_good() {
     assert_eq!(value(&backend, &ring, &PLAIN, "a").await, None);
 }
 
+/// A sweep of v0.7.1 takes the rewritten entry for another. One of any release may
+/// be about to remove that tombstone, being settled, so the delete that is owed
+/// again needs one at another key.
+#[tokio::test]
+async fn a_delete_recorded_as_done_by_an_older_sweep_is_owed_under_another_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, ring) = rotated(dir.path(), &PLAIN, &["a", "b"]).await;
+    delete_before_rewriting(&backend, &ring, &PLAIN, "a", "a", Fault::Fail);
+    let (other, cipher) = (backend.sibling(), ring.cipher().unwrap());
+    let (settled, was_at) = tokio::sync::oneshot::channel();
+    let older_sweep = async move {
+        let (key, _) = other.list_prefix("plain/.deleted/").await.unwrap().remove(0);
+        let (mut tombstone, etag) = get_json::<serde_json::Value>(other.as_ref(), &key, &cipher)
+            .await
+            .unwrap();
+        tombstone["purge_state"] = "Purged".into();
+        let cas = put_json(other.as_ref(), &key, &tombstone, etag.as_deref(), &cipher).await;
+        assert_eq!(cas.unwrap(), Cas::Ok);
+        settled.send(key).unwrap();
+    };
+    backend.next(Op::Put, "plain/b.json", Fault::After(Box::pin(older_sweep)));
+    run(&backend, &ring).await.unwrap();
+
+    let was_at = was_at.await.unwrap();
+    let listed = backend.list_prefix("plain/.deleted/").await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_ne!(listed[0].0, was_at);
+    sweep_now(&backend, ring.active_only(), &PLAIN).await;
+    assert_eq!(value(&backend, &ring, &PLAIN, "a").await, None);
+}
+
 /// Up to v0.6.3 the `local` engines numbered every entry from 1, so these two
 /// have the same etag, and the same value. The delete of "a" did land.
 #[tokio::test]
@@ -200,7 +234,7 @@ async fn a_delete_whose_tombstone_comes_after_the_run_is_still_finished() {
             let report = run(&running, &whole_ring).await.unwrap();
             assert!(report.is_complete(), "{report:?}");
         };
-        let tombstone_key = format!("{}/.deleted/a.json", collection.prefix);
+        let tombstone_key = format!("{}/.deleted/.by-hash/*", collection.prefix);
         other.next(Op::Put, &tombstone_key, Fault::After(Box::pin(whole_run)));
         other.next(Op::DeleteCas, &collection.key("a").unwrap(), Fault::Fail);
         assert!(collection.delete(other.as_ref(), &cipher, "a").await.is_err());
@@ -226,7 +260,7 @@ async fn an_entry_restored_while_its_delete_is_kept_owed_stays() {
         reached.send(()).unwrap();
         run_finished.await.unwrap();
     };
-    other.next(Op::DeleteCas, "plain/.deleted/a.json", Fault::After(Box::pin(pause)));
+    other.next(Op::Delete, "plain/.deleted/.by-hash/*", Fault::After(Box::pin(pause)));
     let (restoring, restored) = tokio::sync::oneshot::channel();
     let start_restore = async move {
         let restore = tokio::spawn(async move { PLAIN.restore::<u32>(other.as_ref(), &cipher, "a").await });

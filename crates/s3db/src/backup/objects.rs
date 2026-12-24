@@ -1,13 +1,13 @@
 #[cfg(doc)]
 use super::restore_collection;
 use super::{RestoreProgress, recorded_name, write_over};
-use crate::backend::{Backend, Cas};
+use crate::backend::Backend;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{Archived, Collection, CreatedAt, HistoryTimestamp, Tombstone};
 use crate::naming::validate_path;
 use crate::payload::{get_json_uncached, put_json};
-use crate::record_format::decode_readable;
+use crate::tombstones::{self, Filed};
 use crate::ttl::{self, ExpiryAt};
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
@@ -56,43 +56,40 @@ pub(super) async fn restore_one_entity(ctx: &RestoreCtx<'_>, name: &str) -> Resu
     ctx.collection
         .restore_creation(ctx.dest_backend, ctx.dest_cipher, name, creation, came_back_at)
         .await?;
-    // Read before the entry is written: only by this etag is it known not to be
-    // the tombstone of a delete made after that.
-    let tombstone_key = ctx.collection.tombstone_key(name)?;
-    let undone = later_tombstone(ctx, &tombstone_key).await?;
+    // Read before the entry is written: only so are they known not to be of a
+    // delete made after that.
+    let undone = later_tombstones(ctx, name).await?;
     write_over(ctx.dest_backend, &dest_key, &resealed, current_etag).await?;
-    if let Some(etag) = undone {
-        // A `Conflict` is that later delete's.
-        let _ = ctx
-            .dest_backend
-            .delete_cas(&tombstone_key, &etag)
+    for filed in undone {
+        filed
+            .remove(ctx.dest_backend, ctx.dest_cipher)
             .await
-            .with_context(|| format!("removing {tombstone_key}, whose entry was restored"))?;
+            .with_context(|| format!("removing {}, whose entry was restored", filed.key))?;
     }
     Ok(())
 }
 
-/// The etag of the tombstone at `key` in the destination, if it is of a delete
-/// made since the backup was started.
-async fn later_tombstone(ctx: &RestoreCtx<'_>, key: &str) -> Result<Option<String>> {
-    let (sealed, etag) = ctx.dest_backend.get_uncached(key).await?;
-    if etag.is_none() {
-        return Ok(None);
-    }
-    let tombstone = match ctx.dest_cipher.open(key, &sealed) {
-        Ok(plain) => decode_readable::<Tombstone>(key, &plain)?,
-        Err(_) => None,
-    };
-    match tombstone {
-        Some(tombstone) => Ok(etag.filter(|_| tombstone.deleted_at_ms >= ctx.started_at_ms)),
-        // Nothing says when that delete was. Failing would leave the restore
-        // unfinished for good, over an object it doesn't need. Unless a later
-        // version wrote it: that one does say, to a version that can read it.
-        None => {
-            tracing::warn!(target: "s3db::backup", key = %crate::redact::key(key), "couldn't read the tombstone of a restored entry, leaving it");
-            Ok(None)
+/// The tombstones of `name` in the destination that are of deletes made since the
+/// backup was started, the oldest first.
+async fn later_tombstones(ctx: &RestoreCtx<'_>, name: &str) -> Result<Vec<Filed>> {
+    let filings = tombstones::load_any(ctx.dest_backend, ctx.dest_cipher, ctx.collection, name).await?;
+    let mut later = Vec::new();
+    for filed in filings.into_oldest_first() {
+        match &filed.record {
+            Ok(tombstone) if tombstone.deleted_at_ms >= ctx.started_at_ms => later.push(filed),
+            Ok(_) => {}
+            // That version does say when the delete was, to one that can read it.
+            Err(_) if filed.is_newer => {
+                filed.record?;
+            }
+            // Nothing says when that delete was. Failing would leave the restore
+            // unfinished for good, over an object it doesn't need.
+            Err(_) => {
+                tracing::warn!(target: "s3db::backup", key = %crate::redact::key(&filed.key), "couldn't read the tombstone of a restored entry, leaving it");
+            }
         }
     }
+    Ok(later)
 }
 
 // The backup's own objects are read uncached: `delete_backup` frees an id, so
@@ -224,10 +221,13 @@ pub(super) fn history_prefix(backup_view: &Collection) -> String {
 }
 
 /// [`restore_one_entity`]'s tombstone counterpart -- same immutable-backup
-/// reasoning for a vanished read, same CAS-with-reread for the write.
+/// reasoning for a vanished read. It comes after any the destination has of that
+/// name, which it takes the place of. The copy in the backup has one key per name,
+/// also in those of this release: there is nobody to change it, so nothing to tell
+/// apart.
 pub(super) async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, key: &str, name: &str) -> Result<()> {
     // `name` is a raw backend key stripped of its prefix/suffix, not a name
-    // that's been through `Collection::key`/`tombstone_key` yet -- unlike
+    // that's been through `Collection::key` yet -- unlike
     // `restore_one_entity`, which gets that validation for free from
     // `backup_view.key`/`ctx.collection.key`. Skipping it here would let a
     // `/`, leading-`.`, or `..` component in a backup's own tombstone key
@@ -250,26 +250,14 @@ pub(super) async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, key: &str, name:
     {
         tombstone.restore_etag = restore_version(ctx, name, &version).await?;
     }
-    let dest_tombstone_key = format!("{}/.deleted/{name}.json", ctx.collection.prefix);
-    let (_, mut current_etag) = ctx.dest_backend.get(&dest_tombstone_key).await?;
-    for _ in 0..3 {
-        match put_json(
-            ctx.dest_backend,
-            &dest_tombstone_key,
-            &tombstone,
-            current_etag.as_deref(),
-            ctx.dest_cipher,
-        )
-        .await?
-        {
-            Cas::Ok => return Ok(()),
-            Cas::Conflict => current_etag = ctx.dest_backend.get(&dest_tombstone_key).await?.1,
-        }
+    let (dest_backend, dest_cipher) = (ctx.dest_backend, ctx.dest_cipher);
+    let (replaced, last) = tombstones::list(dest_backend, ctx.collection, name).await?;
+    tombstones::file_after(dest_backend, dest_cipher, ctx.collection, name, tombstone, last).await?;
+    if !replaced.is_empty() {
+        // What stays is for a sweep: the one from the backup counts already.
+        let _ = dest_backend.delete_many(&replaced).await;
     }
-    crate::error::fail!(
-        Conflict,
-        "{dest_tombstone_key}: too many CAS conflicts restoring it (giving up after 3 attempts)"
-    )
+    Ok(())
 }
 
 /// [`read_object`] for one that isn't the caller's data.

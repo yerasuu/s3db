@@ -14,6 +14,7 @@ use crate::payload::{
     put_json,
 };
 use crate::record_format::{RecordFormat, decode_readable};
+use crate::tombstones::{self, Filed, Filings};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -21,8 +22,8 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-/// Soft-delete marker for one [`Collection`] entry, at
-/// `{prefix}/.deleted/{name}.json`. Decoupled on purpose from whether the
+/// Soft-delete marker for one [`Collection`] entry, under `{prefix}/.deleted/`,
+/// in an object of its own for each delete. Decoupled on purpose from whether the
 /// real object's bytes have actually been scrubbed from the backend yet --
 /// [`Backend::delete_cas`] can fail to land, and without this there'd be no
 /// durable record that a retry is still owed.
@@ -49,6 +50,18 @@ pub struct Tombstone {
     /// ([`Collection::delete_without_archive`]), in which case
     /// [`Collection::restore`] has nothing to bring back.
     pub restore_etag: Option<String>,
+    /// The name deleted, which the key only has a hash of. Empty in a tombstone up
+    /// to v0.7.1, and in a backup: there the key says it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) name: String,
+    /// The order of the last tombstone the delete found, 0 for none: see
+    /// [`crate::tombstones`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) seen: u64,
+}
+
+fn is_zero(number: &u64) -> bool {
+    *number == 0
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,15 +263,6 @@ pub(crate) enum SoftPurge {
     Raced,
 }
 
-/// How one [`Collection::try_forget_tombstone`] ended.
-pub(crate) enum Forgotten {
-    Removed,
-    /// There was no `Purged` tombstone, or somebody changed or removed it first.
-    Kept,
-    /// The delete failed, so whether it landed is unknown.
-    Unconfirmed(anyhow::Error),
-}
-
 /// Deletes `name` only if it still is the generation `tombstone` is for, or what `reencrypt` or a migration rewrote that one as; `true` once
 /// neither is there.
 async fn purge_generation(
@@ -420,15 +424,6 @@ impl Collection {
     fn history_prefix(&self, name: &str) -> Result<String> {
         validate_path(name, "entity name")?;
         Ok(format!("{}/.history/{name}", self.prefix))
-    }
-
-    /// Where [`Self::delete`]'s tombstone for `name` lives -- parallel to
-    /// (not nested inside) `name`'s own [`Self::key`] and [`Self::history_prefix`],
-    /// same reasoning as both: independent of whatever `suffix` this
-    /// collection uses for its main entries.
-    pub(crate) fn tombstone_key(&self, name: &str) -> Result<String> {
-        validate_path(name, "entity name")?;
-        Ok(format!("{}/.deleted/{name}.json", self.prefix))
     }
 
     /// Reads `name`. `None` (not `T::default()`) is the "doesn't exist"
@@ -1191,14 +1186,12 @@ impl Collection {
         restore_etag: Option<String>,
     ) -> Result<SoftPurge> {
         let key = self.key(name)?;
-        let tombstone_key = self.tombstone_key(name)?;
-        // Only its etag: a tombstone that doesn't open is no reason to keep the
+        // Only their keys: a tombstone that doesn't open is no reason to keep the
         // entry, and may well be sealed under the same lost key.
-        let (_, tomb_etag) = backend.get(&tombstone_key).await?;
-        // Asked again now that the tombstone's version is known. Were this
-        // generation already gone, that tombstone could be a later delete's,
-        // and pointing it back at this one would lose the newer value. From
-        // here on such a delete changes its etag, and the write below fails.
+        let (earlier, last) = tombstones::list(backend, self, name).await?;
+        // Asked again now that they are listed. Were this generation already
+        // gone, one of them could be a later delete's, and this one's would come
+        // after it naming an older value.
         backend.evict(&key);
         if backend.get(&key).await?.1.as_deref() != Some(etag) {
             return Ok(SoftPurge::Raced);
@@ -1208,48 +1201,59 @@ impl Collection {
             deleted_at_ms: now_ms(),
             purge_state: PurgeState::Pending,
             restore_etag,
+            ..Tombstone::default()
         };
-        // Deleting under a tombstone another call wrote would leave `restore`
-        // pointing at the wrong (or no) archived version.
-        if put_json(backend, &tombstone_key, &pending, tomb_etag.as_deref(), cipher).await? == Cas::Conflict {
-            return Ok(SoftPurge::Raced);
-        }
+        let (tombstone_key, pending) = tombstones::file_after(backend, cipher, self, name, pending, last).await?;
         // And again now that the tombstone is stored. `reencrypt` looks for
         // tombstones after its last write, so it sees this one unless the entry
         // was rewritten before this read. Then the delete below can't land, and
         // were its answer lost, only the nonce of the rewritten entry would
         // connect it with the tombstone, which a sweep of v0.7.1 or older
         // ignores. A failed read decides nothing: the delete does.
-        if let Ok((_, live)) = backend.get_uncached(&key).await
+        //
+        // It is also what makes this tombstone count. One stored after its entry
+        // was replaced may be later than that of a delete of the newer value.
+        let looked = backend.get_uncached(&key).await;
+        if let Ok((_, live)) = &looked
             && live.as_deref() != Some(etag)
         {
             return Ok(SoftPurge::Raced);
         }
 
-        match backend.delete_cas(&key, etag).await {
+        let deleted = backend.delete_cas(&key, etag).await;
+        // The entry was there after its tombstone was stored, so this delete is
+        // later than all of those listed. Whether or not it landed, `restore` is
+        // to undo this one, and with no other left there is one object per name.
+        if !earlier.is_empty() && (looked.is_ok() || matches!(deleted, Ok(Cas::Ok))) {
+            // What stays is for a sweep, which reports what it can't remove.
+            let _ = backend.delete_many(&earlier).await;
+        }
+        match deleted {
             Ok(Cas::Ok) => {}
             Ok(Cas::Conflict) => return Ok(SoftPurge::Raced),
             Err(e) => return Ok(SoftPurge::Unconfirmed(e)),
         }
         // The entry is gone, so failing to settle its tombstone is not an error.
-        let settled = self.settle_tombstone(backend, cipher, name, pending).await;
+        let settled = self
+            .settle_tombstone(backend, cipher, name, &tombstone_key, pending)
+            .await;
         Ok(SoftPurge::Confirmed(settled.unwrap_or(PurgeState::Pending)))
     }
 
-    /// Marks the tombstone `pending` that this call wrote as `Purged`, and
-    /// returns the state of the one that is there afterwards.
+    /// Marks the tombstone `pending` that this call wrote at `tombstone_key` as
+    /// `Purged`, and returns the state of the last one there is afterwards.
     async fn settle_tombstone(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
+        tombstone_key: &str,
         pending: Tombstone,
     ) -> Result<PurgeState> {
-        let tombstone_key = self.tombstone_key(name)?;
         // `put_json` doesn't return the etag it wrote, so it has to be read
-        // back -- and by then the tombstone may be a later delete's, whose own
-        // purge this one can't vouch for.
-        let (stored, etag) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await?;
+        // back -- and by then a restore may have removed the tombstone, or
+        // `reencrypt` made it be for another version.
+        let (stored, etag) = get_json::<Tombstone>(backend, tombstone_key, cipher).await?;
         if etag.is_none() || stored != pending {
             return self.owed_purge(backend, cipher, name).await;
         }
@@ -1257,23 +1261,25 @@ impl Collection {
             purge_state: PurgeState::Purged,
             ..pending
         };
-        match put_json(backend, &tombstone_key, &purged, etag.as_deref(), cipher).await? {
+        match put_json(backend, tombstone_key, &purged, etag.as_deref(), cipher).await? {
             Cas::Ok => Ok(PurgeState::Purged),
             Cas::Conflict => self.owed_purge(backend, cipher, name).await,
         }
     }
 
-    /// The state of `name`'s tombstone. Without one no delete is owed: a restore
-    /// or a sweep removed it.
+    /// The state of `name`'s last tombstone. Without one no delete is owed: a
+    /// restore or a sweep removed it.
     async fn owed_purge(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<PurgeState> {
-        let tombstone = self.tombstone(backend, cipher, name).await?;
-        Ok(tombstone.map_or(PurgeState::Purged, |tombstone| tombstone.purge_state))
+        let filings = tombstones::load(backend, cipher, self, name).await?;
+        Ok(filings
+            .current()
+            .map_or(PurgeState::Purged, |(_, tombstone)| tombstone.purge_state))
     }
 
     /// Settles the tombstone of a [`Self::purge_soft`] of `etag` that deleted
     /// nothing and is not to be finished later. It stays as the one of a deleted
-    /// entry created again does, until [`crate::gc::sweep`] ages it out: a backend
-    /// that refused the delete can't remove it conditionally either.
+    /// entry created again does, until [`crate::gc::sweep`] ages it out: another
+    /// call may be deleting the same version, and what it stored looks the same.
     pub(crate) async fn withdraw_owed_delete(
         &self,
         backend: &dyn Backend,
@@ -1281,18 +1287,19 @@ impl Collection {
         name: &str,
         etag: &str,
     ) -> Result<()> {
-        let tombstone_key = self.tombstone_key(name)?;
-        let (tombstone, tomb_etag) = get_json_uncached::<Tombstone>(backend, &tombstone_key, cipher).await?;
-        if tomb_etag.is_some()
-            && tombstone.purge_state == PurgeState::Pending
-            && tombstone.restore_etag.as_deref() == Some(etag)
-        {
+        let filings = tombstones::load(backend, cipher, self, name).await?;
+        for filed in filings.iter().filter(|filed| filed.is_pending()) {
+            let Ok(tombstone) = &filed.record else { continue };
+            if tombstone.restore_etag.as_deref() != Some(etag) {
+                continue;
+            }
             let settled = Tombstone {
                 purge_state: PurgeState::Purged,
-                ..tombstone
+                ..tombstone.clone()
             };
-            // A conflict is a later delete's tombstone, and that one is owed.
-            let _ = put_json(backend, &tombstone_key, &settled, tomb_etag.as_deref(), cipher).await?;
+            // On a conflict it is settled or gone, or for another version by now,
+            // and that one is owed.
+            let _ = put_json(backend, &filed.key, &settled, filed.etag(), cipher).await?;
         }
         Ok(())
     }
@@ -1301,21 +1308,19 @@ impl Collection {
     /// existing tombstone keeps its `restore_etag`, since the archive it names
     /// is the only way back to the value an earlier call deleted.
     async fn settle_absent(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<PurgeState> {
-        let tombstone_key = self.tombstone_key(name)?;
-        let (tombstone, tomb_etag) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await?;
-        if tomb_etag.is_none() {
+        let filings = tombstones::load(backend, cipher, self, name).await?;
+        let Some((_, tombstone)) = filings.current() else {
             let purged = Tombstone {
-                format: RecordFormat::CURRENT,
                 deleted_at_ms: now_ms(),
                 purge_state: PurgeState::Purged,
-                restore_etag: None,
+                ..Tombstone::default()
             };
-            if put_json(backend, &tombstone_key, &purged, None, cipher).await? == Cas::Ok {
-                return Ok(PurgeState::Purged);
-            }
-            // Another delete recorded this name first.
-        } else if tombstone.purge_state == PurgeState::Purged || self.retry_pending_purge(backend, cipher, name).await?
-        {
+            // If somebody has created and deleted the entry since, theirs counts:
+            // this one names no version and has not seen it.
+            tombstones::file_after(backend, cipher, self, name, purged, 0).await?;
+            return Ok(PurgeState::Purged);
+        };
+        if tombstone.purge_state == PurgeState::Purged || self.retry_pending_purge(backend, cipher, name).await? {
             return Ok(PurgeState::Purged);
         }
         self.owed_purge(backend, cipher, name).await
@@ -1345,11 +1350,11 @@ impl Collection {
             .with_context(|| format!("archiving {name} before deleting it; it was not deleted"))
     }
 
-    /// Undoes a [`Self::delete`]: re-writes `name` from the archived version
+    /// Undoes the last [`Self::delete`]: re-writes `name` from the archived version
     /// its tombstone points at, then removes the tombstone. In that order
     /// deliberately -- the tombstone hides nothing, it is only the way back to
-    /// that version, so losing it first could lose the entry with it. If its
-    /// removal doesn't land, calling this again finishes it.
+    /// that version, so losing it first could lose the entry with it. That takes no
+    /// conditional delete.
     ///
     /// The entry comes back byte for byte: `T` only has to be able to read it,
     /// and fields it doesn't have are kept.
@@ -1362,32 +1367,37 @@ impl Collection {
     /// [`Self::get_version`]. Also when there is nothing to restore, or the
     /// archived version can't be read as a `T`. One that nests 256 arrays or maps
     /// or more can't, until [`crate::migrate::migrate_history`] flattens it.
+    ///
+    /// Also when the backend doesn't confirm that the tombstone is gone. The entry
+    /// is back by then; calling this again removes what is left.
     pub async fn restore<T: Serialize + DeserializeOwned + Default>(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
     ) -> Result<()> {
-        let tombstone_key = self.tombstone_key(name)?;
-        // Uncached, or this could bring back an older value than the one another
-        // process deleted last.
-        let (tombstone, tomb_etag) = get_json_uncached::<Tombstone>(backend, &tombstone_key, cipher).await?;
-        let etag = tombstone
-            .restore_etag
+        let filings = tombstones::load(backend, cipher, self, name).await?;
+        let (last, tombstone) = filings
+            .current()
+            .filter(|(_, tombstone)| tombstone.restore_etag.is_some())
             .context("nothing to restore: no archived version for this name")?;
-        let history_key = self.history_key(name, &etag)?;
+        let etag = tombstone.restore_etag.as_deref().unwrap_or_default();
+        let history_key = self.history_key(name, etag)?;
         let (sealed, archived) = backend.get_uncached(&history_key).await?;
         archived.context("archived version vanished mid-restore")?;
         let deleted = cipher
             .open(&history_key, &sealed)
             .with_context(|| format!("couldn't open {history_key}"))?;
         decode::<T>(&history_key, &deleted)?;
-        let replaced = (etag.as_str(), tombstone.deleted_at_ms);
+        let replaced = (etag, tombstone.deleted_at_ms);
         self.write_restored(backend, cipher, name, &deleted, replaced).await?;
-        if let Some(tomb_etag) = tomb_etag {
-            // Only the tombstone read above: the entry may have been deleted
-            // again since, and that delete can only be undone through its own.
-            let _ = backend.delete_cas(&tombstone_key, &tomb_etag).await;
+        // Only the tombstones read above: the entry may have been deleted again
+        // since, and that delete can only be undone through its own. The last one
+        // goes last, or stopping here would leave the way back to an older value.
+        for filed in filings.others().chain([last]) {
+            filed.remove(backend, cipher).await.with_context(|| {
+                format!("{name} was restored, but its tombstone is still there; restoring it again removes that")
+            })?;
         }
         Ok(())
     }
@@ -1441,45 +1451,44 @@ impl Collection {
         )
     }
 
-    /// Every tombstone this collection currently has, with the name it
-    /// shadows -- what [`crate::gc::sweep`] scans to retry [`PurgeState::Pending`]
-    /// deletes and age out old [`PurgeState::Purged`] ones. A separate scan
+    /// The tombstone of every name deleted, sorted by name: that of its last delete,
+    /// if there are several. A separate scan
     /// from [`Self::list_names`] on purpose: tombstones live under
-    /// `.deleted/`, a namespace `list_names` explicitly excludes.
+    /// `.deleted/`, a namespace `list_names` explicitly excludes. Costs one listing
+    /// and a read for each.
     ///
     /// # Errors
     ///
     /// When the listing fails or any tombstone can't be read: the first such
     /// failure, after every one of them was tried and logged.
     pub async fn list_tombstones(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<Vec<(String, Tombstone)>> {
-        let (tombstones, failure) = self.scan_tombstones(backend, cipher).await?;
-        failure.map_or(Ok(tombstones), Err)
-    }
-
-    /// [`Self::list_tombstones`], with what could be read next to the first
-    /// failure, for the sweep that must not leave those waiting on a bad one.
-    pub(crate) async fn scan_tombstones(
-        &self,
-        backend: &dyn Backend,
-        cipher: &Cipher,
-    ) -> Result<(Vec<(String, Tombstone)>, Option<anyhow::Error>)> {
-        let scan_prefix = format!("{}/.deleted/", self.prefix);
         let mut out = Vec::new();
         let mut first_failure = None;
-        for key in list_all_keys(backend, &scan_prefix).await? {
-            let Some(name) = key.strip_prefix(&scan_prefix).and_then(|s| s.strip_suffix(".json")) else {
-                continue;
-            };
-            match get_json::<Tombstone>(backend, &key, cipher).await {
-                Ok((tombstone, Some(_))) => out.push((name.to_string(), tombstone)),
-                Ok((_, None)) => {}
+        for mut filings in tombstones::load_all(backend, cipher, self).await? {
+            // A later one may have been stored after the listing.
+            if filings.is_changing
+                && let Some(name) = filings.name().map(str::to_string)
+            {
+                filings = tombstones::load_any(backend, cipher, self, &name).await?;
+            }
+            match filings.readable() {
+                Ok(filings) => {
+                    if let (Some(name), Some((_, tombstone))) = (filings.name(), filings.current()) {
+                        out.push((name.to_string(), tombstone.clone()));
+                    }
+                }
                 Err(error) => {
-                    tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't read a tombstone, skipping it");
-                    first_failure.get_or_insert(error.context(format!("reading the tombstone of {name}")));
+                    self.warn_unreadable_tombstone(&error);
+                    first_failure.get_or_insert(error);
                 }
             }
         }
-        Ok((out, first_failure))
+        first_failure.map_or(Ok(out), Err)
+    }
+
+    /// The error says whose it is, and only goes out at debug level.
+    pub(crate) fn warn_unreadable_tombstone(&self, error: &anyhow::Error) {
+        tracing::warn!(target: "s3db::collection", collection = %self.prefix, cause = %crate::redact::cause(error.as_ref()), "couldn't read a tombstone, skipping it");
     }
 
     /// Retries the underlying delete for a [`PurgeState::Pending`]
@@ -1499,14 +1508,30 @@ impl Collection {
     /// again is what removes that. It also stays `Pending`, with a warning in
     /// the log, while what lives there can't be opened with `cipher`.
     pub async fn retry_pending_purge(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<bool> {
-        let tombstone_key = self.tombstone_key(name)?;
-        let (tombstone, tomb_etag) = get_json_uncached::<Tombstone>(backend, &tombstone_key, cipher).await?;
-        if tomb_etag.is_none() {
-            return Ok(false); // nothing to retry
+        let filings = tombstones::load(backend, cipher, self, name).await?;
+        let mut is_settled = false;
+        for filed in filings.iter() {
+            let settled = !filed.is_pending() || self.retry_purge(backend, cipher, name, &filings, filed).await?;
+            if filings.current().is_some_and(|(current, _)| current.key == filed.key) {
+                is_settled = settled;
+            }
         }
-        if tombstone.purge_state == PurgeState::Purged {
-            return Ok(true);
-        }
+        Ok(is_settled)
+    }
+
+    /// [`Self::retry_pending_purge`] for `filed` alone, a `Pending` one of
+    /// `filings`.
+    pub(crate) async fn retry_purge(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        filings: &Filings,
+        filed: &Filed,
+    ) -> Result<bool> {
+        let Ok(tombstone) = &filed.record else {
+            return Ok(false);
+        };
         // A failure here is one more attempt that didn't confirm, not a
         // reason to stop the sweep before the other tombstones.
         let purged = async {
@@ -1514,7 +1539,7 @@ impl Collection {
                 // Archived by the attempt that failed, and live until now.
                 self.dated(name, self.redate_archive(backend, cipher, name, etag).await)?;
             }
-            purge_generation(backend, cipher, self, name, &tombstone).await
+            purge_generation(backend, cipher, self, name, tombstone).await
         };
         let gone = match purged.await {
             Ok(gone) => gone,
@@ -1523,22 +1548,25 @@ impl Collection {
                 false
             }
         };
-        if gone {
+        if gone && filings.is_doubtful(filed) {
+            // Settled, it would count as the last delete, and it isn't.
+            filed.remove(backend, cipher).await?;
+        } else if gone {
             let purged = Tombstone {
                 purge_state: PurgeState::Purged,
-                ..tombstone
+                ..tombstone.clone()
             };
-            if put_json(backend, &tombstone_key, &purged, tomb_etag.as_deref(), cipher).await? == Cas::Conflict {
+            if put_json(backend, &filed.key, &purged, filed.etag(), cipher).await? == Cas::Conflict {
                 // Another sweep may have settled it, but a restore may also have
-                // undone the delete, or a new one be owed.
-                let (current, etag) = get_json_uncached::<Tombstone>(backend, &tombstone_key, cipher).await?;
+                // undone the delete, or a later one removed it.
+                let (current, etag) = get_json_uncached::<Tombstone>(backend, &filed.key, cipher).await?;
                 return Ok(etag.is_some() && current.purge_state == PurgeState::Purged);
             }
         }
         Ok(gone)
     }
 
-    /// Makes the tombstone `found` of `name`, given with its etag, be for `etag`:
+    /// Makes the tombstone `filed` of `name` be for `etag`:
     /// what maintenance has just rewritten the version it names as. The delete
     /// is still owed that way. `archived` is the value `restore` is to bring back.
     ///
@@ -1549,11 +1577,13 @@ impl Collection {
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
-        found: (&Tombstone, Option<&str>),
+        filed: &Filed,
         etag: String,
         archived: Vec<u8>,
     ) -> Result<bool> {
-        let (tombstone, tombstone_etag) = found;
+        let Ok(tombstone) = &filed.record else {
+            return Ok(false);
+        };
         // Before the tombstone, because `restore` looks for the archive under
         // the etag that one names.
         let archived = Archived {
@@ -1571,9 +1601,16 @@ impl Collection {
             restore_etag: Some(etag),
             ..tombstone.clone()
         };
-        // A conflict is a restore, a sweep or a new delete, and all of them know
-        // better than this.
-        let _ = put_json(backend, &self.tombstone_key(name)?, &owed, tombstone_etag, cipher).await?;
+        if filed.is_pending() {
+            // A conflict is a restore, a sweep or a new delete, and all of them know
+            // better than this.
+            let _ = put_json(backend, &filed.key, &owed, filed.etag(), cipher).await?;
+            return Ok(true);
+        }
+        // A sweep may be about to delete this one, for being settled. Without a
+        // conditional delete it wouldn't notice that it no longer is.
+        tombstones::file_beside(backend, cipher, self, name, owed, filed.order).await?;
+        filed.remove(backend, cipher).await?;
         Ok(true)
     }
 
@@ -1583,46 +1620,28 @@ impl Collection {
     /// delete still isn't confirmed would destroy the one durable sign that
     /// a retry is still owed.
     ///
-    /// `true` if this call removed the record. `false` if there was nothing for
-    /// it to remove: no tombstone, a `Pending` one, or one that a restore, a new
-    /// delete or another sweep changed or removed first.
+    /// `true` if the record was there and is gone. `false` if there was nothing to
+    /// remove: no tombstone, or a `Pending` one. Two calls at the same time may both
+    /// answer `true`.
     ///
     /// # Errors
     ///
     /// When the tombstone can't be read, or its delete isn't confirmed: the
-    /// record may still be there. On a backend without [`Backend::delete_cas`]
-    /// it always is.
+    /// record may still be there.
     pub async fn forget_tombstone(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<bool> {
-        match self.try_forget_tombstone(backend, cipher, name).await? {
-            Forgotten::Removed => Ok(true),
-            Forgotten::Kept => Ok(false),
-            Forgotten::Unconfirmed(error) => Err(error.context(format!("removing the tombstone of {name}"))),
-        }
-    }
-
-    /// [`Self::forget_tombstone`], telling a refused delete from a failed read:
-    /// a sweep goes on after the first.
-    pub(crate) async fn try_forget_tombstone(
-        &self,
-        backend: &dyn Backend,
-        cipher: &Cipher,
-        name: &str,
-    ) -> Result<Forgotten> {
-        let tombstone_key = self.tombstone_key(name)?;
-        let (tombstone, etag) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await?;
-        let Some(etag) = etag.filter(|_| tombstone.purge_state == PurgeState::Purged) else {
-            return Ok(Forgotten::Kept);
+        let filings = tombstones::load(backend, cipher, self, name).await?;
+        // An older one that is owed would be taken for the last.
+        let Some((last, _)) = filings.current().filter(|_| !filings.iter().any(Filed::is_pending)) else {
+            return Ok(false);
         };
-        // By its etag because the entry may have been created and deleted
-        // again since: that tombstone is a new one, and still needed. There is no
-        // safe way without `delete_cas`. The key is the same for every delete of
-        // this name, so a plain one can always land on a newer tombstone, however
-        // old this one is and whatever was written over it first.
-        Ok(match backend.delete_cas(&tombstone_key, &etag).await {
-            Ok(Cas::Ok) => Forgotten::Removed,
-            Ok(Cas::Conflict) => Forgotten::Kept,
-            Err(error) => Forgotten::Unconfirmed(error),
-        })
+        // Each delete has its own, so none of these can be of one made since.
+        for filed in filings.others().chain([last]) {
+            filed
+                .remove(backend, cipher)
+                .await
+                .with_context(|| format!("removing the tombstone of {name}"))?;
+        }
+        Ok(true)
     }
 
     /// Removes one archived version of `name` for good, and the record of when
@@ -1875,18 +1894,6 @@ impl Collection {
             .filter(|(name, _)| validate_path(name, "entity name").is_ok())
             .map(|(name, _)| name.to_string())
             .collect())
-    }
-
-    /// `name`'s tombstone, if it has one. Uncached, since a version it doesn't
-    /// name may be pruned.
-    pub(crate) async fn tombstone(
-        &self,
-        backend: &dyn Backend,
-        cipher: &Cipher,
-        name: &str,
-    ) -> Result<Option<Tombstone>> {
-        let (tombstone, etag) = get_json_uncached::<Tombstone>(backend, &self.tombstone_key(name)?, cipher).await?;
-        Ok(etag.map(|_| tombstone))
     }
 
     /// Every archived etag for `name`, sorted. One ending in `.2`, `.3` and so

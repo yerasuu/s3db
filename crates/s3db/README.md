@@ -138,7 +138,8 @@ Object keys are stored as they are, so listing the bucket shows:
 | Keys | What they show |
 |---|---|
 | `<prefix>/<name>.json` | collection prefix and entry name; blobs alike |
-| `<prefix>/.history/<name>/…`, `.deleted/`, `.created/` | which entries have archived versions, were deleted or were created |
+| `<prefix>/.history/<name>/…`, `.created/` | which entries have archived versions or were created |
+| `<prefix>/.deleted/.by-hash/<hash>/<time>-<random>.json` | how many entries were deleted and when. The hash is a plain SHA-256 of the name: anyone who guesses the name can confirm it |
 | `<prefix>/.rewrites/<time>.json` | when a migration ran and roughly how many entries it rewrote |
 | `<prefix>/.expiry/<deadline>/<name>.json`, `.expiry-at/` | which entries expire, and when |
 | `<root>/<kind>/<value>.json` | each value in a `SecondaryIndex` or `ShardedIndex` (the latter under a shard directory) |
@@ -232,7 +233,7 @@ let backend = s3db::resilience::build_resilient_backend(raw_backend, config, met
 
 ## Storage primitives
 
-- **`Collection`** — one object per entity, CAS'd, with `update` (CAS retry loop), history, soft-`delete`/`restore` (tombstones). `put`, `update` and `put_with_index` archive the value they replace, readable with `list_versions`/`get_version`. That takes two more reads and two more writes per overwrite, and one more write per creation, and archived values pile up until `GcConfig::history_max_age`, unset by default, prunes them. `Collection::new("…").without_history()` turns it off for that collection: use it for counters and other values rewritten all the time. While the store can't be reached an overwrite fails before it is sent, so the spool holds nothing of it; creations are still spooled.
+- **`Collection`** — one object per entity, CAS'd, with `update` (CAS retry loop), history, soft-`delete`/`restore` (tombstones, one per delete; `restore` undoes the last). `put`, `update` and `put_with_index` archive the value they replace, readable with `list_versions`/`get_version`. That takes two more reads and two more writes per overwrite, and one more write per creation, and archived values pile up until `GcConfig::history_max_age`, unset by default, prunes them. `Collection::new("…").without_history()` turns it off for that collection: use it for counters and other values rewritten all the time. While the store can't be reached an overwrite fails before it is sent, so the spool holds nothing of it; creations are still spooled.
 - **`Singleton`** — same shape, one fixed key, no history.
 - **`Blob`** — a value spanning several objects past the 256 KiB single-object cap, still addressed and CAS'd as one thing.
 - **`SecondaryIndex`** / **`MultiIndex`** — unique and non-unique lookup pointers. `MultiIndex` opens every entry it counts as a member; its `*_unverified` calls go by key names alone, which anyone who can write to the bucket can create, so never decide on access with them. `reindex`, on these two and on `ShardedIndex`, makes an index again from the entries of its collection.
@@ -300,7 +301,8 @@ working. The module `s3db::compat` is for what an upgrade leaves to do: work an 
 formats that are still read but weaker than the current ones, and leftovers nothing reads any more.
 
 1. Stop the processes of the older release, sweeps included. They can't read what this one writes with
-   AES-256-GCM, they don't see the lock this one takes on a key over 187 bytes, and their `gc::sweep` takes the
+   AES-256-GCM, they don't see the lock this one takes on a key over 187 bytes nor the tombstones it stores (their
+   `restore` finds nothing to restore), and their `gc::sweep` takes the
    times and records this one keeps for something else (it can prune an archived version at once, or record a
    pending delete as done).
 2. A bucket created by v0.3.0 or older: keep a copy of `.conf/encryption.json` and run
@@ -323,6 +325,7 @@ formats that are still read but weaker than the current ones, and leftovers noth
    | `RecoverTransactions` | Rolls back the `txn::run` batches that never finished | `txn::recover_stale` |
    | `RecoverUpdates` | Finishes or rolls back each `run_update`, also under the lock names of v0.7.x | `recover_stale_updates` |
    | `SettleDeletes` | Finishes the deletes that weren't confirmed, on the collections you give | `gc::sweep` |
+   | `MoveTombstones` | Gives a key of its own to each tombstone at the one all the deletes of a name shared up to v0.7.1. Optional: they are read, swept and restored from where they are | |
    | `ResealOlderFormats` | Seals again what v0.7.1 and older wrote with AES-256-GCM, and the streams of v0.6.3 and older | the sweep of `key_rotation::reencrypt` |
    | `RemoveWalRecords` | Deletes `.conf/wal/`. Needs `allow_delete` | |
    | `HashIndexes` | Not an upgrade, and only when asked: copies the indexes you give to names made with a keyed hash. Deletes nothing | `copy_to_hashed` |

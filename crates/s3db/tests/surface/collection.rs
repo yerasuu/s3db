@@ -138,6 +138,21 @@ async fn delete_makes_get_report_missing() {
     assert_eq!(value, None);
 }
 
+async fn tombstone_keys(backend: &dyn Backend) -> Vec<String> {
+    let listed = backend.list_prefix("widgets/.deleted/").await.unwrap();
+    listed.into_iter().map(|(key, _)| key).collect()
+}
+
+/// The one of `widgets`, which has at most that, with its etag.
+async fn only_tombstone(backend: &dyn Backend, cipher: &Cipher) -> (Tombstone, Option<String>) {
+    let keys = tombstone_keys(backend).await;
+    assert!(keys.len() < 2, "{keys:?}");
+    match keys.first() {
+        Some(key) => get_json(backend, key, cipher).await.unwrap(),
+        None => Default::default(),
+    }
+}
+
 #[tokio::test]
 async fn delete_writes_a_purged_tombstone_with_a_restore_etag() {
     let dir = tempfile::tempdir().unwrap();
@@ -149,9 +164,7 @@ async fn delete_writes_a_purged_tombstone_with_a_restore_etag() {
         .unwrap();
     coll.delete(&backend, &cipher, "a").await.unwrap();
 
-    let (tombstone, _) = get_json::<Tombstone>(&backend, "widgets/.deleted/a.json", &cipher)
-        .await
-        .unwrap();
+    let (tombstone, _) = only_tombstone(&backend, &cipher).await;
     assert_eq!(tombstone.purge_state, PurgeState::Purged);
     assert!(tombstone.restore_etag.is_some());
 }
@@ -163,9 +176,7 @@ async fn delete_of_a_never_written_name_leaves_nothing_to_restore() {
     let coll = Collection::new("widgets");
     coll.delete(&backend, &cipher, "ghost").await.unwrap();
 
-    let (tombstone, etag) = get_json::<Tombstone>(&backend, "widgets/.deleted/ghost.json", &cipher)
-        .await
-        .unwrap();
+    let (tombstone, etag) = only_tombstone(&backend, &cipher).await;
     assert!(
         etag.is_some(),
         "deleting leaves a tombstone even for a name never written"
@@ -252,18 +263,14 @@ async fn restore_brings_back_the_deleted_value_and_clears_the_tombstone() {
         .await
         .unwrap();
     coll.delete(&backend, &cipher, "a").await.unwrap();
-    let (_, tomb_etag) = get_json::<Tombstone>(&backend, "widgets/.deleted/a.json", &cipher)
-        .await
-        .unwrap();
+    let (_, tomb_etag) = only_tombstone(&backend, &cipher).await;
     assert!(tomb_etag.is_some());
 
     coll.restore::<Widget>(&backend, &cipher, "a").await.unwrap();
 
     let (value, _etag) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
     assert_eq!(value, Some(Widget { count: 1 }));
-    let (_, tomb_etag) = get_json::<Tombstone>(&backend, "widgets/.deleted/a.json", &cipher)
-        .await
-        .unwrap();
+    let (_, tomb_etag) = only_tombstone(&backend, &cipher).await;
     assert!(tomb_etag.is_none(), "tombstone must be gone after a successful restore");
 }
 
@@ -289,9 +296,7 @@ async fn restore_refuses_to_replace_an_entry_created_after_the_delete() {
 
     // Refusing gave nothing up: the deleted value is still there to restore
     // once the caller has decided what to do with the new one.
-    let (tombstone, _) = get_json::<Tombstone>(&backend, "widgets/.deleted/a.json", &cipher)
-        .await
-        .unwrap();
+    let (tombstone, _) = only_tombstone(&backend, &cipher).await;
     let archived = tombstone.restore_etag.unwrap();
     assert_eq!(
         coll.get_version::<Widget>(&backend, &cipher, "a", &archived)
@@ -312,15 +317,13 @@ async fn restoring_twice_is_not_a_conflict() {
         .await
         .unwrap();
     coll.delete(&backend, &cipher, "a").await.unwrap();
-    let (tombstone, _) = backend.get("widgets/.deleted/a.json").await.unwrap();
+    let key = tombstone_keys(&backend).await.pop().unwrap();
+    let (tombstone, _) = backend.get(&key).await.unwrap();
     coll.restore::<Widget>(&backend, &cipher, "a").await.unwrap();
-    let _ = backend
-        .put_cas("widgets/.deleted/a.json", tombstone, None)
-        .await
-        .unwrap();
+    let _ = backend.put_cas(&key, tombstone, None).await.unwrap();
 
     coll.restore::<Widget>(&backend, &cipher, "a").await.unwrap();
-    assert_eq!(backend.get("widgets/.deleted/a.json").await.unwrap().1, None);
+    assert!(tombstone_keys(&backend).await.is_empty());
 }
 
 /// What is restored is what was deleted, fields `T` doesn't know included.

@@ -8,7 +8,8 @@ use crate::gc::GcConfig;
 use crate::index::{SecondaryIndex, Segment};
 use crate::key_rotation::{ReencryptReport, SkipReason, reseal_older_formats};
 use crate::multi_index::MultiIndex;
-use anyhow::Result;
+use crate::tombstones::{Moved, Place, move_shared, parse_key};
+use anyhow::{Context, Result};
 use std::time::Duration;
 
 /// One thing [`apply`] does. Each is an operation this crate already has, run
@@ -25,6 +26,11 @@ pub enum Step {
     /// [`crate::gc::sweep`] on each collection given, only for the deletes that
     /// aren't confirmed: no tombstone is forgotten and no history pruned.
     SettleDeletes,
+    /// Gives a key of its own to each tombstone at the one that, up to v0.7.1, all
+    /// the deletes of a name shared: without a conditional delete those can't be
+    /// removed for certain. Each is stored at its new key and then deleted at the
+    /// old one. Afterwards the releases that wrote them can't restore those entries.
+    MoveTombstones,
     /// Writes again, in the current format, each object sealed in one this
     /// release only reads. Afterwards the releases that wrote them can't open
     /// them.
@@ -54,10 +60,11 @@ pub enum HashedIndex<'a> {
 
 impl Step {
     /// In the order [`apply`] runs them.
-    pub const ALL: [Step; 6] = [
+    pub const ALL: [Step; 7] = [
         Step::RecoverTransactions,
         Step::RecoverUpdates,
         Step::SettleDeletes,
+        Step::MoveTombstones,
         Step::ResealOlderFormats,
         Step::RemoveWalRecords,
         Step::HashIndexes,
@@ -69,6 +76,7 @@ impl Step {
             Step::RecoverTransactions => "recover-transactions",
             Step::RecoverUpdates => "recover-updates",
             Step::SettleDeletes => "settle-deletes",
+            Step::MoveTombstones => "move-tombstones",
             Step::ResealOlderFormats => "reseal",
             Step::RemoveWalRecords => "remove-wal",
             Step::HashIndexes => "hash-indexes",
@@ -247,12 +255,13 @@ impl ApplyReport {
 ///
 /// **Nothing is deleted** except by [`Step::RemoveWalRecords`], and that only
 /// with [`ApplyOptions::allow_delete`]. Finishing a delete that a caller asked
-/// for, and rolling back a transaction that never committed, are not counted
-/// as deleting.
+/// for, moving a tombstone to another key, and rolling back a transaction that never
+/// committed, are not counted as deleting.
 ///
 /// **Stop the writers of older releases first.** They can't read what
-/// [`Step::ResealOlderFormats`] writes, and v0.7.x doesn't see the lock that
-/// this release takes on a key over 187 bytes.
+/// [`Step::ResealOlderFormats`] writes nor find the tombstones that
+/// [`Step::MoveTombstones`] has moved, and v0.7.x doesn't see the lock that this
+/// release takes on a key over 187 bytes.
 ///
 /// # Errors
 ///
@@ -345,6 +354,10 @@ async fn run_rewriting(
 ) -> StepOutcome {
     match step {
         Step::SettleDeletes => settle_deletes(backend, cipher, &options.collections, unmigrated).await,
+        Step::MoveTombstones => match move_tombstones(backend, cipher, unmigrated).await {
+            Ok(changed) => StepOutcome::Done { changed },
+            Err(error) => failed(&error),
+        },
         Step::ResealOlderFormats => match reseal_older_formats(backend, cipher, options.max_object_bytes).await {
             Ok(resealed) => {
                 let changed = resealed.rewritten;
@@ -410,6 +423,27 @@ async fn settle_deletes(
         }
     }
     StepOutcome::Done { changed }
+}
+
+async fn move_tombstones(backend: &dyn Backend, cipher: &Cipher, unmigrated: &mut Vec<Unmigrated>) -> Result<u64> {
+    let mut changed = 0;
+    for key in crate::payload::list_all_keys(backend, "").await? {
+        // As `check` does: what a backup holds is its own, in the layout it has.
+        if key.starts_with(".conf/") || !matches!(parse_key(&key), Some((_, Place::Shared { .. }))) {
+            continue;
+        }
+        let moved = move_shared(backend, cipher, &key).await;
+        match moved.with_context(|| format!("moving {key}"))? {
+            Moved::Done => changed += 1,
+            Moved::Vanished => {}
+            Moved::Left(reason) => unmigrated.push(Unmigrated {
+                step: Step::MoveTombstones,
+                key,
+                reason: reason.to_string(),
+            }),
+        }
+    }
+    Ok(changed)
 }
 
 async fn hash_indexes(

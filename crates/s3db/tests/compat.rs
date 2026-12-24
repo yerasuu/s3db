@@ -56,10 +56,11 @@ const AES: EncryptionMode = EncryptionMode::Enabled {
 };
 
 /// Every step but the one that is a choice, not an upgrade.
-const STEPS_OF_AN_UPGRADE: [Step; 5] = [
+const STEPS_OF_AN_UPGRADE: [Step; 6] = [
     Step::RecoverTransactions,
     Step::RecoverUpdates,
     Step::SettleDeletes,
+    Step::MoveTombstones,
     Step::ResealOlderFormats,
     Step::RemoveWalRecords,
 ];
@@ -212,6 +213,7 @@ fn unfinished_since_v0_4(transactions: Issue, transaction_count: u64) -> Found<'
     vec![
         (Issue::HistoryBehindSchema, "items", 1),
         (Issue::PendingDeletes, "users", 1),
+        (Issue::SharedTombstones, "users", 2),
         (transactions, "", transaction_count),
         (Issue::UnfinishedUpdates, "", 1),
         (Issue::WriteAheadRecords, "", 1),
@@ -268,6 +270,7 @@ async fn check_tells_what_v0_7_1_left_and_writes_nothing() {
     assert_eq!(eras(&report, Family::Transactions), [between((7, 0), (7, 1))]);
     assert_eq!(eras(&report, Family::SchemaState), [between((7, 0), (7, 1))]);
     assert_eq!(eras(&report, Family::LsmManifests), [between((7, 0), (7, 1))]);
+    assert_eq!(eras(&report, Family::Tombstones), [between((1, 0), (7, 1))]);
     assert_eq!(report.detection.written_at_or_before(), Some(Release::new(7, 1)));
     assert_eq!(report.detection.written_at_or_after(), Some(Release::new(7, 0)));
     assert!(!report.detection.is_mixed());
@@ -392,6 +395,10 @@ async fn apply_brings_a_v0_7_1_bucket_up_to_date() {
         report.outcome(Step::SettleDeletes),
         Some(&StepOutcome::Done { changed: 1 })
     );
+    assert_eq!(
+        report.outcome(Step::MoveTombstones),
+        Some(&StepOutcome::Done { changed: 2 })
+    );
     assert_eq!(report.outcome(Step::RemoveWalRecords), None);
     assert_eq!(report.outcome(Step::HashIndexes), None);
     let Some(StepOutcome::Done { changed: resealed }) = report.outcome(Step::ResealOlderFormats) else {
@@ -460,6 +467,92 @@ async fn apply_brings_a_v0_7_1_bucket_up_to_date() {
         again.outcome(Step::ResealOlderFormats),
         Some(&StepOutcome::Done { changed: 0 })
     );
+}
+
+async fn tombstone_keys(db: &dyn Backend) -> Vec<String> {
+    let listed = db.list_prefix("users/.deleted/").await.unwrap();
+    listed.into_iter().map(|(key, _)| key).collect()
+}
+
+/// Whatever `apply` is stopped at, running it again leaves one tombstone for each
+/// delete, at its own key.
+#[tokio::test]
+async fn moving_the_tombstones_of_v0_7_1_can_be_interrupted() {
+    let (bucket, cipher) = open("v0.7.1/files-xchacha", XCHACHA).await;
+    let db = bucket.db.as_ref();
+    abandon_migration(db, &cipher, &ITEMS, 2).await.unwrap();
+    let options = ApplyOptions::default()
+        .with_transaction_max_age(Duration::ZERO)
+        .with_steps([Step::RecoverTransactions, Step::RecoverUpdates, Step::MoveTombstones]);
+    let shared = ["users/.deleted/bea.json", "users/.deleted/dan.json"];
+    assert_eq!(tombstone_keys(db).await, shared);
+    let before = USERS.list_tombstones(db, &cipher).await.unwrap();
+    let (bea, _) = db.get(shared[0]).await.unwrap();
+
+    for changed in [2, 1, 0] {
+        let applied = apply(db, &cipher, &options).await.unwrap();
+        assert!(applied.is_complete(), "{applied:?}");
+        assert_eq!(
+            applied.outcome(Step::MoveTombstones),
+            Some(&StepOutcome::Done { changed })
+        );
+        let moved = tombstone_keys(db).await;
+        assert_eq!(moved.len(), 2, "{moved:?}");
+        assert!(moved.iter().all(|key| !shared.contains(&key.as_str())), "{moved:?}");
+        let report = full_check(&bucket, &cipher).await;
+        assert_eq!(report.of(Issue::SharedTombstones).count(), 0);
+        assert!(
+            report
+                .detection
+                .of(Family::Tombstones)
+                .all(|found| found.era.is_current())
+        );
+        // As if it had died between storing the copy and deleting the original.
+        if changed == 2 {
+            assert_eq!(db.put_cas(shared[0], bea.clone(), None).await.unwrap(), s3db::Cas::Ok);
+        }
+    }
+
+    let after = USERS.list_tombstones(db, &cipher).await.unwrap();
+    let told = |all: &[(String, s3db::Tombstone)]| -> Vec<_> {
+        let of_one = |(name, found): &(String, s3db::Tombstone)| {
+            (
+                name.clone(),
+                found.deleted_at_ms,
+                found.purge_state,
+                found.restore_etag.clone(),
+            )
+        };
+        all.iter().map(of_one).collect()
+    };
+    assert_eq!(told(&after), told(&before));
+    USERS.restore::<User>(db, &cipher, "bea").await.unwrap();
+    assert_eq!(
+        USERS.get::<User>(db, &cipher, "bea").await.unwrap().0,
+        Some(user("bea@x.org", 41))
+    );
+    assert_eq!(tombstone_keys(db).await.len(), 1);
+}
+
+/// A tombstone that was moved is still older than one of this release.
+#[tokio::test]
+async fn a_moved_tombstone_does_not_undo_a_later_delete() {
+    let (bucket, cipher) = open("v0.7.1/files-xchacha", XCHACHA).await;
+    let db = bucket.db.as_ref();
+    abandon_migration(db, &cipher, &ITEMS, 2).await.unwrap();
+    let options = ApplyOptions::default()
+        .with_transaction_max_age(Duration::ZERO)
+        .with_steps([Step::RecoverTransactions, Step::RecoverUpdates, Step::MoveTombstones]);
+    let _ = USERS
+        .put(db, &cipher, "bea", &user("new@x.org", 1), None)
+        .await
+        .unwrap();
+    USERS.delete_without_archive(db, &cipher, "bea").await.unwrap();
+
+    let applied = apply(db, &cipher, &options).await.unwrap();
+    assert!(applied.is_complete(), "{applied:?}");
+    assert!(USERS.restore::<User>(db, &cipher, "bea").await.is_err());
+    assert_eq!(USERS.get::<User>(db, &cipher, "bea").await.unwrap().0, None);
 }
 
 #[tokio::test]

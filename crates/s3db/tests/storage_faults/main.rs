@@ -18,6 +18,7 @@ mod release;
 mod request_cache;
 mod snapshots;
 mod spool_replay;
+mod tombstones;
 mod ttl;
 mod uncached;
 mod update_locks;

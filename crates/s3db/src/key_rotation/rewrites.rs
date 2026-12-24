@@ -4,19 +4,10 @@
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::collection::{Collection, Tombstone};
-use crate::record_format::decode_readable;
+use crate::tombstones;
 use crate::txn::sealed_hash;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-
-const TOMBSTONE_DIR: &str = "/.deleted/";
-
-/// The collection and the name of the entry that the tombstone at `key` is for,
-/// if it is one's.
-pub(super) fn tombstone_of(key: &str) -> Option<(&str, &str)> {
-    let (collection, name) = key.split_once(TOMBSTONE_DIR)?;
-    Some((collection, name.strip_suffix(".json")?))
-}
 
 struct Rewrite {
     key: String,
@@ -68,10 +59,10 @@ impl Rewrites {
         }
         let mut first_failure = None;
         for (key, _size) in backend.list_prefix("").await? {
-            let Some((collection, name)) = tombstone_of(&key) else {
+            let Some((collection, _)) = tombstones::parse_key(&key) else {
                 continue;
             };
-            if let Err(error) = self.keep_owed(backend, cipher, &key, collection, name).await {
+            if let Err(error) = self.keep_owed(backend, cipher, &key, collection).await {
                 first_failure.get_or_insert(error.context(format!("updating the tombstone {key}")));
             }
         }
@@ -84,14 +75,16 @@ impl Rewrites {
         cipher: &Cipher,
         tombstone_key: &str,
         collection: &str,
-        name: &str,
     ) -> Result<()> {
-        let (sealed, tombstone_etag) = backend.get_uncached(tombstone_key).await?;
         // One that doesn't open is in the report already, or somebody else's.
-        let Ok(plain) = cipher.open(tombstone_key, &sealed) else {
+        let Some(filed) = tombstones::read(backend, cipher, tombstone_key).await? else {
             return Ok(());
         };
-        let Some(tombstone) = decode_readable::<Tombstone>(tombstone_key, &plain)? else {
+        if filed.is_newer {
+            filed.record?;
+            return Ok(());
+        }
+        let Some((name, tombstone)) = filed.whose() else {
             return Ok(());
         };
         let Some(old_etag) = tombstone.restore_etag.as_deref() else {
@@ -122,8 +115,7 @@ impl Rewrites {
             if cipher.open(&archive_key, &archive).ok().as_ref() != Some(&plain) {
                 continue;
             }
-            let found = (&tombstone, tombstone_etag.as_deref());
-            if owner.repoint_delete(backend, cipher, name, found, etag, plain).await? {
+            if owner.repoint_delete(backend, cipher, name, &filed, etag, plain).await? {
                 return Ok(());
             }
         }

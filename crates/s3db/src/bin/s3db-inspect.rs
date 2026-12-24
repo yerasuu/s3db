@@ -61,9 +61,10 @@ commands:
   compat apply [--steps a,b] [--collections p,q] [--max-age-secs N] [--delete]
                           run the steps (default: all but remove-wal):
                           recover-transactions, recover-updates, settle-deletes
-                          (on the collections given by prefix), reseal,
-                          remove-wal (needs --delete). Transactions younger than
-                          --max-age-secs (default 300) are left, and block the rest
+                          (on the collections given by prefix), move-tombstones,
+                          reseal, remove-wal (needs --delete). Transactions younger
+                          than --max-age-secs (default 300) are left, and block the
+                          rest
   compat config <file.json>
                           print a JSON config with the keys of older releases
                           renamed; the file isn't changed

@@ -69,9 +69,10 @@
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
 use crate::clock::now_ms;
-use crate::collection::{Collection, PurgeState, Tombstone};
+use crate::collection::Collection;
 use crate::payload::{encode, get_json, put_json};
-use crate::record_format::{RecordFormat, decode_readable};
+use crate::record_format::RecordFormat;
+use crate::tombstones::{self, Filed};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1026,25 +1027,41 @@ async fn keep_delete_owed(
     rewrite: &PendingRewrite,
     replaced: Option<&[u8]>,
 ) -> Result<()> {
-    let tombstone_key = collection.tombstone_key(name)?;
-    let (sealed, tombstone_etag) = match backend.get_uncached(&tombstone_key).await {
-        Ok(found) => found,
-        // Such as a name too long for this key, which no retry gets past.
+    let filings = match tombstones::load_any(backend, cipher, collection, name).await {
+        Ok(filings) => filings,
         Err(error) if crate::backend::is_permanent(&error) => {
             tracing::warn!(target: "s3db::migrate", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't look for an unconfirmed delete of a migrated entry");
             return Ok(());
         }
         Err(error) => return Err(error.context(format!("looking for an unconfirmed delete of {name}"))),
     };
-    // One that doesn't open is for the sweep to report.
-    let tombstone: Option<Tombstone> = match cipher.open(&tombstone_key, &sealed) {
-        Ok(plain) => decode_readable(&tombstone_key, &plain)?,
-        Err(_) => None,
-    };
-    let Some(tombstone) = tombstone.filter(|tombstone| tombstone.purge_state == PurgeState::Pending) else {
-        return Ok(());
-    };
-    let Some(deleted) = tombstone.restore_etag.as_deref() else {
+    for filed in filings.into_oldest_first() {
+        // One that doesn't open is for the sweep to report.
+        if filed.is_newer {
+            filed.record?;
+        } else if filed.is_pending() {
+            keep_owed(backend, cipher, collection, name, rewrite, replaced, &filed).await?;
+        }
+    }
+    Ok(())
+}
+
+/// [`keep_delete_owed`] for the pending tombstone `filed`.
+async fn keep_owed(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    name: &str,
+    rewrite: &PendingRewrite,
+    replaced: Option<&[u8]>,
+    filed: &Filed,
+) -> Result<()> {
+    let Some(deleted) = filed
+        .record
+        .as_ref()
+        .ok()
+        .and_then(|tombstone| tombstone.restore_etag.as_deref())
+    else {
         return Ok(());
     };
     let entry_key = collection.key(name)?;
@@ -1071,9 +1088,8 @@ async fn keep_delete_owed(
     let Ok(archived) = cipher.open(&archive_key, &archive) else {
         return Ok(());
     };
-    let found = (&tombstone, tombstone_etag.as_deref());
     collection
-        .repoint_delete(backend, cipher, name, found, etag, archived)
+        .repoint_delete(backend, cipher, name, filed, etag, archived)
         .await?;
     Ok(())
 }

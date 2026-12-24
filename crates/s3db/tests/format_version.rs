@@ -150,8 +150,9 @@ async fn what_is_written_carries_the_format() {
         );
 
         USERS.delete(&backend, &cipher, "a").await.unwrap();
+        let (tombstone, _) = backend.list_prefix("users/.deleted/").await.unwrap().remove(0);
         assert_eq!(
-            stored(&backend, &cipher, TOMBSTONE).await["format"],
+            stored(&backend, &cipher, &tombstone).await["format"],
             json!(1),
             "{engine:?}"
         );

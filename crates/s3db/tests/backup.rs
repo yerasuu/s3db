@@ -297,8 +297,13 @@ async fn a_restored_entry_loses_the_tombstone_of_a_later_delete() {
     for name in ["damaged", "later"] {
         USERS.delete(&live, &cipher(), name).await.unwrap();
     }
-    let damaged = "users/.deleted/damaged.json";
-    let (_, etag) = live.get(damaged).await.unwrap();
+    let mut of_names = Vec::new();
+    for key in list_all_keys(&live, "users/.deleted/").await.unwrap() {
+        let (tombstone, etag) = get_json::<serde_json::Value>(&live, &key, &cipher()).await.unwrap();
+        of_names.push((tombstone["name"].as_str().unwrap().to_string(), key, etag));
+    }
+    of_names.sort();
+    let (_, damaged, etag) = &of_names[0];
     let _ = live
         .put_cas(damaged, b"damaged".to_vec(), etag.as_deref())
         .await
@@ -318,10 +323,9 @@ async fn a_restored_entry_loses_the_tombstone_of_a_later_delete() {
         entries(&live, &USERS).await,
         named(&[("damaged", 1), ("earlier", 2), ("later", 3)])
     );
-    assert_eq!(
-        list_all_keys(&live, "users/.deleted/").await.unwrap(),
-        [damaged, "users/.deleted/earlier.json"]
-    );
+    let mut left = vec![damaged.clone(), of_names[1].1.clone()];
+    left.sort();
+    assert_eq!(list_all_keys(&live, "users/.deleted/").await.unwrap(), left);
     let mut archived = Vec::new();
     for version in USERS.list_versions(&live, "later").await.unwrap() {
         let value = USERS.get_version::<u32>(&live, &cipher(), "later", &version).await;

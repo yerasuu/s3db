@@ -65,9 +65,10 @@ async fn an_unreadable_tombstone_does_not_stop_history_pruning() {
         let _ = coll.put(&backend, &cipher, name, &2u32, etag.as_deref()).await.unwrap();
     }
     coll.delete(&backend, &cipher, "0").await.unwrap();
-    let (_, etag) = backend.get("widgets/.deleted/0.json").await.unwrap();
+    let (tombstone, _) = backend.list_prefix("widgets/.deleted/").await.unwrap().remove(0);
+    let (_, etag) = backend.get(&tombstone).await.unwrap();
     let _ = backend
-        .put_cas("widgets/.deleted/0.json", b"damaged".to_vec(), etag.as_deref())
+        .put_cas(&tombstone, b"damaged".to_vec(), etag.as_deref())
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;

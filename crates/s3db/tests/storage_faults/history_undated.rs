@@ -1,11 +1,11 @@
 //! What `gc::sweep` makes of an archived version without its time and of a time
 //! without its version, also when either is only half written or can't be read.
 
-use crate::faulty::{Fault, Faulty, Op};
+use crate::faulty::{Fault, Faulty, Op, Unconditional};
 use anyhow::Result;
 use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_collection, restore_collection};
 use s3db::gc::sweep;
-use s3db::{Backend, Cas, Cipher, Collection, CompressionStrategy, DeleteOutcome, GcConfig, GcReport, ReadSnapshot};
+use s3db::{Backend, Cas, Cipher, Collection, CompressionStrategy, GcConfig, GcReport, ReadSnapshot};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
@@ -67,35 +67,6 @@ async fn time_of(backend: &dyn Backend, cipher: &Cipher, version: &str) -> Optio
 
 async fn seen(snapshot: &ReadSnapshot, backend: &dyn Backend, cipher: &Cipher) -> Option<u32> {
     snapshot.get(backend, cipher, &WIDGETS, "a").await.unwrap()
-}
-
-/// A store as R2 may be: `delete_cas` is the one the trait provides.
-#[derive(Debug)]
-struct Unconditional(Arc<Faulty>);
-
-#[async_trait::async_trait]
-impl Backend for Unconditional {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
-        self.0.get(key).await
-    }
-    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        self.0.put_cas(key, body, expected_etag).await
-    }
-    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        self.0.delete(key).await
-    }
-    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
-        self.0.delete_many(keys).await
-    }
-    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
-        self.0.list_prefix(prefix).await
-    }
-    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
-        self.0.get_range(key, offset, len).await
-    }
 }
 
 #[tokio::test]
@@ -403,24 +374,6 @@ async fn without_conditional_deletes_a_time_a_restore_would_replace_stays() {
     sweep_older_than(&backend, &cipher, Duration::ZERO).await;
 
     assert!(exists(&backend, &time_key(&version)).await);
-}
-
-/// Every delete of a name writes the same key, so one removed blindly could be new.
-#[tokio::test]
-async fn without_conditional_deletes_an_old_tombstone_stays_and_is_counted() {
-    let dir = tempfile::tempdir().unwrap();
-    let (inner, cipher) = Faulty::new(dir.path());
-    let backend = Unconditional(Arc::clone(&inner));
-    assert_eq!(put(&backend, &cipher, 1).await.unwrap(), Cas::Ok);
-    WIDGETS.delete(inner.as_ref(), &cipher, "a").await.unwrap();
-    tick().await;
-    let mut config = GcConfig::default();
-    config.tombstone_purge_age = Duration::ZERO;
-
-    let report = sweep(&backend, &cipher, &WIDGETS, &config).await.unwrap();
-
-    assert_eq!((report.tombstones_forgotten, report.tombstones_forget_failed), (0, 1));
-    WIDGETS.restore::<u32>(&backend, &cipher, "a").await.unwrap();
 }
 
 async fn overwrite(backend: &dyn Backend, key: &str, body: Vec<u8>) {

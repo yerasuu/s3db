@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const USERS: Collection = Collection::new("users");
 const ENTRY: &str = "users/a.json";
-const TOMBSTONE: &str = "users/.deleted/a.json";
+const TOMBSTONE: &str = "users/.deleted/.by-hash/*";
 
 async fn write(backend: &Faulty, cipher: &Cipher, value: u32) {
     let (_, etag) = USERS.get::<u32>(backend, cipher, "a").await.unwrap();
@@ -57,7 +57,7 @@ async fn a_delete_that_recorded_nothing_is_an_error() {
     let (backend, cipher) = Faulty::new(dir.path());
     write(&backend, &cipher, 1).await;
 
-    for op in [Op::Put, Op::Get] {
+    for op in [Op::Put, Op::List] {
         backend.next(op, TOMBSTONE, Fault::Fail);
         assert!(USERS.delete(backend.as_ref(), &cipher, "a").await.is_err(), "{op:?}");
         assert_eq!(value(&backend, &cipher).await, Some(1), "{op:?}");

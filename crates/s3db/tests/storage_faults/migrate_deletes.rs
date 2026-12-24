@@ -148,7 +148,7 @@ impl Bucket {
         let deleting = self.other_process();
         let faulty = deleting.backend.clone();
         let entry = self.key("a");
-        let tombstone_key = format!("{}/.deleted/a.json", self.collection.prefix);
+        let tombstone_key = format!("{}/.deleted/.by-hash/*", self.collection.prefix);
         let stalled = async move {
             meanwhile.await;
             faulty.next(Op::Get, &entry, Fault::Fail);
@@ -490,7 +490,7 @@ async fn a_delete_killed_after_the_migration_moved_on_is_still_finished() {
         };
         deleting
             .backend
-            .next(Op::Put, "people/.deleted/a.json", Fault::After(Box::pin(stalled)));
+            .next(Op::Put, "people/.deleted/.by-hash/*", Fault::After(Box::pin(stalled)));
         tokio::select! {
             _ = deleting.collection.delete(deleting.b(), &deleting.cipher, "a") => panic!("it was meant to be killed"),
             _ = waiting => {}
@@ -881,12 +881,11 @@ async fn age_reencrypt_records(bucket: &Bucket) {
         assert_eq!(put_json(b, &aged, &record, None, cipher).await.unwrap(), Cas::Ok);
         let _ = b.delete(&key).await.unwrap();
     }
-    let key = "people/.deleted/a.json";
-    let (mut tombstone, etag) = get_json::<serde_json::Value>(b, key, cipher).await.unwrap();
-    if etag.is_some() {
+    for (key, _) in b.list_prefix("people/.deleted/").await.unwrap() {
+        let (mut tombstone, etag) = get_json::<serde_json::Value>(b, &key, cipher).await.unwrap();
         let deleted_at_ms = tombstone["deleted_at_ms"].as_u64().unwrap() - TWO_DAYS_MS;
         tombstone["deleted_at_ms"] = deleted_at_ms.into();
-        let stored = put_json(b, key, &tombstone, etag.as_deref(), cipher).await;
+        let stored = put_json(b, &key, &tombstone, etag.as_deref(), cipher).await;
         assert_eq!(stored.unwrap(), Cas::Ok);
     }
 }

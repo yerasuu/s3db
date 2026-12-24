@@ -8,7 +8,7 @@
 //! the right characters doesn't just produce an odd-looking key: it
 //! *relocates* the object into a sibling namespace. `name =
 //! "x/.deleted/y"` lands exactly where
-//! [`crate::collection::Collection::tombstone_key`] would have put a
+//! [`crate::collection::Collection::delete`] would have put a
 //! tombstone, and [`crate::collection::Collection::list_names`] already
 //! filters `.history/`/`.deleted/`/`.created/` out of its listing precisely
 //! because those namespaces are supposed to be unreachable by name.

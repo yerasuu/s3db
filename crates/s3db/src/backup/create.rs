@@ -97,18 +97,14 @@ pub async fn backup_collection(
 
     let mut tombstone_count = 0;
     if include_tombstones {
-        // Not `Collection::list_tombstones`, which may answer from a cache.
-        let deleted = format!("{}/.deleted/", collection.prefix);
-        for key in list_all_keys(src_backend, &deleted).await? {
-            let Some(name) = key.strip_prefix(&deleted).and_then(|rest| rest.strip_suffix(".json")) else {
-                continue;
+        for (name, tombstone) in collection.list_tombstones(src_backend, src_cipher).await? {
+            // The key says the name here, as in every backup so far, and there is
+            // no other to compare the order with.
+            let tombstone = Tombstone {
+                name: String::new(),
+                seen: 0,
+                ..tombstone
             };
-            let (tombstone, etag) = get_json_uncached::<Tombstone>(src_backend, &key, src_cipher)
-                .await
-                .with_context(|| format!("reading the tombstone of {name}"))?;
-            if etag.is_none() {
-                continue;
-            }
             let dest_key = format!("{prefix}/.deleted/{name}.json");
             write_record(dest, &dest_key, &tombstone).await?;
             written.insert(dest_key);

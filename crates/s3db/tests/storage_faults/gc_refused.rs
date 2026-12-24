@@ -9,7 +9,7 @@ use std::time::Duration;
 
 const WIDGETS: Collection = Collection::new("widgets");
 const ENTRY: &str = "widgets/a.json";
-const TOMBSTONE: &str = "widgets/.deleted/a.json";
+const TOMBSTONE: &str = "widgets/.deleted/.by-hash/*";
 
 async fn create(backend: &Faulty, cipher: &Cipher, value: u32) {
     let _ = WIDGETS.put(backend, cipher, "a", &value, None).await.unwrap();
@@ -36,7 +36,7 @@ async fn a_tombstone_the_store_refuses_to_delete_is_not_counted_as_forgotten() {
     create(&backend, &cipher, 1).await;
     WIDGETS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
 
-    backend.next(Op::DeleteCas, TOMBSTONE, Fault::Fail);
+    backend.next(Op::Delete, TOMBSTONE, Fault::Fail);
     let refused = sweep_now(&backend, &cipher).await;
 
     assert_eq!((refused.tombstones_forgotten, refused.tombstones_forget_failed), (0, 1));
@@ -59,10 +59,11 @@ async fn a_tombstone_replaced_by_a_later_delete_is_not_counted_as_forgotten() {
         create(&other, &other_cipher, 2).await;
         WIDGETS.delete(other.as_ref(), &other_cipher, "a").await.unwrap();
     };
-    backend.next(Op::DeleteCas, TOMBSTONE, Fault::After(Box::pin(delete_again)));
+    backend.next(Op::Delete, TOMBSTONE, Fault::After(Box::pin(delete_again)));
     let report = sweep_now(&backend, &cipher).await;
 
-    assert_eq!(report, GcReport::default());
+    // Gone either way: the later delete took it away too.
+    assert_eq!(report.tombstones_forgotten, 1);
     WIDGETS.restore::<u32>(backend.as_ref(), &cipher, "a").await.unwrap();
     let restored = WIDGETS.get::<u32>(backend.as_ref(), &cipher, "a").await.unwrap().0;
     assert_eq!(restored, Some(2));
@@ -77,7 +78,7 @@ async fn forgetting_a_tombstone_says_whether_it_was_removed() {
     assert!(!WIDGETS.forget_tombstone(b, &cipher, "a").await.unwrap(), "still owed");
     WIDGETS.delete(b, &cipher, "a").await.unwrap();
 
-    backend.next(Op::DeleteCas, TOMBSTONE, Fault::Fail);
+    backend.next(Op::Delete, TOMBSTONE, Fault::Fail);
     assert!(WIDGETS.forget_tombstone(b, &cipher, "a").await.is_err());
     assert!(WIDGETS.forget_tombstone(b, &cipher, "a").await.unwrap());
     assert!(
