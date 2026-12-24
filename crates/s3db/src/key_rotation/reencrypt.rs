@@ -79,7 +79,9 @@ impl ReencryptReport {
 ///
 /// A delete that isn't confirmed while this runs is still owed afterwards, also
 /// if its entry was rewritten: the next [`crate::gc::sweep`] finishes it. Only if
-/// this is killed or cancelled may such an entry stay, to be deleted again.
+/// this is killed or cancelled may such an entry stay, to be deleted again: running
+/// it again doesn't help, since nothing tells the rewritten entry from the same
+/// value stored after the delete.
 ///
 /// An object over `max_object_bytes` is skipped, since each is held in memory
 /// about three times over while it is rewritten.

@@ -988,6 +988,16 @@ impl Collection {
         if put_json(backend, &tombstone_key, &pending, tomb_etag.as_deref(), cipher).await? == Cas::Conflict {
             return Ok(SoftPurge::Raced);
         }
+        // And again now that the tombstone is stored. `reencrypt` looks for
+        // tombstones after its last write, so it sees this one unless the entry
+        // was rewritten before this read. Then the delete below can't land, and
+        // were its answer lost, nothing would connect the tombstone with the
+        // rewritten entry. A failed read decides nothing: the delete does.
+        if let Ok((_, live)) = backend.get_uncached(&key).await
+            && live.as_deref() != Some(etag)
+        {
+            return Ok(SoftPurge::Raced);
+        }
 
         match backend.delete_cas(&key, etag).await {
             Ok(Cas::Ok) => {}

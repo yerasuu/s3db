@@ -184,3 +184,28 @@ async fn a_value_written_after_the_unconfirmed_delete_stays() {
     sweep_now(&backend, ring.active_only(), &PLAIN).await;
     assert_eq!(value(&backend, &ring, &PLAIN, "a").await, Some(1));
 }
+
+/// The whole run fits between the last look a delete takes at its entry and the
+/// tombstone it writes, which the run therefore never sees.
+#[tokio::test]
+async fn a_delete_whose_tombstone_comes_after_the_run_is_still_finished() {
+    for collection in [PLAIN, HASHED, NESTED] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, ring) = rotated(dir.path(), &collection, &["a"]).await;
+        let ring = Arc::new(ring);
+        let (other, cipher) = (backend.sibling(), ring.cipher().unwrap());
+        let (running, whole_ring) = (backend.clone(), ring.clone());
+        let whole_run = async move {
+            let report = run(&running, &whole_ring).await.unwrap();
+            assert!(report.is_complete(), "{report:?}");
+        };
+        let tombstone_key = format!("{}/.deleted/a.json", collection.prefix);
+        other.next(Op::Put, &tombstone_key, Fault::After(Box::pin(whole_run)));
+        other.next(Op::DeleteCas, &collection.key("a").unwrap(), Fault::Fail);
+        assert!(collection.delete(other.as_ref(), &cipher, "a").await.is_err());
+        assert!(!other.has_faults(), "{collection:?}");
+
+        sweep_now(&backend, ring.active_only(), &collection).await;
+        assert_eq!(value(&backend, &ring, &collection, "a").await, None, "{collection:?}");
+    }
+}

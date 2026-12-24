@@ -30,6 +30,12 @@
   unfinished for good when it creates `a` where `a/b` is or was stored, or both of
   them. Its value is set aside as above and the transaction finished.
 
+### Collections and maintenance
+
+- A `delete` that isn't confirmed is no longer lost when `key_rotation::reencrypt`
+  rewrites the entry just before the delete is recorded: the entry stayed, with
+  its delete taken for done. Each delete reads the entry once more for this.
+
 ## v0.7.1 - 2026-12-24
 
 ### Upgrading and compatibility
