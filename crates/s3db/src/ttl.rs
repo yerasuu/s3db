@@ -45,7 +45,7 @@
 use crate::backend::{Backend, Cas, is_permanent};
 use crate::cipher::Cipher;
 use crate::clock;
-use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, SoftPurge, UPDATE_BASE_BACKOFF};
+use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, SoftPurge, UPDATE_BASE_BACKOFF};
 use crate::naming::validate_path;
 use crate::ordinal;
 use crate::payload::{get_json, get_json_uncached, open_json, put_json};
@@ -708,7 +708,7 @@ impl Purge<'_> {
                 }
             }
             let outcome = match entry_etag {
-                None => SoftPurge::Confirmed,
+                None => SoftPurge::Confirmed(PurgeState::Purged),
                 Some(_) if config.soft && cipher.open(self.entry_key, &sealed).is_err() => {
                     return Ok(match self.unclaim(&claim_etag).await? {
                         Cas::Ok => DueMarker::Unarchivable,
@@ -721,13 +721,13 @@ impl Purge<'_> {
                         .await?
                 }
                 Some(etag) => match backend.delete_cas(self.entry_key, &etag).await {
-                    Ok(Cas::Ok) => SoftPurge::Confirmed,
+                    Ok(Cas::Ok) => SoftPurge::Confirmed(PurgeState::Purged),
                     Ok(Cas::Conflict) => SoftPurge::Raced,
                     Err(e) => SoftPurge::Unconfirmed(e),
                 },
             };
             match outcome {
-                SoftPurge::Confirmed => {
+                SoftPurge::Confirmed(_) => {
                     self.drop_markers(&claim_etag).await?;
                     return Ok(DueMarker::Expired);
                 }

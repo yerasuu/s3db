@@ -240,6 +240,13 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   and returns `Result<()>`: an error if the lease's delete failed or wasn't
   confirmed. To upgrade, handle it, or write `let _ = snapshot.close(&backend).await;`
   to leave the lease to expire on its own.
+- `Collection::delete`, `delete_without_archive` and the `delete` of
+  `#[derive(Entity)]` return a `PurgeState` instead of nothing. `Purged` means that
+  no delete is owed; `Pending`, that the entry is gone but the record of its delete
+  couldn't be settled, which used to look the same. `gc::sweep` or another call
+  finishes it. A delete the backend doesn't confirm is still an error. To upgrade,
+  a function returning `Result<()>` that
+  ended in `USERS.delete(&db, &cipher, "ana").await` ends in `.await?; Ok(())`.
 
 ### Upgrading and compatibility
 

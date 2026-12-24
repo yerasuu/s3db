@@ -8,7 +8,7 @@
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
-use crate::collection::Collection;
+use crate::collection::{Collection, PurgeState};
 use crate::txn::TxnOp;
 use anyhow::Result;
 use serde::Serialize;
@@ -59,7 +59,7 @@ pub trait Entity: Serialize + DeserializeOwned + Default + Send + Sync {
     }
 
     /// Soft-delete by key -- see [`Collection::delete`]. Releases no index.
-    fn delete(backend: &dyn Backend, cipher: &Cipher, key: &str) -> impl Future<Output = Result<()>> + Send {
+    fn delete(backend: &dyn Backend, cipher: &Cipher, key: &str) -> impl Future<Output = Result<PurgeState>> + Send {
         async move { Self::COLLECTION.delete(backend, cipher, key).await }
     }
 

@@ -184,8 +184,8 @@ enum Archive {
 
 /// How one [`Collection::purge_soft`] attempt ended.
 pub(crate) enum SoftPurge {
-    /// The generation is gone.
-    Confirmed,
+    /// The generation is gone, with its tombstone left in this state.
+    Confirmed(PurgeState),
     /// The tombstone is written and the delete failed. Whether it landed is
     /// unknown, unless the error is a permanent one: then it didn't.
     Unconfirmed(anyhow::Error),
@@ -952,7 +952,10 @@ impl Collection {
     /// Deleting a name that is already gone keeps the `restore_etag` its
     /// tombstone has, so a repeated call stays restorable.
     ///
-    /// `Ok` means the entry is gone.
+    /// `Ok` means the entry is gone. With [`PurgeState::Pending`] its tombstone
+    /// couldn't be marked as settled, or an earlier call's that is still owed
+    /// couldn't be: a second call, [`Self::retry_pending_purge`] or
+    /// [`crate::gc::sweep`] finishes it.
     ///
     /// # Errors
     ///
@@ -969,7 +972,7 @@ impl Collection {
     ///
     /// An entry that doesn't decrypt is refused because it may only be sealed
     /// under another key. [`Self::delete_without_archive`] removes it anyway.
-    pub async fn delete(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<()> {
+    pub async fn delete(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<PurgeState> {
         self.delete_with(backend, cipher, name, Archive::Required).await
     }
 
@@ -987,11 +990,22 @@ impl Collection {
     /// As [`Self::delete`], and also when the backend doesn't confirm the
     /// delete: the entry may still be there, and since no sweep can finish this
     /// one, call it again.
-    pub async fn delete_without_archive(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<()> {
+    pub async fn delete_without_archive(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+    ) -> Result<PurgeState> {
         self.delete_with(backend, cipher, name, Archive::Skip).await
     }
 
-    async fn delete_with(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, archive: Archive) -> Result<()> {
+    async fn delete_with(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        archive: Archive,
+    ) -> Result<PurgeState> {
         let key = self.key(name)?;
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
             // A real, hard error here (not `Ok((_, None))`, which is `get`'s own
@@ -1011,7 +1025,7 @@ impl Collection {
                 Archive::Skip => self.purge_recorded(backend, cipher, name, &etag, None).await?,
             };
             match attempt_outcome {
-                SoftPurge::Confirmed => return Ok(()),
+                SoftPurge::Confirmed(state) => return Ok(state),
                 SoftPurge::Unconfirmed(e) => return Err(e.context(format!("deleting {name}"))),
                 SoftPurge::Raced => {
                     tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
@@ -1087,20 +1101,43 @@ impl Collection {
             Ok(Cas::Conflict) => return Ok(SoftPurge::Raced),
             Err(e) => return Ok(SoftPurge::Unconfirmed(e)),
         }
+        // The entry is gone, so failing to settle its tombstone is not an error.
+        let settled = self.settle_tombstone(backend, cipher, name, pending).await;
+        Ok(SoftPurge::Confirmed(settled.unwrap_or(PurgeState::Pending)))
+    }
+
+    /// Marks the tombstone `pending` that this call wrote as `Purged`, and
+    /// returns the state of the one that is there afterwards.
+    async fn settle_tombstone(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        pending: Tombstone,
+    ) -> Result<PurgeState> {
+        let tombstone_key = self.tombstone_key(name)?;
         // `put_json` doesn't return the etag it wrote, so it has to be read
         // back -- and by then the tombstone may be a later delete's, whose own
-        // purge this one can't vouch for. Best-effort: a tombstone left
-        // `Pending` is settled by the next `retry_pending_purge`.
-        if let Ok((stored, fresh_etag)) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await
-            && stored == pending
-        {
-            let purged = Tombstone {
-                purge_state: PurgeState::Purged,
-                ..pending
-            };
-            let _ = put_json(backend, &tombstone_key, &purged, fresh_etag.as_deref(), cipher).await;
+        // purge this one can't vouch for.
+        let (stored, etag) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await?;
+        if etag.is_none() || stored != pending {
+            return self.owed_purge(backend, cipher, name).await;
         }
-        Ok(SoftPurge::Confirmed)
+        let purged = Tombstone {
+            purge_state: PurgeState::Purged,
+            ..pending
+        };
+        match put_json(backend, &tombstone_key, &purged, etag.as_deref(), cipher).await? {
+            Cas::Ok => Ok(PurgeState::Purged),
+            Cas::Conflict => self.owed_purge(backend, cipher, name).await,
+        }
+    }
+
+    /// The state of `name`'s tombstone. Without one no delete is owed: a restore
+    /// or a sweep removed it.
+    async fn owed_purge(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<PurgeState> {
+        let tombstone = self.tombstone(backend, cipher, name).await?;
+        Ok(tombstone.map_or(PurgeState::Purged, |tombstone| tombstone.purge_state))
     }
 
     /// Settles the tombstone of a [`Self::purge_soft`] of `etag` that deleted
@@ -1133,7 +1170,7 @@ impl Collection {
     /// The half of [`Self::delete`] for a name with nothing stored: an
     /// existing tombstone keeps its `restore_etag`, since the archive it names
     /// is the only way back to the value an earlier call deleted.
-    async fn settle_absent(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<()> {
+    async fn settle_absent(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<PurgeState> {
         let tombstone_key = self.tombstone_key(name)?;
         let (tombstone, tomb_etag) = get_json::<Tombstone>(backend, &tombstone_key, cipher).await?;
         if tomb_etag.is_none() {
@@ -1142,12 +1179,15 @@ impl Collection {
                 purge_state: PurgeState::Purged,
                 restore_etag: None,
             };
-            // A `Conflict` is another delete recording this name first.
-            put_json(backend, &tombstone_key, &purged, None, cipher).await?;
-        } else if tombstone.purge_state == PurgeState::Pending {
-            self.retry_pending_purge(backend, cipher, name).await?;
+            if put_json(backend, &tombstone_key, &purged, None, cipher).await? == Cas::Ok {
+                return Ok(PurgeState::Purged);
+            }
+            // Another delete recorded this name first.
+        } else if tombstone.purge_state == PurgeState::Purged || self.retry_pending_purge(backend, cipher, name).await?
+        {
+            return Ok(PurgeState::Purged);
         }
-        Ok(())
+        self.owed_purge(backend, cipher, name).await
     }
 
     /// Re-encrypts `name`'s current sealed bytes under its own

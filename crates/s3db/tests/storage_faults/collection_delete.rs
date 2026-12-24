@@ -102,6 +102,50 @@ async fn deleting_again_settles_an_unconfirmed_delete() {
     assert_eq!(value(&backend, &cipher).await, Some(5));
 }
 
+/// The entry went, but no request after that could settle its tombstone.
+#[tokio::test]
+async fn a_delete_whose_tombstone_stays_owed_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    for archived in [true, false] {
+        write(&backend, &cipher, 5).await;
+        // The write of the `Pending` tombstone goes through, its settling doesn't.
+        backend.next(Op::Put, TOMBSTONE, Fault::After(Box::pin(async {})));
+        backend.next(Op::Put, TOMBSTONE, Fault::Fail);
+        let deleted = if archived {
+            USERS.delete(backend.as_ref(), &cipher, "a").await
+        } else {
+            USERS.delete_without_archive(backend.as_ref(), &cipher, "a").await
+        };
+        assert_eq!(deleted.unwrap(), PurgeState::Pending);
+        assert!(!backend.has_faults());
+        assert_eq!(value(&backend, &cipher).await, None);
+        assert_eq!(
+            tombstone(&backend, &cipher).await.unwrap().purge_state,
+            PurgeState::Pending
+        );
+
+        let again = USERS.delete(backend.as_ref(), &cipher, "a").await;
+        assert_eq!(again.unwrap(), PurgeState::Purged);
+    }
+}
+
+/// It answered `Ok(())` as if nothing were owed any more.
+#[tokio::test]
+async fn a_repeated_delete_that_settles_nothing_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    write(&backend, &cipher, 5).await;
+    backend.next(Op::DeleteCas, ENTRY, Fault::LandThenFail);
+    assert!(USERS.delete(backend.as_ref(), &cipher, "a").await.is_err());
+
+    backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
+    let again = USERS.delete(backend.as_ref(), &cipher, "a").await;
+    assert_eq!(again.unwrap(), PurgeState::Pending);
+    let last = USERS.delete(backend.as_ref(), &cipher, "a").await;
+    assert_eq!(last.unwrap(), PurgeState::Purged);
+}
+
 /// Deleting on would leave a tombstone with nothing behind it.
 #[tokio::test]
 async fn an_entry_that_cannot_be_archived_is_not_deleted() {
