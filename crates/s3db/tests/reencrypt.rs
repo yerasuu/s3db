@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 const USERS: Collection = Collection::new("users").with_hash_prefix(16);
 const NOTES: Collection = Collection::new("notes");
@@ -125,7 +125,9 @@ async fn fill(backend: &Arc<dyn Backend>, cipher: &Cipher, dir: &Path) {
     }
     put(b, cipher, &USERS, "ana", 10).await;
     USERS.delete(b, cipher, "cy").await.unwrap();
-    set_expiry(b, cipher, &USERS, "bo", 5_000).await.unwrap();
+    set_expiry(b, cipher, &USERS, "bo", UNIX_EPOCH + Duration::from_secs(5))
+        .await
+        .unwrap();
     BY_ROLE.add_member(b, cipher, "admin", "ana").await.unwrap();
     BY_EMAIL.claim_once(b, cipher, "ana@example.org", &"ana").await.unwrap();
     AVATARS.put(b, cipher, "ana", &[7; 2500], None).await.unwrap();
@@ -165,7 +167,10 @@ async fn assert_all_readable(backend: &Arc<dyn Backend>, cipher: &Cipher, dir: &
         USERS.get_version::<u32>(b, cipher, "ana", &versions[0]).await.unwrap(),
         Some(1)
     );
-    assert_eq!(expiry_of(b, cipher, &USERS, "bo").await.unwrap(), Some(5_000));
+    assert_eq!(
+        expiry_of(b, cipher, &USERS, "bo").await.unwrap(),
+        Some(UNIX_EPOCH + Duration::from_secs(5))
+    );
     assert!(
         BY_ROLE
             .payload::<()>(b, cipher, "admin", "ana")

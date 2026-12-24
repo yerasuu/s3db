@@ -114,7 +114,7 @@ pub use resilience::{
 pub use sharded_index::{ShardEpoch, ShardedIndex};
 pub use snapshot::{ReadSnapshot, SnapshotLease};
 pub use spool::{RecoveryReport, SpooledBackend};
-pub use ttl::{ExpiryAt, ExpiryConfig, ExpiryReport};
+pub use ttl::{ExpiryAt, ExpiryConfig, ExpiryFailure, ExpiryReport};
 pub use txn_update::{UpdateOp, UpdateReport, UpdateState, recover_stale_updates, run_update};
 
 pub use entity::Entity;

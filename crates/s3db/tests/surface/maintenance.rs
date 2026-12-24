@@ -4,7 +4,7 @@ use s3db::cipher::Cipher;
 use s3db::collection::Collection;
 use s3db::gc::GcConfig;
 use s3db::maintenance::*;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 fn test_backend_and_cipher(root: &std::path::Path) -> (LocalBackend, Cipher) {
     let backend = common::files_backend(root);
@@ -67,10 +67,10 @@ async fn the_scanner_also_expires_due_entries() {
         .await
         .unwrap();
     // One deadline already in the past, one far in the future.
-    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "gone", 1)
+    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "gone", UNIX_EPOCH)
         .await
         .unwrap();
-    s3db::ttl::set_ttl(&backend, &cipher, &SESSIONS, "kept", 3_600_000)
+    s3db::ttl::set_ttl(&backend, &cipher, &SESSIONS, "kept", Duration::from_secs(3_600))
         .await
         .unwrap();
 

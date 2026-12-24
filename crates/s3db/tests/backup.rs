@@ -14,7 +14,7 @@ use s3db::{
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 /// A backend that refuses every write once `writes_left` runs out.
 #[derive(Debug)]
@@ -438,8 +438,9 @@ async fn an_interrupted_restore_run_again_brings_everything_back() {
     let dir = tempfile::tempdir().unwrap();
     let live = with_history(&dir.path().join("live")).await;
     let expected = history(&live).await;
+    let far = UNIX_EPOCH + Duration::from_secs(1 << 33);
     for name in ["gone", "kept"] {
-        set_expiry(&live, &cipher(), &USERS, name, u64::MAX - 1).await.unwrap();
+        set_expiry(&live, &cipher(), &USERS, name, far).await.unwrap();
     }
     let times = async |backend: &dyn Backend, name: &str| {
         let created_at = USERS.created_at(backend, &cipher(), name).await.unwrap();

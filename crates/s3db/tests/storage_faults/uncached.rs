@@ -18,7 +18,11 @@ use s3db::{
 };
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn at(ms: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(ms)
+}
 
 const SESSIONS: Collection = Collection::new("sessions");
 
@@ -112,18 +116,25 @@ async fn an_entry_another_process_made_expire_sooner_expires() {
         .put(s.theirs.as_ref(), &s.cipher, "a", &1u32, None)
         .await
         .unwrap();
-    set_expiry(s.ours.as_ref(), &s.cipher, &SESSIONS, "a", 9_000)
+    set_expiry(s.ours.as_ref(), &s.cipher, &SESSIONS, "a", at(9_000))
         .await
         .unwrap();
     assert_eq!(
         expiry_of(s.ours.as_ref(), &s.cipher, &SESSIONS, "a").await.unwrap(),
-        Some(9_000)
+        Some(at(9_000))
     );
-    set_expiry(s.theirs.as_ref(), &s.cipher, &SESSIONS, "a", 1_000)
+    set_expiry(s.theirs.as_ref(), &s.cipher, &SESSIONS, "a", at(1_000))
         .await
         .unwrap();
 
-    let report = expire_due(s.ours.as_ref(), &s.cipher, &SESSIONS, 2_000, &ExpiryConfig::default()).await;
+    let report = expire_due(
+        s.ours.as_ref(),
+        &s.cipher,
+        &SESSIONS,
+        at(2_000),
+        &ExpiryConfig::default(),
+    )
+    .await;
     assert_eq!(report.unwrap().expired, 1);
 }
 
@@ -135,7 +146,7 @@ async fn an_expiry_set_by_another_process_is_cleared() {
         expiry_of(s.ours.as_ref(), &s.cipher, &SESSIONS, "a").await.unwrap(),
         None
     );
-    set_expiry(s.theirs.as_ref(), &s.cipher, &SESSIONS, "a", 1_000)
+    set_expiry(s.theirs.as_ref(), &s.cipher, &SESSIONS, "a", at(1_000))
         .await
         .unwrap();
 
@@ -791,9 +802,9 @@ async fn a_restore_reads_the_backup_that_has_the_id_now() {
         SESSIONS.put(source, c, "b", &1u32, None).await.unwrap();
         SESSIONS.delete(source, c, "b").await.unwrap();
         SESSIONS.put(source, c, "d", &1u32, None).await.unwrap();
-        set_expiry(source, c, &SESSIONS, "d", FIRST).await.unwrap();
+        set_expiry(source, c, &SESSIONS, "d", at(FIRST)).await.unwrap();
         SESSIONS.delete_without_archive(source, c, "d").await.unwrap();
-        set_expiry(source, c, &SESSIONS, "a", FIRST).await.unwrap();
+        set_expiry(source, c, &SESSIONS, "a", at(FIRST)).await.unwrap();
         let archived_key = format!("sessions/.history/a/{replaced}.meta.json");
         let records = async |number: u64| {
             replace_record(
@@ -821,7 +832,7 @@ async fn a_restore_reads_the_backup_that_has_the_id_now() {
         SESSIONS.put(source, c, "b", &5u32, None).await.unwrap();
         SESSIONS.delete(source, c, "b").await.unwrap();
         for name in ["a", "d"] {
-            set_expiry(source, c, &SESSIONS, name, SECOND).await.unwrap();
+            set_expiry(source, c, &SESSIONS, name, at(SECOND)).await.unwrap();
         }
         records(2).await;
         take().await;
@@ -843,7 +854,7 @@ async fn a_restore_reads_the_backup_that_has_the_id_now() {
             let created = SESSIONS.created_at(to, c, name).await.unwrap();
             assert_eq!(created, Some(2), "{name}, {resumed}");
             let expiry = expiry_of(to, c, &SESSIONS, name).await.unwrap();
-            assert_eq!(expiry, Some(SECOND), "{name}, {resumed}");
+            assert_eq!(expiry, Some(at(SECOND)), "{name}, {resumed}");
         }
         SESSIONS.restore::<u32>(to, c, "b").await.unwrap();
         assert_eq!(SESSIONS.get::<u32>(to, c, "b").await.unwrap().0, Some(5), "{resumed}");

@@ -103,7 +103,32 @@
     none may now need `migrate_history` too.
   - `Collection` has a private field: build it with `new`, `new_with_suffix` or
     `new_owned`, not with a literal.
-
+- `ttl` takes and returns times as `SystemTime` and `Duration` instead of numbers of
+  milliseconds: a TTL given to `set_expiry` was a deadline in 1970, and the entry was
+  deleted. To upgrade:
+  - `set_expiry(…, now_ms() + 60_000)` becomes
+    `set_expiry(…, SystemTime::now() + Duration::from_secs(60))`, and
+    `set_ttl(…, 60_000)` becomes `set_ttl(…, Duration::from_secs(60))`. A deadline
+    you keep in milliseconds is `UNIX_EPOCH + Duration::from_millis(ms)`. One before
+    1970 is an error, and one between two milliseconds is rounded up.
+  - `expire_due(…, now_ms(), &config)` becomes
+    `expire_due(…, SystemTime::now(), &config)`, and `expiry_of` returns
+    `Option<SystemTime>`.
+  - For a deadline that never comes, `u64::MAX` until now, use
+    `set_ttl(…, Duration::MAX)`, or none at all.
+- `expire_due` returns its report also when some entries couldn't be expired: they
+  are in the new `ExpiryReport::failures`, each with its name and error. It used to
+  return the first error and drop the report. **A `?` on it no longer notices them:
+  check `failures`.** `Err` is left for due markers that can't be listed. The same goes
+  for `MaintenanceScanner::run`, which now goes on with garbage collection and the
+  other collections. `ExpiryReport` is `#[non_exhaustive]`, and it and
+  `MaintenanceReport` are no longer `Copy`.
+- `ExpiryConfig::soft` is `true` by default, also where a config file leaves it out:
+  an expired entry can be brought back with `Collection::restore`, as a deleted one
+  can. The value stays in the bucket until `GcConfig::history_max_age` prunes it,
+  which is never unless you set it. To delete expired values for good, as before,
+  pass `ExpiryConfig { soft: false }` (`soft = false` under your `ExpiryConfig`
+  section), above all if they must not outlive their deadline.
 - Deletes no longer hide that they failed: `SecondaryIndex::release_typed` and
   `MultiIndex::remove` return `Result<()>`, an error meaning that the claim or the
   member may still be there. `SecondaryIndex::try_release_typed` and
@@ -122,7 +147,7 @@
   that error. `GcReport` has a new public field, `tombstones_forget_failed`: code that
   builds or destructures one has to name it.
 
-The stored format doesn't change: tables, logs and history of v0.7.x open as they are.
+The stored format doesn't change: tables, logs, history and deadlines of v0.7.x open as they are.
 
 - `backup`: `backup_collection`, `restore_collection`, `backup_blobs` and
   `restore_blobs` take a source and a destination of different types instead of two

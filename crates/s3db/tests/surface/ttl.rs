@@ -7,6 +7,7 @@ use crate::common;
 use anyhow::Result;
 use s3db::LocalBackend;
 use s3db::payload::{get_json, put_json};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Where `SESSIONS` keeps the deadline of entry `a`.
 const REVERSE_KEY_OF_A: &str = "sessions/.expiry-at/a.json";
@@ -17,6 +18,10 @@ fn test_backend_and_cipher(root: &std::path::Path) -> (LocalBackend, Cipher) {
     let backend = common::files_backend(root);
     let cipher = Cipher::derive("test passphrase", &[17u8; s3db::cipher::SALT_LEN]).unwrap();
     (backend, cipher)
+}
+
+fn at(ms: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(ms)
 }
 
 const SESSIONS: Collection = Collection::new("sessions");
@@ -47,14 +52,14 @@ async fn a_due_entry_is_removed_and_a_future_one_is_not() {
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     put(&backend, &cipher, "due").await;
     put(&backend, &cipher, "later").await;
-    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "due", 1_000)
+    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "due", at(1_000))
         .await
         .unwrap();
-    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "later", 9_000)
+    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "later", at(9_000))
         .await
         .unwrap();
 
-    let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, 5_000, &ExpiryConfig::default())
+    let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, at(5_000), &ExpiryConfig::default())
         .await
         .unwrap();
 
@@ -79,7 +84,7 @@ async fn a_due_entry_is_removed_and_a_future_one_is_not() {
         s3db::ttl::expiry_of(&backend, &cipher, &SESSIONS, "later")
             .await
             .unwrap(),
-        Some(9_000)
+        Some(at(9_000))
     );
 }
 
@@ -88,7 +93,7 @@ async fn expiry_markers_never_show_up_as_entries() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     put(&backend, &cipher, "a").await;
-    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "a", 1_000)
+    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "a", at(1_000))
         .await
         .unwrap();
 
@@ -105,18 +110,18 @@ async fn re_scheduling_supersedes_the_old_deadline() {
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     put(&backend, &cipher, "a").await;
 
-    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "a", 1_000)
+    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "a", at(1_000))
         .await
         .unwrap();
-    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "a", 9_000)
+    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "a", at(9_000))
         .await
         .unwrap();
 
     assert_eq!(
         s3db::ttl::expiry_of(&backend, &cipher, &SESSIONS, "a").await.unwrap(),
-        Some(9_000)
+        Some(at(9_000))
     );
-    let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, 5_000, &ExpiryConfig::default())
+    let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, at(5_000), &ExpiryConfig::default())
         .await
         .unwrap();
     assert_eq!(report.expired, 0, "the old deadline must not fire: {report:?}");
@@ -148,7 +153,7 @@ async fn a_stale_marker_is_dropped_without_touching_the_entry() {
     .await
     .unwrap();
 
-    let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, 5_000, &ExpiryConfig::default())
+    let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, at(5_000), &ExpiryConfig::default())
         .await
         .unwrap();
 
@@ -176,7 +181,7 @@ async fn clear_expiry_cancels_the_deadline() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     put(&backend, &cipher, "a").await;
-    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "a", 1_000)
+    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "a", at(1_000))
         .await
         .unwrap();
 
@@ -188,7 +193,7 @@ async fn clear_expiry_cancels_the_deadline() {
         s3db::ttl::expiry_of(&backend, &cipher, &SESSIONS, "a").await.unwrap(),
         None
     );
-    let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, 5_000, &ExpiryConfig::default())
+    let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, at(5_000), &ExpiryConfig::default())
         .await
         .unwrap();
     assert_eq!((report.expired, report.stale_markers), (0, 0), "{report:?}");
@@ -207,26 +212,79 @@ async fn clear_expiry_cancels_the_deadline() {
 }
 
 #[tokio::test]
-async fn soft_expiry_leaves_the_entry_restorable() {
+async fn an_expired_entry_can_be_restored_unless_expiry_is_hard() {
+    for (config, restorable) in [(ExpiryConfig::default(), true), (ExpiryConfig { soft: false }, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = test_backend_and_cipher(dir.path());
+        put(&backend, &cipher, "a").await;
+        set_expiry(&backend, &cipher, &SESSIONS, "a", at(1_000)).await.unwrap();
+
+        let report = expire_due(&backend, &cipher, &SESSIONS, at(5_000), &config)
+            .await
+            .unwrap();
+
+        assert_eq!(report.expired, 1);
+        assert_eq!(SESSIONS.get::<Session>(&backend, &cipher, "a").await.unwrap().0, None);
+        let restored = SESSIONS.restore::<Session>(&backend, &cipher, "a").await;
+        assert_eq!(restored.is_ok(), restorable, "{restored:?}");
+        assert_eq!(
+            SESSIONS.get::<Session>(&backend, &cipher, "a").await.unwrap().0,
+            restorable.then(|| Session { token: "a".into() })
+        );
+    }
+}
+
+/// The stored unit is the millisecond: rounding a deadline down would expire the
+/// entry early.
+#[tokio::test]
+async fn an_entry_never_expires_before_its_deadline() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     put(&backend, &cipher, "a").await;
-    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "a", 1_000)
-        .await
-        .unwrap();
+    let deadline = at(1_000) + Duration::from_micros(300);
+    set_expiry(&backend, &cipher, &SESSIONS, "a", deadline).await.unwrap();
+    let stored = expiry_of(&backend, &cipher, &SESSIONS, "a").await.unwrap();
+    assert_eq!(stored, Some(at(1_001)));
 
-    let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, 5_000, &ExpiryConfig { soft: true })
-        .await
-        .unwrap();
+    for (now, expired) in [(at(1_000), 0), (deadline, 0), (at(1_001), 1)] {
+        let report = expire_due(&backend, &cipher, &SESSIONS, now, &ExpiryConfig::default()).await;
+        assert_eq!(report.unwrap().expired, expired, "{now:?}");
+    }
+}
 
-    assert_eq!(report.expired, 1);
-    assert_eq!(SESSIONS.get::<Session>(&backend, &cipher, "a").await.unwrap().0, None);
-    SESSIONS.restore::<Session>(&backend, &cipher, "a").await.unwrap();
-    assert_eq!(
-        SESSIONS.get::<Session>(&backend, &cipher, "a").await.unwrap().0,
-        Some(Session { token: "a".into() }),
-        "a soft expiry must be restorable, unlike the default hard one"
-    );
+#[tokio::test]
+async fn times_out_of_range_neither_panic_nor_expire_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher(dir.path());
+    put(&backend, &cipher, "a").await;
+    let before_1970 = UNIX_EPOCH - Duration::from_secs(1);
+    let refused = set_expiry(&backend, &cipher, &SESSIONS, "a", before_1970).await;
+    assert!(refused.unwrap_err().to_string().contains("1970"));
+    assert_eq!(expiry_of(&backend, &cipher, &SESSIONS, "a").await.unwrap(), None);
+
+    set_ttl(&backend, &cipher, &SESSIONS, "a", Duration::MAX).await.unwrap();
+    for now in [before_1970, SystemTime::now() + Duration::from_secs(1 << 32)] {
+        let report = expire_due(&backend, &cipher, &SESSIONS, now, &ExpiryConfig::default()).await;
+        assert_eq!(report.unwrap(), ExpiryReport::default(), "{now:?}");
+    }
+}
+
+/// Written as 0.7 stores them, not through this version's `set_expiry`.
+#[tokio::test]
+async fn a_deadline_stored_by_an_older_version_is_met() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher(dir.path());
+    put(&backend, &cipher, "a").await;
+    let due = format!("sessions/.expiry/{}/a.json", s3db::ordinal::encode_u64(1_000));
+    let marker = serde_json::json!({ "expires_at_ms": 1_000 });
+    for (key, body) in [(due.as_str(), serde_json::json!(7)), (REVERSE_KEY_OF_A, marker)] {
+        assert_eq!(put_json(&backend, key, &body, None, &cipher).await.unwrap(), Cas::Ok);
+    }
+
+    let deadline = expiry_of(&backend, &cipher, &SESSIONS, "a").await.unwrap();
+    assert_eq!(deadline, Some(at(1_000)));
+    let report = expire_due(&backend, &cipher, &SESSIONS, at(1_000), &ExpiryConfig::default()).await;
+    assert_eq!(report.unwrap().expired, 1);
 }
 
 /// Deadlines are ordinal-encoded so key order is time order — the property the
@@ -239,12 +297,12 @@ async fn the_sweep_stops_at_the_first_future_deadline() {
     // decimal key would make the sweep stop before reaching the earlier one.
     for (name, deadline) in [("nine", 9u64), ("ten", 10), ("eleven", 11)] {
         put(&backend, &cipher, name).await;
-        s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, name, deadline)
+        s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, name, at(deadline))
             .await
             .unwrap();
     }
 
-    let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, 10, &ExpiryConfig::default())
+    let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, at(10), &ExpiryConfig::default())
         .await
         .unwrap();
 
@@ -261,7 +319,7 @@ async fn the_sweep_stops_at_the_first_future_deadline() {
         s3db::ttl::expiry_of(&backend, &cipher, &SESSIONS, "eleven")
             .await
             .unwrap(),
-        Some(11)
+        Some(at(11))
     );
 }
 
@@ -270,9 +328,9 @@ async fn set_ttl_schedules_relative_to_now() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     put(&backend, &cipher, "a").await;
-    let before = s3db::ttl::now_ms();
+    let before = SystemTime::now();
 
-    s3db::ttl::set_ttl(&backend, &cipher, &SESSIONS, "a", 60_000)
+    s3db::ttl::set_ttl(&backend, &cipher, &SESSIONS, "a", Duration::from_secs(60))
         .await
         .unwrap();
 
@@ -281,8 +339,8 @@ async fn set_ttl_schedules_relative_to_now() {
         .unwrap()
         .unwrap();
     assert!(
-        deadline >= before + 60_000 && deadline <= s3db::ttl::now_ms() + 60_000,
-        "deadline {deadline} should be about 60s out from {before}"
+        deadline >= before + Duration::from_secs(60) && deadline <= SystemTime::now() + Duration::from_millis(60_001),
+        "deadline {deadline:?} should be about 60s out from {before:?}"
     );
 }
 
@@ -291,10 +349,10 @@ async fn an_expiry_on_a_nonexistent_entry_is_allowed_and_harmless() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
 
-    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "ghost", 1_000)
+    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "ghost", at(1_000))
         .await
         .unwrap();
-    let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, 5_000, &ExpiryConfig::default())
+    let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, at(5_000), &ExpiryConfig::default())
         .await
         .unwrap();
 
@@ -371,7 +429,7 @@ async fn set_expiry_retries_past_a_conflict_instead_of_silently_dropping_the_wri
         triggered: std::sync::atomic::AtomicBool::new(false),
     };
 
-    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "a", 9_000)
+    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "a", at(9_000))
         .await
         .expect("must retry past the injected conflict, not silently give up");
     assert!(backend.triggered.load(std::sync::atomic::Ordering::SeqCst));
@@ -380,7 +438,7 @@ async fn set_expiry_retries_past_a_conflict_instead_of_silently_dropping_the_wri
         s3db::ttl::expiry_of(&backend.inner, &cipher, &SESSIONS, "a")
             .await
             .unwrap(),
-        Some(9_000),
+        Some(at(9_000)),
         "the caller's own deadline must actually be the one stored"
     );
 }
@@ -407,7 +465,7 @@ impl Backend for ConcurrentRenewalOnFirstGet {
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
         let result = self.inner.get(key).await?;
         if key == self.reverse_key && !self.triggered.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            s3db::ttl::set_expiry(&self.inner, &self.cipher, &SESSIONS, "a", 9_000)
+            s3db::ttl::set_expiry(&self.inner, &self.cipher, &SESSIONS, "a", at(9_000))
                 .await
                 .unwrap();
         }
@@ -443,7 +501,7 @@ async fn expire_due_does_not_destroy_a_renewal_that_races_the_sweep() {
     let dir = tempfile::tempdir().unwrap();
     let (inner, cipher) = test_backend_and_cipher(dir.path());
     put(&inner, &cipher, "a").await;
-    s3db::ttl::set_expiry(&inner, &cipher, &SESSIONS, "a", 1_000)
+    s3db::ttl::set_expiry(&inner, &cipher, &SESSIONS, "a", at(1_000))
         .await
         .unwrap();
 
@@ -454,7 +512,7 @@ async fn expire_due_does_not_destroy_a_renewal_that_races_the_sweep() {
         triggered: std::sync::atomic::AtomicBool::new(false),
     };
 
-    let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, 5_000, &ExpiryConfig::default())
+    let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, at(5_000), &ExpiryConfig::default())
         .await
         .unwrap();
 
@@ -476,7 +534,7 @@ async fn expire_due_does_not_destroy_a_renewal_that_races_the_sweep() {
         s3db::ttl::expiry_of(&backend.inner, &cipher, &SESSIONS, "a")
             .await
             .unwrap(),
-        Some(9_000),
+        Some(at(9_000)),
         "the renewal's own deadline must survive intact, not be deleted along with the entry"
     );
 }
@@ -486,7 +544,7 @@ async fn set_expiry_refuses_to_overwrite_a_sweep_s_purge_claim() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     put(&backend, &cipher, "a").await;
-    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "a", 1_000)
+    s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "a", at(1_000))
         .await
         .unwrap();
 
@@ -511,7 +569,7 @@ async fn set_expiry_refuses_to_overwrite_a_sweep_s_purge_claim() {
         Cas::Ok
     );
 
-    let err = s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "a", 9_000)
+    let err = s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "a", at(9_000))
         .await
         .unwrap_err();
     assert!(err.to_string().contains("purging"), "unexpected error: {err}");
@@ -535,7 +593,7 @@ async fn a_foreign_key_under_the_expiry_namespace_is_left_alone() {
         .await
         .unwrap();
 
-    let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, u64::MAX, &ExpiryConfig::default())
+    let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, at(u64::MAX), &ExpiryConfig::default())
         .await
         .unwrap();
 

@@ -38,15 +38,20 @@
 //! away; it fails only while the version being deleted is still there. Two
 //! versions are told apart by etag: with encryption off, on a store whose etag
 //! is a hash of the content (S3), writing the same bytes again is no new version.
+//!
+//! **Deadlines are stored in whole milliseconds.** One in between is rounded up,
+//! so an entry never expires before the time it was given.
 
 use crate::backend::{Backend, Cas, is_permanent};
 use crate::cipher::Cipher;
+use crate::clock;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, SoftPurge, UPDATE_BASE_BACKOFF};
 use crate::naming::validate_path;
 use crate::ordinal;
 use crate::payload::{get_json, get_json_uncached, open_json, put_json};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Due markers examined per page. They carry no body, so a page is pure key
 /// listing.
@@ -76,10 +81,11 @@ const CLAIMED_FOR_PURGE_MS: u64 = u64::MAX;
 
 /// Milliseconds since the Unix epoch, `0` on a clock set before it.
 pub fn now_ms() -> u64 {
-    crate::clock::now_ms()
+    clock::now_ms()
 }
 
-/// One entry's current deadline, at `<prefix>/.expiry-at/<name>.json`.
+/// One entry's current deadline as it is stored, at
+/// `<prefix>/.expiry-at/<name>.json`. [`expiry_of`] reads it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpiryAt {
     pub expires_at_ms: u64,
@@ -106,16 +112,18 @@ struct Claim {
 }
 
 /// How [`expire_due`] removes an expired entry.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExpiryConfig {
-    /// `true` routes the removal through [`Collection::delete`], so the entry
-    /// leaves a tombstone and an archived version and stays restorable.
+    /// `true`, the default, expires an entry as [`Collection::delete`] deletes
+    /// it: it leaves a tombstone and an archived version, and
+    /// [`Collection::restore`] brings it back while the tombstone lasts
+    /// ([`crate::GcConfig::tombstone_purge_age`]).
     ///
-    /// Off by default, unlike everywhere else in this crate that deletes:
-    /// a TTL exists to reclaim space, and archiving the value it was told to
-    /// get rid of reclaims none of it. Turn it on for data whose expiry is a
-    /// retention policy rather than a cleanup.
+    /// The archived version takes the space the entry did until
+    /// [`crate::GcConfig::history_max_age`] prunes it, which is never unless that
+    /// is set. `false` deletes the value for good instead: for entries that expire
+    /// to free space, or that must not outlive their deadline.
     ///
     /// Either way the values the entry had before its last one stay archived,
     /// until [`crate::GcConfig::history_max_age`] or unless the collection is
@@ -123,8 +131,16 @@ pub struct ExpiryConfig {
     pub soft: bool,
 }
 
+impl Default for ExpiryConfig {
+    fn default() -> Self {
+        ExpiryConfig { soft: true }
+    }
+}
+
 /// What one [`expire_due`] sweep did.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[must_use = "entries that couldn't be expired are only reported in `failures`"]
 pub struct ExpiryReport {
     /// Entries removed.
     pub expired: u64,
@@ -137,6 +153,18 @@ pub struct ExpiryReport {
     /// once they can be read; [`Collection::delete_without_archive`] removes one
     /// for good.
     pub unarchivable: u64,
+    /// Due entries that couldn't be expired, in the order they were tried. The
+    /// next sweep tries them again.
+    pub failures: Vec<ExpiryFailure>,
+}
+
+/// A due entry [`expire_due`] couldn't expire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExpiryFailure {
+    pub name: String,
+    /// The error with its causes, as text.
+    pub error: String,
 }
 
 fn due_prefix(collection: &Collection) -> String {
@@ -162,7 +190,7 @@ pub(crate) fn expiry_at_key(collection: &Collection, name: &str) -> Result<Strin
     Ok(format!("{}{name}.json", expiry_at_prefix(collection)))
 }
 
-/// Schedules `name` for removal at or after `expires_at_ms`.
+/// Schedules `name` for removal at or after `expires_at`.
 ///
 /// Re-scheduling is supported: the deadline this replaces is dropped, so an
 /// entry never has two live due markers. Nothing here changes the entry
@@ -171,8 +199,28 @@ pub(crate) fn expiry_at_key(collection: &Collection, name: &str) -> Result<Strin
 ///
 /// # Errors
 ///
-/// Among others, while a sweep is deleting the entry `name` holds.
+/// Among others, while a sweep is deleting the entry `name` holds, and for an
+/// `expires_at` before 1970, which only a clock that isn't set gives.
 pub async fn set_expiry(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    name: &str,
+    expires_at: SystemTime,
+) -> Result<()> {
+    let since_epoch = expires_at
+        .duration_since(UNIX_EPOCH)
+        .with_context(|| format!("{name}: its expiry can't be before 1970"))?;
+    set_expiry_ms(backend, cipher, collection, name, whole_ms(since_epoch)).await
+}
+
+/// `duration` in milliseconds, rounded up.
+fn whole_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+}
+
+/// [`set_expiry`] for a deadline as it is stored.
+pub(crate) async fn set_expiry_ms(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,
@@ -320,18 +368,27 @@ async fn is_over(backend: &dyn Backend, entry_key: &str, claim: Option<&Claim>) 
     Ok(etag.is_none() || etag != claim.entry_etag)
 }
 
-/// Convenience over [`set_expiry`]: a deadline `ttl_ms` from now.
+/// Convenience over [`set_expiry`]: a deadline `ttl` from now. With
+/// [`Duration::MAX`], one that never comes.
 pub async fn set_ttl(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,
     name: &str,
-    ttl_ms: u64,
+    ttl: Duration,
 ) -> Result<()> {
-    set_expiry(backend, cipher, collection, name, now_ms().saturating_add(ttl_ms)).await
+    // Added as durations: a `SystemTime` that far ahead can't be computed on every
+    // platform.
+    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let expires_at_ms = whole_ms(since_epoch.saturating_add(ttl));
+    set_expiry_ms(backend, cipher, collection, name, expires_at_ms).await
 }
 
 /// `name`'s current deadline, or `None` if it has none. One `get`.
+///
+/// `None` also stands for one later than this platform's [`SystemTime`] can say.
+/// While a sweep is deleting the entry this is a time millions of years ahead,
+/// since the deadline it had is no longer stored.
 ///
 /// Cheap enough to call on every read, so a cache in `backend` may answer it: a
 /// change made by another process can go unnoticed for the cache's TTL.
@@ -340,9 +397,9 @@ pub async fn expiry_of(
     cipher: &Cipher,
     collection: &Collection,
     name: &str,
-) -> Result<Option<u64>> {
+) -> Result<Option<SystemTime>> {
     let (value, etag) = get_json::<ExpiryAt>(backend, &expiry_at_key(collection, name)?, cipher).await?;
-    Ok(etag.is_some().then_some(value.expires_at_ms))
+    Ok(etag.and_then(|_| UNIX_EPOCH.checked_add(Duration::from_millis(value.expires_at_ms))))
 }
 
 /// The deadline a backup keeps for `name`. Not what [`expiry_of`] says while a
@@ -366,7 +423,7 @@ pub(crate) async fn expiry_to_back_up(
     let entry_etag = backend.get_uncached(&collection.key(name)?).await?.1;
     let due = entry_etag.is_some() && marker.claim.is_none_or(|claim| claim.entry_etag == entry_etag);
     Ok(due.then(|| ExpiryAt {
-        expires_at_ms: now_ms(),
+        expires_at_ms: clock::now_ms(),
     }))
 }
 
@@ -390,7 +447,7 @@ pub(crate) async fn restore_expiry(
         backend.delete_cas(&key, &etag).await?;
     }
     match backed_up {
-        Some(expires_at_ms) => set_expiry(backend, cipher, collection, name, expires_at_ms).await,
+        Some(expires_at_ms) => set_expiry_ms(backend, cipher, collection, name, expires_at_ms).await,
         None => clear_expiry(backend, cipher, collection, name).await,
     }
 }
@@ -428,7 +485,9 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
     anyhow::bail!("{name}: its expiry kept changing while it was being cancelled, try again")
 }
 
-/// Removes every entry whose deadline has passed, and clears their markers.
+/// Removes every entry whose deadline has passed at `now`, usually
+/// [`SystemTime::now`], and clears their markers. How is up to
+/// [`ExpiryConfig::soft`]: by default they can be restored for a while.
 ///
 /// Stops at the first deadline still in the future: due markers are keyed by
 /// deadline, so ascending key order is chronological and everything past that
@@ -440,22 +499,25 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
 /// re-scheduling safe: the reverse marker, not the due marker, is the
 /// authority on when an entry expires.
 ///
+/// An entry that couldn't be expired doesn't stop the ones after it, and is **not
+/// an error of this call**: it is in [`ExpiryReport::failures`]. Its markers stay
+/// in place, so the next sweep picks it up where this one left it. An entry that
+/// can't be decrypted is counted in [`ExpiryReport::unarchivable`] instead.
+///
 /// # Errors
 ///
-/// An entry that couldn't be expired doesn't stop the ones after it: the first
-/// failure is returned once the sweep is over. Its markers stay in place, so
-/// the next sweep picks it up where this one left it. An entry that can't be
-/// decrypted is not a failure, see [`ExpiryReport::unarchivable`].
+/// When the due markers can't be listed. The entries that were listed before that
+/// have been expired; the next sweep goes on with the rest.
 pub async fn expire_due(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,
-    now: u64,
+    now: SystemTime,
     config: &ExpiryConfig,
 ) -> Result<ExpiryReport> {
     let prefix = due_prefix(collection);
+    let now_ms = clock::to_ms(now);
     let mut report = ExpiryReport::default();
-    let mut first_failure = None;
     let mut after: Option<String> = None;
     'pages: loop {
         let page = backend.list_page(&prefix, after.as_deref(), EXPIRY_PAGE).await?;
@@ -466,7 +528,7 @@ pub async fn expire_due(
                 // isn't understood is not a cleanup, it's data loss.
                 continue;
             };
-            if deadline > now {
+            if deadline > now_ms {
                 break 'pages;
             }
             match expire_one(backend, cipher, collection, key, deadline, &name, config).await {
@@ -479,7 +541,8 @@ pub async fn expire_due(
                 }
                 Err(e) => {
                     tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(&name), cause = %crate::redact::cause(e.as_ref()), "couldn't expire an entry, the next sweep retries it");
-                    first_failure.get_or_insert(e.context(format!("expiring {name}")));
+                    let error = format!("{e:#}");
+                    report.failures.push(ExpiryFailure { name, error });
                 }
             }
         }
@@ -488,10 +551,7 @@ pub async fn expire_due(
             None => break,
         }
     }
-    match first_failure {
-        Some(e) => Err(e),
-        None => Ok(report),
-    }
+    Ok(report)
 }
 
 /// What [`expire_one`] did about one due marker.

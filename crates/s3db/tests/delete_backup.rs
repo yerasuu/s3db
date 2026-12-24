@@ -5,7 +5,7 @@ use s3db::backup::{
     BackupOptions, BlobSource, Destination, RestoreOptions, Source, backup_blobs, backup_collection, delete_backup,
     restore_blobs, restore_collection,
 };
-use s3db::ttl::{now_ms, set_expiry};
+use s3db::ttl::set_expiry;
 use s3db::{
     Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, LocalBackend, LocalEngine, LocalParams,
     list_all_keys,
@@ -13,6 +13,7 @@ use s3db::{
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
 
 const USERS: Collection = Collection::new("users");
 /// Its backup is stored under a layout of its own.
@@ -92,9 +93,15 @@ async fn back_up_all(from: &Arc<dyn Backend>, to: &dyn Backend, ids: &[&str]) {
     ] {
         let cas = collection.put(from.as_ref(), &cipher, name, &1u32, None).await;
         assert_eq!(cas.unwrap(), Cas::Ok);
-        set_expiry(from.as_ref(), &cipher, collection, name, now_ms() + 3_600_000)
-            .await
-            .unwrap();
+        set_expiry(
+            from.as_ref(),
+            &cipher,
+            collection,
+            name,
+            SystemTime::now() + Duration::from_secs(3_600),
+        )
+        .await
+        .unwrap();
     }
     USERS.delete(from.as_ref(), &cipher, "gone").await.unwrap();
     for name in ["home", "x.manifest"] {

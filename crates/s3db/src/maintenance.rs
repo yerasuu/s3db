@@ -25,11 +25,14 @@ use crate::collection::Collection;
 use crate::gc::{self, GcConfig, GcReport};
 use crate::ttl::{self, ExpiryConfig, ExpiryReport};
 use anyhow::Result;
+use std::time::SystemTime;
 
 /// One collection's maintenance outcome.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MaintenanceReport {
     pub gc: GcReport,
+    /// Look at its [`ExpiryReport::failures`]: they are no error of
+    /// [`MaintenanceScanner::run`].
     pub expiry: ExpiryReport,
 }
 
@@ -47,7 +50,7 @@ impl MaintenanceScanner {
     }
 
     /// How the expiry pass removes an entry whose deadline has passed --
-    /// hard by default, see [`ExpiryConfig::soft`].
+    /// soft by default, see [`ExpiryConfig::soft`].
     pub fn with_expiry_config(mut self, expiry_config: ExpiryConfig) -> Self {
         self.expiry_config = expiry_config;
         self
@@ -59,7 +62,8 @@ impl MaintenanceScanner {
     /// a business outcome) stops the whole call -- same all-or-nothing
     /// simplicity [`gc::sweep`] itself has; a caller that wants
     /// partial-failure tolerance across collections can call the individual
-    /// passes directly per collection instead.
+    /// passes directly per collection instead. An entry that couldn't be expired
+    /// is not such a failure: it is in [`ExpiryReport::failures`].
     ///
     /// Expiry runs before GC on purpose: a hard expiry leaves nothing for GC
     /// to do, but a *soft* one writes a tombstone, and running GC afterwards
@@ -71,7 +75,7 @@ impl MaintenanceScanner {
         cipher: &Cipher,
         collections: &[&Collection],
     ) -> Result<Vec<MaintenanceReport>> {
-        let now = ttl::now_ms();
+        let now = SystemTime::now();
         let mut reports = Vec::with_capacity(collections.len());
         for collection in collections {
             let expiry = ttl::expire_due(backend, cipher, collection, now, &self.expiry_config).await?;

@@ -4,7 +4,7 @@ use s3db::gc::sweep;
 use s3db::ttl::{expire_due, set_expiry};
 use s3db::{Backend, Cas, Cipher, Collection, ExpiryConfig, GcConfig, PurgeState, Tombstone};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const USERS: Collection = Collection::new("users");
 const ENTRY: &str = "users/a.json";
@@ -125,22 +125,27 @@ async fn a_soft_expiry_that_cannot_archive_keeps_the_entry() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
     write(&backend, &cipher, 1).await;
-    set_expiry(backend.as_ref(), &cipher, &USERS, "a", 1_000).await.unwrap();
+    set_expiry(
+        backend.as_ref(),
+        &cipher,
+        &USERS,
+        "a",
+        UNIX_EPOCH + Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
     let etag = backend.get(ENTRY).await.unwrap().1.unwrap();
     let soft = ExpiryConfig { soft: true };
 
     backend.next(Op::Put, &format!("users/.history/a/{etag}.json"), Fault::Fail);
-    assert!(
-        expire_due(backend.as_ref(), &cipher, &USERS, 5_000, &soft)
-            .await
-            .is_err()
-    );
+    let now = SystemTime::now();
+    let report = expire_due(backend.as_ref(), &cipher, &USERS, now, &soft).await.unwrap();
+    assert_eq!((report.expired, report.failures.len()), (0, 1));
     assert_eq!(value(&backend, &cipher).await, Some(1));
 
     // The next sweep finishes it.
-    expire_due(backend.as_ref(), &cipher, &USERS, 5_000, &soft)
-        .await
-        .unwrap();
+    let report = expire_due(backend.as_ref(), &cipher, &USERS, now, &soft).await.unwrap();
+    assert_eq!((report.expired, report.failures.len()), (1, 0));
     assert_eq!(value(&backend, &cipher).await, None);
     USERS.restore::<u32>(backend.as_ref(), &cipher, "a").await.unwrap();
 }

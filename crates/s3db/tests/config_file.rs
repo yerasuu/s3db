@@ -121,6 +121,7 @@ max_retries = 9
     );
     assert_eq!(config.resilience.cache.ttl, CacheConfig::default().ttl);
     assert_eq!(config.gc.tombstone_purge_age, GcConfig::default().tombstone_purge_age);
+    assert!(config.expiry.soft, "deleting for good has to be asked for");
     assert_eq!(config.lsm, LsmMaintenanceConfig::default());
     assert_eq!(
         config.encryption,

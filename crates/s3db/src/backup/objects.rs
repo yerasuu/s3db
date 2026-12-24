@@ -171,7 +171,7 @@ async fn restore_expiry_of_absent(ctx: &RestoreCtx<'_>, key: &str, name: &str) -
     }
     let expires_at_ms = backed_up_expiry(ctx, name).await?.with_context(|| vanished(ctx, key))?;
     if expires_at_ms > now_ms() {
-        ttl::set_expiry(ctx.dest_backend, ctx.dest_cipher, ctx.collection, name, expires_at_ms).await?;
+        ttl::set_expiry_ms(ctx.dest_backend, ctx.dest_cipher, ctx.collection, name, expires_at_ms).await?;
     }
     Ok(())
 }

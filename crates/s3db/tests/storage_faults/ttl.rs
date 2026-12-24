@@ -2,19 +2,23 @@ use crate::faulty::{Fault, Faulty, Op};
 use s3db::backup::{
     BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
 };
-use s3db::ttl::{clear_expiry, expire_due, expiry_of, now_ms, set_expiry};
+use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry, set_ttl};
 use s3db::{
     Backend, Cas, Cipher, Collection, DeleteOutcome, ExpiryAt, ExpiryConfig, ExpiryReport, GcConfig,
     MAX_UPDATE_ATTEMPTS, get_json, list_all_keys, put_json,
 };
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SESSIONS: Collection = Collection::new("sessions");
 const ENTRY: &str = "sessions/a.json";
 const DEADLINE: &str = "sessions/.expiry-at/a.json";
 const HARD: ExpiryConfig = ExpiryConfig { soft: false };
 const SOFT: ExpiryConfig = ExpiryConfig { soft: true };
+
+fn at(ms: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(ms)
+}
 
 async fn put(backend: &Faulty, cipher: &Cipher, name: &str, value: u32) {
     let cas = SESSIONS.put(backend, cipher, name, &value, None).await.unwrap();
@@ -26,14 +30,22 @@ async fn value(backend: &Faulty, cipher: &Cipher, name: &str) -> Option<u32> {
 }
 
 async fn sweep(backend: &Faulty, cipher: &Cipher, config: &ExpiryConfig) -> anyhow::Result<ExpiryReport> {
-    expire_due(backend, cipher, &SESSIONS, 2_000, config).await
+    expire_due(backend, cipher, &SESSIONS, at(2_000), config).await
+}
+
+/// A sweep that reports `a` as not expired; the reason it gives.
+async fn fails_on_a(backend: &dyn Backend, cipher: &Cipher, config: &ExpiryConfig) -> String {
+    let report = expire_due(backend, cipher, &SESSIONS, at(2_000), config).await.unwrap();
+    assert_eq!(report.failures.len(), 1, "{report:?}");
+    assert_eq!(report.failures[0].name, "a");
+    report.failures[0].error.clone()
 }
 
 /// `a` holds 1 and is due.
 async fn due_entry(root: &std::path::Path) -> (Arc<Faulty>, Arc<Cipher>) {
     let (backend, cipher) = Faulty::new(root);
     put(&backend, &cipher, "a", 1).await;
-    set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", 1_000)
+    set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", at(1_000))
         .await
         .unwrap();
     (backend, cipher)
@@ -77,16 +89,16 @@ async fn an_entry_that_cannot_be_decrypted_is_reported_and_left_unclaimed() {
         }
         assert_eq!(
             expiry_of(backend.as_ref(), &cipher, &SESSIONS, "a").await.unwrap(),
-            Some(1_000)
+            Some(at(1_000))
         );
-        set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", 1_500)
+        set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", at(1_500))
             .await
             .unwrap();
         clear_expiry(backend.as_ref(), &cipher, &SESSIONS, "a").await.unwrap();
         assert_eq!(sweep(&backend, &cipher, &SOFT).await.unwrap(), ExpiryReport::default());
 
         // Its deadline still applies once it can be read again.
-        set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", 1_000)
+        set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", at(1_000))
             .await
             .unwrap();
         assert_eq!(sweep(&backend, &cipher, &SOFT).await.unwrap().unarchivable, 1);
@@ -109,7 +121,7 @@ async fn an_expiry_that_failed_halfway_is_finished_by_the_next_sweep() {
             let dir = tempfile::tempdir().unwrap();
             let (backend, cipher) = due_entry(dir.path()).await;
             backend.next(op, key, fault);
-            assert!(sweep(&backend, &cipher, &config).await.is_err(), "{op:?} {key}");
+            fails_on_a(backend.as_ref(), &cipher, &config).await;
 
             assert_expires_now(&backend, &cipher, &config).await;
         }
@@ -133,12 +145,16 @@ async fn one_entry_failing_does_not_keep_the_others_from_expiring() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = due_entry(dir.path()).await;
     put(&backend, &cipher, "b", 2).await;
-    set_expiry(backend.as_ref(), &cipher, &SESSIONS, "b", 1_500)
+    set_expiry(backend.as_ref(), &cipher, &SESSIONS, "b", at(1_500))
         .await
         .unwrap();
 
     backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
-    assert!(sweep(&backend, &cipher, &HARD).await.is_err());
+    let report = sweep(&backend, &cipher, &HARD).await.unwrap();
+    assert_eq!(report.expired, 1, "what did expire is reported too");
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].name, "a");
+    assert!(report.failures[0].error.contains("injected"), "{report:?}");
     assert_eq!(value(&backend, &cipher, "a").await, Some(1));
     assert_eq!(value(&backend, &cipher, "b").await, None);
 }
@@ -152,7 +168,7 @@ async fn losing_the_claim_to_a_sweep_that_dies_keeps_the_entry_due() {
     let (other, other_cipher) = (Arc::clone(&backend), Arc::clone(&cipher));
     let dies = async move {
         other.next(Op::DeleteCas, ENTRY, Fault::Fail);
-        assert!(sweep(&other, &other_cipher, &HARD).await.is_err());
+        fails_on_a(other.as_ref(), &other_cipher, &HARD).await;
     };
     backend.next(Op::Put, DEADLINE, Fault::After(Box::pin(dies)));
 
@@ -187,7 +203,7 @@ async fn a_deadline_of_never_is_not_taken_for_an_unfinished_expiry() {
     let (backend, cipher) = due_entry(dir.path()).await;
     let old_marker = list_all_keys(backend.as_ref(), "sessions/.expiry/").await.unwrap();
     let (body, _) = backend.get(&old_marker[0]).await.unwrap();
-    set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", u64::MAX)
+    set_ttl(backend.as_ref(), &cipher, &SESSIONS, "a", Duration::MAX)
         .await
         .unwrap();
     // The superseded marker is dropped best-effort; here that didn't land.
@@ -213,7 +229,7 @@ async fn a_name_reused_after_a_half_done_expiry_keeps_its_new_entry() {
             let dir = tempfile::tempdir().unwrap();
             let (backend, cipher) = due_entry(dir.path()).await;
             backend.next(op, key, fault);
-            assert!(sweep(&backend, &cipher, &config).await.is_err());
+            fails_on_a(backend.as_ref(), &cipher, &config).await;
             put(&backend, &cipher, "a", 2).await;
 
             let report = sweep(&backend, &cipher, &config).await.unwrap();
@@ -235,15 +251,15 @@ async fn a_name_reused_after_a_half_done_expiry_takes_a_new_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let (backend, cipher) = due_entry(dir.path()).await;
         backend.next(op, key, fault);
-        assert!(sweep(&backend, &cipher, &HARD).await.is_err());
+        fails_on_a(backend.as_ref(), &cipher, &HARD).await;
         put(&backend, &cipher, "a", 2).await;
-        set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", 3_000)
+        set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", at(3_000))
             .await
             .unwrap();
 
         assert_eq!(sweep(&backend, &cipher, &HARD).await.unwrap().expired, 0);
         assert_eq!(value(&backend, &cipher, "a").await, Some(2));
-        let later = expire_due(backend.as_ref(), &cipher, &SESSIONS, 3_000, &HARD).await;
+        let later = expire_due(backend.as_ref(), &cipher, &SESSIONS, at(3_000), &HARD).await;
         assert_eq!(later.unwrap().expired, 1);
         assert_eq!(value(&backend, &cipher, "a").await, None);
     }
@@ -254,9 +270,9 @@ async fn an_entry_still_to_be_deleted_takes_no_new_deadline() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = due_entry(dir.path()).await;
     backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
-    assert!(sweep(&backend, &cipher, &HARD).await.is_err());
+    fails_on_a(backend.as_ref(), &cipher, &HARD).await;
 
-    let renewed = set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", 9_000).await;
+    let renewed = set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", at(9_000)).await;
     assert!(renewed.unwrap_err().to_string().contains("purging"));
     assert_eq!(sweep(&backend, &cipher, &HARD).await.unwrap().expired, 1);
     assert_eq!(value(&backend, &cipher, "a").await, None);
@@ -292,7 +308,7 @@ async fn a_sweep_that_lost_its_claim_spares_the_entry_created_since() {
         let (other, other_cipher) = (backend.sibling(), Arc::clone(&cipher));
         let half_finishes = async move {
             other.next(Op::DeleteCas, DEADLINE, Fault::Fail);
-            assert!(sweep(&other, &other_cipher, &config).await.is_err());
+            fails_on_a(other.as_ref(), &other_cipher, &config).await;
             put(&other, &other_cipher, "a", 2).await;
         };
         backend.next(Op::DeleteCas, ENTRY, Fault::After(Box::pin(half_finishes)));
@@ -348,7 +364,7 @@ async fn a_half_done_expiry_can_be_cancelled_for_the_entry_created_after_it() {
         let dir = tempfile::tempdir().unwrap();
         let (backend, cipher) = due_entry(dir.path()).await;
         backend.next(op, key, fault);
-        assert!(sweep(&backend, &cipher, &HARD).await.is_err());
+        fails_on_a(backend.as_ref(), &cipher, &HARD).await;
         put(&backend, &cipher, "a", 2).await;
 
         clear_expiry(backend.as_ref(), &cipher, &SESSIONS, "a").await.unwrap();
@@ -366,7 +382,7 @@ fn set_again_before_its_marker_goes(backend: &Arc<Faulty>, cipher: &Arc<Cipher>,
             if value(&other, &other_cipher, "a").await.is_none() {
                 put(&other, &other_cipher, "a", 2).await;
             }
-            set_expiry(other.as_ref(), &other_cipher, &SESSIONS, "a", 1_000)
+            set_expiry(other.as_ref(), &other_cipher, &SESSIONS, "a", at(1_000))
                 .await
                 .unwrap();
         };
@@ -383,14 +399,14 @@ async fn a_deadline_set_again_while_it_is_being_replaced_is_met() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = due_entry(dir.path()).await;
     set_again_before_its_marker_goes(&backend, &cipher, &due_marker(&backend).await);
-    set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", 9_000)
+    set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", at(9_000))
         .await
         .unwrap();
 
     let other = backend.sibling();
     assert_eq!(
         expiry_of(other.as_ref(), &cipher, &SESSIONS, "a").await.unwrap(),
-        Some(1_000)
+        Some(at(1_000))
     );
     assert_eq!(sweep(&other, &cipher, &HARD).await.unwrap().expired, 1);
     assert_eq!(value(&other, &cipher, "a").await, None);
@@ -416,7 +432,7 @@ async fn a_deadline_set_again_as_a_sweep_drops_its_marker_is_met() {
             let due_marker = due_marker(&backend).await;
             if stale {
                 let (body, _) = backend.get(&due_marker).await.unwrap();
-                set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", 9_000)
+                set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", at(9_000))
                     .await
                     .unwrap();
                 backend.put_cas(&due_marker, body, None).await.unwrap();
@@ -434,7 +450,7 @@ async fn a_deadline_set_again_as_a_sweep_drops_its_marker_is_met() {
 async fn an_entry_that_never_expires_takes_a_new_deadline() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = due_entry(dir.path()).await;
-    for deadline in [u64::MAX, u64::MAX, 1_000] {
+    for deadline in [at(u64::MAX), at(u64::MAX), at(1_000)] {
         set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", deadline)
             .await
             .unwrap();
@@ -447,9 +463,9 @@ async fn a_claim_in_the_old_format_is_not_taken_for_a_deadline_of_never() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = due_entry(dir.path()).await;
     put_old_claim(&backend, &cipher).await;
-    for deadline in [u64::MAX, u64::MAX, 9_000] {
+    for deadline in [at(u64::MAX), at(u64::MAX), at(9_000)] {
         let renewed = set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", deadline).await;
-        assert!(renewed.unwrap_err().to_string().contains("purging"), "{deadline}");
+        assert!(renewed.unwrap_err().to_string().contains("purging"), "{deadline:?}");
     }
     assert_expires_now(&backend, &cipher, &HARD).await;
 }
@@ -472,7 +488,7 @@ async fn a_backup_of_an_entry_being_expired_keeps_it_due() {
         )
     };
     backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
-    assert!(sweep(&backend, &cipher, &HARD).await.is_err());
+    fails_on_a(backend.as_ref(), &cipher, &HARD).await;
     let manifest = backup_collection(
         Source::new(bucket, &cipher),
         Destination::new(bucket, &cipher),
@@ -491,8 +507,10 @@ async fn a_backup_of_an_entry_being_expired_keeps_it_due() {
     restore().await.unwrap();
     assert_eq!(value(&backend, &cipher, "a").await, Some(1));
     let deadline = expiry_of(bucket, &cipher, &SESSIONS, "a").await.unwrap();
-    assert!(deadline.is_some_and(|at| at <= now_ms()), "{deadline:?}");
-    let report = expire_due(bucket, &cipher, &SESSIONS, now_ms(), &HARD).await.unwrap();
+    assert!(deadline.is_some_and(|due| due <= SystemTime::now()), "{deadline:?}");
+    let report = expire_due(bucket, &cipher, &SESSIONS, SystemTime::now(), &HARD)
+        .await
+        .unwrap();
     assert_eq!(report.expired, 1);
     assert_eq!(value(&backend, &cipher, "a").await, None);
 }
@@ -544,18 +562,17 @@ async fn an_entry_whose_delete_is_refused_takes_a_new_deadline() {
             let (backend, cipher) = due_entry(dir.path()).await;
             if claimed {
                 backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
-                assert!(sweep(&backend, &cipher, &config).await.is_err());
+                fails_on_a(backend.as_ref(), &cipher, &config).await;
             }
             let refusing = NoConditionalDelete(Arc::clone(&backend));
             for _ in 0..2 {
-                let swept = expire_due(&refusing, &cipher, &SESSIONS, 2_000, &config).await;
-                let error = format!("{:#}", swept.unwrap_err());
+                let error = fails_on_a(&refusing, &cipher, &config).await;
                 assert!(error.contains("no conditional delete"), "{error}");
                 let deadline = expiry_of(&refusing, &cipher, &SESSIONS, "a").await.unwrap();
-                assert_eq!(deadline, Some(1_000), "{config:?} {claimed}");
+                assert_eq!(deadline, Some(at(1_000)), "{config:?} {claimed}");
             }
 
-            set_expiry(&refusing, &cipher, &SESSIONS, "a", 9_000).await.unwrap();
+            set_expiry(&refusing, &cipher, &SESSIONS, "a", at(9_000)).await.unwrap();
             // Nor does anything finish that delete once the store allows it.
             let gc = GcConfig {
                 tombstone_retry_age: Duration::ZERO,
@@ -568,7 +585,7 @@ async fn an_entry_whose_delete_is_refused_takes_a_new_deadline() {
             assert_eq!(sweep(&backend, &cipher, &config).await.unwrap().expired, 0);
             assert_eq!(value(&backend, &cipher, "a").await, Some(1), "{config:?} {claimed}");
 
-            set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", 1_000)
+            set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", at(1_000))
                 .await
                 .unwrap();
             assert_expires_now(&backend, &cipher, &config).await;
@@ -595,8 +612,8 @@ async fn an_entry_rewritten_too_often_while_it_expires_is_still_due() {
             backend.next(Op::DeleteCas, ENTRY, Fault::After(Box::pin(rewrites)));
         }
 
-        let error = sweep(&backend, &cipher, &config).await.unwrap_err();
-        assert!(format!("{error:#}").contains("too many CAS conflicts"), "{error:#}");
+        let error = fails_on_a(backend.as_ref(), &cipher, &config).await;
+        assert!(error.contains("too many CAS conflicts"), "{error}");
         // Once more before the next sweep.
         let after = backend.sibling();
         let (_, etag) = after.get(ENTRY).await.unwrap();

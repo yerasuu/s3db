@@ -10,7 +10,7 @@ use s3db::{
 };
 use serde_json::json;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 const USERS: Collection = Collection::new("users");
 const HOUR: u64 = 3_600_000;
@@ -32,11 +32,13 @@ async fn create(backend: &dyn Backend, name: &str, value: u32) {
 }
 
 async fn expire_at(backend: &dyn Backend, name: &str, at: u64) {
+    let at = UNIX_EPOCH + Duration::from_millis(at);
     set_expiry(backend, &cipher(), &USERS, name, at).await.unwrap();
 }
 
 async fn deadline(backend: &dyn Backend, name: &str) -> Option<u64> {
-    expiry_of(backend, &cipher(), &USERS, name).await.unwrap()
+    let at = expiry_of(backend, &cipher(), &USERS, name).await.unwrap()?;
+    Some(at.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64)
 }
 
 async fn created(backend: &dyn Backend, name: &str) -> Option<u64> {
@@ -72,6 +74,7 @@ async fn restore(backup: &dyn Backend, to: &dyn Backend) -> anyhow::Result<Backu
 
 /// How many entries a sweep at `now` deletes.
 async fn sweep(backend: &dyn Backend, now: u64) -> u64 {
+    let now = UNIX_EPOCH + Duration::from_millis(now);
     let report = expire_due(backend, &cipher(), &USERS, now, &ExpiryConfig::default()).await;
     report.unwrap().expired
 }

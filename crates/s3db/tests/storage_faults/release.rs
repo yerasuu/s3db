@@ -7,6 +7,7 @@ use s3db::backup::{
 };
 use s3db::ttl::{clear_expiry, expiry_of, set_expiry};
 use s3db::{Collection, MultiIndex, SecondaryIndex, Segment, ShardedIndex};
+use std::time::{Duration, UNIX_EPOCH};
 
 const BY_EMAIL: SecondaryIndex = SecondaryIndex::new("idx", "email", Segment::Raw);
 static USERS: Collection = Collection::new("users");
@@ -105,7 +106,9 @@ async fn an_expiry_that_is_still_there_was_not_cancelled() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
     let backend = backend.as_ref();
-    set_expiry(backend, &cipher, &USERS, "a", 1_000).await.unwrap();
+    set_expiry(backend, &cipher, &USERS, "a", UNIX_EPOCH + Duration::from_secs(1))
+        .await
+        .unwrap();
     backend.next(Op::DeleteCas, "users/.expiry-at/a.json", Fault::Fail);
 
     assert!(clear_expiry(backend, &cipher, &USERS, "a").await.is_err());
