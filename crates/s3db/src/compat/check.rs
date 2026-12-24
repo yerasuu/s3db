@@ -1,0 +1,746 @@
+//! [`check`]: reads a bucket and says what it needs, writing nothing.
+
+use super::apply::Step;
+use super::detect::{Detection, Family, MAX_EXAMPLES};
+use super::release::{Era, Release, V0_1_0, V0_2_1, V0_3_0, V0_4_0, V0_6_3, V0_7_0, V0_7_1};
+use crate::backend::Backend;
+use crate::cipher::{Cipher, SealedFormat, SealedLayout, SealedWith};
+use crate::collection::{PurgeState, Tombstone};
+use crate::migrate::SchemaState;
+use crate::record_format::{decode_readable, ensure_known};
+use anyhow::Result;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use std::collections::{HashMap, HashSet};
+
+const ENCRYPTION_CONFIG_KEY: &str = ".conf/encryption.json";
+const BACKUPS_PREFIX: &str = ".conf/backups/";
+const TXN_PREFIX: &str = ".conf/txn/";
+const TXN_ABORTED_PREFIX: &str = ".conf/txn-aborted/";
+const UPDATE_PREFIX: &str = ".conf/txn-update/";
+const UPDATE_LOCKS_PREFIX: &str = ".conf/txn-update/.locks/";
+const UPDATE_SET_ASIDE_PREFIX: &str = ".conf/txn-update-aborted/";
+pub(super) const WAL_PREFIX: &str = ".conf/wal/";
+const SNAPSHOTS_PREFIX: &str = ".conf/snapshots/";
+/// Enough of an object for [`Cipher::sealed_format`], also behind the length
+/// that comes before the first block of an SSTable.
+const HEAD_LEN: u64 = 64;
+const SSTABLE_BLOCK_LEN_PREFIX: usize = 4;
+/// What a sweep stores as the deadline of an entry while it deletes it.
+const CLAIMED_FOR_PURGE_MS: u64 = u64::MAX;
+
+/// What is wrong, or merely old, in a bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Issue {
+    /// `.conf/encryption.json` of v0.3.0 or older: the data key is derived from
+    /// the passphrase instead of stored wrapped. No current call opens the
+    /// bucket until [`crate::bootstrap::migrate_unwrapped_meta`] (or
+    /// `s3db-inspect migrate-bootstrap`) has rewritten it, which touches no
+    /// other object.
+    UnwrappedEncryptionConfig,
+    /// Records in a format of a later release than this one.
+    NewerRecords,
+    /// Records the given cipher doesn't open, or that aren't what their key
+    /// says.
+    UnreadableRecords,
+    /// A [`crate::txn::run`] that didn't finish, written by v0.7.0 or later.
+    UnfinishedTransactions,
+    /// One of v0.6.3 or older. Its record doesn't say which keys it created, so
+    /// [`crate::txn::recover_stale`] removes the record and leaves the keys:
+    /// the examples name them, to be looked at by hand.
+    LegacyUnfinishedTransactions,
+    /// A [`crate::run_update`] that didn't finish.
+    UnfinishedUpdates,
+    /// A `migrate_entries` or `migrate_history` with its cursor still stored.
+    /// The scope is the collection's prefix.
+    UnfinishedMigration,
+    /// One begun by v0.6.3 or older, whose cursor doesn't say which rewrite it
+    /// was making: this release refuses to go on with it.
+    LegacyUnfinishedMigration,
+    /// A `restore_collection` that didn't finish.
+    UnfinishedRestore,
+    /// Archived versions older than the migrations applied to the entries.
+    HistoryBehindSchema,
+    /// Deletes recorded and not confirmed.
+    PendingDeletes,
+    /// Objects sealed in a format this release reads and no longer writes.
+    OlderSealedFormats,
+    /// Leftovers of the `wal` module, removed in v0.8.0.
+    WriteAheadRecords,
+    /// Values a committed `run_update` could never write, kept under
+    /// `.conf/txn-update-aborted/` for a person to resolve.
+    SetAsideValues,
+    /// Entries an expiry sweep was deleting when it stopped.
+    ClaimedExpiries,
+    /// Archived versions without the record of when they were archived, which
+    /// no `gc::sweep` up to v0.7.1 ever pruned.
+    UndatedHistory,
+}
+
+/// What an [`Issue`] asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum Severity {
+    /// [`apply`](super::apply) rewrites nothing while it is there.
+    Blocker,
+    /// Something only the caller can do: `advice` says what.
+    Action,
+    /// [`apply`](super::apply) can deal with it, and nothing breaks if it doesn't.
+    Optional,
+    /// Dealt with by the ordinary calls of this release as they come to it.
+    Info,
+}
+
+/// One [`Issue`] found, in the whole bucket or in one collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Finding {
+    pub issue: Issue,
+    pub severity: Severity,
+    /// The prefix of the collection it is about, or empty for the bucket.
+    pub scope: String,
+    pub count: u64,
+    /// Up to [`MAX_EXAMPLES`] keys.
+    pub examples: Vec<String>,
+    /// The step of [`apply`](super::apply) that deals with it, if one does.
+    pub fixed_by: Option<Step>,
+    pub advice: &'static str,
+}
+
+/// What [`check`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CheckOptions {
+    /// Read the start of every object to tell the format it is sealed in: one
+    /// small ranged request each. Without it, [`Issue::OlderSealedFormats`] is
+    /// never found and [`Family::SealedObjects`] and [`Family::Streams`] stay
+    /// empty.
+    pub sealed_formats: bool,
+}
+
+impl Default for CheckOptions {
+    fn default() -> Self {
+        CheckOptions { sealed_formats: true }
+    }
+}
+
+impl CheckOptions {
+    #[must_use]
+    pub fn with_sealed_formats(mut self, sealed_formats: bool) -> Self {
+        self.sealed_formats = sealed_formats;
+        self
+    }
+}
+
+/// What [`check`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CheckReport {
+    pub detection: Detection,
+    /// Sorted by severity, blockers first.
+    pub findings: Vec<Finding>,
+}
+
+impl CheckReport {
+    pub fn blockers(&self) -> impl Iterator<Item = &Finding> {
+        self.findings
+            .iter()
+            .filter(|finding| finding.severity == Severity::Blocker)
+    }
+
+    /// The steps of [`apply`](super::apply) that would find something to do, in
+    /// the order it runs them.
+    pub fn plan(&self) -> Vec<Step> {
+        Step::ALL
+            .into_iter()
+            .filter(|step| self.findings.iter().any(|finding| finding.fixed_by == Some(*step)))
+            .collect()
+    }
+
+    /// Whether nothing is left to do, by [`apply`](super::apply) or by hand.
+    pub fn is_clean(&self) -> bool {
+        self.findings.iter().all(|finding| finding.severity == Severity::Info)
+    }
+
+    pub fn of(&self, issue: Issue) -> impl Iterator<Item = &Finding> {
+        self.findings.iter().filter(move |finding| finding.issue == issue)
+    }
+}
+
+/// Reads the bucket behind `backend` and reports which releases wrote what it
+/// holds and what that asks for. **Writes nothing**: it is the dry run of
+/// [`apply`](super::apply).
+///
+/// With `cipher`, the crate's own records are opened too. Without one, only
+/// what needs no key is found: the encryption config, key names and the
+/// formats objects are sealed in. That is the way to look at a bucket of v0.3.0
+/// or older, which no cipher can be opened for before
+/// [`Issue::UnwrappedEncryptionConfig`] is dealt with.
+///
+/// It lists the whole bucket and reads each record this crate keeps, plus the
+/// first bytes of every object unless [`CheckOptions::sealed_formats`] is off.
+/// Collections aren't named anywhere, so they are found by the records next to
+/// their entries (`.schema.json`, `.deleted/`, `.history/`, `.expiry-at/`), and
+/// one that has none isn't reported on.
+///
+/// # Errors
+///
+/// Only if the backend fails. A record that can't be opened or decoded is a
+/// finding.
+pub async fn check(backend: &dyn Backend, cipher: Option<&Cipher>, options: &CheckOptions) -> Result<CheckReport> {
+    let mut scan = Scan::default();
+    scan.detection.records_read = cipher.is_some();
+    for (key, size) in backend.list_prefix("").await? {
+        scan.detection.objects += 1;
+        if key == ENCRYPTION_CONFIG_KEY {
+            scan.encryption_config(backend).await?;
+            continue;
+        }
+        if options.sealed_formats {
+            scan.sealed_format(backend, &key, size).await?;
+        }
+        scan.record(backend, cipher, &key).await?;
+    }
+    Ok(scan.finish())
+}
+
+/// The fields of a record, whatever they hold.
+type Fields = HashMap<String, IgnoredAny>;
+
+#[derive(Deserialize)]
+struct TxnKeys {
+    ops: Vec<TxnKey>,
+}
+
+#[derive(Deserialize)]
+struct TxnKey {
+    key: String,
+}
+
+#[derive(Deserialize)]
+struct ExpiryMark {
+    expires_at_ms: u64,
+}
+
+#[derive(Default)]
+struct History {
+    versions: HashSet<String>,
+    dated: HashSet<String>,
+}
+
+#[derive(Default)]
+struct Scan {
+    detection: Detection,
+    /// One for each issue and scope.
+    findings: Vec<Finding>,
+    history: HashMap<String, History>,
+    /// Collections whose migrations got ahead of their archives' own.
+    history_behind: HashSet<String>,
+}
+
+impl Scan {
+    fn find(&mut self, issue: Issue, scope: &str, example: &str) {
+        let (severity, fixed_by, advice) = triage(issue);
+        let found = self
+            .findings
+            .iter()
+            .position(|finding| finding.issue == issue && finding.scope == scope);
+        let at = found.unwrap_or_else(|| {
+            self.findings.push(Finding {
+                issue,
+                severity,
+                scope: scope.to_string(),
+                count: 0,
+                examples: Vec::new(),
+                fixed_by,
+                advice,
+            });
+            self.findings.len() - 1
+        });
+        let finding = &mut self.findings[at];
+        finding.count += 1;
+        if finding.examples.len() < MAX_EXAMPLES {
+            finding.examples.push(example.to_string());
+        }
+    }
+
+    /// The config is JSON in the clear, and its fields say who wrote it. A
+    /// release never rewrites one into a newer shape on its own, so this is the
+    /// release that created the bucket or last migrated it.
+    async fn encryption_config(&mut self, backend: &dyn Backend) -> Result<()> {
+        let (bytes, _etag) = backend.get_uncached(ENCRYPTION_CONFIG_KEY).await?;
+        let Ok(serde_json::Value::Object(config)) = serde_json::from_slice(&bytes) else {
+            self.find(Issue::UnreadableRecords, "", ENCRYPTION_CONFIG_KEY);
+            return Ok(());
+        };
+        let has = |field: &str| config.get(field).is_some_and(|value| !value.is_null() && value != "");
+        let keyring = has("active_key_id");
+        let (era, mark) = if has("format") {
+            (Era::since(V0_7_0), "has a format number and a bucket id")
+        } else if has("wrapped_key") || keyring || config.get("mode").is_some_and(|mode| mode == "disabled") {
+            (Era::between(V0_4_0, V0_6_3), "wrapped data key, no format number")
+        } else {
+            self.find(Issue::UnwrappedEncryptionConfig, "", ENCRYPTION_CONFIG_KEY);
+            (Era::between(V0_1_0, V0_3_0), "data key derived from the passphrase")
+        };
+        self.detection
+            .add(Family::EncryptionConfig, era, mark, ENCRYPTION_CONFIG_KEY);
+        Ok(())
+    }
+
+    async fn sealed_format(&mut self, backend: &dyn Backend, key: &str, size: u64) -> Result<()> {
+        if size == 0 {
+            return Ok(());
+        }
+        // Gone or shorter since it was listed: nothing to say about it.
+        let Ok(head) = backend.get_range(key, 0, size.min(HEAD_LEN)).await else {
+            return Ok(());
+        };
+        let sealed = if key.ends_with(".sst") && !Cipher::is_stream_sealed(&head) {
+            head.get(SSTABLE_BLOCK_LEN_PREFIX..).unwrap_or_default()
+        } else {
+            &head
+        };
+        let Some(format) = Cipher::sealed_format(sealed) else {
+            return Ok(());
+        };
+        let (family, era, mark) = sealed_era(format);
+        self.detection.add(family, era, mark, key);
+        if !format.is_current() {
+            self.find(Issue::OlderSealedFormats, "", key);
+        }
+        Ok(())
+    }
+
+    async fn record(&mut self, backend: &dyn Backend, cipher: Option<&Cipher>, key: &str) -> Result<()> {
+        let Some(kind) = Kind::of(key) else {
+            return Ok(());
+        };
+        // What needs no reading.
+        match &kind {
+            Kind::HistoryVersion { prefix, version } => {
+                let history = self.history.entry(prefix.to_string()).or_default();
+                history.versions.insert(version.to_string());
+                return Ok(());
+            }
+            Kind::HistoryDate { prefix, version } => {
+                let history = self.history.entry(prefix.to_string()).or_default();
+                history.dated.insert(version.to_string());
+                return Ok(());
+            }
+            Kind::WriteAhead => {
+                self.detection.add(
+                    Family::WriteAheadRecords,
+                    Era::between(V0_1_0, V0_7_1),
+                    "under .conf/wal/",
+                    key,
+                );
+                self.find(Issue::WriteAheadRecords, "", key);
+                return Ok(());
+            }
+            Kind::UpdateLock => {
+                let name = key.strip_prefix(UPDATE_LOCKS_PREFIX).unwrap_or_default();
+                let (era, mark) = if name.starts_with("sha256.") {
+                    (Era::since(Release::CURRENT), "lock named by the hash of a long key")
+                } else if name.len() > 255 {
+                    (Era::between(V0_4_0, V0_7_1), "lock name over 255 bytes")
+                } else {
+                    (Era::since(V0_4_0), "lock named by its key")
+                };
+                self.detection.add(Family::UpdateTransactions, era, mark, key);
+                return Ok(());
+            }
+            Kind::SetAside => {
+                self.find(Issue::SetAsideValues, "", key);
+                return Ok(());
+            }
+            Kind::HashedIndexEntry => {
+                self.detection.add(
+                    Family::IndexEntries,
+                    Era::since(Release::CURRENT),
+                    "named by a keyed hash",
+                    key,
+                );
+                return Ok(());
+            }
+            Kind::RestoreProgress { prefix } => {
+                self.find(Issue::UnfinishedRestore, prefix, key);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let Some(cipher) = cipher else {
+            // Still worth saying that they are there.
+            match kind {
+                Kind::Transaction => self.find(Issue::UnfinishedTransactions, "", key),
+                Kind::Update => self.find(Issue::UnfinishedUpdates, "", key),
+                _ => {}
+            }
+            return Ok(());
+        };
+        let (sealed, etag) = backend.get_uncached(key).await?;
+        if etag.is_none() {
+            return Ok(()); // gone since it was listed
+        }
+        let Ok(plain) = cipher.open(key, &sealed) else {
+            self.find(Issue::UnreadableRecords, "", key);
+            return Ok(());
+        };
+        if ensure_known(key, &plain).is_err() {
+            self.find(Issue::NewerRecords, "", key);
+            return Ok(());
+        }
+        let Ok(fields) = crate::msgpack::from_slice::<Fields>(&plain) else {
+            self.find(Issue::UnreadableRecords, "", key);
+            return Ok(());
+        };
+        let current = fields.contains_key("format");
+        let era_of = |since: Release, marked: Option<(&str, Release)>| -> (Era, &'static str) {
+            if current {
+                return (Era::since(Release::CURRENT), "has a format number");
+            }
+            match marked {
+                Some((field, release)) if fields.contains_key(field) => {
+                    (Era::between(release, V0_7_1), "no format number")
+                }
+                Some((_, release)) => (
+                    Era::between(since, previous(release)),
+                    "no format number, nor the fields of v0.7.0",
+                ),
+                None => (Era::between(since, V0_7_1), "no format number"),
+            }
+        };
+        match kind {
+            Kind::Transaction => {
+                let (era, mark) = era_of(V0_1_0, Some(("sealed_hashes", V0_7_0)));
+                self.detection.add(Family::Transactions, era, mark, key);
+                if era.until.is_some_and(|until| until < V0_7_0) {
+                    match crate::msgpack::from_slice::<TxnKeys>(&plain) {
+                        Ok(record) => {
+                            for op in record.ops {
+                                self.find(Issue::LegacyUnfinishedTransactions, "", &op.key);
+                            }
+                        }
+                        Err(_) => self.find(Issue::UnreadableRecords, "", key),
+                    }
+                } else {
+                    self.find(Issue::UnfinishedTransactions, "", key);
+                }
+            }
+            Kind::Update => {
+                let (era, mark) = era_of(V0_4_0, None);
+                self.detection.add(Family::UpdateTransactions, era, mark, key);
+                self.find(Issue::UnfinishedUpdates, "", key);
+            }
+            Kind::SnapshotLease => {
+                let (era, mark) = era_of(V0_1_0, None);
+                self.detection.add(Family::SnapshotLeases, era, mark, key);
+            }
+            Kind::BackupManifest => {
+                let (era, mark) = era_of(V0_1_0, Some(("includes_history", V0_7_0)));
+                self.detection.add(Family::BackupManifests, era, mark, key);
+            }
+            Kind::LsmManifest => {
+                let (era, mark) = era_of(V0_3_0, Some(("generation", V0_7_0)));
+                self.detection.add(Family::LsmManifests, era, mark, key);
+            }
+            Kind::Tombstone { prefix } => {
+                let (era, mark) = era_of(V0_1_0, None);
+                self.detection.add(Family::Tombstones, era, mark, key);
+                match decode_readable::<Tombstone>(key, &plain) {
+                    Ok(Some(tombstone)) if tombstone.purge_state == PurgeState::Pending => {
+                        self.find(Issue::PendingDeletes, prefix, key);
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => self.find(Issue::UnreadableRecords, "", key),
+                }
+            }
+            Kind::ExpiryMark { prefix } => {
+                let (era, mark) = era_of(V0_4_0, None);
+                self.detection.add(Family::ExpiryMarks, era, mark, key);
+                let claimed = crate::msgpack::from_slice::<ExpiryMark>(&plain)
+                    .is_ok_and(|mark| mark.expires_at_ms == CLAIMED_FOR_PURGE_MS);
+                if claimed {
+                    self.find(Issue::ClaimedExpiries, prefix, key);
+                }
+            }
+            Kind::Schema { prefix } => {
+                let (era, mark) = era_of(V0_4_0, Some(("history_applied", V0_7_0)));
+                self.detection.add(Family::SchemaState, era, mark, key);
+                let Ok(Some(state)) = decode_readable::<SchemaState>(key, &plain) else {
+                    self.find(Issue::UnreadableRecords, "", key);
+                    return Ok(());
+                };
+                for cursor in [&state.in_progress, &state.history_in_progress].into_iter().flatten() {
+                    // Before v0.7.0 the cursor only said where the run had got
+                    // to, so an entry rewritten after it can't be told apart.
+                    let legacy = cursor.pending.is_none() && cursor.last_name.is_some() && !mark_is_v0_7(&fields);
+                    let issue = if legacy {
+                        Issue::LegacyUnfinishedMigration
+                    } else {
+                        Issue::UnfinishedMigration
+                    };
+                    self.find(issue, prefix, key);
+                }
+                let archives_at = state.history_applied.iter().map(|applied| applied.version).max();
+                if state.version > archives_at.unwrap_or(0) {
+                    self.history_behind.insert(prefix.to_string());
+                }
+            }
+            // Dealt with above.
+            Kind::HistoryVersion { .. }
+            | Kind::HistoryDate { .. }
+            | Kind::WriteAhead
+            | Kind::UpdateLock
+            | Kind::SetAside
+            | Kind::HashedIndexEntry
+            | Kind::RestoreProgress { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> CheckReport {
+        let history = std::mem::take(&mut self.history);
+        for (prefix, history) in history {
+            if self.history_behind.contains(&prefix) && !history.versions.is_empty() {
+                self.find(Issue::HistoryBehindSchema, &prefix, &format!("{prefix}/.schema.json"));
+            }
+            let mut undated: Vec<_> = history.versions.difference(&history.dated).collect();
+            undated.sort();
+            for version in undated {
+                self.find(
+                    Issue::UndatedHistory,
+                    &prefix,
+                    &format!("{prefix}/.history/{version}.json"),
+                );
+            }
+        }
+        self.detection.sort();
+        // Stable, so that findings of one severity stay in the order found.
+        self.findings
+            .sort_by(|a, b| (a.severity, &a.scope).cmp(&(b.severity, &b.scope)));
+        CheckReport {
+            detection: self.detection,
+            findings: self.findings,
+        }
+    }
+}
+
+fn mark_is_v0_7(fields: &Fields) -> bool {
+    fields.contains_key("history_applied") || fields.contains_key("format")
+}
+
+/// The last release before `release` changed a format.
+fn previous(release: Release) -> Release {
+    if release == V0_7_0 { V0_6_3 } else { release }
+}
+
+fn triage(issue: Issue) -> (Severity, Option<Step>, &'static str) {
+    use Severity::{Action, Blocker, Info, Optional};
+    match issue {
+        Issue::UnwrappedEncryptionConfig => (
+            Blocker,
+            None,
+            "keep a copy of .conf/encryption.json, then run bootstrap::migrate_unwrapped_meta or \
+             `s3db-inspect migrate-bootstrap --apply` with the passphrase: no other object is rewritten",
+        ),
+        Issue::NewerRecords => (
+            Blocker,
+            None,
+            "a later release of s3db wrote them: upgrade before touching this bucket",
+        ),
+        Issue::UnreadableRecords => (
+            Action,
+            None,
+            "not opened by this cipher, or not what the key says: check the passphrase and key ring, \
+             then look at each with `s3db-inspect get`",
+        ),
+        Issue::UnfinishedTransactions => (
+            Blocker,
+            Some(Step::RecoverTransactions),
+            "stop the writers and run txn::recover_stale, twice: its record goes one max_age after \
+             the sweep that rolled it back",
+        ),
+        Issue::LegacyUnfinishedTransactions => (
+            Blocker,
+            Some(Step::RecoverTransactions),
+            "v0.6.3 or older left these batches halfway: the examples are their keys, which \
+             txn::recover_stale leaves as they are. Note them before it removes the record, and \
+             delete by hand those that shouldn't be there",
+        ),
+        Issue::UnfinishedUpdates => (
+            Blocker,
+            Some(Step::RecoverUpdates),
+            "stop the writers and run recover_stale_updates",
+        ),
+        Issue::UnfinishedMigration => (
+            Blocker,
+            None,
+            "run the same migrate_entries or migrate_history again with its transform, or give it \
+             up with migrate::abandon_migration",
+        ),
+        Issue::LegacyUnfinishedMigration => (
+            Blocker,
+            None,
+            "begun by v0.6.3 or older, and this release can't tell which entries it rewrote: finish \
+             it with the release that began it, or give it up with migrate::abandon_migration and \
+             check the entries",
+        ),
+        Issue::UnfinishedRestore => (
+            Blocker,
+            None,
+            "run the same restore_collection again, or backup::abandon_restore",
+        ),
+        Issue::HistoryBehindSchema => (
+            Action,
+            None,
+            "migrate_entries left the archived versions in the old shape: run migrate_history with \
+             the same transforms if ReadSnapshot, get_version or restore must read them in the new one",
+        ),
+        Issue::PendingDeletes => (
+            Optional,
+            Some(Step::SettleDeletes),
+            "gc::sweep on the collection finishes them",
+        ),
+        Issue::OlderSealedFormats => (
+            Optional,
+            Some(Step::ResealOlderFormats),
+            "still read. Written again in the current format they can't be opened by the releases \
+             that wrote them",
+        ),
+        Issue::WriteAheadRecords => (
+            Optional,
+            Some(Step::RemoveWalRecords),
+            "nothing reads them since v0.8.0 and they hold no data",
+        ),
+        Issue::SetAsideValues => (
+            Action,
+            None,
+            "each holds a committed value that couldn't be written to its key: read it with \
+             `s3db-inspect get`, store it where it belongs and delete the object",
+        ),
+        Issue::ClaimedExpiries => (
+            Action,
+            None,
+            "the next ttl::expire_due finishes it. Until then the reseal step leaves the entry as it is",
+        ),
+        Issue::UndatedHistory => (
+            Info,
+            None,
+            "the next gc::sweep of this release gives them a time, and prunes them a history_max_age \
+             later. Stop the sweeps of older releases first: they would prune them at once",
+        ),
+    }
+}
+
+fn sealed_era(format: SealedFormat) -> (Family, Era, &'static str) {
+    match (format.layout, format.sealed_with) {
+        (SealedLayout::Object, SealedWith::Aes256GcmLooseNonce) => (
+            Family::SealedObjects,
+            Era::between(V0_2_1, V0_7_1),
+            "AES-256-GCM, nonce field partly unauthenticated",
+        ),
+        (SealedLayout::Object, SealedWith::Aes256Gcm) => (
+            Family::SealedObjects,
+            Era::since(Release::CURRENT),
+            "AES-256-GCM, whole nonce field authenticated",
+        ),
+        (SealedLayout::Object, SealedWith::Nothing) => (Family::SealedObjects, Era::since(V0_2_1), "not encrypted"),
+        (SealedLayout::Object, _) => (Family::SealedObjects, Era::since(V0_1_0), "XChaCha20-Poly1305"),
+        (SealedLayout::UnboundStream, SealedWith::XChaCha20Poly1305) => (
+            Family::Streams,
+            Era::between(V0_1_0, V0_6_3),
+            "chunks not bound to their stream",
+        ),
+        (SealedLayout::UnboundStream, _) => (
+            Family::Streams,
+            Era::between(V0_2_1, V0_6_3),
+            "chunks not bound to their stream",
+        ),
+        (_, SealedWith::Aes256GcmLooseNonce) => (
+            Family::Streams,
+            Era::between(V0_7_0, V0_7_1),
+            "bound chunks, AES-256-GCM nonce field partly unauthenticated",
+        ),
+        (_, SealedWith::Aes256Gcm) => (
+            Family::Streams,
+            Era::since(Release::CURRENT),
+            "bound chunks, AES-256-GCM",
+        ),
+        (_, _) => (Family::Streams, Era::since(V0_7_0), "bound chunks"),
+    }
+}
+
+/// What a key is, for the ones this crate keeps records at.
+enum Kind<'a> {
+    Transaction,
+    Update,
+    UpdateLock,
+    SetAside,
+    WriteAhead,
+    HashedIndexEntry,
+    SnapshotLease,
+    BackupManifest,
+    LsmManifest,
+    Schema { prefix: &'a str },
+    Tombstone { prefix: &'a str },
+    ExpiryMark { prefix: &'a str },
+    RestoreProgress { prefix: &'a str },
+    HistoryVersion { prefix: &'a str, version: &'a str },
+    HistoryDate { prefix: &'a str, version: &'a str },
+}
+
+impl<'a> Kind<'a> {
+    fn of(key: &'a str) -> Option<Self> {
+        if let Some(rest) = key.strip_prefix(".conf/") {
+            // A backup holds copies of a collection's records, which belong to
+            // the backup and not to a collection of this bucket.
+            return if key.starts_with(BACKUPS_PREFIX) {
+                rest.ends_with(".manifest.json").then_some(Kind::BackupManifest)
+            } else if key.starts_with(UPDATE_LOCKS_PREFIX) {
+                Some(Kind::UpdateLock)
+            } else if key.starts_with(UPDATE_SET_ASIDE_PREFIX) {
+                Some(Kind::SetAside)
+            } else if key.starts_with(UPDATE_PREFIX) {
+                Some(Kind::Update)
+            } else if key.starts_with(TXN_ABORTED_PREFIX) {
+                None
+            } else if key.starts_with(TXN_PREFIX) {
+                Some(Kind::Transaction)
+            } else if key.starts_with(WAL_PREFIX) {
+                Some(Kind::WriteAhead)
+            } else if key.starts_with(SNAPSHOTS_PREFIX) {
+                Some(Kind::SnapshotLease)
+            } else {
+                None
+            };
+        }
+        if key.contains("/.h1/") || key.contains("/.h1-") {
+            return Some(Kind::HashedIndexEntry);
+        }
+        if let Some(prefix) = key.strip_suffix("/.schema.json") {
+            return Some(Kind::Schema { prefix });
+        }
+        if let Some(prefix) = key.strip_suffix("/.restore.json") {
+            return Some(Kind::RestoreProgress { prefix });
+        }
+        if key.ends_with("/MANIFEST.json") {
+            return Some(Kind::LsmManifest);
+        }
+        if let Some((prefix, _name)) = key.split_once("/.deleted/") {
+            return Some(Kind::Tombstone { prefix });
+        }
+        if let Some((prefix, _name)) = key.split_once("/.expiry-at/") {
+            return Some(Kind::ExpiryMark { prefix });
+        }
+        let (prefix, rest) = key.split_once("/.history/")?;
+        Some(match rest.strip_suffix(".meta.json") {
+            Some(version) => Kind::HistoryDate { prefix, version },
+            None => Kind::HistoryVersion {
+                prefix,
+                version: rest.strip_suffix(".json")?,
+            },
+        })
+    }
+}

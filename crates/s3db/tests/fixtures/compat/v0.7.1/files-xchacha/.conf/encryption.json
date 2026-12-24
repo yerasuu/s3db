@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "bucket_id": "632894e0f20b261a25dacd6389afd5e4",
+  "kdf_version": 1,
+  "salt": "ykofNPR2icyH+gmrVZVvnQ==",
+  "wrapped_key": "eqeKCjOcIp1APciTd9akCLsYF8cOES1KAN1RU8Lye4BvhXA8IKbwykrGVkoJBCRABFL4VI952/h+L0Z5JzzSvab484pnjwJ66w==",
+  "verifier": "asE3Gdk3wpJt0KSdYWZHvRFq9j+dpcvFABKncMoEiYD3TaFmaG0ROL2ZGKzJ0Mb7OS6HmkH0tr5SnSfICLcHDA==",
+  "mac": "srHcxx8f2WaNycZn10QCSZjwWJRkjA6aAKgP1g+grfJrZ92ic2cxGWw="
+}

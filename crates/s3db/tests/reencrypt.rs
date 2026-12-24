@@ -6,17 +6,17 @@ use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_co
 use s3db::key_rotation::{
     KeyRing, SkipReason, forget_key, forget_key_unchecked, get_or_create_keyring, reencrypt, rotate, scan_key_usage,
 };
-use s3db::ttl::{expiry_of, set_expiry};
+use s3db::ttl::{expire_due, expiry_of, set_expiry};
 use s3db::{
-    Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy, DeleteOutcome, LocalBackend,
-    LocalEngine, LocalParams, MultiIndex, PurgeState, SecondaryIndex, Segment, Table, TableConfig, Tombstone,
-    WriterAccess, put_json,
+    Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy, DeleteOutcome, ExpiryConfig,
+    LocalBackend, LocalEngine, LocalParams, MultiIndex, PurgeState, SecondaryIndex, Segment, Table, TableConfig,
+    Tombstone, WriterAccess, put_json,
 };
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const USERS: Collection = Collection::new("users").with_hash_prefix(16);
 const NOTES: Collection = Collection::new("notes");
@@ -547,4 +547,42 @@ async fn a_value_set_aside_moves_to_the_new_key() {
         .await
         .unwrap();
     assert_eq!(value["op"]["value"], 5);
+}
+
+/// Sealed again, an entry that an expiry sweep had claimed looked like a new
+/// one with no deadline, and never expired.
+#[tokio::test]
+async fn an_entry_claimed_by_an_expiry_sweep_is_left_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bucket, mut ring) = bucket(dir.path()).await;
+    let b: &dyn Backend = bucket.as_ref();
+    let old = ring.cipher().unwrap();
+    put(b, &old, &NOTES, "due", 1).await;
+    set_expiry(b, &old, &NOTES, "due", UNIX_EPOCH + Duration::from_secs(5))
+        .await
+        .unwrap();
+    // The sweep dies right after claiming the entry.
+    bucket.writes_left.store(1, Ordering::SeqCst);
+    let died = expire_due(b, &old, &NOTES, SystemTime::now(), &ExpiryConfig::default()).await;
+    assert!(died.map_or(true, |report| !report.failures.is_empty()));
+    bucket.writes_left.store(u32::MAX, Ordering::SeqCst);
+    assert_eq!(get(b, &old, "due").await, Some(1));
+
+    rotate(b, &mut ring, "p2").await.unwrap();
+    let cipher = ring.cipher().unwrap();
+    let report = reencrypt(b, &ring, NO_LIMIT).await.unwrap();
+    let claimed = report
+        .skipped
+        .iter()
+        .filter(|(_, reason)| *reason == SkipReason::ExpiryClaimed)
+        .count();
+    assert!(claimed > 0, "{report:?}");
+
+    let expired = expire_due(b, &cipher, &NOTES, SystemTime::now(), &ExpiryConfig::default())
+        .await
+        .unwrap();
+    assert!(expired.failures.is_empty(), "{expired:?}");
+    assert_eq!(get(b, &cipher, "due").await, None);
+    let again = reencrypt(b, &ring, NO_LIMIT).await.unwrap();
+    assert!(again.is_complete(), "{again:?}");
 }

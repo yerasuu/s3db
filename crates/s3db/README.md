@@ -293,6 +293,55 @@ Flush before handing a table over to another machine. A log left with unflushed 
 
 The WAL takes one writable handle at a time: a second `Table::open` on the same `wal_path`, in this process or another, fails until the first is dropped. The lock is an advisory one on a `<wal_path>.lock` file, which is left in place on purpose; do not delete it while the table is open. On a filesystem without file locks the table opens anyway, with a warning and without this check.
 
+## Upgrading from older releases
+
+Every release reads what the ones before it wrote, back to v0.1.0, so an upgrade needs no migration to keep
+working. The module `s3db::compat` is for what an upgrade leaves to do: work an older release left halfway,
+formats that are still read but weaker than the current ones, and leftovers nothing reads any more.
+
+1. Stop the processes of the older release, sweeps included. They can't read what this one writes with
+   AES-256-GCM, they don't see the lock this one takes on a key over 187 bytes, and their `gc::sweep` takes the
+   times and records this one keeps for something else (it can prune an archived version at once, or record a
+   pending delete as done).
+2. A bucket created by v0.3.0 or older: keep a copy of `.conf/encryption.json` and run
+   `s3db-inspect migrate-bootstrap --apply`. Nothing else is rewritten.
+3. `compat::check(&backend, Some(&cipher), &CheckOptions::default())`, or `s3db-inspect compat check`. It writes
+   nothing, and says which releases wrote each kind of record and object in the bucket (also when several did)
+   and what each asks for:
+
+   | Severity | Meaning |
+   |---|---|
+   | `Blocker` | `apply` rewrites nothing while it is there: an unfinished transaction, migration or restore, records of a later release |
+   | `Action` | Only you can do it; the finding's `advice` says what |
+   | `Optional` | A step of `apply` does it, and nothing breaks without it |
+   | `Info` | The ordinary calls of this release deal with it |
+
+4. `compat::apply(&backend, &cipher, &options)`, or `s3db-inspect compat apply`, runs the steps you choose:
+
+   | Step | Does | Reuses |
+   |---|---|---|
+   | `RecoverTransactions` | Rolls back the `txn::run` batches that never finished | `txn::recover_stale` |
+   | `RecoverUpdates` | Finishes or rolls back each `run_update`, also under the lock names of v0.7.x | `recover_stale_updates` |
+   | `SettleDeletes` | Finishes the deletes that weren't confirmed, on the collections you give | `gc::sweep` |
+   | `ResealOlderFormats` | Seals again what v0.7.1 and older wrote with AES-256-GCM, and the streams of v0.6.3 and older | the sweep of `key_rotation::reencrypt` |
+   | `RemoveWalRecords` | Deletes `.conf/wal/`. Needs `allow_delete` | |
+   | `HashIndexes` | Not an upgrade, and only when asked: copies the indexes you give to names made with a keyed hash. Deletes nothing | `copy_to_hashed` |
+
+   The recovery steps run first; the rest are refused while a `Blocker` is left. No step keeps a cursor: a run
+   that was killed or failed is resumed by running it again. What a step had to leave is in
+   `ApplyReport::unmigrated`, each with its reason. Nothing is deleted without `allow_delete`.
+5. Config files: `compat::config::upgrade_tree` renames the duration keys v0.8.0 named after their unit, on the
+   parsed tree of any format. `s3db-inspect compat config file.json` prints a JSON file converted.
+
+A migration that v0.6.3 or older left halfway is refused: finish it with that release before upgrading, or give it
+up with `migrate::abandon_migration`. A `txn::run` it left halfway is removed without touching its keys, which
+`check` lists so they can be looked at first.
+
+Once this release has written to a bucket, don't go back: v0.7.x can't open what was sealed with AES-256-GCM
+since, and a migration this release began must not be resumed by v0.7.1, which drops the newer fields of its
+cursor. The module's documentation has the full table of what each release changed, and what an older release
+can still read.
+
 ## Everything else
 
 `BatchLoader` (bounded concurrent fan-out), `HealthProbe` (real round-trip readiness), `WriteCoalescer` (debounced writes), `RequestCache` (per-request cache), `s3db-inspect` (CLI for looking at a bucket by hand), `rest::serve` (read-only HTTP browser, behind the `rest` feature; it has no authentication and serves decrypted data, so keep it on loopback).

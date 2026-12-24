@@ -1,0 +1,103 @@
+//! Buckets written by older releases: finding out what one holds, and bringing
+//! it to what this release writes.
+//!
+//! Every release reads what the ones before it wrote, so **upgrading needs no
+//! migration to keep working**, with one exception: a bucket created by v0.3.0
+//! or older has to have its encryption config rewritten once
+//! ([`Issue::UnwrappedEncryptionConfig`]). What this module is for is the rest:
+//! work that an older release left halfway and that a newer one finishes
+//! differently, formats that are still read but weaker than the current ones,
+//! and leftovers nothing reads any more.
+//!
+//! - [`check`] reads a bucket and writes nothing. It says which releases wrote
+//!   what is there ([`Detection`], by [`Family`] and [`Era`], also for a bucket
+//!   several releases wrote to) and what that asks for ([`Finding`]).
+//! - [`apply`] runs the [`Step`]s chosen, each of them an operation the crate
+//!   already had. It refuses to rewrite while something is unfinished, deletes
+//!   nothing unless told to, reports what it couldn't bring up to date, and is
+//!   resumed by running it again.
+//! - [`config`] renames the keys of a configuration file that changed.
+//!
+//! `s3db-inspect compat` runs the three from a shell.
+//!
+//! # What each release changed, and what it takes
+//!
+//! "Read" means the current release opens it as it is, with nothing to do.
+//!
+//! | Stored thing | Written by | Now |
+//! |---|---|---|
+//! | `.conf/encryption.json`, key derived from the passphrase | v0.1.0 to v0.3.0 | **Refused.** `bootstrap::migrate_unwrapped_meta` rewrites that one object |
+//! | `.conf/encryption.json`, wrapped key, no `format` | v0.4.0 to v0.6.3 | Read, and kept in that shape |
+//! | `.conf/encryption.json` with `format` and `bucket_id` | v0.7.0 on | Read |
+//! | Objects sealed with XChaCha20-Poly1305 | every release | Read. v0.1.0 had no algorithm in the header, which reads as this one |
+//! | Objects sealed with AES-256-GCM, header `0x1_` | v0.2.1 to v0.7.1 | Read; [`Step::ResealOlderFormats`] gives them the current protection |
+//! | Streams with unbound chunks (`GQCSTRM0`, `1`, `2`) | v0.1.0 to v0.6.3 | Read; same step |
+//! | Streams with AES-256-GCM and bound chunks (`GQCSTRMc`) | v0.7.0, v0.7.1 | Read; same step |
+//! | Records without a `format` number | v0.1.0 to v0.7.1 | Read as format 0 |
+//! | `.conf/txn/` records without `sealed_hashes` | v0.1.0 to v0.6.3 | Read; an unfinished one is removed and its keys left ([`Issue::LegacyUnfinishedTransactions`]) |
+//! | `.conf/txn/` records | v0.7.0 on | Read; [`Step::RecoverTransactions`] |
+//! | `.conf/txn-update/` records and locks, lock names of any length | v0.4.0 to v0.7.1 | Read, also a lock under its long name; [`Step::RecoverUpdates`] |
+//! | `.conf/wal/` | v0.1.0 to v0.7.1 | Ignored; [`Step::RemoveWalRecords`] |
+//! | `<prefix>/.schema.json` with a cursor and no `pending` | v0.4.0 to v0.6.3 | **Refused** while entries are left ([`Issue::LegacyUnfinishedMigration`]) |
+//! | `<prefix>/.schema.json` with a cursor | v0.7.0 on | Read; the same migration goes on |
+//! | Archived versions under `<prefix>/.history/` | every release | Read. `put` keeps them since v0.8.0, so a migrated collection may need `migrate_history` |
+//! | Archived versions that lost the record of their time | up to v0.7.1 | Read; `gc::sweep` dates them when it first sees them and prunes them later |
+//! | Tombstones, creation times, deadlines and their marks, snapshot and writer leases | as introduced | Read |
+//! | An entry claimed by an expiry sweep that stopped | v0.4.0 on | Read; the next `expire_due` frees it |
+//! | Backups, manifest without `kind`; the layout of v0.6.3 for prefixes with `/` | v0.1.0 to v0.7.1 | Restored as before |
+//! | LSM tables: `MANIFEST.json` without `generation`, SSTables with an unmarked bloom filter | v0.3.0 to v0.6.3 | Read; a compaction rewrites them |
+//! | `local` directories of both engines, counter etags | every release | Read |
+//! | Spool files, `spool.redb` included | v0.4.11 on | Adopted by `SpooledBackend::recover_pending` |
+//! | Cache files written as `dir/<key>` | up to v0.6.3 | Ignored: delete them by hand |
+//! | Config keys `ttl`, `base_backoff`, `open_duration`, `history_max_age`, `tombstone_*_age` | up to v0.7.1 | **Refused.** [`config::upgrade_tree`] |
+//!
+//! Every release stored indexes the same way, so none needs migrating.
+//! Naming their entries by a keyed hash is new in v0.8.0 and a choice:
+//! [`Step::HashIndexes`] makes the copies for it when asked.
+//!
+//! # Before the first write of this release
+//!
+//! Stop every process of an older release, **its sweeps included**. Besides
+//! what the tables say:
+//!
+//! - A `gc::sweep` of v0.7.x reads the time this release gives an archived
+//!   version that had none (`archived_at_ms: 0` with `first_seen_at_ms`) as
+//!   1970, and prunes that version at once.
+//! - A `gc::sweep` of v0.7.1 ignores what a migration of this release records
+//!   about its rewrites, and can record as done a delete that is still owed.
+//! - A migration that this release began must not be resumed by v0.7.1: it
+//!   writes the cursor back without the fields it doesn't know.
+//!
+//! # Going back to an older release
+//!
+//! Nothing here does it. Whether a bucket this release wrote to can be opened
+//! again by an older one depends on what was written:
+//!
+//! | Written by this release | Older release |
+//! |---|---|
+//! | Records with `format: 1` | v0.7.x reads them and ignores the field. Fine |
+//! | Anything, with XChaCha20-Poly1305 or without encryption | Read by v0.7.x. Streams are read from v0.7.0, objects by every release |
+//! | Anything, with AES-256-GCM | **Not read** by v0.7.1 or older ("unknown cipher algorithm"). Going back means sealing every such object again with the older release's code, which this one can't do |
+//! | A lock on a key over 187 bytes | Not seen by v0.7.x: finish every `run_update` first, then it is safe |
+//! | History kept by `put` and `update` | Read by every release; older ones just don't add to it |
+//! | Times given to archived versions that had none | **Misread** by a `gc::sweep` of v0.7.x, which prunes those versions at once |
+//! | A migration's cursor and its records under `.rewrites/` | v0.7.1 drops the new fields: **don't resume** a migration with it, and its sweeps can lose a pending delete |
+//! | Index entries under `.h1/` | Not found by older releases, which look for the entries of the old layout: keep those until nothing older reads the index |
+//! | Deadlines, tombstones, backups, LSM tables | Read by v0.7.x. A backup's `kind` and `.rewrites/` are ignored |
+//! | `.conf/encryption.json` of a bucket created by v0.7.0 or later | **Not opened** by v0.6.3 or older, by design |
+//! | SSTables, logs and streams | Not read by v0.6.3 or older |
+//!
+//! So: back to v0.7.x is possible for a bucket that doesn't use AES-256-GCM,
+//! once transactions and migrations are finished. Further back isn't, for a
+//! bucket created since v0.7.0.
+
+mod apply;
+mod check;
+pub mod config;
+mod detect;
+mod release;
+
+pub use apply::{ApplyOptions, ApplyReport, HashedIndex, Step, StepOutcome, Unmigrated, apply};
+pub use check::{CheckOptions, CheckReport, Finding, Issue, Severity, check};
+pub use detect::{Detection, Evidence, Family, MAX_EXAMPLES};
+pub use release::{Era, Release};

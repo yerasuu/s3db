@@ -1,0 +1,477 @@
+//! [`apply`]: brings a bucket to what this release writes, one step at a time.
+
+use super::check::{CheckOptions, CheckReport, Finding, WAL_PREFIX, check};
+use crate::backend::Backend;
+use crate::cipher::Cipher;
+use crate::collection::Collection;
+use crate::gc::GcConfig;
+use crate::index::{SecondaryIndex, Segment};
+use crate::key_rotation::{ReencryptReport, SkipReason, reseal_older_formats};
+use crate::multi_index::MultiIndex;
+use anyhow::Result;
+use std::time::Duration;
+
+/// One thing [`apply`] does. Each is an operation this crate already has, run
+/// with what an upgrade needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Step {
+    /// [`crate::txn::recover_stale`]: rolls back the `txn::run` batches that
+    /// never finished.
+    RecoverTransactions,
+    /// [`crate::recover_stale_updates`]: finishes or rolls back each
+    /// `run_update`, also where v0.7.x named a lock otherwise.
+    RecoverUpdates,
+    /// [`crate::gc::sweep`] on each collection given, only for the deletes that
+    /// aren't confirmed: no tombstone is forgotten and no history pruned.
+    SettleDeletes,
+    /// Writes again, in the current format, each object sealed in one this
+    /// release only reads. Afterwards the releases that wrote them can't open
+    /// them.
+    ResealOlderFormats,
+    /// Deletes the records under `.conf/wal/`. Needs
+    /// [`ApplyOptions::allow_delete`].
+    RemoveWalRecords,
+    /// `copy_to_hashed` on each index in [`ApplyOptions::hashed_indexes`]: gives
+    /// every entry a twin named by a keyed hash, so that the application can
+    /// move to [`Segment::Hashed`]. No release stored an index otherwise, so
+    /// this is never needed to upgrade, and never runs unless asked for.
+    ///
+    /// It only adds. Deleting the old layout is `clear_unhashed`, to be called
+    /// once the application reads the hashed index; replacing the secret is
+    /// [`crate::IndexHasher::begin_rehash`]. Neither is done here.
+    HashIndexes,
+}
+
+/// An index for [`Step::HashIndexes`]: as it will be, with
+/// [`Segment::Hashed`], and the segment its entries have now.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum HashedIndex<'a> {
+    Secondary { index: &'a SecondaryIndex, from: Segment },
+    Multi { index: &'a MultiIndex, from: Segment },
+}
+
+impl Step {
+    /// In the order [`apply`] runs them.
+    pub const ALL: [Step; 6] = [
+        Step::RecoverTransactions,
+        Step::RecoverUpdates,
+        Step::SettleDeletes,
+        Step::ResealOlderFormats,
+        Step::RemoveWalRecords,
+        Step::HashIndexes,
+    ];
+
+    /// The name the `s3db-inspect compat` command takes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Step::RecoverTransactions => "recover-transactions",
+            Step::RecoverUpdates => "recover-updates",
+            Step::SettleDeletes => "settle-deletes",
+            Step::ResealOlderFormats => "reseal",
+            Step::RemoveWalRecords => "remove-wal",
+            Step::HashIndexes => "hash-indexes",
+        }
+    }
+
+    /// Whether it only finishes what was already decided, and so runs before
+    /// the preflight instead of behind it.
+    fn is_recovery(self) -> bool {
+        matches!(self, Step::RecoverTransactions | Step::RecoverUpdates)
+    }
+}
+
+impl std::str::FromStr for Step {
+    type Err = anyhow::Error;
+
+    fn from_str(name: &str) -> Result<Self> {
+        Step::ALL
+            .into_iter()
+            .find(|step| step.name() == name)
+            .ok_or_else(|| anyhow::anyhow!("unknown step {name:?}"))
+    }
+}
+
+/// What [`apply`] may do.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ApplyOptions<'a> {
+    /// The steps to run. They always run in the order of [`Step::ALL`].
+    /// By default all but [`Step::RemoveWalRecords`] and [`Step::HashIndexes`].
+    pub steps: Vec<Step>,
+    /// How old a transaction has to be before a recovery step takes it for
+    /// abandoned. A younger one may belong to a process still running: it is
+    /// left, and blocks the steps behind the preflight. Five minutes by
+    /// default; with every writer stopped, zero is right.
+    ///
+    /// The record of a `txn::run` goes one such age after the sweep that rolled
+    /// it back. Up to two seconds, [`Step::RecoverTransactions`] waits that out;
+    /// with more, run [`apply`] again later.
+    pub transaction_max_age: Duration,
+    /// The collections of [`Step::SettleDeletes`]. Nothing in a bucket names
+    /// them, nor says how their keys are built.
+    pub collections: Vec<&'a Collection>,
+    /// Lets [`Step::RemoveWalRecords`] delete. Nothing else in [`apply`]
+    /// deletes anything that wasn't already deleted by its owner.
+    pub allow_delete: bool,
+    /// [`Step::ResealOlderFormats`] leaves larger objects for a run with more:
+    /// each is held in memory about three times over.
+    pub max_object_bytes: u64,
+    /// The indexes of [`Step::HashIndexes`].
+    pub hashed_indexes: Vec<HashedIndex<'a>>,
+}
+
+impl Default for ApplyOptions<'_> {
+    fn default() -> Self {
+        ApplyOptions {
+            steps: Step::ALL
+                .into_iter()
+                .filter(|step| !matches!(step, Step::RemoveWalRecords | Step::HashIndexes))
+                .collect(),
+            transaction_max_age: Duration::from_secs(300),
+            collections: Vec::new(),
+            allow_delete: false,
+            max_object_bytes: 64 * 1024 * 1024,
+            hashed_indexes: Vec::new(),
+        }
+    }
+}
+
+impl<'a> ApplyOptions<'a> {
+    #[must_use]
+    pub fn with_steps(mut self, steps: impl IntoIterator<Item = Step>) -> Self {
+        self.steps = steps.into_iter().collect();
+        self
+    }
+
+    #[must_use]
+    pub fn with_transaction_max_age(mut self, transaction_max_age: Duration) -> Self {
+        self.transaction_max_age = transaction_max_age;
+        self
+    }
+
+    #[must_use]
+    pub fn with_collections(mut self, collections: impl IntoIterator<Item = &'a Collection>) -> Self {
+        self.collections = collections.into_iter().collect();
+        self
+    }
+
+    #[must_use]
+    pub fn with_allow_delete(mut self, allow_delete: bool) -> Self {
+        self.allow_delete = allow_delete;
+        self
+    }
+
+    #[must_use]
+    pub fn with_hashed_indexes(mut self, hashed_indexes: impl IntoIterator<Item = HashedIndex<'a>>) -> Self {
+        self.hashed_indexes = hashed_indexes.into_iter().collect();
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_object_bytes(mut self, max_object_bytes: u64) -> Self {
+        self.max_object_bytes = max_object_bytes;
+        self
+    }
+}
+
+/// How a [`Step`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StepOutcome {
+    /// It ran to its end. `changed` counts what it finished, settled, rewrote
+    /// or removed; what it had to leave is in [`ApplyReport::unmigrated`].
+    Done { changed: u64 },
+    /// It didn't run, and nothing was written by it.
+    Refused { reason: String },
+    /// It stopped at an error. What it had done stays done, and running it
+    /// again goes on from there.
+    Failed { error: String },
+}
+
+/// Something [`apply`] couldn't bring up to date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Unmigrated {
+    pub step: Step,
+    pub key: String,
+    pub reason: String,
+}
+
+/// What one [`apply`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[must_use = "a step may have been refused or have failed"]
+#[non_exhaustive]
+pub struct ApplyReport {
+    /// One for each step asked for, in the order they ran.
+    pub steps: Vec<(Step, StepOutcome)>,
+    /// What stopped the steps behind the preflight, if anything did.
+    pub blocked_by: Vec<Finding>,
+    pub unmigrated: Vec<Unmigrated>,
+}
+
+impl ApplyReport {
+    /// Whether every step asked for ran to its end and left nothing behind.
+    pub fn is_complete(&self) -> bool {
+        self.unmigrated.is_empty()
+            && self
+                .steps
+                .iter()
+                .all(|(_, outcome)| matches!(outcome, StepOutcome::Done { .. }))
+    }
+
+    pub fn outcome(&self, step: Step) -> Option<&StepOutcome> {
+        self.steps
+            .iter()
+            .find_map(|(ran, outcome)| (*ran == step).then_some(outcome))
+    }
+}
+
+/// Runs the steps in `options` over the bucket behind `backend`. [`check`] says
+/// beforehand what they would find, without writing.
+///
+/// **Order.** The recovery steps first. Then a preflight: [`check`] again, and
+/// if any [`Severity::Blocker`](super::Severity::Blocker) is left (a
+/// transaction too young to be taken for abandoned, a migration or a restore
+/// halfway, records of a later release) the remaining steps are
+/// [`StepOutcome::Refused`] and [`ApplyReport::blocked_by`] says why. Those
+/// rewrite objects that an unfinished operation may recognise by their exact
+/// bytes.
+///
+/// **Safe to interrupt and to run again.** No step keeps a cursor: each looks
+/// at the bucket and does what is still missing, so a run that was killed, or
+/// that failed, is resumed by calling this again. A step that fails doesn't
+/// stop the ones after it, unless it is a recovery step, whose failure the
+/// preflight then finds.
+///
+/// **Nothing is deleted** except by [`Step::RemoveWalRecords`], and that only
+/// with [`ApplyOptions::allow_delete`]. Finishing a delete that a caller asked
+/// for, and rolling back a transaction that never committed, are not counted
+/// as deleting.
+///
+/// **Stop the writers of older releases first.** They can't read what
+/// [`Step::ResealOlderFormats`] writes, and v0.7.x doesn't see the lock that
+/// this release takes on a key over 187 bytes.
+///
+/// # Errors
+///
+/// Only if the preflight can't read the bucket. What goes wrong inside a step
+/// is in the report.
+pub async fn apply(backend: &dyn Backend, cipher: &Cipher, options: &ApplyOptions<'_>) -> Result<ApplyReport> {
+    let mut report = ApplyReport::default();
+    let wanted = |step: &Step| options.steps.contains(step);
+
+    for step in Step::ALL.into_iter().filter(|step| step.is_recovery()).filter(wanted) {
+        let recovered = match step {
+            Step::RecoverTransactions => recover_transactions(backend, cipher, options.transaction_max_age).await,
+            _ => crate::recover_stale_updates(backend, cipher, options.transaction_max_age).await,
+        };
+        let outcome = match recovered {
+            Ok(changed) => StepOutcome::Done {
+                changed: changed as u64,
+            },
+            Err(error) => failed(&error),
+        };
+        report.steps.push((step, outcome));
+    }
+
+    let rewriting: Vec<Step> = Step::ALL
+        .into_iter()
+        .filter(|step| !step.is_recovery())
+        .filter(wanted)
+        .collect();
+    if rewriting.is_empty() {
+        return Ok(report);
+    }
+    // The formats objects are sealed in block nothing, so they aren't read.
+    let preflight = check(
+        backend,
+        Some(cipher),
+        &CheckOptions::default().with_sealed_formats(false),
+    )
+    .await?;
+    report.blocked_by = preflight.blockers().cloned().collect();
+    for step in rewriting {
+        let outcome = if report.blocked_by.is_empty() {
+            run_rewriting(backend, cipher, options, step, &mut report.unmigrated).await
+        } else {
+            StepOutcome::Refused {
+                reason: blocked_reason(&preflight),
+            }
+        };
+        report.steps.push((step, outcome));
+    }
+    Ok(report)
+}
+
+/// The longest [`recover_transactions`] waits for its second sweep.
+const SECOND_SWEEP_WAIT: Duration = Duration::from_secs(2);
+
+/// `recover_stale`, twice where that settles it: the first sweep rolls a batch
+/// back and marks its record, and only one that comes `max_age` later removes
+/// the record, in case the process that wrote it is still running. With a
+/// longer `max_age` the record stays, as a blocker, for the next run.
+async fn recover_transactions(backend: &dyn Backend, cipher: &Cipher, max_age: Duration) -> Result<usize> {
+    let rolled_back = crate::txn::recover_stale(backend, cipher, max_age).await?;
+    if max_age <= SECOND_SWEEP_WAIT {
+        // The sweep compares whole milliseconds.
+        tokio::time::sleep(max_age + Duration::from_millis(2)).await;
+        crate::txn::recover_stale(backend, cipher, max_age).await?;
+    }
+    Ok(rolled_back)
+}
+
+fn failed(error: &anyhow::Error) -> StepOutcome {
+    StepOutcome::Failed {
+        error: format!("{error:#}"),
+    }
+}
+
+fn blocked_reason(preflight: &CheckReport) -> String {
+    let issues: Vec<String> = preflight
+        .blockers()
+        .map(|finding| format!("{:?} ({})", finding.issue, finding.count))
+        .collect();
+    format!("the bucket has unfinished work: {}", issues.join(", "))
+}
+
+async fn run_rewriting(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    options: &ApplyOptions<'_>,
+    step: Step,
+    unmigrated: &mut Vec<Unmigrated>,
+) -> StepOutcome {
+    match step {
+        Step::SettleDeletes => settle_deletes(backend, cipher, &options.collections, unmigrated).await,
+        Step::ResealOlderFormats => match reseal_older_formats(backend, cipher, options.max_object_bytes).await {
+            Ok(resealed) => {
+                let changed = resealed.rewritten;
+                unmigrated.extend(left_by_reseal(resealed));
+                StepOutcome::Done { changed }
+            }
+            Err(error) => failed(&error),
+        },
+        Step::RemoveWalRecords if !options.allow_delete => StepOutcome::Refused {
+            reason: "it deletes objects, which needs ApplyOptions::allow_delete".to_string(),
+        },
+        Step::RemoveWalRecords => match crate::payload::sweep_prefix(backend, WAL_PREFIX).await {
+            Ok(swept) if swept.is_complete() => StepOutcome::Done {
+                changed: swept.confirmed as u64,
+            },
+            Ok(swept) => StepOutcome::Failed {
+                error: format!("{} of the records under {WAL_PREFIX} are still there", swept.remaining),
+            },
+            Err(error) => failed(&error),
+        },
+        Step::HashIndexes => hash_indexes(backend, cipher, &options.hashed_indexes, unmigrated).await,
+        // Run before the preflight.
+        Step::RecoverTransactions | Step::RecoverUpdates => StepOutcome::Done { changed: 0 },
+    }
+}
+
+/// Only the pass of a sweep that retries deletes: a tombstone is never old
+/// enough to be forgotten, and no archived version is pruned.
+fn settle_only() -> GcConfig {
+    GcConfig::default()
+        .with_tombstone_retry_age(Duration::ZERO)
+        // The sweep compares ages in milliseconds, as a `u64`.
+        .with_tombstone_purge_age(Duration::from_millis(u64::MAX))
+        .with_history_max_age(None)
+}
+
+async fn settle_deletes(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collections: &[&Collection],
+    unmigrated: &mut Vec<Unmigrated>,
+) -> StepOutcome {
+    if collections.is_empty() {
+        return StepOutcome::Refused {
+            reason: "it needs the collections to sweep, in ApplyOptions::collections".to_string(),
+        };
+    }
+    let mut changed = 0;
+    for collection in collections {
+        match crate::gc::sweep(backend, cipher, collection, &settle_only()).await {
+            Ok(swept) => {
+                changed += swept.tombstones_purged_now as u64;
+                let left = swept.tombstones_retried.saturating_sub(swept.tombstones_purged_now);
+                if left > 0 {
+                    unmigrated.push(Unmigrated {
+                        step: Step::SettleDeletes,
+                        key: format!("{}/.deleted/", collection.prefix),
+                        reason: format!("{left} deletes are still not confirmed"),
+                    });
+                }
+            }
+            Err(error) => return failed(&error.context(format!("sweeping {}", collection.prefix))),
+        }
+    }
+    StepOutcome::Done { changed }
+}
+
+async fn hash_indexes(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    indexes: &[HashedIndex<'_>],
+    unmigrated: &mut Vec<Unmigrated>,
+) -> StepOutcome {
+    if indexes.is_empty() {
+        return StepOutcome::Refused {
+            reason: "it needs the indexes to copy, in ApplyOptions::hashed_indexes".to_string(),
+        };
+    }
+    let mut changed = 0;
+    for index in indexes {
+        let copied = match index {
+            HashedIndex::Secondary { index, from } => index.copy_to_hashed(backend, cipher, from.clone()).await,
+            HashedIndex::Multi { index, from } => index.copy_to_hashed(backend, cipher, from.clone()).await,
+        };
+        let copied = match copied {
+            Ok(copied) => copied,
+            Err(error) => return failed(&error),
+        };
+        changed += copied.copied;
+        let conflicts = copied
+            .conflicts
+            .into_iter()
+            .map(|key| (key, "its hashed name holds another value"));
+        let skipped = copied
+            .skipped
+            .into_iter()
+            .map(|key| (key, "not an entry of the index as described, or it doesn't open"));
+        unmigrated.extend(conflicts.chain(skipped).map(|(key, reason)| Unmigrated {
+            step: Step::HashIndexes,
+            key,
+            reason: reason.to_string(),
+        }));
+    }
+    StepOutcome::Done { changed }
+}
+
+fn left_by_reseal(resealed: ReencryptReport) -> impl Iterator<Item = Unmigrated> {
+    let skipped = resealed.skipped.into_iter().map(|(key, reason)| {
+        let reason = match reason {
+            SkipReason::InTransaction => "part of an unfinished transaction",
+            SkipReason::PendingDelete => "its delete isn't confirmed: run the settle-deletes step on its collection",
+            SkipReason::HeldLease => "an LSM writer lease in use",
+            SkipReason::TooLarge => "larger than ApplyOptions::max_object_bytes",
+            SkipReason::Contended => "other writers kept changing it",
+            SkipReason::ExpiryClaimed => {
+                "an expiry sweep was deleting its entry: run ttl::expire_due on its collection, then this again"
+            }
+        };
+        (key, reason)
+    });
+    let unreadable = resealed
+        .unreadable
+        .into_iter()
+        .map(|key| (key, "the cipher doesn't open it"));
+    skipped.chain(unreadable).map(|(key, reason)| Unmigrated {
+        step: Step::ResealOlderFormats,
+        key,
+        reason: reason.to_string(),
+    })
+}

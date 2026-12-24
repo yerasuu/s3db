@@ -94,7 +94,7 @@
   `recover_stale`. Use `SpooledBackend`, which `build_resilient_backend` already
   adds, or plain `Backend::put_cas`. If you ever called `put_cas_with_wal`, its
   leftover records are under `.conf/wal/` and nothing reads them any more:
-  `delete_prefix(backend, ".conf/wal/")` removes them, and no data with them.
+  `compat::apply` with `Step::RemoveWalRecords` removes them, and no data with them.
 - LSM internals are no longer exported: `Manifest`, `ManifestEntry`, `Generation`
   and the `lsm::manifest` module, `Memtable`, `lsm::Wal`, `lsm::sstable::build` and
   `SSTableMeta`. `Table` is the way to read and write a table;
@@ -574,6 +574,40 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   are made again under the new one in a directory of their own (`.h1-2/`) while
   the old entries go on answering, and `clear_unhashed` deletes those at the
   end. `IndexHasher::ensure_current` tells a hasher that was replaced.
+
+### Compatibility with older releases
+
+- New module `s3db::compat`, for buckets that older releases wrote to, any of them back to v0.1.0:
+  - `compat::check` reads a bucket, writes nothing, and reports which releases wrote each kind of record and
+    object (`Detection`, also for a bucket several releases wrote to) and what that asks for (`Finding`, each a
+    `Blocker`, an `Action`, `Optional` or `Info`). Without a cipher it reports what needs no key.
+  - `compat::apply` runs the steps chosen, each an operation the crate already had: `RecoverTransactions`,
+    `RecoverUpdates`, `SettleDeletes`, `ResealOlderFormats`, `RemoveWalRecords` and `HashIndexes`. It rewrites nothing while a
+    transaction, a migration or a restore is unfinished, deletes only with `allow_delete`, lists what it couldn't
+    bring up to date, and is resumed by running it again.
+  - `ResealOlderFormats` is new: it seals again, in the current format, what v0.7.1 and older wrote with
+    AES-256-GCM and the streams of v0.6.3 and older. Until now they only got the current protection when
+    something happened to write them again.
+  - `HashIndexes` is a choice, not an upgrade (every release stored indexes the same way): it runs
+    `copy_to_hashed` on the indexes given in `ApplyOptions::hashed_indexes`, and never deletes the old entries.
+  - `compat::config::upgrade_tree` and `upgrade_section` rename the configuration keys that changed, on the parsed
+    tree of any format.
+  - `s3db-inspect compat check`, `compat apply` and `compat config` do the same from a shell.
+- `s3db-crypto`: `Cipher::sealed_format` names the format a sealed object is in from its first bytes, without a
+  key, with `SealedFormat`, `SealedWith` and `SealedLayout`.
+- Before the first write of this release to a bucket, stop every process of an older one, sweeps included. A
+  `gc::sweep` of v0.7.x takes the time this release gives an archived version that had none for 1970 and prunes
+  the version at once, and one of v0.7.1 ignores what migrations and `reencrypt` record about their rewrites,
+  so it can record a pending delete as done. Don't resume with v0.7.1 a migration this release began: it writes
+  the cursor back without its new fields.
+- `key_rotation::reencrypt` leaves an entry that an expiry sweep claimed and didn't finish deleting, with the
+  new `SkipReason::ExpiryClaimed`. Sealed again, the entry looked like a new one with no deadline and never
+  expired. The next `ttl::expire_due` finishes it.
+- `key_rotation::reencrypt` no longer waits for the copy of a pending delete that a backup holds under
+  `.conf/backups/`. In a local bucket written by v0.6.3 or older, whose etags repeat, that copy kept it from
+  ever completing.
+- The records under `.conf/wal/` can't be removed with `delete_prefix`, as the notes of the `wal` module said:
+  it refuses every prefix under `.conf/`. `compat::apply` with `Step::RemoveWalRecords` removes them.
 
 ### Encryption
 

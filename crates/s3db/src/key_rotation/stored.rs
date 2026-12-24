@@ -1,7 +1,7 @@
 //! Which of this crate's sealed formats a stored object is in, for the two
 //! sweeps that go over a whole bucket knowing nothing but its keys.
 
-use crate::cipher::Cipher;
+use crate::cipher::{Cipher, SealedFormat};
 use anyhow::{Context, Result};
 use std::ops::Range;
 
@@ -9,6 +9,8 @@ use std::ops::Range;
 const BLOCK_LEN_PREFIX: usize = 4;
 /// The footer's length, the last thing in an SSTable.
 const FOOTER_LEN_SUFFIX: usize = 8;
+/// How every release has named the SSTables of a table.
+const SSTABLE_SUFFIX: &str = ".sst";
 
 /// The parts of an LSM SSTable stored at `key` that are sealed on their own,
 /// each with its AAD. `None` if `object` isn't laid out as one.
@@ -33,6 +35,29 @@ fn sstable_units(key: &str, object: &[u8]) -> Option<Vec<(String, Range<usize>)>
     }
     units.push((format!("{key}#footer"), blocks_end..footer_end));
     Some(units)
+}
+
+/// The formats of what is stored at `key`, by the bytes that name them and
+/// without a key: one for an object or a stream, and one for each part of an
+/// SSTable, which is told by its name. None for what no release wrote.
+pub(crate) fn formats(key: &str, object: &[u8]) -> Vec<SealedFormat> {
+    if !Cipher::is_stream_sealed(object)
+        && key.ends_with(SSTABLE_SUFFIX)
+        && let Some(units) = sstable_units(key, object)
+    {
+        return units
+            .into_iter()
+            .filter_map(|(_aad, range)| Cipher::sealed_format(&object[range]))
+            .collect();
+    }
+    Cipher::sealed_format(object).into_iter().collect()
+}
+
+/// Whether this release would write what is stored at `key` in the format it
+/// has. True for what [`formats`] can't name, which isn't this crate's to
+/// write again.
+pub(super) fn in_current_format(key: &str, object: &[u8]) -> bool {
+    formats(key, object).iter().all(SealedFormat::is_current)
 }
 
 /// Whether `cipher` opens all of the object stored at `key`: a small one, a

@@ -1,0 +1,820 @@
+//! Buckets written by released tags are read, told apart and brought up to
+//! date by `s3db::compat`.
+//!
+//! The buckets under `tests/fixtures/compat/<tag>/` were written by the code of
+//! each tag (`fixtures/compat/generate/`), which also left there what a process
+//! that dies leaves: half a transaction, a `run_update` past its commit point,
+//! a delete that isn't confirmed, a migration with its cursor, an entry claimed
+//! by an expiry sweep and a `.conf/wal/` record. Each test works on a copy.
+
+use s3db::backup::{Destination, RestoreOptions, Source, restore_collection};
+use s3db::bootstrap::{MigrationOutcome, get_or_create_cipher_for, migrate_unwrapped_meta};
+use s3db::cipher::{SealedLayout, SealedWith};
+use s3db::compat::config::{Section, upgrade_section, upgrade_tree};
+use s3db::compat::{
+    ApplyOptions, CheckOptions, CheckReport, Era, Family, HashedIndex, Issue, Release, Severity, Step, StepOutcome,
+    apply, check,
+};
+use s3db::index::Segment;
+use s3db::migrate::{abandon_migration, schema_state};
+use s3db::{
+    Backend, BackendConfig, Blob, Cipher, CipherAlgorithm, Collection, EncryptionMode, ExpiryConfig, LocalEngine,
+    LocalParams, MultiIndex, SecondaryIndex, Singleton, Table, TableConfig, WriterAccess, build_backend,
+};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tempfile::TempDir;
+
+const PASSPHRASE: &str = "compat fixture passphrase";
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct User {
+    email: String,
+    age: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct ItemV1 {
+    title: String,
+}
+
+static USERS: Collection = Collection::new("users");
+static ITEMS: Collection = Collection::new("items");
+static SESSIONS: Collection = Collection::new("sessions");
+const BY_EMAIL: SecondaryIndex = SecondaryIndex::new("idx", "email", Segment::Base64);
+const BY_AGE: MultiIndex = MultiIndex::new("idx", "age", Segment::Base64);
+const SETTINGS: Singleton = Singleton::new("settings.json");
+const FILES: Blob = Blob::new("files");
+
+const XCHACHA: EncryptionMode = EncryptionMode::Enabled {
+    algorithm: CipherAlgorithm::XChaCha20Poly1305,
+};
+const AES: EncryptionMode = EncryptionMode::Enabled {
+    algorithm: CipherAlgorithm::Aes256Gcm,
+};
+
+/// Every step but the one that is a choice, not an upgrade.
+const STEPS_OF_AN_UPGRADE: [Step; 5] = [
+    Step::RecoverTransactions,
+    Step::RecoverUpdates,
+    Step::SettleDeletes,
+    Step::ResealOlderFormats,
+    Step::RemoveWalRecords,
+];
+
+/// A copy of a fixture bucket, gone with the value.
+struct Bucket {
+    db: Arc<dyn Backend>,
+    dir: TempDir,
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// `fixture` is `<tag>/<engine>-<cipher>`.
+fn bucket(fixture: &str) -> Bucket {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/compat")
+        .join(fixture);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("bucket");
+    copy_dir(&source, &root);
+    #[allow(deprecated)]
+    let engine = if fixture.contains("/files-") {
+        LocalEngine::Files
+    } else {
+        LocalEngine::Redb
+    };
+    let params = LocalParams::new(root.to_str().unwrap(), engine);
+    let db = build_backend(&BackendConfig::Local(params)).unwrap();
+    Bucket { db, dir }
+}
+
+async fn open(fixture: &str, mode: EncryptionMode) -> (Bucket, Cipher) {
+    let bucket = bucket(fixture);
+    let cipher = get_or_create_cipher_for(bucket.db.as_ref(), mode, PASSPHRASE)
+        .await
+        .unwrap();
+    (bucket, cipher)
+}
+
+fn user(email: &str, age: u32) -> User {
+    User {
+        email: email.to_string(),
+        age,
+    }
+}
+
+type Found<'a> = Vec<(Issue, &'a str, u64)>;
+
+fn sorted(mut issues: Found<'_>) -> Found<'_> {
+    issues.sort_by_key(|(issue, scope, _)| (format!("{issue:?}"), scope.to_string()));
+    issues
+}
+
+fn issues(report: &CheckReport) -> Found<'_> {
+    sorted(
+        report
+            .findings
+            .iter()
+            .map(|finding| (finding.issue, finding.scope.as_str(), finding.count))
+            .collect(),
+    )
+}
+
+fn eras(report: &CheckReport, family: Family) -> Vec<Era> {
+    report.detection.of(family).map(|evidence| evidence.era).collect()
+}
+
+fn between(since: (u8, u8), until: (u8, u8)) -> Era {
+    Era {
+        since: Release::new(since.0, since.1),
+        until: Some(Release::new(until.0, until.1)),
+    }
+}
+
+async fn full_check(bucket: &Bucket, cipher: &Cipher) -> CheckReport {
+    check(bucket.db.as_ref(), Some(cipher), &CheckOptions::default())
+        .await
+        .unwrap()
+}
+
+/// Everything every generation since v0.4.0 wrote that isn't unfinished.
+async fn assert_data_reads(bucket: &Bucket, cipher: &Cipher) {
+    let db = bucket.db.as_ref();
+    let (ana, _) = USERS.get::<User>(db, cipher, "ana").await.unwrap();
+    assert_eq!(ana, Some(user("ana@x.org", 32)));
+    let versions = USERS.list_versions(db, "ana").await.unwrap();
+    assert_eq!(versions.len(), 2);
+    let mut ages = Vec::new();
+    for version in &versions {
+        let old: User = USERS.get_version(db, cipher, "ana", version).await.unwrap().unwrap();
+        ages.push(old.age);
+    }
+    ages.sort_unstable();
+    assert_eq!(ages, [30, 31]);
+
+    let (name, _) = BY_EMAIL.resolve::<String>(db, cipher, "carl@x.org").await.unwrap();
+    assert_eq!(name.as_deref(), Some("carl"));
+    assert_eq!(BY_AGE.members(db, cipher, "52").await.unwrap(), ["carl"]);
+    assert_eq!(
+        SETTINGS.get::<User>(db, cipher).await.unwrap().0,
+        user("settings@x.org", 1)
+    );
+    let (report, _) = FILES
+        .get(&bucket.db, &Arc::new(cipher.clone()), "report.bin")
+        .await
+        .unwrap();
+    assert_eq!(report, Some(vec![7u8; 3000]));
+
+    let deadline = s3db::ttl::expiry_of(db, cipher, &SESSIONS, "s-future").await.unwrap();
+    assert_eq!(deadline, Some(UNIX_EPOCH + Duration::from_millis(4_102_444_800_000)));
+
+    assert_stream_and_table_read(bucket, cipher).await;
+}
+
+async fn assert_stream_and_table_read(bucket: &Bucket, cipher: &Cipher) {
+    let (sealed, _) = bucket.db.get("streams/pack.bin").await.unwrap();
+    let (sealed_path, plain_path) = (bucket.dir.path().join("sealed"), bucket.dir.path().join("plain"));
+    std::fs::write(&sealed_path, sealed).unwrap();
+    cipher
+        .open_stream("streams/pack.bin", &sealed_path, &plain_path)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&plain_path).unwrap(), vec![3u8; 5000]);
+
+    if bucket.db.get("tables/events/MANIFEST.json").await.unwrap().1.is_some() {
+        let config = TableConfig::new(
+            bucket.db.clone(),
+            cipher.clone(),
+            "tables/events",
+            bucket.dir.path().join("events.wal"),
+        );
+        let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+        assert_eq!(table.get(b"row-07").await.unwrap(), Some(7u32.to_le_bytes().to_vec()));
+    }
+}
+
+/// What the generator leaves unfinished in every bucket since v0.4.0.
+fn unfinished_since_v0_4(transactions: Issue, transaction_count: u64) -> Found<'static> {
+    vec![
+        (Issue::HistoryBehindSchema, "items", 1),
+        (Issue::PendingDeletes, "users", 1),
+        (transactions, "", transaction_count),
+        (Issue::UnfinishedUpdates, "", 1),
+        (Issue::WriteAheadRecords, "", 1),
+    ]
+}
+
+#[tokio::test]
+async fn v0_7_1_data_is_read_as_it_is() {
+    for (fixture, mode) in [
+        ("v0.7.1/files-xchacha", XCHACHA),
+        ("v0.7.1/redb-aes", AES),
+        ("v0.7.1/redb-plain", EncryptionMode::Disabled),
+    ] {
+        let (bucket, cipher) = open(fixture, mode).await;
+        assert_data_reads(&bucket, &cipher).await;
+    }
+}
+
+#[tokio::test]
+async fn data_of_v0_5_and_v0_6_is_read_as_it_is() {
+    for fixture in ["v0.5.0/redb-aes", "v0.6.3/redb-aes"] {
+        let (bucket, cipher) = open(fixture, AES).await;
+        assert_data_reads(&bucket, &cipher).await;
+    }
+}
+
+#[tokio::test]
+async fn check_tells_what_v0_7_1_left_and_writes_nothing() {
+    let (bucket, cipher) = open("v0.7.1/redb-aes", AES).await;
+    let before = bucket.db.list_prefix("").await.unwrap();
+    let (ana_before, _) = bucket.db.get("users/ana.json").await.unwrap();
+
+    let report = full_check(&bucket, &cipher).await;
+
+    let mut expected = unfinished_since_v0_4(Issue::UnfinishedTransactions, 1);
+    expected.push((Issue::ClaimedExpiries, "sessions", 1));
+    expected.push((Issue::UnfinishedMigration, "items", 1));
+    let older = report.of(Issue::OlderSealedFormats).next().expect("AES of v0.7.1");
+    assert_eq!(older.fixed_by, Some(Step::ResealOlderFormats));
+    // Everything but the encryption config, which isn't sealed.
+    assert_eq!(older.count, before.len() as u64 - 1);
+    expected.push((Issue::OlderSealedFormats, "", older.count));
+    assert_eq!(issues(&report), sorted(expected));
+
+    assert_eq!(
+        eras(&report, Family::EncryptionConfig),
+        [Era {
+            since: Release::new(7, 0),
+            until: None
+        }]
+    );
+    assert_eq!(eras(&report, Family::SealedObjects), [between((2, 1), (7, 1))]);
+    assert_eq!(eras(&report, Family::Streams), [between((7, 0), (7, 1))]);
+    assert_eq!(eras(&report, Family::Transactions), [between((7, 0), (7, 1))]);
+    assert_eq!(eras(&report, Family::SchemaState), [between((7, 0), (7, 1))]);
+    assert_eq!(eras(&report, Family::LsmManifests), [between((7, 0), (7, 1))]);
+    assert_eq!(report.detection.written_at_or_before(), Some(Release::new(7, 1)));
+    assert_eq!(report.detection.written_at_or_after(), Some(Release::new(7, 0)));
+    assert!(!report.detection.is_mixed());
+    assert!(!report.detection.is_current());
+    // The long lock name that v0.7.1 stored where the backend took it.
+    assert!(
+        report
+            .detection
+            .of(Family::UpdateTransactions)
+            .any(|evidence| evidence.mark == "lock name over 255 bytes")
+    );
+    assert_eq!(report.plan(), STEPS_OF_AN_UPGRADE);
+
+    assert_eq!(bucket.db.list_prefix("").await.unwrap(), before);
+    assert_eq!(bucket.db.get("users/ana.json").await.unwrap().0, ana_before);
+}
+
+#[tokio::test]
+async fn check_without_a_cipher_still_tells_formats_and_leftovers() {
+    let bucket = bucket("v0.7.1/redb-aes");
+    let report = check(bucket.db.as_ref(), None, &CheckOptions::default()).await.unwrap();
+    assert!(!report.detection.records_read);
+    assert_eq!(eras(&report, Family::SealedObjects), [between((2, 1), (7, 1))]);
+    for issue in [
+        Issue::UnfinishedTransactions,
+        Issue::UnfinishedUpdates,
+        Issue::WriteAheadRecords,
+    ] {
+        assert_eq!(report.of(issue).count(), 1, "{issue:?}");
+    }
+}
+
+#[tokio::test]
+async fn buckets_that_need_no_reseal_say_so() {
+    for (fixture, mode) in [
+        ("v0.7.1/files-xchacha", XCHACHA),
+        ("v0.7.1/redb-plain", EncryptionMode::Disabled),
+    ] {
+        let (bucket, cipher) = open(fixture, mode).await;
+        let report = full_check(&bucket, &cipher).await;
+        assert_eq!(report.of(Issue::OlderSealedFormats).count(), 0, "{fixture}");
+        assert!(
+            report
+                .detection
+                .of(Family::SealedObjects)
+                .all(|evidence| evidence.era.is_current())
+        );
+    }
+}
+
+#[tokio::test]
+async fn apply_refuses_to_rewrite_over_an_unfinished_migration() {
+    let (bucket, cipher) = open("v0.7.1/redb-aes", AES).await;
+    let options = ApplyOptions::default().with_transaction_max_age(Duration::ZERO);
+    let report = apply(bucket.db.as_ref(), &cipher, &options).await.unwrap();
+
+    assert_eq!(
+        report.outcome(Step::RecoverTransactions),
+        Some(&StepOutcome::Done { changed: 1 })
+    );
+    assert_eq!(
+        report.outcome(Step::RecoverUpdates),
+        Some(&StepOutcome::Done { changed: 1 })
+    );
+    for step in [Step::SettleDeletes, Step::ResealOlderFormats] {
+        assert!(
+            matches!(report.outcome(step), Some(StepOutcome::Refused { .. })),
+            "{step:?}"
+        );
+    }
+    let blockers: Vec<_> = report.blocked_by.iter().map(|finding| finding.issue).collect();
+    assert_eq!(blockers, [Issue::UnfinishedMigration]);
+    assert!(!report.is_complete());
+
+    // The entries are still as v0.7.1 sealed them.
+    let (ana, _) = bucket.db.get("users/ana.json").await.unwrap();
+    assert_eq!(
+        Cipher::sealed_format(&ana).unwrap().sealed_with,
+        SealedWith::Aes256GcmLooseNonce
+    );
+}
+
+#[tokio::test]
+async fn apply_leaves_young_transactions_and_says_what_blocks_it() {
+    let (bucket, cipher) = open("v0.7.1/redb-aes", AES).await;
+    abandon_migration(bucket.db.as_ref(), &cipher, &ITEMS, 2).await.unwrap();
+    // No transaction of the fixture is this old.
+    let options = ApplyOptions::default().with_transaction_max_age(Duration::from_secs(3600 * 24 * 365 * 100));
+    let report = apply(bucket.db.as_ref(), &cipher, &options).await.unwrap();
+    assert_eq!(
+        report.outcome(Step::RecoverTransactions),
+        Some(&StepOutcome::Done { changed: 0 })
+    );
+    let mut blockers: Vec<_> = report.blocked_by.iter().map(|finding| finding.issue).collect();
+    blockers.sort_by_key(|issue| format!("{issue:?}"));
+    assert_eq!(blockers, [Issue::UnfinishedTransactions, Issue::UnfinishedUpdates]);
+}
+
+#[tokio::test]
+async fn apply_brings_a_v0_7_1_bucket_up_to_date() {
+    let (bucket, cipher) = open("v0.7.1/redb-aes", AES).await;
+    let db = bucket.db.as_ref();
+    abandon_migration(db, &cipher, &ITEMS, 2).await.unwrap();
+
+    let options = ApplyOptions::default()
+        .with_transaction_max_age(Duration::ZERO)
+        .with_collections([&USERS, &ITEMS, &SESSIONS]);
+    let report = apply(db, &cipher, &options).await.unwrap();
+    // All that is left is the entry an expiry sweep of v0.7.1 was deleting
+    // when it died, with the records next to it: sealed again, the entry
+    // would be taken for a new one and never expire.
+    assert!(!report.unmigrated.is_empty());
+    for left in &report.unmigrated {
+        assert_eq!(left.step, Step::ResealOlderFormats);
+        assert!(
+            left.key.starts_with("sessions/") && left.key.contains("s-claimed"),
+            "{left:?}"
+        );
+        assert!(left.reason.contains("expire_due"), "{left:?}");
+    }
+    assert_eq!(
+        report.outcome(Step::SettleDeletes),
+        Some(&StepOutcome::Done { changed: 1 })
+    );
+    assert_eq!(report.outcome(Step::RemoveWalRecords), None);
+    assert_eq!(report.outcome(Step::HashIndexes), None);
+    let Some(StepOutcome::Done { changed: resealed }) = report.outcome(Step::ResealOlderFormats) else {
+        panic!("{report:?}");
+    };
+    assert!(*resealed > 40, "{resealed}");
+
+    let after = full_check(&bucket, &cipher).await;
+    assert_eq!(
+        issues(&after),
+        [
+            (Issue::ClaimedExpiries, "sessions", 1),
+            (Issue::HistoryBehindSchema, "items", 1),
+            (Issue::OlderSealedFormats, "", report.unmigrated.len() as u64),
+            (Issue::WriteAheadRecords, "", 1)
+        ]
+    );
+    // The next expiry sweep finishes it, as the finding says, and then
+    // nothing is left in an older format.
+    let expired = s3db::ttl::expire_due(db, &cipher, &SESSIONS, SystemTime::now(), &ExpiryConfig::default())
+        .await
+        .unwrap();
+    assert!(expired.failures.is_empty(), "{expired:?}");
+    let again = apply(db, &cipher, &options).await.unwrap();
+    assert!(again.is_complete(), "{again:?}");
+    let swept = full_check(&bucket, &cipher).await;
+    assert_eq!(swept.of(Issue::ClaimedExpiries).count(), 0);
+    assert!(
+        swept
+            .detection
+            .of(Family::SealedObjects)
+            .chain(swept.detection.of(Family::Streams))
+            .all(|evidence| evidence.era.is_current()),
+        "{:?}",
+        swept.detection
+    );
+    for (name, left) in [("s-claimed", false), ("s-past", false), ("s-future", true)] {
+        let (session, _) = SESSIONS.get::<User>(db, &cipher, name).await.unwrap();
+        assert_eq!(session.is_some(), left, "{name}");
+    }
+    // The data is what it was, and the committed `run_update` was finished
+    // under its long lock name too.
+    assert_data_reads(&bucket, &cipher).await;
+    let long = format!("upd/{}.json", "k".repeat(200));
+    for key in ["upd/a.json", "upd/b.json", long.as_str()] {
+        let (value, etag) = s3db::get_json::<u32>(db, key, &cipher).await.unwrap();
+        assert_eq!((value, etag.is_some()), (9, true), "{key}");
+    }
+    assert_eq!(db.get("txn/half-a.json").await.unwrap().1, None);
+    assert_eq!(USERS.get::<User>(db, &cipher, "dan").await.unwrap().0, None);
+    // A deleted entry is still restorable: settling a delete forgets nothing.
+    USERS.restore::<User>(db, &cipher, "bea").await.unwrap();
+    assert_eq!(
+        USERS.get::<User>(db, &cipher, "bea").await.unwrap().0,
+        Some(user("bea@x.org", 41))
+    );
+
+    // Running it again finds nothing to do.
+    let again = apply(db, &cipher, &options).await.unwrap();
+    assert!(again.is_complete());
+    assert_eq!(
+        again.outcome(Step::ResealOlderFormats),
+        Some(&StepOutcome::Done { changed: 0 })
+    );
+}
+
+#[tokio::test]
+async fn wal_records_are_only_deleted_when_allowed() {
+    let (bucket, cipher) = open("v0.7.1/files-xchacha", XCHACHA).await;
+    let db = bucket.db.as_ref();
+    abandon_migration(db, &cipher, &ITEMS, 2).await.unwrap();
+    let options = ApplyOptions::default()
+        .with_transaction_max_age(Duration::ZERO)
+        .with_steps([Step::RecoverTransactions, Step::RecoverUpdates, Step::RemoveWalRecords]);
+
+    let refused = apply(db, &cipher, &options).await.unwrap();
+    assert!(matches!(
+        refused.outcome(Step::RemoveWalRecords),
+        Some(StepOutcome::Refused { .. })
+    ));
+    assert_eq!(db.list_prefix(".conf/wal/").await.unwrap().len(), 1);
+
+    let allowed = apply(db, &cipher, &options.clone().with_allow_delete(true))
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed.outcome(Step::RemoveWalRecords),
+        Some(&StepOutcome::Done { changed: 1 })
+    );
+    assert!(db.list_prefix(".conf/wal/").await.unwrap().is_empty());
+    assert!(db.get(".conf/encryption.json").await.unwrap().1.is_some());
+}
+
+#[tokio::test]
+async fn a_v0_7_1_backup_is_restored_after_the_upgrade() {
+    let (bucket, cipher) = open("v0.7.1/redb-aes", AES).await;
+    let fresh = tempfile::tempdir().unwrap();
+    let params = LocalParams::new(fresh.path().to_str().unwrap(), LocalEngine::Redb);
+    let live = build_backend(&BackendConfig::Local(params)).unwrap();
+    let live_cipher = get_or_create_cipher_for(live.as_ref(), AES, "another passphrase")
+        .await
+        .unwrap();
+
+    let manifest = restore_collection(
+        Source::new(bucket.db.as_ref(), &cipher),
+        Destination::new(live.as_ref(), &live_cipher),
+        &USERS,
+        "daily",
+        RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(manifest.kind, None);
+    let (ana, _) = USERS.get::<User>(live.as_ref(), &live_cipher, "ana").await.unwrap();
+    assert_eq!(ana, Some(user("ana@x.org", 32)));
+}
+
+#[tokio::test]
+async fn buckets_of_v0_5_and_v0_6_are_told_apart_and_brought_up_to_date() {
+    for fixture in ["v0.5.0/redb-aes", "v0.6.3/redb-aes"] {
+        let (bucket, cipher) = open(fixture, AES).await;
+        let db = bucket.db.as_ref();
+        let report = full_check(&bucket, &cipher).await;
+
+        assert_eq!(eras(&report, Family::EncryptionConfig), [between((4, 0), (6, 3))]);
+        assert_eq!(eras(&report, Family::Streams), [between((2, 1), (6, 3))]);
+        assert_eq!(eras(&report, Family::Transactions), [between((1, 0), (6, 3))]);
+        assert_eq!(eras(&report, Family::SchemaState), [between((4, 0), (6, 3))]);
+        assert_eq!(eras(&report, Family::LsmManifests), [between((3, 0), (6, 3))]);
+        assert_eq!(report.detection.written_at_or_before(), Some(Release::new(6, 3)));
+
+        let mut found = issues(&report);
+        found.retain(|(issue, _, _)| *issue != Issue::OlderSealedFormats);
+        // Both keys of the batch that died: its record doesn't say which of
+        // them it had created. These releases stored a migration's cursor once
+        // every 200 entries, so the one that died here left none.
+        let mut expected = unfinished_since_v0_4(Issue::LegacyUnfinishedTransactions, 2);
+        // v0.6.3 did mark the entry, with a deadline that never comes.
+        let claimed = (Issue::ClaimedExpiries, "sessions", 1);
+        if fixture.starts_with("v0.6.3") {
+            expected.push(claimed);
+        }
+        assert_eq!(found, sorted(expected), "{fixture}");
+        let legacy = report.of(Issue::LegacyUnfinishedTransactions).next().unwrap();
+        assert_eq!(legacy.examples, ["txn/half-a.json", "txn/half-b.json"]);
+
+        // What an expiry sweep of v0.6.3 was deleting when it died.
+        let expired = s3db::ttl::expire_due(db, &cipher, &SESSIONS, SystemTime::now(), &ExpiryConfig::default())
+            .await
+            .unwrap();
+        assert!(expired.failures.is_empty(), "{expired:?}");
+        let options = ApplyOptions::default()
+            .with_transaction_max_age(Duration::ZERO)
+            .with_collections([&USERS, &ITEMS, &SESSIONS])
+            .with_allow_delete(true)
+            .with_steps(STEPS_OF_AN_UPGRADE);
+        let applied = apply(db, &cipher, &options).await.unwrap();
+        assert!(applied.is_complete(), "{fixture}: {applied:?}");
+
+        let after = full_check(&bucket, &cipher).await;
+        assert_eq!(issues(&after), [(Issue::HistoryBehindSchema, "items", 1)], "{fixture}");
+        assert!(
+            after
+                .detection
+                .of(Family::SealedObjects)
+                .chain(after.detection.of(Family::Streams))
+                .all(|evidence| evidence.era.is_current())
+        );
+        // The encryption config keeps the shape it had, so the release that
+        // created the bucket still shows next to this one.
+        assert!(after.detection.is_mixed());
+        assert_data_reads(&bucket, &cipher).await;
+        // The key that the half transaction of an old release created stays.
+        assert!(db.get("txn/half-a.json").await.unwrap().1.is_some());
+    }
+}
+
+#[tokio::test]
+async fn a_bucket_of_v0_3_or_older_opens_once_its_data_key_is_wrapped() {
+    for (fixture, mode, algorithm) in [
+        ("v0.1.0/files-xchacha", XCHACHA, CipherAlgorithm::XChaCha20Poly1305),
+        ("v0.3.0/redb-aes", AES, CipherAlgorithm::Aes256Gcm),
+    ] {
+        let bucket = bucket(fixture);
+        let db = bucket.db.as_ref();
+        let report = check(db, None, &CheckOptions::default()).await.unwrap();
+        let unwrapped = report.of(Issue::UnwrappedEncryptionConfig).next().expect(fixture);
+        assert_eq!(unwrapped.severity, Severity::Blocker);
+        assert_eq!(eras(&report, Family::EncryptionConfig), [between((1, 0), (3, 0))]);
+        assert!(get_or_create_cipher_for(db, mode, PASSPHRASE).await.is_err());
+
+        let outcome = migrate_unwrapped_meta(db, PASSPHRASE, algorithm).await.unwrap();
+        assert_eq!(outcome, MigrationOutcome::Migrated);
+        let cipher = get_or_create_cipher_for(db, mode, PASSPHRASE).await.unwrap();
+
+        let (ana, _) = USERS.get::<User>(db, &cipher, "ana").await.unwrap();
+        assert_eq!(ana, Some(user("ana@x.org", 32)));
+        assert_eq!(USERS.list_versions(db, "ana").await.unwrap().len(), 2);
+        let (name, _) = BY_EMAIL.resolve::<String>(db, &cipher, "carl@x.org").await.unwrap();
+        assert_eq!(name.as_deref(), Some("carl"));
+        assert_stream_and_table_read(&bucket, &cipher).await;
+
+        let report = full_check(&bucket, &cipher).await;
+        assert_eq!(report.of(Issue::UnwrappedEncryptionConfig).count(), 0);
+        assert_eq!(report.of(Issue::UnreadableRecords).count(), 0, "{:?}", report.findings);
+        assert_eq!(report.of(Issue::LegacyUnfinishedTransactions).next().unwrap().count, 2);
+        let stream = report.detection.of(Family::Streams).next().unwrap();
+        assert_eq!(stream.era.until, Some(Release::new(6, 3)));
+
+        let options = ApplyOptions::default()
+            .with_transaction_max_age(Duration::ZERO)
+            .with_collections([&USERS])
+            .with_allow_delete(true)
+            .with_steps(STEPS_OF_AN_UPGRADE);
+        let applied = apply(db, &cipher, &options).await.unwrap();
+        assert!(applied.is_complete(), "{fixture}: {applied:?}");
+        let after = full_check(&bucket, &cipher).await;
+        assert!(after.is_clean(), "{fixture}: {:?}", after.findings);
+        let (ana, _) = USERS.get::<User>(db, &cipher, "ana").await.unwrap();
+        assert_eq!(ana, Some(user("ana@x.org", 32)));
+        assert_stream_and_table_read(&bucket, &cipher).await;
+
+        let (sealed, _) = db.get("streams/pack.bin").await.unwrap();
+        let format = Cipher::sealed_format(&sealed).unwrap();
+        assert_eq!(format.layout, SealedLayout::BoundStream);
+        assert_ne!(format.sealed_with, SealedWith::Aes256GcmLooseNonce);
+    }
+}
+
+#[tokio::test]
+async fn the_migration_v0_7_1_left_halfway_goes_on() {
+    #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+    struct ItemV2 {
+        title: String,
+        stock: u32,
+    }
+    let (bucket, cipher) = open("v0.7.1/redb-aes", AES).await;
+    let db = bucket.db.as_ref();
+    let state = schema_state(db, &cipher, &ITEMS).await.unwrap();
+    assert_eq!(state.version, 1);
+    assert!(state.in_progress.is_some());
+
+    let report = s3db::migrate::migrate_entries(db, &cipher, &ITEMS, 2, "add stock", |old: ItemV1| {
+        Ok(s3db::Rewrite::Write(ItemV2 {
+            title: old.title,
+            stock: 1,
+        }))
+    })
+    .await
+    .unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    for n in 0..5 {
+        let (item, _) = ITEMS.get::<ItemV2>(db, &cipher, &format!("item-{n}")).await.unwrap();
+        assert_eq!(item.map(|item| item.stock), Some(1), "item-{n}");
+    }
+    let after = full_check(&bucket, &cipher).await;
+    assert_eq!(after.of(Issue::UnfinishedMigration).count(), 0);
+}
+
+#[test]
+fn old_config_keys_are_renamed_where_they_are_found() {
+    let mut config = serde_json::json!({
+        "driver": "local",
+        "bucket": "/data",
+        "gc": { "tombstone_retry_age": 1000, "tombstone_purge_age": 2000, "history_max_age": 3000 },
+        "resilience": { "base_backoff": 50, "circuit_breaker": { "open_duration": 9000 } },
+        "caches": [{ "max_entries": 10, "ttl": 500 }],
+        "session": { "ttl": 60 },
+    });
+    let upgrade = upgrade_tree(&mut config);
+
+    assert_eq!(upgrade.changes.len(), 6);
+    assert_eq!(upgrade.ambiguous, ["session.ttl"]);
+    assert!(upgrade.conflicts.is_empty() && upgrade.dropped_drivers.is_empty());
+    assert_eq!(config["session"]["ttl"], 60);
+    assert_eq!(
+        config["caches"][0],
+        serde_json::json!({ "max_entries": 10, "ttl_ms": 500 })
+    );
+
+    let gc: s3db::GcConfig = serde_json::from_value(config["gc"].clone()).unwrap();
+    assert_eq!(gc.history_max_age, Some(Duration::from_secs(3)));
+    let resilience: s3db::ResilienceConfig = serde_json::from_value(config["resilience"].clone()).unwrap();
+    assert_eq!(resilience.base_backoff, Duration::from_millis(50));
+    let cache: s3db::CacheConfig = serde_json::from_value(config["caches"][0].clone()).unwrap();
+    assert_eq!(cache.ttl, Duration::from_millis(500));
+
+    // Nothing left to rename.
+    assert!(upgrade_tree(&mut config).changes.is_empty());
+}
+
+#[test]
+fn a_config_section_keeps_what_it_meant() {
+    let mut cache = serde_json::json!({ "ttl": 500 });
+    assert_eq!(upgrade_section(Section::Cache, &mut cache).changes.len(), 1);
+    assert_eq!(cache, serde_json::json!({ "ttl_ms": 500 }));
+
+    // `soft` was `false` where a file of v0.7.1 left it out.
+    let mut expiry = serde_json::json!({});
+    upgrade_section(Section::Expiry, &mut expiry);
+    let expiry: s3db::ExpiryConfig = serde_json::from_value(expiry).unwrap();
+    assert!(!expiry.soft);
+    let mut kept = serde_json::json!({ "soft": true });
+    assert!(upgrade_section(Section::Expiry, &mut kept).changes.is_empty());
+
+    let mut both = serde_json::json!({ "history_max_age": 1, "history_max_age_ms": 2 });
+    let upgrade = upgrade_section(Section::Gc, &mut both);
+    assert_eq!(upgrade.conflicts, ["history_max_age"]);
+    assert!(!upgrade.is_clean());
+
+    let mut dropped = serde_json::json!({ "store": { "driver": "azure", "bucket": "x" } });
+    assert_eq!(upgrade_tree(&mut dropped).dropped_drivers, ["store"]);
+}
+
+/// The cursor of v0.6.3 and older: where the run had got to, and nothing about
+/// the rewrite it was making.
+#[derive(Serialize)]
+struct OldCursor {
+    version: u32,
+    name: String,
+    started_at_ms: u64,
+    last_name: Option<String>,
+    entries_rewritten: u64,
+}
+
+#[derive(Serialize)]
+struct OldSchemaState {
+    version: u32,
+    applied: Vec<()>,
+    in_progress: Option<OldCursor>,
+}
+
+#[tokio::test]
+async fn a_migration_v0_6_3_left_past_its_first_page_blocks() {
+    let (bucket, cipher) = open("v0.6.3/redb-aes", AES).await;
+    let db = bucket.db.as_ref();
+    // The generator's collections are too small for v0.6.3 to have stored a
+    // cursor, so this is the record it stores after 200 entries.
+    let state = OldSchemaState {
+        version: 1,
+        applied: Vec::new(),
+        in_progress: Some(OldCursor {
+            version: 2,
+            name: "add stock".to_string(),
+            started_at_ms: 1,
+            last_name: Some("item-1".to_string()),
+            entries_rewritten: 200,
+        }),
+    };
+    let (_, etag) = db.get("items/.schema.json").await.unwrap();
+    let _ = s3db::put_json(db, "items/.schema.json", &state, etag.as_deref(), &cipher)
+        .await
+        .unwrap();
+
+    let report = full_check(&bucket, &cipher).await;
+    let legacy = report.of(Issue::LegacyUnfinishedMigration).next().expect("a finding");
+    assert_eq!((legacy.severity, legacy.scope.as_str()), (Severity::Blocker, "items"));
+    assert_eq!(report.of(Issue::UnfinishedMigration).count(), 0);
+
+    let options = ApplyOptions::default().with_transaction_max_age(Duration::ZERO);
+    let applied = apply(db, &cipher, &options).await.unwrap();
+    assert!(matches!(
+        applied.outcome(Step::ResealOlderFormats),
+        Some(StepOutcome::Refused { .. })
+    ));
+    assert!(
+        applied
+            .blocked_by
+            .iter()
+            .any(|finding| finding.issue == Issue::LegacyUnfinishedMigration)
+    );
+}
+
+#[tokio::test]
+async fn hashed_copies_of_an_index_of_v0_7_1_are_made_only_when_asked() {
+    let (bucket, cipher) = open("v0.7.1/files-xchacha", XCHACHA).await;
+    let db = bucket.db.as_ref();
+    abandon_migration(db, &cipher, &ITEMS, 2).await.unwrap();
+    let hasher = s3db::IndexHasher::get_or_create(db, &cipher).await.unwrap();
+    let by_email = SecondaryIndex::new("idx", "email", Segment::Hashed(hasher.clone()));
+    let by_age = MultiIndex::new_owned("idx".to_string(), "age".to_string(), Segment::Hashed(hasher));
+    let recover = [Step::RecoverTransactions, Step::RecoverUpdates];
+
+    let refused = ApplyOptions::default()
+        .with_transaction_max_age(Duration::ZERO)
+        .with_steps(recover.into_iter().chain([Step::HashIndexes]));
+    let report = apply(db, &cipher, &refused).await.unwrap();
+    assert!(matches!(
+        report.outcome(Step::HashIndexes),
+        Some(StepOutcome::Refused { .. })
+    ));
+
+    let options = refused.clone().with_hashed_indexes([
+        HashedIndex::Secondary {
+            index: &by_email,
+            from: Segment::Base64,
+        },
+        HashedIndex::Multi {
+            index: &by_age,
+            from: Segment::Base64,
+        },
+    ]);
+    let report = apply(db, &cipher, &options).await.unwrap();
+    // Four addresses and four ages.
+    assert_eq!(
+        report.outcome(Step::HashIndexes),
+        Some(&StepOutcome::Done { changed: 8 })
+    );
+    assert!(report.is_complete(), "{report:?}");
+
+    let (name, _) = by_email.resolve::<String>(db, &cipher, "carl@x.org").await.unwrap();
+    assert_eq!(name.as_deref(), Some("carl"));
+    assert_eq!(by_age.members(db, &cipher, "52").await.unwrap(), ["carl"]);
+    // The old layout still answers: nothing was deleted.
+    let (name, _) = BY_EMAIL.resolve::<String>(db, &cipher, "carl@x.org").await.unwrap();
+    assert_eq!(name.as_deref(), Some("carl"));
+
+    let after = full_check(&bucket, &cipher).await;
+    let hashed = after.detection.of(Family::IndexEntries).next().expect("hashed entries");
+    assert_eq!((hashed.count, hashed.era.is_current()), (8, true));
+    let again = apply(db, &cipher, &options).await.unwrap();
+    assert_eq!(
+        again.outcome(Step::HashIndexes),
+        Some(&StepOutcome::Done { changed: 0 })
+    );
+}

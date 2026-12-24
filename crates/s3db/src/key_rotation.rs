@@ -83,8 +83,9 @@ use zeroize::Zeroizing;
 
 mod reencrypt;
 mod rewrites;
-mod stored;
+pub(crate) mod stored;
 
+pub(crate) use reencrypt::reseal_older_formats;
 pub use reencrypt::{ReencryptReport, SkipReason, reencrypt};
 
 const ENCRYPTION_CONFIG_KEY: &str = ".conf/encryption.json";
@@ -727,7 +728,7 @@ async fn usage(backend: &dyn Backend, ring: &KeyRing, key_id: &str, prefix: &str
 /// it. `None` when it isn't a stream, and also when it couldn't be read: the
 /// object may have shrunk or vanished since it was listed, which `get_range`
 /// reports like any other failure, so the caller's `get` has to settle it.
-async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec<u8>> {
+pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec<u8>> {
     // Asked first because the rest of a large object that isn't a stream has
     // to be downloaded anyway, and this start of it would be read twice.
     let magic = backend.get_range(key, 0, STREAM_PROBE_LEN).await.ok()?;

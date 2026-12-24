@@ -45,6 +45,10 @@ const NOT_ENTRIES_DIRS: [&str; 9] = [
 ];
 /// The longest a sealed entry can be, with room for its header and tag.
 const MAX_ENTRY_BYTES: usize = MAX_OBJECT_BYTES + 1024;
+/// Where [`crate::backup`] keeps its copies.
+const BACKUPS_PREFIX: &str = ".conf/backups/";
+/// What an expiry sweep stores as the deadline of an entry while it deletes it.
+const EXPIRY_CLAIMED_MS: u64 = u64::MAX;
 const WRITER_LEASE_NAME: &str = "/WRITER-LEASE.json";
 
 /// Why [`reencrypt`] left an object under a retired key.
@@ -66,6 +70,10 @@ pub enum SkipReason {
     TooLarge,
     /// Other writers kept changing it.
     Contended,
+    /// An entry that an expiry sweep was deleting when it stopped, or one of the
+    /// records next to it. Rewritten, the entry would be taken for a new one and
+    /// never expire. Run [`crate::ttl::expire_due`] on its collection.
+    ExpiryClaimed,
 }
 
 /// What one [`reencrypt`] did.
@@ -150,7 +158,17 @@ pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: 
     let keys = objects.iter().map(|(key, _size)| key.as_str());
     let held = Held::find(backend, &cipher, keys, &mut rewrites).await?;
     prune_reencrypted(backend, listed_at_ms, held.oldest_owed_ms).await;
-    let report = reencrypt_all(backend, ring, &cipher, &held, objects, max_object_bytes, &mut rewrites).await;
+    let target = Target::ActiveKey(ring.active_only());
+    let report = reencrypt_all(
+        backend,
+        target,
+        &cipher,
+        &held,
+        objects,
+        max_object_bytes,
+        &mut rewrites,
+    )
+    .await;
     // Those entries can be told by their nonces too, but a sweep of v0.7.1 or
     // older doesn't look at them. After an error as well, because the next run
     // finds them already rewritten.
@@ -160,9 +178,62 @@ pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: 
     Ok(report)
 }
 
+/// [`reencrypt`] for the objects in a format this release reads but no longer
+/// writes (see [`crate::cipher::SealedFormat::is_current`]), whichever key
+/// sealed them: each is written again in the current one, under the key
+/// `cipher` seals with. Everything said there about live traffic, resuming,
+/// pending deletes and what is skipped holds here too.
+///
+/// Objects in a current format are only read, and those that `cipher` can't
+/// open aren't reported unless they are in an older format.
+pub(crate) async fn reseal_older_formats(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    max_object_bytes: u64,
+) -> Result<ReencryptReport> {
+    let listed_at_ms = now_ms();
+    let objects = backend.list_prefix("").await?;
+    let mut rewrites = Rewrites::default();
+    let keys = objects.iter().map(|(key, _size)| key.as_str());
+    let held = Held::find(backend, cipher, keys, &mut rewrites).await?;
+    prune_reencrypted(backend, listed_at_ms, held.oldest_owed_ms).await;
+    let target = Target::CurrentFormat;
+    let report = reencrypt_all(backend, target, cipher, &held, objects, max_object_bytes, &mut rewrites).await;
+    let kept = rewrites.keep_deletes_owed(backend, cipher).await;
+    let report = report?;
+    kept?;
+    Ok(report)
+}
+
+/// What a sweep leaves every object as.
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    /// Sealed under this key alone.
+    ActiveKey(&'a Cipher),
+    /// In a format this release writes.
+    CurrentFormat,
+}
+
+impl Target<'_> {
+    /// Judged by the start of a stream, so that a large one isn't downloaded.
+    async fn met_by_stream_start(self, key: &str, start: &[u8]) -> bool {
+        match self {
+            Target::ActiveKey(active) => active.opens_stream_start(key, start).await,
+            Target::CurrentFormat => stored::in_current_format(key, start),
+        }
+    }
+
+    async fn met_by(self, key: &str, object: &[u8]) -> bool {
+        match self {
+            Target::ActiveKey(active) => stored::opens(active, key, object).await,
+            Target::CurrentFormat => stored::in_current_format(key, object),
+        }
+    }
+}
+
 async fn reencrypt_all(
     backend: &dyn Backend,
-    ring: &KeyRing,
+    target: Target<'_>,
     cipher: &Cipher,
     held: &Held,
     objects: Vec<(String, u64)>,
@@ -171,7 +242,7 @@ async fn reencrypt_all(
 ) -> Result<ReencryptReport> {
     let run = Run {
         backend,
-        active: ring.active_only(),
+        target,
         cipher,
         held,
     };
@@ -185,7 +256,7 @@ async fn reencrypt_all(
         backend.evict(&key);
         if size > Cipher::STREAM_START_LEN as u64
             && let Some(start) = stream_start(backend, &key).await
-            && ring.active_only().opens_stream_start(&key, &start).await
+            && target.met_by_stream_start(&key, &start).await
         {
             report.count(key, Outcome::Current);
             continue;
@@ -266,7 +337,7 @@ impl Rewrite {
 
 struct Run<'a> {
     backend: &'a dyn Backend,
-    active: &'a Cipher,
+    target: Target<'a>,
     cipher: &'a Cipher,
     held: &'a Held,
 }
@@ -277,7 +348,7 @@ impl Run<'_> {
         let (sealed, Some(etag)) = self.backend.get(key).await? else {
             return Ok(None);
         };
-        if stored::opens(self.active, key, &sealed).await {
+        if self.target.met_by(key, &sealed).await {
             return Ok(Some(Look::Settled(Outcome::Current)));
         }
         if !stored::opens(self.cipher, key, &sealed).await {
@@ -353,6 +424,10 @@ struct Held {
     /// the key is somebody else's.
     aborted: HashMap<String, Vec<String>>,
     pending_deletes: Vec<OwedDelete>,
+    /// The collection, with its `/`, and the name of each entry that an expiry
+    /// sweep is deleting. That sweep knows the entry by its etag, and takes one
+    /// that changed for a new entry, which has no deadline.
+    expiry_claims: Vec<(String, String)>,
     /// When the oldest of those was recorded, 0 if there may be others: a tombstone
     /// that can't be read doesn't say.
     oldest_owed_ms: Option<u64>,
@@ -363,6 +438,18 @@ struct Held {
 
 /// The one thing the records of both kinds of transaction have in common that
 /// matters here.
+/// The one field of a deadline's mark that matters here.
+#[derive(Deserialize)]
+struct ExpiryMark {
+    expires_at_ms: u64,
+}
+
+/// The collection and the entry of a deadline's mark, by its key.
+fn expiry_mark_of(key: &str) -> Option<(&str, &str)> {
+    let (collection, file) = key.split_once("/.expiry-at/")?;
+    Some((collection, file.strip_suffix(".json")?))
+}
+
 #[derive(Deserialize)]
 struct TxnKeys {
     ops: Vec<TxnKey>,
@@ -385,10 +472,15 @@ impl Held {
     ) -> Result<Self> {
         let mut held = Held::default();
         for key in keys {
-            let tombstone_of = tombstone_of(key);
+            // A backup's copies of a collection's records are nobody's to settle,
+            // and no sweep looks for the entries next to them: holding those back
+            // would keep this from ever finishing.
+            let in_backup = key.starts_with(BACKUPS_PREFIX);
+            let tombstone_of = tombstone_of(key).filter(|_| !in_backup);
+            let expiry_mark_of = expiry_mark_of(key).filter(|_| !in_backup);
             let is_txn = TXN_PREFIXES.iter().any(|prefix| key.starts_with(prefix));
             let mut is_aborted = key.starts_with(ABORTED_PREFIX);
-            if tombstone_of.is_none() && !is_txn && !is_aborted {
+            if tombstone_of.is_none() && expiry_mark_of.is_none() && !is_txn && !is_aborted {
                 continue;
             }
             backend.evict(key);
@@ -413,6 +505,14 @@ impl Held {
                 }
                 continue;
             };
+            if let Some((collection, name)) = expiry_mark_of {
+                let claimed = crate::msgpack::from_slice::<ExpiryMark>(&plain)
+                    .is_ok_and(|mark| mark.expires_at_ms == EXPIRY_CLAIMED_MS);
+                if claimed {
+                    held.expiry_claims.push((format!("{collection}/"), name.to_string()));
+                }
+                continue;
+            }
             if let Some((collection, name)) = tombstone_of {
                 let Some(tombstone) = decode_readable::<Tombstone>(&key, &plain)? else {
                     held.oldest_owed_ms = Some(0);
@@ -472,6 +572,13 @@ impl Held {
         }
         if !self.remade.is_empty() && self.remade.contains(&digest(sealed)) {
             return Some(SkipReason::PendingDelete);
+        }
+        let claimed = |(collection, name): &(String, String)| {
+            key.strip_prefix(collection.as_str())
+                .is_some_and(|rest| rest.contains(name.as_str()))
+        };
+        if self.expiry_claims.iter().any(claimed) {
+            return Some(SkipReason::ExpiryClaimed);
         }
         // Its holder takes a lease that changed for one it lost. One of a later
         // format counts as held: nothing here can tell that it isn't.
