@@ -14,6 +14,8 @@ pub enum Op {
     /// Fails the way drivers do: an outcome that confirms nothing.
     Delete,
     DeleteCas,
+    /// Of a prefix, given as the key.
+    List,
 }
 
 pub enum Fault {
@@ -142,6 +144,7 @@ impl Backend for Faulty {
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.before(Op::List, prefix).await?;
         self.inner.list_prefix(prefix).await
     }
 

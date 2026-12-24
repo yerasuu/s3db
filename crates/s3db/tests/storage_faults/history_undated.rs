@@ -1,0 +1,329 @@
+//! What `gc::sweep` makes of an archived version without its time and of a time
+//! without its version, also when either is only half written.
+
+use crate::faulty::{Fault, Faulty, Op};
+use anyhow::Result;
+use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_collection, restore_collection};
+use s3db::gc::sweep;
+use s3db::{Backend, Cas, Cipher, Collection, DeleteOutcome, GcConfig, GcReport, ReadSnapshot};
+use std::sync::Arc;
+use std::time::Duration;
+
+const WIDGETS: Collection = Collection::new("widgets");
+const ENTRY: &str = "widgets/a.json";
+const HISTORY: &str = "widgets/.history/a/";
+const HOUR: Duration = Duration::from_secs(3600);
+
+fn value_key(version: &str) -> String {
+    format!("{HISTORY}{version}.json")
+}
+
+fn time_key(version: &str) -> String {
+    format!("{HISTORY}{version}.meta.json")
+}
+
+/// Record times are in milliseconds: this puts the next one strictly later.
+async fn tick() {
+    tokio::time::sleep(Duration::from_millis(5)).await;
+}
+
+async fn live_etag(backend: &dyn Backend) -> Option<String> {
+    backend.get(ENTRY).await.unwrap().1
+}
+
+async fn exists(backend: &dyn Backend, key: &str) -> bool {
+    backend.get(key).await.unwrap().1.is_some()
+}
+
+async fn put(backend: &dyn Backend, cipher: &Cipher, value: u32) -> Result<Cas> {
+    let etag = live_etag(backend).await;
+    WIDGETS.put(backend, cipher, "a", &value, etag.as_deref()).await
+}
+
+/// Writes 1 and 2 to `a` and returns the version that held the 1.
+async fn overwritten(backend: &dyn Backend, cipher: &Cipher) -> String {
+    assert_eq!(put(backend, cipher, 1).await.unwrap(), Cas::Ok);
+    let version = live_etag(backend).await.unwrap();
+    assert_eq!(put(backend, cipher, 2).await.unwrap(), Cas::Ok);
+    version
+}
+
+async fn remove(backend: &dyn Backend, key: &str) {
+    assert!(exists(backend, key).await);
+    let _ = backend.delete(key).await.unwrap();
+}
+
+async fn sweep_older_than(backend: &dyn Backend, cipher: &Cipher, max_age: Duration) -> GcReport {
+    tick().await;
+    let mut config = GcConfig::default();
+    config.history_max_age = Some(max_age);
+    sweep(backend, cipher, &WIDGETS, &config).await.unwrap()
+}
+
+async fn time_of(backend: &dyn Backend, cipher: &Cipher, version: &str) -> Option<u64> {
+    WIDGETS.version_timestamp(backend, cipher, "a", version).await.unwrap()
+}
+
+async fn seen(snapshot: &ReadSnapshot, backend: &dyn Backend, cipher: &Cipher) -> Option<u32> {
+    snapshot.get(backend, cipher, &WIDGETS, "a").await.unwrap()
+}
+
+/// A store as R2 may be: `delete_cas` is the one the trait provides.
+#[derive(Debug)]
+struct Unconditional(Arc<Faulty>);
+
+#[async_trait::async_trait]
+impl Backend for Unconditional {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.0.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        self.0.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.0.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.0.delete_many(keys).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.0.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.0.get_range(key, offset, len).await
+    }
+}
+
+#[tokio::test]
+async fn a_version_without_a_time_ages_from_the_first_sweep_that_finds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let version = overwritten(backend.as_ref(), &cipher).await;
+    remove(backend.as_ref(), &time_key(&version)).await;
+
+    let found = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+    assert_eq!((found.history_versions_dated, found.history_versions_pruned), (1, 0));
+    let young = sweep_older_than(backend.as_ref(), &cipher, HOUR).await;
+    assert_eq!(young, GcReport::default());
+    assert_eq!(
+        WIDGETS.list_versions(backend.as_ref(), "a").await.unwrap(),
+        [version.as_str()]
+    );
+
+    let old = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+    assert_eq!((old.history_versions_dated, old.history_versions_pruned), (0, 1));
+    assert!(!exists(backend.as_ref(), &value_key(&version)).await);
+    assert!(!exists(backend.as_ref(), &time_key(&version)).await);
+}
+
+/// It was replaced before the snapshot was opened, and dated after.
+#[tokio::test]
+async fn a_version_dated_late_does_not_show_in_an_earlier_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let version = overwritten(backend.as_ref(), &cipher).await;
+    remove(backend.as_ref(), &time_key(&version)).await;
+    tick().await;
+    let snapshot = ReadSnapshot::open(backend.as_ref(), &cipher, HOUR).await.unwrap();
+
+    let found = sweep_older_than(backend.as_ref(), &cipher, HOUR).await;
+
+    assert_eq!(found.history_versions_dated, 1);
+    assert_eq!(seen(&snapshot, backend.as_ref(), &cipher).await, Some(2));
+    assert_eq!(time_of(backend.as_ref(), &cipher, &version).await, None);
+}
+
+#[tokio::test]
+async fn a_version_that_cannot_be_dated_is_left_to_the_next_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let version = overwritten(backend.as_ref(), &cipher).await;
+    remove(backend.as_ref(), &time_key(&version)).await;
+
+    backend.next(Op::Put, &time_key(&version), Fault::Fail);
+    let refused = sweep_older_than(backend.as_ref(), &cipher, HOUR).await;
+    assert_eq!(
+        (refused.history_versions_dated, refused.history_versions_date_failed),
+        (0, 1)
+    );
+
+    let next = sweep_older_than(backend.as_ref(), &cipher, HOUR).await;
+    assert_eq!((next.history_versions_dated, next.history_versions_date_failed), (1, 0));
+}
+
+#[tokio::test]
+async fn the_archive_of_the_live_value_is_not_dated() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    assert_eq!(put(backend.as_ref(), &cipher, 1).await.unwrap(), Cas::Ok);
+    let version = live_etag(backend.as_ref()).await.unwrap();
+    backend.next(Op::Put, &time_key(&version), Fault::Fail);
+    assert!(put(backend.as_ref(), &cipher, 2).await.is_err());
+    assert!(exists(backend.as_ref(), &value_key(&version)).await);
+
+    let report = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+
+    assert_eq!(report, GcReport::default());
+    assert!(!exists(backend.as_ref(), &time_key(&version)).await);
+}
+
+/// The sweep read an older live value, so the one being archived looks like one
+/// nobody is going to date.
+#[tokio::test]
+async fn a_writer_dates_its_version_over_what_a_sweep_wrote_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    // The sweep only lists a name that has some history.
+    overwritten(backend.as_ref(), &cipher).await;
+    let (other, other_cipher) = (backend.sibling(), Arc::clone(&cipher));
+    let halfway = async move {
+        assert_eq!(put(other.as_ref(), &other_cipher, 3).await.unwrap(), Cas::Ok);
+        let version = live_etag(other.as_ref()).await.unwrap();
+        other.next(Op::Put, &time_key(&version), Fault::Fail);
+        assert!(put(other.as_ref(), &other_cipher, 4).await.is_err());
+    };
+    backend.next(Op::List, HISTORY, Fault::After(Box::pin(halfway)));
+
+    let report = sweep_older_than(backend.as_ref(), &cipher, HOUR).await;
+    assert!(!backend.has_faults(), "the race was never set up");
+    assert_eq!(report.history_versions_dated, 1);
+    tick().await;
+    let snapshot = ReadSnapshot::open(backend.as_ref(), &cipher, HOUR).await.unwrap();
+    tick().await;
+    let version = live_etag(backend.as_ref()).await.unwrap();
+    assert_eq!(put(backend.as_ref(), &cipher, 4).await.unwrap(), Cas::Ok);
+
+    assert!(time_of(backend.as_ref(), &cipher, &version).await.is_some());
+    assert_eq!(seen(&snapshot, backend.as_ref(), &cipher).await, Some(3));
+}
+
+#[tokio::test]
+async fn a_restored_version_keeps_its_time_when_a_sweep_finds_it_half_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let (live, cipher) = Faulty::new(&dir.path().join("live"));
+    let version = overwritten(live.as_ref(), &cipher).await;
+    let archived_at = time_of(live.as_ref(), &cipher, &version).await;
+    assert!(archived_at.is_some());
+    let (backup, _) = Faulty::new(&dir.path().join("backup"));
+    backup_collection(
+        Source::new(live.as_ref(), &cipher),
+        Destination::new(backup.as_ref(), &cipher),
+        &WIDGETS,
+        "daily",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    let (dest, _) = Faulty::new(&dir.path().join("dest"));
+    let (other, other_cipher) = (dest.sibling(), Arc::clone(&cipher));
+    let sweeps = async move {
+        let report = sweep_older_than(other.as_ref(), &other_cipher, HOUR).await;
+        assert_eq!(report.history_versions_dated, 1);
+    };
+    dest.next(Op::Put, &time_key(&version), Fault::After(Box::pin(sweeps)));
+    restore_collection(
+        Source::new(backup.as_ref(), &cipher),
+        Destination::new(dest.as_ref(), &cipher),
+        &WIDGETS,
+        "daily",
+        RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    assert!(!dest.has_faults(), "the race was never set up");
+    assert_eq!(time_of(dest.as_ref(), &cipher, &version).await, archived_at);
+}
+
+#[tokio::test]
+async fn a_time_without_its_version_is_removed_once_it_is_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let version = overwritten(backend.as_ref(), &cipher).await;
+    remove(backend.as_ref(), &value_key(&version)).await;
+
+    sweep_older_than(backend.as_ref(), &cipher, HOUR).await;
+    assert!(exists(backend.as_ref(), &time_key(&version)).await);
+    let report = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+    assert_eq!(report, GcReport::default());
+    assert!(!exists(backend.as_ref(), &time_key(&version)).await);
+}
+
+/// The listing misses a version that is archived while it goes on.
+#[tokio::test]
+async fn a_time_whose_version_comes_back_during_the_sweep_is_kept() {
+    for (op, lost_reply) in [(Op::Get, false), (Op::DeleteCas, false), (Op::DeleteCas, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        let version = overwritten(backend.as_ref(), &cipher).await;
+        let archived_at = time_of(backend.as_ref(), &cipher, &version).await;
+        let (sealed, _) = backend.get(&value_key(&version)).await.unwrap();
+        remove(backend.as_ref(), &value_key(&version)).await;
+
+        let (other, back) = (backend.sibling(), value_key(&version));
+        let comes_back = async move {
+            assert_eq!(other.put_cas(&back, sealed, None).await.unwrap(), Cas::Ok);
+        };
+        if lost_reply {
+            // The value is back by the time the reply is missed.
+            backend.next(Op::DeleteCas, &time_key(&version), Fault::LandThenFail);
+            backend.next(Op::Get, &value_key(&version), Fault::After(Box::pin(async {})));
+            backend.next(Op::Get, &value_key(&version), Fault::After(Box::pin(comes_back)));
+        } else {
+            backend.next(op, &time_key(&version), Fault::After(Box::pin(comes_back)));
+        }
+        sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+
+        assert!(!backend.has_faults(), "{op:?} {lost_reply}: the race was never set up");
+        assert_eq!(
+            time_of(backend.as_ref(), &cipher, &version).await,
+            archived_at,
+            "{op:?} {lost_reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_time_written_anew_during_the_sweep_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let version = overwritten(backend.as_ref(), &cipher).await;
+    remove(backend.as_ref(), &value_key(&version)).await;
+
+    let (other, other_cipher, time) = (backend.sibling(), Arc::clone(&cipher), time_key(&version));
+    let redates = async move {
+        let etag = other.get(&time).await.unwrap().1;
+        let record = serde_json::json!({ "archived_at_ms": 7 });
+        let cas = s3db::put_json(other.as_ref(), &time, &record, etag.as_deref(), &other_cipher).await;
+        assert_eq!(cas.unwrap(), Cas::Ok);
+    };
+    backend.next(Op::DeleteCas, &time_key(&version), Fault::After(Box::pin(redates)));
+    sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+
+    assert!(!backend.has_faults(), "the race was never set up");
+    assert_eq!(time_of(backend.as_ref(), &cipher, &version).await, Some(7));
+}
+
+#[tokio::test]
+async fn without_conditional_deletes_times_stay_and_versions_still_age_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (inner, cipher) = Faulty::new(dir.path());
+    let backend = Unconditional(inner);
+    let orphan = overwritten(&backend, &cipher).await;
+    let undated = live_etag(&backend).await.unwrap();
+    assert_eq!(put(&backend, &cipher, 3).await.unwrap(), Cas::Ok);
+    remove(&backend, &value_key(&orphan)).await;
+    remove(&backend, &time_key(&undated)).await;
+
+    let found = sweep_older_than(&backend, &cipher, Duration::ZERO).await;
+    assert_eq!(found.history_versions_dated, 1);
+    let old = sweep_older_than(&backend, &cipher, Duration::ZERO).await;
+
+    assert_eq!(old.history_versions_pruned, 1);
+    assert!(!exists(&backend, &value_key(&undated)).await);
+    assert!(exists(&backend, &time_key(&orphan)).await);
+}

@@ -8,6 +8,7 @@ mod faulty;
 mod gc_race;
 mod gc_refused;
 mod history;
+mod history_undated;
 mod listings;
 mod migrate_deletes;
 mod migrate_runners;

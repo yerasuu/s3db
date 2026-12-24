@@ -7,6 +7,8 @@
 //! recorded of its rewrites once no pending delete can need it. History is pruned for deleted entries too, except the version a
 //! tombstone still names for [`Collection::restore`]. An archive of the value an entry holds right now
 //! stays as well, since a `delete` starting at any moment would rely on it.
+//! A version whose time was lost ages from the first sweep that finds it, and a
+//! time whose version is gone is deleted.
 //!
 //! [`sweep`] takes one `Collection` at a time; a caller with several runs it
 //! once per collection (from a scheduled task, cron, whatever it already
@@ -15,10 +17,11 @@
 //! like this one are meant to share a single pass instead of each scanning
 //! independently).
 
-use crate::backend::Backend;
+use crate::backend::{Backend, Cas, is_permanent};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{Collection, Forgotten, HistoryTimestamp, PurgeState};
+use crate::payload::put_json;
 use crate::{migrate, snapshot};
 use anyhow::Result;
 use std::time::Duration;
@@ -43,6 +46,9 @@ pub struct GcConfig {
     /// and [`Collection::update`] replace goes to `.history/`, so without it a
     /// collection grows by one object per write, plus a small record. The values
     /// of deleted entries stay there too: a delete is not erasure.
+    ///
+    /// A version that has lost the record of when it was archived is as old as the
+    /// time since a sweep with this set first found it.
     #[serde(rename = "history_max_age_ms", with = "crate::serde_duration::optional")]
     pub history_max_age: Option<Duration>,
 }
@@ -96,6 +102,11 @@ pub struct GcReport {
     /// Archived versions past [`GcConfig::history_max_age`] whose removal failed or
     /// wasn't confirmed. The next sweep tries again those still there.
     pub history_versions_prune_failed: usize,
+    /// Archived versions found without the record of when they were archived. Their
+    /// age counts from this sweep on.
+    pub history_versions_dated: usize,
+    /// Those for which that couldn't be recorded. The next sweep tries again.
+    pub history_versions_date_failed: usize,
 }
 
 /// Runs one sweep over `collection`. See this module's doc comment for what
@@ -111,8 +122,9 @@ pub struct GcReport {
 /// since nothing tells which version [`Collection::restore`] needs.
 ///
 /// A tombstone whose delete or removal the backend refuses is not an error, nor is
-/// an archived version it doesn't remove: they show in the [`GcReport`], and as a
-/// warning in the log.
+/// an archived version it doesn't remove or date: they show in the [`GcReport`],
+/// and as a warning in the log. A time without a version that it doesn't remove
+/// only shows in the log.
 pub async fn sweep(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -158,6 +170,7 @@ pub async fn sweep(
     if let Some(max_age) = config.history_max_age {
         let leases = snapshot::list_leases(backend, cipher).await?;
         let max_age_ms = max_age.as_millis() as u64;
+        let mut deletes_orphan_times = true;
         for name in collection.list_history_names(backend).await? {
             // An overwrite or a delete that didn't land leaves the live value
             // archived under the time of that attempt. The next one finds that
@@ -167,21 +180,31 @@ pub async fn sweep(
             // before any tombstone, since whoever deleted it has already stored
             // theirs.
             let (_, live_etag) = backend.get_uncached(&collection.key(&name)?).await?;
-            for version in collection.list_versions(backend, &name).await? {
+            let history = collection.list_history(backend, &name).await?;
+            for version in history.versions {
                 if live_etag.as_ref() == Some(&version) {
                     continue;
                 }
                 // Every read that a version is pruned by is uncached: another
                 // process may have archived or deleted the entry since.
-                let Some(HistoryTimestamp { archived_at_ms, .. }) = collection
+                let Some(times) = collection
                     .version_times_uncached(backend, cipher, &name, &version)
                     .await?
                 else {
-                    continue; // no companion timestamp -- can't safely judge its age, leave it
+                    match date_version(backend, cipher, collection, &name, &version).await {
+                        Ok(Cas::Ok) => report.history_versions_dated += 1,
+                        Ok(Cas::Conflict) => {} // it has a time by now
+                        Err(error) => {
+                            report.history_versions_date_failed += 1;
+                            tracing::warn!(target: "s3db::gc", collection = %collection.prefix, name = %crate::redact::name(&name), cause = %crate::redact::cause(error.as_ref()), "couldn't date an archived version that has no time");
+                        }
+                    }
+                    continue;
                 };
-                if now.saturating_sub(archived_at_ms) <= max_age_ms {
+                if now.saturating_sub(times.aged_from_ms()) <= max_age_ms {
                     continue;
                 }
+                let archived_at_ms = times.archived_at_ms;
                 let protected = leases.iter().any(|lease| {
                     let window_end = lease.timestamp_ms.saturating_add(lease.max_duration_ms);
                     archived_at_ms >= lease.timestamp_ms && archived_at_ms <= window_end
@@ -211,8 +234,72 @@ pub async fn sweep(
                     }
                 }
             }
+            for version in history.orphan_times {
+                if !deletes_orphan_times {
+                    break;
+                }
+                if let Err(error) = forget_orphan_time(backend, cipher, collection, &name, &version, max_age_ms).await {
+                    // Where the backend has no conditional delete, each of them
+                    // would fail the same way.
+                    deletes_orphan_times = !is_permanent(&error);
+                    tracing::warn!(target: "s3db::gc", collection = %collection.prefix, name = %crate::redact::name(&name), cause = %crate::redact::cause(error.as_ref()), "couldn't remove the time of an archived version that is gone");
+                }
+            }
         }
     }
 
     first_failure.map_or(Ok(report), Err)
+}
+
+/// Starts the age of a `version` that has no time. `Conflict` if it has one by now.
+///
+/// The version may be one that a writer has just archived and is about to date.
+/// That writer goes over this record then, as over that of an earlier attempt.
+async fn date_version(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    name: &str,
+    version: &str,
+) -> Result<Cas> {
+    let key = collection.history_timestamp_key(name, version)?;
+    put_json(backend, &key, &HistoryTimestamp::first_seen(now_ms()), None, cipher).await
+}
+
+/// Deletes the time of a `version` that isn't there, once it is past `max_age_ms`.
+///
+/// The value may be archived again under that same version meanwhile. Whoever
+/// does it stores the value first and then writes its own time over this one,
+/// so the order here is the opposite: the record is read before looking for the
+/// value, and deleted only as it was read. A plain delete could take the new time,
+/// so without a conditional one the record stays.
+///
+/// The age is what keeps a record from the future, by the clock of another
+/// machine: a writer leaves such a one as it is.
+async fn forget_orphan_time(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    name: &str,
+    version: &str,
+    max_age_ms: u64,
+) -> Result<()> {
+    let key = collection.history_timestamp_key(name, version)?;
+    let archive_key = collection.history_key(name, version)?;
+    let (Some(times), Some(etag)) = collection.recorded_times(backend, cipher, &key).await? else {
+        return Ok(());
+    };
+    if now_ms().saturating_sub(times.aged_from_ms()) <= max_age_ms
+        || backend.get_uncached(&archive_key).await?.1.is_some()
+    {
+        return Ok(());
+    }
+    let deleted = backend.delete_cas(&key, &etag).await;
+    // A restore that brings the version back keeps the time it finds, so this may
+    // have been deleted after it counted on it. Also after an error, which may
+    // only be a lost reply.
+    if !matches!(deleted, Ok(Cas::Conflict)) && backend.get_uncached(&archive_key).await?.1.is_some() {
+        let _ = put_json(backend, &key, &times, None, cipher).await?;
+    }
+    deleted.map(|_| ())
 }

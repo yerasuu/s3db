@@ -75,6 +75,12 @@ pub(crate) struct HistoryTimestamp {
     /// releases up to 0.6.3 don't record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) created_at_ms: Option<u64>,
+    /// When a sweep found the version without any record, which is what its age
+    /// then counts from. Kept apart from `archived_at_ms`, `0` in such a record:
+    /// it was archived earlier than this, and a snapshot opened in between would
+    /// take it for the version it wants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) first_seen_at_ms: Option<u64>,
 }
 
 impl HistoryTimestamp {
@@ -84,7 +90,21 @@ impl HistoryTimestamp {
         format: RecordFormat::CURRENT,
         archived_at_ms: 0,
         created_at_ms: None,
+        first_seen_at_ms: None,
     };
+
+    /// For a version whose own times are lost, found at `at_ms`.
+    pub(crate) const fn first_seen(at_ms: u64) -> Self {
+        HistoryTimestamp {
+            first_seen_at_ms: Some(at_ms),
+            ..Self::UNKNOWN
+        }
+    }
+
+    /// When the age of the version starts to count for a sweep.
+    pub(crate) fn aged_from_ms(&self) -> u64 {
+        self.first_seen_at_ms.unwrap_or(self.archived_at_ms)
+    }
 }
 
 /// One archived value, on its way to an archive.
@@ -92,6 +112,15 @@ pub(crate) struct Archived {
     pub(crate) plain: Vec<u8>,
     /// `None` if when it was archived isn't known.
     pub(crate) times: Option<HistoryTimestamp>,
+}
+
+/// What is archived of one name.
+pub(crate) struct HistoryListing {
+    /// Sorted.
+    pub(crate) versions: Vec<String>,
+    /// Versions of which only the timestamp was listed. One archived during the
+    /// listing may be among them.
+    pub(crate) orphan_times: Vec<String>,
 }
 
 /// What an object under `.history/` belongs to.
@@ -707,6 +736,7 @@ impl Collection {
             // Later, it is that of another entry, created since this version
             // was read.
             created_at_ms: created_at_ms.filter(|at| *at <= archived_at_ms),
+            first_seen_at_ms: None,
         };
         let written = match put_json(backend, &self.history_timestamp_key(name, etag)?, &record, None, cipher).await {
             Ok(Cas::Ok) => Ok(()),
@@ -757,7 +787,7 @@ impl Collection {
 
     /// The time recorded at `record_key` and the record's etag. One that doesn't
     /// open places nothing in time, so it is as good as none.
-    async fn recorded_times(
+    pub(crate) async fn recorded_times(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
@@ -797,6 +827,7 @@ impl Collection {
                     .into_iter()
                     .chain(created_at_ms)
                     .min(),
+                first_seen_at_ms: None,
             };
             if backend.get_uncached(&self.key(name)?).await?.1.as_deref() != Some(etag)
                 || stored.is_some_and(|stored| stored.archived_at_ms >= record.archived_at_ms)
@@ -912,18 +943,44 @@ impl Collection {
                 continue;
             }
             if let Some(record) = &archived.times {
-                let key = self.history_timestamp_key(name, &version)?;
-                // A `Conflict` is the same times, kept by an earlier attempt.
-                let _ = put_json(backend, &key, record, None, cipher).await?;
+                self.keep_times(backend, cipher, &self.history_timestamp_key(name, &version)?, record)
+                    .await?;
             }
             return Ok(version);
         }
         bail!("{name}: its history already holds {MAX_VALUES_PER_ETAG} different values under etag {etag}")
     }
 
+    /// Stores `record` at `record_key` unless the version has times already: they
+    /// are the same ones, kept by an earlier attempt. What a sweep wrote there
+    /// after finding the version still without them gives way.
+    async fn keep_times(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        record_key: &str,
+        record: &HistoryTimestamp,
+    ) -> Result<()> {
+        let mut replaced = None;
+        for attempt in 0..MAX_UPDATE_ATTEMPTS {
+            if put_json(backend, record_key, record, replaced.as_deref(), cipher).await? == Cas::Ok {
+                return Ok(());
+            }
+            let (stored, record_etag) = self.recorded_times(backend, cipher, record_key).await?;
+            let gives_way = stored.is_some_and(|stored| stored.first_seen_at_ms.is_some() && stored != *record);
+            if record_etag.is_some() && !gives_way {
+                return Ok(());
+            }
+            replaced = record_etag;
+            tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
+        }
+        bail!("too many CAS conflicts on {record_key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
+    }
+
     /// When the `etag` version of `name` was archived, if that's known --
     /// `None` if no companion timestamp was ever written or the version itself
-    /// doesn't exist. For a version that is still live, the last attempt to
+    /// doesn't exist, also once [`crate::gc::sweep`] has noted when it found the
+    /// version like that. For a version that is still live, the last attempt to
     /// replace or delete it. [`crate::snapshot::ReadSnapshot`] uses this to find the
     /// version that was live as of a given moment.
     pub async fn version_timestamp(
@@ -934,7 +991,9 @@ impl Collection {
         etag: &str,
     ) -> Result<Option<u64>> {
         let times = self.version_times(backend, cipher, name, etag).await?;
-        Ok(times.map(|times| times.archived_at_ms))
+        Ok(times
+            .filter(|times| times.first_seen_at_ms.is_none())
+            .map(|times| times.archived_at_ms))
     }
 
     /// [`Self::version_times`] for deciding by them whether to prune or to show
@@ -1516,7 +1575,8 @@ impl Collection {
     /// for one version at the same time may both answer `true`.
     ///
     /// Failing to remove the time record is no error: it holds nothing of the
-    /// value, and calling this again removes it.
+    /// value, and calling this again removes it, as does [`crate::gc::sweep`] with
+    /// [`crate::GcConfig::history_max_age`].
     ///
     /// # Errors
     ///
@@ -1776,24 +1836,29 @@ impl Collection {
     /// "rollback" method — restoring an old version is just [`Self::get_version`]
     /// followed by [`Self::put`], composed by the caller.
     pub async fn list_versions(&self, backend: &dyn Backend, name: &str) -> Result<Vec<String>> {
+        Ok(self.list_history(backend, name).await?.versions)
+    }
+
+    /// [`Self::list_versions`], with the times that have no version.
+    pub(crate) async fn list_history(&self, backend: &dyn Backend, name: &str) -> Result<HistoryListing> {
         let scan_prefix = format!("{}/", self.history_prefix(name)?);
-        let mut etags: Vec<String> = list_all_keys(backend, &scan_prefix)
-            .await?
-            .into_iter()
-            .filter_map(|key| {
-                let rest = key.strip_prefix(&scan_prefix)?;
-                // `.meta.json` companions carry `Self::version_timestamp`,
-                // not an archived value themselves. A `/` is the history of a
-                // name nested under this one: `history_key` lets no etag
-                // carry one.
-                if rest.contains('/') || rest.ends_with(".meta.json") {
-                    return None;
-                }
-                rest.strip_suffix(".json").map(str::to_string)
-            })
-            .collect();
-        etags.sort();
-        Ok(etags)
+        let mut versions = Vec::new();
+        let mut orphan_times = Vec::new();
+        for key in list_all_keys(backend, &scan_prefix).await? {
+            // A `/` is the history of a name nested under this one: `history_key`
+            // lets no etag carry one.
+            let Some(file) = key.strip_prefix(&scan_prefix).filter(|file| !file.contains('/')) else {
+                continue;
+            };
+            if let Some(version) = file.strip_suffix(".meta.json") {
+                orphan_times.push(version.to_string());
+            } else if let Some(version) = file.strip_suffix(".json") {
+                versions.push(version.to_string());
+            }
+        }
+        versions.sort();
+        orphan_times.retain(|version| versions.binary_search(version).is_err());
+        Ok(HistoryListing { versions, orphan_times })
     }
 
     /// Reads one archived version of `name`. `None` if that particular

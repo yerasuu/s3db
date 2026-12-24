@@ -479,8 +479,22 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   record was removed anyway, and without it no sweep ever pruned the version. The sweep
   counts it in `GcReport::history_versions_prune_failed`, with a warning in the log, and
   no longer in `history_versions_pruned`. Each version pruned costs one more list
-  request. Versions that already lost their record are still not pruned: remove them
-  with `list_versions` and `forget_history_version`.
+  request.
+
+- `gc::sweep` with `history_max_age` set prunes the archived versions that have no
+  record of when they were archived, left so by the failure above or by a lost reply,
+  which no sweep ever removed. The first sweep that finds one writes down when, counts
+  it in `GcReport::history_versions_dated`, and the version is pruned once
+  `history_max_age` has passed since then. `version_timestamp` still answers `None` for
+  it and a `ReadSnapshot` still passes over it. If that can't be written, it is counted
+  in `history_versions_date_failed`, with a warning in the log, and the next sweep tries
+  again. It costs one write per such version, once. Stop the sweeps of older versions
+  first: they would prune at once what this one has just dated.
+- `gc::sweep` with `history_max_age` set also deletes the record of when a version was
+  archived if the version itself is gone and the record is older than that. It takes
+  three reads and a conditional delete for each one. On a store without conditional
+  deletes they stay, with one warning per sweep: a plain delete could take the time of
+  a version archived at that moment.
 
 - `Collection::retry_pending_purge` no longer answers `true`, nor `gc::sweep` counts
   the delete in `tombstones_purged_now`, when a `restore` or a new `delete` changed
