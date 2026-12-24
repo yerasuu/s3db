@@ -19,6 +19,17 @@ assert_eq!(cipher.open("users/ann", &sealed)?, b"hello");
 
 `EncryptionMode::Disabled` stores plaintext and gives up tamper evidence along with confidentiality.
 
+## Before you use it
+
+- **Passphrases are not normalised.** The UTF-8 bytes given are used, so two Unicode forms of the same text derive
+  different keys. Normalise non-ASCII passphrases (NFC or NFKC) before passing them, always the same way.
+- **AES-256-GCM is limited to 2^32 seals per key** (random 96-bit nonce). A `Cipher` and its clones refuse to go past
+  it, but the count is in memory: every process, restart and newly built `Cipher` starts at zero. Carry the total over
+  with `nonces_issued` and `seed_nonces_issued`, or use the default XChaCha20-Poly1305 (192-bit nonce, not counted).
+  Each `seal` and each 4 MiB chunk of a stream counts.
+- **Lengths are not hidden.** A `seal`ed value is 41 bytes longer than its plaintext, or than its compressed form, and
+  says which algorithm sealed it and whether it was compressed. A stream carries its plaintext length in the clear.
+
 ## License
 
 AGPL-3.0-or-later. See `LICENSE`.

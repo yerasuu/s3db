@@ -100,8 +100,8 @@ A bucket written with encryption disabled isn't converted by turning it on: copy
 
 Values are encrypted and authenticated. The storage provider, or anyone who can access the bucket, still:
 
-- **sees** object names, index values (with raw or Base64 segments an e-mail index shows the addresses), sizes,
-  timestamps and expiry deadlines;
+- **sees** object names, indexed values, sizes, timestamps and expiry deadlines
+  ([details below](#what-can-be-read-without-the-key));
 - can **delete** objects, hide them from listings, or put back an **older version** of one, without being detected;
 - can **empty the bucket**, which `get_or_create_cipher` then initializes again as a new one, with no error. After
   the first run, open with `open_cipher` or `open_pinned_cipher` (below), which never create one.
@@ -128,6 +128,57 @@ let cipher = open_pinned_cipher(backend, CipherAlgorithm::default(), passphrase,
 ```
 
 The fingerprint isn't secret and survives `change_passphrase`. With `key_rotation`, use `KeyRing::fingerprint` and `open_pinned_keyring`, and store the fingerprint again after every `rotate`. A pin doesn't detect older versions of individual objects being served.
+
+### What can be read without the key
+
+Object keys are stored as they are, so listing the bucket shows:
+
+| Keys | What they show |
+|---|---|
+| `<prefix>/<name>.json` | collection prefix and entry name; blobs alike |
+| `<prefix>/.history/<name>/…`, `.deleted/`, `.created/` | which entries have archived versions, were deleted or were created |
+| `<prefix>/.expiry/<deadline>/<name>.json`, `.expiry-at/` | which entries expire, and when |
+| `<root>/<kind>/<value>.json` | each value in a `SecondaryIndex` or `ShardedIndex` (the latter under a shard directory) |
+| `<root>/<kind>/<value>/<member>.json` | every value of a `MultiIndex` with all its members: who is in which group |
+| `<prefix>/.parts/<name>/<time>-<random>/<part>` | when a blob was written and how many parts it has |
+| `<table>/sst/<time>-<random>.sst` | LSM table names and when each SSTable was written |
+| `.conf/backups/<id>/…` | backup ids and, again, the prefixes and names they hold |
+| `.conf/txn-update/.locks/<key>.json` | which keys a transaction holds, including one a crash left locked |
+
+Neither kind of index segment hides the value: `Segment::Raw` is the value itself and `Segment::Base64` is reversible
+encoding, not a hash. So an index on e-mail addresses lists every address. `#[derive(Entity)]` uses `Raw` unless told
+otherwise.
+
+Sizes are close to exact. Entries, index values and blob parts are not compressed: a sealed object is the length of its
+MessagePack form plus 41 bytes. LSM blocks may be compressed, and an SSTable shows how many blocks it has and how long
+each is; row keys and values are sealed. Each sealed object also says in the clear which algorithm sealed it and
+whether it was compressed. `.conf/encryption.json` is not encrypted: salts, wrapped keys and, for a keyring, key ids and
+when each was retired. The provider also sees every request, so it knows which objects are read and written, and when.
+
+Put nothing secret in a name, a prefix, an index value or a member.
+
+### Passphrases
+
+A passphrase is used as the UTF-8 bytes given: nothing is trimmed and **no Unicode normalisation** is applied. Text with
+non-ASCII characters can be written in more than one way that looks the same (`é` as one code point, or as `e` and a
+combining accent), and those derive different keys, so a passphrase typed on another system may not open the bucket.
+Normalise it, to NFC or NFKC, before every call that takes one, always the same way. For a bucket already created, the
+bytes used then are the passphrase. To move to the normalised form, call `bootstrap::change_passphrase` with the old
+bytes as the current passphrase. With a keyring, `rotate` to the normalised one; the old bytes stay needed, as the
+retired key's passphrase, until `reencrypt` and `forget_key` have removed that key.
+
+### AES-256-GCM nonce limit
+
+This only concerns AES-256-GCM. Its 96-bit nonce is random, so one key must not seal more than **2^32** (4,294,967,296)
+times; the default XChaCha20-Poly1305 has a 192-bit nonce and no limit is applied to it. A `Cipher` refuses to seal past
+2^32, but the count lives in memory: its clones share it, while every process, every restart and every `Cipher` built
+anew (another `get_or_create_cipher` or `KeyRing`) starts at zero. N writers can therefore seal N times as much under
+the same data key without any of them noticing. Every seal counts, among them each write attempt, each 4 MiB chunk of a
+stream and each LSM log record.
+
+To bound the total, persist `Cipher::nonces_issued` and restore it with `Cipher::seed_nonces_issued` before sealing
+anything, adding up all writers. Otherwise, if you can't estimate that the total stays far below the limit, use the
+default algorithm. `change_passphrase` keeps the data key, so it does not reset the total; a new data key does.
 
 ## Resilience stack (opt-in)
 

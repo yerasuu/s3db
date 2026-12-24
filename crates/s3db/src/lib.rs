@@ -7,6 +7,12 @@
 //! sizes and times are visible to the storage provider, so don't put in a name
 //! or an indexed field anything it must not see.
 //!
+//! Passphrases are not Unicode-normalised: normalise non-ASCII ones (NFC or
+//! NFKC) before passing them, or the same text may derive another key. With
+//! AES-256-GCM, the limit of 2^32 seals per key is counted per process, not
+//! per bucket (see [`cipher::Cipher::seed_nonces_issued`]). The README details
+//! both, and what each object key shows.
+//!
 //! [`backend::Backend`] is the storage abstraction every driver implements;
 //! [`cipher::Cipher`]/[`bootstrap`] handle encryption at rest (on unless
 //! [`cipher::EncryptionMode::Disabled`] is chosen); [`payload`] is the raw encrypted-object primitive everything else

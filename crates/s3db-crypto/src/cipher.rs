@@ -114,6 +114,11 @@ impl Cipher {
     /// Derives the encryption key from a passphrase + salt, sealing with the
     /// default algorithm -- see `crate::kdf` for the derivation itself and
     /// its fixed parameters, [`CipherAlgorithm`] for what "default" means.
+    ///
+    /// The passphrase is used as the UTF-8 bytes given, with no Unicode
+    /// normalisation: two ways of writing the same non-ASCII text derive
+    /// different keys. Normalise it (NFC or NFKC) before passing it, the same
+    /// way every time.
     pub fn derive(passphrase: &str, salt: &[u8; crate::kdf::SALT_LEN]) -> Result<Self> {
         Self::derive_with(passphrase, salt, CipherAlgorithm::default())
     }
