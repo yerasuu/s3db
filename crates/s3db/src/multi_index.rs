@@ -14,6 +14,9 @@
 //! <root>/<kind>/<encoded value>/<member>.json
 //! ```
 //!
+//! or, with [`Segment::Hashed`], `<root>/<kind>/.h1/<hash of the value>/<member>.json`:
+//! the value is hidden, the members and how many each value has are not.
+//!
 //! The obvious alternative — one object per value holding a list of members —
 //! is worse in all three ways that matter here. It grows past
 //! [`crate::MAX_OBJECT_BYTES`] on the first value with a few thousand
@@ -100,7 +103,11 @@ impl MultiIndex {
     /// can't match a sibling value whose encoded form starts with this one
     /// (`"ab"` vs `"ab1"`).
     pub fn members_prefix(&self, raw: &str) -> Result<String> {
-        Ok(format!("{}/{}/{}/", self.root, self.kind, self.segment.encode(raw)?))
+        Ok(format!(
+            "{}{}/",
+            self.segment.directory(&self.root, &self.kind),
+            self.segment.name(&self.root, &self.kind, raw)?
+        ))
     }
 
     /// Key recording that `member` has `raw`.

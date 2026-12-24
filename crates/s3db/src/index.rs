@@ -4,6 +4,9 @@
 //! builder, its own segment-encoding choice, and its own claim/conflict
 //! strategy.
 //!
+//! With [`Segment::Hashed`] the key is `{root}/{kind}/.h1/{hash(raw)}.json`,
+//! which doesn't show `raw`: see [`crate::index_hash`].
+//!
 //! [`SecondaryIndex::resolve_range`] is the one method here that isn't
 //! backend-agnostic: it needs a real ordered range scan
 //! ([`crate::range::RangeBackend`]) underneath, which today only
@@ -12,6 +15,7 @@
 use crate::backend::{Backend, Cas, is_permanent};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
+use crate::index_hash::IndexHasher;
 use crate::naming::validate_segment;
 use crate::payload::{decode, delete_confirmed, get_json, get_json_uncached, put_json};
 use crate::range::as_range;
@@ -67,7 +71,9 @@ impl IndexKey for u128 {
 }
 
 /// How a raw claim key becomes a safe path segment.
-#[derive(Debug, Clone, Copy)]
+///
+/// Not `Copy` since [`Self::Hashed`] holds a secret: clone it, which is cheap.
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Segment {
     /// `raw` must already be a safe path component (no `/`, `\`, control
@@ -86,9 +92,20 @@ pub enum Segment {
     /// not a hash: nothing here needs `raw` to stay secret. Safe by
     /// construction, so only an empty `raw` is rejected.
     Base64,
+    /// `raw` is named by a keyed hash of its bytes, 43 characters whatever its
+    /// length, which whoever lists the bucket can't turn back into the value
+    /// without the bucket's [`IndexHasher`]. See [`crate::index_hash`] for
+    /// what stays visible all the same.
+    ///
+    /// The entries live in a directory of their own under the index's prefix
+    /// (`<root>/<kind>/.h1/`), apart from any made with another variant: an
+    /// index changes to this one with `copy_to_hashed`. The hash can't be
+    /// reversed, so [`SecondaryIndex::resolve_range`] refuses it.
+    Hashed(IndexHasher),
 }
 
 impl Segment {
+    /// The reversible encodings, for the names this crate builds itself.
     pub(crate) fn encode(&self, raw: &str) -> Result<String> {
         // An empty segment makes `root/kind//`, which the `files` engine
         // collapses to the whole index: listing or clearing "" would reach
@@ -101,10 +118,38 @@ impl Segment {
                 validate_segment(raw, "index segment")?;
                 Ok(raw.to_string())
             }
-            Segment::Base64 => {
-                use base64::Engine;
-                Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw.as_bytes()))
+            Segment::Base64 => Ok(base64_segment(raw.as_bytes())),
+            Segment::Hashed(_) => bail!("a hashed index segment is named within its index, not on its own"),
+        }
+    }
+
+    /// Where the index `root`/`kind` keeps its entries, ending in `/`.
+    pub(crate) fn directory(&self, root: &str, kind: &str) -> String {
+        match self {
+            Segment::Raw | Segment::Base64 => format!("{root}/{kind}/"),
+            Segment::Hashed(hasher) => format!("{root}/{kind}/{}/", hasher.directory()),
+        }
+    }
+
+    /// What `raw` is called in [`Self::directory`].
+    pub(crate) fn name(&self, root: &str, kind: &str, raw: &str) -> Result<String> {
+        match self {
+            Segment::Raw | Segment::Base64 => self.encode(raw),
+            Segment::Hashed(hasher) => {
+                if raw.is_empty() {
+                    bail!("invalid index segment: must not be empty");
+                }
+                Ok(hasher.segment(root, kind, raw.as_bytes()))
             }
+        }
+    }
+
+    /// [`Self::name`] for the bytes of an [`IndexKey`]: base64 unless hashed,
+    /// since they are never already a safe path component.
+    fn name_of_bytes(&self, root: &str, kind: &str, raw: &[u8]) -> String {
+        match self {
+            Segment::Raw | Segment::Base64 => base64_segment(raw),
+            Segment::Hashed(hasher) => hasher.segment(root, kind, raw),
         }
     }
 
@@ -122,11 +167,17 @@ impl Segment {
                     .context("invalid base64 segment")?;
                 String::from_utf8(bytes).context("segment bytes aren't valid utf8")
             }
+            Segment::Hashed(_) => bail!("a hashed index segment can't be turned back into its value"),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+fn base64_segment(raw: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+}
+
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SecondaryIndex {
     pub root: &'static str,
@@ -140,12 +191,7 @@ impl SecondaryIndex {
     }
 
     pub fn key(&self, raw: &str) -> Result<String> {
-        Ok(format!(
-            "{}/{}/{}.json",
-            self.root,
-            self.kind,
-            self.segment.encode(raw)?
-        ))
+        Ok(format!("{}.json", self.segment_prefix(raw)?))
     }
 
     /// Same prefix as [`Self::key`], deliberately *without* the `.json`
@@ -157,7 +203,11 @@ impl SecondaryIndex {
     /// (`-` is below `.`) although `"2024"` sorts before it.
     /// [`Self::resolve_range`] makes up the difference.
     fn segment_prefix(&self, raw: &str) -> Result<String> {
-        Ok(format!("{}/{}/{}", self.root, self.kind, self.segment.encode(raw)?))
+        Ok(format!(
+            "{}{}",
+            self.segment.directory(self.root, self.kind),
+            self.segment.name(self.root, self.kind, raw)?
+        ))
     }
 
     /// The `raw` segment [`Self::segment_prefix`] came from, reversing
@@ -166,7 +216,7 @@ impl SecondaryIndex {
     /// [`Self::key`] would have taken, not a raw storage key.
     fn raw_from_key(&self, key: &str) -> Result<String> {
         let encoded = key
-            .strip_prefix(&format!("{}/{}/", self.root, self.kind))
+            .strip_prefix(&self.segment.directory(self.root, self.kind))
             .and_then(|s| s.strip_suffix(".json"))
             .with_context(|| format!("{key}: not a valid key for this index"))?;
         self.segment.decode(encoded)
@@ -388,15 +438,17 @@ impl SecondaryIndex {
     }
 
     /// Same key shape as [`Self::key`], but for an [`IndexKey`] instead of
-    /// an already-`&str` `raw` -- always base64 of [`IndexKey::key_bytes`],
-    /// regardless of this index's own [`Self::segment`] choice (that field
-    /// only governs the `&str`-based methods; a typed key never needed a
-    /// `Segment::Raw` option in the first place, since it's never already a
-    /// safe path component the way a validated `&str` can be).
+    /// an already-`&str` `raw` -- base64 of [`IndexKey::key_bytes`] under
+    /// both [`Segment::Raw`] and [`Segment::Base64`] (a typed key never needed
+    /// a `Segment::Raw` option in the first place, since it's never already a
+    /// safe path component the way a validated `&str` can be), and their hash
+    /// under [`Segment::Hashed`], where a `&str` and its bytes get the same key.
     pub fn key_typed(&self, raw: &(impl IndexKey + ?Sized)) -> String {
-        use base64::Engine;
-        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw.key_bytes());
-        format!("{}/{}/{encoded}.json", self.root, self.kind)
+        format!(
+            "{}{}.json",
+            self.segment.directory(self.root, self.kind),
+            self.segment.name_of_bytes(self.root, self.kind, &raw.key_bytes())
+        )
     }
 
     /// [`Self::claim_once`], for an [`IndexKey`] `raw`.
@@ -483,7 +535,8 @@ impl SecondaryIndex {
     /// (`docs/s3db-local-mode.md`'s whole point) and which can't. Requires
     /// [`Segment::Raw`]: [`Segment::Base64`] doesn't preserve `raw`'s own
     /// ordering, so a range bound over the encoded segment wouldn't mean
-    /// what a caller thinks it means.
+    /// what a caller thinks it means, and [`Segment::Hashed`] has no order
+    /// to offer at all.
     ///
     /// Callers own picking a `raw` representation that actually sorts the
     /// way they want (zero-padded decimal, ISO-8601 timestamp, ...) — this
@@ -497,7 +550,10 @@ impl SecondaryIndex {
         end_raw: &str,
     ) -> Result<Vec<(String, T)>> {
         if !matches!(self.segment, Segment::Raw) {
-            bail!("resolve_range needs Segment::Raw -- Segment::Base64 doesn't preserve the raw value's ordering");
+            bail!(
+                "resolve_range needs Segment::Raw -- Segment::Base64 and Segment::Hashed don't preserve the raw \
+                 value's ordering"
+            );
         }
         let range =
             as_range(backend).context("this backend has no native range capability (see docs/s3db-local-mode.md)")?;
@@ -532,7 +588,9 @@ impl SecondaryIndex {
             // The other side of the same mismatch: the scan includes a prefix
             // of `start_raw` whose suffix sorts it past the lower bound.
             let raw = self.raw_from_key(&key)?;
-            if raw.as_str() < start_raw {
+            // No value starts with a `.`: what does is the directory of this
+            // index's hashed entries, there while it is being moved to them.
+            if raw.as_str() < start_raw || raw.starts_with('.') {
                 continue;
             }
             let plain = cipher.open(&key, &sealed)?;

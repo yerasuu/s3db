@@ -5,7 +5,8 @@
 //!
 //! Only object bodies are encrypted. Object names, indexed values, members,
 //! sizes and times are visible to the storage provider, so don't put in a name
-//! or an indexed field anything it must not see.
+//! or an indexed field anything it must not see. [`Segment::Hashed`] keeps the
+//! indexed values out of the names; [`index_hash`] says what it leaves visible.
 //!
 //! Passphrases are not Unicode-normalised: normalise non-ASCII ones (NFC or
 //! NFKC) before passing them, or the same text may derive another key. With

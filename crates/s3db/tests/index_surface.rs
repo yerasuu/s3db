@@ -21,7 +21,7 @@ async fn an_empty_value_is_refused_instead_of_naming_the_whole_index() {
             let dir = tempfile::tempdir().unwrap();
             let b = backend(dir.path(), engine);
             let c = cipher();
-            let index = MultiIndex::new("works", "genre", segment);
+            let index = MultiIndex::new("works", "genre", segment.clone());
             index.add_member(&b, &c, "fantasy", "w1").await.unwrap();
 
             assert!(index.members(&b, &c, "").await.is_err(), "{engine:?} {segment:?}");
@@ -33,7 +33,7 @@ async fn an_empty_value_is_refused_instead_of_naming_the_whole_index() {
             );
             assert_eq!(index.members(&b, &c, "fantasy").await.unwrap(), ["w1"]);
 
-            let unique = SecondaryIndex::new("works", "slug", segment);
+            let unique = SecondaryIndex::new("works", "slug", segment.clone());
             assert!(unique.key("").is_err(), "{engine:?} {segment:?}");
         }
     }
