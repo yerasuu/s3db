@@ -1,41 +1,6 @@
 # Changelog
 
-## v0.7.2 - 2026-12-24
-
-### Upgrading and compatibility
-
-- No existing API is removed or changed, and no existing stored format changes.
-  The one addition to the bucket is `.conf/txn-update-aborted/`, see
-  Transactions.
-- Some calls that used to answer `Ok` or `Cas::Conflict` are now errors: a
-  retried delete that can't be confirmed; on the `files` engine, a write that
-  clashes with a key a transaction is writing; and on `s3`/`r2`, a streamed
-  upload sent whole four times without an answer within the new, shorter wait.
-  See Backends and Transactions.
-- Upgrade every process that shares a bucket or directory. One on v0.7.1 or
-  older doesn't recognise a rewritten entry that still has to be deleted, drops
-  the values its sweep can't write instead of setting them aside, and on the
-  `files` engine ignores the places a transaction has reserved.
-
-### Known limits
-
-- `SpooledBackend`: a creation that got no answer, but did land, is created again
-  by `recover_pending` if the key is deleted first. It can't be told from one
-  that never arrived.
-- An entry that `key_rotation::reencrypt` of v0.7.1 or older rewrote before being
-  killed may stay after an unconfirmed `delete`; so may one rewritten by a killed
-  `migrate_entries` with encryption off, if a sweep runs before the migration is
-  resumed. Delete it again.
-- The objects in `.conf/txn-update-aborted/` are never applied or deleted for
-  you.
-
-### New APIs
-
-- `s3db-crypto`: `Cipher::reseal_version` and `Cipher::is_reseal_of_version`
-  reseal an object so that whoever holds the key can later tell which version it
-  replaced. `s3db-crypto` now depends on `hmac` and `sha2` directly, and `s3db`
-  on `http-body` with the `streaming` feature; all three were already in the
-  dependency tree of `s3db`.
+## Unreleased
 
 ### Backends
 
@@ -103,19 +68,16 @@
   computed as in `reencrypt`. `Collection::restore` also works on such an entry
   after the migration was killed.
 
+### New APIs
+
+- `s3db-crypto`: `Cipher::reseal_version` and `Cipher::is_reseal_of_version`.
+
 ### Encryption
 
 - `get_or_create_cipher*` and `get_or_create_keyring*`: of several instances
   starting at once on a new bucket, one could fail with "refusing to initialize
   bucket encryption" because another had just set the bucket up. It now opens the
   bucket with the config the other one stored.
-
-### Documentation
-
-- Passphrases are not Unicode-normalised: normalise non-ASCII ones before passing
-  them. The AES-256-GCM limit of 2^32 seals per key is counted per process, not
-  per bucket. The `s3db` README now says both, and what object names and sizes
-  show to somebody without the key.
 
 ## v0.7.1 - 2026-12-24
 
