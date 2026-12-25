@@ -1046,7 +1046,8 @@ impl Collection {
 
     /// Stores `record` as the times of `version` unless it has some already: they
     /// are the same ones, kept by an earlier attempt. What a sweep wrote there
-    /// after finding the version still without them gives way.
+    /// after finding the version still without them gives way. So does a damaged
+    /// record, which would keep every sweep from ever pruning the version.
     async fn keep_times(
         &self,
         backend: &dyn Backend,
@@ -1063,12 +1064,18 @@ impl Collection {
             if kept == Cas::Ok {
                 return Ok(());
             }
-            let (stored, found) = self.recorded_times(backend, cipher, name, version).await?;
-            let gives_way = stored.is_some_and(|stored| stored.first_seen_at_ms.is_some() && stored != *record);
-            if found.is_some() && !gives_way {
-                return Ok(());
-            }
-            replaced = found;
+            replaced = match self.stored_times(backend, cipher, name, version).await? {
+                StoredTimes::Found { times, .. } if times.first_seen_at_ms.is_none() || times == *record => {
+                    return Ok(());
+                }
+                StoredTimes::Found { record: found, .. } => Some(found),
+                StoredTimes::Missing => None,
+                StoredTimes::Damaged { error, record: found } => {
+                    self.warn_undated(name, &error);
+                    Some(found)
+                }
+                StoredTimes::NewerFormat(error) => return Err(error),
+            };
             tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
         }
         bail!(

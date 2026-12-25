@@ -169,11 +169,12 @@ impl Collection {
     /// time to write. No two sealed objects are the same, with encryption disabled
     /// either, so this version doesn't go live again. Whoever replaced it had stored
     /// its archive before that, so the one missing now was removed on purpose. Only a
-    /// time that a sweep made up gives way to the backup's, which a plain delete could
-    /// take: that one stays, and it is an error. If `origin` doesn't tell, the value is
-    /// looked for before the delete too, and the time left alone if it is back. A
-    /// restore stores the value first, so the time can only be the backup's by the
-    /// delete if all of that restore of the version happens between the two requests.
+    /// time that a sweep made up, or a damaged one, gives way to the backup's, which a
+    /// plain delete could take. The first stays, and it is an error; the second is of
+    /// unknown `origin`. If that doesn't tell, the value is looked for before the
+    /// delete too, and the time left alone if it is back. A restore stores the value
+    /// first, so the time can only be the backup's by the delete if all of that restore
+    /// of the version happens between the two requests.
     pub(crate) async fn forget_times(
         &self,
         backend: &dyn Backend,

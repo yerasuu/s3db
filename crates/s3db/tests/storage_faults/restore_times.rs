@@ -4,13 +4,15 @@
 
 use crate::faulty::{Fault, Faulty, Op};
 use crate::history_undated::{
-    HOUR, UNREADABLE, WIDGETS, back_up, overwritten, remove, sweep_older_than, time_key, time_of, unreadable, value_key,
+    HOUR, UNREADABLE, WIDGETS, back_up, overwrite, overwritten, remove, sweep_older_than, time_key, time_of,
+    unreadable, value_key,
 };
 use anyhow::Result;
 use s3db::backup::{Destination, OnExisting, RestoreOptions, Source, restore_collection};
 use s3db::{Backend, BackupManifest, Cas, Cipher, ErrorKind, list_all_keys};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 const NEWER: &str = "newer format";
 
@@ -125,6 +127,36 @@ async fn a_damaged_time_in_the_backup_leaves_the_one_the_collection_has() {
 
     for (version, time) in backup.versions.iter().zip(times) {
         assert_eq!(time_of(live, &backup.cipher, version).await, time);
+    }
+}
+
+/// Left there, no sweep could ever tell the age of that version.
+#[tokio::test]
+async fn a_time_in_the_backup_replaces_a_damaged_one_of_the_collection() {
+    for what in UNREADABLE {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = Backup::new(dir.path()).await;
+        let live = backup.live.as_ref();
+        let version = &backup.versions[0];
+        let archived_at = time_of(live, &backup.cipher, version).await;
+        assert!(archived_at.is_some());
+        let key = time_key(version);
+        overwrite(live, &key, unreadable(what, &backup.cipher, &key)).await;
+        let before = live.get(&key).await.unwrap();
+
+        let restored = backup.restore(live).await;
+
+        if what == NEWER {
+            let error = restored.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{error:#}");
+            assert_eq!(live.get(&key).await.unwrap(), before);
+            continue;
+        }
+        assert!(restored.is_ok(), "{what}: {restored:?}");
+        assert_eq!(time_of(live, &backup.cipher, version).await, archived_at, "{what}");
+        let report = sweep_older_than(live, &backup.cipher, Duration::ZERO).await;
+        assert_eq!(report.history_times_unreadable, 0, "{what}");
+        assert!(live.get(&value_key(version)).await.unwrap().1.is_none(), "{what}");
     }
 }
 

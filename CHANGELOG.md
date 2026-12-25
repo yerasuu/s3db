@@ -400,6 +400,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   with that version. The same goes for the backup's manifest, also in `restore_blobs`,
   its tombstones, creation times and deadlines, and for the record of an unfinished
   restore, also in `abandon_restore`.
+- `restore_collection` replaces a damaged record of when a version was archived in the
+  destination with the one the backup has. It used to stay, and no `gc::sweep` ever
+  pruned that version.
 
 ### Backends
 

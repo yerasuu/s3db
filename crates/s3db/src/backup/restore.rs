@@ -176,7 +176,8 @@ async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_i
 /// may be damaged is the record of when a version was archived: the version comes
 /// back without that time, with a warning in the log. No
 /// [`crate::ReadSnapshot`] finds it then, and [`crate::gc::sweep`] counts its age
-/// from when it first sees it.
+/// from when it first sees it. A version that `collection` has already keeps the
+/// time it has there, unless that one is damaged and the backup's isn't.
 ///
 /// A collection that already holds entries is refused, unless `options` say
 /// [`OnExisting::Overwrite`]. Tombstones and archived versions alone don't count: a
@@ -218,7 +219,8 @@ async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_i
 ///
 /// [`crate::ErrorKind::Config`] if a newer version of this crate wrote the backup's
 /// manifest, one of its records or the record of a restore left unfinished here:
-/// restore with that version.
+/// restore with that version. Also if it wrote the time of one of these versions in
+/// `collection`, which is only found halfway and is left as it is.
 pub async fn restore_collection(
     source: Source<'_>,
     destination: Destination<'_>,
