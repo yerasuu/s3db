@@ -265,24 +265,39 @@ pub(crate) async fn set_expiry_ms(
     name: &str,
     expires_at_ms: u64,
 ) -> Result<()> {
-    let found = find_deadline(backend, collection, name, Read::Uncached).await?;
-    let is_new = found.etag.is_none() && found.layout == Layout::Usual;
-    match set_found(backend, cipher, collection, name, expires_at_ms, found).await {
-        // Not every store refuses to read a key that it refuses to write.
-        Err(error) if is_new && may_lack_room(name) && is_refused(&error) => {
-            let absent = Found {
-                layout: Layout::Short,
-                key: Layout::Short.key(&expiry_at_prefix(collection), name),
-                sealed: Vec::new(),
-                etag: None,
-            };
-            set_found(backend, cipher, collection, name, expires_at_ms, absent).await
+    let mut is_usual_refused = false;
+    let mut attempts = 0;
+    // CAS-with-reread, not a single blind attempt: a `Cas::Conflict` means a
+    // concurrent `set_expiry`/`clear_expiry` (or `expire_due`'s own claim,
+    // see `CLAIMED_FOR_PURGE_MS`) changed this name's reverse marker since
+    // it was read. Silently returning `Ok(())` on that (as this used to)
+    // would leave the caller believing its deadline is now live when the
+    // real one is whoever else's won.
+    while attempts < 3 {
+        // Looked up every time, not only read again: one that was cleared may have been
+        // set at its other key since, and writing here too would leave a second one
+        // that comes back when the first is cleared.
+        let mut found = find_deadline(backend, collection, name, Read::Uncached).await?;
+        if is_usual_refused && found.etag.is_none() {
+            found.layout = Layout::Short;
+            found.key = Layout::Short.key(&expiry_at_prefix(collection), name);
         }
-        set => set,
+        let is_new = found.etag.is_none() && found.layout == Layout::Usual;
+        match set_found(backend, cipher, collection, name, expires_at_ms, found).await {
+            Ok(Cas::Ok) => return Ok(()),
+            Ok(Cas::Conflict) => attempts += 1,
+            // Not every store refuses to read a key that it refuses to write.
+            Err(error) if is_new && may_lack_room(name) && is_refused(&error) => is_usual_refused = true,
+            Err(error) => return Err(error),
+        }
     }
+    crate::error::fail!(
+        Conflict,
+        "{name}: lost the race to set its expiry to {expires_at_ms}ms too many times, try again"
+    )
 }
 
-/// [`set_expiry_ms`] over what was found stored.
+/// One attempt of [`set_expiry_ms`], over what was found stored.
 async fn set_found(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -290,7 +305,7 @@ async fn set_found(
     name: &str,
     expires_at_ms: u64,
     found: Found,
-) -> Result<()> {
+) -> Result<Cas> {
     let Found {
         layout,
         key: reverse_key,
@@ -298,90 +313,56 @@ async fn set_found(
         etag,
     } = found;
     let entry_key = collection.key(name)?;
-
     let new_due = due_key(collection, name, layout, expires_at_ms)?;
-    let (mut previous_value, mut reverse_etag) = open_record::<ReverseMarker>(&reverse_key, (sealed, etag), cipher)?;
-    // CAS-with-reread, not a single blind attempt: a `Cas::Conflict` means a
-    // concurrent `set_expiry`/`clear_expiry` (or `expire_due`'s own claim,
-    // see `CLAIMED_FOR_PURGE_MS`) changed this name's reverse marker since
-    // the read above. Silently returning `Ok(())` on that (as this used to)
-    // would leave the caller believing its deadline is now live when the
-    // real one is whoever else's won.
-    for _ in 0..3 {
-        // `expire_due` has already committed to deleting this entry and is
-        // partway through doing so -- writing over the sentinel (whether
-        // that's this call's very first attempt, or a retry after losing a
-        // CAS to it) would make this call report `Ok(())` for a reschedule
-        // that the sweep's still-in-flight deletes are about to undo anyway,
-        // exactly the false success this marker exists to prevent (see
-        // `CLAIMED_FOR_PURGE_MS`'s own doc). The caller finds out now,
-        // honestly, instead of later discovering the entry is gone despite
-        // this "success".
-        // Unless what it is deleting is gone already: every delete of that
-        // sweep is bound to the old entry, and it stops when its claim is.
-        if is_claimed(backend, collection, name, &previous_value).await?
-            && !is_over(backend, &entry_key, previous_value.claim.as_ref()).await?
-        {
-            crate::error::fail!(
-                Conflict,
-                "{name}: an expiry sweep is currently purging this entry; retry once it's gone"
-            );
-        }
-        // Due marker before the reverse one: if this process dies in between, the
-        // worst case is a superseded marker that the sweep recognizes as stale,
-        // never an entry whose expiry was forgotten. A `Cas::Conflict` just means
-        // that an earlier attempt at the same deadline already created it. Not
-        // before the check above, which tells a claim of v0.6.3 from a deadline of
-        // `u64::MAX` by the marker this would create.
-        let _ = put_due(backend, cipher, &new_due, None).await?;
-        // A claim doesn't say which due marker is its own; the next sweep finds
-        // that one stale.
-        let old_due = if reverse_etag.is_some()
-            && previous_value.claim.is_none()
-            && previous_value.expires_at_ms != expires_at_ms
-        {
-            Some(
-                DueMarkerSeen::read(
-                    backend,
-                    due_key(collection, name, layout, previous_value.expires_at_ms)?,
-                )
-                .await?,
-            )
+    let (previous_value, reverse_etag) = open_record::<ReverseMarker>(&reverse_key, (sealed, etag), cipher)?;
+    // `expire_due` has already committed to deleting this entry and is
+    // partway through doing so -- writing over the sentinel (whether
+    // that's this call's very first attempt, or a retry after losing a
+    // CAS to it) would make this call report `Ok(())` for a reschedule
+    // that the sweep's still-in-flight deletes are about to undo anyway,
+    // exactly the false success this marker exists to prevent (see
+    // `CLAIMED_FOR_PURGE_MS`'s own doc). The caller finds out now,
+    // honestly, instead of later discovering the entry is gone despite
+    // this "success".
+    // Unless what it is deleting is gone already: every delete of that
+    // sweep is bound to the old entry, and it stops when its claim is.
+    if is_claimed(backend, collection, name, &previous_value).await?
+        && !is_over(backend, &entry_key, previous_value.claim.as_ref()).await?
+    {
+        crate::error::fail!(
+            Conflict,
+            "{name}: an expiry sweep is currently purging this entry; retry once it's gone"
+        );
+    }
+    // Due marker before the reverse one: if this process dies in between, the
+    // worst case is a superseded marker that the sweep recognizes as stale,
+    // never an entry whose expiry was forgotten. A `Cas::Conflict` just means
+    // that an earlier attempt at the same deadline already created it. Not
+    // before the check above, which tells a claim of v0.6.3 from a deadline of
+    // `u64::MAX` by the marker this would create.
+    let _ = put_due(backend, cipher, &new_due, None).await?;
+    // A claim doesn't say which due marker is its own; the next sweep finds
+    // that one stale.
+    let old_due =
+        if reverse_etag.is_some() && previous_value.claim.is_none() && previous_value.expires_at_ms != expires_at_ms {
+            let old_due = due_key(collection, name, layout, previous_value.expires_at_ms)?;
+            Some(DueMarkerSeen::read(backend, old_due).await?)
         } else {
             None
         };
-        match put_json(
-            backend,
-            &reverse_key,
-            &ReverseMarker {
-                format: RecordFormat::CURRENT,
-                expires_at_ms,
-                claim: None,
-            },
-            reverse_etag.as_deref(),
-            cipher,
-        )
-        .await?
-        {
-            Cas::Ok => {
-                renew_due(backend, cipher, &new_due).await?;
-                if let Some(old_due) = old_due {
-                    old_due.drop(backend).await;
-                }
-                return Ok(());
-            }
-            Cas::Conflict => {
-                let (fresh_value, fresh_etag) =
-                    get_record_or_default::<ReverseMarker>(backend, &reverse_key, cipher).await?;
-                previous_value = fresh_value;
-                reverse_etag = fresh_etag;
-            }
+    let marker = ReverseMarker {
+        format: RecordFormat::CURRENT,
+        expires_at_ms,
+        claim: None,
+    };
+    let stored = put_json(backend, &reverse_key, &marker, reverse_etag.as_deref(), cipher).await?;
+    if stored == Cas::Ok {
+        renew_due(backend, cipher, &new_due).await?;
+        if let Some(old_due) = old_due {
+            old_due.drop(backend).await;
         }
     }
-    crate::error::fail!(
-        Conflict,
-        "{name}: lost the race to set its expiry to {expires_at_ms}ms too many times, try again"
-    )
+    Ok(stored)
 }
 
 /// Writes a due marker. Its content only has to differ from any other's: on a

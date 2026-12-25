@@ -1163,3 +1163,74 @@ async fn a_half_done_expiry_is_no_deadline_of_the_entry_created_after_it() {
         assert_eq!(deadline, None, "{op:?} {key}");
     }
 }
+
+/// The deadline of a long name as in a bucket that was moved from a store with no room
+/// for the usual keys.
+async fn moved_deadline(backend: &Faulty, cipher: &Cipher, name: &str, ms: u64) {
+    put(backend, cipher, name, 1).await;
+    set_expiry(backend, cipher, &SESSIONS, name, at(ms)).await.unwrap();
+    for prefix in ["sessions/.expiry-at/", "sessions/.expiry/"] {
+        let usual = list_all_keys(backend, prefix).await.unwrap().remove(0);
+        let (record, _) = get_json::<serde_json::Value>(backend, &usual, cipher).await.unwrap();
+        let short = format!("{}/.time", usual.strip_suffix(".json").unwrap());
+        let moved = put_json(backend, &short, &record, None, cipher).await.unwrap();
+        assert_eq!(moved, Cas::Ok);
+        let _ = backend.delete(&usual).await.unwrap();
+    }
+}
+
+/// With one at each key, clearing the deadline would bring back the other.
+#[tokio::test]
+async fn a_long_name_whose_deadline_is_cleared_and_set_twice_at_once_has_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let name = "n".repeat(200);
+    let b = backend.as_ref();
+    moved_deadline(b, &cipher, &name, 1_000).await;
+    let (other, other_cipher, same) = (backend.sibling(), cipher.clone(), name.clone());
+    let meanwhile = async move {
+        let other = other.as_ref();
+        clear_expiry(other, &other_cipher, &SESSIONS, &same).await.unwrap();
+        set_expiry(other, &other_cipher, &SESSIONS, &same, at(1_200))
+            .await
+            .unwrap();
+    };
+    let short = format!("sessions/.expiry-at/{name}/.time");
+    backend.next(Op::Put, &short, Fault::After(Box::pin(meanwhile)));
+
+    set_expiry(b, &cipher, &SESSIONS, &name, at(1_500)).await.unwrap();
+
+    assert!(!backend.has_faults(), "the race was never set up");
+    assert_eq!(list_all_keys(b, "sessions/.expiry-at/").await.unwrap().len(), 1);
+    assert_eq!(expiry_of(b, &cipher, &SESSIONS, &name).await.unwrap(), Some(at(1_500)));
+    clear_expiry(b, &cipher, &SESSIONS, &name).await.unwrap();
+    assert_eq!(expiry_of(b, &cipher, &SESSIONS, &name).await.unwrap(), None);
+    assert_eq!(sweep(b, &cipher, &hard()).await.unwrap().expired, 0);
+    assert_eq!(value(b, &cipher, &name).await, Some(1));
+}
+
+/// Cleared and not set again meanwhile, it goes where every new one does.
+#[tokio::test]
+async fn a_deadline_set_as_that_of_a_moved_bucket_is_cleared_is_met() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let name = "n".repeat(200);
+    let b = backend.as_ref();
+    moved_deadline(b, &cipher, &name, 1_000).await;
+    let (other, other_cipher, same) = (backend.sibling(), cipher.clone(), name.clone());
+    let cleared = async move {
+        clear_expiry(other.as_ref(), &other_cipher, &SESSIONS, &same)
+            .await
+            .unwrap();
+    };
+    let short = format!("sessions/.expiry-at/{name}/.time");
+    backend.next(Op::Put, &short, Fault::After(Box::pin(cleared)));
+
+    set_expiry(b, &cipher, &SESSIONS, &name, at(1_500)).await.unwrap();
+
+    assert!(!backend.has_faults(), "the race was never set up");
+    let kept = list_all_keys(b, "sessions/.expiry-at/").await.unwrap();
+    assert_eq!(kept, [format!("sessions/.expiry-at/{name}.json")]);
+    assert_eq!(sweep(b, &cipher, &hard()).await.unwrap().expired, 1);
+    assert_eq!(value(b, &cipher, &name).await, None);
+}

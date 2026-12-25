@@ -780,7 +780,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   `<prefix>/.expiry-at/<name>/.time` and its due marker at
   `<prefix>/.expiry/<deadline>/<name>/.time`. Older releases don't see those, so there
   such an entry doesn't expire. With more than 100 bytes after the last `/`, looking for a
-  deadline that isn't there costs one more read.
+  deadline that isn't there costs one more read. In a bucket moved from such a store,
+  setting a deadline while another call clears it and sets it again doesn't leave one at
+  each key.
 - Of two deletes of different values of a name that ran at once and both died before
   recording theirs as done, `restore` brings back the later value and `gc::sweep` keeps
   its tombstone, by when each delete last found its value there. If the clocks of the two
