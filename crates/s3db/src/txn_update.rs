@@ -637,7 +637,8 @@ async fn apply_if_locked(
     // Lost the race twice: whoever is writing this key is doing so
     // continuously, and blindly looping would never terminate. Recovery will
     // finish the job.
-    bail!(
+    crate::error::fail!(
+        Conflict,
         "txn_update: {} is being written continuously by something that ignores transaction locks; \
          this transaction is committed and will be completed by recover_stale_updates",
         op.key

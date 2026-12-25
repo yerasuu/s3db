@@ -906,6 +906,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 
 ### Error kinds
 
+- `recover_stale_updates` giving up on a committed write because its key keeps
+  changing is `ErrorKind::Conflict`: call it again. `run_update` itself reports
+  such a transaction as `UpdateState::Unfinished`.
 - A value nested too deeply is `ErrorKind::InvalidInput` when it is written and
   `ErrorKind::Corrupt` when a stored one is read, instead of `ErrorKind::Other`.
 - Migrations: a `.schema.json` that opens but has the wrong shape, and an entry

@@ -3,7 +3,10 @@
 use crate::faulty::{Fault, Faulty, Op};
 use futures::FutureExt;
 use s3db::key_rotation::{forget_key, forget_key_unchecked, get_or_create_keyring, rotate};
-use s3db::{Backend, ErrorKind, INDEX_HASH_KEY, IndexHasher, SpooledBackend, WriterLease};
+use s3db::{
+    Backend, ErrorKind, INDEX_HASH_KEY, IndexHasher, SpooledBackend, UpdateOp, UpdateState, WriterLease, put_json,
+    recover_stale_updates, run_update,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -128,4 +131,27 @@ async fn a_renewal_that_loses_every_write_is_unconfirmed() {
     let error = lease.renew(backend.as_ref(), &cipher).await.unwrap_err();
     assert!(!backend.has_faults());
     assert_kind(&error, ErrorKind::Unconfirmed);
+}
+
+/// It already happened, so the sweep that can't finish it is one to call again.
+#[tokio::test]
+async fn a_committed_write_that_keeps_being_overtaken_is_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    const KEY: &str = "data/a.json";
+    let _ = put_json(backend.as_ref(), KEY, &1i64, None, &cipher).await.unwrap();
+    let (_, etag) = backend.get(KEY).await.unwrap();
+    backend.next(Op::Put, KEY, Fault::Fail);
+    let op = UpdateOp::update(KEY.into(), &2i64, etag.as_deref().unwrap()).unwrap();
+    let report = run_update(backend.as_ref(), &cipher, vec![op]).await.unwrap();
+    assert_eq!(report.state, UpdateState::Unfinished);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    contend(&backend, KEY, 2);
+    let error = recover_stale_updates(backend.as_ref(), &cipher, Duration::ZERO)
+        .await
+        .unwrap_err();
+
+    assert!(!backend.has_faults());
+    assert_kind(&error, ErrorKind::Conflict);
 }
