@@ -429,6 +429,14 @@ fn spool_owner(endpoint_url: Option<&str>, bucket: &str) -> String {
     format!("s3-{short}")
 }
 
+/// The owner that `name`, of a file for one store, starts with, if any. The shape is
+/// checked, as whoever renames a file may put a `-` anywhere.
+pub(crate) fn spool_owner_in(name: &str) -> Option<&str> {
+    let (owner, rest) = name.split_at_checked("s3-0123456789abcdef".len())?;
+    let digest = owner.strip_prefix("s3-")?;
+    (rest.starts_with('-') && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(owner)
+}
+
 /// Time limits for a call whose request carries `body_len` bytes and that the
 /// SDK may attempt `attempts` times.
 ///

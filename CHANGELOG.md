@@ -429,6 +429,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   A process that dies while writing one leaves a `.s3db-rejected-*.tmp` next to them,
   a copy that nothing needs: `recover_pending` and `reencrypt` delete it once it is a
   minute old and no process has it open.
+  You can rename the files in that directory: what they hold tells, and not their name.
+  On `s3`/`r2` they have a `store` field for that. Another file there that isn't one of
+  them only stops a rotation if it ends in `.json`; otherwise the log warns of it.
 - New `Backend::as_spool`, through which a key rotation finds that spool under the
   layers around it. **If you wrap the stack in a `Backend` of your own, forward it**
   (`self.inner.as_spool()`). The provided body returns `None`, right for a driver;

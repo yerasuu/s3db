@@ -8,6 +8,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt;
 
 /// Directory under the spool's root for the writes the store can never hold.
 const REJECTED_DIR: &str = "rejected";
@@ -19,6 +20,10 @@ const UNFINISHED: (&str, &str) = (".s3db-rejected-", ".tmp");
 /// A [`super::PendingWrite`] as it is set aside, for a person to read.
 #[derive(Serialize, Deserialize)]
 struct RejectedWrite {
+    /// Whose write it is, if the backend can name its store. The name of the file says
+    /// so too, but a person may change that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    store: Option<String>,
     key: String,
     expected_etag: Option<String>,
     /// Base64.
@@ -38,34 +43,15 @@ pub(crate) struct RejectedFile {
 
 /// What is in a file of the directory.
 pub(crate) enum Rejected {
-    /// Removed since it was listed, by whoever dealt with it.
-    Gone,
-    /// Not in the form this crate gives it.
+    /// No write of this store: another's, something else a person keeps there, or gone
+    /// since it was listed.
+    Nothing,
+    /// Named as this crate does, but not in the form it gives them.
     Damaged,
     File(RejectedFile),
 }
 
 impl RejectedFile {
-    pub(crate) async fn read(path: &Path) -> Result<Rejected> {
-        let raw = match tokio::fs::read(path).await {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Rejected::Gone),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
-        let Ok(write) = serde_json::from_slice::<RejectedWrite>(&raw) else {
-            return Ok(Rejected::Damaged);
-        };
-        let Ok(body) = BASE64.decode(&write.body) else {
-            return Ok(Rejected::Damaged);
-        };
-        Ok(Rejected::File(RejectedFile {
-            path: path.to_path_buf(),
-            raw,
-            write,
-            body,
-        }))
-    }
-
     pub(crate) fn key(&self) -> &str {
         &self.write.key
     }
@@ -189,8 +175,10 @@ impl WriteSpool {
         let root = self.root.clone();
         let dir = root.join(REJECTED_DIR);
         let path = dir.join(format!("{}.{EXTENSION}", self.owned_name(op_id)));
+        let store_name = self.owner.clone();
         tokio::task::spawn_blocking(move || -> Result<PathBuf> {
             let write = RejectedWrite {
+                store: store_name,
                 key: pending.key,
                 expected_etag: pending.expected_etag,
                 body: BASE64.encode(&pending.body),
@@ -220,10 +208,10 @@ impl SpooledBackend {
         }
     }
 
-    /// The files with the writes set aside for this backend's store, each with its
-    /// length, in the order of their names. As with the spool's own files, one that
-    /// names no store counts as this one's, and another store's is left out: it is
-    /// sealed under keys that say nothing about this bucket's.
+    /// The files that may hold a write set aside for this backend's store, each with
+    /// its length, in the order of their names, whatever a person has renamed them to:
+    /// [`Self::read_rejected`] tells what is in one. Only those named for another store
+    /// are left out, as they are sealed under keys that say nothing about this bucket's.
     pub(crate) async fn rejected_files(&self) -> Result<Vec<(PathBuf, u64)>> {
         let dir = self.spool.root.join(REJECTED_DIR);
         let listing = || format!("listing {}", dir.display());
@@ -235,11 +223,18 @@ impl SpooledBackend {
         let mut files = Vec::new();
         while let Some(entry) = entries.next_entry().await.with_context(listing)? {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some(EXTENSION) || !self.spool.may_adopt(&path) {
+            if is_unfinished(&path) || self.spool.is_named_for_another(&path) {
                 continue;
             }
-            match entry.metadata().await {
-                Ok(metadata) => files.push((path, metadata.len())),
+            let looked = async {
+                // Not the entry's own, which is the link's if it is one.
+                let metadata = tokio::fs::metadata(&path).await?;
+                let may_be_one = metadata.is_file() && (has_extension(&path) || starts_as_json(&path).await?);
+                std::io::Result::Ok(may_be_one.then_some(metadata.len()))
+            };
+            match looked.await {
+                Ok(Some(size)) => files.push((path, size)),
+                Ok(None) => not_a_write(&path),
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
             }
@@ -247,4 +242,60 @@ impl SpooledBackend {
         files.sort();
         Ok(files)
     }
+
+    /// What is in one of [`Self::rejected_files`]. As with the spool's own files, a
+    /// write that names no store counts as this one's.
+    pub(crate) async fn read_rejected(&self, path: &Path) -> Result<Rejected> {
+        let raw = match tokio::fs::read(path).await {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Rejected::Nothing),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let decoded = serde_json::from_slice::<RejectedWrite>(&raw)
+            .ok()
+            .and_then(|write| Some((BASE64.decode(&write.body).ok()?, write)));
+        let Some((body, write)) = decoded else {
+            if has_extension(path) {
+                return Ok(Rejected::Damaged);
+            }
+            not_a_write(path);
+            return Ok(Rejected::Nothing);
+        };
+        if write.store.is_some() && write.store != self.spool.owner {
+            return Ok(Rejected::Nothing);
+        }
+        Ok(Rejected::File(RejectedFile {
+            path: path.to_path_buf(),
+            raw,
+            write,
+            body,
+        }))
+    }
+}
+
+impl WriteSpool {
+    fn is_named_for_another(&self, path: &Path) -> bool {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        crate::s3::spool_owner_in(name).is_some_and(|owner| self.owner.as_deref() != Some(owner))
+    }
+}
+
+fn has_extension(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION))
+}
+
+/// Whether the file may be a JSON object, so that a large one that isn't, whatever it
+/// is, doesn't get read whole.
+async fn starts_as_json(path: &Path) -> std::io::Result<bool> {
+    let mut start = Vec::with_capacity(64);
+    let file = tokio::fs::File::open(path).await?;
+    file.take(64).read_to_end(&mut start).await?;
+    Ok(start.trim_ascii_start().starts_with(b"{"))
+}
+
+/// A person may keep anything there, so it stops nothing, but if it was a write once,
+/// nobody else says that it no longer counts.
+fn not_a_write(path: &Path) {
+    tracing::warn!(target: "s3db::spool", path = %path.display(), "not taken for a write set aside by the spool");
 }

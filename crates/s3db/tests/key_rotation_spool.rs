@@ -407,3 +407,66 @@ async fn a_file_left_half_written_is_removed_unless_in_use() {
     }
     assert!(rejected.join("0a.json").exists());
 }
+
+/// Whoever deals with them may rename them, and each may be the only copy of a value.
+#[tokio::test]
+async fn a_write_set_aside_is_known_by_what_it_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, old, old_cipher) = rotated(dir.path()).await;
+    let root = dir.path().join("spool");
+    let rejected = root.join("rejected");
+    std::fs::create_dir_all(rejected.join("dealt with.json")).unwrap();
+    let names = [
+        "0a",
+        "0b.JSON",
+        "0c.json.bak",
+        "a-b",
+        "for-ana 0d.json",
+        "s3-later.json",
+    ];
+    let mut renamed = names.map(|name| rejected.join(name));
+    renamed.sort();
+    for path in &renamed {
+        std::fs::write(path, write_of(&old_cipher, b"v")).unwrap();
+    }
+    let theirs = [("README", "ask Ana"), ("todo.txt", "{ nothing yet"), ("empty", "")];
+    for (name, text) in theirs {
+        std::fs::write(rejected.join(name), text).unwrap();
+    }
+    let backend = SpooledBackend::new(store, &root);
+
+    let usage = scan_key_usage(&backend, &ring, &old, "").await.unwrap();
+    assert_eq!(usage.set_aside_under_this_key, renamed);
+    assert_eq!(usage.set_aside_unreadable, [] as [PathBuf; 0]);
+    assert!(forget_key(&backend, &ring, &old).await.is_err());
+
+    let report = reencrypt(&backend, &ring, NO_LIMIT).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(report.set_aside_rewritten, renamed.len() as u64);
+    forget_key(&backend, &ring, &old).await.unwrap();
+    for (name, text) in theirs {
+        assert_eq!(std::fs::read_to_string(rejected.join(name)).unwrap(), text);
+    }
+}
+
+/// Several stores may share the directory, and the keys of one say nothing about what
+/// another's need, whatever its files are called by now.
+#[tokio::test]
+async fn a_renamed_write_of_another_store_is_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, old, _) = rotated(dir.path()).await;
+    let root = dir.path().join("spool");
+    let rejected = root.join("rejected");
+    std::fs::create_dir_all(&rejected).unwrap();
+    let stranger = Cipher::from_key(&Cipher::random_key().unwrap(), s3db::CipherAlgorithm::default());
+    let mut write: serde_json::Value = serde_json::from_str(&write_of(&stranger, b"v")).unwrap();
+    write["store"] = "s3-0123456789abcdef".into();
+    let file = rejected.join("renamed.json");
+    std::fs::write(&file, write.to_string()).unwrap();
+    let backend = SpooledBackend::new(store, &root);
+
+    let report = reencrypt(&backend, &ring, NO_LIMIT).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    forget_key(&backend, &ring, &old).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), write.to_string());
+}

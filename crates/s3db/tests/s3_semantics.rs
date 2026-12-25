@@ -1195,12 +1195,15 @@ async fn a_queued_write_to_a_key_the_server_rejects_is_set_aside() {
     assert!(!queued.exists());
 
     let mut kept = std::fs::read_dir(dir.path().join("spool/rejected")).unwrap();
-    let kept = std::fs::read(kept.next().unwrap().unwrap().path()).unwrap();
+    let file = kept.next().unwrap().unwrap();
+    let name = file.file_name().into_string().unwrap();
+    let store = name.rsplit_once('-').unwrap().0;
+    let kept = std::fs::read(file.path()).unwrap();
     let kept: serde_json::Value = serde_json::from_slice(&kept).unwrap();
     let body = base64::engine::general_purpose::STANDARD.encode(b"v");
     assert_eq!(
         kept,
-        serde_json::json!({ "key": long, "expected_etag": null, "body": body })
+        serde_json::json!({ "store": store, "key": long, "expected_etag": null, "body": body })
     );
 
     let sent = fake.count("");

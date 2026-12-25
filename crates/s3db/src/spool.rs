@@ -24,13 +24,17 @@
 //! to a file of its own in the `rejected` directory of the spool, logs that file as
 //! a warning and counts it in [`RecoveryReport::set_aside`]. No sweep looks at that
 //! file again and nothing deletes it; sweeps only delete there a
-//! `.s3db-rejected-*.tmp` that a process which died left half written. It is JSON, with the `key`, the `expected_etag`
-//! (`null` for a creation) and the `body` in base64, exactly as `put_cas` was given
-//! them; a sealed body only opens under that same key ([`crate::Cipher::open`]).
+//! `.s3db-rejected-*.tmp` that a process which died left half written. It is JSON,
+//! with the `key`, the `expected_etag` (`null` for a creation) and the `body` in
+//! base64, exactly as `put_cas` was given them, and on `s3`/`r2` a `store` that says
+//! whose write it is; a sealed body only opens under that same key
+//! ([`crate::Cipher::open`]).
 //! After a key rotation, [`crate::key_rotation::reencrypt`] seals the body again
 //! under the new data key, and [`crate::key_rotation::forget_key`] refuses while a
 //! file still needs the old one, or while a write is queued. Both only see the spool
-//! that the backend they get answers with ([`Backend::as_spool`]).
+//! that the backend they get answers with ([`Backend::as_spool`]). They go by what a
+//! file of that directory holds, so it can be renamed. One that isn't a write is left
+//! out with a warning, or counted as unreadable if its name ends in `.json`.
 //! Store its value under another key, or call `put_cas` with it again if the server
 //! takes the key by now, and then delete the file.
 //!
@@ -171,7 +175,7 @@ mod queued;
 mod rejected;
 
 pub(crate) use queued::Queued;
-pub(crate) use rejected::{Rejected, RejectedFile};
+pub(crate) use rejected::Rejected;
 
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_writes");
 const DB_EXTENSION: &str = "redb";

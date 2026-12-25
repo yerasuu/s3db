@@ -6,16 +6,9 @@ use super::reencrypt::Target;
 use super::{KeyUsageReport, ReencryptReport, SkipReason, stored};
 use crate::backend::Backend;
 use crate::cipher::Cipher;
-use crate::spool::{Rejected, RejectedFile};
+use crate::spool::Rejected;
 use anyhow::Result;
 use std::path::PathBuf;
-
-async fn files(backend: &dyn Backend) -> Result<Vec<(PathBuf, u64)>> {
-    match backend.as_spool() {
-        Some(spool) => spool.rejected_files().await,
-        None => Ok(Vec::new()),
-    }
-}
 
 /// Adds to `report` the files whose key starts with `prefix`, judged as
 /// [`super::usage`] does an object: `own` is the key in question, if the ring has
@@ -27,9 +20,12 @@ pub(super) async fn usage(
     prefix: &str,
     report: &mut KeyUsageReport,
 ) -> Result<()> {
-    for (path, _size) in files(backend).await? {
-        let file = match RejectedFile::read(&path).await? {
-            Rejected::Gone => continue,
+    let Some(spool) = backend.as_spool() else {
+        return Ok(());
+    };
+    for (path, _size) in spool.rejected_files().await? {
+        let file = match spool.read_rejected(&path).await? {
+            Rejected::Nothing => continue,
             Rejected::Damaged => {
                 report.set_aside_unreadable.push(path);
                 continue;
@@ -53,8 +49,11 @@ pub(super) async fn usage(
 /// The files with a write in a format this release reads but no longer writes.
 pub(crate) async fn in_older_formats(backend: &dyn Backend) -> Result<Vec<PathBuf>> {
     let mut older = Vec::new();
-    for (path, _size) in files(backend).await? {
-        if let Rejected::File(file) = RejectedFile::read(&path).await?
+    let Some(spool) = backend.as_spool() else {
+        return Ok(older);
+    };
+    for (path, _size) in spool.rejected_files().await? {
+        if let Rejected::File(file) = spool.read_rejected(&path).await?
             && !stored::in_current_format(file.key(), file.body())
         {
             older.push(path);
@@ -71,16 +70,17 @@ pub(super) async fn reencrypt(
     max_bytes: u64,
     report: &mut ReencryptReport,
 ) -> Result<()> {
-    if let Some(spool) = backend.as_spool() {
-        spool.remove_unfinished_files().await;
-    }
-    for (path, size) in files(backend).await? {
+    let Some(spool) = backend.as_spool() else {
+        return Ok(());
+    };
+    spool.remove_unfinished_files().await;
+    for (path, size) in spool.rejected_files().await? {
         if size > max_bytes {
             report.set_aside_skipped.push((path, SkipReason::TooLarge));
             continue;
         }
-        let file = match RejectedFile::read(&path).await? {
-            Rejected::Gone => continue,
+        let file = match spool.read_rejected(&path).await? {
+            Rejected::Nothing => continue,
             // Nothing says that it is in an older format, as with such an object.
             Rejected::Damaged if matches!(target, Target::CurrentFormat) => continue,
             Rejected::Damaged => {
