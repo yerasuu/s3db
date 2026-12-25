@@ -468,9 +468,9 @@ fn unleased(backend: Arc<dyn Backend>, dir: &Path) -> TableConfig {
     TableConfig::new(backend, cipher(), "t", dir.join("single.wal"))
 }
 
-async fn refusal(backend: Arc<dyn Backend>, dir: &Path) -> String {
+async fn refusal(backend: Arc<dyn Backend>, dir: &Path) -> anyhow::Error {
     let opened = Table::open(unleased(backend, dir), WriterAccess::SingleProcess).await;
-    format!("{:#}", opened.err().expect("opened as the only writer"))
+    opened.err().expect("opened as the only writer")
 }
 
 /// Saying that no other process writes the table is no reason to believe it
@@ -482,6 +482,8 @@ async fn a_single_process_writer_is_refused_while_a_lease_is_live() {
     let _lease = backend.acquire(TTL).await.unwrap();
 
     let error = refusal(backend.clone(), dir.path()).await;
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{error:#}");
+    let error = format!("{error:#}");
     assert!(error.contains("first") && error.contains("lease"), "{error}");
     assert!(!dir.path().join("single.wal").exists());
 }
@@ -496,6 +498,7 @@ async fn a_cached_absent_lease_does_not_hide_a_live_one() {
     let _lease = backend.acquire(TTL).await.unwrap();
 
     let error = refusal(cache, dir.path()).await;
+    let error = format!("{error:#}");
     assert!(error.contains("first"), "{error}");
 }
 
@@ -525,6 +528,7 @@ async fn a_single_process_writer_is_refused_when_the_lease_cannot_be_read() {
     let backend = Arc::new(Overtaken::new(dir.path(), "nobody"));
     backend.fail_next_read.store(true, Ordering::SeqCst);
     let error = refusal(backend.clone(), dir.path()).await;
+    let error = format!("{error:#}");
     assert!(error.contains("connection reset"), "{error}");
 
     for damaged in [b"not a lease".to_vec(), Vec::new()] {
@@ -535,6 +539,7 @@ async fn a_single_process_writer_is_refused_when_the_lease_cannot_be_read() {
             .await
             .unwrap();
         let error = refusal(backend.clone(), dir.path()).await;
+        let error = format!("{error:#}");
         assert!(error.contains("WRITER-LEASE.json"), "{error}");
     }
     assert!(!dir.path().join("single.wal").exists());

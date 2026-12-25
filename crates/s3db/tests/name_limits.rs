@@ -1,6 +1,7 @@
 //! A name over the limit can't be given to anything new, and whatever an
 //! earlier version stored under one stays as usable as before.
 
+use s3db::ErrorKind;
 use s3db::atomic::{BatchOutcome, PointerPut, RowPut, put_with_index};
 use s3db::backup::{
     BackupOptions, BlobSource, Destination, RestoreOptions, Source, backup_blobs, backup_collection, restore_blobs,
@@ -31,6 +32,7 @@ fn long_name() -> String {
 }
 
 fn assert_too_long(error: anyhow::Error) {
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{error:#}");
     let error = error.to_string();
     assert!(
         error.contains("513 bytes") && error.contains("512-byte limit"),

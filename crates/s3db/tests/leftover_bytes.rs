@@ -5,6 +5,7 @@
 //! Mostly with encryption disabled: otherwise such damage doesn't get past
 //! authentication.
 
+use s3db::ErrorKind;
 use s3db::migrate::migrate_entries;
 use s3db::{
     Backend, Cas, Cipher, Collection, CompressionStrategy, LocalBackend, LocalEngine, LocalParams, Rewrite, Table,
@@ -108,7 +109,8 @@ async fn one_flipped_bit_does_not_empty_a_block() {
 
     let config = TableConfig::new(backend.clone(), cipher.clone(), "t", dir.path().join("t.wal"));
     let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
-    assert!(table.get(b"a").await.is_err());
+    let error = table.get(b"a").await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
     assert!(table.scan(None, None).await.is_err());
     table.put(b"b".to_vec(), vec![2]).await.unwrap();
     table.flush().await.unwrap().unwrap();
