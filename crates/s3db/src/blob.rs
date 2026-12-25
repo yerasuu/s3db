@@ -42,7 +42,7 @@
 //! `put_stream`/`get_stream` are for; this is for the wide middle ground
 //! between one object and a file.
 
-use crate::backend::{Backend, Cas, delete_entry};
+use crate::backend::{Backend, Cas, delete_entry, is_clash, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, UPDATE_BASE_BACKOFF};
@@ -295,7 +295,15 @@ impl Blob {
             written_at_ms: now_ms(),
         };
         let manifest_key = self.manifest_key(name)?;
-        let mut cas = put_json(backend, &manifest_key, &manifest, expected_etag, cipher).await?;
+        let mut cas = match put_json(backend, &manifest_key, &manifest, expected_etag, cipher).await {
+            // The store will never have it there, so nothing can name these parts. After any
+            // other error the manifest may have landed.
+            Err(error) if is_refused(&error) || is_clash(&error) => {
+                let _ = sweep_prefix(backend, &format!("{}/{generation}/", self.parts_prefix(name)?)).await;
+                return Err(error);
+            }
+            written => written?,
+        };
         if cas == Cas::Conflict {
             // Perhaps with this very write, landed without a reply and sent
             // again: deleting its parts would destroy the blob now stored.

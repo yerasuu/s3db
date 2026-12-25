@@ -490,6 +490,8 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   on the `files` engine, one with a suffix like `/.conf/config.json`.
 - For the same reason a backup on the `files` engine can hold both an entry with more than
   100 bytes in the last part of its name and one named `<name>.json/<other>`.
+- `Blob::put` removes the parts it wrote when the store refuses the blob for its name. They
+  stayed until `sweep_orphan_parts`.
 - `restore_collection` refuses before writing anything a backup with a tombstone that
   isn't the one its key says. It was found out halfway.
 

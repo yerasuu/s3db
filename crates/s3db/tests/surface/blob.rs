@@ -413,3 +413,19 @@ async fn an_orphan_sweep_refuses_a_minimum_age_below_the_floor() {
     let error = all.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{error:#}");
 }
+
+/// Its parts have room where its manifest, with `.json` after the name, has none.
+#[tokio::test]
+async fn a_blob_whose_name_the_store_refuses_leaves_no_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = test_backend_and_cipher(dir.path());
+
+    let refused = blob()
+        .put(backend.as_ref(), &cipher, &"n".repeat(242), &body_of(5000), None)
+        .await
+        .unwrap_err();
+
+    assert_eq!(ErrorKind::of(&refused), ErrorKind::Refused, "{refused:#}");
+    let left = s3db::list_all_keys(backend.as_ref(), "").await.unwrap();
+    assert_eq!(left, Vec::<String>::new());
+}
