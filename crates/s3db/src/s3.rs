@@ -62,8 +62,6 @@ mod upload;
 
 use crate::backend::{Backend, Cas, DeleteOutcome};
 use crate::config::{R2Params, S3Params};
-#[cfg(feature = "streaming")]
-use anyhow::bail;
 use anyhow::{Context, Result};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::client::customize::CustomizableOperation;
@@ -849,7 +847,8 @@ impl Backend for S3Backend {
             .with_context(|| format!("verifying {key} just uploaded to S3"))?;
         let actual_len = head.content_length().unwrap_or(-1);
         if actual_len != expected_len as i64 {
-            bail!(
+            crate::error::fail!(
+                Unconfirmed,
                 "incomplete upload of {key}: the S3 provider acknowledged the upload but the \
                  object ended up at {actual_len} bytes, {expected_len} were uploaded \
                  (check the S3 endpoint/proxy, this isn't a local network issue)"

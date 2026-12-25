@@ -10,7 +10,7 @@ use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::index::Segment;
 use crate::payload::{get_record, put_json};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::borrow::Cow;
 use std::collections::HashSet;
 
@@ -135,7 +135,12 @@ pub async fn restore_blobs(
     let (manifest, _) =
         get_record::<BackupManifest>(source.backend.as_ref(), &manifest_key(view.prefix()), source.cipher)
             .await?
-            .with_context(|| format!("no backup {backup_id} found for blobs {}", blobs.prefix()))?;
+            .ok_or_else(|| {
+                crate::error::ErrorKind::NotFound.tag(anyhow::anyhow!(
+                    "no backup {backup_id} found for blobs {}",
+                    blobs.prefix()
+                ))
+            })?;
 
     let mut names = view.list_names(source.backend.as_ref()).await?;
     if names.len() != manifest.entity_count {
@@ -148,7 +153,9 @@ pub async fn restore_blobs(
     }
     let backed_up = async |name: &str| {
         let body = view.get_uncached(source.backend, source.cipher, name).await?.0;
-        body.with_context(|| format!("blob {name}: vanished from backup {backup_id}"))
+        body.ok_or_else(|| {
+            crate::error::ErrorKind::Corrupt.tag(anyhow::anyhow!("blob {name}: vanished from backup {backup_id}"))
+        })
     };
     let (backend, cipher) = (destination.backend, destination.cipher);
     match options.on_existing {

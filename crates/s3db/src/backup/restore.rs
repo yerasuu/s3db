@@ -16,7 +16,7 @@ use crate::collection::Tombstone;
 use crate::payload::{delete_confirmed, delete_unchanged, get_cached_record, get_record, put_json};
 use crate::record_format::RecordFormat;
 use crate::ttl;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 /// Entities/tombstones restored per page, and per cursor checkpoint --
@@ -232,7 +232,12 @@ pub async fn restore_collection(
     let (dest_backend, dest_cipher) = (destination.backend, destination.cipher);
     let (manifest, prefix) = find_backup(backup_backend, backup_cipher, backup_id, &collection.prefix)
         .await?
-        .with_context(|| format!("no backup {backup_id} found for collection {}", collection.prefix))?;
+        .ok_or_else(|| {
+            crate::error::ErrorKind::NotFound.tag(anyhow::anyhow!(
+                "no backup {backup_id} found for collection {}",
+                collection.prefix
+            ))
+        })?;
     // A `Collection` over the backup's own nested prefix. `backup_collection`
     // always writes `{prefix}/{name}.json`, flat, whatever suffix or key
     // entropy the live collection has, so this must not inherit either: with
@@ -433,7 +438,12 @@ pub async fn abandon_restore(
     let key = restore_progress_key(collection);
     let (abandoned, etag) = get_record::<RestoreProgress>(dest_backend, &key, dest_cipher)
         .await?
-        .with_context(|| format!("abandon_restore: {} has no unfinished restore", collection.prefix))?;
+        .ok_or_else(|| {
+            crate::error::ErrorKind::NotFound.tag(anyhow::anyhow!(
+                "abandon_restore: {} has no unfinished restore",
+                collection.prefix
+            ))
+        })?;
     // A checked plain delete will do where there is no conditional one, because a
     // newer cursor is all it can take, never an entry. Checkpoints are conditional
     // writes, so the restore it was of fails at its next one, as if abandoned a moment

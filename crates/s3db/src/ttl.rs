@@ -239,9 +239,9 @@ pub async fn set_expiry(
     name: &str,
     expires_at: SystemTime,
 ) -> Result<()> {
-    let since_epoch = expires_at
-        .duration_since(UNIX_EPOCH)
-        .with_context(|| format!("{name}: its expiry can't be before 1970"))?;
+    let since_epoch = expires_at.duration_since(UNIX_EPOCH).map_err(|e| {
+        crate::error::ErrorKind::InvalidInput.context(e, format!("{name}: its expiry can't be before 1970"))
+    })?;
     set_expiry_ms(backend, cipher, collection, name, whole_ms(since_epoch)).await
 }
 

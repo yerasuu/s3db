@@ -226,6 +226,18 @@ async fn a_write_to_a_key_too_long_for_s3_is_never_sent() {
 
 #[cfg(feature = "streaming")]
 #[tokio::test]
+async fn an_upload_that_ends_up_short_is_unconfirmed() {
+    // The upload is acknowledged, and the object asked for after it is a byte long.
+    let (backend, _) = server(|n| (200, if n == 0 { String::new() } else { "x".to_string() })).await;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    std::fs::write(&source, b"four").unwrap();
+    let error = backend.put_stream("k", &source).await.unwrap_err();
+    assert_eq!(s3db::ErrorKind::of(&error), s3db::ErrorKind::Unconfirmed, "{error:#}");
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test]
 async fn an_upload_to_a_key_too_long_for_s3_is_never_sent() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source");

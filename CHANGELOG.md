@@ -902,6 +902,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - Encryption config: a damaged one is `ErrorKind::Corrupt`. `change_passphrase`,
   `rotate` and `migrate_unwrapped_meta` on a bucket never bootstrapped, and a
   retired key with no passphrase supplied, are `ErrorKind::Config`.
+- A backup that isn't there to restore, and `abandon_restore` with nothing
+  unfinished, are `ErrorKind::NotFound`. `set_expiry` with a deadline before 1970 is
+  `ErrorKind::InvalidInput`, and an S3 upload the endpoint acknowledged but didn't
+  store whole is `ErrorKind::Unconfirmed`.
 
 ### New APIs
 
