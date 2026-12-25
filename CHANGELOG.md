@@ -119,7 +119,11 @@
     in the middle of an acknowledged one, which passed for a write interrupted by a
     crash. One that was interrupted is still dropped, as before. If the disk or a
     virtual machine confirms writes that it doesn't keep, a power loss can now
-    stop a table from opening. `Table::salvage_log` returns the rows still there.
+    stop a table from opening. `Table::salvage_log` returns the rows still there,
+    and `TableConfig::accept_lost_records` (off by default) opens the table without
+    what is missing at the end.
+  - An open that refuses the log no longer takes the table first. Before, every
+    later open of that log was refused too, as older than another writer's.
   - What it can't tell: the loss of only the very last write, if the power also went
     right after it; a log emptied, deleted or cut within its first bytes; and an older
     copy of the whole file.

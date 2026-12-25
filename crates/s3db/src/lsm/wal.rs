@@ -434,6 +434,30 @@ async fn log_files(path: &Path) -> Result<(WalLock, Vec<(PathBuf, Vec<u8>)>)> {
     Ok((lock, read))
 }
 
+/// Fails as [`Wal::recover`] would refuse the log at `path`, writing and creating
+/// nothing.
+pub(super) async fn check_log(path: &Path, cipher: &Cipher, aad: &str, accept_lost: bool) -> Result<()> {
+    let bytes = match fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("reading WAL {}", path.display())),
+    };
+    let decoded = decode_log(path, &bytes, cipher, aad)?;
+    ensure_nothing_lost(path, decoded.missing, accept_lost)
+}
+
+fn ensure_nothing_lost(path: &Path, missing: u64, accept_lost: bool) -> Result<()> {
+    crate::error::check!(
+        Corrupt,
+        missing == 0 || accept_lost,
+        "WAL {} has lost {missing} acknowledged record(s) at its end: it was cut short, or the disk dropped \
+         writes it had confirmed. Table::salvage_log returns the rows still in it; move the file away to open the \
+         table without them, or set TableConfig::accept_lost_records",
+        path.display()
+    );
+    Ok(())
+}
+
 /// Both files of the log at `path`, as [`heal_rotating_wal`] and [`Wal::recover`]
 /// would leave them, without writing to either.
 pub(super) async fn read_log(path: &Path, cipher: &Cipher, aad: &str) -> Result<LogContents> {
@@ -549,7 +573,15 @@ impl Wal {
     /// append cuts it off, not this: the table may still refuse the log, whose
     /// file is then all there is to examine. Errors on a damaged log, leaving the
     /// file untouched. `lock` is the one on `path`.
-    pub(super) async fn recover(lock: WalLock, path: PathBuf, cipher: Cipher, aad: String) -> Result<RecoveredWal> {
+    /// With `accept_lost`, a log short of acknowledged records at its end is
+    /// opened all the same, see [`super::TableConfig::accept_lost_records`].
+    pub(super) async fn recover(
+        lock: WalLock,
+        path: PathBuf,
+        cipher: Cipher,
+        aad: String,
+        accept_lost: bool,
+    ) -> Result<RecoveredWal> {
         let mut options = OpenOptions::new();
         options.create(true).append(true);
         // Owner-only: the frames are sealed, but the file's existence and
@@ -573,19 +605,21 @@ impl Wal {
             missing,
             ..
         } = decode_log(&path, &bytes, &cipher, &aad)?;
-        crate::error::check!(
-            Corrupt,
-            missing == 0,
-            "WAL {} has lost {missing} acknowledged record(s) at its end: it was cut short, or the disk dropped \
-             writes it had confirmed. Table::salvage_log returns the rows still in it; move the file away to open the \
-             table without them",
-            path.display()
-        );
+        ensure_nothing_lost(&path, missing, accept_lost)?;
+        if missing > 0 {
+            tracing::warn!(
+                target: "s3db::lsm",
+                path = %path.display(),
+                missing_records = missing,
+                "opening a log that has lost acknowledged writes at its end, as asked"
+            );
+        }
         let header = match header {
             // It may have one record more than it counts.
+            // Fewer records than were carried over is only possible with some lost.
             Some(header) => Some(Header {
-                numbered: records - header.carried,
-                ..header
+                carried: header.carried.min(records),
+                numbered: records - header.carried.min(records),
             }),
             None if intact_len == 0 => Some(Header::default()),
             None => None,

@@ -11,7 +11,7 @@ const TEST_AAD: &str = "tables/widgets\0lsm-wal";
 
 async fn open_log(path: PathBuf, cipher: Cipher, aad: String) -> Result<Wal> {
     let lock = WalLock::acquire(&path).await?;
-    Ok(Wal::recover(lock, path, cipher, aad).await?.wal)
+    Ok(Wal::recover(lock, path, cipher, aad, false).await?.wal)
 }
 
 /// The rows a log describes, without cutting off its torn tail.

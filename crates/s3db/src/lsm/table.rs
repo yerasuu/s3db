@@ -77,6 +77,14 @@ pub struct TableConfig {
     /// exist under it, any more than there's one for retroactively
     /// re-encoding old blocks.
     pub schema: Option<Schema>,
+    /// `false` (the default): [`Table::open`] refuses a local log that has lost
+    /// acknowledged records at its end, so that nobody carries on without
+    /// noticing. `true`: it opens with the rows that are left and logs a warning;
+    /// what was lost is gone from the next write on. For a disk or a VM that
+    /// confirms writes it doesn't keep, where a power cut would otherwise keep
+    /// the table closed until the log is moved away. Damage before the end of the
+    /// log is refused either way.
+    pub accept_lost_records: bool,
 }
 
 impl TableConfig {
@@ -89,7 +97,15 @@ impl TableConfig {
             flush_threshold_bytes: DEFAULT_FLUSH_THRESHOLD_BYTES,
             rows_per_block: DEFAULT_ROWS_PER_BLOCK,
             schema: None,
+            accept_lost_records: false,
         }
+    }
+
+    /// Sets [`Self::accept_lost_records`].
+    #[must_use]
+    pub fn accepting_lost_records(mut self) -> Self {
+        self.accept_lost_records = true;
+        self
     }
 
     pub fn with_flush_threshold_bytes(mut self, bytes: usize) -> Self {
@@ -304,6 +320,10 @@ impl Table {
         let aad = super::wal::wal_aad(&config.root);
         // Before healing, which already replaces the file.
         let lock = WalLock::acquire(&config.wal_path).await?;
+        // Before the table is claimed: an open that claimed it and then refused the
+        // log would leave its rows looking older than another writer's, and every
+        // later open would refuse them for that.
+        super::wal::check_log(&config.wal_path, &config.cipher, &aad, config.accept_lost_records).await?;
         // Not before the lock: a second open of the same log fails, and mustn't
         // replace the handle that has it.
         let (mut lease, leased) = match access {
@@ -316,7 +336,14 @@ impl Table {
         manifest::evict(config.backend.as_ref(), &config.root);
         let (manifest, _) = manifest::load(config.backend.as_ref(), &config.cipher, &config.root).await?;
         super::wal::heal_rotating_wal(&config.wal_path, &config.cipher, &aad).await?;
-        let mut recovered = Wal::recover(lock, config.wal_path.clone(), config.cipher.clone(), aad).await?;
+        let mut recovered = Wal::recover(
+            lock,
+            config.wal_path.clone(),
+            config.cipher.clone(),
+            aad,
+            config.accept_lost_records,
+        )
+        .await?;
         settle_generation(&mut recovered, &manifest.generation, &mut lease)
             .await
             .with_context(|| format!("{}: opening the log {}", config.root, config.wal_path.display()))?;

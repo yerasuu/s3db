@@ -369,3 +369,39 @@ async fn reading_a_cut_log_changes_nothing() {
     assert_eq!(host.log(), cut);
     assert_eq!(names(host.0.path()), before);
 }
+
+/// Asked to, a table opens without what its log has lost, and what it then
+/// writes counts from there.
+#[tokio::test]
+async fn a_table_told_to_accept_the_loss_opens_and_goes_on() {
+    for mid_record in [false, true] {
+        // A host each: the second open of the first would leave this log stale.
+        let host = Host::new();
+        let table = host.open().await;
+        put(&table, "a").await;
+        put(&table, "b").await;
+        drop(table);
+        let whole = host.log();
+        let ends = ends(&whole);
+        let cut = if mid_record {
+            whole.len() - 1
+        } else {
+            ends[ends.len() - 2]
+        };
+
+        host.refuses(&whole[..cut], "a lost record").await;
+
+        let config = host.config().accepting_lost_records();
+        let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+        assert_eq!(table.get(b"a").await.unwrap(), Some(b"a".to_vec()), "{cut}");
+        assert_eq!(table.get(b"b").await.unwrap(), None, "{cut}");
+        put(&table, "c").await;
+        drop(table);
+
+        // Once written over, there is nothing left to refuse.
+        let table = host.open().await;
+        assert_eq!(table.get(b"c").await.unwrap(), Some(b"c".to_vec()), "{cut}");
+        drop(table);
+        assert_eq!(host.read().await, (vec!["a".to_string(), "c".to_string()], 0), "{cut}");
+    }
+}
