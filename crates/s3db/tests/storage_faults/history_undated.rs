@@ -3,13 +3,16 @@
 
 use crate::faulty::{Fault, Faulty, Op, Unconditional};
 use anyhow::Result;
+use futures::future::BoxFuture;
 use s3db::backup::{
     BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
 };
 use s3db::gc::sweep;
-use s3db::{Backend, Cas, Cipher, Collection, CompressionStrategy, ErrorKind, GcConfig, GcReport, ReadSnapshot};
+use s3db::{
+    Backend, Cas, Cipher, Collection, CompressionStrategy, DeleteOutcome, ErrorKind, GcConfig, GcReport, ReadSnapshot,
+};
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub(crate) const WIDGETS: Collection = Collection::new("widgets");
@@ -480,6 +483,79 @@ async fn a_version_dated_by_a_sweep_and_restored_while_it_is_pruned_gets_its_own
             "{conditional}"
         );
     }
+}
+
+/// A store without conditional deletes that takes a while to find that out, as the
+/// `s3` driver does the first time: what `meanwhile` holds happens in that time.
+struct SlowToRefuse {
+    inner: Unconditional,
+    meanwhile: Mutex<Option<BoxFuture<'static, ()>>>,
+}
+
+impl std::fmt::Debug for SlowToRefuse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SlowToRefuse")
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for SlowToRefuse {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.inner.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        self.inner.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.inner.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.inner.delete_many(keys).await
+    }
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        let meanwhile = self.meanwhile.lock().unwrap().take();
+        if let Some(other) = meanwhile {
+            other.await;
+        }
+        self.inner.delete_cas(key, expected_etag).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+}
+
+/// The time read is one a sweep made up, which can't be told without the cipher,
+/// and the restore replaces it before it is deleted.
+#[tokio::test]
+async fn a_version_dated_by_a_sweep_and_restored_while_it_is_forgotten_gets_its_own_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let (inner, cipher) = Faulty::new(&dir.path().join("live"));
+    let version = overwritten(inner.as_ref(), &cipher).await;
+    let archived_at = time_of(inner.as_ref(), &cipher, &version).await;
+    assert!(archived_at.is_some());
+    let (backup, _) = Faulty::new(&dir.path().join("backup"));
+    back_up(inner.as_ref(), backup.as_ref(), &cipher).await;
+    remove(inner.as_ref(), &time_key(&version)).await;
+    let found = sweep_older_than(inner.as_ref(), &cipher, HOUR).await;
+    assert_eq!(found.history_versions_dated, 1);
+
+    let (other, other_cipher) = (inner.sibling(), Arc::clone(&cipher));
+    let restores = async move { bring_back(backup.as_ref(), other.as_ref(), &other_cipher).await };
+    let backend = SlowToRefuse {
+        inner: Unconditional(inner),
+        meanwhile: Mutex::new(Some(Box::pin(restores))),
+    };
+    assert!(WIDGETS.forget_history_version(&backend, "a", &version).await.unwrap());
+
+    assert!(backend.meanwhile.lock().unwrap().is_none(), "the race was never set up");
+    assert!(exists(&backend, &value_key(&version)).await);
+    assert_eq!(time_of(&backend, &cipher, &version).await, archived_at);
 }
 
 async fn overwrite(backend: &dyn Backend, key: &str, body: Vec<u8>) {

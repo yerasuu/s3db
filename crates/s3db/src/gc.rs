@@ -24,6 +24,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{Collection, HistoryTimestamp, Retried, StoredTimes};
+use crate::history_times::TimesOrigin;
 use crate::migrate::rewrites::prune;
 use crate::snapshot;
 use crate::tombstones::{self, Filed, Filings};
@@ -283,11 +284,8 @@ pub async fn sweep(
                     Ok(was_there) => {
                         // If not, another sweep got here first.
                         report.history_versions_pruned += usize::from(was_there);
-                        let is_made_up = times.first_seen_at_ms.is_some();
-                        if let Err(error) = collection
-                            .forget_times(backend, &name, &version, record, is_made_up)
-                            .await
-                        {
+                        let origin = TimesOrigin::of(&times);
+                        if let Err(error) = collection.forget_times(backend, &name, &version, record, origin).await {
                             warn_time_left(collection, &name, &error);
                         }
                     }
@@ -311,10 +309,8 @@ pub async fn sweep(
                         match collection.is_archived(backend, &name, &version).await {
                             Ok(true) => Ok(()),
                             Ok(false) => {
-                                let is_made_up = times.first_seen_at_ms.is_some();
-                                collection
-                                    .forget_times(backend, &name, &version, record, is_made_up)
-                                    .await
+                                let origin = TimesOrigin::of(&times);
+                                collection.forget_times(backend, &name, &version, record, origin).await
                             }
                             Err(error) => Err(error),
                         }

@@ -34,6 +34,27 @@ pub(crate) struct TimeRecord {
     pub(crate) etag: Option<String>,
 }
 
+/// Whose the times of a version are, for [`Collection::forget_times`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimesOrigin {
+    /// Those of whoever archived it: a restore leaves them.
+    Archived,
+    /// A sweep's, for want of any: a restore puts the backup's in their place.
+    MadeUp,
+    /// Can't be told without the cipher.
+    Unknown,
+}
+
+impl TimesOrigin {
+    pub(crate) fn of(times: &HistoryTimestamp) -> Self {
+        if times.first_seen_at_ms.is_some() {
+            TimesOrigin::MadeUp
+        } else {
+            TimesOrigin::Archived
+        }
+    }
+}
+
 impl Collection {
     pub(crate) fn history_timestamp_key(&self, name: &str, version: &str) -> Result<String> {
         self.time_key(name, version, USUAL_SUFFIX)
@@ -118,22 +139,28 @@ impl Collection {
     /// time to write. No two sealed objects are the same, with encryption disabled
     /// either, so this version doesn't go live again. Whoever replaced it had stored
     /// its archive before that, so the one missing now was removed on purpose. Only a
-    /// time that a sweep made up (`is_made_up`) gives way to the backup's, which a
-    /// plain delete could take: that one stays, and it is an error.
+    /// time that a sweep made up gives way to the backup's, which a plain delete could
+    /// take: that one stays, and it is an error. If `origin` doesn't tell, the value is
+    /// looked for before the delete too, and the time left alone if it is back. A
+    /// restore stores the value first, so the time can only be the backup's by the
+    /// delete if all of that restore of the version happens between the two requests.
     pub(crate) async fn forget_times(
         &self,
         backend: &dyn Backend,
         name: &str,
         version: &str,
         found: TimeRecord,
-        is_made_up: bool,
+        origin: TimesOrigin,
     ) -> Result<()> {
         let TimeRecord { key, sealed, etag } = found;
         let Some(etag) = etag else {
             return Ok(());
         };
         let deleted = match backend.delete_cas(&key, &etag).await {
-            Err(error) if is_permanent(&error) && !is_made_up => {
+            Err(error) if is_permanent(&error) && origin != TimesOrigin::MadeUp => {
+                if origin == TimesOrigin::Unknown && self.is_archived(backend, name, version).await? {
+                    return Ok(());
+                }
                 delete_confirmed(backend, &key).await.map(|()| Cas::Ok)
             }
             deleted => deleted,

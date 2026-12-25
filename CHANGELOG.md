@@ -644,6 +644,12 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   On a store without conditional deletes (R2, MinIO) `gc::sweep` leaves a time that a
   sweep wrote for a version that had none, as above. Each version removed costs one
   more read, and `forget_history_version` two.
+- `Collection::forget_history_version` on a store without conditional deletes (R2,
+  MinIO): a backup restore that brings the version back at that moment no longer loses
+  the version's time to one that a sweep had written for want of any. The version is
+  now looked for once more right before deleting the time, which costs one more read
+  there. Only a restore of the whole version while that one delete is on its way can
+  still leave it with the sweep's.
 
 - An archived version whose key only just fits in the store is dated and pruned like
   any other. The key of the record of when it was archived is five bytes longer, and

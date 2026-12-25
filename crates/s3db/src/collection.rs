@@ -8,7 +8,7 @@ use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::error::ErrorKind;
-use crate::history_times::{TimeRecord, dated_version};
+use crate::history_times::{TimeRecord, TimesOrigin, dated_version};
 use crate::migrate::rewrites::{Deleted, Lineage, lineage};
 use crate::naming::{ensure_creatable, validate_path};
 use crate::payload::{
@@ -1749,7 +1749,9 @@ impl Collection {
     ///
     /// If restoring a backup brings that version back meanwhile, it keeps its time.
     /// One exception: on a store without conditional deletes, where a sweep had given
-    /// the version a time for want of its own, it may be left with that one.
+    /// the version a time for want of its own, it is left with that one if the restore
+    /// brings back both the version and its time while the delete of the time is on its
+    /// way. That takes a delete slower than the restore's three or more requests.
     ///
     /// Failing to remove the time record is no error: it holds nothing of the
     /// value, and calling this again removes it, as does [`crate::gc::sweep`] with
@@ -1762,11 +1764,11 @@ impl Collection {
     /// [`crate::gc::sweep`] can still tell its age and tries again.
     pub async fn forget_history_version(&self, backend: &dyn Backend, name: &str, version: &str) -> Result<bool> {
         let was_there = self.forget_archive(backend, name, version).await?;
-        // Read only now: the less time until it is deleted, the less can be written
-        // over it meanwhile. That matters if a sweep made it up, which can't be told
-        // without the cipher, and the store has no conditional delete.
         let forgotten = match self.find_times(backend, name, version).await {
-            Ok(times) => self.forget_times(backend, name, version, times, false).await,
+            Ok(times) => {
+                self.forget_times(backend, name, version, times, TimesOrigin::Unknown)
+                    .await
+            }
             Err(error) => Err(error),
         };
         if let Err(error) = forgotten {
