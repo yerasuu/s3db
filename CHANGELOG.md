@@ -457,6 +457,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   backup was restored. Delete the damaged object the error names; leave the newer one,
   and take the backup with that version. Of two such records of a version, only the one
   that counts is copied.
+- `backup_collection` finishes a backup that an older release left interrupted with both
+  records of when a version was archived. Run again under the same id, it failed with
+  `ErrorKind::Conflict` over the one it doesn't copy any more.
 
 ### Backends
 

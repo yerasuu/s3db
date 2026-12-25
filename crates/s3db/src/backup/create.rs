@@ -88,6 +88,31 @@ async fn copy_times(
     Ok(true)
 }
 
+/// If `stray`, which this run didn't write, is the time of a version that it did write
+/// one for, at the other of its two keys, writes that one there too and returns `true`.
+/// A run of a release that copied both was interrupted: a restore may go by either.
+async fn write_twin(
+    dest: (&dyn Backend, &Cipher),
+    view: &Collection,
+    stray: &str,
+    written: &HashSet<String>,
+) -> Result<bool> {
+    let Some(object) = view.history_object(stray).filter(|object| object.is_timestamp) else {
+        return Ok(false);
+    };
+    if validate_segment(object.version, "etag").is_err() {
+        return Ok(false);
+    }
+    let twins = [
+        view.history_timestamp_key(object.name, object.version)?,
+        view.short_timestamp_key(object.name, object.version)?,
+    ];
+    match twins.iter().find(|twin| written.contains(*twin)) {
+        Some(twin) => copy_object(dest, twin, dest, stray).await,
+        None => Ok(false),
+    }
+}
+
 /// Backs up every live entity, every archived version, creation time and expiry
 /// deadline (and, by default, every tombstone) in `collection` from `source` to
 /// `destination` -- the two can be the same backend/cipher (a backup
@@ -213,11 +238,14 @@ pub async fn backup_collection(
 
     // Checked last, so it also covers an entry that vanished halfway through
     // this run and that an interrupted one had already copied.
-    if let Some(stray) = list_all_keys(dest_backend, &format!("{prefix}/"))
-        .await?
-        .into_iter()
-        .find(|key| !written.contains(key))
-    {
+    for stray in list_all_keys(dest_backend, &format!("{prefix}/")).await? {
+        if written.contains(&stray) {
+            continue;
+        }
+        if write_twin(dest, &view, &stray, &written).await? {
+            history_objects += 1;
+            continue;
+        }
         crate::error::fail!(
             Conflict,
             "{stray}: left by another run under backup id {backup_id} and not part of this one, use another id"
