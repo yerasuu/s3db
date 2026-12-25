@@ -113,12 +113,15 @@ impl From<CacheBackingKeys> for CacheBacking {
     }
 }
 
+/// The default of [`CacheConfig::max_bytes`].
+const DEFAULT_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
 /// Sizing for either cache. `max_entries` bounds the number of entries in both.
-/// `max_bytes` is an optional bound on the bytes [`CachedBackend`] holds,
-/// enforced on every insert, and an object larger than it is not cached;
-/// [`TypedCache`] ignores it. With the defaults (no
-/// byte bound, 10,000 entries) and objects of up to
-/// [`crate::payload::MAX_OBJECT_BYTES`], a full cache can take about 2.5 GiB.
+/// `max_bytes` bounds the bytes [`CachedBackend`] holds, enforced on every
+/// insert, and an object larger than it is not cached; [`TypedCache`] ignores
+/// it. It is 256 MiB unless set: 10,000 objects of up to
+/// [`crate::payload::MAX_OBJECT_BYTES`] would otherwise take about 2.5 GiB.
+/// `None` removes the bound.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
@@ -168,7 +171,7 @@ impl Default for CacheConfig {
     fn default() -> Self {
         CacheConfig {
             max_entries: 10_000,
-            max_bytes: None,
+            max_bytes: Some(DEFAULT_CACHE_MAX_BYTES),
             ttl: Duration::from_secs(30),
             backing: CacheBacking::default(),
         }

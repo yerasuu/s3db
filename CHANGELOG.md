@@ -4,6 +4,9 @@
 
 ### Breaking changes
 
+- `CacheConfig::max_bytes` defaults to 256 MiB instead of no limit, which let a
+  full cache take about 2.5 GiB. Set it to keep more, or to `None` (`null` in
+  JSON) for no limit.
 - `ttl::now_ms` and `ExpiryAt` are no longer public: the TTL calls take
   `SystemTime` and `Duration`, and `expiry_of` reads a deadline.
 - The duration keys of the configuration are named after their unit, and the

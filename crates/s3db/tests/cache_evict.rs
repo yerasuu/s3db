@@ -139,3 +139,9 @@ async fn a_read_in_flight_when_a_key_is_evicted_is_not_cached() {
 
     assert_eq!(body(request.as_ref(), "refs").await, b"v2");
 }
+
+/// A cache bounded only by entries could take gigabytes of large objects.
+#[test]
+fn the_default_cache_is_bounded_in_bytes() {
+    assert_eq!(s3db::CacheConfig::default().max_bytes, Some(256 * 1024 * 1024));
+}
