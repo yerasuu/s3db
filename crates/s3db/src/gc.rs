@@ -120,7 +120,13 @@ impl Default for GcConfig {
 #[non_exhaustive]
 #[must_use = "what the sweep couldn't read or finish is only reported here"]
 pub struct GcReport {
+    /// Deletes left unconfirmed that this sweep tried again. One that another sweep
+    /// finished at the same time doesn't count here, nor in
+    /// [`Self::tombstones_purged_now`].
     pub tombstones_retried: usize,
+    /// Those of them it finished. Of several sweeps at once, one counts each, except
+    /// that on a store without [`Backend::delete_cas`] every one may that was removing
+    /// the tombstone of a delete that a later one took the place of.
     pub tombstones_purged_now: usize,
     /// Those retried that no retry will finish, because nothing tells whether the
     /// entry now there is the deleted one, encrypted again or migrated since, or
@@ -459,17 +465,18 @@ async fn sweep_tombstones(
         if !filed.record.as_ref().is_ok_and(|record| is_due(record.deleted_at_ms)) {
             continue;
         }
-        report.tombstones_retried += 1;
         let retried = match collection.retry_purge(backend, cipher, name, filings, filed).await {
             Err(error) if is_corrupt(&error) => {
+                report.tombstones_retried += 1;
                 damaged.push((filed.key.clone(), error));
                 continue;
             }
             retried => retried?,
         };
+        report.tombstones_retried += usize::from(retried != Retried::SettledElsewhere);
         match retried {
-            Retried::Settled => {
-                report.tombstones_purged_now += 1;
+            Retried::Settled | Retried::SettledElsewhere => {
+                report.tombstones_purged_now += usize::from(retried == Retried::Settled);
                 is_last_settled |= filings.current().is_some_and(|(last, _)| last.key == filed.key);
             }
             Retried::InDoubt => report.tombstones_in_doubt += 1,

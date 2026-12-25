@@ -303,6 +303,29 @@ async fn a_late_tombstone_of_an_older_value_does_not_count() {
     }
 }
 
+/// It is removed instead of settled, which is done once too.
+#[tokio::test]
+async fn only_one_of_two_sweeps_at_once_counts_a_late_tombstone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    died_with_a_late_tombstone(&backend, &cipher).await;
+    let b = backend.as_ref();
+    let late = keys(b).await.remove(1);
+    let (other, other_cipher) = (backend.sibling(), cipher.clone());
+    let first = async move {
+        let report = sweep_with(other.as_ref(), &other_cipher, MONTH).await;
+        assert_eq!((report.tombstones_retried, report.tombstones_purged_now), (1, 1));
+    };
+    backend.next(Op::DeleteCas, &late, Fault::After(Box::pin(first)));
+
+    let report = sweep_with(b, &cipher, MONTH).await;
+
+    assert!(!backend.has_faults());
+    assert_eq!(report, GcReport::default());
+    restore(b, &cipher).await;
+    assert_eq!(value(b, &cipher).await, Some(2));
+}
+
 /// The entry is created and deleted while a delete that found nothing records so.
 #[tokio::test]
 async fn a_delete_that_found_nothing_does_not_hide_another() {

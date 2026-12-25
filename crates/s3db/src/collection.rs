@@ -317,8 +317,10 @@ pub(crate) enum SoftPurge {
 /// How one more attempt at a delete that is owed ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Retried {
-    /// The version it is for is gone.
+    /// The version it is for is gone, and this call recorded it.
     Settled,
+    /// It is gone, and another call at the same time recorded it first.
+    SettledElsewhere,
     Owed,
     /// Owed, and trying again won't change that: nothing tells whether what is there
     /// now is that version, rewritten.
@@ -1674,7 +1676,10 @@ impl Collection {
                 continue;
             }
             let settled = !filed.is_pending()
-                || self.retry_purge(backend, cipher, name, &filings, filed).await? == Retried::Settled;
+                || matches!(
+                    self.retry_purge(backend, cipher, name, &filings, filed).await?,
+                    Retried::Settled | Retried::SettledElsewhere
+                );
             if filings.current().is_some_and(|(current, _)| current.key == filed.key) {
                 is_settled = settled;
             }
@@ -1717,7 +1722,9 @@ impl Collection {
         let gone = retried == Retried::Settled;
         if gone && filings.is_doubtful(filed) {
             // Settled, it would count as the last delete, and it isn't.
-            filed.remove(backend, cipher).await?;
+            if !filed.remove(backend, cipher).await? {
+                return Ok(Retried::SettledElsewhere);
+            }
         } else if gone {
             let purged = Tombstone {
                 purge_state: PurgeState::Purged,
@@ -1728,7 +1735,11 @@ impl Collection {
                 // undone the delete, or a later one removed it.
                 let (current, etag) = get_record_or_default::<Tombstone>(backend, &filed.key, cipher).await?;
                 let is_settled = etag.is_some() && current.purge_state == PurgeState::Purged;
-                return Ok(if is_settled { Retried::Settled } else { Retried::Owed });
+                return Ok(if is_settled {
+                    Retried::SettledElsewhere
+                } else {
+                    Retried::Owed
+                });
             }
         }
         Ok(retried)

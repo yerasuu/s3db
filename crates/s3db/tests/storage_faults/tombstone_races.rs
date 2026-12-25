@@ -407,3 +407,60 @@ async fn a_tombstone_that_does_not_open_says_whose_it_is() {
         assert!(format!("{error:#}").contains(&key), "{error:#}");
     }
 }
+
+/// Deletes 1 with the request that would do it lost on its way.
+async fn owed_delete(backend: &Faulty, cipher: &Cipher) {
+    write(backend, cipher, 1).await;
+    backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
+    assert!(USERS.delete(backend, cipher, "a").await.is_err());
+}
+
+#[tokio::test]
+async fn only_one_of_two_sweeps_at_once_counts_a_delete_it_finished() {
+    for conditional in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        owed_delete(&backend, &cipher).await;
+        if !conditional {
+            // Such a store can't finish it, only see that it is.
+            let _ = backend.delete(ENTRY).await.unwrap();
+        }
+        let (other, other_cipher) = (backend.sibling(), cipher.clone());
+        let first = async move {
+            let report = sweep_with(other.as_ref(), &other_cipher, Duration::ZERO, HOUR).await;
+            assert_eq!((report.tombstones_retried, report.tombstones_purged_now), (1, 1));
+        };
+        // Once both have found the entry gone.
+        backend.next(Op::Put, OWN, Fault::After(Box::pin(first)));
+        let store = Unconditional(backend.clone());
+        let store: &dyn Backend = if conditional { backend.as_ref() } else { &store };
+        let report = sweep_with(store, &cipher, Duration::ZERO, HOUR).await;
+        assert!(!backend.has_faults());
+        assert_eq!(report, GcReport::default(), "{conditional}");
+        assert!(USERS.retry_pending_purge(store, &cipher, "a").await.unwrap());
+    }
+}
+
+/// Another sweep having finished it is no reason to say that it isn't.
+#[tokio::test]
+async fn settling_deletes_next_to_a_sweep_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    owed_delete(&backend, &cipher).await;
+    let (other, other_cipher) = (backend.sibling(), cipher.clone());
+    let first = async move {
+        let report = sweep_with(other.as_ref(), &other_cipher, Duration::ZERO, HOUR).await;
+        assert_eq!(report.tombstones_purged_now, 1);
+    };
+    backend.next(Op::Put, OWN, Fault::After(Box::pin(first)));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let users = USERS;
+    let options = ApplyOptions::default()
+        .with_steps([Step::SettleDeletes])
+        .with_collections([&users]);
+    let report = apply(backend.as_ref(), &cipher, &options).await.unwrap();
+    assert!(!backend.has_faults());
+    assert!(report.is_complete(), "{report:?}");
+    let outcome = report.outcome(Step::SettleDeletes);
+    assert_eq!(outcome, Some(&StepOutcome::Done { changed: 0 }));
+}

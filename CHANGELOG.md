@@ -752,6 +752,8 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   in `tombstones_forget_failed`, with a warning in the log, and don't stop the sweep.
   Those that a later delete of the name left behind count apart, in
   `tombstones_replaced`.
+- Of several sweeps that finish an unconfirmed delete at the same time, only one counts
+  it in `GcReport::tombstones_retried` and `tombstones_purged_now`. All of them did.
 - Of several sweeps, or several `Collection::forget_tombstone`, at one tombstone at the
   same time, only the one that removes it counts it or answers `true`. On a store without
   conditional deletes (R2, MinIO) more than one still may.
