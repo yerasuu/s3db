@@ -501,7 +501,8 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   100 bytes in the last part of its name and one named `<name>.json/<other>`.
 - `backup_blobs` holds a blob whose `<name>.json` the destination refuses: on the `files`
   engine, a name with 242 bytes or more in its last part or over 255 in any other, and one
-  of two such as `a` and `a.json/b`. It failed. The blob goes to
+  of two such as `a` and `a.json/b`, also when the second appeared between an interrupted
+  backup and running it again. It failed. The blob goes to
   `.by-hash/<SHA-256 of the name>.json` of the backup, with the name in it, and its parts to
   `.by-hash/.parts/<SHA-256>/`, only for those names. Older releases can't restore a backup
   that has any. `restore_blobs` reads each whole and checks it against its key before
@@ -865,8 +866,8 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
 - On the `files` engine, a name of 237 to 241 bytes and the same one with `.json` after it
   can both have a creation time and a deadline, whichever is created first.
 - The `files` engine answers `ErrorKind::Refused` to a write at a key that is a directory
-  of others. It was `ErrorKind::Other`, which `ResilientBackend` retried and
-  `SpooledBackend` queued for good.
+  of others, or below one that is stored. It was `ErrorKind::Other`, which
+  `ResilientBackend` retried and `SpooledBackend` queued for good.
 - Of two deletes of different values of a name that ran at once and both died before
   recording theirs as done, `restore` brings back the later value and `gc::sweep` keeps
   its tombstone, by when each delete last found its value there. If the clocks of the two

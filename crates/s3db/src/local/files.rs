@@ -335,9 +335,7 @@ impl FilesBackend {
             if batch.binary_search_by(|other| other.as_str().cmp(parent)).is_ok()
                 || holds_object(&self.data_path(parent)).await?
             {
-                return Err(clash(anyhow::anyhow!(
-                    "can't create {key:?}: the `files` engine can't hold it together with {parent:?}"
-                )));
+                return Err(clash(object_in_the_way(key, parent)));
             }
         }
         if self.is_directory(key).await? {
@@ -414,7 +412,15 @@ impl FilesBackend {
         // for `reserve`. The floor's lock because the bucket has no other.
         let lock_file = lock_key(&self.lock_path(FLOOR_KEY), true).await?;
         self.refuse_locked_above(key, batch).await?;
-        create_dir_private(&self.data_path(parent)).await?;
+        if let Err(error) = create_dir_private(&self.data_path(parent)).await {
+            // Not a failure of the disk, and no retry helps while that object is there.
+            for (end, _) in key.match_indices('/') {
+                if holds_object(&self.data_path(&key[..end])).await? {
+                    return Err(clash(object_in_the_way(key, &key[..end])));
+                }
+            }
+            return Err(error);
+        }
         drop(lock_file);
         Ok(())
     }
@@ -734,6 +740,10 @@ fn refuse_alias(key: &str) -> Result<()> {
 fn ensure_creatable(key: &str) -> Result<()> {
     refuse_alias(key)?;
     refuse_reserved(key)
+}
+
+fn object_in_the_way(key: &str, parent: &str) -> anyhow::Error {
+    anyhow::anyhow!("can't create {key:?}: the `files` engine can't hold it together with {parent:?}")
 }
 
 fn directory_in_the_way(key: &str) -> anyhow::Error {

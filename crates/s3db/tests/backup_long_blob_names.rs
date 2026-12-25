@@ -175,6 +175,26 @@ async fn a_backup_in_files_holds_a_blob_and_one_below_its_key() {
     assert_holds(&dest, &blobs).await;
 }
 
+/// The other one is created between the two runs.
+#[tokio::test]
+async fn an_interrupted_backup_goes_on_with_a_blob_and_one_below_its_key() {
+    for [first, second] in [["a", "a.json/b"], ["a.json/b", "a"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let live = open(&dir.path().join("live"), LocalEngine::Redb);
+        put(&live, first, BODY).await;
+        let backup = open(&dir.path().join("backup"), LocalEngine::Files);
+        back_up(&live, &backup).await.unwrap();
+        let _ = backup.delete(&format!("{BACKUP}.manifest.json")).await.unwrap();
+        put(&live, second, b"second").await;
+
+        back_up(&live, &backup).await.unwrap();
+
+        let dest = open(&dir.path().join("dest"), LocalEngine::Redb);
+        restore(&backup, &dest, RestoreOptions::default()).await.unwrap();
+        assert_holds(&dest, &[(first, BODY), (second, b"second")]).await;
+    }
+}
+
 /// Cut off after every possible number of writes, and with one of the blobs replaced
 /// before it is run again.
 #[tokio::test]

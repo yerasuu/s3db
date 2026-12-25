@@ -394,3 +394,22 @@ async fn a_write_where_other_keys_have_their_directory_is_refused() {
     assert_eq!(backend.get("repos/foo/config").await.unwrap().0, b"data");
     assert_eq!(keys(&backend, "").await, ["repos/foo/config"]);
 }
+
+/// Nor would this one while the file is there, so it is no failure of the store.
+#[tokio::test]
+async fn a_write_below_another_key_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    create(&backend, "repos/foo", b"data").await;
+
+    for key in ["repos/foo/config", "repos/foo/deep/config"] {
+        let error = backend.put_cas(key, b"9".to_vec(), None).await.unwrap_err();
+
+        assert!(s3db::backend::is_permanent(&error), "{error:#}");
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Refused);
+        assert_eq!(backend.get(key).await.unwrap(), (Vec::new(), None));
+    }
+    assert_eq!(keys(&backend, "").await, ["repos/foo"]);
+    assert_eq!(backend.delete("repos/foo").await.unwrap().confirmed, 1);
+    create(&backend, "repos/foo/config", b"9").await;
+}
