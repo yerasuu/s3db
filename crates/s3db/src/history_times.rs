@@ -36,6 +36,9 @@ pub(crate) struct TimeRecord {
     /// Why the store can't give the object it has, as the `files` engine if the
     /// version counter is damaged.
     pub(crate) damage: Option<anyhow::Error>,
+    /// The damaged one at the usual key that this one is read in place of. Without
+    /// its version it says nothing, so it goes with this one.
+    instead_of: Option<Box<TimeRecord>>,
 }
 
 impl TimeRecord {
@@ -51,6 +54,7 @@ impl TimeRecord {
             sealed,
             etag,
             damage,
+            instead_of: None,
         })
     }
 
@@ -152,9 +156,16 @@ impl Collection {
             Err(error) if is_refused(&error) => return Ok(found),
             record => record?,
         };
-        let short = StoredTimes::open(record, cipher);
-        Ok(match short {
-            StoredTimes::Found { .. } | StoredTimes::NewerFormat(_) => short,
+        Ok(match StoredTimes::open(record, cipher) {
+            StoredTimes::Found { times, mut record } => {
+                if let StoredTimes::Damaged { error, record: mut usual } = found {
+                    // As it was read: one that the store can't give is deleted otherwise.
+                    usual.damage = usual.etag.is_none().then_some(error);
+                    record.instead_of = Some(Box::new(usual));
+                }
+                StoredTimes::Found { times, record }
+            }
+            newer @ StoredTimes::NewerFormat(_) => newer,
             StoredTimes::Missing | StoredTimes::Damaged { .. } => found,
         })
     }
@@ -199,7 +210,49 @@ impl Collection {
     }
 
     /// Deletes `found`, the time of a `version` that was seen not to be there after
-    /// it stopped being live.
+    /// it stopped being live, and the damaged one it is read in place of.
+    ///
+    /// That one first: were this cut off in between, only the readable one tells the
+    /// next sweep that both can go.
+    pub(crate) async fn forget_times(
+        &self,
+        backend: &dyn Backend,
+        name: &str,
+        version: &str,
+        mut found: TimeRecord,
+        origin: TimesOrigin,
+    ) -> Result<()> {
+        if let Some(damaged) = found.instead_of.take() {
+            self.forget_time(backend, name, version, *damaged, TimesOrigin::Unknown)
+                .await?;
+        }
+        self.forget_time(backend, name, version, found, origin).await
+    }
+
+    /// Deletes whatever is stored as the times of a `version` that is gone, at either
+    /// key, whether it can be read or not. Tries both and returns the first error.
+    pub(crate) async fn forget_any_times(&self, backend: &dyn Backend, name: &str, version: &str) -> Result<()> {
+        let mut outcome = Ok(());
+        for key in [
+            self.history_timestamp_key(name, version)?,
+            self.short_timestamp_key(name, version)?,
+        ] {
+            let read = backend.get_uncached(&key).await;
+            let forgotten = match TimeRecord::of(key, read) {
+                Ok(found) if found.is_there() => {
+                    self.forget_time(backend, name, version, found, TimesOrigin::Unknown)
+                        .await
+                }
+                Ok(_) => Ok(()),
+                Err(error) if is_refused(&error) => Ok(()),
+                Err(error) => Err(error),
+            };
+            outcome = outcome.and(forgotten);
+        }
+        outcome
+    }
+
+    /// The part of [`Self::forget_times`] for one record.
     ///
     /// Restoring a backup may archive that version again meanwhile. It stores the
     /// value first and then its time, unless it finds one, so the order here is the
@@ -216,7 +269,7 @@ impl Collection {
     /// delete too, and the time left alone if it is back. A restore stores the value
     /// first, so the time can only be the backup's by the delete if all of that restore
     /// of the version happens between the two requests.
-    pub(crate) async fn forget_times(
+    async fn forget_time(
         &self,
         backend: &dyn Backend,
         name: &str,
@@ -229,6 +282,7 @@ impl Collection {
             sealed,
             etag,
             damage,
+            instead_of: _,
         } = found;
         let Some(etag) = etag else {
             // No conditional delete can land on a damaged one, nor could it go back.

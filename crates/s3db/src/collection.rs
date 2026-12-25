@@ -8,7 +8,7 @@ use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::error::{ErrorKind, is_corrupt};
-use crate::history_times::{TimeRecord, TimesOrigin, dated_version};
+use crate::history_times::{TimeRecord, dated_version};
 use crate::migrate::rewrites::{Deleted, Lineage, lineage};
 use crate::naming::{ensure_creatable, validate_path};
 use crate::payload::{
@@ -1844,14 +1844,7 @@ impl Collection {
     /// [`crate::gc::sweep`] can still tell its age and tries again.
     pub async fn forget_history_version(&self, backend: &dyn Backend, name: &str, version: &str) -> Result<bool> {
         let was_there = self.forget_archive(backend, name, version).await?;
-        let forgotten = match self.find_times(backend, name, version).await {
-            Ok(times) => {
-                self.forget_times(backend, name, version, times, TimesOrigin::Unknown)
-                    .await
-            }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = forgotten {
+        if let Err(error) = self.forget_any_times(backend, name, version).await {
             tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't remove the time of an archived version that is gone");
         }
         Ok(was_there)

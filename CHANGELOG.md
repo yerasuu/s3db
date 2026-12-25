@@ -822,7 +822,7 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   deleted. It is now deleted conditionally, and put back if the version is there again.
   On a store without conditional deletes (R2, MinIO) `gc::sweep` leaves a time that a
   sweep wrote for a version that had none, as above. Each version removed costs one
-  more read, and `forget_history_version` two.
+  more read, and `forget_history_version` three.
 - `Collection::forget_history_version` on a store without conditional deletes (R2,
   MinIO): a backup restore that brings the version back at that moment no longer loses
   the version's time to one that a sweep had written for want of any. The version is
@@ -843,6 +843,10 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   has a record at both keys, as after moving a bucket, the usual one counts unless it
   is damaged and the other can be read.
 - A backup no longer fails because its longer keys leave no room for those records.
+- A damaged record of when a version was archived goes with its version when that one is
+  pruned by the other record it has, at `<version>.time`. It stayed for good, counted by
+  every `gc::sweep` in `GcReport::history_times_unreadable`.
+  `Collection::forget_history_version` removes both records too.
 
 - `gc::sweep` with `history_max_age` set no longer stops with an error at a record of
   when a version was archived that can't be read: damaged, sealed under another key or
