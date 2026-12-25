@@ -70,6 +70,10 @@ pub struct Tombstone {
     /// any other until it is gone, since that call may have died.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) removed_by: Option<String>,
+    /// A copy that [`crate::compat`] has yet to check against the tombstone it is of.
+    /// It counts for nothing: the delete may have been undone meanwhile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) is_provisional: bool,
 }
 
 impl Tombstone {

@@ -683,7 +683,9 @@ impl Scan {
                 };
                 self.detection.add(Family::Tombstones, era, mark, key);
                 match decode_readable::<Tombstone>(key, &plain) {
-                    Ok(Some(tombstone)) if tombstone.purge_state == PurgeState::Pending => {
+                    Ok(Some(tombstone))
+                        if tombstone.purge_state == PurgeState::Pending && !tombstone.is_provisional =>
+                    {
                         self.find(Issue::PendingDeletes, prefix, key);
                     }
                     Ok(Some(_)) => {}

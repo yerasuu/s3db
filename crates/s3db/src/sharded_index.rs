@@ -99,7 +99,7 @@ const MAX_EPOCH_CHANGES: u32 = 8;
 const DELETE_CHECK: &str = ".delete-check.json";
 
 /// In the form of those of S3, which may turn down anything else as malformed.
-const NO_ETAG: &str = "\"00000000000000000000000000000000\"";
+pub(crate) const NO_ETAG: &str = "\"00000000000000000000000000000000\"";
 
 /// How many keys past shard `0` are looked at for signs of a lost epoch record:
 /// one request's worth, enough to get past the odd object that isn't a claim.

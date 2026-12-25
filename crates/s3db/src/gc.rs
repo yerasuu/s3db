@@ -498,6 +498,12 @@ async fn sweep_tombstones(
             }
         }
     }
+    for copy in filings.abandoned() {
+        if let Err(error) = copy.remove_abandoned(backend, cipher).await {
+            report.tombstones_forget_failed += 1;
+            warn_tombstone_left(collection, name, &error);
+        }
+    }
     // With an older one still there, that would be the one to restore.
     if is_alone
         && let Some((last, tombstone)) = filings.current()
@@ -524,10 +530,14 @@ async fn forget(
     match filed.remove(backend, cipher).await {
         Ok(was_removed) => Some(was_removed),
         Err(error) => {
-            tracing::warn!(target: "s3db::gc", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't remove an old tombstone");
+            warn_tombstone_left(collection, name, &error);
             None
         }
     }
+}
+
+fn warn_tombstone_left(collection: &Collection, name: &str, error: &anyhow::Error) {
+    tracing::warn!(target: "s3db::gc", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't remove an old tombstone");
 }
 
 /// Starts the age of a `version` that has no time. `Conflict` if it has one by now.

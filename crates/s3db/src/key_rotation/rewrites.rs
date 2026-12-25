@@ -88,6 +88,11 @@ impl Rewrites {
         let Some((name, tombstone)) = filed.whose() else {
             return Ok(());
         };
+        // Made to be for the rewritten entry, it would count: the tombstone it is of is
+        // the one to change.
+        if filed.is_provisional() {
+            return Ok(());
+        }
         let Some(old_etag) = tombstone.restore_etag.as_deref() else {
             return Ok(());
         };

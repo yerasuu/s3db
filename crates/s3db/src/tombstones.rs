@@ -42,6 +42,11 @@
 //! tombstone first writes in it that they do, [`Tombstone::removed_by`], and of several
 //! only one can. The rest delete it all the same, since that one may have died, and say
 //! that it wasn't them.
+//!
+//! [`move_shared`] stores its copy as [`Tombstone::is_provisional`] there, and takes that
+//! back once it has seen that the delete wasn't undone meanwhile. If it dies in between,
+//! the copy counts for nothing: the next run finishes it if the tombstone it is of is
+//! still there, and a sweep removes it if not.
 
 use crate::backend::{Backend, Cas, is_permanent, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
@@ -52,6 +57,7 @@ use crate::migrate::digest;
 use crate::naming::validate_path;
 use crate::payload::{delete_confirmed, delete_unchanged, encode, list_all_keys, put_json};
 use crate::record_format::decode_readable;
+use crate::sharded_index::NO_ETAG;
 use anyhow::{Result, anyhow};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -168,8 +174,15 @@ impl Filed {
         matches!(&self.record, Ok(record) if record.purge_state == PurgeState::Purged)
     }
 
+    /// Never a provisional copy: the delete is owed by the tombstone it is of, or was
+    /// undone.
     pub(crate) fn is_pending(&self) -> bool {
-        matches!(&self.record, Ok(record) if record.purge_state == PurgeState::Pending)
+        matches!(&self.record, Ok(record) if record.purge_state == PurgeState::Pending) && !self.is_provisional()
+    }
+
+    /// See [`Tombstone::is_provisional`].
+    pub(crate) fn is_provisional(&self) -> bool {
+        matches!(&self.record, Ok(record) if record.is_provisional)
     }
 
     /// Whether `later`, the next in order, is of a delete that didn't find this one,
@@ -262,10 +275,30 @@ impl Filed {
         crate::error::fail!(Conflict, "{}: it kept changing while it was being removed", self.key)
     }
 
+    /// Deletes this provisional copy unless it has changed since it was read: the run
+    /// that stored it may have confirmed it, and then it is the only tombstone left.
+    /// Only once the one it is of is gone, so that no run gives it that key again.
+    pub(crate) async fn remove_abandoned(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
+        let (Ok(record), Some(etag)) = (&self.record, self.etag()) else {
+            return Ok(());
+        };
+        match backend.delete_cas(&self.key, etag).await {
+            Ok(Cas::Ok | Cas::Conflict) => Ok(()),
+            Err(error) if is_permanent(&error) => {
+                match claim(backend, cipher, &self.key, (record, etag), &random_claimant()?).await? {
+                    Cas::Ok => delete_confirmed(backend, &self.key).await,
+                    Cas::Conflict => Ok(()),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Deletes the copy that [`move_shared`] may have made of this one. For whoever
     /// has undone or forgotten the delete, and only once [`Self::remove`] is done: it
     /// looks at this one again after storing the copy, so one of the two sees the other.
-    /// `true` as there.
+    /// `true` as there, but not for a provisional one, which was never the tombstone of
+    /// anything.
     pub(crate) async fn remove_copy(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<bool> {
         let (Some((prefix, Place::Shared { name })), Ok(record)) = (parse_key(&self.key), &self.record) else {
             return Ok(false);
@@ -276,7 +309,7 @@ impl Filed {
             copy.is_ok_and(|copy| copy.restore_etag == record.restore_etag)
         };
         match copy.filter(is_copy) {
-            Some(copy) => copy.remove(backend, cipher).await,
+            Some(copy) => Ok(copy.remove(backend, cipher).await? && !copy.is_provisional()),
             None => Ok(false),
         }
     }
@@ -425,7 +458,20 @@ impl Filings {
     }
 
     fn deciding(&self) -> Option<&Filed> {
-        self.filed.iter().find(|filed| !self.is_doubtful(filed))
+        self.filed.iter().find(|filed| self.may_decide(filed))
+    }
+
+    fn may_decide(&self, filed: &Filed) -> bool {
+        !filed.is_provisional() && !self.is_doubtful(filed)
+    }
+
+    /// The provisional copies that no run will confirm any more, since the tombstone
+    /// they are of is gone. One at the shared key may be that.
+    pub(crate) fn abandoned(&self) -> impl Iterator<Item = &Filed> {
+        let has_shared = self.filed.iter().any(|filed| filed.is_shared);
+        self.filed
+            .iter()
+            .filter(move |filed| !has_shared && filed.is_provisional())
     }
 
     /// The one of the last delete. `None` also if that one can't be read.
@@ -447,6 +493,7 @@ impl Filings {
     /// release, which this one can't tell the meaning of.
     pub(crate) fn is_superseded(&self, filed: &Filed) -> bool {
         !filed.is_pending()
+            && !filed.is_provisional()
             && !filed.is_newer
             && filed.etag.is_some()
             && self
@@ -470,7 +517,7 @@ impl Filings {
 
     /// Fails if what decides can't be read.
     pub(crate) fn readable(mut self) -> Result<Self> {
-        let failed = self.filed.iter().position(|filed| !self.is_doubtful(filed));
+        let failed = self.filed.iter().position(|filed| self.may_decide(filed));
         if let Some(at) = failed.filter(|at| self.filed[*at].record.is_err()) {
             let filed = self.filed.swap_remove(at);
             let whose = self.name.unwrap_or(filed.key);
@@ -652,8 +699,9 @@ async fn file_at(
     validate_path(name, "entity name")?;
     let tombstone = Tombstone {
         name: name.to_string(),
-        // That is about the one it was taken from.
+        // These two are about the one it was taken from.
         removed_by: None,
+        is_provisional: false,
         ..tombstone
     };
     for _ in 0..MAX_UPDATE_ATTEMPTS {
@@ -688,6 +736,30 @@ pub(crate) enum Moved {
     Left(&'static str),
 }
 
+/// What the store offers to whoever deletes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Deletes {
+    Conditional,
+    Plain,
+}
+
+/// A key that no tombstone is ever stored at.
+const DELETE_CHECK: &str = ".delete-check.json";
+
+impl Deletes {
+    /// Asks for the delete of a key next to the tombstone at `key`, so that credentials
+    /// limited to its collection may ask.
+    pub(crate) async fn of(backend: &dyn Backend, key: &str) -> Result<Self> {
+        let prefix = parse_key(key).map_or("", |(prefix, _)| prefix);
+        let checked = format!("{prefix}{DIR}{BY_HASH}{DELETE_CHECK}");
+        match backend.delete_cas(&checked, NO_ETAG).await {
+            Ok(_) => Ok(Deletes::Conditional),
+            Err(error) if is_permanent(&error) => Ok(Deletes::Plain),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// Gives the tombstone at `key`, of the shared layout, a key of its own. It stays
 /// older than any stored there since.
 ///
@@ -698,69 +770,115 @@ pub(crate) enum Moved {
 /// would then call a live entry deleted. So the tombstone is looked at again before
 /// it is deleted: if it is gone, so has to be the copy. Unless another run moved it,
 /// and for that no run deletes it without having written the copy itself.
-pub(crate) async fn move_shared(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Moved> {
+///
+/// With [`Deletes::Plain`] the copy is provisional until that second look, which takes
+/// one more write. With [`Deletes::Conditional`] it isn't, so dying before the look can
+/// leave a copy of a delete that was undone.
+pub(crate) async fn move_shared(backend: &dyn Backend, cipher: &Cipher, key: &str, deletes: Deletes) -> Result<Moved> {
     let Some((prefix, Place::Shared { name })) = parse_key(key) else {
         return Ok(Moved::Left("not where a tombstone is stored"));
     };
-    let Some(shared) = read(backend, cipher, key).await? else {
-        return Ok(Moved::Vanished);
-    };
-    let Ok(record) = &shared.record else {
-        return Ok(Moved::Left("it can't be read, or it is not a tombstone"));
-    };
-    let own = Tombstone {
-        name: name.to_string(),
-        removed_by: None,
-        ..record.clone()
-    };
-    let own_key = copy_key(prefix, name, record);
-    let sealed = cipher.seal(&own_key, &encode(&own_key, &own)?, CompressionStrategy::None)?;
-    if backend.put_cas(&own_key, sealed.clone(), None).await? == Cas::Ok {
-        if backend.get_uncached(key).await?.1.is_none() {
-            let (copy, etag) = backend.get_uncached(&own_key).await?;
-            // No two sealed objects are the same: another run's isn't taken for this one.
-            if let Some(etag) = etag.filter(|_| copy == sealed) {
-                // Changed since, it is another run's by now.
-                let _ = delete_unchanged(backend, &own_key, &etag).await?;
-            }
+    for _ in 0..MAX_UPDATE_ATTEMPTS {
+        let Some(shared) = read(backend, cipher, key).await? else {
             return Ok(Moved::Vanished);
+        };
+        let Ok(record) = &shared.record else {
+            return Ok(Moved::Left("it can't be read, or it is not a tombstone"));
+        };
+        let own = Tombstone {
+            name: name.to_string(),
+            removed_by: None,
+            ..record.clone()
+        };
+        let own_key = copy_key(prefix, name, record);
+        match copy_shared(backend, cipher, &shared, (&own_key, &own), deletes).await? {
+            Copied::Done => {}
+            Copied::Undone => return Ok(Moved::Vanished),
+            Copied::Changed => continue,
+            Copied::Blocked(reason) => return Ok(Moved::Left(reason)),
         }
-    } else if let Some(reason) = take_over_copy(backend, cipher, &own_key, &own).await? {
-        return Ok(Moved::Left(reason));
+        shared.remove(backend, cipher).await?;
+        if backend.get_uncached(key).await?.1.is_some() {
+            return Ok(Moved::Left(
+                "it changed meanwhile: stop every process of an older release and run this again",
+            ));
+        }
+        return Ok(Moved::Done);
     }
-    shared.remove(backend, cipher).await?;
-    if backend.get_uncached(key).await?.1.is_some() {
-        return Ok(Moved::Left(
-            "it changed meanwhile: stop every process of an older release and run this again",
-        ));
-    }
-    Ok(Moved::Done)
+    Ok(Moved::Left("it or its copy kept changing: run this again"))
 }
 
-/// Writes the copy at `key` again as it is, so that a run that stored it and is still
-/// going doesn't take it for its own. Returns why not, if it can't.
-async fn take_over_copy(
+/// How [`copy_shared`] ended.
+enum Copied {
+    /// The copy is there and counts.
+    Done,
+    /// The delete was undone, and there is no copy of this call left.
+    Undone,
+    /// Somebody else is at one of the two: to be done again from the start.
+    Changed,
+    Blocked(&'static str),
+}
+
+/// The part of [`move_shared`] up to where the copy `own` at `own_key` counts instead of
+/// `shared`.
+async fn copy_shared(
     backend: &dyn Backend,
     cipher: &Cipher,
-    key: &str,
-    own: &Tombstone,
-) -> Result<Option<&'static str>> {
-    for _ in 0..MAX_UPDATE_ATTEMPTS {
-        // A sweep or a restore got to the copy first.
-        let Some(copy) = read(backend, cipher, key).await? else {
-            return Ok(None);
+    shared: &Filed,
+    (own_key, own): (&str, &Tombstone),
+    deletes: Deletes,
+) -> Result<Copied> {
+    let provisional = Tombstone {
+        is_provisional: true,
+        ..own.clone()
+    };
+    let seal = |record: &Tombstone| cipher.seal(own_key, &encode(own_key, record)?, CompressionStrategy::None);
+    let mut is_provisional = deletes == Deletes::Plain;
+    let mut sealed = seal(if is_provisional { &provisional } else { own })?;
+    if backend.put_cas(own_key, sealed.clone(), None).await? == Cas::Conflict {
+        // A sweep or a restore may have got to the copy first.
+        let Some(copy) = read(backend, cipher, own_key).await? else {
+            return Ok(Copied::Changed);
         };
-        let Some(record) = copy
-            .record
-            .as_ref()
-            .ok()
-            .filter(|copy| copy.restore_etag == own.restore_etag)
-        else {
-            return Ok(Some("another tombstone of the same moment has its place"));
+        is_provisional = copy.is_provisional();
+        // Written again even as it is, so that a run that stored it and is still going
+        // doesn't take it for its own.
+        sealed = match &copy.record {
+            // It doesn't count yet, also where the store has conditional deletes by now,
+            // and what it is of may have been settled since.
+            Ok(_) if is_provisional => seal(&provisional)?,
+            Ok(record) if record.restore_etag == own.restore_etag => seal(record)?,
+            _ => return Ok(Copied::Blocked("another tombstone of the same moment has its place")),
         };
-        if put_json(backend, key, record, copy.etag(), cipher).await? == Cas::Ok {
-            return Ok(None);
+        if backend.put_cas(own_key, sealed.clone(), copy.etag()).await? == Cas::Conflict {
+            return Ok(Copied::Changed);
+        }
+        if !is_provisional {
+            return Ok(Copied::Done);
         }
     }
-    Ok(Some("its copy kept changing: run this again"))
+
+    let looked_at = backend.get_uncached(&shared.key).await?.1;
+    if looked_at.is_some() && !is_provisional {
+        return Ok(Copied::Done);
+    }
+    let (stored, etag) = backend.get_uncached(own_key).await?;
+    // No two sealed objects are the same: another run's isn't taken for this one.
+    let ours = etag.filter(|_| stored == sealed);
+    if looked_at.is_none() {
+        if let Some(etag) = ours {
+            // Changed since, it is another run's by now.
+            let _ = delete_unchanged(backend, own_key, &etag).await?;
+        }
+        return Ok(Copied::Undone);
+    }
+    let Some(etag) = ours.filter(|_| looked_at.as_deref() == shared.etag()) else {
+        return Ok(Copied::Changed);
+    };
+    // Whoever undoes the delete from here on removes the tombstone and then looks for
+    // the copy: either they find it confirmed, or this finds that they changed it.
+    Ok(match backend.put_cas(own_key, seal(own)?, Some(&etag)).await? {
+        Cas::Ok => Copied::Done,
+        Cas::Conflict => Copied::Changed,
+    })
 }

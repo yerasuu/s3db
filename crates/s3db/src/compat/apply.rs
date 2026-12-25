@@ -8,7 +8,7 @@ use crate::gc::GcConfig;
 use crate::index::{SecondaryIndex, Segment};
 use crate::key_rotation::{ReencryptReport, SkipReason, reseal_older_formats};
 use crate::multi_index::MultiIndex;
-use crate::tombstones::{Moved, move_shared};
+use crate::tombstones::{Deletes, Moved, move_shared};
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -35,7 +35,10 @@ pub enum Step {
     /// Cut off between the two, just as the entry is being restored, it can leave a
     /// tombstone of an entry that is there. That one only shows in
     /// [`Collection::list_tombstones`]: [`Collection::forget_tombstone`] removes it, or
-    /// [`crate::gc::sweep`] once it is old enough.
+    /// [`crate::gc::sweep`] once it is old enough. Not on a store without
+    /// [`Backend::delete_cas`] (R2, MinIO): there the new one counts for nothing until
+    /// the old one was looked at again, and what is left of it goes with the next sweep.
+    /// That and removing the old one take two more writes each.
     MoveTombstones,
     /// Writes again, in the current format, each object sealed in one this
     /// release only reads. Afterwards the releases that wrote them can't open
@@ -470,13 +473,19 @@ async fn settle_deletes(
 
 async fn move_tombstones(backend: &dyn Backend, cipher: &Cipher, unmigrated: &mut Vec<Unmigrated>) -> Result<u64> {
     let mut changed = 0;
+    let mut deletes = None;
     for key in crate::payload::list_all_keys(backend, "").await? {
         // Exactly those `check` reports, so not what a backup holds: that is its own,
         // in the layout it has.
         if !matches!(Kind::of(&key), Some(Kind::Tombstone { is_shared: true, .. })) {
             continue;
         }
-        let moved = move_shared(backend, cipher, &key).await;
+        let deletes = match deletes {
+            Some(known) => known,
+            // Only once there is something to move: to find out, the S3 driver writes an object.
+            None => *deletes.insert(Deletes::of(backend, &key).await?),
+        };
+        let moved = move_shared(backend, cipher, &key, deletes).await;
         match moved.with_context(|| format!("moving {key}"))? {
             Moved::Done => changed += 1,
             Moved::Vanished => {}
