@@ -172,7 +172,11 @@ async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_i
 /// the end of a listing meant everything landed.
 ///
 /// The whole backup is read once before the first write, so one that is
-/// incomplete or damaged is refused with the collection as it was.
+/// incomplete or damaged is refused with the collection as it was. The one thing that
+/// may be damaged is the record of when a version was archived: the version comes
+/// back without that time, with a warning in the log. No
+/// [`crate::ReadSnapshot`] finds it then, and [`crate::gc::sweep`] counts its age
+/// from when it first sees it.
 ///
 /// A collection that already holds entries is refused, unless `options` say
 /// [`OnExisting::Overwrite`]. Tombstones and archived versions alone don't count: a
@@ -211,6 +215,9 @@ async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_i
 /// incomplete, another one is half restored here, or `collection` holds entries and
 /// [`OnExisting::Overwrite`] wasn't asked for. Any later error leaves the restore
 /// unfinished: call this again.
+///
+/// [`crate::ErrorKind::Config`] if a newer version of this crate wrote the record of
+/// when a version was archived: restore with that version.
 pub async fn restore_collection(
     source: Source<'_>,
     destination: Destination<'_>,

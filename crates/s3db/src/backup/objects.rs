@@ -4,12 +4,13 @@ use super::{RestoreProgress, recorded_name, write_over};
 use crate::backend::Backend;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::collection::{Archived, Collection, CreatedAt, HistoryTimestamp, Tombstone};
+use crate::collection::{Archived, Collection, CreatedAt, StoredTimes, Tombstone};
+use crate::history_times::TimeRecord;
 use crate::naming::validate_path;
-use crate::payload::{get_json_uncached, open_json, put_json};
+use crate::payload::{get_json_uncached, put_json};
 use crate::tombstones::{self, Filed};
 use crate::ttl::{self, ExpiryAt};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde::de::DeserializeOwned;
 
 /// Everything one [`restore_collection`] call shares across every entity
@@ -125,20 +126,40 @@ async fn restore_version(ctx: &RestoreCtx<'_>, name: &str, version: &str) -> Res
     if found.is_none() {
         return Ok(None);
     }
-    let times = ctx.backup_view.find_times(ctx.backup_backend, name, version).await?;
-    let (times, times_etag) = open_json::<HistoryTimestamp>(&times.key, (times.sealed, times.etag), ctx.backup_cipher)?;
     let archived = Archived {
         plain: ctx
             .backup_cipher
             .open(&key, &sealed)
             .with_context(|| format!("couldn't open {key}"))?,
-        times: times_etag.map(|_| times),
+        // A damaged one is none. The next sweep dates the version when it finds it,
+        // so it is pruned later than it would have been, never sooner.
+        times: ctx
+            .backup_view
+            .version_times(ctx.backup_backend, ctx.backup_cipher, name, version)
+            .await?,
     };
     let stored = ctx
         .collection
         .archive_beside(ctx.dest_backend, ctx.dest_cipher, name, version, 1, &archived)
         .await?;
     Ok(Some(stored))
+}
+
+/// Fails if the time of an archived version, which the backup has at `key`, stops
+/// [`restore_version`]. A damaged one doesn't: the version is worth having without
+/// it, and refusing would leave the whole backup unusable over it.
+pub(super) async fn check_history_time(ctx: &RestoreCtx<'_>, key: &str) -> Result<()> {
+    let (sealed, etag) = ctx.backup_backend.get_uncached(key).await?;
+    let record = TimeRecord {
+        key: key.to_string(),
+        sealed,
+        etag,
+    };
+    match StoredTimes::open(record, ctx.backup_cipher) {
+        StoredTimes::Found { .. } | StoredTimes::Damaged(_) => Ok(()),
+        StoredTimes::Missing => Err(anyhow!(vanished(ctx, key))),
+        StoredTimes::NewerFormat(error) => Err(error),
+    }
 }
 
 /// Whether nothing is stored at `key` in the destination.

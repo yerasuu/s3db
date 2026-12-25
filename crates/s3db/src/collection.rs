@@ -153,7 +153,7 @@ pub(crate) enum StoredTimes {
 }
 
 impl StoredTimes {
-    fn open(record: TimeRecord, cipher: &Cipher) -> Self {
+    pub(crate) fn open(record: TimeRecord, cipher: &Cipher) -> Self {
         let TimeRecord { key, sealed, etag } = &record;
         if etag.is_none() {
             return StoredTimes::Missing;

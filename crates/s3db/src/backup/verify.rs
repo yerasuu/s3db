@@ -1,4 +1,4 @@
-use super::objects::{RestoreCtx, history_prefix, read_object, read_record, tombstones_prefix};
+use super::objects::{RestoreCtx, check_history_time, history_prefix, read_object, read_record, tombstones_prefix};
 use super::{BackupManifest, recorded_names};
 use crate::collection::{CreatedAt, Tombstone};
 use crate::payload::list_all_keys;
@@ -40,7 +40,8 @@ pub(super) fn expected_times(manifest: &BackupManifest) -> u64 {
 /// Opens everything the backup holds and counts it against its manifest, while
 /// the destination is still untouched. Found out halfway, a missing or damaged
 /// object would leave the collection half overwritten and closed to every other
-/// backup, by a restore that can never finish.
+/// backup, by a restore that can never finish. The times of archived versions may be
+/// damaged, since it finishes without them.
 pub(super) async fn check_backup(ctx: &RestoreCtx<'_>, manifest: &BackupManifest) -> Result<()> {
     let view = ctx.backup_view;
     let names = view.list_names(ctx.backup_backend).await?;
@@ -84,7 +85,11 @@ pub(super) async fn check_backup(ctx: &RestoreCtx<'_>, manifest: &BackupManifest
         read_record::<Tombstone>(ctx, key).await?;
     }
     for key in &history {
-        read_object(ctx, key).await?;
+        if view.history_object(key).is_some_and(|object| object.is_timestamp) {
+            check_history_time(ctx, key).await?;
+        } else {
+            read_object(ctx, key).await?;
+        }
     }
     Ok(())
 }

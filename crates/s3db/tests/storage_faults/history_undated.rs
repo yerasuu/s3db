@@ -12,16 +12,16 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 
-const WIDGETS: Collection = Collection::new("widgets");
+pub(crate) const WIDGETS: Collection = Collection::new("widgets");
 const ENTRY: &str = "widgets/a.json";
 const HISTORY: &str = "widgets/.history/a/";
-const HOUR: Duration = Duration::from_secs(3600);
+pub(crate) const HOUR: Duration = Duration::from_secs(3600);
 
-fn value_key(version: &str) -> String {
+pub(crate) fn value_key(version: &str) -> String {
     format!("{HISTORY}{version}.json")
 }
 
-fn time_key(version: &str) -> String {
+pub(crate) fn time_key(version: &str) -> String {
     format!("{HISTORY}{version}.meta.json")
 }
 
@@ -44,26 +44,26 @@ async fn put(backend: &dyn Backend, cipher: &Cipher, value: u32) -> Result<Cas> 
 }
 
 /// Writes 1 and 2 to `a` and returns the version that held the 1.
-async fn overwritten(backend: &dyn Backend, cipher: &Cipher) -> String {
+pub(crate) async fn overwritten(backend: &dyn Backend, cipher: &Cipher) -> String {
     assert_eq!(put(backend, cipher, 1).await.unwrap(), Cas::Ok);
     let version = live_etag(backend).await.unwrap();
     assert_eq!(put(backend, cipher, 2).await.unwrap(), Cas::Ok);
     version
 }
 
-async fn remove(backend: &dyn Backend, key: &str) {
+pub(crate) async fn remove(backend: &dyn Backend, key: &str) {
     assert!(exists(backend, key).await);
     let _ = backend.delete(key).await.unwrap();
 }
 
-async fn sweep_older_than(backend: &dyn Backend, cipher: &Cipher, max_age: Duration) -> GcReport {
+pub(crate) async fn sweep_older_than(backend: &dyn Backend, cipher: &Cipher, max_age: Duration) -> GcReport {
     tick().await;
     let mut config = GcConfig::default();
     config.history_max_age = Some(max_age);
     sweep(backend, cipher, &WIDGETS, &config).await.unwrap()
 }
 
-async fn time_of(backend: &dyn Backend, cipher: &Cipher, version: &str) -> Option<u64> {
+pub(crate) async fn time_of(backend: &dyn Backend, cipher: &Cipher, version: &str) -> Option<u64> {
     WIDGETS.version_timestamp(backend, cipher, "a", version).await.unwrap()
 }
 
@@ -378,7 +378,7 @@ async fn without_conditional_deletes_a_time_a_restore_would_replace_stays() {
     assert!(exists(&backend, &time_key(&version)).await);
 }
 
-async fn back_up(live: &dyn Backend, backup: &dyn Backend, cipher: &Cipher) {
+pub(crate) async fn back_up(live: &dyn Backend, backup: &dyn Backend, cipher: &Cipher) {
     backup_collection(
         Source::new(live, cipher),
         Destination::new(backup, cipher),
@@ -489,10 +489,10 @@ async fn overwrite(backend: &dyn Backend, key: &str, body: Vec<u8>) {
 }
 
 /// What may be found where a time should be, besides a time.
-const UNREADABLE: [&str; 5] = ["damaged", "empty", "another key", "another shape", "newer format"];
+pub(crate) const UNREADABLE: [&str; 5] = ["damaged", "empty", "another key", "another shape", "newer format"];
 
 /// The bytes of such a record, to be stored at `key`.
-fn unreadable(what: &str, cipher: &Cipher, key: &str) -> Vec<u8> {
+pub(crate) fn unreadable(what: &str, cipher: &Cipher, key: &str) -> Vec<u8> {
     let sealed = |cipher: &Cipher, record: serde_json::Value| {
         let plain = rmp_serde::to_vec_named(&record).unwrap();
         cipher.seal(key, &plain, CompressionStrategy::None).unwrap()

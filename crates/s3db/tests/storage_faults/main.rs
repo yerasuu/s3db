@@ -16,6 +16,7 @@ mod names;
 mod reencrypt;
 mod release;
 mod request_cache;
+mod restore_times;
 mod rewrite_records;
 mod sharded_index;
 mod snapshots;

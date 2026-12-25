@@ -389,6 +389,15 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   always failed there, so a restore whose backup was damaged or gone could neither be
   finished nor given up. It needs no setting: the record is checked right before a
   plain delete, and all that a checkpoint written in between can lose is that record.
+- `restore_collection` no longer fails because the backup has a damaged record of when
+  a version was archived. One that opened but made no sense was only found halfway, and
+  that restore could never be finished. The version now comes back without its time,
+  with a warning in the log, as one that never had any: a `ReadSnapshot` passes over
+  it, and `gc::sweep` counts its age from when it first finds it, so it is not pruned
+  early.
+- If a newer version wrote that record, `restore_collection` refuses the backup before
+  writing anything, with `ErrorKind::Config` instead of `ErrorKind::Corrupt`: restore
+  with that version.
 
 ### Backends
 
