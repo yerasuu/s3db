@@ -8,13 +8,14 @@ use s3db::backup::{
     restore_blobs, restore_collection,
 };
 use s3db::cipher::SALT_LEN;
-use s3db::migrate::{baseline, schema_state};
+use s3db::migrate::{abandon_migration, baseline, schema_state};
 use s3db::snapshot::list_leases;
 use s3db::ttl::{clear_expiry, expiry_of, set_expiry};
 use s3db::txn::recover_stale;
 use s3db::{
-    Backend, Blob, Cas, Cipher, Collection, ErrorKind, GcConfig, LocalBackend, LocalEngine, LocalParams, PurgeState,
-    WriterLease, get_json, list_all_keys, put_json, recover_stale_updates,
+    Backend, Blob, Cas, Cipher, Collection, ErrorKind, GcConfig, INDEX_HASH_KEY, IndexHasher, LocalBackend,
+    LocalEngine, LocalParams, PurgeState, ReadSnapshot, Segment, ShardedIndex, Table, TableConfig, WriterLease,
+    get_json, list_all_keys, put_json, recover_stale_updates,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -64,9 +65,14 @@ async fn stored(backend: &LocalBackend, cipher: &Cipher, key: &str) -> Value {
     value
 }
 
-fn assert_refused<T: std::fmt::Debug>(result: anyhow::Result<T>, what: &str) {
-    let error = format!("{:#}", result.expect_err(what));
-    assert!(error.contains("newer version of s3db"), "{what}: {error}");
+/// Refused as what a newer version wrote, not as damage.
+fn assert_config<T: std::fmt::Debug>(result: anyhow::Result<T>, what: &str) {
+    let error = result.expect_err(what);
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{what}: {error:#}");
+    assert!(
+        format!("{error:#}").contains("newer version of s3db"),
+        "{what}: {error:#}"
+    );
 }
 
 fn old_tombstone() -> Value {
@@ -190,13 +196,13 @@ async fn a_newer_tombstone_is_refused_and_left() {
         tombstone["purge_state"] = json!("Pending");
         let before = store(&backend, &cipher, TOMBSTONE, newer(tombstone)).await;
 
-        assert_refused(USERS.list_tombstones(&backend, &cipher).await, "list_tombstones");
-        assert_refused(
+        assert_config(USERS.list_tombstones(&backend, &cipher).await, "list_tombstones");
+        assert_config(
             USERS.retry_pending_purge(&backend, &cipher, "a").await,
             "retry_pending_purge",
         );
-        assert_refused(USERS.forget_tombstone(&backend, &cipher, "a").await, "forget_tombstone");
-        assert_refused(USERS.restore::<u32>(&backend, &cipher, "a").await, "restore");
+        assert_config(USERS.forget_tombstone(&backend, &cipher, "a").await, "forget_tombstone");
+        assert_config(USERS.restore::<u32>(&backend, &cipher, "a").await, "restore");
         let mut config = GcConfig::default();
         config.tombstone_retry_age = Duration::ZERO;
         config.tombstone_purge_age = Duration::ZERO;
@@ -217,8 +223,8 @@ async fn newer_transaction_records_and_locks_are_refused_and_left() {
         let update = store(&backend, &cipher, UPDATE_RECORD, newer(old_txn_record("Applied"))).await;
         let lock = store(&backend, &cipher, UPDATE_LOCK, newer(old_lock())).await;
 
-        assert_refused(recover_stale(&backend, &cipher, Duration::ZERO).await, "recover_stale");
-        assert_refused(
+        assert_config(recover_stale(&backend, &cipher, Duration::ZERO).await, "recover_stale");
+        assert_config(
             recover_stale_updates(&backend, &cipher, Duration::ZERO).await,
             "recover_stale_updates",
         );
@@ -253,12 +259,12 @@ async fn newer_leases_are_refused_and_left() {
         let writer = store(&backend, &cipher, WRITER_LEASE, newer(old_writer_lease(1))).await;
         let snapshot = store(&backend, &cipher, SNAPSHOT_LEASE, newer(old_snapshot_lease(1))).await;
 
-        assert_refused(
+        assert_config(
             WriterLease::acquire(&backend, &cipher, "tables/t", "me", Duration::from_secs(60)).await,
             "acquire",
         );
-        assert_refused(WriterLease::current(&backend, &cipher, "tables/t").await, "current");
-        assert_refused(list_leases(&backend, &cipher).await, "list_leases");
+        assert_config(WriterLease::current(&backend, &cipher, "tables/t").await, "current");
+        assert_config(list_leases(&backend, &cipher).await, "list_leases");
         // The sweep deletes expired snapshot leases on its way.
         let _ = s3db::gc::sweep(&backend, &cipher, &USERS, &GcConfig::default()).await;
 
@@ -274,11 +280,15 @@ async fn a_newer_schema_state_is_refused_and_left() {
         let (backend, cipher) = setup(dir.path(), engine);
         let before = store(&backend, &cipher, SCHEMA, newer(old_schema())).await;
 
-        assert_refused(schema_state(&backend, &cipher, &USERS).await, "schema_state");
-        assert_refused(baseline(&backend, &cipher, &USERS, 9, "adopted").await, "baseline");
+        assert_config(schema_state(&backend, &cipher, &USERS).await, "schema_state");
+        assert_config(baseline(&backend, &cipher, &USERS, 9, "adopted").await, "baseline");
         let bump = |old: u32| Ok(s3db::Rewrite::Write(old + 1));
         let migrated = s3db::migrate::migrate_entries(&backend, &cipher, &USERS, 4, "fourth", bump).await;
-        assert_refused(migrated, "migrate_entries");
+        assert_config(migrated, "migrate_entries");
+        assert_config(
+            abandon_migration(&backend, &cipher, &USERS, 4).await,
+            "abandon_migration",
+        );
 
         assert_eq!(backend.get(SCHEMA).await.unwrap(), before, "{engine:?}");
     }
@@ -292,10 +302,10 @@ async fn a_newer_deadline_is_refused_and_left() {
         assert_eq!(USERS.put(&backend, &cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
         let before = store(&backend, &cipher, DEADLINE, newer(json!({"expires_at_ms": 1}))).await;
 
-        assert_refused(expiry_of(&backend, &cipher, &USERS, "a").await, "expiry_of");
+        assert_config(expiry_of(&backend, &cipher, &USERS, "a").await, "expiry_of");
         let in_a_day = SystemTime::now() + Duration::from_secs(86_400);
-        assert_refused(set_expiry(&backend, &cipher, &USERS, "a", in_a_day).await, "set_expiry");
-        assert_refused(clear_expiry(&backend, &cipher, &USERS, "a").await, "clear_expiry");
+        assert_config(set_expiry(&backend, &cipher, &USERS, "a", in_a_day).await, "set_expiry");
+        assert_config(clear_expiry(&backend, &cipher, &USERS, "a").await, "clear_expiry");
 
         assert_eq!(backend.get(DEADLINE).await.unwrap(), before, "{engine:?}");
         assert_eq!(USERS.get::<u32>(&backend, &cipher, "a").await.unwrap().0, Some(1));
@@ -315,10 +325,99 @@ async fn a_newer_blob_manifest_is_not_deleted_as_damaged() {
         assert_eq!(later.unwrap(), Cas::Ok);
         let before = backend.get(BLOB_MANIFEST).await.unwrap();
 
-        assert_refused(FILES.delete(&backend, &cipher, "a").await, "delete");
+        assert_config(FILES.delete(&backend, &cipher, "a").await, "delete");
 
         assert_eq!(backend.get(BLOB_MANIFEST).await.unwrap(), before, "{engine:?}");
     }
+}
+
+#[tokio::test]
+async fn a_blob_with_a_newer_manifest_is_refused_and_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = setup(dir.path(), LocalEngine::Redb);
+    let etag = {
+        assert_eq!(FILES.put(&backend, &cipher, "a", b"body", None).await.unwrap(), Cas::Ok);
+        make_newer(&backend, &cipher, BLOB_MANIFEST).await;
+        backend.get(BLOB_MANIFEST).await.unwrap().1
+    };
+    let before = list_all_keys(&backend, "files/").await.unwrap();
+
+    assert_config(FILES.head(&backend, &cipher, "a").await, "head");
+    let put = FILES.put(&backend, &cipher, "a", b"other", etag.as_deref()).await;
+    assert_config(put, "put");
+    let swept = FILES
+        .sweep_all_orphan_parts(&backend, &cipher, s3db::MIN_ORPHAN_PART_AGE)
+        .await;
+    assert_config(swept, "sweep_all_orphan_parts");
+
+    assert_eq!(list_all_keys(&backend, "files/").await.unwrap(), before);
+    assert_eq!(backend.get(BLOB_MANIFEST).await.unwrap().1, etag);
+}
+
+#[tokio::test]
+async fn a_newer_creation_time_is_refused_and_left() {
+    const CREATED: &str = "users/.created/a.json";
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = setup(dir.path(), LocalEngine::Redb);
+    assert_eq!(USERS.put(&backend, &cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
+    make_newer(&backend, &cipher, CREATED).await;
+    let before = backend.get(CREATED).await.unwrap();
+
+    assert_config(USERS.created_at(&backend, &cipher, "a").await, "created_at");
+    let snapshot = ReadSnapshot::open(&backend, &cipher, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let seen = snapshot.get::<u32>(&backend, &cipher, &USERS, "a").await;
+    assert_config(seen, "ReadSnapshot::get");
+    let backed_up = backup_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &USERS,
+        "daily",
+        BackupOptions::default(),
+    )
+    .await;
+    assert_config(backed_up, "backup_collection");
+
+    assert_eq!(backend.get(CREATED).await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn newer_index_records_are_refused_and_left() {
+    const EPOCH: &str = "users.index/mail/.shard-epoch.json";
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = setup(dir.path(), LocalEngine::Redb);
+    let epoch = json!({"epoch": 0, "prefix_bits": 0, "prev_prefix_bits": null});
+    let epoch = store(&backend, &cipher, EPOCH, newer(epoch)).await;
+    IndexHasher::get_or_create(&backend, &cipher).await.unwrap();
+    make_newer(&backend, &cipher, INDEX_HASH_KEY).await;
+    let secret = backend.get(INDEX_HASH_KEY).await.unwrap();
+
+    let index = ShardedIndex::new("users.index", "mail", Segment::Base64);
+    assert_config(index.resolve::<String>(&backend, &cipher, "a@b").await, "resolve");
+    let claimed = index.claim_once(&backend, &cipher, "a@b", &"a".to_string()).await;
+    assert_config(claimed, "claim_once");
+    assert_config(IndexHasher::open(&backend, &cipher).await, "IndexHasher::open");
+    let created = IndexHasher::get_or_create(&backend, &cipher).await;
+    assert_config(created, "IndexHasher::get_or_create");
+
+    assert_eq!(backend.get(EPOCH).await.unwrap(), epoch);
+    assert_eq!(backend.get(INDEX_HASH_KEY).await.unwrap(), secret);
+}
+
+#[tokio::test]
+async fn a_newer_table_manifest_is_refused_and_left() {
+    const MANIFEST: &str = "tables/t/MANIFEST.json";
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = setup(dir.path(), LocalEngine::Redb);
+    let before = store(&backend, &cipher, MANIFEST, newer(json!({"sstables": []}))).await;
+    let backend = Arc::new(backend);
+
+    let config = TableConfig::new(backend.clone(), cipher, "tables/t", dir.path().join("t.wal"));
+    let table = Table::open_read_only(config).await.unwrap();
+    assert_config(table.get(b"k").await, "Table::get");
+
+    assert_eq!(backend.get(MANIFEST).await.unwrap(), before);
 }
 
 /// Raises the format of the record at `key` and leaves the rest as it is.
@@ -327,15 +426,6 @@ async fn make_newer(backend: &LocalBackend, cipher: &Cipher, key: &str) {
     let (_, etag) = backend.get(key).await.unwrap();
     let later = put_json(backend, key, &record, etag.as_deref(), cipher).await;
     assert_eq!(later.unwrap(), Cas::Ok);
-}
-
-fn assert_config<T: std::fmt::Debug>(result: anyhow::Result<T>, what: &str) {
-    let error = result.expect_err(what);
-    assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{what}: {error:#}");
-    assert!(
-        format!("{error:#}").contains("newer version of s3db"),
-        "{what}: {error:#}"
-    );
 }
 
 /// The backup is good and a later version restores it, so it isn't called damaged.

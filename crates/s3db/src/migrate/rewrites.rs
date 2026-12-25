@@ -32,7 +32,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, EncryptionMode};
 use crate::clock::now_ms;
 use crate::collection::{Collection, Tombstone};
-use crate::payload::{get_json_uncached, list_all_keys, put_json};
+use crate::payload::{get_record_or_default, list_all_keys, put_json};
 use crate::record_format::{RecordFormat, decode_readable};
 use crate::tombstones::Filed;
 use anyhow::Result;
@@ -199,7 +199,7 @@ pub(crate) async fn lineage(
 ) -> Result<Lineage> {
     let replaced = deleted.etag;
     let current = digest(sealed);
-    let (state, _) = get_json_uncached::<SchemaState>(backend, &state_key(collection), cipher).await?;
+    let (state, _) = get_record_or_default::<SchemaState>(backend, &state_key(collection), cipher).await?;
     let mut rewrites = in_cursor(state);
     rewrites.retain(|rewrite| rewrite.name == name);
     // The first is for a cursor from before v0.8.0, which has no digests of what
@@ -213,7 +213,7 @@ pub(crate) async fn lineage(
         return Ok(Lineage::Rewritten);
     }
     for key in migration_records(backend, collection).await? {
-        let (stored, _) = get_json_uncached::<Rewritten>(backend, &key, cipher).await?;
+        let (stored, _) = get_record_or_default::<Rewritten>(backend, &key, cipher).await?;
         rewrites.extend(stored.rewrites.into_iter().filter(|rewrite| rewrite.name == name));
     }
     if made_of(&rewrites, replaced).contains(current.as_str()) {
@@ -221,7 +221,7 @@ pub(crate) async fn lineage(
     }
     let was_migrated = !rewrites.is_empty();
     for key in reencrypted_since(backend, deleted.live_at_ms).await? {
-        let (stored, _) = get_json_uncached::<Rewritten>(backend, &key, cipher).await?;
+        let (stored, _) = get_record_or_default::<Rewritten>(backend, &key, cipher).await?;
         rewrites.extend(stored.rewrites.into_iter().filter(|rewrite| rewrite.name == entry_key));
     }
     if made_of(&rewrites, replaced).contains(current.as_str()) {

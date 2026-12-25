@@ -72,7 +72,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
 use crate::clock::now_ms;
 use crate::collection::{Collection, StoredTimes};
-use crate::payload::{encode, get_json, put_json};
+use crate::payload::{encode, get_cached_record, put_json};
 use crate::record_format::RecordFormat;
 use crate::tombstones::{self, Filed};
 use anyhow::{Context, Result, bail};
@@ -231,9 +231,11 @@ fn state_key(collection: &Collection) -> String {
 /// Reads a collection's migration bookkeeping. A collection that has never
 /// been migrated reads as [`SchemaState::default`] (version 0).
 pub async fn schema_state(backend: &dyn Backend, cipher: &Cipher, collection: &Collection) -> Result<SchemaState> {
-    Ok(get_json::<SchemaState>(backend, &state_key(collection), cipher)
-        .await?
-        .0)
+    Ok(
+        get_cached_record::<SchemaState>(backend, &state_key(collection), cipher)
+            .await?
+            .0,
+    )
 }
 
 /// The bookkeeping object, checked for a cursor this version can't resume.
@@ -246,7 +248,7 @@ struct Stored {
 
 impl Stored {
     async fn read(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Self> {
-        let (stored, etag) = get_json::<serde_json::Value>(backend, key, cipher).await?;
+        let (stored, etag) = get_cached_record::<serde_json::Value>(backend, key, cipher).await?;
         if etag.is_none() {
             return Ok(Stored {
                 state: SchemaState::default(),
@@ -349,7 +351,7 @@ pub async fn baseline(
     note: &str,
 ) -> Result<SchemaState> {
     let key = state_key(collection);
-    let (mut state, etag) = get_json::<SchemaState>(backend, &key, cipher).await?;
+    let (mut state, etag) = get_cached_record::<SchemaState>(backend, &key, cipher).await?;
     if state.version > version {
         crate::error::fail!(
             InvalidInput,
@@ -405,7 +407,7 @@ pub async fn abandon_migration(
     version: u32,
 ) -> Result<InProgress> {
     let key = state_key(collection);
-    let (mut state, etag) = get_json::<SchemaState>(backend, &key, cipher).await?;
+    let (mut state, etag) = get_cached_record::<SchemaState>(backend, &key, cipher).await?;
     let Some(abandoned) = state.in_progress.take_if(|progress| progress.version == version) else {
         crate::error::fail!(
             NotFound,
@@ -907,7 +909,7 @@ impl Record<'_> {
         }
         // Taking whatever etag is there now without looking would let this run
         // carry on over another runner's checkpoint.
-        let (stored, etag) = get_json::<SchemaState>(self.backend, key, self.cipher).await?;
+        let (stored, etag) = get_cached_record::<SchemaState>(self.backend, key, self.cipher).await?;
         if stored != self.state {
             crate::error::fail!(
                 Conflict,

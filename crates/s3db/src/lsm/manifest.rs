@@ -26,7 +26,7 @@ use super::secondary_index::prefix_successor;
 use super::table::MAX_KEY_BYTES;
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
-use crate::payload::{MAX_OBJECT_BYTES, get_json, put_json};
+use crate::payload::{MAX_OBJECT_BYTES, get_cached_record, put_json};
 use crate::record_format::RecordFormat;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -108,7 +108,7 @@ fn manifest_key(root: &str) -> String {
 /// Reads the current manifest (or an empty default plus `None` if a table
 /// has never flushed anything yet — a fresh table isn't an error).
 pub(crate) async fn load(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<(Manifest, Option<String>)> {
-    get_json(backend, &manifest_key(root), cipher).await
+    get_cached_record(backend, &manifest_key(root), cipher).await
 }
 
 /// [`load`] for a writer that knows the table has had `flushes` of them: fails on

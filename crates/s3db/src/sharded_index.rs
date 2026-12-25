@@ -65,7 +65,9 @@ use crate::hashed_copy::UnhashedClearReport;
 use crate::hashed_copy::clear::{Clear, Layout};
 use crate::index::Segment;
 use crate::metrics::{MetricsRecorder, escape_label_value};
-use crate::payload::{decode, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, put_json};
+use crate::payload::{
+    decode, delete_confirmed, encode, get_cached_record, get_record_or_default, list_all_keys, put_json,
+};
 use crate::record_format::RecordFormat;
 use crate::reindex::{Entities, ReindexReport};
 use crate::shard::shard_of;
@@ -251,8 +253,8 @@ impl ShardedIndex {
     ) -> Result<(ShardEpoch, Option<String>)> {
         let key = self.epoch_key();
         let (epoch, etag) = match read {
-            Read::Cached => get_json::<ShardEpoch>(backend, &key, cipher).await?,
-            Read::Uncached => get_json_uncached::<ShardEpoch>(backend, &key, cipher).await?,
+            Read::Cached => get_cached_record::<ShardEpoch>(backend, &key, cipher).await?,
+            Read::Uncached => get_record_or_default::<ShardEpoch>(backend, &key, cipher).await?,
         };
         if epoch.prefix_bits > MAX_PREFIX_BITS || epoch.prev_prefix_bits.is_some_and(|prev| prev >= epoch.prefix_bits) {
             crate::error::fail!(

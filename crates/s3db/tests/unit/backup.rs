@@ -43,7 +43,7 @@ async fn restore_cleans_up_its_progress_marker_once_complete() {
     .await
     .unwrap();
 
-    let (_, etag) = get_json::<RestoreProgress>(&backend, &restore_progress_key(&coll), &cipher)
+    let (_, etag) = crate::payload::get_json::<RestoreProgress>(&backend, &restore_progress_key(&coll), &cipher)
         .await
         .unwrap();
     assert!(

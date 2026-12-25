@@ -67,12 +67,51 @@ pub(crate) async fn get_record<T: DeserializeOwned>(
     let (sealed, Some(etag)) = backend.get_uncached(key).await? else {
         return Ok(None);
     };
-    let plain = cipher
-        .open(key, &sealed)
+    Ok(Some((decode_record(key, &open(key, &sealed, cipher)?)?, etag)))
+}
+
+/// [`get_record`] for a caller that takes an absent record for the `Default`, as
+/// [`get_json`] does.
+pub(crate) async fn get_record_or_default<T: DeserializeOwned + Default>(
+    backend: &dyn Backend,
+    key: &str,
+    cipher: &Cipher,
+) -> Result<(T, Option<String>)> {
+    open_record(key, backend.get_uncached(key).await?, cipher)
+}
+
+/// [`get_record_or_default`] where an answer from a cache will do.
+pub(crate) async fn get_cached_record<T: DeserializeOwned + Default>(
+    backend: &dyn Backend,
+    key: &str,
+    cipher: &Cipher,
+) -> Result<(T, Option<String>)> {
+    open_record(key, backend.get(key).await?, cipher)
+}
+
+/// [`open_json`] for one of this crate's own records, with the error of
+/// [`get_record`].
+pub(crate) fn open_record<T: DeserializeOwned + Default>(
+    key: &str,
+    (sealed, etag): (Vec<u8>, Option<String>),
+    cipher: &Cipher,
+) -> Result<(T, Option<String>)> {
+    if etag.is_none() && sealed.is_empty() {
+        return Ok((T::default(), None));
+    }
+    Ok((decode_record(key, &open(key, &sealed, cipher)?)?, etag))
+}
+
+fn decode_record<T: DeserializeOwned>(key: &str, plain: &[u8]) -> Result<T> {
+    ensure_known(key, plain)?;
+    decode(key, plain)
+}
+
+fn open(key: &str, sealed: &[u8], cipher: &Cipher) -> Result<Vec<u8>> {
+    cipher
+        .open(key, sealed)
         .with_context(|| format!("couldn't open {key}"))
-        .map_err(|e| ErrorKind::Corrupt.tag(e))?;
-    ensure_known(key, &plain)?;
-    Ok(Some((decode(key, &plain)?, etag)))
+        .map_err(|e| ErrorKind::Corrupt.tag(e))
 }
 
 /// The second half of [`get_json`], for a caller that may not need the value it
@@ -88,11 +127,7 @@ pub(crate) fn open_json<T: DeserializeOwned + Default>(
     if etag.is_none() && sealed.is_empty() {
         return Ok((T::default(), None));
     }
-    let plain = cipher
-        .open(key, &sealed)
-        .with_context(|| format!("couldn't open {key}"))
-        .map_err(|e| ErrorKind::Corrupt.tag(e))?;
-    Ok((decode(key, &plain)?, etag))
+    Ok((decode(key, &open(key, &sealed, cipher)?)?, etag))
 }
 
 /// Reads back what [`encode`] made of a value.

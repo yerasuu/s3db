@@ -48,7 +48,7 @@ use crate::clock;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, SoftPurge, UPDATE_BASE_BACKOFF};
 use crate::naming::validate_path;
 use crate::ordinal;
-use crate::payload::{delete_best_effort, get_json, get_json_uncached, put_json};
+use crate::payload::{delete_best_effort, get_cached_record, get_record_or_default, put_json};
 use crate::record_format::{RecordFormat, decode_readable};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -256,7 +256,7 @@ pub(crate) async fn set_expiry_ms(
 
     let new_due = due_key(collection, name, expires_at_ms)?;
     let (mut previous_value, mut reverse_etag) =
-        get_json_uncached::<ReverseMarker>(backend, &reverse_key, cipher).await?;
+        get_record_or_default::<ReverseMarker>(backend, &reverse_key, cipher).await?;
     // CAS-with-reread, not a single blind attempt: a `Cas::Conflict` means a
     // concurrent `set_expiry`/`clear_expiry` (or `expire_due`'s own claim,
     // see `CLAIMED_FOR_PURGE_MS`) changed this name's reverse marker since
@@ -322,7 +322,7 @@ pub(crate) async fn set_expiry_ms(
             }
             Cas::Conflict => {
                 let (fresh_value, fresh_etag) =
-                    get_json_uncached::<ReverseMarker>(backend, &reverse_key, cipher).await?;
+                    get_record_or_default::<ReverseMarker>(backend, &reverse_key, cipher).await?;
                 previous_value = fresh_value;
                 reverse_etag = fresh_etag;
             }
@@ -408,7 +408,7 @@ impl DueMarkerSeen {
             _ => return Ok(DueMarker::Stale),
         }
         delete_best_effort(backend, &self.key).await;
-        let in_force = match get_json_uncached::<ReverseMarker>(backend, reverse_key, cipher).await {
+        let in_force = match get_record_or_default::<ReverseMarker>(backend, reverse_key, cipher).await {
             Ok((current, etag)) => etag.is_some() && needs_due_marker(&current, deadline),
             // A marker too many is only stale; one too few is an entry that never expires.
             Err(_) => true,
@@ -518,7 +518,7 @@ pub async fn expiry_of(
 ) -> Result<Option<SystemTime>> {
     // As what is stored there, not as `ExpiryAt`, which takes any record with a
     // deadline in it, one of a later format included.
-    let (marker, etag) = get_json::<ReverseMarker>(backend, &expiry_at_key(collection, name)?, cipher).await?;
+    let (marker, etag) = get_cached_record::<ReverseMarker>(backend, &expiry_at_key(collection, name)?, cipher).await?;
     if etag.is_none() {
         return Ok(None);
     }
@@ -537,7 +537,8 @@ pub(crate) async fn expiry_to_back_up(
     collection: &Collection,
     name: &str,
 ) -> Result<Option<ExpiryAt>> {
-    let (marker, etag) = get_json_uncached::<ReverseMarker>(backend, &expiry_at_key(collection, name)?, cipher).await?;
+    let (marker, etag) =
+        get_record_or_default::<ReverseMarker>(backend, &expiry_at_key(collection, name)?, cipher).await?;
     if etag.is_none() {
         return Ok(None);
     }
@@ -596,7 +597,7 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
     let reverse_key = expiry_at_key(collection, name)?;
     let entry_key = collection.key(name)?;
     for _ in 0..MAX_UPDATE_ATTEMPTS {
-        let (current, etag) = get_json_uncached::<ReverseMarker>(backend, &reverse_key, cipher).await?;
+        let (current, etag) = get_record_or_default::<ReverseMarker>(backend, &reverse_key, cipher).await?;
         let Some(etag) = etag else { return Ok(()) };
         if current.expires_at_ms == CLEARED_MS {
             // Only where that is conditional, see `CLEARED_MS`.
@@ -772,7 +773,7 @@ async fn expire_one(
     let reverse_key = expiry_at_key(collection, name)?;
     let entry_key = collection.key(name)?;
     let due_marker = DueMarkerSeen::read(backend, due_marker.to_string()).await?;
-    let (current, etag) = get_json_uncached::<ReverseMarker>(backend, &reverse_key, cipher).await?;
+    let (current, etag) = get_record_or_default::<ReverseMarker>(backend, &reverse_key, cipher).await?;
     let Some(etag) = etag else {
         // Cleared, or never existed.
         return due_marker.drop_stale(backend, cipher, &reverse_key, deadline).await;
@@ -817,7 +818,7 @@ async fn expire_one(
     if purge.write_claim(&etag).await? == Cas::Ok {
         return purge.run(config).await;
     }
-    let (current, etag) = get_json_uncached::<ReverseMarker>(backend, &reverse_key, cipher).await?;
+    let (current, etag) = get_record_or_default::<ReverseMarker>(backend, &reverse_key, cipher).await?;
     // This due marker is what brings a later sweep back to the entry, so it only
     // goes once the deadline really moved: another sweep's claim may never be
     // finished by the sweep that wrote it.
@@ -872,7 +873,8 @@ impl Purge<'_> {
             let (sealed, entry_etag) = backend.get_uncached(self.entry_key).await?;
             // Read after the entry: a claim still standing now proves that no
             // other sweep had deleted the entry before that read.
-            let (marker, marker_etag) = get_json_uncached::<ReverseMarker>(backend, self.reverse_key, cipher).await?;
+            let (marker, marker_etag) =
+                get_record_or_default::<ReverseMarker>(backend, self.reverse_key, cipher).await?;
             let Some(claim_etag) = marker_etag.filter(|_| marker.claim.as_ref() == Some(&self.claim)) else {
                 return refused.map_or(Ok(DueMarker::Kept), Err);
             };

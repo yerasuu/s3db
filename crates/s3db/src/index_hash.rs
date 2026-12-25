@@ -32,7 +32,7 @@
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, EncryptionMode, KEY_LEN};
-use crate::payload::{get_json_uncached, put_json};
+use crate::payload::{get_record_or_default, put_json};
 use crate::record_format::RecordFormat;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -225,7 +225,7 @@ fn random_secret() -> Result<Secret> {
 
 /// What is stored, past any cache: another instance may just have created it.
 async fn read(backend: &dyn Backend, cipher: &Cipher) -> Result<Option<(Stored, String)>> {
-    let (stored, etag) = get_json_uncached::<Stored>(backend, INDEX_HASH_KEY, cipher).await?;
+    let (stored, etag) = get_record_or_default::<Stored>(backend, INDEX_HASH_KEY, cipher).await?;
     Ok(etag.map(|etag| (stored, etag)))
 }
 

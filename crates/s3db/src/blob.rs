@@ -48,7 +48,7 @@ use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, UPDATE_BASE_BACKOFF};
 use crate::naming::{ensure_creatable, validate_path};
 use crate::payload::{
-    MAX_OBJECT_BYTES, SweepReport, get_json, get_json_uncached, list_all_keys, put_json, sweep_prefix,
+    MAX_OBJECT_BYTES, SweepReport, get_cached_record, get_record_or_default, list_all_keys, put_json, sweep_prefix,
 };
 use crate::record_format::{RecordFormat, decode_readable};
 use anyhow::{Context, Result};
@@ -266,7 +266,7 @@ impl Blob {
         let generation = Self::new_generation()?;
         // Uncached, or the parts of a blob another process stored since would be
         // left behind once this write replaces it.
-        let previous = get_json_uncached::<BlobManifest>(backend, &self.manifest_key(name)?, cipher)
+        let previous = get_record_or_default::<BlobManifest>(backend, &self.manifest_key(name)?, cipher)
             .await?
             .0;
 
@@ -299,7 +299,7 @@ impl Blob {
         if cas == Cas::Conflict {
             // Perhaps with this very write, landed without a reply and sent
             // again: deleting its parts would destroy the blob now stored.
-            match get_json_uncached::<BlobManifest>(backend, &manifest_key, cipher).await {
+            match get_record_or_default::<BlobManifest>(backend, &manifest_key, cipher).await {
                 Ok((stored, _)) if stored.generation == generation => cas = Cas::Ok,
                 Ok(_) => {}
                 Err(e) => {
@@ -341,7 +341,7 @@ impl Blob {
         cipher: &Cipher,
         name: &str,
     ) -> Result<(Option<BlobManifest>, Option<String>)> {
-        let (manifest, etag) = get_json::<BlobManifest>(backend, &self.manifest_key(name)?, cipher).await?;
+        let (manifest, etag) = get_cached_record::<BlobManifest>(backend, &self.manifest_key(name)?, cipher).await?;
         Ok((etag.is_some().then_some(manifest), etag))
     }
 
@@ -373,7 +373,7 @@ impl Blob {
         name: &str,
     ) -> Result<(Option<Vec<u8>>, Option<String>)> {
         let (manifest, etag) =
-            get_json_uncached::<BlobManifest>(backend.as_ref(), &self.manifest_key(name)?, cipher).await?;
+            get_record_or_default::<BlobManifest>(backend.as_ref(), &self.manifest_key(name)?, cipher).await?;
         let manifest = etag.is_some().then_some(manifest);
         self.assemble(backend, cipher, name, (manifest, etag)).await
     }
@@ -381,7 +381,8 @@ impl Blob {
     /// Whether what is stored as `name` is exactly `body`. Uncached, and one part at
     /// a time. A blob that lacks a part holds nothing.
     pub(crate) async fn holds(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, body: &[u8]) -> Result<bool> {
-        let (manifest, etag) = get_json_uncached::<BlobManifest>(backend, &self.manifest_key(name)?, cipher).await?;
+        let (manifest, etag) =
+            get_record_or_default::<BlobManifest>(backend, &self.manifest_key(name)?, cipher).await?;
         if etag.is_none() || manifest.total_len != body.len() as u64 {
             return Ok(false);
         }
@@ -637,7 +638,7 @@ impl Blob {
         let min_age_ms = Self::orphan_age_ms(min_age)?;
         // Uncached: next to an older manifest, the parts of the blob stored now
         // look like orphans. Empty if there is no blob, which no generation is.
-        let live = get_json_uncached::<BlobManifest>(backend, &self.manifest_key(name)?, cipher)
+        let live = get_record_or_default::<BlobManifest>(backend, &self.manifest_key(name)?, cipher)
             .await?
             .0
             .generation;

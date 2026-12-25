@@ -83,7 +83,7 @@
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::payload::{get_json_uncached, open_json};
+use crate::payload::{get_record_or_default, open_record};
 use crate::record_format::RecordFormat;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -219,7 +219,7 @@ pub enum WriterAccess {
 /// The last generation whose writer opened the table, as the bucket has it now:
 /// how one that renews nothing learns that it was replaced.
 pub(super) async fn stored_last_opened(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<u64> {
-    let (record, _) = get_json_uncached::<LeaseRecord>(backend, &lease_key(root), cipher)
+    let (record, _) = get_record_or_default::<LeaseRecord>(backend, &lease_key(root), cipher)
         .await
         .with_context(|| format!("{root}: couldn't tell whether another writer has opened the table"))?;
     Ok(record.last_opened)
@@ -275,7 +275,7 @@ impl WriterLease {
         let now = now_ms();
         // A cache may hold a lease since released, or none since taken, and the
         // refusal or the CAS below would rest on it.
-        let (existing, etag) = get_json_uncached::<LeaseRecord>(backend, &key, cipher).await?;
+        let (existing, etag) = get_record_or_default::<LeaseRecord>(backend, &key, cipher).await?;
 
         if etag.is_some() {
             // Re-acquiring one's own lease is allowed: a writer restarting
@@ -314,7 +314,7 @@ an LSM table supports one writer; open it read-only to read it",
     /// table, which records that it did.
     pub(super) async fn claim(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<Self> {
         // A cache may still say there is none, from before another process took it.
-        let (existing, etag) = get_json_uncached::<LeaseRecord>(backend, &lease_key(root), cipher)
+        let (existing, etag) = get_record_or_default::<LeaseRecord>(backend, &lease_key(root), cipher)
             .await
             .with_context(|| format!("{root}: couldn't tell whether the writer lease is held"))?;
         let now = now_ms();
@@ -350,7 +350,7 @@ it can't be opened as the only writer; open it read-only to read it",
         let key = lease_key(root);
         for _ in 0..MAX_STORE_ATTEMPTS {
             let object = store(backend, cipher, &key, &record, expected_etag.as_deref()).await?;
-            let (stored, etag) = open_json::<LeaseRecord>(&key, object, cipher)?;
+            let (stored, etag) = open_record::<LeaseRecord>(&key, object, cipher)?;
             if let Some(etag) = etag.clone().filter(|_| stored.acquisition_id == record.acquisition_id) {
                 return Ok(WriterLease {
                     root: root.to_string(),
@@ -449,7 +449,7 @@ it can't be opened as the only writer; open it read-only to read it",
             // Set until the record there turns out to be this holder's: one that
             // can't be read isn't.
             self.lost = true;
-            let (stored, etag) = open_json::<LeaseRecord>(&key, object, cipher)?;
+            let (stored, etag) = open_record::<LeaseRecord>(&key, object, cipher)?;
             let Some(etag) = etag.filter(|_| stored.acquisition_id == self.acquisition_id) else {
                 crate::error::fail!(
                     Conflict,
@@ -498,7 +498,7 @@ it can't be opened as the only writer; open it read-only to read it",
             if backend.put_cas(&key, sealed, Some(&self.etag)).await? == Cas::Ok {
                 return Ok(());
             }
-            let (stored, etag) = get_json_uncached::<LeaseRecord>(backend, &key, cipher).await?;
+            let (stored, etag) = get_record_or_default::<LeaseRecord>(backend, &key, cipher).await?;
             match etag {
                 Some(etag) if stored.acquisition_id == self.acquisition_id && stored != released => self.etag = etag,
                 // Someone else's, or released by a request reported as a conflict.
@@ -543,7 +543,7 @@ it can't be opened as the only writer; open it read-only to read it",
     /// operator asking "who is writing this table?".
     pub async fn current(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<Option<LeaseRecord>> {
         // Asked about a lease other processes replace, which no cache hears of.
-        let (record, etag) = get_json_uncached::<LeaseRecord>(backend, &lease_key(root), cipher).await?;
+        let (record, etag) = get_record_or_default::<LeaseRecord>(backend, &lease_key(root), cipher).await?;
         Ok(etag.filter(|_| record != record.released()).map(|_| record))
     }
 }

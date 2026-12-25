@@ -35,7 +35,8 @@ use crate::collection::{Collection, HistoryTimestamp};
 use crate::error::ErrorKind;
 use crate::gc::GcConfig;
 use crate::payload::{
-    decode, delete_best_effort, delete_confirmed, get_json, get_json_uncached, list_all_keys, open_json, put_json,
+    decode, delete_best_effort, delete_confirmed, get_cached_record, get_json_uncached, get_record_or_default,
+    list_all_keys, open_json, put_json,
 };
 use crate::record_format::{RecordFormat, ensure_known};
 use anyhow::{Context, Result, bail};
@@ -110,7 +111,7 @@ impl ReadSnapshot {
             // The id is random, so this is normally our own write, sent twice by a
             // retry whose first answer was lost. Only the store can say: a
             // snapshot without its lease protects nothing from a sweep.
-            let (stored, _) = get_json_uncached::<SnapshotLease>(backend, &key, cipher).await?;
+            let (stored, _) = get_record_or_default::<SnapshotLease>(backend, &key, cipher).await?;
             if stored != lease {
                 return Err(ErrorKind::Conflict.tag(anyhow::anyhow!("the snapshot lease couldn't be written")));
             }
@@ -541,7 +542,7 @@ pub async fn list_leases(backend: &dyn Backend, cipher: &Cipher) -> Result<Vec<S
     let mut leases = Vec::new();
     for key in list_all_keys(backend, &format!("{SNAPSHOT_PREFIX}/")).await? {
         // One closed since it was listed reads as the default, which isn't live.
-        let (lease, _) = get_json::<SnapshotLease>(backend, &key, cipher).await?;
+        let (lease, _) = get_cached_record::<SnapshotLease>(backend, &key, cipher).await?;
         if is_live(&lease, now) {
             leases.push(lease);
         }

@@ -13,7 +13,7 @@ use crate::clock::now_ms;
 use crate::collection::Collection;
 #[cfg(test)]
 use crate::collection::Tombstone;
-use crate::payload::{delete_confirmed, delete_unchanged, get_json, get_record, put_json};
+use crate::payload::{delete_confirmed, delete_unchanged, get_cached_record, get_record, put_json};
 use crate::record_format::RecordFormat;
 use crate::ttl;
 use anyhow::{Context, Result};
@@ -100,7 +100,7 @@ async fn checkpoint_restore(
             "restore: {key} changed underneath this run -- another restore runner is active"
         );
     }
-    let (_progress, etag) = get_json::<RestoreProgress>(backend, key, cipher).await?;
+    let (_progress, etag) = get_cached_record::<RestoreProgress>(backend, key, cipher).await?;
     Ok(etag)
 }
 

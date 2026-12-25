@@ -6,7 +6,7 @@ use crate::backend::{Backend, Cas, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{Collection, CreatedAt, Tombstone};
-use crate::payload::{get_json_uncached, list_all_keys, put_json};
+use crate::payload::{get_record_or_default, list_all_keys, put_json};
 use crate::record_format::RecordFormat;
 use crate::ttl;
 use anyhow::{Context, Result};
@@ -141,7 +141,7 @@ pub async fn backup_collection(
     let mut creation_times = 0;
     for name in recorded_names(src_backend, &collection.created_prefix()).await? {
         let src_key = collection.created_at_key(&name)?;
-        let (creation, etag) = get_json_uncached::<CreatedAt>(src_backend, &src_key, src_cipher).await?;
+        let (creation, etag) = get_record_or_default::<CreatedAt>(src_backend, &src_key, src_cipher).await?;
         if etag.is_some() {
             let dest_key = view.created_at_key(&name)?;
             write_record(dest, &dest_key, &creation).await?;

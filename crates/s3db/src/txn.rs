@@ -81,7 +81,7 @@ use crate::backend::{Backend, Cas, is_permanent, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::payload::{
-    delete_best_effort, delete_unchanged, ensure_storable, get_json_uncached, list_all_keys, put_json,
+    delete_best_effort, delete_unchanged, ensure_storable, get_record_or_default, list_all_keys, put_json,
 };
 use crate::record_format::RecordFormat;
 use crate::spool::without_replay;
@@ -172,7 +172,7 @@ enum TxnStatus {
 }
 
 /// Durable record of one in-flight transaction, at `.conf/txn/<txn_id>.json`.
-/// `Default` only exists to satisfy [`get_json_uncached`]'s `T: DeserializeOwned +
+/// `Default` only exists to satisfy [`get_record_or_default`]'s `T: DeserializeOwned +
 /// Default` bound for the "doesn't exist yet" case -- every real caller here
 /// checks the returned etag for existence, never branches on a
 /// `Default`-constructed record's `status`, so `TxnStatus`'s default variant
@@ -289,7 +289,7 @@ async fn forget_attempt(backend: &dyn Backend, txn_id: &str) {
 
 /// Best-effort: without the mark, the attempt is remembered as one that died.
 async fn mark_ended(backend: &dyn Backend, cipher: &Cipher, record_key: &str) {
-    let Ok((record, Some(etag))) = get_json_uncached::<TxnRecord>(backend, record_key, cipher).await else {
+    let Ok((record, Some(etag))) = get_record_or_default::<TxnRecord>(backend, record_key, cipher).await else {
         return;
     };
     // The status stays as it is, for the sweep to decide on.
@@ -339,7 +339,7 @@ async fn abort_earlier_attempt(
         }
         // One that can't be read can't be aborted either, whether it wrote this
         // key or not: the key stays somebody else's, unless a later record did.
-        let (record, etag) = match get_json_uncached::<TxnRecord>(backend, &record_key, cipher).await {
+        let (record, etag) = match get_record_or_default::<TxnRecord>(backend, &record_key, cipher).await {
             Ok(read) => read,
             Err(error) => {
                 warn_skipped(&record_key, &error);
@@ -533,7 +533,7 @@ async fn apply_recorded(
     // `put_cas`/`put_json` only ever return `Cas`, never the etag of what
     // they just wrote -- this extra read is what step 4 below needs to
     // CAS the record from `Preparing` to `Committed`.
-    let (stored, record_etag) = get_json_uncached::<TxnRecord>(backend, &record_key, cipher).await?;
+    let (stored, record_etag) = get_record_or_default::<TxnRecord>(backend, &record_key, cipher).await?;
     // Unless it is no longer the record just written: a sweep (another clock
     // running ahead, or this attempt having stalled) may have claimed it, and
     // even deleted it, in between. Committing over the etag it left would
@@ -730,7 +730,7 @@ pub(crate) fn warn_skipped(record_key: &str, error: &anyhow::Error) {
 
 /// Deletes what an attempt created after it had been given up.
 async fn recheck_aborted(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<()> {
-    let (attempt, _) = get_json_uncached::<AbortedAttempt>(backend, key, cipher).await?;
+    let (attempt, _) = get_record_or_default::<AbortedAttempt>(backend, key, cipher).await?;
     rollback_own(backend, attempt.writes).await
 }
 
@@ -755,7 +755,7 @@ async fn retire_record(backend: &dyn Backend, cipher: &Cipher, key: &str, record
 async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_age: Duration) -> Result<bool> {
     let cutoff_ms = max_age.as_millis() as u64;
     let now = now_ms();
-    let (record, etag) = get_json_uncached::<TxnRecord>(backend, key, cipher).await?;
+    let (record, etag) = get_record_or_default::<TxnRecord>(backend, key, cipher).await?;
     let Some(etag) = etag else { return Ok(false) };
     if now.saturating_sub(record.started_at_ms) <= cutoff_ms {
         return Ok(false);

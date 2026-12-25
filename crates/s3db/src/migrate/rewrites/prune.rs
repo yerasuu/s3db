@@ -11,7 +11,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone};
-use crate::payload::{get_json_uncached, list_all_keys, put_json};
+use crate::payload::{get_record_or_default, list_all_keys, put_json};
 use crate::record_format::RecordFormat;
 use crate::tombstones;
 use anyhow::{Result, bail};
@@ -41,7 +41,7 @@ fn pruned_key(prefix: &str) -> String {
 /// Whether a record under `prefix` is gone that a delete may need if it found its
 /// version there at `live_at_ms`.
 pub(super) async fn was_pruned(backend: &dyn Backend, cipher: &Cipher, prefix: &str, live_at_ms: u64) -> Result<bool> {
-    let (pruned, _) = get_json_uncached::<Pruned>(backend, &pruned_key(prefix), cipher).await?;
+    let (pruned, _) = get_record_or_default::<Pruned>(backend, &pruned_key(prefix), cipher).await?;
     Ok(pruned.up_to_ms.is_some_and(|up_to| may_need(live_at_ms, up_to)))
 }
 
@@ -65,7 +65,7 @@ async fn try_prune_migrated(backend: &dyn Backend, cipher: &Cipher, collection: 
     // that is still owed keeps them all, since it may be for something they lead to
     // only together.
     for key in list_all_keys(backend, &format!("{}/.deleted/", collection.prefix)).await? {
-        let (tombstone, _) = get_json_uncached::<Tombstone>(backend, &key, cipher).await?;
+        let (tombstone, _) = get_record_or_default::<Tombstone>(backend, &key, cipher).await?;
         // One that names no version is never finished by a sweep.
         if tombstone.purge_state == PurgeState::Pending && tombstone.restore_etag.is_some() {
             return Ok(());
@@ -105,7 +105,7 @@ async fn try_sweep_reencrypted(backend: &dyn Backend, cipher: &Cipher) -> Result
         return Ok(());
     }
     let key = pruned_key(REENCRYPTED_PREFIX);
-    let (pruned, etag) = get_json_uncached::<Pruned>(backend, &key, cipher).await?;
+    let (pruned, etag) = get_record_or_default::<Pruned>(backend, &key, cipher).await?;
     // Either way, or a clock that was ahead once would put this off until then.
     if pruned
         .looked_at_ms
@@ -195,7 +195,7 @@ async fn delete_records(backend: &dyn Backend, cipher: &Cipher, prefix: &str, ke
 async fn note_pruned(backend: &dyn Backend, cipher: &Cipher, prefix: &str, up_to_ms: u64) -> Result<()> {
     let key = pruned_key(prefix);
     for _ in 0..MAX_UPDATE_ATTEMPTS {
-        let (pruned, etag) = get_json_uncached::<Pruned>(backend, &key, cipher).await?;
+        let (pruned, etag) = get_record_or_default::<Pruned>(backend, &key, cipher).await?;
         if pruned.up_to_ms.is_some_and(|noted| noted >= up_to_ms) {
             return Ok(());
         }

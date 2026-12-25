@@ -128,7 +128,9 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::index::Segment;
 use crate::naming::validate_segment;
-use crate::payload::{delete_best_effort, delete_unchanged, encode, ensure_storable, get_json_uncached, list_all_keys};
+use crate::payload::{
+    delete_best_effort, delete_unchanged, encode, ensure_storable, get_record_or_default, list_all_keys,
+};
 use crate::record_format::RecordFormat;
 use crate::spool::without_replay;
 use crate::txn::{put_state, warn_skipped};
@@ -346,12 +348,12 @@ fn base64_lock_name(data_key: &str) -> Result<String> {
 /// [`is_refused`] ones mean the backend can't hold that older name, so no lock
 /// was ever stored under it.
 async fn held_lock(backend: &dyn Backend, cipher: &Cipher, data_key: &str) -> Result<(LockRecord, Option<String>)> {
-    let (lock, etag) = get_json_uncached::<LockRecord>(backend, &lock_key(data_key)?, cipher).await?;
+    let (lock, etag) = get_record_or_default::<LockRecord>(backend, &lock_key(data_key)?, cipher).await?;
     let older = base64_lock_name(data_key)?;
     if etag.is_some() || older.len() <= MAX_LOCK_NAME {
         return Ok((lock, etag));
     }
-    get_json_uncached(backend, &format!("{TXN_PREFIX}/.locks/{older}"), cipher).await
+    get_record_or_default(backend, &format!("{TXN_PREFIX}/.locks/{older}"), cipher).await
 }
 
 /// Applies `ops` atomically, updates included.
@@ -418,7 +420,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     if put_state(backend, &key, &record, None, cipher).await? == Cas::Conflict {
         bail!("transaction id collision on {txn_id} (should never happen)");
     }
-    let (stored, record_etag) = get_json_uncached::<UpdateRecord>(backend, &key, cipher).await?;
+    let (stored, record_etag) = get_record_or_default::<UpdateRecord>(backend, &key, cipher).await?;
     // A sweep (another clock running ahead, or this call having stalled) may
     // have claimed the record, and even deleted it, since it was written.
     // Committing over the etag it left would race its rollback, and a lock
@@ -505,7 +507,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
         // The write may have landed all the same, and then the transaction has
         // happened: an error would invite the caller to run it again.
         Err(error) => {
-            let landed = get_json_uncached::<UpdateRecord>(backend, &key, cipher)
+            let landed = get_record_or_default::<UpdateRecord>(backend, &key, cipher)
                 .await
                 .is_ok_and(|(stored, etag)| etag.is_some() && stored.status == UpdateStatus::Committed);
             if !landed {
@@ -671,7 +673,7 @@ async fn set_aside(
     });
     if put_state(backend, &key, &aborted, None, cipher).await? == Cas::Conflict {
         // Left by another sweep, or by one that couldn't release the lock.
-        let (stored, _) = get_json_uncached::<Option<AbortedOp>>(backend, &key, cipher).await?;
+        let (stored, _) = get_record_or_default::<Option<AbortedOp>>(backend, &key, cipher).await?;
         if encode(&key, &stored)? != encode(&key, &aborted)? {
             bail!("{key} doesn't hold the write it is named after");
         }
@@ -702,7 +704,7 @@ async fn finish(backend: &dyn Backend, cipher: &Cipher, record: &UpdateRecord) -
 }
 
 async fn mark_applied(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<()> {
-    let (current, etag) = get_json_uncached::<UpdateRecord>(backend, key, cipher).await?;
+    let (current, etag) = get_record_or_default::<UpdateRecord>(backend, key, cipher).await?;
     if etag.is_some() && current.status == UpdateStatus::Committed {
         let applied = UpdateRecord {
             status: UpdateStatus::Applied,
@@ -752,7 +754,7 @@ async fn release(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, ops: &[Up
     for op in ops {
         // v0.6.3 stored records with an empty key, which it never locked.
         let Ok(key) = lock_key(&op.key) else { continue };
-        let (lock, etag) = match get_json_uncached::<LockRecord>(backend, &key, cipher).await {
+        let (lock, etag) = match get_record_or_default::<LockRecord>(backend, &key, cipher).await {
             Ok(read) => read,
             // A key the store can't hold (too long, say), so the lock was
             // turned down as well. Failing here would keep the record for good.
@@ -784,7 +786,7 @@ async fn delete_lock(backend: &dyn Backend, key: &str, etag: &str) -> Result<()>
 async fn free_orphan_lock(backend: &dyn Backend, cipher: &Cipher, key: &str, max_age_ms: u64) -> Result<()> {
     // The lock before the record, never after: a record is written before its
     // locks and outlives them, so one missing now was not there for this lock.
-    let (lock, etag) = get_json_uncached::<LockRecord>(backend, key, cipher).await?;
+    let (lock, etag) = get_record_or_default::<LockRecord>(backend, key, cipher).await?;
     let Some(etag) = etag else { return Ok(()) };
     if now_ms().saturating_sub(lock.acquired_at_ms) <= max_age_ms {
         return Ok(());
@@ -869,7 +871,7 @@ pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_a
 
 /// [`recover_stale_updates`] for one record. Returns whether it was finished.
 async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_age_ms: u64) -> Result<bool> {
-    let (record, etag) = get_json_uncached::<UpdateRecord>(backend, key, cipher).await?;
+    let (record, etag) = get_record_or_default::<UpdateRecord>(backend, key, cipher).await?;
     let Some(etag) = etag else { return Ok(false) };
     if now_ms().saturating_sub(record.started_at_ms) <= max_age_ms {
         return Ok(false);

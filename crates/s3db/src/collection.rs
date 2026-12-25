@@ -12,7 +12,8 @@ use crate::history_times::{TimeRecord, TimesOrigin, dated_version};
 use crate::migrate::rewrites::{Deleted, Lineage, lineage};
 use crate::naming::{ensure_creatable, validate_path};
 use crate::payload::{
-    decode, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, open_json, put_json,
+    decode, delete_confirmed, encode, get_cached_record, get_json, get_record_or_default, list_all_keys, open_json,
+    put_json,
 };
 use crate::record_format::{RecordFormat, decode_readable, ensure_known};
 use crate::tombstones::{self, Filed, Filings};
@@ -640,7 +641,7 @@ impl Collection {
         let recorded = async {
             let key = self.created_at_key(name)?;
             for attempt in 0..MAX_UPDATE_ATTEMPTS {
-                let (record, etag) = get_json_uncached::<CreatedAt>(backend, &key, cipher).await?;
+                let (record, etag) = get_record_or_default::<CreatedAt>(backend, &key, cipher).await?;
                 if etag.is_none() || record.last() >= at_ms {
                     return Ok(());
                 }
@@ -745,7 +746,7 @@ impl Collection {
         cipher: &Cipher,
         name: &str,
     ) -> Result<Option<CreatedAt>> {
-        let (record, etag) = get_json::<CreatedAt>(backend, &self.created_at_key(name)?, cipher).await?;
+        let (record, etag) = get_cached_record::<CreatedAt>(backend, &self.created_at_key(name)?, cipher).await?;
         Ok(etag.map(|_| record))
     }
 
@@ -758,7 +759,7 @@ impl Collection {
         cipher: &Cipher,
         name: &str,
     ) -> Result<Option<u64>> {
-        let (record, etag) = get_json_uncached::<CreatedAt>(backend, &self.created_at_key(name)?, cipher).await?;
+        let (record, etag) = get_record_or_default::<CreatedAt>(backend, &self.created_at_key(name)?, cipher).await?;
         Ok(etag.map(|_| record.last()))
     }
 
@@ -1336,7 +1337,7 @@ impl Collection {
         // `put_json` doesn't return the etag it wrote, so it has to be read
         // back -- and by then a restore may have removed the tombstone, or
         // `reencrypt` made it be for another version.
-        let (stored, etag) = get_json::<Tombstone>(backend, tombstone_key, cipher).await?;
+        let (stored, etag) = get_cached_record::<Tombstone>(backend, tombstone_key, cipher).await?;
         if etag.is_none() || stored != pending {
             return self.owed_purge(backend, cipher, name).await;
         }
@@ -1654,7 +1655,7 @@ impl Collection {
             if put_json(backend, &filed.key, &purged, filed.etag(), cipher).await? == Cas::Conflict {
                 // Another sweep may have settled it, but a restore may also have
                 // undone the delete, or a later one removed it.
-                let (current, etag) = get_json_uncached::<Tombstone>(backend, &filed.key, cipher).await?;
+                let (current, etag) = get_record_or_default::<Tombstone>(backend, &filed.key, cipher).await?;
                 let is_settled = etag.is_some() && current.purge_state == PurgeState::Purged;
                 return Ok(if is_settled { Retried::Settled } else { Retried::Owed });
             }

@@ -699,7 +699,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
     nothing tells the shape of that version. The error now says which history pass to
     run first, which gets past it.
 - What fails because a newer version wrote one of this crate's own records is
-  `ErrorKind::Config` in more places, instead of `ErrorKind::Other`.
+  `ErrorKind::Config` everywhere, instead of `ErrorKind::Corrupt` or
+  `ErrorKind::Other`: nothing is damaged, and that version reads it. It now covers
+  deadlines, creation times, blob manifests, migration state, leases, transaction
+  records and locks, shard epochs, the index hash secret and LSM manifests.
 
 - `Collection::retry_pending_purge` no longer answers `true`, nor `gc::sweep` counts
   the delete in `tombstones_purged_now`, when a `restore` or a new `delete` changed
