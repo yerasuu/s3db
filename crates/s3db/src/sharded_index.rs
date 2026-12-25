@@ -526,11 +526,14 @@ impl ShardedIndex {
                 let held = self
                     .claim_or_match(backend, cipher, &raw, &pointer)
                     .await
-                    .with_context(|| format!("reindex: couldn't index entry {name:?}"))?;
-                report.record(&name, raw, held);
+                    .with_context(|| format!("reindex: couldn't index entry {name:?}"));
+                match held {
+                    Ok(held) => report.record(&name, raw, held),
+                    Err(error) => entities.go_on_past(error)?,
+                }
             }
         }
-        Ok(report)
+        entities.finish(report)
     }
 
     /// Whether `raw` points at `value` once this returns, claiming it if it was

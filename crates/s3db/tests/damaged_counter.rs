@@ -14,7 +14,7 @@ use s3db::metrics::NoopMetrics;
 use s3db::migrate::{migrate_entries, migrate_history, schema_state};
 use s3db::{
     Backend, Cas, Cipher, Collection, ErrorKind, GcConfig, IndexHasher, LocalBackend, LocalEngine, LocalParams,
-    PurgeState, ResilienceConfig, Rewrite, SecondaryIndex, Segment, build_resilient_backend,
+    MultiIndex, PurgeState, ResilienceConfig, Rewrite, SecondaryIndex, Segment, ShardedIndex, build_resilient_backend,
     put_json,
 };
 use std::collections::HashMap;
@@ -582,6 +582,51 @@ async fn the_other_time_of_a_version_serves_when_the_usual_one_cannot_be_read() 
     damage(dir.path(), &short);
     let found = NOTES.version_timestamp(&backend, &cipher, "a", &version).await;
     assert_eq!(found.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_reindex_goes_on_past_it_and_is_an_error_at_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let cipher = cipher();
+    for (value, name) in ["a", "b", "c"].into_iter().enumerate() {
+        put(&backend, &cipher, &NOTES, name, value as u32).await;
+    }
+    let was = damage(dir.path(), "notes/a.json");
+    let unique = SecondaryIndex::new("idx", "value", Segment::Raw);
+    let shared = MultiIndex::new("idx", "all", Segment::Raw);
+    let sharded = ShardedIndex::new("idx", "sharded", Segment::Raw);
+    let pointer = |name: &str, value: &u32| Some((value.to_string(), name.to_string()));
+    let member = |name: &str, _: &u32| [("all".to_string(), name.to_string(), ())];
+
+    // The second time an entry of the index can't be read either.
+    for is_index_damaged in [false, true] {
+        if is_index_damaged {
+            damage(dir.path(), "idx/value/1.json");
+        }
+        let reports = [
+            unique.reindex(&backend, &cipher, &NOTES, pointer).await,
+            shared.reindex(&backend, &cipher, &NOTES, member).await,
+            sharded.reindex(&backend, &cipher, &NOTES, pointer).await,
+        ];
+        for report in reports {
+            let error = report.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+            assert!(format!("{error:#}").contains("notes/a.json"), "{error:#}");
+        }
+    }
+    let (found, _) = unique.resolve::<String>(&backend, &cipher, "2").await.unwrap();
+    assert_eq!(found.as_deref(), Some("c"));
+    let (found, _) = sharded.resolve::<String>(&backend, &cipher, "2").await.unwrap();
+    assert_eq!(found.as_deref(), Some("c"));
+    assert_eq!(shared.members(&backend, &cipher, "all").await.unwrap(), ["b", "c"]);
+
+    std::fs::write(counter(dir.path(), "notes/a.json"), was).unwrap();
+    let error = unique.reindex(&backend, &cipher, &NOTES, pointer).await.unwrap_err();
+    assert!(format!("{error:#}").contains("\"b\""), "{error:#}");
+    let _ = backend.delete("idx/value/1.json").await.unwrap();
+    let report = unique.reindex(&backend, &cipher, &NOTES, pointer).await.unwrap();
+    assert_eq!((report.entities, report.indexed), (3, 3));
 }
 
 /// A write that didn't land leaves the time of the version it was to replace. With that

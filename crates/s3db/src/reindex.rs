@@ -7,8 +7,9 @@
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::collection::Collection;
+use crate::error::is_corrupt;
 use crate::payload::get_json_uncached;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::de::DeserializeOwned;
 
 /// Names listed at a time, so that the whole collection's are never in memory.
@@ -59,6 +60,8 @@ pub(crate) struct Entities<'a> {
     names: std::vec::IntoIter<String>,
     after: Option<String>,
     listed_all: bool,
+    /// The first that couldn't be read or indexed for being damaged.
+    first_damaged: Option<anyhow::Error>,
 }
 
 impl<'a> Entities<'a> {
@@ -70,19 +73,39 @@ impl<'a> Entities<'a> {
             names: Vec::new().into_iter(),
             after: None,
             listed_all: false,
+            first_damaged: None,
         }
+    }
+
+    /// Goes on past `error` if it is of a damaged object, which no other run gets past
+    /// either, so that it doesn't keep the entries after it out of the index.
+    ///
+    /// # Errors
+    ///
+    /// Any other `error`, which says nothing of the rest.
+    pub(crate) fn go_on_past(&mut self, error: anyhow::Error) -> Result<()> {
+        if !is_corrupt(&error) {
+            return Err(error);
+        }
+        tracing::warn!(target: "s3db::reindex", collection = %self.collection.prefix, cause = %crate::redact::cause(error.as_ref()), "couldn't index a damaged entry, going on with the rest");
+        self.first_damaged.get_or_insert(error);
+        Ok(())
+    }
+
+    /// `report`, or the error of the first damaged object: the report has no place for
+    /// those, and without them would look complete.
+    pub(crate) fn finish(self, report: ReindexReport) -> Result<ReindexReport> {
+        self.first_damaged.map_or(Ok(report), Err)
     }
 
     pub(crate) async fn next<T: DeserializeOwned + Default>(&mut self) -> Result<Option<(String, T)>> {
         loop {
-            for name in self.names.by_ref() {
+            while let Some(name) = self.names.next() {
                 let key = self.collection.key(&name)?;
-                let (entity, etag) = get_json_uncached::<T>(self.backend, &key, self.cipher)
-                    .await
-                    .with_context(|| format!("reindex: couldn't read {key}"))?;
-                // `None`: deleted since the listing.
-                if etag.is_some() {
-                    return Ok(Some((name, entity)));
+                match get_json_uncached::<T>(self.backend, &key, self.cipher).await {
+                    Ok((entity, Some(_))) => return Ok(Some((name, entity))),
+                    Ok((_, None)) => {} // deleted since the listing
+                    Err(error) => self.go_on_past(error.context(format!("reindex: couldn't read {key}")))?,
                 }
             }
             if self.listed_all {

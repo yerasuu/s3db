@@ -626,6 +626,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - `files` engine: an entry can be replaced and deleted again when the record of when its
   version was archived, left by a write that didn't land, has a damaged version counter.
   Every `put`, `update` and `delete` of it failed. The record is written again.
+- `reindex`, on every kind of index: a damaged entry, or a damaged object in its place in
+  the index, no longer leaves out the entries listed after it. They are indexed, and the
+  error of the first damaged one is returned at the end.
 - `RetryBackend` and the circuit breaker: an object that is stored and can't be read
   (`ErrorKind::Corrupt`) is no longer read five times over, which was enough to open the
   breaker and cut off every other read for 10 s.
