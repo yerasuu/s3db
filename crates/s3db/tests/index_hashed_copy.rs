@@ -7,18 +7,33 @@ use s3db::{
     LocalEngine, LocalParams, MultiIndex, SecondaryIndex, Segment, ShardedIndex, list_all_keys,
 };
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// A local bucket whose conditional writes can run out.
+/// A local bucket whose reads and conditional writes can run out, and that can
+/// fail to delete some of its keys.
 #[derive(Debug)]
 struct Bucket {
     inner: LocalBackend,
     writes_left: AtomicU32,
+    reads_left: AtomicU32,
+    undeletable: Mutex<Vec<String>>,
+}
+
+impl Bucket {
+    fn can_delete(&self, key: &str) -> bool {
+        !self.undeletable.lock().unwrap().iter().any(|kept| kept == key)
+    }
 }
 
 #[async_trait::async_trait]
 impl Backend for Bucket {
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        let left = self.reads_left.load(Ordering::SeqCst);
+        if left == 0 {
+            bail!("no more reads");
+        }
+        self.reads_left.store(left - 1, Ordering::SeqCst);
         self.inner.get(key).await
     }
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
@@ -30,12 +45,17 @@ impl Backend for Bucket {
         self.inner.put_cas(key, body, expected_etag).await
     }
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        self.inner.delete(key).await
+        self.delete_many(&[key.to_string()]).await
     }
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
-        self.inner.delete_many(keys).await
+        let deletable: Vec<String> = keys.iter().filter(|key| self.can_delete(key)).cloned().collect();
+        let confirmed = self.inner.delete_many(&deletable).await?.confirmed;
+        Ok(DeleteOutcome::new(keys.len(), confirmed))
     }
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        if !self.can_delete(key) {
+            bail!("the store didn't answer");
+        }
         self.inner.delete_cas(key, expected_etag).await
     }
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
@@ -64,6 +84,8 @@ fn bucket(root: &Path) -> Bucket {
             LocalEngine::Redb,
         )),
         writes_left: AtomicU32::new(u32::MAX),
+        reads_left: AtomicU32::new(u32::MAX),
+        undeletable: Mutex::default(),
     }
 }
 
@@ -791,4 +813,116 @@ async fn a_sharded_index_made_again_in_part_keeps_the_rest_and_its_epoch() {
     }
     let report = new.clear_unhashed(&b, &c, Segment::Base64, &address(0)).await.unwrap();
     assert!(report.is_complete() && report.deleted == 4, "{report:?}");
+}
+
+#[tokio::test]
+async fn a_delete_that_was_not_confirmed_is_counted_and_done_by_the_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let h = hasher(&b).await;
+    let (old, old_nicks) = (emails(Segment::Raw), nicks(Segment::Raw));
+    let (new, new_nicks) = (emails(Segment::Hashed(h.clone())), nicks(Segment::Hashed(h)));
+    for value in ["ana", "joe", "eve"] {
+        assert!(old.claim_once(&b, &c, value, &1u32).await.unwrap());
+        assert!(new.claim_once(&b, &c, value, &1u32).await.unwrap());
+        assert!(old_nicks.claim_once(&b, &c, value, &1u32).await.unwrap());
+        assert!(new_nicks.claim_once(&b, &c, value, &1u32).await.unwrap());
+    }
+    old_nicks.begin_rebalance(&b, &c).await.unwrap();
+    old_nicks.complete_rebalance(&b, &c).await.unwrap();
+    let nick = list_all_keys(&b, "users.index/nick/")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|key| key.ends_with("/joe.json"))
+        .unwrap();
+    *b.undeletable.lock().unwrap() = vec![old.key("joe").unwrap(), nick];
+
+    let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+    assert!(!report.is_complete());
+    assert_eq!((report.checked, report.deleted, report.unconfirmed), (3, 2, 1));
+    assert_eq!(old.resolve::<u32>(&b, &c, "joe").await.unwrap().0, Some(1));
+    let report = new_nicks.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+    assert_eq!((report.deleted, report.unconfirmed), (2, 1), "{report:?}");
+    // The claim that is left can only be found with it.
+    assert_eq!(report.skipped, ["users.index/nick/.shard-epoch.json"]);
+    assert_eq!(old_nicks.resolve::<u32>(&b, &c, "joe").await.unwrap().0, Some(1));
+
+    b.undeletable.lock().unwrap().clear();
+    let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+    assert!(report.is_complete() && report.deleted == 1, "{report:?}");
+    let report = new_nicks.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+    assert!(report.is_complete() && report.deleted == 2, "{report:?}");
+}
+
+/// The same for the entries of an earlier secret, which go by their count.
+#[tokio::test]
+async fn an_unconfirmed_delete_of_an_earlier_secret_is_done_by_the_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let old = nicks(Segment::Hashed(hasher(&b).await));
+    let new = nicks(Segment::Hashed(IndexHasher::begin_rehash(&b, &c).await.unwrap()));
+    for (value, id) in [("ana", 1u32), ("ana2", 1), ("joe", 2)] {
+        assert!(old.claim_once(&b, &c, value, &id).await.unwrap());
+        assert!(new.claim_once(&b, &c, value, &id).await.unwrap());
+    }
+    old.begin_rebalance(&b, &c).await.unwrap();
+    old.complete_rebalance(&b, &c).await.unwrap();
+    IndexHasher::complete_rehash(&b, &c).await.unwrap();
+    let epoch = "users.index/nick/.h1/.shard-epoch.json";
+    let mut entries = list_all_keys(&b, "users.index/nick/.h1/").await.unwrap();
+    entries.retain(|key| key != epoch);
+    *b.undeletable.lock().unwrap() = vec![entries[0].clone()];
+
+    let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+    assert_eq!((report.deleted, report.unconfirmed), (2, 1), "{report:?}");
+    assert_eq!(report.skipped, [epoch]);
+    b.undeletable.lock().unwrap().clear();
+    let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+    assert!(report.is_complete() && report.deleted == 2, "{report:?}");
+}
+
+/// Wherever the reads stop, no value is lost and the next run finishes.
+#[tokio::test]
+async fn a_clear_stopped_by_a_read_error_loses_nothing_and_is_finished_by_the_next_run() {
+    let mut stopped_after_deleting = false;
+    for reads in 0.. {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bucket(dir.path());
+        let c = cipher();
+        let first = nicks(Segment::Hashed(hasher(&b).await));
+        let old = nicks(Segment::Raw);
+        let new = nicks(Segment::Hashed(IndexHasher::begin_rehash(&b, &c).await.unwrap()));
+        let values = ["ana", "joe", "eve"];
+        for value in values {
+            for index in [&first, &old, &new] {
+                assert!(index.claim_once(&b, &c, value, &1u32).await.unwrap());
+            }
+        }
+        // Not in the new one, so both of these stay.
+        assert!(old.claim_once(&b, &c, "bob", &2u32).await.unwrap());
+        assert!(first.claim_once(&b, &c, "bob", &2u32).await.unwrap());
+        IndexHasher::complete_rehash(&b, &c).await.unwrap();
+        let before = list_all_keys(&b, "users.index/").await.unwrap().len();
+
+        b.reads_left.store(reads, Ordering::SeqCst);
+        let stopped = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await;
+        b.reads_left.store(u32::MAX, Ordering::SeqCst);
+        let left = list_all_keys(&b, "users.index/").await.unwrap().len();
+        stopped_after_deleting |= stopped.is_err() && left < before;
+        for value in values {
+            assert_eq!(new.resolve::<u32>(&b, &c, value).await.unwrap().0, Some(1), "{reads}");
+        }
+        assert_eq!(old.resolve::<u32>(&b, &c, "bob").await.unwrap().0, Some(2), "{reads}");
+        assert_eq!(first.resolve::<u32>(&b, &c, "bob").await.unwrap().0, Some(2), "{reads}");
+        if stopped.is_ok() {
+            break;
+        }
+        let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+        assert_eq!(report.missing.len(), 2, "{reads}: {report:?}");
+        assert_eq!(list_all_keys(&b, "users.index/").await.unwrap().len(), 5, "{reads}");
+    }
+    assert!(stopped_after_deleting);
 }
