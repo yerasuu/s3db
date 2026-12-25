@@ -13,7 +13,7 @@ use crate::clock::now_ms;
 use crate::collection::Collection;
 #[cfg(test)]
 use crate::collection::Tombstone;
-use crate::payload::{delete_confirmed, get_json, get_json_uncached, put_json};
+use crate::payload::{delete_confirmed, delete_unchanged, get_json, get_json_uncached, put_json};
 use crate::record_format::RecordFormat;
 use crate::ttl;
 use anyhow::{Context, Result};
@@ -407,10 +407,15 @@ pub async fn restore_collection(
 /// with [`OnExisting::Overwrite`], which starts from its first entry. A restore still running fails at its next
 /// checkpoint.
 ///
+/// On a backend without [`Backend::delete_cas`] the record is checked just before a
+/// plain delete. If a restore begins or goes on between those two requests, it is
+/// given up as well.
+///
 /// # Errors
 ///
 /// No restore of `collection` is unfinished, its record can't be read, or it
-/// changed while this ran; nothing was changed in any of those cases.
+/// changed while this ran; nothing was changed in any of those cases. Also when the
+/// delete isn't confirmed: the restore may still be unfinished, call this again.
 pub async fn abandon_restore(
     dest_backend: &dyn Backend,
     dest_cipher: &Cipher,
@@ -419,7 +424,11 @@ pub async fn abandon_restore(
     let key = restore_progress_key(collection);
     let (abandoned, etag) = get_json_uncached::<RestoreProgress>(dest_backend, &key, dest_cipher).await?;
     let etag = etag.with_context(|| format!("abandon_restore: {} has no unfinished restore", collection.prefix))?;
-    if dest_backend.delete_cas(&key, &etag).await? == Cas::Conflict {
+    // A checked plain delete will do where there is no conditional one, because a
+    // newer cursor is all it can take, never an entry. Checkpoints are conditional
+    // writes, so the restore it was of fails at its next one, as if abandoned a moment
+    // later, or had none left to write and is complete.
+    if delete_unchanged(dest_backend, &key, &etag).await? == Cas::Conflict {
         crate::error::fail!(
             Conflict,
             "abandon_restore: {key} changed underneath this call, nothing was abandoned"

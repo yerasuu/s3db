@@ -632,7 +632,7 @@ async fn rollback_own(backend: &dyn Backend, writes: impl IntoIterator<Item = Ow
         if sealed_hash(&sealed) == write.sealed_hash {
             // Refusing on a backend without conditional deletes would leave the
             // batch half applied, and its record, for good.
-            delete_unchanged(backend, &write.key, &etag).await?;
+            let _ = delete_unchanged(backend, &write.key, &etag).await?;
         }
     }
     Ok(())

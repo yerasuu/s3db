@@ -207,23 +207,23 @@ pub(crate) async fn delete_confirmed(backend: &dyn Backend, key: &str) -> Result
     Ok(())
 }
 
-/// Deletes `key` as it was when `etag` was read, and leaves it alone if it has
-/// changed since.
+/// Deletes `key` as it was when `etag` was read. [`Cas::Conflict`] if it has changed
+/// or gone since, and then it is left alone.
 ///
 /// On a backend without [`Backend::delete_cas`] that is only checked just before
 /// a plain delete, so what is written between those two requests is deleted
 /// instead. Nothing short of a conditional delete closes that: only for a caller
 /// that is worse off leaving the key there.
-pub(crate) async fn delete_unchanged(backend: &dyn Backend, key: &str, etag: &str) -> Result<()> {
+pub(crate) async fn delete_unchanged(backend: &dyn Backend, key: &str, etag: &str) -> Result<Cas> {
     match backend.delete_cas(key, etag).await {
-        Ok(_) => Ok(()),
         Err(error) if is_permanent(&error) => {
             if backend.get_uncached(key).await?.1.as_deref() != Some(etag) {
-                return Ok(());
+                return Ok(Cas::Conflict);
             }
-            delete_confirmed(backend, key).await
+            delete_confirmed(backend, key).await?;
+            Ok(Cas::Ok)
         }
-        Err(error) => Err(error),
+        outcome => outcome,
     }
 }
 

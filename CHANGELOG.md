@@ -380,6 +380,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 
 - `restore_collection` no longer reports a finished restore as failed when only the
   reply to its last delete was lost.
+- `abandon_restore` works on a store without conditional deletes (R2, MinIO). It
+  always failed there, so a restore whose backup was damaged or gone could neither be
+  finished nor given up. It needs no setting: the record is checked right before a
+  plain delete, and all that a checkpoint written in between can lose is that record.
 
 ### Backends
 

@@ -775,7 +775,8 @@ async fn release(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, ops: &[Up
 /// its exclusion. Not deleting at all isn't an option: a lock that is never
 /// released blocks its key for good.
 async fn delete_lock(backend: &dyn Backend, key: &str, etag: &str) -> Result<()> {
-    delete_unchanged(backend, key, etag).await
+    let _ = delete_unchanged(backend, key, etag).await?;
+    Ok(())
 }
 
 /// Deletes the lock at `key` if it is older than `max_age_ms` and its
