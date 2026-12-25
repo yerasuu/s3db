@@ -13,6 +13,9 @@
 //! time whose version is gone is deleted. One that can't be read is never deleted
 //! nor replaced, and keeps its version.
 //!
+//! What stays of a deleted entry after all that is the record of when it was first
+//! created, under `<prefix>/.created/`: see [`Collection::created_at`].
+//!
 //! [`sweep`] takes one `Collection` at a time; a caller with several runs it
 //! once per collection (from a scheduled task, cron, whatever it already
 //! uses for periodic maintenance -- this crate doesn't run its own

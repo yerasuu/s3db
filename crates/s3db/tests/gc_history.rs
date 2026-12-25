@@ -47,6 +47,37 @@ async fn sweep_prunes_a_deleted_entrys_history_but_keeps_it_restorable() {
     assert!(coll.list_versions(&backend, "a").await.unwrap().is_empty());
 }
 
+/// `created_at` answers for the first time ever, so nothing else may stay, but
+/// that record has to.
+#[tokio::test]
+async fn only_the_creation_time_of_a_deleted_entry_outlives_the_sweeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    ));
+    let cipher = Cipher::derive("test passphrase", &[9u8; SALT_LEN]).unwrap();
+    let coll = Collection::new("widgets");
+    let _ = coll.put(&backend, &cipher, "a", &1u32, None).await.unwrap();
+    let created_at = coll.created_at(&backend, &cipher, "a").await.unwrap();
+    assert!(created_at.is_some());
+    coll.delete(&backend, &cipher, "a").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let everything = GcConfig::default()
+        .with_tombstone_purge_age(Duration::ZERO)
+        .with_history_max_age(Some(Duration::ZERO));
+    for _ in 0..2 {
+        let _ = sweep(&backend, &cipher, &coll, &everything).await.unwrap();
+    }
+    let left = backend.list_prefix("widgets/").await.unwrap();
+    let left: Vec<&str> = left.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(left, ["widgets/.created/a.json"]);
+
+    let _ = coll.put(&backend, &cipher, "a", &2u32, None).await.unwrap();
+    assert_eq!(coll.created_at(&backend, &cipher, "a").await.unwrap(), created_at);
+}
+
 /// Which version `restore` needs is only in the tombstone, so a bad one keeps
 /// that entry's whole history and nothing else's.
 #[tokio::test]

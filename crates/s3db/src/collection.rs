@@ -820,6 +820,10 @@ impl Collection {
     /// (created [`Self::without_history`], by a transaction, or with `put` or
     /// `update` before 0.8.0, or its record couldn't be written). Deleting the entry and creating it again doesn't
     /// change it.
+    ///
+    /// For that, its record under `<prefix>/.created/` outlives the entry:
+    /// [`crate::gc::sweep`] doesn't remove it either, so every name ever created
+    /// leaves one small object, and this still answers for a deleted entry.
     pub async fn created_at(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<Option<u64>> {
         let record = self.creation(backend, cipher, name).await?;
         Ok(record.map(|record| record.created_at_ms))
