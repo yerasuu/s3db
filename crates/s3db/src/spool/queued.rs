@@ -15,7 +15,8 @@ pub(crate) struct Queued {
     pub(crate) writes: usize,
     /// Those that hold the writes, and those that can't be read, which may hold more.
     pub(crate) files: Vec<PathBuf>,
-    /// Files that somebody else has open, or may be about to.
+    /// Files that somebody else has open, or may be about to: whether they hold writes
+    /// can't be told, so each caller has to say that they are there.
     pub(crate) not_seen: Vec<PathBuf>,
 }
 

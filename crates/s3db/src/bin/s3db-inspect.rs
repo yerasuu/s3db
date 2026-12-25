@@ -109,8 +109,8 @@ spool:
                           has to deliver: recover_pending. Without it neither is
                           looked at. Stop the application over a minute before,
                           and run this as its user: a file in use, or that just
-                          changed, is left out without a word. With `local`, the
-                          directory has to be of this bucket's alone
+                          changed, can't be looked into and is reported. With
+                          `local`, the directory has to be of this bucket's alone
 
 indexes, for hash-indexes:
   --index <index>         secondary:<root>/<kind>,from=<raw|base64>,known=<value>

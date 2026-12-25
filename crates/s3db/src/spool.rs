@@ -31,7 +31,8 @@
 //! ([`crate::Cipher::open`]).
 //! After a key rotation, [`crate::key_rotation::reencrypt`] seals the body again
 //! under the new data key, and [`crate::key_rotation::forget_key`] refuses while a
-//! file still needs the old one, or while a write is queued. Both only see the spool
+//! file still needs the old one, while a write is queued, or while a file of the queue
+//! can't be looked into. Both only see the spool
 //! that the backend they get answers with ([`Backend::as_spool`]). They go by what a
 //! file of that directory holds, so it can be renamed. One that can't be read as a write
 //! counts as unreadable if its name ends in `.json` or it has the name of a write's

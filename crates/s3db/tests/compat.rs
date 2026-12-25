@@ -770,6 +770,57 @@ async fn queued_writes_in_an_older_format_are_reported() {
     assert_eq!(cipher.open(key, &db.get(key).await.unwrap().0).unwrap(), value);
 }
 
+/// Nothing tells whether they hold writes in an older format, so neither `check` nor
+/// `apply` may say that the bucket is done.
+#[tokio::test]
+async fn spool_files_that_can_not_be_looked_into_are_reported() {
+    let (bucket, cipher) = open("v0.7.1/redb-aes", AES).await;
+    abandon_migration(bucket.db.as_ref(), &cipher, &ITEMS, 2).await.unwrap();
+    let spool = bucket.dir.path().join("spool");
+    // Of the same directory, and with its file open for as long as it lives.
+    let server = SpooledBackend::new(bucket.db.clone(), &spool);
+    let body = cipher.seal("b", b"v", CompressionStrategy::None).unwrap();
+    assert_eq!(server.put_cas("b", body.clone(), None).await.unwrap(), Cas::Ok);
+    let in_use = std::fs::read_dir(&spool).unwrap().next().unwrap().unwrap().path();
+    let old = SystemTime::now() - Duration::from_secs(120);
+    let handle = std::fs::File::options().write(true).open(&in_use).unwrap();
+    handle.set_modified(old).unwrap();
+    let recent = spool.join("recent.redb");
+    std::fs::write(&recent, "just created").unwrap();
+    let mut files = [in_use, recent].map(|file| file.display().to_string());
+    files.sort();
+    let db = SpooledBackend::new(bucket.db.clone(), &spool);
+
+    let report = check(&db, Some(&cipher), &CheckOptions::default()).await.unwrap();
+    let found: Vec<_> = report.of(Issue::UnseenSpoolFiles).cloned().collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let mut examples = found[0].examples.clone();
+    examples.sort();
+    assert_eq!((found[0].count, examples), (2, files.to_vec()));
+    assert_eq!((found[0].severity, found[0].fixed_by), (Severity::Action, None));
+    assert!(!report.is_clean());
+
+    let options = ApplyOptions::default()
+        .with_transaction_max_age(Duration::ZERO)
+        .with_steps([
+            Step::RecoverTransactions,
+            Step::RecoverUpdates,
+            Step::ResealOlderFormats,
+        ]);
+    let applied = apply(&db, &cipher, &options).await.unwrap();
+    assert!(applied.blocked_by.is_empty(), "{applied:?}");
+    assert!(!applied.is_complete());
+    let mut left: Vec<_> = applied.unmigrated.iter().map(|left| left.key.clone()).collect();
+    left.retain(|key| files.contains(key));
+    left.sort();
+    assert_eq!(left, files);
+
+    drop(server);
+    std::fs::remove_file(spool.join("recent.redb")).unwrap();
+    let report = check(&db, Some(&cipher), &CheckOptions::default()).await.unwrap();
+    assert_eq!(report.of(Issue::UnseenSpoolFiles).count(), 0);
+}
+
 async fn tombstone_keys(db: &dyn Backend) -> Vec<String> {
     let listed = db.list_prefix("users/.deleted/").await.unwrap();
     listed.into_iter().map(|(key, _)| key).collect()

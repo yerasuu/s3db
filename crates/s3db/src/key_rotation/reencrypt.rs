@@ -118,17 +118,23 @@ pub struct ReencryptReport {
     pub queued: usize,
     /// The spool files that hold them.
     pub queued_files: Vec<PathBuf>,
+    /// Spool files that couldn't be looked into, so they may hold more of those writes:
+    /// another backend has them open, or they changed less than a minute ago. Stop
+    /// whoever uses them, wait that minute and run this again.
+    pub unseen_files: Vec<PathBuf>,
 }
 
 impl ReencryptReport {
     /// `true` when every object in the bucket is under the active key, and so is
-    /// every write that this backend's spool set aside, with none left in its queue.
+    /// every write that this backend's spool set aside, with none left in its queue. `false`
+    /// too if a spool file couldn't be looked into.
     pub fn is_complete(&self) -> bool {
         self.skipped.is_empty()
             && self.unreadable.is_empty()
             && self.set_aside_skipped.is_empty()
             && self.set_aside_unreadable.is_empty()
             && self.queued == 0
+            && self.unseen_files.is_empty()
     }
 }
 
@@ -204,10 +210,10 @@ impl ReencryptReport {
 ///
 /// **What else isn't in the bucket isn't covered**: the rows in the local log of an
 /// [`crate::lsm::Table`], and writes waiting in a spool. Those of the spool under
-/// `backend` are only counted, once the writes in progress through it have ended. As in
-/// [`super::forget_key`], if a spool file that couldn't be looked into is let go of while
-/// this runs, what it held may have just landed, and the bucket is gone over once more;
-/// one still in use at the end is only a warning in the log, not in the report.
+/// `backend` are only counted, once the writes in progress through it have ended. If
+/// a spool file that couldn't be looked into is let go of while this runs, what it held
+/// may have just landed, and the bucket is gone over once more; one still in use at the
+/// end is in [`ReencryptReport::unseen_files`], and the report isn't complete.
 /// Flush every table and let the spools drain before forgetting a key.
 pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: u64) -> Result<ReencryptReport> {
     let cipher = ring.cipher()?;
@@ -221,7 +227,7 @@ pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: 
 /// `cipher` seals with. Everything said there about live traffic, resuming,
 /// pending deletes, the writes that a spool set aside and what is skipped holds
 /// here too. Of the queued writes only those in an older format count, and the spool
-/// files that can't be read, which may hold some.
+/// files that can't be read or looked into, which may hold some.
 ///
 /// Objects in a current format are only read, and those that `cipher` can't
 /// open aren't reported unless they are in an older format. One that the store
@@ -259,6 +265,7 @@ async fn go_over_and_queue(
     }
     report.queued = queued.writes;
     report.queued_files = queued.files;
+    report.unseen_files = queued.not_seen;
     Ok(report)
 }
 

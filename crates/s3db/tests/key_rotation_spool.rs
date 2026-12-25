@@ -271,22 +271,78 @@ async fn a_write_in_progress_is_waited_for() {
     }
 }
 
-/// What another backend has open can't be looked into, and it may be open for as long
-/// as a server runs.
+/// What it holds may need the key, and nobody can tell until its owner lets go of it.
 #[tokio::test]
-async fn a_spool_file_in_use_elsewhere_does_not_block_forgetting() {
+async fn a_spool_file_in_use_elsewhere_blocks_forgetting() {
     let dir = tempfile::tempdir().unwrap();
     let (store, ring, old, _) = rotated(dir.path()).await;
     let root = dir.path().join("spool");
     let server = SpooledBackend::new(store.clone(), &root);
     let cas = server.put_cas(KEY, sealed(ring.active_only()), None).await.unwrap();
     assert_eq!(cas, Cas::Ok);
-    for file in spool_files(&root) {
-        age(&file);
-    }
-    forget_key(&SpooledBackend::new(store, &root), &ring, &old)
-        .await
-        .unwrap();
+    let file = spool_files(&root).remove(0);
+    age(&file);
+    let backend = SpooledBackend::new(store.clone(), &root);
+
+    let refused = forget_key(&backend, &ring, &old).await.unwrap_err();
+    assert_eq!(s3db::ErrorKind::of(&refused), s3db::ErrorKind::Conflict);
+    assert!(
+        format!("{refused:#}").contains(&file.display().to_string()),
+        "{refused:#}"
+    );
+    let usage = scan_key_usage(&backend, &ring, &old, "users/").await.unwrap();
+    assert_eq!(
+        usage.unseen_files,
+        std::slice::from_ref(&file),
+        "it doesn't say which keys it holds"
+    );
+    assert!(!usage.is_unused());
+    let report = reencrypt(&backend, &ring, NO_LIMIT).await.unwrap();
+    assert_eq!((report.queued, &report.unseen_files), (0, &vec![file]));
+    assert!(!report.is_complete());
+
+    // Its own file is no obstacle to the backend that has it open.
+    forget_key(&server, &ring, &old).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_spool_file_just_changed_blocks_forgetting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, old, old_cipher) = rotated(dir.path()).await;
+    let root = dir.path().join("spool");
+    let file = abandon_a_write(&store, &root, sealed(&old_cipher)).await;
+    let backend = SpooledBackend::new(store.clone(), &root);
+    let name = file.display().to_string();
+
+    let refused = forget_key(&backend, &ring, &old).await.unwrap_err();
+    assert!(format!("{refused:#}").contains(&name), "{refused:#}");
+    let report = reencrypt(&backend, &ring, NO_LIMIT).await.unwrap();
+    assert_eq!(report.unseen_files, std::slice::from_ref(&file));
+    assert!(!report.is_complete());
+    assert_eq!(store.get(KEY).await.unwrap().1, None, "checking delivers nothing");
+    // The way out when a key has to go whatever is lost.
+    forget_key_unchecked(&backend, &ring, &old).await.unwrap();
+    assert!(file.exists());
+}
+
+/// Going over the bucket may take hours.
+#[tokio::test]
+async fn a_spool_file_that_turns_up_during_the_check_blocks_forgetting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, old, old_cipher) = rotated(dir.path()).await;
+    let root = dir.path().join("spool");
+    let backend = SpooledBackend::new(store.clone(), &root);
+
+    store.hold_list.store(true, Ordering::SeqCst);
+    let turn_up = async {
+        store.listed.notified().await;
+        let file = abandon_a_write(&store, &root, sealed(&old_cipher)).await;
+        store.release_list.notify_one();
+        file
+    };
+    let (forgotten, file) = tokio::join!(forget_key(&backend, &ring, &old), turn_up);
+    let refused = format!("{:#}", forgotten.unwrap_err());
+    assert!(refused.contains(&file.display().to_string()), "{refused}");
 }
 
 /// What `forget_key` would refuse over is not reported as fine beforehand, nor is a
@@ -549,7 +605,7 @@ async fn a_sweep_in_progress_is_waited_for() {
 /// The bucket was listed before the write landed, and the file it was in, which could
 /// not be looked into at first, is gone by the time the listing has been gone over.
 #[tokio::test]
-async fn a_write_delivered_during_the_check_is_found() {
+async fn a_write_delivered_during_the_scan_is_found() {
     for by_another_process in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let (store, ring, old, old_cipher) = rotated(dir.path()).await;
@@ -583,13 +639,16 @@ async fn a_write_delivered_during_the_check_is_found() {
             assert_eq!(swept.unwrap().resolved, 1);
             store.release_list.notify_one();
         };
-        let (forgotten, ()) = tokio::join!(forget_key(&backend, &ring, &old), deliver);
-        let refused = forgotten.unwrap_err();
+        let (usage, ()) = tokio::join!(scan_key_usage(&backend, &ring, &old, ""), deliver);
+        let usage = usage.unwrap();
+        assert_eq!(usage.still_encrypted_under_this_key, 1, "{usage:?}");
+        assert_eq!(usage.unseen_files, [] as [PathBuf; 0]);
+        let refused = forget_key(&backend, &ring, &old).await.unwrap_err();
         assert!(format!("{refused:#}").contains("1 are still encrypted"), "{refused:#}");
     }
 }
 
-/// As for `forget_key`: a report that calls this complete would send whoever reads it to
+/// As for `scan_key_usage`: a report that calls this complete would send whoever reads it to
 /// drop a key that what has just landed still needs.
 #[tokio::test]
 async fn a_write_delivered_during_a_reencrypt_is_encrypted_again() {

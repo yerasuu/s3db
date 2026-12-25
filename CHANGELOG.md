@@ -321,6 +321,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   `format: RecordFormat`: `Tombstone`, `SchemaState`, `SnapshotLease`,
   `LeaseRecord`, `BackupManifest`, `RestoreProgress` and `BlobManifest`. See
   Upgrading and compatibility for what it stores.
+- `key_rotation::forget_key` returns `ErrorKind::Conflict` while the spool of the backend
+  it gets has writes queued, or files it can't look into because another backend has them
+  open or they changed less than a minute ago. To upgrade, deliver the writes and stop the
+  other processes that share the directory of the spool before calling it: see Backends.
 
 ### Upgrading and compatibility
 
@@ -455,20 +459,23 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   there still needs.
 - `key_rotation::forget_key` refuses while writes are queued in that spool, its own or
   left by a process that is gone, since they may be sealed under the key. Run
-  `SpooledBackend::recover_pending` first. Files that another backend has open or that
-  changed in the last minute can't be checked: the log warns of them.
-  `forget_key_unchecked` still checks nothing.
+  `SpooledBackend::recover_pending` first. It also refuses while another backend has a
+  file of that spool open, or one changed less than a minute ago, because what it holds
+  can't be told. If several processes share a spool directory, stop the others, wait a
+  minute and call it then. `forget_key_unchecked` still checks nothing, and is the way
+  out if a key has to go whatever is lost.
 - `scan_key_usage` and `reencrypt` count those queued writes too, in the new fields
   `KeyUsageReport::{queued, queued_files}` and `ReencryptReport::{queued, queued_files}`.
   `is_unused` and `is_complete` are `false` while there are any: `is_unused` could be
-  `true` for a key that `forget_key` then refused to forget.
+  `true` for a key that `forget_key` then refused to forget. The spool files that can't be
+  looked into are in `unseen_files`, new in both reports, and make them `false` too.
 - `forget_key` no longer misses a write under the old key that a sweep delivers while
   it checks. It waits for a `recover_pending` already running on the same backend, and
-  goes over the bucket a second time if a spool file that was in use at first, or less
-  than a minute old, was let go of meanwhile. No write waits for either.
+  looks at the spool again before it drops the key. No write waits for either.
 - Nor does `reencrypt`, whose report could say `is_complete` over such a write. It goes
-  over the bucket again in the same case, and then encrypts that write too; one that is
-  still queued by then counts in `queued`.
+  over the bucket a second time if a spool file that was in use at first, or less than a
+  minute old, was let go of meanwhile, and then encrypts that write too; one that is
+  still queued by then counts in `queued`. `scan_key_usage` goes over it again as well.
 - A sweep that adopted a spool file and couldn't deliver all of it made the file
   look new, so sweeps in the following minute left it out. They now count and
   retry it.
@@ -1097,6 +1104,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
     The writes still queued there in an older format, which would bring it back to the bucket, are reported by the
     path of their spool file, by `check` and in `ApplyReport::unmigrated`: deliver them with
     `SpooledBackend::recover_pending` and run it again. So is a spool file that can't be read.
+    One that can't be looked into, because the application has it open or it changed less than a minute ago, is
+    `Issue::UnseenSpoolFiles` in `check` and is in `ApplyReport::unmigrated` too, so `is_clean` and `is_complete`
+    are `false`. `s3db-inspect compat` prints both, and never delivers what is queued.
   - `HashIndexes` is a choice, not an upgrade (every release stored indexes the same way): it runs
     `copy_to_hashed` on the indexes given in `ApplyOptions::hashed_indexes`, and never deletes the old entries.
   - `compat::config::upgrade_tree` and `upgrade_section` rename the configuration keys that changed, on the parsed

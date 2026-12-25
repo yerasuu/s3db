@@ -37,9 +37,9 @@ pub enum Step {
     /// them. So too the writes that the spool under the backend set aside (see
     /// [`crate::spool`]), each in its file. The ones still queued there in such a
     /// format are left, and reported by the path of their spool file: deliver them with
-    /// [`crate::SpooledBackend::recover_pending`] and run this again. Files that another
-    /// process has open, or changed in the last minute, can't be looked into, and only
-    /// a warning in the log says so.
+    /// [`crate::SpooledBackend::recover_pending`] and run this again. So are the
+    /// files that can't be looked into, because another process has them open or they
+    /// changed less than a minute ago.
     ResealOlderFormats,
     /// Deletes the records under `.conf/wal/`. Needs
     /// [`ApplyOptions::allow_delete`].
@@ -221,8 +221,8 @@ pub enum StepOutcome {
 #[non_exhaustive]
 pub struct Unmigrated {
     pub step: Step,
-    /// Of an object, or the path of a file of the spool: one with a write set aside, or
-    /// with queued ones.
+    /// Of an object, or the path of a file of the spool: one with a write set aside, with
+    /// queued ones, or one that couldn't be looked into.
     pub key: String,
     pub reason: String,
 }
@@ -554,7 +554,15 @@ fn left_by_reseal(resealed: ReencryptReport) -> impl Iterator<Item = Unmigrated>
              SpooledBackend::recover_pending, then run this again",
         )
     });
-    skipped.chain(unreadable).chain(queued).map(|(key, reason)| Unmigrated {
+    let unseen = resealed.unseen_files.into_iter().map(move |path| {
+        (
+            file(path),
+            "a spool file in use, or changed less than a minute ago, that may hold writes in an older format: \
+             stop the application that has it open, wait a minute, then run this again",
+        )
+    });
+    let left = skipped.chain(unreadable).chain(queued).chain(unseen);
+    left.map(|(key, reason)| Unmigrated {
         step: Step::ResealOlderFormats,
         key,
         reason: reason.to_string(),

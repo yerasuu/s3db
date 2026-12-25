@@ -744,6 +744,41 @@ async fn compat_looks_into_the_spool_given() {
     }
 }
 
+/// The application may still be running, or have just stopped, with writes in its spool
+/// that would land in an older format once this said that none was left.
+#[tokio::test]
+async fn compat_names_the_spool_files_it_could_not_look_into() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("bucket");
+    unblocked_fixture(&root, "v0.7.1/redb-aes", LocalEngine::Redb).await;
+    let spool = dir.path().join("spool");
+    std::fs::create_dir(&spool).unwrap();
+    let recent = spool.join("0a.redb");
+    std::fs::write(&recent, "just created").unwrap();
+    let spool_arg = ["--spool", spool.to_str().unwrap()];
+
+    let checked = run(
+        &root,
+        Some(FIXTURE_PASSPHRASE),
+        &[&["compat", "check"], &spool_arg[..]].concat(),
+    );
+    assert!(checked.success, "{}", checked.stderr);
+    assert!(checked.stdout.contains("UnseenSpoolFiles, 1"), "{}", checked.stdout);
+    assert!(
+        checked.stdout.contains(&recent.display().to_string()),
+        "{}",
+        checked.stdout
+    );
+
+    let steps = "recover-transactions,recover-updates,reseal";
+    let apply = ["compat", "apply", "--max-age-secs", "0", "--steps", steps];
+    let applied = run(&root, Some(FIXTURE_PASSPHRASE), &[&apply[..], &spool_arg].concat());
+    assert!(!applied.success, "{}", applied.stdout);
+    let left = format!("left by reseal: {}", recent.display());
+    assert!(applied.stdout.contains(&left), "{}", applied.stdout);
+    assert_eq!(std::fs::read(&recent).unwrap(), b"just created");
+}
+
 /// A flag that is ignored would leave `apply` writing with a default.
 #[tokio::test]
 async fn compat_rejects_what_it_does_not_take() {

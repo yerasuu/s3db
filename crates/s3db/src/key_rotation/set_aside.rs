@@ -11,7 +11,7 @@ use anyhow::Result;
 use std::path::PathBuf;
 
 /// Adds to `report` the files whose key starts with `prefix`, judged as
-/// [`super::usage`] does an object: `own` is the key in question, if the ring has
+/// [`super::scan_key_usage`] does an object: `own` is the key in question, if the ring has
 /// it, and `others` all the rest.
 pub(super) async fn usage(
     backend: &dyn Backend,

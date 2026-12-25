@@ -13,6 +13,7 @@ use crate::migrate::{BASELINE_NAME, SchemaState};
 use crate::payload::{StoredObject, damaged_body, read_object};
 use crate::record_format::{decode_readable, ensure_known};
 use crate::snapshot;
+use crate::spool::Queued;
 use crate::tombstones::{Place, parse_key};
 use anyhow::Result;
 use serde::Deserialize;
@@ -111,10 +112,14 @@ pub enum Issue {
     /// Objects sealed in a format this release reads and no longer writes, and
     /// writes that the spool under the backend set aside or still has queued in one (see
     /// [`crate::spool`]). The examples of the latter are the paths of their files. A
-    /// file of its queue counts once, and also if it can't be read. Those that another
-    /// process has open, or changed in the last minute, can't be looked into, and only a
-    /// warning in the log says so.
+    /// file of its queue counts once, and also if it can't be read. Those that can't be
+    /// looked into are [`Issue::UnseenSpoolFiles`].
     OlderSealedFormats,
+    /// Files of the spool under the backend that couldn't be looked into, because another
+    /// process has them open or they changed less than a minute ago. They may hold writes
+    /// queued in an older format. The examples are their paths. Looked for together with
+    /// [`Issue::OlderSealedFormats`].
+    UnseenSpoolFiles,
     /// Leftovers of the `wal` module, removed in v0.8.0.
     WriteAheadRecords,
     /// Values a committed `run_update` could never write, kept under
@@ -150,7 +155,7 @@ pub struct Finding {
     /// The prefix of the collection it is about, or empty for the bucket.
     pub scope: String,
     pub count: u64,
-    /// Up to [`MAX_EXAMPLES`] keys.
+    /// Up to [`MAX_EXAMPLES`] keys, or paths of spool files.
     pub examples: Vec<String>,
     /// The step of [`apply`](super::apply) that deals with it, if one does.
     pub fixed_by: Option<Step>,
@@ -162,8 +167,8 @@ pub struct Finding {
 #[non_exhaustive]
 pub struct CheckOptions<'a> {
     /// Read the start of every object to tell the format it is sealed in: one
-    /// small ranged request each. Without it, [`Issue::OlderSealedFormats`] is
-    /// never found and [`Family::SealedObjects`] and [`Family::Streams`] stay
+    /// small ranged request each. Without it, [`Issue::OlderSealedFormats`] and
+    /// [`Issue::UnseenSpoolFiles`] are never found and [`Family::SealedObjects`] and [`Family::Streams`] stay
     /// empty.
     pub sealed_formats: bool,
     /// Collections to look for [`Issue::MixedEntryFields`] in, which takes the
@@ -284,7 +289,7 @@ async fn scan(backend: &dyn Backend, cipher: Option<&Cipher>, sealed_formats: bo
     // Before listing: what is delivered from then on isn't in the list.
     let queued = match sealed_formats {
         true => queue::in_older_formats(backend).await?,
-        false => Vec::new(),
+        false => Queued::default(),
     };
     for (key, size) in backend.list_prefix("").await? {
         scan.detection.objects += 1;
@@ -298,8 +303,15 @@ async fn scan(backend: &dyn Backend, cipher: Option<&Cipher>, sealed_formats: bo
         scan.record(backend, cipher, &key, size).await?;
     }
     if sealed_formats {
-        for path in set_aside::in_older_formats(backend).await?.into_iter().chain(queued) {
+        for path in set_aside::in_older_formats(backend)
+            .await?
+            .into_iter()
+            .chain(queued.files)
+        {
             scan.find(Issue::OlderSealedFormats, "", &path.display().to_string());
+        }
+        for path in queued.not_seen {
+            scan.find(Issue::UnseenSpoolFiles, "", &path.display().to_string());
         }
     }
     Ok(scan)
@@ -843,6 +855,12 @@ fn triage(issue: Issue) -> (Severity, Option<Step>, &'static str) {
             "still read. Written again in the current format they can't be opened by the releases \
              that wrote them. The writes queued in a spool file (.redb) have to be delivered first, with \
              SpooledBackend::recover_pending",
+        ),
+        Issue::UnseenSpoolFiles => (
+            Action,
+            None,
+            "in use, or changed less than a minute ago, so they may hold queued writes in an older format: \
+             stop the application that has them open, wait a minute and check again",
         ),
         Issue::WriteAheadRecords => (
             Optional,

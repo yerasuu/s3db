@@ -50,7 +50,9 @@
 //!    writes that the spool of the backend it gets has set aside (see
 //!    [`crate::spool`]), so run it once from every machine that has a spool. A
 //!    decorator of your own has to forward [`Backend::as_spool`] for that.
-//! 5. [`forget_key`], which refuses while that spool has writes queued. Up to here,
+//! 5. [`forget_key`], which refuses while that spool has writes queued, or files that
+//!    another backend has open or that changed less than a minute ago. If several
+//!    processes share its directory, stop the others over a minute before. Up to here,
 //!    whoever holds the old key can still forge objects that the ring accepts.
 //!
 //! What this module deliberately does NOT solve: surviving a process
@@ -80,7 +82,6 @@ use crate::encryption_conf::{
 use crate::error::ErrorKind;
 use crate::fingerprint::{BucketFingerprint, KeyDigest};
 use crate::payload::{StoredObject, get_json_plain, put_json_plain, read_object};
-use crate::spool::Queued;
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -691,6 +692,10 @@ pub struct KeyUsageReport {
     pub queued: usize,
     /// The spool files that hold them.
     pub queued_files: Vec<PathBuf>,
+    /// Spool files that couldn't be looked into, whatever prefix was scanned: another
+    /// backend has them open, or they changed less than a minute ago. They may hold more
+    /// of those writes, and [`forget_key`] refuses over any of them.
+    pub unseen_files: Vec<PathBuf>,
 }
 
 impl KeyUsageReport {
@@ -702,6 +707,7 @@ impl KeyUsageReport {
             && self.set_aside_under_this_key.is_empty()
             && self.set_aside_unreadable.is_empty()
             && self.queued == 0
+            && self.unseen_files.is_empty()
     }
 }
 
@@ -735,27 +741,14 @@ pub async fn scan_key_usage(
     if !ring.retired.iter().any(|(id, _)| id == key_id) {
         crate::error::fail!(NotFound, "{key_id} isn't a retired key this KeyRing knows about");
     }
-    let queued = queue::look(backend, prefix).await?;
-    usage(backend, ring, key_id, prefix, queued).await
-}
-
-/// [`scan_key_usage`], also for a key this ring no longer holds. What needs it
-/// can't be told from what is damaged then, and is counted as unreadable.
-///
-/// `queued` was looked at before, because a sweep moves those writes to where this
-/// looks: the other way round, one in between would be in neither place. A file that
-/// couldn't be looked into then may be delivered while this runs, by its owner's next
-/// sweep or another process, to a key that was already gone over. So if one was let go
-/// of, everything is gone over again, but only once: where processes come and go all the
-/// time there is always such a file, and this has to end.
-async fn usage(
-    backend: &dyn Backend,
-    ring: &KeyRing,
-    key_id: &str,
-    prefix: &str,
-    mut queued: Queued,
-) -> Result<KeyUsageReport> {
+    // Before the bucket, because a sweep moves those writes there: the other way round, one
+    // in between would be in neither place.
+    let mut queued = queue::look(backend, prefix).await?;
     let mut report = usage_of_stored(backend, ring, key_id, prefix).await?;
+    // A file that couldn't be looked into may have been delivered meanwhile, by its owner's
+    // next sweep or another process, to a key that was already gone over. So if one was let
+    // go of, everything is gone over again, but only once: where processes come and go all
+    // the time there is always such a file, and this has to end.
     if queued.files.is_empty() && !queued.not_seen.is_empty() {
         let later = queue::look(backend, prefix).await?;
         if later.files.is_empty() && queued.may_have_landed(&later) {
@@ -765,10 +758,13 @@ async fn usage(
     }
     report.queued = queued.writes;
     report.queued_files = queued.files;
+    report.unseen_files = queued.not_seen;
     Ok(report)
 }
 
-/// [`usage`] in the bucket and in what the spool set aside, but not in its queue.
+/// [`scan_key_usage`] in the bucket and in what the spool set aside, but not in its queue.
+/// Also for a key this ring no longer holds: what needs it can't be told from what is
+/// damaged then, and is counted as unreadable.
 async fn usage_of_stored(backend: &dyn Backend, ring: &KeyRing, key_id: &str, prefix: &str) -> Result<KeyUsageReport> {
     let (others, own) = ring.split_off(key_id)?;
     let mut report = KeyUsageReport::default();
@@ -839,10 +835,10 @@ pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec
 /// queued ones need, once the writes and sweeps in progress through `backend` have
 /// ended; none is held up meanwhile. As in
 /// [`crate::SpooledBackend::recover_pending`], files that another backend has open, or
-/// modified less than a minute ago, can't be looked into. If one of them is let go of
-/// during the check, what it held may have just landed, so the bucket is gone over once
-/// more. The ones still in use don't stop it: a warning in the log says how many there
-/// were.
+/// modified less than a minute ago, can't be looked into. They may hold a write that needs
+/// the key, so it refuses while there are any: stop the other processes that use the
+/// directory of that spool over a minute before, or call this from the only one left. The
+/// spool is looked at before going over the bucket and again right before the key goes.
 ///
 /// A no-op (`Ok(())`) if `key_id` is already gone or was never retired. Doesn't
 /// touch the in-memory `KeyRing`: [`KeyRing::forget_retired`] is separate, and
@@ -854,7 +850,8 @@ pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec
 /// [`ErrorKind::Conflict`] while something still needs the key.
 ///
 /// Changing nothing: when writes are queued in the spool (deliver them with
-/// [`crate::SpooledBackend::recover_pending`]), when an object, or a write that the
+/// [`crate::SpooledBackend::recover_pending`]), when a file of it can't be looked into
+/// yet, when an object, or a write that the
 /// spool set aside, needs the key or can't be opened with any other ([`reencrypt`]
 /// takes care of the former, [`forget_key_unchecked`] is for when the latter are
 /// known not to matter), when another process rotated since `ring` was loaded, or when the stored config
@@ -864,11 +861,10 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
     if etag.is_none() || without_key(ring, config, key_id)?.is_none() {
         return Ok(());
     }
-    let queued = queue::look(backend, "").await?;
-    // Before going over the bucket, which may take long.
-    queue::ensure_empty(queued.writes, &queued.files, key_id)?;
-    let report = usage(backend, ring, key_id, "", queued).await?;
-    queue::ensure_empty(report.queued, &report.queued_files, key_id)?;
+    queue::ensure_empty(backend, key_id).await?;
+    let report = usage_of_stored(backend, ring, key_id, "").await?;
+    // Going over the bucket may take long, and a file may have turned up since.
+    queue::ensure_empty(backend, key_id).await?;
     if !report.is_unused() {
         let example = report.unreadable.first();
         let mut set_aside = String::new();
@@ -903,6 +899,12 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
 /// [`forget_key`] without looking at a single object or file. **Whatever still
 /// needs the key is lost for good.** For a bucket with objects that no key opens and
 /// that are known not to matter, or when a leaked key has to go at any price.
+///
+/// That includes the writes queued in a spool and the spool files that can't be looked
+/// into, over which [`forget_key`] refuses: this is the way out when a process that has one
+/// open can't be stopped. A write in them that was sealed under the key is still delivered
+/// later, as an object that nothing opens. To know what would be lost, run
+/// [`scan_key_usage`] first.
 pub async fn forget_key_unchecked(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> Result<()> {
     for _ in 0..MAX_BOOTSTRAP_RETRIES {
         let (config, etag) = read_config(backend).await?;
