@@ -56,6 +56,7 @@ commands:
                           wrapped: same key, no object re-encrypted. Prints the
                           current config (keep a copy) unless --apply is given
   compat check [--quick] [--collections p,q] [--collection <spec>]...
+               [--spool <dir>]
                           which releases wrote what is in the bucket and what it
                           needs. Writes nothing. Without S3DB_PASSPHRASE, only
                           what needs no key; --quick skips reading the start of
@@ -65,7 +66,7 @@ commands:
                           halfway without a record
   compat apply [--steps a,b] [--collections p,q] [--collection <spec>]...
                [--index <index>]... [--algorithm <name>] [--max-age-secs N]
-               [--max-object-bytes N] [--delete]
+               [--max-object-bytes N] [--spool <dir>] [--delete]
                           run the steps (default: all but remove-wal and
                           hash-indexes): recover-transactions, recover-updates,
                           settle-deletes (on the collections given),
@@ -92,6 +93,17 @@ collections:
                           users,hash-buckets=256
                           In both, a comma that is part of a name is written \\,
                           and a backslash \\\\ (quote them for the shell)
+
+spool:
+  --spool <dir>           the directory where the application's spool keeps its
+                          files (the `spool` one in its `local_dir`), to look
+                          also at the writes it set aside, which reseal seals
+                          again, and at the queued ones, which the application
+                          has to deliver: recover_pending. Without it neither is
+                          looked at. Stop the application over a minute before,
+                          and run this as its user: a file in use, or that just
+                          changed, is left out without a word. With `local`, the
+                          directory has to be of this bucket's alone
 
 indexes, for hash-indexes:
   --index <index>         secondary:<root>/<kind>,from=<raw|base64>,known=<value>

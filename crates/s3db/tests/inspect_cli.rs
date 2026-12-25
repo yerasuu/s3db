@@ -684,6 +684,66 @@ async fn compat_apply_takes_the_algorithm_and_the_size_limit() {
     );
 }
 
+/// What the application's spool holds is in no bucket, so it has to be named.
+#[tokio::test]
+async fn compat_looks_into_the_spool_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("bucket");
+    unblocked_fixture(&root, "v0.7.1/redb-aes", LocalEngine::Redb).await;
+    let open = || LocalBackend::new(&LocalParams::new(root.to_string_lossy().to_string(), LocalEngine::Redb));
+    let (older, _) = open().get("users/ana.json").await.unwrap();
+    let body = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &older);
+    let write = serde_json::json!({ "key": "users/ana.json", "expected_etag": null, "body": body });
+    let spool = dir.path().join("spool");
+    std::fs::create_dir_all(spool.join("rejected")).unwrap();
+    let set_aside = spool.join("rejected/0a.json");
+    std::fs::write(&set_aside, write.to_string()).unwrap();
+    // It can't be told what is queued in it, so it is reported as if in an older format.
+    let queue = spool.join("0b.redb");
+    std::fs::write(&queue, "not a database").unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+    let handle = std::fs::File::options().write(true).open(&queue).unwrap();
+    handle.set_modified(old).unwrap();
+    drop(handle);
+
+    let count = |extra: &[&str]| {
+        let checked = run(&root, Some(FIXTURE_PASSPHRASE), &[&["compat", "check"], extra].concat());
+        assert!(checked.success, "{}", checked.stderr);
+        let line = checked.stdout.lines().find(|line| line.contains("OlderSealedFormats"));
+        let count = line.unwrap().split(", ").nth(1).unwrap();
+        count.split(' ').next().unwrap().parse::<u64>().unwrap()
+    };
+    let spool_arg = ["--spool", spool.to_str().unwrap()];
+    assert_eq!(count(&spool_arg), count(&[]) + 2);
+
+    let steps = "recover-transactions,recover-updates,reseal";
+    let apply = ["compat", "apply", "--max-age-secs", "0", "--steps", steps];
+    let applied = run(&root, Some(FIXTURE_PASSPHRASE), &[&apply[..], &spool_arg].concat());
+    let text = &applied.stdout;
+    assert!(!applied.success, "{text}");
+    assert!(text.contains(&format!("left by reseal: {}", queue.display())), "{text}");
+    let resealed: serde_json::Value = serde_json::from_slice(&std::fs::read(&set_aside).unwrap()).unwrap();
+    assert_ne!(resealed["body"], write["body"]);
+    let left: Vec<_> = std::fs::read_dir(&spool).unwrap().collect();
+    assert_eq!(left.len(), 2, "its own file is gone: {left:?}");
+
+    // A mistyped one must not pass for a spool with nothing in it.
+    let missing = dir.path().join("spol");
+    for command in ["check", "apply"] {
+        let out = run(
+            &root,
+            Some(FIXTURE_PASSPHRASE),
+            &["compat", command, "--spool", missing.to_str().unwrap()],
+        );
+        assert!(
+            !out.success && out.stderr.contains("isn't a directory"),
+            "{}",
+            out.stderr
+        );
+        assert!(!missing.exists());
+    }
+}
+
 /// A flag that is ignored would leave `apply` writing with a default.
 #[tokio::test]
 async fn compat_rejects_what_it_does_not_take() {

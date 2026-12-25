@@ -8,7 +8,11 @@ use s3db::compat::{
     ApplyOptions, ApplyReport, CheckOptions, CheckReport, HashedIndex, Step, StepOutcome, apply, check, config,
 };
 use s3db::index::Segment;
-use s3db::{Backend, Cipher, CipherAlgorithm, Collection, EncryptionMode, IndexHasher, MultiIndex, SecondaryIndex};
+use s3db::{
+    Backend, Cipher, CipherAlgorithm, Collection, EncryptionMode, IndexHasher, MultiIndex, SecondaryIndex,
+    SpooledBackend,
+};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,6 +48,7 @@ struct Args {
     algorithm: Option<CipherAlgorithm>,
     max_age: Option<Duration>,
     max_object_bytes: Option<u64>,
+    spool: Option<PathBuf>,
 }
 
 pub async fn run(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[String]) -> Result<()> {
@@ -55,6 +60,7 @@ pub async fn run(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &
     };
     // Before the key is derived, so that a mistake costs nothing.
     let args = parse(command, flags)?;
+    let backend = &over_spool(backend, args.spool.as_deref())?;
     let has_key = encryption == Encryption::Disabled || std::env::var_os("S3DB_PASSPHRASE").is_some();
     match command {
         // It also works without the key, on what needs none.
@@ -89,6 +95,18 @@ pub async fn run(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &
             apply_steps(backend.as_ref(), &cipher, args).await
         }
     }
+}
+
+/// `backend` with the spool in `dir` over it, through which the library finds it.
+fn over_spool(backend: &Arc<dyn Backend>, dir: Option<&Path>) -> Result<Arc<dyn Backend>> {
+    let Some(dir) = dir else {
+        return Ok(backend.clone());
+    };
+    // One that isn't there would pass for a spool with nothing in it.
+    if !dir.is_dir() {
+        bail!("--spool {} isn't a directory", dir.display());
+    }
+    Ok(Arc::new(SpooledBackend::new(backend.clone(), dir)))
 }
 
 /// An encrypted bucket that lost its config looks like an unencrypted one, and
@@ -137,6 +155,7 @@ fn parse(command: Command, flags: &[String]) -> Result<Args> {
                 }
             }
             (_, "--collection") => args.collections.push(described_collection(value()?)?),
+            (_, "--spool") => args.spool = Some(value()?.into()),
             (Command::Apply, "--delete") => args.delete = true,
             (Command::Apply, "--steps") => {
                 let steps = value()?.split(',').map(str::parse).collect::<Result<Vec<Step>>>()?;

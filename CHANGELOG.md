@@ -958,7 +958,7 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   - `ResealOlderFormats` is new: it seals again, in the current format, what v0.7.1 and older wrote with
     AES-256-GCM and the streams of v0.6.3 and older. Until now they only got the current protection when
     something happened to write them again. It includes the writes that the spool of the backend you pass set
-    aside, which `check` reports by the path of their file; `s3db-inspect` opens no spool, so there it doesn't.
+    aside, which `check` reports by the path of their file.
     The writes still queued there in an older format, which would bring it back to the bucket, are reported by the
     path of their spool file, by `check` and in `ApplyReport::unmigrated`: deliver them with
     `SpooledBackend::recover_pending` and run it again. So is a spool file that can't be read.
@@ -976,8 +976,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
     names of the fields, can't be found. If the entries are meant to differ, `migrate::baseline` settles it.
   - `s3db-inspect compat check`, `compat apply` and `compat config` do the same from a shell. `--collection`
     describes a collection with another suffix or with hash buckets, `--index` the indexes of `hash-indexes`, each with a value it has now (`known=` or `known-hex=`), and
-    `--algorithm` and `--max-object-bytes` set what `apply` seals with and how large an object it reseals. A comma
-    that is part of the name of a collection is written `\,`. An
+    `--algorithm` and `--max-object-bytes` set what `apply` seals with and how large an object it reseals.
+    `--spool <dir>` names the directory of the application's spool, which isn't looked at without it.
+    A comma that is part of the name of a collection is written `\,`. An
     argument they don't take is an error. `.conf/index-hash.json` is only created once nothing blocks
     `hash-indexes`, and what is missing is said as the flag that gives it.
 - `s3db-crypto`: `Cipher::sealed_format` names the format a sealed object is in from its first bytes, without a
