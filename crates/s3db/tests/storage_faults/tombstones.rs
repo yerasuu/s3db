@@ -351,6 +351,51 @@ async fn deletes_the_store_refuses_leave_one_tombstone() {
     assert_eq!(value(&backend, &cipher).await, Some(1));
 }
 
+/// The refusal says nothing about the version the delete is for, which may be gone
+/// all the same. The sweep retried such a delete for ever, with a warning each time.
+#[tokio::test]
+async fn a_refused_delete_is_settled_once_its_version_is_gone() {
+    for of_v0_7_1 in [false, true] {
+        for replaced in [false, true] {
+            for by_sweep in [false, true] {
+                let context = format!("v0.7.1: {of_v0_7_1}, replaced: {replaced}, sweep: {by_sweep}");
+                let dir = tempfile::tempdir().unwrap();
+                let (inner, cipher) = Faulty::new(dir.path());
+                let backend = Unconditional(inner);
+                write(&backend, &cipher, 1).await;
+                assert!(USERS.delete(&backend, &cipher, "a").await.is_err());
+                if of_v0_7_1 {
+                    as_v0_7_1(&backend, &cipher).await;
+                }
+                // It is still owed while that version is there.
+                let owed = sweep_with(&backend, &cipher, MONTH).await;
+                assert_eq!(
+                    (owed.tombstones_retried, owed.tombstones_purged_now),
+                    (1, 0),
+                    "{context}"
+                );
+
+                if replaced {
+                    write(&backend, &cipher, 2).await;
+                } else {
+                    assert_eq!(backend.delete(ENTRY).await.unwrap().confirmed, 1);
+                }
+                if by_sweep {
+                    let report = sweep_with(&backend, &cipher, MONTH).await;
+                    let counts = (report.tombstones_retried, report.tombstones_purged_now);
+                    assert_eq!(counts, (1, 1), "{context}");
+                } else {
+                    let settled = USERS.retry_pending_purge(&backend, &cipher, "a").await.unwrap();
+                    assert!(settled, "{context}");
+                }
+                let report = sweep_with(&backend, &cipher, MONTH).await;
+                assert_eq!(report, GcReport::default(), "{context}");
+                assert_eq!(value(&backend, &cipher).await, replaced.then_some(2), "{context}");
+            }
+        }
+    }
+}
+
 /// The name alone fits in a path component, and with `.json` after it doesn't.
 #[tokio::test]
 async fn a_name_as_long_as_a_file_name_can_be_deleted() {

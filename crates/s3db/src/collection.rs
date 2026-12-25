@@ -3,7 +3,7 @@
 //! repo configs, server settings, ...) turned out to need, previously
 //! hand-written once per entity.
 
-use crate::backend::{Backend, Cas, delete_entry};
+use crate::backend::{Backend, Cas, delete_entry, is_permanent};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
@@ -324,10 +324,16 @@ async fn purge_generation(
 ) -> Result<Retried> {
     let deleted = Deleted::of(filed, tombstone);
     let key = &collection.key(name)?;
-    if let Some(deleted) = deleted
-        && delete_entry(backend, key, deleted.etag).await? == Cas::Ok
-    {
-        return Ok(Retried::Settled);
+    let mut refusal = None;
+    if let Some(deleted) = deleted {
+        match delete_entry(backend, key, deleted.etag).await {
+            Ok(Cas::Ok) => return Ok(Retried::Settled),
+            Ok(Cas::Conflict) => {}
+            // Nothing was deleted, and it doesn't say whether there was anything to
+            // delete: a store without conditional deletes answers this always.
+            Err(error) if is_permanent(&error) => refusal = Some(error),
+            Err(error) => return Err(error),
+        }
     }
     // `Conflict` doesn't say whether the key is missing or holds something
     // else. Either settles it, except the same etag still being there.
@@ -338,7 +344,7 @@ async fn purge_generation(
         (Some(current), Some(deleted)) => (current, deleted),
     };
     if current == deleted.etag {
-        return Ok(Retried::Owed);
+        return refusal.map_or(Ok(Retried::Owed), Err);
     }
     // Settling it unread would lose the delete if this is the rewritten entry
     // and this process hasn't loaded the new key yet.
@@ -821,7 +827,7 @@ impl Collection {
     /// [`Self::archive_history_timestamp`].
     fn dated<R>(&self, name: &str, done: Result<R>) -> Result<Option<R>> {
         match done {
-            Err(e) if crate::backend::is_permanent(&e) => {
+            Err(e) if is_permanent(&e) => {
                 tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "couldn't record when a version was archived");
                 Ok(None)
             }

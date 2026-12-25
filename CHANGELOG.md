@@ -659,6 +659,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - `Collection::retry_pending_purge` no longer answers `true`, nor `gc::sweep` counts
   the delete in `tombstones_purged_now`, when a `restore` or a new `delete` changed
   the tombstone before the purge was recorded.
+- A delete that a store without conditional deletes (R2, MinIO) refused is settled
+  once the entry it was for is gone or has been replaced. `gc::sweep` retried it on
+  every run, with a warning each time, `Collection::retry_pending_purge` kept
+  answering `false`, and the tombstone was never removed.
 
 - `gc::sweep` no longer prunes a version that is replaced while it runs, if an
   earlier attempt to replace it had failed longer than `history_max_age` ago. A

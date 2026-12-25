@@ -1,7 +1,7 @@
 //! Deletes that aren't confirmed while `reencrypt` rewrites their entries: the
 //! sweep has to finish them all the same, and nothing else.
 
-use crate::faulty::{Fault, Faulty, Op};
+use crate::faulty::{Fault, Faulty, Op, Unconditional};
 use s3db::gc::sweep;
 use s3db::key_rotation::{KeyRing, ReencryptReport, SkipReason, get_or_create_keyring, reencrypt, rotate};
 use s3db::{
@@ -111,6 +111,23 @@ async fn an_unconfirmed_delete_of_a_rewritten_entry_is_still_finished() {
             "{collection:?}"
         );
     }
+}
+
+/// There the delete can't be finished, but what lives at the name is still what was
+/// deleted: it isn't to be taken for a newer entry.
+#[tokio::test]
+async fn a_delete_of_a_rewritten_entry_stays_owed_without_conditional_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, ring) = rotated(dir.path(), &PLAIN, &["a"]).await;
+    delete_before_rewriting(&backend, &ring, &PLAIN, "a", "a", Fault::Fail);
+    assert!(run(&backend, &ring).await.unwrap().is_complete());
+
+    let refusing = Unconditional(Arc::clone(&backend));
+    let settled = PLAIN.retry_pending_purge(&refusing, ring.active_only(), "a").await;
+    assert!(!settled.unwrap());
+    assert_eq!(value(&backend, &ring, &PLAIN, "a").await, Some(1));
+    let owed = tombstone(&backend, &ring, &PLAIN).await;
+    assert_eq!(owed.purge_state, PurgeState::Pending);
 }
 
 /// The next run can't do it: it finds the entry already rewritten.
