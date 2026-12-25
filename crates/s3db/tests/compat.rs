@@ -18,9 +18,9 @@ use s3db::compat::{
 use s3db::index::Segment;
 use s3db::migrate::{abandon_migration, baseline, migrate_entries, schema_state};
 use s3db::{
-    Backend, BackendConfig, Blob, Cipher, CipherAlgorithm, Collection, CompressionStrategy, EncryptionMode,
-    ExpiryConfig, LocalEngine, LocalParams, MultiIndex, ReadSnapshot, Rewrite, SecondaryIndex, Singleton,
-    SpooledBackend, Table, TableConfig, WriterAccess, build_backend,
+    Backend, BackendConfig, Blob, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy, DeleteOutcome,
+    EncryptionMode, ExpiryConfig, LocalEngine, LocalParams, MultiIndex, ReadSnapshot, Rewrite, SecondaryIndex,
+    Singleton, SpooledBackend, Table, TableConfig, WriterAccess, build_backend,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -529,6 +529,98 @@ async fn writes_set_aside_are_checked_and_sealed_again() {
     assert_ne!(resealed, old);
     assert_eq!(cipher.open(key, &resealed).unwrap(), value);
     assert_eq!(std::fs::read(&newer).unwrap(), newer_before);
+}
+
+/// A store whose writes fail, so that a spool keeps them.
+#[derive(Debug)]
+struct Unreachable(Arc<dyn Backend>);
+
+#[async_trait::async_trait]
+impl Backend for Unreachable {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, key: &str) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+        self.0.get(key).await
+    }
+    async fn put_cas(&self, _key: &str, _body: Vec<u8>, _expected_etag: Option<&str>) -> anyhow::Result<Cas> {
+        anyhow::bail!("remote unreachable")
+    }
+    async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
+        self.0.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
+        self.0.delete_many(keys).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        self.0.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> anyhow::Result<Vec<u8>> {
+        self.0.get_range(key, offset, len).await
+    }
+}
+
+/// Leaves a write in the queue of `spool`, as a process that is long gone.
+async fn queue_a_write(db: &Arc<dyn Backend>, spool: &Path, key: &str, body: Vec<u8>) -> String {
+    let files = || -> std::collections::BTreeSet<_> {
+        let listed = std::fs::read_dir(spool).into_iter().flatten();
+        listed.map(|entry| entry.unwrap().path()).collect()
+    };
+    let before = files();
+    let dead = SpooledBackend::new(Arc::new(Unreachable(db.clone())), spool);
+    assert!(dead.put_cas(key, body, None).await.is_err());
+    drop(dead);
+    let file = files().difference(&before).next().unwrap().clone();
+    let handle = std::fs::File::options().write(true).open(&file).unwrap();
+    handle
+        .set_modified(SystemTime::now() - Duration::from_secs(120))
+        .unwrap();
+    file.display().to_string()
+}
+
+/// Once delivered it is an object in the older format, after `apply` said that there
+/// was none left.
+#[tokio::test]
+async fn queued_writes_in_an_older_format_are_reported() {
+    let (bucket, cipher) = open("v0.7.1/redb-aes", AES).await;
+    abandon_migration(bucket.db.as_ref(), &cipher, &ITEMS, 2).await.unwrap();
+    let key = "users/ana.json";
+    let old = bucket.db.get(key).await.unwrap().0;
+    let value = cipher.open(key, &old).unwrap();
+    let _ = bucket.db.delete(key).await.unwrap();
+    let current = cipher.seal("b", b"v", CompressionStrategy::None).unwrap();
+    let spool = bucket.dir.path().join("spool");
+    let older = queue_a_write(&bucket.db, &spool, key, old).await;
+    let newer = queue_a_write(&bucket.db, &spool, "b", current).await;
+    let db = SpooledBackend::new(bucket.db.clone(), &spool);
+    let options = ApplyOptions::default()
+        .with_transaction_max_age(Duration::ZERO)
+        .with_collections([&USERS, &ITEMS, &SESSIONS]);
+
+    let left = apply(&db, &cipher, &options).await.unwrap().unmigrated;
+    let of = |file: &str| left.iter().find(|left| left.key == file);
+    assert!(of(&older).unwrap().reason.contains("recover_pending"), "{left:?}");
+    assert!(of(&newer).is_none(), "{left:?}");
+    let examples = async || {
+        let report = check(&db, Some(&cipher), &CheckOptions::default()).await.unwrap();
+        let found: Vec<_> = report.of(Issue::OlderSealedFormats).cloned().collect();
+        found
+            .into_iter()
+            .flat_map(|finding| finding.examples)
+            .collect::<Vec<_>>()
+    };
+    let found = examples().await;
+    assert!(found.contains(&older) && !found.contains(&newer), "{found:?}");
+    assert_eq!(bucket.db.get(key).await.unwrap().1, None, "looking delivers nothing");
+
+    assert_eq!(db.recover_pending().await.unwrap().resolved, 2);
+    let report = apply(&db, &cipher, &options).await.unwrap();
+    assert!(
+        report.unmigrated.iter().all(|left| left.key.contains("s-claimed")),
+        "{report:?}"
+    );
+    assert!(!examples().await.contains(&key.to_string()));
+    assert_eq!(cipher.open(key, &db.get(key).await.unwrap().0).unwrap(), value);
 }
 
 async fn tombstone_keys(db: &dyn Backend) -> Vec<String> {

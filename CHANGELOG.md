@@ -959,6 +959,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
     AES-256-GCM and the streams of v0.6.3 and older. Until now they only got the current protection when
     something happened to write them again. It includes the writes that the spool of the backend you pass set
     aside, which `check` reports by the path of their file; `s3db-inspect` opens no spool, so there it doesn't.
+    The writes still queued there in an older format, which would bring it back to the bucket, are reported by the
+    path of their spool file, by `check` and in `ApplyReport::unmigrated`: deliver them with
+    `SpooledBackend::recover_pending` and run it again. So is a spool file that can't be read.
   - `HashIndexes` is a choice, not an upgrade (every release stored indexes the same way): it runs
     `copy_to_hashed` on the indexes given in `ApplyOptions::hashed_indexes`, and never deletes the old entries.
   - `compat::config::upgrade_tree` and `upgrade_section` rename the configuration keys that changed, on the parsed

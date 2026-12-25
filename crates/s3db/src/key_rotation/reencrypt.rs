@@ -14,6 +14,7 @@ use crate::migrate::{PendingRewrite, digest};
 use crate::payload::{MAX_OBJECT_BYTES, StoredObject, damaged_body, read_object};
 use crate::record_format::{decode_readable, ensure_known};
 use crate::record_keys;
+use crate::spool::Counts;
 use crate::tombstones;
 use crate::txn::{ABORTED_PREFIX, AbortedAttempt, aborted_key, sealed_hash};
 use anyhow::Result;
@@ -207,23 +208,7 @@ impl ReencryptReport {
 pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: u64) -> Result<ReencryptReport> {
     let cipher = ring.cipher()?;
     let target = Target::ActiveKey(ring.active_only());
-    // Before listing: one delivered from then on isn't in the list.
-    let mut queued = queue::look(backend, "").await?;
-    let mut report = go_over(backend, target, &cipher, max_object_bytes).await?;
-    // As in `usage`, and for the same reason only once.
-    if queued.files.is_empty() && !queued.not_seen.is_empty() {
-        let later = queue::look(backend, "").await?;
-        if later.files.is_empty() && queued.may_have_landed(&later) {
-            let earlier = report;
-            report = go_over(backend, target, &cipher, max_object_bytes).await?;
-            report.rewritten += earlier.rewritten;
-            report.set_aside_rewritten += earlier.set_aside_rewritten;
-        }
-        queued = later;
-    }
-    report.queued = queued.writes;
-    report.queued_files = queued.files;
-    Ok(report)
+    go_over_and_queue(backend, target, &cipher, max_object_bytes, &|_key, _body| true).await
 }
 
 /// [`reencrypt`] for the objects in a format this release reads but no longer
@@ -231,7 +216,8 @@ pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: 
 /// sealed them: each is written again in the current one, under the key
 /// `cipher` seals with. Everything said there about live traffic, resuming,
 /// pending deletes, the writes that a spool set aside and what is skipped holds
-/// here too, but queued writes aren't counted.
+/// here too. Of the queued writes only those in an older format count, and the spool
+/// files that can't be read, which may hold some.
 ///
 /// Objects in a current format are only read, and those that `cipher` can't
 /// open aren't reported unless they are in an older format. One that the store
@@ -241,7 +227,35 @@ pub(crate) async fn reseal_older_formats(
     cipher: &Cipher,
     max_object_bytes: u64,
 ) -> Result<ReencryptReport> {
-    go_over(backend, Target::CurrentFormat, cipher, max_object_bytes).await
+    let target = Target::CurrentFormat;
+    go_over_and_queue(backend, target, cipher, max_object_bytes, &queue::is_older).await
+}
+
+/// [`go_over`], and what is left queued that `counts` accepts.
+async fn go_over_and_queue(
+    backend: &dyn Backend,
+    target: Target<'_>,
+    cipher: &Cipher,
+    max_object_bytes: u64,
+    counts: Counts<'_>,
+) -> Result<ReencryptReport> {
+    // Before listing: one delivered from then on isn't in the list.
+    let mut queued = queue::look_for(backend, counts).await?;
+    let mut report = go_over(backend, target, cipher, max_object_bytes).await?;
+    // As in `usage`, and for the same reason only once.
+    if queued.files.is_empty() && !queued.not_seen.is_empty() {
+        let later = queue::look_for(backend, counts).await?;
+        if later.files.is_empty() && queued.may_have_landed(&later) {
+            let earlier = report;
+            report = go_over(backend, target, cipher, max_object_bytes).await?;
+            report.rewritten += earlier.rewritten;
+            report.set_aside_rewritten += earlier.set_aside_rewritten;
+        }
+        queued = later;
+    }
+    report.queued = queued.writes;
+    report.queued_files = queued.files;
+    Ok(report)
 }
 
 /// Leaves everything in the bucket, and what its spool set aside, as `target` says.

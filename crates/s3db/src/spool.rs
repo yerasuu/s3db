@@ -174,7 +174,7 @@ use tokio::sync::{Notify, OnceCell};
 mod queued;
 mod rejected;
 
-pub(crate) use queued::Queued;
+pub(crate) use queued::{Counts, Queued};
 pub(crate) use rejected::Rejected;
 
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_writes");

@@ -8,7 +8,7 @@ use crate::backend::Backend;
 use crate::cipher::{Cipher, SealedFormat, SealedLayout, SealedWith};
 use crate::collection::{Collection, PurgeState, Tombstone};
 use crate::history_times::dated_version;
-use crate::key_rotation::set_aside::in_older_formats;
+use crate::key_rotation::{queue, set_aside};
 use crate::migrate::{BASELINE_NAME, SchemaState};
 use crate::payload::{StoredObject, damaged_body, read_object};
 use crate::record_format::{decode_readable, ensure_known};
@@ -109,8 +109,11 @@ pub enum Issue {
     /// Tombstones at the key that, up to v0.7.1, all the deletes of a name shared.
     SharedTombstones,
     /// Objects sealed in a format this release reads and no longer writes, and
-    /// writes that the spool under the backend set aside in one (see
-    /// [`crate::spool`]). The examples of the latter are the paths of their files.
+    /// writes that the spool under the backend set aside or still has queued in one (see
+    /// [`crate::spool`]). The examples of the latter are the paths of their files. A
+    /// file of its queue counts once, and also if it can't be read. Those that another
+    /// process has open, or changed in the last minute, can't be looked into, and only a
+    /// warning in the log says so.
     OlderSealedFormats,
     /// Leftovers of the `wal` module, removed in v0.8.0.
     WriteAheadRecords,
@@ -278,6 +281,11 @@ pub(super) async fn check_records(backend: &dyn Backend, cipher: &Cipher) -> Res
 async fn scan(backend: &dyn Backend, cipher: Option<&Cipher>, sealed_formats: bool) -> Result<Scan> {
     let mut scan = Scan::default();
     scan.detection.records_read = cipher.is_some();
+    // Before listing: what is delivered from then on isn't in the list.
+    let queued = match sealed_formats {
+        true => queue::in_older_formats(backend).await?,
+        false => Vec::new(),
+    };
     for (key, size) in backend.list_prefix("").await? {
         scan.detection.objects += 1;
         if key == ENCRYPTION_CONFIG_KEY {
@@ -290,7 +298,7 @@ async fn scan(backend: &dyn Backend, cipher: Option<&Cipher>, sealed_formats: bo
         scan.record(backend, cipher, &key, size).await?;
     }
     if sealed_formats {
-        for path in in_older_formats(backend).await? {
+        for path in set_aside::in_older_formats(backend).await?.into_iter().chain(queued) {
             scan.find(Issue::OlderSealedFormats, "", &path.display().to_string());
         }
     }
@@ -833,7 +841,8 @@ fn triage(issue: Issue) -> (Severity, Option<Step>, &'static str) {
             Optional,
             Some(Step::ResealOlderFormats),
             "still read. Written again in the current format they can't be opened by the releases \
-             that wrote them",
+             that wrote them. The writes queued in a spool file (.redb) have to be delivered first, with \
+             SpooledBackend::recover_pending",
         ),
         Issue::WriteAheadRecords => (
             Optional,

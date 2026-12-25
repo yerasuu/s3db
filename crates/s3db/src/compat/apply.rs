@@ -35,7 +35,11 @@ pub enum Step {
     /// Writes again, in the current format, each object sealed in one this
     /// release only reads. Afterwards the releases that wrote them can't open
     /// them. So too the writes that the spool under the backend set aside (see
-    /// [`crate::spool`]), each in its file.
+    /// [`crate::spool`]), each in its file. The ones still queued there in such a
+    /// format are left, and reported by the path of their spool file: deliver them with
+    /// [`crate::SpooledBackend::recover_pending`] and run this again. Files that another
+    /// process has open, or changed in the last minute, can't be looked into, and only
+    /// a warning in the log says so.
     ResealOlderFormats,
     /// Deletes the records under `.conf/wal/`. Needs
     /// [`ApplyOptions::allow_delete`].
@@ -217,7 +221,8 @@ pub enum StepOutcome {
 #[non_exhaustive]
 pub struct Unmigrated {
     pub step: Step,
-    /// Of an object, or the path of a file with a write that the spool set aside.
+    /// Of an object, or the path of a file of the spool: one with a write set aside, or
+    /// with queued ones.
     pub key: String,
     pub reason: String,
 }
@@ -542,7 +547,14 @@ fn left_by_reseal(resealed: ReencryptReport) -> impl Iterator<Item = Unmigrated>
             "the cipher doesn't open it, or the store can't give it or its version",
         )
     });
-    skipped.chain(unreadable).map(|(key, reason)| Unmigrated {
+    let queued = resealed.queued_files.into_iter().map(move |path| {
+        (
+            file(path),
+            "a spool file with writes queued in an older format, or that can't be read: deliver them with \
+             SpooledBackend::recover_pending, then run this again",
+        )
+    });
+    skipped.chain(unreadable).chain(queued).map(|(key, reason)| Unmigrated {
         step: Step::ResealOlderFormats,
         key,
         reason: reason.to_string(),
