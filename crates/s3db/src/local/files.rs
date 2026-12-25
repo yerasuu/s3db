@@ -60,6 +60,7 @@
 
 use super::{DB_FILENAME, UNNUMBERED_PREFIX, clock_version, next_version, redb_backend, version_at};
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, clash, displaced, is_refused, permanent, refused};
+use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::config::LocalParams;
 use crate::error::is_corrupt;
 use anyhow::{Context, Result};
@@ -96,12 +97,26 @@ const DELETE_CONCURRENCY: usize = 8;
 /// The first bytes of every `redb` database file.
 const REDB_MAGIC: &[u8] = b"redb\x1a\x0a\xa9\x0d\x0a";
 
-/// Whether `root` has an object this engine wrote, told by its version
-/// counter. The floor's counter alone doesn't count: nothing is left to show.
+/// Whether `root` has an object this engine wrote, told by its version counter or, as
+/// that can be lost, by its lock file. The floor's alone don't count: nothing is left to
+/// show.
+///
+/// A directory copied without either is told by the encryption config, which every
+/// bucket opened through [`crate::bootstrap`] or [`crate::key_rotation`] has. Any other
+/// file may be a stray one, and refusing those would keep `redb` out of a directory that
+/// was never a bucket.
 pub(super) fn holds_data(root: &Path) -> Result<bool> {
+    if root.join(ENCRYPTION_META_KEY).is_file() {
+        return Ok(true);
+    }
+    let database = root.join(DB_FILENAME);
     let found = visit_files(root, |path| {
-        let counted = path.to_str().and_then(|path| path.strip_suffix(REV_SUFFIX));
-        if counted.is_some_and(|object| Path::new(object).is_file()) {
+        let name = path.to_str();
+        let counted = name.and_then(|name| name.strip_suffix(REV_SUFFIX));
+        // Not the database itself, which without a counter is no object.
+        let locked = name.and_then(|name| name.strip_suffix(LOCK_SUFFIX));
+        let locked = locked.filter(|object| Path::new(object) != database);
+        if counted.or(locked).is_some_and(|object| Path::new(object).is_file()) {
             return ControlFlow::Break(());
         }
         ControlFlow::Continue(())

@@ -90,3 +90,52 @@ async fn an_object_stored_under_the_database_name_stays_readable() {
     assert_eq!(store.get("s3db.redb").await.unwrap().0, b"mine");
     assert_eq!(store.list_prefix("").await.unwrap(), [("s3db.redb".to_string(), 4)]);
 }
+
+fn remove_all(dir: &Path, suffix: &str) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            remove_all(&path, suffix);
+        } else if path.to_string_lossy().ends_with(suffix) {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+/// As in a directory copied without them. It opened as an empty bucket.
+#[tokio::test]
+async fn redb_refuses_a_files_directory_that_lost_its_counters() {
+    for is_without_locks in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = files(dir.path());
+        let key = if is_without_locks {
+            ".conf/encryption.json"
+        } else {
+            "nested/a"
+        };
+        let _ = store.put_cas(key, b"one".to_vec(), None).await.unwrap();
+        remove_all(dir.path(), ".s3dbrev");
+        if is_without_locks {
+            remove_all(dir.path(), ".s3dblock");
+        }
+
+        let err = redb(dir.path()).list_prefix("").await.unwrap_err();
+        assert!(err.to_string().contains("s3db-local-migrate"), "{err:#}");
+        assert!(!dir.path().join("s3db.redb").exists());
+        assert_eq!(store.get(key).await.unwrap().0, b"one");
+    }
+}
+
+/// Nothing is left to miss there, and no release of this crate wrote the stray file.
+#[tokio::test]
+async fn redb_opens_a_directory_with_nothing_of_the_files_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = files(dir.path());
+    let _ = store.put_cas("nested/a", b"one".to_vec(), None).await.unwrap();
+    let _ = store.delete("nested/a").await.unwrap();
+    std::fs::write(dir.path().join(".gitkeep"), b"").unwrap();
+    std::fs::write(dir.path().join("README"), b"the data of the server").unwrap();
+
+    let database = redb(dir.path());
+    assert!(database.list_prefix("").await.unwrap().is_empty());
+}

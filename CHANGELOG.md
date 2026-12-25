@@ -611,6 +611,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   read. The next version now starts above the time its file was written, and those ahead
   of the clock are recorded for the whole bucket, which takes one more small write each
   until the clock catches up.
+- `redb` engine: a directory of the `files` engine that lost all its version counters,
+  as when it was copied without them, is refused like any other instead of opening as an
+  empty bucket. It is told by the lock files or, without those either, by
+  `.conf/encryption.json`.
 - `RetryBackend` and the circuit breaker: an object that is stored and can't be read
   (`ErrorKind::Corrupt`) is no longer read five times over, which was enough to open the
   breaker and cut off every other read for 10 s.
