@@ -185,8 +185,11 @@ create another.
 An index that already has entries moves in two steps, with its writers stopped: `copy_to_hashed` (on the hashed
 `SecondaryIndex` or `MultiIndex`, given the segment it had) copies every entry to its hashed name, and once the
 application reads the hashed index, `clear_unhashed` deletes the old ones. Both can be run again after an
-interruption. A `ShardedIndex` is made again with `reindex` instead, then `clear_unhashed`. The old names stay in the
-provider's logs and in the old versions of a versioned bucket.
+interruption. The copy refuses `Segment::Raw` when every name is one `Segment::Base64` could have given, as those of
+`claim_once_typed` are whatever the segment; an index whose values really look like that is made again with `reindex`.
+It can't tell in every case, nor when `Segment::Base64` is given for raw names, so check that the hashed index resolves
+a known value before clearing the old one. A `ShardedIndex` is made again with `reindex` instead, then
+`clear_unhashed`. The old names stay in the provider's logs and in the old versions of a versioned bucket.
 
 Sizes are close to exact. Entries, index values and blob parts are not compressed: a sealed object is the length of its
 MessagePack form plus 41 bytes. LSM blocks may be compressed, and an SSTable shows how many blocks it has and how long

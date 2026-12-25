@@ -72,6 +72,14 @@ impl SecondaryIndex {
     ///
     /// When this index isn't hashed or `from` is, and when the bucket can't be
     /// read or written. What was copied before an error stays copied.
+    ///
+    /// With [`Segment::Raw`], also when every entry has a name that
+    /// [`Segment::Base64`] could have given, before anything is copied: hashing
+    /// the encoded names would make an index that finds none of the values.
+    /// Text is always recognised, and so are bytes, 8 or more, whose length
+    /// isn't a multiple of 3. An index of values that really are such names is
+    /// refused too: make its hashed one with [`Self::reindex`] or by claiming
+    /// them in it.
     pub async fn copy_to_hashed(
         &self,
         backend: &dyn Backend,
@@ -178,6 +186,9 @@ impl<'a> HashedCopy<'a> {
     ) -> Result<HashedCopyReport> {
         let old = self.from.directory(self.root, self.kind);
         let new = Segment::Hashed(self.hasher.clone()).directory(self.root, self.kind);
+        if matches!(self.from, Segment::Raw) {
+            self.refuse_encoded_names(backend, cipher, &old, split).await?;
+        }
         let mut report = HashedCopyReport::default();
         let mut after: Option<String> = None;
         loop {
@@ -210,6 +221,55 @@ impl<'a> HashedCopy<'a> {
         }
     }
 
+    /// Fails unless something under `old` shows that its names are the values
+    /// themselves. Any name is a valid raw one, so nothing later would notice
+    /// that these were encoded.
+    async fn refuse_encoded_names(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        old: &str,
+        split: fn(&str) -> Option<(&str, &str)>,
+    ) -> Result<()> {
+        let mut has_encoded = false;
+        let mut after: Option<String> = None;
+        loop {
+            let page = backend.list_page(old, after.as_deref(), PAGE_KEYS).await?;
+            for (key, _size) in &page.entries {
+                let name = key.strip_prefix(old).filter(|name| !name.starts_with('.'));
+                let Some((value, _)) = name.and_then(split).filter(|(value, _)| !value.is_empty()) else {
+                    continue;
+                };
+                if may_be_base64(value) {
+                    has_encoded = true;
+                    continue;
+                }
+                // Only an entry that opens counts, because anybody who can write
+                // to the bucket can add a name.
+                let (sealed, etag) = backend.get_uncached(key).await?;
+                if etag.is_some() && cipher.open(key, &sealed).is_ok() {
+                    return Ok(());
+                }
+            }
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        if has_encoded {
+            crate::error::fail!(
+                InvalidInput,
+                "copy_to_hashed: every entry of {}/{} has a name that Segment::Base64 could have given, and an index \
+                 made from encoded names finds none of the values. Nothing was copied. Pass Segment::Base64 if they \
+                 were made with it or with claim_once_typed. If the values really are these names, make the hashed \
+                 index with reindex",
+                self.root,
+                self.kind
+            );
+        }
+        Ok(())
+    }
+
     /// The bytes that were indexed as `encoded`, `None` if it isn't a name the
     /// old segment gives.
     fn value(&self, encoded: &str) -> Option<Vec<u8>> {
@@ -226,6 +286,22 @@ impl<'a> HashedCopy<'a> {
             Segment::Hashed(_) => None,
         }
     }
+}
+
+/// Whether `name` is likely the base64 of a value and not a value.
+///
+/// A `&str` always encodes to something that decodes to UTF-8, which hardly any
+/// plain name does. The bytes of a typed key can be anything, and there only the
+/// length tells: a quarter or less of the names of 11 characters or more decode
+/// when it isn't a multiple of 4. When it is, all of them do, UUIDs and
+/// hexadecimal digests included, so those are taken for values.
+fn may_be_base64(name: &str) -> bool {
+    use base64::Engine;
+    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(name) else {
+        return false;
+    };
+    let is_typed_key = bytes.len() >= size_of::<u64>() && bytes.len() % 3 != 0;
+    is_typed_key || std::str::from_utf8(&bytes).is_ok()
 }
 
 /// Seals what `old_key` holds for `new_key`, unless something is there.

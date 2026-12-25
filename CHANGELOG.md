@@ -790,7 +790,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - `SecondaryIndex::copy_to_hashed` and `MultiIndex::copy_to_hashed` copy the
   entries of an existing index to their hashed names, and `clear_unhashed` (also
   on `ShardedIndex`) deletes the old layout afterwards. Both are safe to run
-  again after an interruption.
+  again after an interruption. Copying from `Segment::Raw` is refused when every
+  entry has a name that `Segment::Base64` could have given: hashing the encoded
+  names would make, without any error, an index that finds none of the values.
 - `IndexHasher::begin_rehash`, `complete_rehash`, `abandon_rehash` and
   `rehash_pending` replace the secret, for after a data key leaked: the indexes
   are made again under the new one in a directory of their own (`.h1-2/`) while

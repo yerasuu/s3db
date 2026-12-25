@@ -742,3 +742,33 @@ async fn compat_apply_names_its_flags_and_not_the_options_of_the_library() {
         assert!(text.contains(flag) && !text.contains("ApplyOptions"), "{step}: {text}");
     }
 }
+
+/// The names are the values only as far as the caller says.
+#[tokio::test]
+async fn compat_apply_does_not_hash_base64_names_as_raw_values() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    let backend = backend(dir.path());
+    let cipher = s3db::bootstrap::open_cipher(&backend, PASSPHRASE).await.unwrap();
+    let old = s3db::SecondaryIndex::new("idx", "email", s3db::Segment::Base64);
+    assert!(old.claim_once(&backend, &cipher, "ana@x.org", &"ana").await.unwrap());
+
+    let args = ["compat", "apply", "--steps", "hash-indexes", "--index"];
+    let wrong = run(
+        dir.path(),
+        Some(PASSPHRASE),
+        &[&args[..], &["secondary:idx/email,from=raw"]].concat(),
+    );
+    assert!(!wrong.success, "{}", wrong.stdout);
+    assert!(wrong.stdout.contains("FAILED"), "{}{}", wrong.stdout, wrong.stderr);
+    assert!(wrong.stdout.contains("from=base64"), "{}", wrong.stdout);
+    let hashed = backend.list_prefix("idx/email/.h1/").await.unwrap();
+    assert!(hashed.is_empty(), "{hashed:?}");
+
+    let right = run(
+        dir.path(),
+        Some(PASSPHRASE),
+        &[&args[..], &["secondary:idx/email,from=base64"]].concat(),
+    );
+    assert!(right.success, "{}{}", right.stdout, right.stderr);
+}

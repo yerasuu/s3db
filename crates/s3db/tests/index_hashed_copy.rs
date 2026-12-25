@@ -161,6 +161,80 @@ async fn typed_keys_are_copied_from_their_base64_names() {
     );
 }
 
+/// Every name is a valid raw one, so this would report a complete copy that
+/// finds none of the values.
+#[tokio::test]
+async fn base64_names_are_not_copied_as_if_they_were_the_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let h = hasher(&b).await;
+    let hashed = |kind| SecondaryIndex::new("users.index", kind, Segment::Hashed(h.clone()));
+
+    let old = emails(Segment::Base64);
+    for n in 0..20 {
+        assert!(old.claim_once(&b, &c, &address(n), &n).await.unwrap());
+    }
+    // Written without the key, so it proves nothing about the others.
+    let stray = "users.index/email/not base64!.json";
+    assert_eq!(b.put_cas(stray, b"x".to_vec(), None).await.unwrap(), Cas::Ok);
+    // Typed keys are base64 also under `Raw`.
+    let ids = SecondaryIndex::new("users.index", "uid", Segment::Raw);
+    let fingerprints = SecondaryIndex::new("users.index", "key", Segment::Raw);
+    for n in 0..20u8 {
+        let id = u64::MAX / (u64::from(n) + 1);
+        assert!(ids.claim_once_typed(&b, &c, &id, &n).await.unwrap());
+        assert!(
+            fingerprints
+                .claim_once_typed(&b, &c, &[200 + n; 32][..], &n)
+                .await
+                .unwrap()
+        );
+    }
+    let members = roles(Segment::Base64);
+    members.add_member(&b, &c, "admin", "ana").await.unwrap();
+
+    let before = list_all_keys(&b, "").await.unwrap();
+    let new_roles = roles(Segment::Hashed(h.clone()));
+    for refused in [
+        hashed("email").copy_to_hashed(&b, &c, Segment::Raw).await,
+        hashed("uid").copy_to_hashed(&b, &c, Segment::Raw).await,
+        hashed("key").copy_to_hashed(&b, &c, Segment::Raw).await,
+        new_roles.copy_to_hashed(&b, &c, Segment::Raw).await,
+    ] {
+        let error = format!("{:#}", refused.unwrap_err());
+        assert!(error.contains("Segment::Base64"), "{error}");
+    }
+    assert_eq!(list_all_keys(&b, "").await.unwrap(), before);
+
+    let report = hashed("uid").copy_to_hashed(&b, &c, Segment::Base64).await.unwrap();
+    assert!(report.is_complete() && report.copied == 20, "{report:?}");
+}
+
+/// All of these decode as base64, which says nothing at their length.
+#[tokio::test]
+async fn identifiers_that_happen_to_decode_are_copied_as_raw() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let h = hasher(&b).await;
+    for (kind, value) in [
+        ("uuid", "7c9e6679-7425-40de-944b-e07fc1f90ae7"),
+        ("hex", "7c9e6679742540de944be07fc1f90ae7"),
+        ("role", "user"),
+        ("firebase", "Xk29bQmZtRfVpLsW8dNcYh3uJg7a"),
+    ] {
+        let old = SecondaryIndex::new("users.index", kind, Segment::Raw);
+        assert!(old.claim_once(&b, &c, value, &1u32).await.unwrap());
+        let new = SecondaryIndex::new("users.index", kind, Segment::Hashed(h.clone()));
+        let report = new.copy_to_hashed(&b, &c, Segment::Raw).await.unwrap();
+        assert!(report.is_complete() && report.copied == 1, "{kind}: {report:?}");
+        assert_eq!(new.resolve::<u32>(&b, &c, value).await.unwrap().0, Some(1));
+    }
+    let empty = SecondaryIndex::new("users.index", "none", Segment::Hashed(h));
+    assert_eq!(empty.copy_to_hashed(&b, &c, Segment::Raw).await.unwrap().checked, 0);
+}
+
 #[tokio::test]
 async fn an_interrupted_copy_is_finished_by_the_next_run() {
     let dir = tempfile::tempdir().unwrap();
