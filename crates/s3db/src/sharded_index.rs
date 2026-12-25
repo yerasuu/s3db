@@ -90,6 +90,12 @@ const MAX_PREFIX_BITS: u8 = 20;
 /// running out means the epoch record is misbehaving, not that load is high.
 const MAX_EPOCH_CHANGES: u32 = 8;
 
+/// A key directly under the index's prefix, where no layout keeps a claim.
+const DELETE_CHECK: &str = ".delete-check.json";
+
+/// In the form of those of S3, which may turn down anything else as malformed.
+const NO_ETAG: &str = "\"00000000000000000000000000000000\"";
+
 /// How many keys past shard `0` are looked at for signs of a lost epoch record:
 /// one request's worth, enough to get past the odd object that isn't a claim.
 const LOST_EPOCH_SCAN_KEYS: usize = 1000;
@@ -611,6 +617,13 @@ impl ShardedIndex {
     /// readable until [`Self::complete_rebalance`] has emptied it.
     /// Refuses if a rebalance is already in flight -- callers should check
     /// [`Self::occupancy`]/retry, not stack rebalances.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ErrorKind::Refused`] on a backend without [`Backend::delete_cas`]
+    /// (R2, MinIO), also with [`crate::S3Params::allow_unconditional_delete`] set:
+    /// [`Self::complete_rebalance`] could never finish there. The index goes on
+    /// working with the shards it has.
     pub async fn begin_rebalance(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         let (mut epoch, etag) = self.stored_epoch(backend, cipher, Read::Uncached).await?;
         if epoch.prev_prefix_bits.is_some() {
@@ -629,6 +642,7 @@ impl ShardedIndex {
                 1u32 << MAX_PREFIX_BITS
             );
         }
+        self.check_conditional_delete(backend).await?;
         epoch.prev_prefix_bits = Some(epoch.prefix_bits);
         epoch.prefix_bits = epoch.prefix_bits.saturating_add(1).min(MAX_PREFIX_BITS);
         epoch.epoch = epoch.epoch.wrapping_add(1);
@@ -639,6 +653,21 @@ impl ShardedIndex {
             }
             Cas::Conflict => crate::error::fail!(Conflict, "shard epoch changed concurrently, retry begin_rebalance"),
         }
+    }
+
+    /// Fails where [`Self::complete_rebalance`] would, by asking for the delete of a
+    /// key that nothing is ever stored at. It is one of this index's, so that
+    /// credentials limited to its prefix may ask.
+    async fn check_conditional_delete(&self, backend: &dyn Backend) -> Result<()> {
+        let key = format!("{}{DELETE_CHECK}", self.directory());
+        // Whatever the answer, that there is one is what counts.
+        let _ = backend.delete_cas(&key, NO_ETAG).await.with_context(|| {
+            format!(
+                "{}/{} can't be rebalanced: moving its entries takes a conditional delete",
+                self.root, self.kind
+            )
+        })?;
+        Ok(())
     }
 
     /// Copies every entry still sitting under the old shard layout to its
@@ -658,6 +687,7 @@ impl ShardedIndex {
     /// Needs [`Backend::delete_cas`]: a plain delete could discard a release
     /// that landed since the entry was read. On a backend without it this
     /// fails and the rebalance stays in flight, with every entry reachable.
+    /// [`Self::begin_rebalance`] refuses to start one there; up to v0.7.1 it did.
     pub async fn complete_rebalance(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         let (epoch, etag) = self.stored_epoch(backend, cipher, Read::Uncached).await?;
         let Some(prev_bits) = epoch.prev_prefix_bits else {
@@ -766,6 +796,12 @@ impl ShardedIndex {
     /// cost note), and pick `threshold` well above the expected average
     /// (2x is the doc's own suggestion) so noise in an approximate count
     /// doesn't trigger a rebalance nobody needed.
+    ///
+    /// # Errors
+    ///
+    /// Among others those of [`Self::begin_rebalance`], once a shard is over
+    /// `threshold`. On a backend without [`Backend::delete_cas`] that is every call
+    /// from then on: don't call this there.
     pub async fn maybe_rebalance(
         &self,
         backend: &dyn Backend,

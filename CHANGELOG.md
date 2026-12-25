@@ -721,7 +721,7 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   deleted or expires.
   - It covers `Collection::delete`, `delete_without_archive`, `retry_pending_purge`,
     `Blob::delete`, `expire_due`, and `gc::sweep` when it finishes a delete, including
-    those that failed before it was set. `ShardedIndex::complete_rebalance` and direct
+    those that failed before it was set. Rebalancing a `ShardedIndex` and direct
     calls to `Backend::delete_cas` still fail there.
   - Where the endpoint honours the condition, the conditional delete is still used.
 - The REST browser answers 400, 404, 409 or 503 when the class of a failure
@@ -755,6 +755,12 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 
 ### Indexes
 
+- `ShardedIndex::begin_rebalance`, and `maybe_rebalance` once a shard is over the
+  threshold, fail with `ErrorKind::Refused` on a store without conditional deletes
+  (R2, MinIO) and change nothing. The rebalance they started there could never be
+  completed, and every claim and miss looked in both layouts from then on. Each
+  start makes one more request. A rebalance already in flight there stays so, with
+  every entry reachable.
 - `Segment::Hashed(IndexHasher)` names index entries by a keyed hash of their
   value (HMAC-SHA256), so that a listing of the bucket no longer shows the
   indexed values or their lengths. It works on `SecondaryIndex`, `MultiIndex`

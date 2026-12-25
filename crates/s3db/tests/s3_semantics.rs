@@ -8,7 +8,7 @@ use s3db::ttl::{expire_due, set_expiry};
 use s3db::txn::{self, TxnOp};
 use s3db::{
     Backend, BackendConfig, Blob, Cas, Cipher, CipherAlgorithm, CircuitBreakerConfig, Collection, CompressionStrategy,
-    ExpiryConfig, GcConfig, InMemoryMetrics, NoopMetrics, PurgeState, RecoveryReport, ResilienceConfig,
+    ErrorKind, ExpiryConfig, GcConfig, InMemoryMetrics, NoopMetrics, PurgeState, RecoveryReport, ResilienceConfig,
     ResilientBackend, RetryBackend, Segment, ShardedIndex, UpdateOp, build_backend, build_resilient_backend, get_json,
     put_json, recover_stale_updates, run_update,
 };
@@ -1405,13 +1405,38 @@ async fn allowing_plain_deletes_does_not_reach_other_conditional_deletes() {
     for name in names {
         assert!(index.claim_once(s3.as_ref(), &cipher, name, &1u32).await.unwrap());
     }
-    index.begin_rebalance(s3.as_ref(), &cipher).await.unwrap();
+    let err = index.begin_rebalance(s3.as_ref(), &cipher).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Refused, "{err:#}");
+    // One that v0.7.1 started there.
+    let epoch = serde_json::json!({"epoch": 1, "prefix_bits": 1, "prev_prefix_bits": 0});
+    let begun = put_json(s3.as_ref(), "idx/name/.shard-epoch.json", &epoch, None, &cipher).await;
+    assert_eq!(begun.unwrap(), Cas::Ok);
+    let index = ShardedIndex::new("idx", "name", Segment::Raw);
     let err = index.complete_rebalance(s3.as_ref(), &cipher).await.unwrap_err();
     assert!(format!("{err:#}").contains("no conditional delete"), "{err:#}");
     for name in names {
         let (held, _) = index.resolve::<u32>(s3.as_ref(), &cipher, name).await.unwrap();
         assert_eq!(held, Some(1), "{name}");
     }
+}
+
+/// It asks by deleting a key that isn't there, which S3 answers with a 404.
+#[tokio::test]
+async fn an_index_is_rebalanced_where_the_etag_is_checked() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    let (s3, cipher) = (retrying(s3), test_cipher());
+    let index = ShardedIndex::new("idx", "name", Segment::Raw);
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    for name in names {
+        assert!(index.claim_once(&s3, &cipher, name, &1u32).await.unwrap());
+    }
+    index.begin_rebalance(&s3, &cipher).await.unwrap();
+    index.complete_rebalance(&s3, &cipher).await.unwrap();
+    for name in names {
+        let (held, _) = index.resolve::<u32>(&s3, &cipher, name).await.unwrap();
+        assert_eq!(held, Some(1), "{name}");
+    }
+    assert_eq!(fake.keys().len(), names.len() + 1, "{:?}", fake.keys());
 }
 
 /// The way out for an application that has been without the setting.

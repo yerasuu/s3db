@@ -17,6 +17,7 @@ mod reencrypt;
 mod release;
 mod request_cache;
 mod rewrite_records;
+mod sharded_index;
 mod snapshots;
 mod spool_replay;
 mod tombstones;

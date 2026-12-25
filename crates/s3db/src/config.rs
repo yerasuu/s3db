@@ -67,7 +67,7 @@ pub struct S3Params {
     /// It covers [`crate::Collection::delete`], `delete_without_archive` and
     /// `retry_pending_purge`, [`crate::Blob::delete`], [`crate::ttl::expire_due`], and
     /// [`crate::gc::sweep`] when it finishes a delete, also one that failed before this
-    /// was set. It doesn't cover [`crate::ShardedIndex::complete_rebalance`] nor direct
+    /// was set. It doesn't cover the rebalance of a [`crate::ShardedIndex`] nor direct
     /// calls to [`crate::Backend::delete_cas`], which stay errors.
     #[serde(default)]
     pub allow_unconditional_delete: bool,
