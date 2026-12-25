@@ -31,6 +31,11 @@ pub enum Step {
     /// the deletes of a name shared: without a conditional delete those can't be
     /// removed for certain. Each is stored at its new key and then deleted at the
     /// old one. Afterwards the releases that wrote them can't restore those entries.
+    ///
+    /// Cut off between the two, just as the entry is being restored, it can leave a
+    /// tombstone of an entry that is there. That one only shows in
+    /// [`Collection::list_tombstones`]: [`Collection::forget_tombstone`] removes it, or
+    /// [`crate::gc::sweep`] once it is old enough.
     MoveTombstones,
     /// Writes again, in the current format, each object sealed in one this
     /// release only reads. Afterwards the releases that wrote them can't open

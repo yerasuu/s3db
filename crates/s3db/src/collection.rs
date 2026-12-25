@@ -382,6 +382,23 @@ async fn purge_generation(
     })
 }
 
+/// Entries of one type under one prefix, each at its own key.
+///
+/// # Limits
+///
+/// What this crate keeps about an entry goes under longer keys than the entry's own, so
+/// a name can fit and its history not. S3 takes keys of 1024 bytes, prefix included, and
+/// the `files` engine paths of 4095, that of the bucket's directory included, with 255
+/// between two `/`.
+///
+/// On the `files` engine no key can be a directory of another: with an entry at `a.json`,
+/// one named `a.json/b` is refused, and so is the record that needs that.
+///
+/// The clocks of the machines that write to a bucket have to agree to within the time
+/// between the writes they date. [`Self::version_timestamp`],
+/// [`crate::snapshot::ReadSnapshot`], [`crate::ttl`] and the ages of
+/// [`crate::GcConfig`] go by them, and so does which delete counts as the last if two
+/// ran at once and both were cut off.
 #[derive(Debug, Clone)]
 pub struct Collection {
     /// `Cow` rather than a plain `&'static str`: most collections (users,
