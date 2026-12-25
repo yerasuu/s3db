@@ -122,7 +122,10 @@ pub struct GcReport {
     /// entry now there is the deleted one, encrypted again or migrated since, or
     /// somebody else's value. It was left as it is, with a warning in the log.
     /// [`crate::key_rotation::reencrypt`] says when that happens. It also does if the
-    /// entry has lost its version number, its `.s3dbrev` in the `files` engine.
+    /// entry has lost its version number, its `.s3dbrev` in the `files` engine. With
+    /// either local engine it stays so if that got another number, from
+    /// `s3db-local-migrate` or by hand, and holds what was deleted. The same value
+    /// written again by somebody looks no different, unless the history says so.
     ///
     /// If the entry is to go, delete it again. If it is to stay, [`Collection::restore`]
     /// settles the delete when the value is still the deleted one. Otherwise read the

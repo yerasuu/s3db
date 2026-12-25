@@ -16,7 +16,8 @@ use s3db::{
 };
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::Duration;
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static NOTES: Collection = Collection::new("notes");
 const ENTRY: &str = "notes/a.json";
@@ -255,6 +256,45 @@ async fn rewriting_it_does_not_settle_the_delete_it_is_owed() {
     let (_, tombstone) = NOTES.list_tombstones(&backend, &cipher).await.unwrap().remove(0);
     assert_eq!(tombstone.purge_state, PurgeState::Purged);
     assert_eq!(get(&backend, &cipher).await, Some(5));
+}
+
+/// The migration gives it a number, and so does whoever repairs it by hand, but neither
+/// makes it another version than the one deleted.
+#[tokio::test]
+async fn numbering_it_again_does_not_settle_the_delete_it_is_owed() {
+    for is_moved in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut backend, cipher) = (files(dir.path()), cipher());
+        put(&backend, &cipher, 1).await;
+        owe_delete(dir.path(), &backend, &cipher).await;
+        if is_moved {
+            let migrated = Command::new(env!("CARGO_BIN_EXE_s3db-local-migrate"))
+                .arg(dir.path())
+                .output()
+                .unwrap();
+            assert!(migrated.status.success(), "{migrated:?}");
+            let root = dir.path().to_string_lossy().into_owned();
+            backend = LocalBackend::new(&LocalParams::new(root, LocalEngine::Redb));
+        } else {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros();
+            std::fs::write(dir.path().join(format!("{ENTRY}.s3dbrev")), now.to_string()).unwrap();
+        }
+        assert_in_doubt(&backend, &cipher).await;
+        assert_eq!(get(&backend, &cipher).await, Some(1));
+
+        let migrated = migrate_entries(&backend, &cipher, &NOTES, 1, "add ten", |old: u32| {
+            Ok(Rewrite::Write(old + 10))
+        });
+        assert!(migrated.await.unwrap().is_clean());
+        assert_in_doubt(&backend, &cipher).await;
+        assert_eq!(get(&backend, &cipher).await, Some(11));
+
+        // Somebody's own write is a new value, which that delete isn't for, also if it is
+        // equal to the deleted one.
+        put(&backend, &cipher, 1).await;
+        assert!(NOTES.retry_pending_purge(&backend, &cipher, "a").await.unwrap());
+        assert_eq!(get(&backend, &cipher).await, Some(1));
+    }
 }
 
 /// Its place could be taken by a directory between the commit and the write.

@@ -48,6 +48,12 @@ pub(crate) fn is_unnumbered(etag: &str) -> bool {
     etag.starts_with(UNNUMBERED_PREFIX)
 }
 
+/// Whether `etag` is one that a local engine gives. Those of other stores are hashes in
+/// hexadecimal, too long for a number even without a letter.
+pub(crate) fn is_version_number(etag: &str) -> bool {
+    etag.parse::<u64>().is_ok()
+}
+
 /// The version a write stamps, for either engine: above `previous` and never
 /// below the clock, in microseconds. `previous` is the key's own version, or
 /// for a key being created the bucket's floor, the highest version any delete

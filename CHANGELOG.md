@@ -618,6 +618,11 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - `s3db-local-migrate --dry-run` reads every object and fails if one can't be read, as
   with a damaged version counter. It said how many keys it would migrate, and the real
   run then stopped at the first of those. Both now name them all.
+- `gc::sweep` and `Collection::retry_pending_purge` no longer record a delete still owed
+  as done, with the entry left there, because the entry lost its version number and got
+  another from `s3db-local-migrate`, or by the repair in the README. With the `local`
+  engines, an entry that holds what was deleted now leaves such a delete in doubt
+  (`GcReport::tombstones_in_doubt`), unless it was created or written over since.
 - `RetryBackend` and the circuit breaker: an object that is stored and can't be read
   (`ErrorKind::Corrupt`) is no longer read five times over, which was enough to open the
   breaker and cut off every other read for 10 s.

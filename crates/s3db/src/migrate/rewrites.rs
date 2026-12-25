@@ -36,7 +36,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, EncryptionMode};
 use crate::clock::now_ms;
 use crate::collection::{Collection, Tombstone};
-use crate::local::is_unnumbered;
+use crate::local::{is_unnumbered, is_version_number};
 use crate::payload::{StoredObject, get_record_or_default, list_all_keys, put_json, read_object};
 use crate::record_format::{RecordFormat, decode_readable};
 use crate::tombstones::Filed;
@@ -268,11 +268,18 @@ pub(crate) async fn lineage(
     // That old record may be gone as well, whatever its time.
     let lacks_record = deleted.is_from_older_release
         || (may_lack_first && prune::was_pruned(backend, cipher, REENCRYPTED_PREFIX, 0).await?);
-    if !is_unknown && lacks_record && cipher.mode() != EncryptionMode::Disabled {
+    // Nor does the number of an object say that it was written since, if it got that one
+    // after losing its own: from `s3db-local-migrate`, or by hand.
+    let may_be_renumbered = is_version_number(etag) && is_version_number(replaced);
+    let lacks_record = lacks_record && cipher.mode() != EncryptionMode::Disabled;
+    if !is_unknown && (may_be_renumbered || lacks_record) {
         // A migration since then changed the contents, and nothing says what they
         // were before it.
         is_unknown = (was_migrated && is_rewrite(&rewrites))
             || has_contents_of(backend, cipher, collection, name, sealed, replaced).await?;
+        if is_unknown && !lacks_record {
+            is_unknown = !was_written_over(backend, collection, name, replaced, etag).await?;
+        }
     }
     if !is_unknown {
         return Ok(Lineage::Another);
@@ -284,6 +291,26 @@ pub(crate) async fn lineage(
     } else {
         Lineage::Unknown
     })
+}
+
+/// Whether the history of `name` has a version later than `deleted`, both numbers, other
+/// than the `current` one: somebody wrote over that, so what is there now is theirs.
+async fn was_written_over(
+    backend: &dyn Backend,
+    collection: &Collection,
+    name: &str,
+    deleted: &str,
+    current: &str,
+) -> Result<bool> {
+    let Ok(deleted) = deleted.parse::<u64>() else {
+        return Ok(false);
+    };
+    let versions = collection.list_versions(backend, name).await?;
+    Ok(versions
+        .iter()
+        // The current one is archived too, by a write that didn't land.
+        .filter(|version| version.as_str() != current)
+        .any(|version| version.parse::<u64>().is_ok_and(|version| version > deleted)))
 }
 
 /// Whether `sealed`, stored at `name`, holds the same as its archived `version`.
