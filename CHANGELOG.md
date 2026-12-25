@@ -480,13 +480,16 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   records of when a version was archived. Run again under the same id, it failed with
   `ErrorKind::Conflict` over the one it doesn't copy any more.
 - A backup to a store that leaves a name no room for `.json` (242 bytes or more in the
-  last part of it on the `files` engine) holds the tombstone, the creation time and the
-  deadline of an entry with such a name. It failed. They go to
-  `.deleted/.by-hash/<SHA-256 of the name>/`, `.created/.by-hash/<SHA-256>.json` and
-  `.expiry-at/.by-hash/<SHA-256>.json` of the backup, only for those names, and older
-  releases can't restore a backup that has them. The value of a live entry is still kept at
-  `<name>.json`, so such a backup of one fails with `ErrorKind::Refused`: use the `redb`
-  engine or S3 for it.
+  last part of it on the `files` engine) holds the entry with such a name, live or
+  deleted, with its creation time and its deadline. It failed. The value goes to
+  `.by-hash/<SHA-256 of the name>.json` of the backup, and the rest to
+  `.deleted/.by-hash/<SHA-256>/`, `.created/.by-hash/<SHA-256>.json` and
+  `.expiry-at/.by-hash/<SHA-256>.json`, all with the name in them and only for those
+  names. Older releases can't restore a backup that has any. A restore checks each against
+  its key before writing anything. The collection restored into needs room for the entry:
+  on the `files` engine, one with a suffix like `/.conf/config.json`.
+- For the same reason a backup on the `files` engine can hold both an entry with more than
+  100 bytes in the last part of its name and one named `<name>.json/<other>`.
 - `restore_collection` refuses before writing anything a backup with a tombstone that
   isn't the one its key says. It was found out halfway.
 

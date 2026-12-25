@@ -160,12 +160,14 @@ async fn an_interrupted_backup_run_again_holds_the_current_values() {
     put(&live, &USERS, "a", 1).await;
     put(&live, &USERS, "b", 1).await;
     assert!(back_up(&live, &backup, &USERS).await.is_err());
+    let copied = list_all_keys(&backup, "").await.unwrap();
+    assert_eq!(copied, [".conf/backups/daily/users/b.json"]);
 
     backup.writes_left.store(usize::MAX, Ordering::SeqCst);
-    put(&live, &USERS, "a", 2).await;
+    put(&live, &USERS, "b", 2).await;
     assert_eq!(back_up(&live, &backup, &USERS).await.unwrap(), 2);
 
-    assert_eq!(restored(&backup, &USERS).await, named(&[("a", 2), ("b", 1)]));
+    assert_eq!(restored(&backup, &USERS).await, named(&[("a", 1), ("b", 2)]));
 }
 
 /// Finishing it would produce a backup whose restore never adds up.
@@ -180,11 +182,13 @@ async fn an_interrupted_backup_holding_a_deleted_entry_is_not_finished() {
     put(&live, &USERS, "a", 1).await;
     put(&live, &USERS, "b", 1).await;
     assert!(back_up(&live, &backup, &USERS).await.is_err());
+    let copied = list_all_keys(&backup, "").await.unwrap();
+    assert_eq!(copied, [".conf/backups/daily/users/b.json"]);
 
     backup.writes_left.store(usize::MAX, Ordering::SeqCst);
-    let _ = live.delete(&USERS.key("a").unwrap()).await.unwrap();
+    let _ = live.delete(&USERS.key("b").unwrap()).await.unwrap();
     let error = back_up(&live, &backup, &USERS).await.unwrap_err();
-    assert!(error.to_string().contains("users/a.json"), "{error}");
+    assert!(error.to_string().contains("users/b.json"), "{error}");
 }
 
 /// Losing an object of the backup, or damaging one, is found out before the
@@ -491,6 +495,56 @@ async fn an_interrupted_restore_run_again_brings_everything_back() {
         writes += 1;
     }
     assert!(writes > 8, "a write per version and timestamp at least");
+}
+
+/// Likewise with entries that the backup has at a key without their name.
+#[tokio::test]
+async fn an_interrupted_restore_of_long_names_run_again_brings_everything_back() {
+    const REPOS: Collection = Collection::new_with_suffix("repos", "/.conf/config.json");
+    let dir = tempfile::tempdir().unwrap();
+    let live = local(&dir.path().join("live"));
+    let names = ["a", "b"].map(|letter| letter.repeat(250));
+    let all = [("short", 1), (names[0].as_str(), 2), (names[1].as_str(), 3)];
+    for (name, value) in all {
+        put(&live, &REPOS, name, value).await;
+    }
+    put(&live, &REPOS, "gone", 4).await;
+    REPOS.delete(&live, &cipher(), "gone").await.unwrap();
+    let backup = local(&dir.path().join("backup"));
+    back_up(&live, &backup, &REPOS).await.unwrap();
+
+    let mut writes = 0;
+    loop {
+        let fresh = Dying {
+            inner: local(&dir.path().join(format!("fresh-{writes}"))),
+            writes_left: AtomicUsize::new(writes),
+        };
+        let (cipher, repos) = (cipher(), REPOS);
+        let restore = || {
+            restore_collection(
+                Source::new(&backup, &cipher),
+                Destination::new(&fresh, &cipher),
+                &repos,
+                "daily",
+                RestoreOptions::default(),
+            )
+        };
+        let finished = restore().await.is_ok();
+        if !finished {
+            fresh.writes_left.store(usize::MAX, Ordering::SeqCst);
+            restore().await.unwrap();
+        }
+        for (name, value) in all {
+            let (restored, _) = REPOS.get::<u32>(&fresh, &cipher, name).await.unwrap();
+            assert_eq!(restored, Some(value), "{name} after {writes} writes");
+        }
+        assert_eq!(REPOS.list_tombstones(&fresh, &cipher).await.unwrap().len(), 1);
+        if finished {
+            break;
+        }
+        writes += 1;
+    }
+    assert!(writes > 8, "a write per entry, its time and each checkpoint at least");
 }
 
 /// The backup loses an object once its restore has begun, which can then neither

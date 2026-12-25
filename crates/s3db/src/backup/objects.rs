@@ -1,3 +1,4 @@
+use super::long_entries::{is_long_entry, read_long_entry};
 #[cfg(doc)]
 use super::restore_collection;
 use super::{RestoreProgress, write_over};
@@ -34,7 +35,7 @@ pub(super) struct RestoreCtx<'a> {
     pub(super) started_at_ms: u64,
 }
 
-/// Restores one entity from the backup into `ctx.collection`, overwriting the
+/// Restores the entity `name`, whose value in the backup is `plain`, into `ctx.collection`, overwriting the
 /// destination key unconditionally *by intent*: a deliberate, caller-initiated
 /// overwrite, not a CAS-protected merge.
 ///
@@ -42,10 +43,9 @@ pub(super) struct RestoreCtx<'a> {
 /// in the order [`Collection::restore`] does it and for the same reason. It would
 /// call a live entry deleted, and undoing it would be refused. An older one was
 /// there when the backup was taken, next to the live entry, and stays.
-pub(super) async fn restore_one_entity(ctx: &RestoreCtx<'_>, name: &str) -> Result<()> {
-    let plain = read_object(ctx, &ctx.backup_view.key(name)?).await?;
+pub(super) async fn restore_one_entity(ctx: &RestoreCtx<'_>, name: &str, plain: &[u8]) -> Result<()> {
     let dest_key = ctx.collection.key(name)?;
-    let resealed = ctx.dest_cipher.seal(&dest_key, &plain, CompressionStrategy::None)?;
+    let resealed = ctx.dest_cipher.seal(&dest_key, plain, CompressionStrategy::None)?;
     let mut creation = None;
     if ctx.includes_times {
         creation = backed_up_creation(ctx, name).await?;
@@ -225,12 +225,17 @@ async fn restore_expiry_of_absent(ctx: &RestoreCtx<'_>, key: &str, name: &str) -
     Ok(())
 }
 
-/// Restores what is at `key`, one of the backup's objects other than an entity.
+/// Restores what is at `key`, one of the backup's objects other than an entity at its
+/// usual key.
 pub(super) async fn restore_one_key(ctx: &RestoreCtx<'_>, key: &str, progress: &mut RestoreProgress) -> Result<()> {
     if key.starts_with(&tombstones_prefix(ctx.backup_view)) && key.ends_with(".json") {
         let (name, tombstone) = read_tombstone(ctx, key).await?;
         restore_one_tombstone(ctx, &name, tombstone).await?;
         progress.tombstones_restored = progress.tombstones_restored.saturating_add(1);
+    } else if is_long_entry(ctx.backup_view, key) {
+        let (name, plain) = read_long_entry(ctx, key).await?;
+        restore_one_entity(ctx, &name, &plain).await?;
+        progress.entities_restored = progress.entities_restored.saturating_add(1);
     } else if let Some(object) = ctx.backup_view.history_object(key) {
         // A timestamp goes with its version, which decides where it belongs.
         if !object.is_timestamp {

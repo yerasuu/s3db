@@ -1,8 +1,9 @@
 #[cfg(any(doc, test))]
 use super::backup_collection;
+use super::long_entries::long_entries_prefix;
 #[cfg(test)]
 use super::objects::restore_one_tombstone;
-use super::objects::{RestoreCtx, history_prefix, restore_one_entity, restore_one_key, tombstones_prefix};
+use super::objects::{RestoreCtx, history_prefix, read_object, restore_one_entity, restore_one_key, tombstones_prefix};
 use super::verify::{
     HISTORY_OBJECTS, TIMES, check_backup, check_count, expected_entities, expected_times, expected_tombstones,
 };
@@ -64,7 +65,8 @@ pub struct RestoreProgress {
     pub last_name: Option<String>,
     /// Last *key* restored, for every other phase -- a raw backend key, not a bare name, since
     /// those phases resume via [`Backend::list_page`] directly rather than a
-    /// `Collection` view.
+    /// `Collection` view. In [`RestorePhase::Entities`] too once only the entries are
+    /// left that the backup has at a key without their name.
     pub last_key: Option<String>,
     pub entities_restored: u64,
     pub tombstones_restored: u64,
@@ -255,7 +257,7 @@ pub async fn restore_collection(
             ))
         })?;
     // A `Collection` over the backup's own nested prefix. `backup_collection`
-    // always writes `{prefix}/{name}.json`, flat, whatever suffix or key
+    // writes `{prefix}/{name}.json`, flat, whatever suffix or key
     // entropy the live collection has, so this must not inherit either: with
     // them, no backup key matched and restore found nothing, without error.
     let backup_view = Collection::new_owned(prefix);
@@ -315,29 +317,36 @@ pub async fn restore_collection(
     };
 
     if progress.phase == RestorePhase::Entities {
-        let mut after = progress.last_name.clone();
-        loop {
-            let (names, next_after) = backup_view
-                .list_names_page(backup_backend, after.as_deref(), RESTORE_PAGE)
+        // The ones at a hashed key go last, and that cursor says they had begun.
+        if progress.last_key.is_none() {
+            let mut after = progress.last_name.clone();
+            loop {
+                let (names, next_after) = backup_view
+                    .list_names_page(backup_backend, after.as_deref(), RESTORE_PAGE)
+                    .await?;
+                for name in &names {
+                    let plain = read_object(&ctx, &backup_view.key(name)?).await?;
+                    restore_one_entity(&ctx, name, &plain).await?;
+                    progress.entities_restored += 1;
+                }
+                progress.last_name = names.last().cloned().or(progress.last_name);
+                progress_etag = checkpoint_restore(
+                    dest_backend,
+                    dest_cipher,
+                    &progress_key,
+                    &progress,
+                    progress_etag.as_deref(),
+                )
                 .await?;
-            for name in &names {
-                restore_one_entity(&ctx, name).await?;
-                progress.entities_restored += 1;
-            }
-            progress.last_name = names.last().cloned().or(progress.last_name);
-            progress_etag = checkpoint_restore(
-                dest_backend,
-                dest_cipher,
-                &progress_key,
-                &progress,
-                progress_etag.as_deref(),
-            )
-            .await?;
-            match next_after {
-                Some(next) => after = Some(next),
-                None => break,
+                match next_after {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
             }
         }
+        let long_entries = long_entries_prefix(&backup_view);
+        restore_keys(&ctx, &long_entries, &progress_key, &mut progress, &mut progress_etag).await?;
+        progress.last_key = None;
         progress.phase = RestorePhase::Tombstones;
         progress_etag = checkpoint_restore(
             dest_backend,

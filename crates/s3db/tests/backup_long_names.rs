@@ -239,15 +239,242 @@ async fn a_backup_fails_over_a_damaged_time_of_a_long_name() {
     }
 }
 
+/// Creates `name` with a deadline and replaces its value, so that it has a history.
+async fn live_entry(backend: &dyn Backend, name: &str) -> Option<u64> {
+    let put = REPOS.put(backend, &cipher(), name, &1u32, None).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+    let (_, etag) = REPOS.get::<u32>(backend, &cipher(), name).await.unwrap();
+    let put = REPOS.put(backend, &cipher(), name, &2u32, etag.as_deref()).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+    set_expiry(backend, &cipher(), &REPOS, name, far()).await.unwrap();
+    REPOS.created_at(backend, &cipher(), name).await.unwrap()
+}
+
+async fn assert_live(backend: &dyn Backend, name: &str, created: Option<u64>) {
+    assert!(created.is_some());
+    let (value, _) = REPOS.get::<u32>(backend, &cipher(), name).await.unwrap();
+    assert_eq!(value, Some(2), "{name}");
+    let versions = REPOS.list_versions(backend, name).await.unwrap();
+    assert_eq!(versions.len(), 1, "{name}");
+    let version = REPOS.get_version::<u32>(backend, &cipher(), name, &versions[0]).await;
+    assert_eq!(version.unwrap(), Some(1), "{name}");
+    let archived = REPOS
+        .version_timestamp(backend, &cipher(), name, &versions[0])
+        .await
+        .unwrap();
+    assert!(archived.is_some(), "{name}");
+    assert_eq!(REPOS.created_at(backend, &cipher(), name).await.unwrap(), created);
+    let expiry = expiry_of(backend, &cipher(), &REPOS, name).await.unwrap();
+    assert_eq!(expiry, Some(far()));
+}
+
+/// The keys of the backup that have live entries but don't say their names.
+async fn unnamed_keys(backup: &dyn Backend) -> Vec<String> {
+    list_all_keys(backup, &format!("{BACKUP}/.by-hash/")).await.unwrap()
+}
+
+/// 241 bytes are the most that leave room for the usual key.
 #[tokio::test]
-async fn a_live_entry_with_a_long_name_has_no_room_in_files() {
+async fn a_backup_in_files_holds_a_live_entry_with_a_long_name() {
+    let fits = format!("team/{}", "n".repeat(241));
+    let [a, b, c] = names();
+    for (name, unnamed) in [(fits, 0), (a, 1), (b, 1), (c, 1)] {
+        for to in [LocalEngine::Files, LocalEngine::Redb] {
+            let dir = tempfile::tempdir().unwrap();
+            let live = open(&dir.path().join("live"), LocalEngine::Files);
+            let created = live_entry(&live, &name).await;
+            let short = live_entry(&live, "short").await;
+            let backup = open(&dir.path().join("backup"), LocalEngine::Files);
+
+            let manifest = back_up(&live, &backup).await.unwrap();
+
+            assert_eq!(manifest.entity_count, 2);
+            assert_eq!(unnamed_keys(&backup).await.len(), unnamed, "{}", name.len());
+            let dest = open(&dir.path().join("dest"), to);
+            restore(&backup, &dest).await.unwrap();
+            assert_live(&dest, &name, created).await;
+            assert_live(&dest, "short", short).await;
+        }
+    }
+}
+
+/// Whatever the value has in it, it is the entry's own and not of the record it is in.
+#[tokio::test]
+async fn the_value_of_a_long_name_is_not_taken_for_the_record_around_it() {
+    let value = json!({"name": "short", "format": 99, "value": [1, 2]});
     let dir = tempfile::tempdir().unwrap();
     let live = open(&dir.path().join("live"), LocalEngine::Files);
-    let put = REPOS.put(&live, &cipher(), &names()[0], &1u32, None).await;
+    let name = &names()[0];
+    let put = REPOS.put(&live, &cipher(), name, &value, None).await;
     assert_eq!(put.unwrap(), Cas::Ok);
     let backup = open(&dir.path().join("backup"), LocalEngine::Files);
+    back_up(&live, &backup).await.unwrap();
 
-    let error = back_up(&live, &backup).await.unwrap_err();
+    let dest = open(&dir.path().join("dest"), LocalEngine::Files);
+    restore(&backup, &dest).await.unwrap();
 
-    assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
+    let (restored, _) = REPOS.get::<Value>(&dest, &cipher(), name).await.unwrap();
+    assert_eq!(restored, Some(value));
+}
+
+/// The usual key of the first is a directory of the other's.
+#[tokio::test]
+async fn a_backup_in_files_holds_a_long_name_and_one_below_it_with_json() {
+    let name = "n".repeat(200);
+    let below = format!("{name}.json/b");
+    let dir = tempfile::tempdir().unwrap();
+    let live = open(&dir.path().join("live"), LocalEngine::Redb);
+    let created = [live_entry(&live, &name).await, live_entry(&live, &below).await];
+    let backup = open(&dir.path().join("backup"), LocalEngine::Files);
+
+    back_up(&live, &backup).await.unwrap();
+
+    let dest = open(&dir.path().join("dest"), LocalEngine::Redb);
+    restore(&backup, &dest).await.unwrap();
+    assert_live(&dest, &name, created[0]).await;
+    assert_live(&dest, &below, created[1]).await;
+}
+
+#[tokio::test]
+async fn an_interrupted_backup_of_a_live_long_name_holds_its_current_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = open(&dir.path().join("live"), LocalEngine::Files);
+    let name = &names()[1];
+    let put = REPOS.put(&live, &cipher(), name, &1u32, None).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+    let backup = open(&dir.path().join("backup"), LocalEngine::Files);
+    back_up(&live, &backup).await.unwrap();
+    let _ = backup.delete(&format!("{BACKUP}.manifest.json")).await.unwrap();
+    let (_, etag) = REPOS.get::<u32>(&live, &cipher(), name).await.unwrap();
+    let put = REPOS.put(&live, &cipher(), name, &2u32, etag.as_deref()).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+
+    back_up(&live, &backup).await.unwrap();
+
+    let dest = open(&dir.path().join("dest"), LocalEngine::Files);
+    restore(&backup, &dest).await.unwrap();
+    let (value, _) = REPOS.get::<u32>(&dest, &cipher(), name).await.unwrap();
+    assert_eq!(value, Some(2));
+}
+
+#[tokio::test]
+async fn a_backup_with_live_long_names_can_be_moved_to_another_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = open(&dir.path().join("live"), LocalEngine::Files);
+    let name = &names()[2];
+    let created = live_entry(&live, name).await;
+    let backup = open(&dir.path().join("backup"), LocalEngine::Files);
+    back_up(&live, &backup).await.unwrap();
+    let moved = open(&dir.path().join("moved"), LocalEngine::Redb);
+    for key in list_all_keys(&backup, "").await.unwrap() {
+        let (body, _) = backup.get(&key).await.unwrap();
+        assert_eq!(moved.put_cas(&key, body, None).await.unwrap(), Cas::Ok);
+    }
+
+    let report = compat::check(&moved, Some(&cipher()), &compat::CheckOptions::default()).await;
+    assert!(report.as_ref().unwrap().is_clean(), "{report:?}");
+    let dest = open(&dir.path().join("dest"), LocalEngine::Files);
+    restore(&moved, &dest).await.unwrap();
+    assert_live(&dest, name, created).await;
+}
+
+/// Refused with nothing written, not even the entries that are whole.
+async fn assert_refused(backup: &dyn Backend, root: &Path, kind: ErrorKind, case: &str) {
+    let dest = open(
+        &root.join(format!("dest-{}", case.replace('/', "_"))),
+        LocalEngine::Files,
+    );
+    let error = restore(backup, &dest).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), kind, "{case}: {error:#}");
+    assert_eq!(list_all_keys(&dest, "").await.unwrap(), Vec::<String>::new(), "{case}");
+}
+
+async fn replace<T: serde::Serialize>(backend: &dyn Backend, key: &str, record: &T) {
+    let (_, etag) = backend.get(key).await.unwrap();
+    let put = put_json(backend, key, record, etag.as_deref(), &cipher()).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+}
+
+/// What the backup has at one of those keys.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct Record {
+    format: u32,
+    name: Value,
+    #[serde(with = "serde_bytes")]
+    value: Vec<u8>,
+}
+
+#[tokio::test]
+async fn a_live_long_name_of_a_backup_that_is_not_the_one_of_its_key_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = open(&dir.path().join("live"), LocalEngine::Files);
+    live_entry(&live, &names()[0]).await;
+    live_entry(&live, "short").await;
+    let backup = open(&dir.path().join("backup"), LocalEngine::Files);
+    back_up(&live, &backup).await.unwrap();
+    let key = unnamed_keys(&backup).await.remove(0);
+    let (whole, _) = get_json::<Record>(&backup, &key, &cipher()).await.unwrap();
+    assert_eq!(whole.name, json!(names()[0]));
+    let name = whole.name.clone();
+
+    for (at, wrong) in [
+        json!("short"),
+        json!(names()[1]),
+        json!("../../evil"),
+        json!(""),
+        json!(null),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let record = Record {
+            name: wrong,
+            ..whole.clone()
+        };
+        replace(&backup, &key, &record).await;
+        assert_refused(&backup, dir.path(), ErrorKind::Corrupt, &format!("name-{at}")).await;
+    }
+    for (at, wrong) in [json!(null), json!([1, 2])].into_iter().enumerate() {
+        let record = json!({"format": 1, "name": name, "value": wrong});
+        replace(&backup, &key, &record).await;
+        assert_refused(&backup, dir.path(), ErrorKind::Corrupt, &format!("value-{at}")).await;
+    }
+    replace(&backup, &key, &json!({"format": 1, "name": name})).await;
+    assert_refused(&backup, dir.path(), ErrorKind::Corrupt, "no-value").await;
+    let newer = Record {
+        format: 99,
+        ..whole.clone()
+    };
+    replace(&backup, &key, &newer).await;
+    assert_refused(&backup, dir.path(), ErrorKind::Config, "newer").await;
+
+    let (_, etag) = backup.get(&key).await.unwrap();
+    let put = backup.put_cas(&key, b"damaged".to_vec(), etag.as_deref()).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+    assert_refused(&backup, dir.path(), ErrorKind::Corrupt, "damaged").await;
+    let _ = backup.delete(&key).await.unwrap();
+    assert_refused(&backup, dir.path(), ErrorKind::Corrupt, "missing").await;
+}
+
+/// One of the two would replace the other, and nothing tells which one was backed up.
+#[tokio::test]
+async fn a_backup_with_two_values_of_a_live_long_name_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = open(&dir.path().join("live"), LocalEngine::Files);
+    let name = &names()[0];
+    live_entry(&live, name).await;
+    live_entry(&live, "short").await;
+    let backup = open(&dir.path().join("backup"), LocalEngine::Files);
+    back_up(&live, &backup).await.unwrap();
+    // Where both keys fit, and with the count of its manifest still right.
+    let moved = open(&dir.path().join("moved"), LocalEngine::Redb);
+    for key in list_all_keys(&backup, "").await.unwrap() {
+        let (body, _) = backup.get(&key).await.unwrap();
+        assert_eq!(moved.put_cas(&key, body, None).await.unwrap(), Cas::Ok);
+    }
+    let _ = moved.delete(&format!("{BACKUP}/short.json")).await.unwrap();
+    let put = put_json(&moved, &format!("{BACKUP}/{name}.json"), &7u32, None, &cipher()).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+
+    assert_refused(&moved, dir.path(), ErrorKind::Corrupt, "two").await;
 }

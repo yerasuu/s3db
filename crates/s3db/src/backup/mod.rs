@@ -42,10 +42,19 @@
 //! entry of the same name, without archiving the value it replaces, and leave alone
 //! entries the backup doesn't have. That is checked once, at the start: keep writers
 //! out until the restore returns.
+//!
+//! **Long names.** A backup has an entry at `<name>.json`. The destination may have no
+//! room for that, as the `files` engine with more than 241 bytes after the last `/` of
+//! the name. The value, the tombstone and the times of such an entry are then under
+//! `.by-hash/<SHA-256 of the name>`, with the name in the record, which a restore checks
+//! against the key before it writes anything. Releases up to v0.7.1 can't restore a
+//! backup that has any. The collection restored into needs room for the entry itself:
+//! on that engine, one whose keys end in `.json` has none.
 
 mod blobs;
 mod create;
 mod delete;
+mod long_entries;
 mod objects;
 mod options;
 mod restore;

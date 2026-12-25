@@ -86,9 +86,14 @@ impl<'a> RecordKey<'a> {
     }
 }
 
+/// Where the records under `prefix` are that are at their hashed key.
+pub(crate) fn hashed_prefix(prefix: &str) -> String {
+    format!("{prefix}{BY_HASH}")
+}
+
 /// Where the record under `prefix` is of the name with that hash.
 pub(crate) fn hashed_key(prefix: &str, name_hash: &str) -> String {
-    format!("{prefix}{BY_HASH}{name_hash}{SUFFIX}")
+    format!("{}{name_hash}{SUFFIX}", hashed_prefix(prefix))
 }
 
 /// A record with the name it is of, if its key doesn't tell.
@@ -142,7 +147,8 @@ pub(crate) fn name_in(plain: &[u8], name_hash: &str) -> Option<String> {
     is_named(&name, name_hash).then_some(name)
 }
 
-fn is_named(name: &str, name_hash: &str) -> bool {
+/// Whether `name`, which a record says, is a valid one with the hash in its key.
+pub(crate) fn is_named(name: &str, name_hash: &str) -> bool {
     validate_path(name, "entity name").is_ok() && digest(name.as_bytes()) == name_hash
 }
 

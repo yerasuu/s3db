@@ -1,4 +1,5 @@
 use super::BackupManifest;
+use super::long_entries::{list_long_entries, read_long_entry};
 use super::objects::{
     RestoreCtx, backed_up_creation, backed_up_expiry, check_history_time, history_prefix, read_object, read_tombstone,
     tombstones_prefix, vanished, whose_record,
@@ -48,11 +49,12 @@ pub(super) fn expected_times(manifest: &BackupManifest) -> u64 {
 pub(super) async fn check_backup(ctx: &RestoreCtx<'_>, manifest: &BackupManifest) -> Result<()> {
     let view = ctx.backup_view;
     let names = view.list_names(ctx.backup_backend).await?;
+    let long_entries = list_long_entries(ctx.backup_backend, view).await?;
     check_count(
         ctx.backup_id,
         "entities",
         expected_entities(manifest),
-        names.len() as u64,
+        names.len().saturating_add(long_entries.len()) as u64,
     )?;
     let mut tombstones = Vec::new();
     if manifest.includes_tombstones {
@@ -79,6 +81,13 @@ pub(super) async fn check_backup(ctx: &RestoreCtx<'_>, manifest: &BackupManifest
     }
     for name in &names {
         read_object(ctx, &view.key(name)?).await?;
+    }
+    for key in &long_entries {
+        let (name, _) = read_long_entry(ctx, key).await?;
+        // Whichever came last would win, and one of them isn't what was backed up.
+        if names.binary_search(&name).is_ok() {
+            crate::error::fail!(Corrupt, "{key}: the backup has another value of the same entry");
+        }
     }
     for key in &created {
         let name = whose_record(ctx, key, &view.created_prefix())
