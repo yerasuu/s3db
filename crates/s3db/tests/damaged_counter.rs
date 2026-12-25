@@ -15,9 +15,9 @@ use s3db::metrics::NoopMetrics;
 use s3db::migrate::{migrate_entries, migrate_history, schema_state};
 use s3db::ttl::set_expiry;
 use s3db::{
-    Backend, Cas, Cipher, Collection, ErrorKind, GcConfig, IndexHasher, LocalBackend, LocalEngine, LocalParams,
-    MultiIndex, PurgeState, ResilienceConfig, Rewrite, SecondaryIndex, Segment, ShardedIndex, UnreadableObject,
-    build_resilient_backend, put_json,
+    Backend, Cas, Cipher, Collection, CompressionStrategy, ErrorKind, GcConfig, IndexHasher, LocalBackend, LocalEngine,
+    LocalParams, MultiIndex, PurgeState, ResilienceConfig, Rewrite, SecondaryIndex, Segment, ShardedIndex,
+    UnreadableObject, Update, build_resilient_backend, put_json,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -759,6 +759,93 @@ async fn an_entry_can_be_replaced_whatever_the_time_of_its_version_is_like() {
         let archived_at = NOTES.version_timestamp(&backend, &cipher, "a", &version).await.unwrap();
         assert!(archived_at.is_some_and(|at| at >= before), "{archived_at:?}");
     }
+}
+
+/// What was known of its creation is no reason to keep an entry from being written.
+#[tokio::test]
+async fn an_entry_can_be_replaced_and_deleted_without_its_creation_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let cipher = cipher();
+    put(&backend, &cipher, &NOTES, "a", 1).await;
+    damage(dir.path(), "notes/.created/a.json");
+
+    put(&backend, &cipher, &NOTES, "a", 2).await;
+    let updated = NOTES.update(&backend, &cipher, "a", |value: &mut u32| {
+        *value += 1;
+        Ok(Update::Write)
+    });
+    assert_eq!(updated.await.unwrap(), 3);
+    let versions = NOTES.list_versions(&backend, "a").await.unwrap();
+    assert_eq!(versions.len(), 2);
+    for version in &versions {
+        let archived_at = NOTES.version_timestamp(&backend, &cipher, "a", version).await.unwrap();
+        assert!(archived_at.is_some());
+    }
+    let deleted = NOTES.delete(&backend, &cipher, "a").await.unwrap();
+    assert_eq!(deleted, PurgeState::Purged);
+    NOTES.restore::<u32>(&backend, &cipher, "a").await.unwrap();
+    assert_eq!(get(&backend, &cipher, "a").await, Some(3));
+}
+
+/// Archives `archived` as what `a` holds now, as a write that didn't land does with the
+/// value it was to replace, and damages the counter of that. Returns the version.
+async fn archive_damaged(dir: &Path, backend: &dyn Backend, cipher: &Cipher, archived: Option<u32>) -> String {
+    let (sealed, etag) = backend.get("notes/a.json").await.unwrap();
+    let version = etag.unwrap();
+    let key = format!("notes/.history/a/{version}.json");
+    let stored = if let Some(other) = archived {
+        put_json(backend, &key, &other, None, cipher).await
+    } else {
+        let plain = cipher.open("notes/a.json", &sealed).unwrap();
+        let sealed = cipher.seal(&key, &plain, CompressionStrategy::None).unwrap();
+        backend.put_cas(&key, sealed, None).await
+    };
+    assert_eq!(stored.unwrap(), Cas::Ok);
+    damage(dir, &key);
+    version
+}
+
+#[tokio::test]
+async fn an_entry_can_be_replaced_and_deleted_with_its_copy_archived_already() {
+    for is_deleted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = &*resilient(dir.path());
+        let cipher = cipher();
+        put(backend, &cipher, &NOTES, "a", 1).await;
+        let version = archive_damaged(dir.path(), backend, &cipher, None).await;
+        if is_deleted {
+            let deleted = NOTES.delete(backend, &cipher, "a").await.unwrap();
+            assert_eq!(deleted, PurgeState::Purged);
+        } else {
+            put(backend, &cipher, &NOTES, "a", 2).await;
+        }
+
+        // It is still the only copy of that value, and comes back with its counter.
+        let files = files(dir.path());
+        let archived = NOTES.get_version::<u32>(&files, &cipher, "a", &version).await;
+        assert_eq!(ErrorKind::of(&archived.unwrap_err()), ErrorKind::Corrupt);
+        assert_eq!(files.repair_counters().await.unwrap().damaged.len(), 1);
+        let archived = NOTES.get_version::<u32>(&files, &cipher, "a", &version).await;
+        assert_eq!(archived.unwrap(), Some(1));
+        if is_deleted {
+            NOTES.restore::<u32>(&files, &cipher, "a").await.unwrap();
+            assert_eq!(get(&files, &cipher, "a").await, Some(1));
+        }
+    }
+}
+
+/// Another value than the one about to go is no copy of it.
+#[tokio::test]
+async fn an_entry_stays_if_what_is_archived_under_its_version_is_another_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let cipher = cipher();
+    put(&backend, &cipher, &NOTES, "a", 1).await;
+    archive_damaged(dir.path(), &backend, &cipher, Some(7)).await;
+    let error = NOTES.delete(&backend, &cipher, "a").await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+    assert_eq!(get(&backend, &cipher, "a").await, Some(1));
 }
 
 fn now_ms() -> u64 {

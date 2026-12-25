@@ -327,6 +327,15 @@ pub(crate) enum Retried {
     InDoubt,
 }
 
+/// The body of an object whose etag the store can't give, empty if there is none.
+async fn read_without_etag(backend: &dyn Backend, key: &str) -> Result<Vec<u8>> {
+    let found = backend.list_page(key, None, 1).await?;
+    match found.entries.first() {
+        Some((first, size)) if first == key => backend.get_range(key, 0, *size).await,
+        _ => Ok(Vec::new()),
+    }
+}
+
 /// Deletes `name` only if it still is the generation `tombstone`, stored as `filed`,
 /// is for, or what `reencrypt` or a migration rewrote that one as.
 async fn purge_generation(
@@ -687,16 +696,22 @@ impl Collection {
     }
 
     /// When the entry now at `name` was created, for the record of a version
-    /// about to be archived. One that doesn't open is as good as none: it must
-    /// not keep the entry from being replaced.
+    /// about to be archived. One that doesn't open, or that the store can't give, is
+    /// as good as none: it must not keep the entry from being replaced.
     pub(crate) async fn creation_of_live(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
     ) -> Result<Option<u64>> {
-        let (record, _) = self.readable_creation(backend, cipher, name).await?;
-        Ok(record.map(|record| record.last()))
+        match self.readable_creation(backend, cipher, name).await {
+            Ok((record, _)) => Ok(record.map(|record| record.last())),
+            Err(error) if is_corrupt(&error) => {
+                tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't read when an entry was created, taking it as unknown");
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The creation times of `name`, `None` if they don't open, and where they are.
@@ -958,6 +973,11 @@ impl Collection {
     /// Creates the `version` archive of `name`. `false` if it already exists
     /// with something other than `plain` in it; finding the same value there is
     /// what a repeated or concurrent call sees.
+    ///
+    /// Also with that value under a damaged version counter of the `files` engine: it is
+    /// all there, and readable once that is repaired, so it keeps nobody from replacing
+    /// the entry. It isn't stored again, since that takes deleting it first, when it may
+    /// be the only copy left if another call has just deleted the entry.
     async fn store_version(
         &self,
         backend: &dyn Backend,
@@ -968,11 +988,21 @@ impl Collection {
     ) -> Result<bool> {
         let key = self.history_key(name, version)?;
         let sealed = cipher.seal(&key, plain, CompressionStrategy::None)?;
-        if backend.put_cas(&key, sealed, None).await? == Cas::Ok {
-            return Ok(true);
+        let found = match backend.put_cas(&key, sealed, None).await {
+            Ok(Cas::Ok) => return Ok(true),
+            Ok(Cas::Conflict) => backend.get_uncached(&key).await.map(|(existing, _)| existing),
+            Err(error) => Err(error),
+        };
+        let (existing, damage) = match found {
+            Ok(existing) => (existing, None),
+            Err(error) if is_corrupt(&error) => (read_without_etag(backend, &key).await?, Some(error)),
+            Err(error) => return Err(error),
+        };
+        let is_same = cipher.open(&key, &existing).is_ok_and(|existing| existing == plain);
+        if let Some(error) = damage.filter(|_| is_same) {
+            tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "a version is archived already, but can't be read until its version counter is repaired");
         }
-        let (existing, _) = backend.get_uncached(&key).await?;
-        Ok(cipher.open(&key, &existing).is_ok_and(|existing| existing == plain))
+        Ok(is_same)
     }
 
     /// Makes `etag`'s archive hold `plain`, moving what it holds now to

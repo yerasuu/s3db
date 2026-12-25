@@ -695,6 +695,10 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   recorded its number for the whole bucket, where nothing could be created any more: a
   bucket left like that works again. `check_counters` and `repair_counters` have such a
   counter in `CounterReport::damaged`, and such a record in `floor`.
+- `files` engine: an entry can be replaced and deleted when the record of its creation
+  time has a damaged version counter, and when the copy of it that a write which didn't
+  land had archived does. Every `put`, `update` and `delete` of it failed. The version then
+  archived has no creation time, and that copy can be read once `repair_counters` is run.
 - `reindex`, on every kind of index: a damaged entry, or a damaged object in its place in
   the index, no longer leaves out the entries listed after it. They are indexed, and the
   damaged ones are in `ReindexReport::unreadable`.
