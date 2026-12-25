@@ -8,7 +8,7 @@ use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::error::ErrorKind;
-use crate::history_times::TimeRecord;
+use crate::history_times::{TimeRecord, dated_version};
 use crate::migrate::rewrites::{Deleted, Lineage, lineage};
 use crate::naming::{ensure_creatable, validate_path};
 use crate::payload::{
@@ -477,7 +477,7 @@ impl Collection {
     /// [`Self::key`] already did: this namespace is reached by several
     /// paths (`delete`, `restore`, the GC sweep) that don't all build the
     /// main key first.
-    fn history_prefix(&self, name: &str) -> Result<String> {
+    pub(crate) fn history_prefix(&self, name: &str) -> Result<String> {
         validate_path(name, "entity name")?;
         Ok(format!("{}/.history/{name}", self.prefix))
     }
@@ -779,11 +779,6 @@ impl Collection {
         Ok(format!("{}/{etag}.json", self.history_prefix(name)?))
     }
 
-    pub(crate) fn history_timestamp_key(&self, name: &str, etag: &str) -> Result<String> {
-        crate::naming::validate_segment(etag, "etag")?;
-        Ok(format!("{}/{etag}.meta.json", self.history_prefix(name)?))
-    }
-
     /// Records when the `etag` version of `name` was archived, alongside
     /// the archive itself -- a companion object, not a field on the
     /// archive's own payload, so this stays entirely orthogonal to what `T`
@@ -793,8 +788,7 @@ impl Collection {
     /// Written before the version is replaced or deleted, and an error keeps
     /// that from happening: [`crate::snapshot::ReadSnapshot`] would answer with
     /// the wrong version for want of this time. One no retry fixes is only
-    /// logged, since the name may be too long for this key and still fit the
-    /// others.
+    /// logged: it would keep the entry from ever being replaced.
     ///
     /// `created_at_ms` is from [`Self::creation_of_live`].
     async fn archive_history_timestamp(
@@ -814,7 +808,7 @@ impl Collection {
             created_at_ms: created_at_ms.filter(|at| *at <= archived_at_ms),
             first_seen_at_ms: None,
         };
-        let written = match put_json(backend, &self.history_timestamp_key(name, etag)?, &record, None, cipher).await {
+        let written = match self.store_times(backend, cipher, (name, etag), &record, None).await {
             Ok(Cas::Ok) => Ok(()),
             Ok(Cas::Conflict) => self.redate_archive(backend, cipher, name, etag).await,
             Err(e) => Err(e),
@@ -861,20 +855,21 @@ impl Collection {
             .await
     }
 
-    /// The time recorded at `record_key` and the record's etag. One that doesn't
+    /// The time recorded of a `version` of `name` and its record. One that doesn't
     /// open places nothing in time, so it is as good as none.
     async fn recorded_times(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
-        record_key: &str,
-    ) -> Result<(Option<HistoryTimestamp>, Option<String>)> {
-        let (sealed, record_etag) = backend.get_uncached(record_key).await?;
-        let stored = match cipher.open(record_key, &sealed) {
-            Ok(plain) => decode_readable(record_key, &plain)?,
+        name: &str,
+        version: &str,
+    ) -> Result<(Option<HistoryTimestamp>, TimeRecord)> {
+        let record = self.find_times(backend, name, version).await?;
+        let stored = match cipher.open(&record.key, &record.sealed) {
+            Ok(plain) => decode_readable(&record.key, &plain)?,
             Err(_) => None,
         };
-        Ok((stored, record_etag))
+        Ok((stored, record))
     }
 
     /// Moves the time recorded for the `etag` version up to now if it still is
@@ -888,9 +883,8 @@ impl Collection {
     /// has been through too. The creation time is read before as well, or it
     /// could be that of an entry created since.
     async fn redate_archive(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, etag: &str) -> Result<()> {
-        let record_key = self.history_timestamp_key(name, etag)?;
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
-            let (stored, record_etag) = self.recorded_times(backend, cipher, &record_key).await?;
+            let (stored, replaced) = self.recorded_times(backend, cipher, name, etag).await?;
             let created_at_ms = self.creation_of_live(backend, cipher, name).await?;
             let record = HistoryTimestamp {
                 format: RecordFormat::CURRENT,
@@ -910,14 +904,17 @@ impl Collection {
             {
                 return Ok(());
             }
-            if put_json(backend, &record_key, &record, record_etag.as_deref(), cipher).await? == Cas::Ok {
+            let stored = self
+                .store_times(backend, cipher, (name, etag), &record, Some(&replaced))
+                .await?;
+            if stored == Cas::Ok {
                 return Ok(());
             }
             tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
         }
         crate::error::fail!(
             Conflict,
-            "too many CAS conflicts on {record_key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)"
+            "too many CAS conflicts on the time of version {etag} of {name} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)"
         )
     }
 
@@ -963,12 +960,12 @@ impl Collection {
         plain: &[u8],
     ) -> Result<()> {
         let key = self.history_key(name, etag)?;
-        let timestamp_key = self.history_timestamp_key(name, etag)?;
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
             // Before the value: a concurrent call replaces that one first, so with
             // the older value still there this can't be the time of the live one.
-            let recorded = self.recorded_times(backend, cipher, &timestamp_key).await;
-            let (times, times_etag) = self.dated(name, recorded)?.unwrap_or_default();
+            let recorded = self.recorded_times(backend, cipher, name, etag).await;
+            let (times, times_record) = self.dated(name, recorded)?.unzip();
+            let times = times.flatten();
             let (sealed, archive_etag) = backend.get_uncached(&key).await?;
             if archive_etag.is_some() {
                 let older = cipher.open(&key, &sealed).with_context(|| {
@@ -981,7 +978,9 @@ impl Collection {
                 self.archive_beside(backend, cipher, name, etag, 2, &older).await?;
                 if times.is_some_and(|times| times != HistoryTimestamp::UNKNOWN) {
                     let unknown = &HistoryTimestamp::UNKNOWN;
-                    let cleared = put_json(backend, &timestamp_key, unknown, times_etag.as_deref(), cipher).await;
+                    let cleared = self
+                        .store_times(backend, cipher, (name, etag), unknown, times_record.as_ref())
+                        .await;
                     if self.dated(name, cleared)? == Some(Cas::Conflict) {
                         continue; // a concurrent call changed it, and maybe the value
                     }
@@ -1025,38 +1024,43 @@ impl Collection {
                 continue;
             }
             if let Some(record) = &archived.times {
-                self.keep_times(backend, cipher, &self.history_timestamp_key(name, &version)?, record)
-                    .await?;
+                self.keep_times(backend, cipher, name, &version, record).await?;
             }
             return Ok(version);
         }
         bail!("{name}: its history already holds {MAX_VALUES_PER_ETAG} different values under etag {etag}")
     }
 
-    /// Stores `record` at `record_key` unless the version has times already: they
+    /// Stores `record` as the times of `version` unless it has some already: they
     /// are the same ones, kept by an earlier attempt. What a sweep wrote there
     /// after finding the version still without them gives way.
     async fn keep_times(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
-        record_key: &str,
+        name: &str,
+        version: &str,
         record: &HistoryTimestamp,
     ) -> Result<()> {
         let mut replaced = None;
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
-            if put_json(backend, record_key, record, replaced.as_deref(), cipher).await? == Cas::Ok {
+            let kept = self
+                .store_times(backend, cipher, (name, version), record, replaced.as_ref())
+                .await?;
+            if kept == Cas::Ok {
                 return Ok(());
             }
-            let (stored, record_etag) = self.recorded_times(backend, cipher, record_key).await?;
+            let (stored, found) = self.recorded_times(backend, cipher, name, version).await?;
             let gives_way = stored.is_some_and(|stored| stored.first_seen_at_ms.is_some() && stored != *record);
-            if record_etag.is_some() && !gives_way {
+            if found.etag.is_some() && !gives_way {
                 return Ok(());
             }
-            replaced = record_etag;
+            replaced = Some(found);
             tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
         }
-        bail!("too many CAS conflicts on {record_key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)")
+        bail!(
+            "too many CAS conflicts on the time of version {version} of {name} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)"
+        )
     }
 
     /// When the `etag` version of `name` was archived, if that's known --
@@ -1076,13 +1080,7 @@ impl Collection {
         name: &str,
         etag: &str,
     ) -> Result<Option<u64>> {
-        let key = self.history_timestamp_key(name, etag)?;
-        let (sealed, record_etag) = backend.get(&key).await?;
-        let record = TimeRecord {
-            key,
-            sealed,
-            etag: record_etag,
-        };
+        let record = self.find_times_cached(backend, name, etag).await?;
         Ok(match StoredTimes::open(record, cipher) {
             StoredTimes::Found { times, .. } => times.first_seen_at_ms.is_none().then_some(times.archived_at_ms),
             StoredTimes::Missing => None,
@@ -1982,7 +1980,7 @@ impl Collection {
         let rest = key.strip_prefix(self.prefix.as_ref())?.strip_prefix("/.history/")?;
         let (name, file) = rest.rsplit_once('/')?;
         validate_path(name, "entity name").ok()?;
-        let (version, is_timestamp) = match file.strip_suffix(".meta.json") {
+        let (version, is_timestamp) = match dated_version(file) {
             Some(version) => (version, true),
             None => (file.strip_suffix(".json")?, false),
         };
@@ -2026,13 +2024,16 @@ impl Collection {
             let Some(file) = key.strip_prefix(&scan_prefix).filter(|file| !file.contains('/')) else {
                 continue;
             };
-            if let Some(version) = file.strip_suffix(".meta.json") {
+            if let Some(version) = dated_version(file) {
                 orphan_times.push(version.to_string());
             } else if let Some(version) = file.strip_suffix(".json") {
                 versions.push(version.to_string());
             }
         }
         versions.sort();
+        // One may have times under both its keys.
+        orphan_times.sort();
+        orphan_times.dedup();
         orphan_times.retain(|version| versions.binary_search(version).is_err());
         Ok(HistoryListing { versions, orphan_times })
     }

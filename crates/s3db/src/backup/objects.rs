@@ -6,7 +6,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{Archived, Collection, CreatedAt, HistoryTimestamp, Tombstone};
 use crate::naming::validate_path;
-use crate::payload::{get_json_uncached, put_json};
+use crate::payload::{get_json_uncached, open_json, put_json};
 use crate::tombstones::{self, Filed};
 use crate::ttl::{self, ExpiryAt};
 use anyhow::{Context, Result};
@@ -125,12 +125,14 @@ async fn restore_version(ctx: &RestoreCtx<'_>, name: &str, version: &str) -> Res
     if found.is_none() {
         return Ok(None);
     }
+    let times = ctx.backup_view.find_times(ctx.backup_backend, name, version).await?;
+    let (times, times_etag) = open_json::<HistoryTimestamp>(&times.key, (times.sealed, times.etag), ctx.backup_cipher)?;
     let archived = Archived {
         plain: ctx
             .backup_cipher
             .open(&key, &sealed)
             .with_context(|| format!("couldn't open {key}"))?,
-        times: backed_up::<HistoryTimestamp>(ctx, &ctx.backup_view.history_timestamp_key(name, version)?).await?,
+        times: times_etag.map(|_| times),
     };
     let stored = ctx
         .collection

@@ -25,7 +25,6 @@ use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{Collection, HistoryTimestamp, Retried, StoredTimes};
 use crate::migrate::rewrites::prune;
-use crate::payload::put_json;
 use crate::snapshot;
 use crate::tombstones::{self, Filed, Filings};
 use anyhow::Result;
@@ -420,8 +419,10 @@ async fn date_version(
     name: &str,
     version: &str,
 ) -> Result<Cas> {
-    let key = collection.history_timestamp_key(name, version)?;
-    put_json(backend, &key, &HistoryTimestamp::first_seen(now_ms()), None, cipher).await
+    let first_seen = HistoryTimestamp::first_seen(now_ms());
+    collection
+        .store_times(backend, cipher, (name, version), &first_seen, None)
+        .await
 }
 
 /// Doesn't say which version: that takes the full key, which `error` quotes and

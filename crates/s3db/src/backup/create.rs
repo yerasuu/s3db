@@ -2,7 +2,7 @@ use super::{
     BackupConsistency, BackupKind, BackupManifest, BackupOptions, Destination, Source, already_used, backup_prefix,
     find_backup, manifest_key, recorded_names, write_over,
 };
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{Collection, CreatedAt, Tombstone};
@@ -114,19 +114,30 @@ pub async fn backup_collection(
 
     // After the tombstones: each one is written once the version it names is
     // archived, so every version named by one copied above is listed here.
+    let view = Collection::new_owned(prefix.clone());
     let mut history_objects = 0;
     for key in list_all_keys(src_backend, &format!("{}/.history/", collection.prefix)).await? {
-        if collection.history_object(&key).is_none() {
+        let Some(object) = collection.history_object(&key) else {
             continue; // not this crate's
+        };
+        let mut dest_key = format!("{prefix}{}", &key[collection.prefix.len()..]);
+        if written.contains(&dest_key) {
+            continue; // of two times of one version, the one that counts is listed first
         }
-        let dest_key = format!("{prefix}{}", &key[collection.prefix.len()..]);
-        if copy_object(src, &key, dest, &dest_key).await? {
+        let copied = match copy_object(src, &key, dest, &dest_key).await {
+            // The backup's own prefix may leave no room for the usual key.
+            Err(error) if object.is_timestamp && is_refused(&error) => {
+                dest_key = view.short_timestamp_key(object.name, object.version)?;
+                copy_object(src, &key, dest, &dest_key).await?
+            }
+            copied => copied?,
+        };
+        if copied {
             written.insert(dest_key);
             history_objects += 1;
         }
     }
 
-    let view = Collection::new_owned(prefix.clone());
     let mut creation_times = 0;
     for name in recorded_names(src_backend, &collection.created_prefix()).await? {
         let src_key = collection.created_at_key(&name)?;

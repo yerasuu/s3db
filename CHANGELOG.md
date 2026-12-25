@@ -605,6 +605,18 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   sweep wrote for a version that had none, as above. Each version removed costs one
   more read, and `forget_history_version` two.
 
+- An archived version whose key only just fits in the store is dated and pruned like
+  any other. The key of the record of when it was archived is five bytes longer, and
+  where the store refused it (paths over 4095 bytes on the `files` engine, keys over
+  1024 on S3) `gc::sweep` with `history_max_age` set failed at that version, and a
+  `ReadSnapshot` too. That record now goes to
+  `<prefix>/.history/<name>/<version>.time` there, which is no longer than the
+  version's own key. Everywhere else it stays at `<version>.meta.json`, and what is
+  stored doesn't change. Looking for the time of a version that has none costs one more
+  read. Versions already left without a time are dated by the next sweep. Older
+  releases don't read the new key: to them such a version has no time.
+- A backup no longer fails because its longer keys leave no room for those records.
+
 - `gc::sweep` with `history_max_age` set no longer stops with an error at a record of
   when a version was archived that can't be read: damaged, sealed under another key or
   written by a newer version. One was enough for no history after it to be pruned

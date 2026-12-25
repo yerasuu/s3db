@@ -7,6 +7,7 @@ use super::shapes::unlike_the_last;
 use crate::backend::Backend;
 use crate::cipher::{Cipher, SealedFormat, SealedLayout, SealedWith};
 use crate::collection::{Collection, PurgeState, Tombstone};
+use crate::history_times::dated_version;
 use crate::migrate::{BASELINE_NAME, SchemaState};
 use crate::record_format::{decode_readable, ensure_known};
 use crate::snapshot;
@@ -894,7 +895,7 @@ impl<'a> Kind<'a> {
             return Some(Kind::ExpiryMark { prefix });
         }
         let (prefix, rest) = key.split_once("/.history/")?;
-        Some(match rest.strip_suffix(".meta.json") {
+        Some(match dated_version(rest) {
             Some(version) => Kind::HistoryDate { prefix, version },
             None => Kind::HistoryVersion {
                 prefix,

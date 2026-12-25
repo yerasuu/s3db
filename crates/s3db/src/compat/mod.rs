@@ -42,6 +42,8 @@
 //! | Entries in two shapes and no cursor: a migration that died within its first 200 entries | v0.4.0 to v0.6.3 | **Transformed again** by the same migration. [`Issue::MixedEntryFields`] finds those whose fields give it away |
 //! | `<prefix>/.schema.json` with a cursor | v0.7.0 on | Read; the same migration goes on |
 //! | Archived versions under `<prefix>/.history/` | every release | Read. `put` keeps them since v0.8.0, so a migrated collection may need `migrate_history` |
+//! | Times of archived versions at `<version>.meta.json` | v0.1.0 on | Read, and written there still |
+//! | Times of archived versions at `<version>.time`, where the store refuses the usual key for its length | v0.8.0 on | Read. Older releases take those versions for ones without a time |
 //! | Archived versions that lost the record of their time | up to v0.7.1 | Read; `gc::sweep` dates them when it first sees them and prunes them later |
 //! | `.conf/snapshots/<random>.json`, a lease named by a random id alone | v0.1.0 to v0.7.1 | Read. One that can't be holds back all history pruning for [`crate::GcConfig::unreadable_lease_max_age`], from the first sweep that finds it. That is recorded under `.conf/snapshots-unreadable/` |
 //! | `.conf/snapshots/<opened>-<duration>-<random>.json` | v0.8.0 on | Read. One that can't be only holds back what its name says |

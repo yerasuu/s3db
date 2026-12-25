@@ -1,10 +1,30 @@
 //! The object that says when a version of a [`Collection`] entry was archived: where
 //! it is, and how it goes once its version has.
+//!
+//! It is `<version>.meta.json`, next to the value at `<version>.json`. Where a store
+//! takes that key and not the longer one, it is `<version>.time`, which has room
+//! wherever the value has. Which stores do that can't be told by the length alone
+//! (on the `files` engine it depends on where the bucket is), so the short key is
+//! for when the usual one is refused. And since a bucket can be moved to where
+//! either fits, a time not found at one is looked for at the other. With both there,
+//! the usual one counts.
 
-use crate::backend::{Backend, Cas, is_permanent};
-use crate::collection::Collection;
-use crate::payload::delete_confirmed;
+use crate::backend::{Backend, Cas, is_permanent, is_refused};
+use crate::cipher::Cipher;
+use crate::collection::{Collection, HistoryTimestamp};
+use crate::naming::validate_segment;
+use crate::payload::{delete_confirmed, put_json};
 use anyhow::Result;
+
+const USUAL_SUFFIX: &str = ".meta.json";
+/// As long as the `.json` of the value, so that it fits wherever that one does.
+const SHORT_SUFFIX: &str = ".time";
+
+/// The version whose times are in `file`, `None` if it isn't such a file.
+pub(crate) fn dated_version(file: &str) -> Option<&str> {
+    file.strip_suffix(USUAL_SUFFIX)
+        .or_else(|| file.strip_suffix(SHORT_SUFFIX))
+}
 
 /// The times of one version as stored, sealed.
 pub(crate) struct TimeRecord {
@@ -15,11 +35,75 @@ pub(crate) struct TimeRecord {
 }
 
 impl Collection {
+    pub(crate) fn history_timestamp_key(&self, name: &str, version: &str) -> Result<String> {
+        self.time_key(name, version, USUAL_SUFFIX)
+    }
+
+    /// For a store that refuses [`Self::history_timestamp_key`].
+    pub(crate) fn short_timestamp_key(&self, name: &str, version: &str) -> Result<String> {
+        self.time_key(name, version, SHORT_SUFFIX)
+    }
+
+    fn time_key(&self, name: &str, version: &str, suffix: &str) -> Result<String> {
+        validate_segment(version, "etag")?;
+        Ok(format!("{}/{version}{suffix}", self.history_prefix(name)?))
+    }
+
     /// What is stored now as the times of a `version` of `name`.
     pub(crate) async fn find_times(&self, backend: &dyn Backend, name: &str, version: &str) -> Result<TimeRecord> {
         let key = self.history_timestamp_key(name, version)?;
+        match backend.get_uncached(&key).await {
+            Ok((sealed, etag @ Some(_))) => return Ok(TimeRecord { key, sealed, etag }),
+            Err(error) if !is_refused(&error) => return Err(error),
+            Ok(_) | Err(_) => {}
+        }
+        let key = self.short_timestamp_key(name, version)?;
         let (sealed, etag) = backend.get_uncached(&key).await?;
         Ok(TimeRecord { key, sealed, etag })
+    }
+
+    /// [`Self::find_times`] where an answer from a cache will do.
+    pub(crate) async fn find_times_cached(
+        &self,
+        backend: &dyn Backend,
+        name: &str,
+        version: &str,
+    ) -> Result<TimeRecord> {
+        let key = self.history_timestamp_key(name, version)?;
+        match backend.get(&key).await {
+            Ok((sealed, etag @ Some(_))) => return Ok(TimeRecord { key, sealed, etag }),
+            Err(error) if !is_refused(&error) => return Err(error),
+            Ok(_) | Err(_) => {}
+        }
+        let key = self.short_timestamp_key(name, version)?;
+        let (sealed, etag) = backend.get(&key).await?;
+        Ok(TimeRecord { key, sealed, etag })
+    }
+
+    /// Stores `times` over `replaced`, what [`Self::find_times`] found of that
+    /// `version`, or where there are none if that is `None` or an absent one.
+    pub(crate) async fn store_times(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        (name, version): (&str, &str),
+        times: &HistoryTimestamp,
+        replaced: Option<&TimeRecord>,
+    ) -> Result<Cas> {
+        if let Some(TimeRecord {
+            key, etag: Some(etag), ..
+        }) = replaced
+        {
+            return put_json(backend, key, times, Some(etag), cipher).await;
+        }
+        let key = self.history_timestamp_key(name, version)?;
+        match put_json(backend, &key, times, None, cipher).await {
+            Err(error) if is_refused(&error) => {
+                let key = self.short_timestamp_key(name, version)?;
+                put_json(backend, &key, times, None, cipher).await
+            }
+            stored => stored,
+        }
     }
 
     /// Deletes `found`, the time of a `version` that was seen not to be there after

@@ -8,9 +8,9 @@ use s3db::ttl::{expire_due, set_expiry};
 use s3db::txn::{self, TxnOp};
 use s3db::{
     Backend, BackendConfig, Blob, Cas, Cipher, CipherAlgorithm, CircuitBreakerConfig, Collection, CompressionStrategy,
-    ExpiryConfig, InMemoryMetrics, NoopMetrics, PurgeState, RecoveryReport, ResilienceConfig, ResilientBackend,
-    RetryBackend, Segment, ShardedIndex, UpdateOp, build_backend, build_resilient_backend, get_json, put_json,
-    recover_stale_updates, run_update,
+    ExpiryConfig, GcConfig, InMemoryMetrics, NoopMetrics, PurgeState, RecoveryReport, ResilienceConfig,
+    ResilientBackend, RetryBackend, Segment, ShardedIndex, UpdateOp, build_backend, build_resilient_backend, get_json,
+    put_json, recover_stale_updates, run_update,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -348,9 +348,13 @@ async fn read_request(socket: &mut TcpStream) -> Option<Request> {
     let query = query
         .split('&')
         .filter_map(|pair| pair.split_once('='))
-        .map(|(name, value)| (name.to_string(), value.replace("%2F", "/").replace("%25", "%")))
+        .map(|(name, value)| {
+            let value = value.replace("%2F", "/").replace("%22", "\"").replace("%25", "%");
+            (name.to_string(), value)
+        })
         .collect();
-    let key = path.strip_prefix("/b/").unwrap_or_default().to_string();
+    // Etags have quotes, and are part of the keys in a history.
+    let key = path.strip_prefix("/b/").unwrap_or_default().replace("%22", "\"");
     let headers: BTreeMap<String, String> = lines
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string()))
@@ -711,6 +715,29 @@ async fn a_dead_update_whose_lock_key_is_too_long_for_s3_is_rolled_back() {
 
     assert_eq!(sweep_updates(&*s3).await, 1);
     assert_eq!(fake.keys(), Vec::<String>::new());
+}
+
+/// The time's usual key is five bytes longer than the version's.
+#[tokio::test]
+async fn an_archived_version_whose_time_has_no_room_for_its_usual_key_is_pruned() {
+    const NOTES: Collection = Collection::new("notes");
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    let name = "n".repeat(1024 - "notes/.history//\"v1\".json".len());
+    // Longer than what a new entry may have, so an earlier version created it.
+    let etag = etag(1);
+    let key = format!("notes/{name}.json");
+    assert_eq!(put_json(&*s3, &key, &1i64, None, &cipher()).await.unwrap(), Cas::Ok);
+
+    let put = NOTES.put(&*s3, &cipher(), &name, &2i64, Some(&etag)).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+    let time = NOTES.version_timestamp(&*s3, &cipher(), &name, &etag).await;
+    assert!(time.unwrap().is_some());
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let config = GcConfig::default().with_history_max_age(Some(Duration::ZERO));
+    let report = s3db::gc::sweep(&*s3, &cipher(), &NOTES, &config).await.unwrap();
+    assert_eq!((report.history_versions_pruned, report.history_versions_dated), (1, 0));
+    assert_eq!(fake.keys(), [key]);
 }
 
 /// How RustFS, MinIO and AWS say that they can't hold a key.
