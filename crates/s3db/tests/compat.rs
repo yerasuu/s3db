@@ -936,6 +936,78 @@ async fn a_migration_v0_6_3_left_past_its_first_page_blocks() {
     );
 }
 
+/// Stores in `prefix` the record v0.6.3 leaves mid-migration, with the cursor at `last_name`.
+async fn store_old_cursor(db: &dyn Backend, cipher: &Cipher, prefix: &str, last_name: Option<&str>) {
+    let state = OldSchemaState {
+        version: 1,
+        applied: Vec::new(),
+        in_progress: Some(OldCursor {
+            version: 2,
+            name: "add stock".to_string(),
+            started_at_ms: 1,
+            last_name: last_name.map(str::to_string),
+            entries_rewritten: 0,
+        }),
+    };
+    let key = format!("{prefix}/.schema.json");
+    let (_, etag) = db.get(&key).await.unwrap();
+    let stored = s3db::put_json(db, &key, &state, etag.as_deref(), cipher).await.unwrap();
+    assert_eq!(stored, s3db::Cas::Ok);
+}
+
+/// Whether this release goes on with an old cursor depends on whether entries are
+/// left after it, which `check` can't tell: it reports every one the same way, and
+/// the advice has to hold both times.
+#[tokio::test]
+async fn an_old_cursor_is_reported_as_what_migrate_makes_of_it() {
+    static EMPTY: Collection = Collection::new("empty");
+    for (collection, last_name, goes_on) in [
+        // Past every entry there is.
+        (&ITEMS, Some("zzz"), true),
+        (&ITEMS, Some("item-1"), false),
+        // Stored without a name, and entries there now.
+        (&ITEMS, None, false),
+        (&EMPTY, None, true),
+    ] {
+        let (bucket, cipher) = open("v0.6.3/redb-aes", AES).await;
+        let db = bucket.db.as_ref();
+        let prefix = collection.prefix.as_ref();
+        store_old_cursor(db, &cipher, prefix, last_name).await;
+
+        let report = full_check(&bucket, &cipher).await;
+        assert_eq!(report.of(Issue::UnfinishedMigration).count(), 0, "{last_name:?}");
+        let legacy = report.of(Issue::LegacyUnfinishedMigration).next().expect("a finding");
+        assert_eq!((legacy.severity, legacy.scope.as_str()), (Severity::Blocker, prefix));
+        assert!(
+            legacy.advice.contains("no entry is left after its cursor"),
+            "{}",
+            legacy.advice
+        );
+        let options = ApplyOptions::default().with_transaction_max_age(Duration::ZERO);
+        let applied = apply(db, &cipher, &options).await.unwrap();
+        assert!(matches!(
+            applied.outcome(Step::ResealOlderFormats),
+            Some(StepOutcome::Refused { .. })
+        ));
+
+        let migrated = migrate_entries(db, &cipher, collection, 2, "add stock", |old: ItemV1| {
+            Ok(Rewrite::Write(ItemV2 {
+                title: old.title,
+                stock: 1,
+            }))
+        })
+        .await;
+        match migrated {
+            Ok(_) => {
+                assert!(goes_on, "{last_name:?}");
+                let after = full_check(&bucket, &cipher).await;
+                assert_eq!(after.of(Issue::LegacyUnfinishedMigration).count(), 0);
+            }
+            Err(error) => assert!(!goes_on && format!("{error:#}").contains("0.6.3"), "{error:#}"),
+        }
+    }
+}
+
 /// Stores entries as v0.6.3 did, archiving nothing.
 async fn store_entries<T: Serialize>(db: &dyn Backend, cipher: &Cipher, entries: &[(&str, T)]) {
     for (key, value) in entries {

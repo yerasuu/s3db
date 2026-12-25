@@ -345,13 +345,15 @@ formats that are still read but weaker than the current ones, and leftovers noth
 5. Config files: `compat::config::upgrade_tree` renames the duration keys v0.8.0 named after their unit, on the
    parsed tree of any format. `s3db-inspect compat config file.json` prints a JSON file converted.
 
-A migration that v0.6.3 or older left halfway is refused: finish it with that release before upgrading, or give it
-up with `migrate::abandon_migration`. But one that died within its first 200 entries left no record, so it isn't
-refused, and running it again transforms twice the entries it had rewritten. `check` reports entries with different
-fields as `MixedEntryFields`, by itself in the collections those releases had already migrated once and in the ones you
-give it. It can't find a migration that had rewritten every entry, or that kept the names of the fields. If in doubt,
-use a transform that recognises a migrated entry and answers `Rewrite::Keep`. A `txn::run` it left halfway is removed without touching its keys, which
-`check` lists so they can be looked at first.
+A migration that v0.6.3 or older left halfway is finished by this release only if no entry is left after its cursor.
+Otherwise it is refused, because those entries may be rewritten already: check them, then finish it with that release
+before upgrading (it transforms them again), or give it up with `migrate::abandon_migration`. `check` reports both as
+`LegacyUnfinishedMigration`, which blocks `apply`. But one that died within its first 200 entries left no record, so
+it isn't refused, and running it again transforms twice the entries it had rewritten. `check` reports entries with
+different fields as `MixedEntryFields`, by itself in the collections those releases had already migrated once and in
+the ones you give it. It can't find a migration that had rewritten every entry, or that kept the names of the fields.
+If in doubt, use a transform that recognises a migrated entry and answers `Rewrite::Keep`. A `txn::run` it left
+halfway is removed without touching its keys, which `check` lists so they can be looked at first.
 
 Once this release has written to a bucket, don't go back: v0.7.x can't open what was sealed with AES-256-GCM
 since, and a migration this release began must not be resumed by v0.7.1, which drops the newer fields of its

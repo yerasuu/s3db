@@ -78,7 +78,10 @@ pub enum Issue {
     /// The scope is the collection's prefix.
     UnfinishedMigration,
     /// One begun by v0.6.3 or older, whose cursor doesn't say which rewrite it
-    /// was making: this release refuses to go on with it.
+    /// was making. This release finishes it only if no entry is left after the
+    /// cursor, or none at all if the cursor names none, and refuses otherwise.
+    /// `check` doesn't know how the collection builds its keys, so it reports
+    /// both the same way.
     LegacyUnfinishedMigration,
     /// The first entries of a collection don't all have the same fields, in a
     /// bucket that v0.6.3 or older may have migrated. The scope is the
@@ -607,11 +610,16 @@ impl Scan {
                     self.find(Issue::UnreadableRecords, "", key);
                     return Ok(());
                 };
-                for cursor in [&state.in_progress, &state.history_in_progress].into_iter().flatten() {
-                    // Before v0.7.0 the cursor only said where the run had got
-                    // to, so an entry rewritten after it can't be told apart.
-                    let legacy = cursor.pending.is_none() && cursor.last_name.is_some() && !mark_is_v0_7(&fields);
-                    let issue = if legacy {
+                // Before v0.7.0 the cursor only said where the run had got to,
+                // so an entry rewritten after it can't be told apart. Told as
+                // `migrate_entries` tells it: by the `pending` field, which the
+                // decoded state no longer shows as missing.
+                let page_cursor = has_page_cursor(&plain);
+                for (cursor, is_entries) in [(&state.in_progress, true), (&state.history_in_progress, false)] {
+                    if cursor.is_none() {
+                        continue;
+                    }
+                    let issue = if is_entries && page_cursor {
                         Issue::LegacyUnfinishedMigration
                     } else {
                         Issue::UnfinishedMigration
@@ -674,6 +682,17 @@ impl Scan {
     }
 }
 
+/// Whether the cursor of the entries was stored without `pending`, which
+/// releases up to v0.6.3 didn't have. Every later one stores it, `nil` included.
+fn has_page_cursor(plain: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct State {
+        in_progress: Option<Fields>,
+    }
+    crate::msgpack::from_slice::<State>(plain)
+        .is_ok_and(|state| state.in_progress.is_some_and(|cursor| !cursor.contains_key("pending")))
+}
+
 fn mark_is_v0_7(fields: &Fields) -> bool {
     fields.contains_key("history_applied") || fields.contains_key("format")
 }
@@ -730,9 +749,10 @@ fn triage(issue: Issue) -> (Severity, Option<Step>, &'static str) {
         Issue::LegacyUnfinishedMigration => (
             Blocker,
             None,
-            "begun by v0.6.3 or older, and this release can't tell which entries it rewrote: finish \
-             it with the release that began it, or give it up with migrate::abandon_migration and \
-             check the entries",
+            "begun by v0.6.3 or older, which didn't record each rewrite. If no entry is left after its \
+             cursor, run the same migrate_entries again and this release finishes it. Otherwise it \
+             refuses: those entries may be rewritten already, so check them, then finish with the release \
+             that began it (which transforms them again) or give it up with migrate::abandon_migration",
         ),
         Issue::MixedEntryFields => (
             Action,

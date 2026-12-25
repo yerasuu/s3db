@@ -792,6 +792,8 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   - `compat::check` reads a bucket, writes nothing, and reports which releases wrote each kind of record and
     object (`Detection`, also for a bucket several releases wrote to) and what that asks for (`Finding`, each a
     `Blocker`, an `Action`, `Optional` or `Info`). Without a cipher it reports what needs no key.
+  - A migration that v0.6.3 or older left with its cursor is `Issue::LegacyUnfinishedMigration`, a blocker: this
+    release finishes it only if no entry is left after the cursor, and refuses otherwise.
   - `compat::apply` runs the steps chosen, most of them operations the crate already had: `RecoverTransactions`,
     `RecoverUpdates`, `SettleDeletes`, `MoveTombstones`, `ResealOlderFormats`, `RemoveWalRecords` and `HashIndexes`. It rewrites nothing while a
     transaction, a migration or a restore is unfinished, deletes only with `allow_delete`, lists what it couldn't
