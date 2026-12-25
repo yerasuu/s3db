@@ -49,7 +49,8 @@ commands:
   rebind <key> --from <old-key> [--apply]
                           re-seal an object that was moved without being
                           re-sealed: opens it under <old-key> as AAD and
-                          writes it back sealed under its current key
+                          writes it back sealed under its current key, with
+                          the algorithm it had
   migrate-bootstrap [--apply]
                           rewrap a bucket bootstrapped before the data key was
                           wrapped: same key, no object re-encrypted. Prints the
@@ -535,6 +536,16 @@ async fn migrate_bootstrap(backend: &Arc<dyn Backend>, operands: &[String]) -> R
     Ok(())
 }
 
+/// What sealed an object, so that it is written back with the same: nothing in
+/// the bucket says which algorithm the application uses.
+fn algorithm_of(sealed: &[u8]) -> CipherAlgorithm {
+    use s3db::cipher::SealedWith;
+    match Cipher::sealed_format(sealed).map(|format| format.sealed_with) {
+        Some(SealedWith::Aes256Gcm | SealedWith::Aes256GcmLooseNonce) => CipherAlgorithm::Aes256Gcm,
+        _ => CipherAlgorithm::default(),
+    }
+}
+
 /// Re-seals an object whose ciphertext was copied to a new key without
 /// going through decrypt-and-reseal.
 ///
@@ -555,10 +566,10 @@ async fn rebind(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
         .map(String::as_str)
         .context("rebind needs --from <old-key>")?;
     let apply = operands.iter().any(|a| a == "--apply");
-    let cipher = cipher_for(backend).await?;
 
     let (sealed, etag) = backend.get(key).await?;
     let etag = etag.with_context(|| format!("{key} doesn't exist"))?;
+    let cipher = cipher_with(backend, algorithm_of(&sealed)).await?;
     if cipher.open(key, &sealed).is_ok() {
         println!("{key}: already sealed under its own key, nothing to do");
         return Ok(());

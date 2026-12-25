@@ -851,6 +851,8 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 
 ### Encryption
 
+- `s3db-inspect rebind` writes an object back with the algorithm it was sealed
+  with. It always used XChaCha20-Poly1305, also in a bucket that uses AES-256-GCM.
 - `get_or_create_cipher*` and `get_or_create_keyring*`: of several instances
   starting at once on a new bucket, one could fail with "refusing to initialize
   bucket encryption" because another had just set the bucket up. It now opens the

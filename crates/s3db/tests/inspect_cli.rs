@@ -772,3 +772,36 @@ async fn compat_apply_does_not_hash_base64_names_as_raw_values() {
     );
     assert!(right.success, "{}{}", right.stdout, right.stderr);
 }
+
+/// An object keeps the algorithm it was sealed with, which in a bucket that has
+/// to use AES can't be the default.
+#[tokio::test]
+async fn rebind_keeps_the_algorithm_of_the_object() {
+    use s3db::cipher::SealedWith;
+    let dir = tempfile::tempdir().unwrap();
+    let backend = backend(dir.path());
+    for (algorithm, sealed_with) in [
+        (s3db::CipherAlgorithm::Aes256Gcm, SealedWith::Aes256Gcm),
+        (s3db::CipherAlgorithm::XChaCha20Poly1305, SealedWith::XChaCha20Poly1305),
+    ] {
+        let mode = s3db::EncryptionMode::Enabled { algorithm };
+        let cipher = s3db::bootstrap::get_or_create_cipher_for(&backend, mode, PASSPHRASE)
+            .await
+            .unwrap();
+        let _ = s3db::put_json(&backend, "old.json", &Widget { count: 7 }, None, &cipher)
+            .await
+            .unwrap();
+        let (sealed, _) = backend.get("old.json").await.unwrap();
+        let _ = backend.put_cas("new.json", sealed, None).await.unwrap();
+
+        let args = ["rebind", "new.json", "--from", "old.json", "--apply"];
+        let out = run(dir.path(), Some(PASSPHRASE), &args);
+        assert!(out.success, "{}", out.stderr);
+        let (resealed, _) = backend.get("new.json").await.unwrap();
+        assert!(cipher.open("new.json", &resealed).is_ok());
+        assert_eq!(s3db::Cipher::sealed_format(&resealed).unwrap().sealed_with, sealed_with);
+        for key in ["old.json", "new.json"] {
+            let _ = backend.delete(key).await.unwrap();
+        }
+    }
+}
