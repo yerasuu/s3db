@@ -20,6 +20,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::index::{IndexKey, SecondaryIndex, Segment};
 use crate::index_hash::IndexHasher;
 use crate::multi_index::MultiIndex;
+use crate::payload::{StoredObject, read_object};
 use anyhow::{Context, Result, bail};
 
 pub(crate) mod clear;
@@ -433,17 +434,19 @@ fn may_be_base64(name: &str) -> bool {
 
 /// Whether `key` holds something sealed for it with the key of `cipher`.
 async fn opens(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<bool> {
-    let (sealed, etag) = backend.get_uncached(key).await?;
-    Ok(etag.is_some() && cipher.open(key, &sealed).is_ok())
+    let stored = read_object(backend, key).await?;
+    Ok(matches!(stored, StoredObject::Found { sealed, etag: Some(_) } if cipher.open(key, &sealed).is_ok()))
 }
 
 /// Seals what `old_key` holds for `new_key`, unless something is there.
 async fn copy_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_key: &str) -> Result<Copied> {
-    let (sealed, etag) = backend.get_uncached(old_key).await?;
-    if etag.is_none() {
+    let sealed = match read_object(backend, old_key).await? {
         // Released since the listing: nothing to copy.
-        return Ok(Copied::AlreadyThere);
-    }
+        StoredObject::Gone => return Ok(Copied::AlreadyThere),
+        StoredObject::Found { sealed, etag: Some(_) } => sealed,
+        // Nobody finds it there now, so it isn't for this to say who has the value.
+        StoredObject::Found { etag: None, .. } | StoredObject::Damaged => return Ok(Copied::Unreadable),
+    };
     // Sealed for its key by a holder of the data key, or it says nothing
     // about who has the value: a name alone can be written by anybody.
     let Ok(plain) = cipher.open(old_key, &sealed) else {

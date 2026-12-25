@@ -149,12 +149,7 @@ async fn restore_version(ctx: &RestoreCtx<'_>, name: &str, version: &str) -> Res
 /// [`restore_version`]. A damaged one doesn't: the version is worth having without
 /// it, and refusing would leave the whole backup unusable over it.
 pub(super) async fn check_history_time(ctx: &RestoreCtx<'_>, key: &str) -> Result<()> {
-    let (sealed, etag) = ctx.backup_backend.get_uncached(key).await?;
-    let record = TimeRecord {
-        key: key.to_string(),
-        sealed,
-        etag,
-    };
+    let record = TimeRecord::of(key.to_string(), ctx.backup_backend.get_uncached(key).await)?;
     match StoredTimes::open(record, ctx.backup_cipher) {
         StoredTimes::Found { .. } | StoredTimes::Damaged { .. } => Ok(()),
         StoredTimes::Missing => Err(anyhow!(vanished(ctx, key))),

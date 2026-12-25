@@ -147,7 +147,8 @@ pub(crate) enum StoredTimes {
         times: HistoryTimestamp,
         record: TimeRecord,
     },
-    /// Damaged or sealed under another key, which can't be told apart.
+    /// Damaged or sealed under another key, which can't be told apart, or one that
+    /// the store can't give. The `record` of the latter has no etag to replace it by.
     Damaged {
         error: anyhow::Error,
         record: TimeRecord,
@@ -157,8 +158,11 @@ pub(crate) enum StoredTimes {
 }
 
 impl StoredTimes {
-    pub(crate) fn open(record: TimeRecord, cipher: &Cipher) -> Self {
-        let TimeRecord { key, sealed, etag } = &record;
+    pub(crate) fn open(mut record: TimeRecord, cipher: &Cipher) -> Self {
+        if let Some(error) = record.damage.take() {
+            return StoredTimes::Damaged { error, record };
+        }
+        let TimeRecord { key, sealed, etag, .. } = &record;
         if etag.is_none() {
             return StoredTimes::Missing;
         }

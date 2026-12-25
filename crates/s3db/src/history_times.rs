@@ -12,6 +12,7 @@
 use crate::backend::{Backend, Cas, is_permanent, is_refused};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, HistoryTimestamp, StoredTimes};
+use crate::error::is_corrupt;
 use crate::naming::validate_segment;
 use crate::payload::{delete_confirmed, put_json};
 use anyhow::Result;
@@ -30,8 +31,32 @@ pub(crate) fn dated_version(file: &str) -> Option<&str> {
 pub(crate) struct TimeRecord {
     pub(crate) key: String,
     pub(crate) sealed: Vec<u8>,
-    /// `None` if there is no such object.
+    /// `None` if there is no such object, or it is damaged.
     pub(crate) etag: Option<String>,
+    /// Why the store can't give the object it has, as the `files` engine if the
+    /// version counter is damaged.
+    pub(crate) damage: Option<anyhow::Error>,
+}
+
+impl TimeRecord {
+    /// What reading `key` gave. An error is one that another read may not give.
+    pub(crate) fn of(key: String, read: Result<(Vec<u8>, Option<String>)>) -> Result<Self> {
+        let (sealed, etag, damage) = match read {
+            Ok((sealed, etag)) => (sealed, etag, None),
+            Err(error) if is_corrupt(&error) => (Vec::new(), None, Some(error)),
+            Err(error) => return Err(error),
+        };
+        Ok(TimeRecord {
+            key,
+            sealed,
+            etag,
+            damage,
+        })
+    }
+
+    fn is_there(&self) -> bool {
+        self.etag.is_some() || self.damage.is_some()
+    }
 }
 
 /// Whose the times of a version are, for [`Collection::forget_times`].
@@ -73,14 +98,15 @@ impl Collection {
     /// What is stored now as the times of a `version` of `name`.
     pub(crate) async fn find_times(&self, backend: &dyn Backend, name: &str, version: &str) -> Result<TimeRecord> {
         let key = self.history_timestamp_key(name, version)?;
-        match backend.get_uncached(&key).await {
-            Ok((sealed, etag @ Some(_))) => return Ok(TimeRecord { key, sealed, etag }),
+        let read = backend.get_uncached(&key).await;
+        match TimeRecord::of(key, read) {
+            Ok(record) if record.is_there() => return Ok(record),
             Err(error) if !is_refused(&error) => return Err(error),
             Ok(_) | Err(_) => {}
         }
         let key = self.short_timestamp_key(name, version)?;
-        let (sealed, etag) = backend.get_uncached(&key).await?;
-        Ok(TimeRecord { key, sealed, etag })
+        let read = backend.get_uncached(&key).await;
+        TimeRecord::of(key, read)
     }
 
     /// [`Self::find_times`] where an answer from a cache will do.
@@ -91,14 +117,15 @@ impl Collection {
         version: &str,
     ) -> Result<TimeRecord> {
         let key = self.history_timestamp_key(name, version)?;
-        match backend.get(&key).await {
-            Ok((sealed, etag @ Some(_))) => return Ok(TimeRecord { key, sealed, etag }),
+        let read = backend.get(&key).await;
+        match TimeRecord::of(key, read) {
+            Ok(record) if record.is_there() => return Ok(record),
             Err(error) if !is_refused(&error) => return Err(error),
             Ok(_) | Err(_) => {}
         }
         let key = self.short_timestamp_key(name, version)?;
-        let (sealed, etag) = backend.get(&key).await?;
-        Ok(TimeRecord { key, sealed, etag })
+        let read = backend.get(&key).await;
+        TimeRecord::of(key, read)
     }
 
     /// `found`, or what is at the short key if `found` is damaged and that one says
@@ -120,11 +147,12 @@ impl Collection {
         }
         // Uncached whatever `found` came from: this is rare, and a cache may be what
         // damaged it.
-        let (sealed, etag) = match backend.get_uncached(&key).await {
+        let read = backend.get_uncached(&key).await;
+        let record = match TimeRecord::of(key, read) {
             Err(error) if is_refused(&error) => return Ok(found),
-            read => read?,
+            record => record?,
         };
-        let short = StoredTimes::open(TimeRecord { key, sealed, etag }, cipher);
+        let short = StoredTimes::open(record, cipher);
         Ok(match short {
             StoredTimes::Found { .. } | StoredTimes::NewerFormat(_) => short,
             StoredTimes::Missing | StoredTimes::Damaged { .. } => found,
@@ -183,9 +211,18 @@ impl Collection {
         found: TimeRecord,
         origin: TimesOrigin,
     ) -> Result<()> {
-        let TimeRecord { key, sealed, etag } = found;
+        let TimeRecord {
+            key,
+            sealed,
+            etag,
+            damage,
+        } = found;
         let Some(etag) = etag else {
-            return Ok(());
+            // No conditional delete can land on a damaged one, nor could it go back.
+            if damage.is_none() || self.is_archived(backend, name, version).await? {
+                return Ok(());
+            }
+            return delete_confirmed(backend, &key).await;
         };
         let deleted = match backend.delete_cas(&key, &etag).await {
             Err(error) if is_permanent(&error) && origin != TimesOrigin::MadeUp => {

@@ -35,6 +35,7 @@ use crate::backend::{Backend, Cas, is_permanent, is_refused};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone};
+use crate::error::is_corrupt;
 use crate::migrate::digest;
 use crate::naming::validate_path;
 use crate::payload::{delete_confirmed, list_all_keys, put_json};
@@ -120,7 +121,7 @@ pub(crate) struct Filed {
     pub(crate) key: String,
     pub(crate) order: Order,
     is_shared: bool,
-    /// `None` if the backend failed to read it.
+    /// `None` if the backend failed to read it, or can't give it.
     etag: Option<String>,
     pub(crate) record: Result<Tombstone>,
     /// A later release wrote it.
@@ -159,6 +160,10 @@ impl Filed {
 
 async fn remove_shared(backend: &dyn Backend, cipher: &Cipher, filed: &Filed) -> Result<()> {
     let mut etag = filed.etag.clone();
+    if etag.is_none() {
+        // Its version can't be told, so no other delete of it can ever land.
+        return delete_confirmed(backend, &filed.key).await;
+    }
     for _ in 0..MAX_UPDATE_ATTEMPTS {
         let Some(expected) = etag else {
             return Ok(());
@@ -190,14 +195,22 @@ async fn remove_shared(backend: &dyn Backend, cipher: &Cipher, filed: &Filed) ->
 }
 
 /// The tombstone at `key`, `None` if there is none. An error is the backend's:
-/// one that can't be decoded is found all the same.
+/// one that can't be decoded, or that the backend has and can't give, is found all
+/// the same.
 pub(crate) async fn read(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Option<Filed>> {
     let Some((_, place)) = parse_key(key) else {
         return Ok(None);
     };
     // Uncached, all of them: what is restored, purged or pruned depends on them.
-    let (sealed, Some(etag)) = backend.get_uncached(key).await? else {
-        return Ok(None);
+    let (sealed, etag) = match backend.get_uncached(key).await {
+        Ok((sealed, Some(etag))) => (sealed, etag),
+        Ok((_, None)) => return Ok(None),
+        Err(error) if is_corrupt(&error) => {
+            let mut filed = unread(key, place);
+            filed.record = Err(error);
+            return Ok(Some(filed));
+        }
+        Err(error) => return Err(error),
     };
     let (record, is_newer) = match cipher
         .open(key, &sealed)
@@ -544,7 +557,7 @@ pub(crate) async fn move_shared(backend: &dyn Backend, cipher: &Cipher, key: &st
         return Ok(Moved::Vanished);
     };
     let Ok(record) = &shared.record else {
-        return Ok(Moved::Left("the cipher doesn't open it, or it is not a tombstone"));
+        return Ok(Moved::Left("it can't be read, or it is not a tombstone"));
     };
     let collection = Collection::new_owned(prefix.to_string());
     let order = Order {

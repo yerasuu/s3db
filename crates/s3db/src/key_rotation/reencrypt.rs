@@ -10,7 +10,7 @@ use crate::lsm::LeaseRecord;
 use crate::migrate::rewrites::prune::prune_reencrypted;
 use crate::migrate::rewrites::{OwedDelete, REWRITES_PER_OBJECT, all_made_of, store_reencrypted};
 use crate::migrate::{PendingRewrite, digest};
-use crate::payload::MAX_OBJECT_BYTES;
+use crate::payload::{MAX_OBJECT_BYTES, StoredObject, damaged_body, read_object};
 use crate::record_format::{decode_readable, ensure_known};
 use crate::tombstones;
 use crate::txn::{ABORTED_PREFIX, AbortedAttempt, aborted_key, sealed_hash};
@@ -91,7 +91,10 @@ pub struct ReencryptReport {
     /// Objects left for another run, with what has to happen first.
     pub skipped: Vec<(String, SkipReason)>,
     /// Objects no key in the ring opens: damaged, never sealed by this crate,
-    /// or sealed with an AAD other than their own key. Left as they are.
+    /// or sealed with an AAD other than their own key. Also those that the store has
+    /// and can't give, whatever key they need, and those still under a retired key
+    /// that have no version to replace: in the `files` engine, with the `.s3dbrev` of
+    /// the object damaged or missing. Left as they are.
     pub unreadable: Vec<String>,
     /// Files with a write that the spool set aside (see [`crate::spool`]), sealed
     /// again under the active key. Not in the other counts, which are of objects.
@@ -200,8 +203,7 @@ pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: 
     let listed_at_ms = now_ms();
     let objects = backend.list_prefix("").await?;
     let mut rewrites = Rewrites::default();
-    let keys = objects.iter().map(|(key, _size)| key.as_str());
-    let held = Held::find(backend, &cipher, keys, &mut rewrites).await?;
+    let held = Held::find(backend, &cipher, &objects, &mut rewrites).await?;
     prune_reencrypted(backend, &cipher, listed_at_ms, held.oldest_owed_ms).await;
     let target = Target::ActiveKey(ring.active_only());
     let report = reencrypt_all(
@@ -234,7 +236,8 @@ pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: 
 /// here too, but queued writes aren't counted.
 ///
 /// Objects in a current format are only read, and those that `cipher` can't
-/// open aren't reported unless they are in an older format.
+/// open aren't reported unless they are in an older format. One that the store
+/// can't give always is, as its format can't be told.
 pub(crate) async fn reseal_older_formats(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -243,8 +246,7 @@ pub(crate) async fn reseal_older_formats(
     let listed_at_ms = now_ms();
     let objects = backend.list_prefix("").await?;
     let mut rewrites = Rewrites::default();
-    let keys = objects.iter().map(|(key, _size)| key.as_str());
-    let held = Held::find(backend, cipher, keys, &mut rewrites).await?;
+    let held = Held::find(backend, cipher, &objects, &mut rewrites).await?;
     prune_reencrypted(backend, cipher, listed_at_ms, held.oldest_owed_ms).await;
     let target = Target::CurrentFormat;
     let report = reencrypt_all(backend, target, cipher, &held, objects, max_object_bytes, &mut rewrites).await;
@@ -395,8 +397,10 @@ struct Run<'a> {
 impl Run<'_> {
     /// `None` if nothing is there.
     async fn look_at(&self, key: &str) -> Result<Option<Look>> {
-        let (sealed, Some(etag)) = self.backend.get(key).await? else {
-            return Ok(None);
+        let (sealed, etag) = match read_object(self.backend, key).await? {
+            StoredObject::Gone => return Ok(None),
+            StoredObject::Found { sealed, etag } => (sealed, etag),
+            StoredObject::Damaged => return Ok(Some(Look::Settled(Outcome::Unreadable))),
         };
         if self.target.met_by(key, &sealed).await {
             return Ok(Some(Look::Settled(Outcome::Current)));
@@ -404,6 +408,9 @@ impl Run<'_> {
         if !stored::opens(self.cipher, key, &sealed).await {
             return Ok(Some(Look::Settled(Outcome::Unreadable)));
         }
+        let Some(etag) = etag else {
+            return Ok(Some(Look::Settled(Outcome::Unreadable)));
+        };
         if let Some(reason) = self.held.reason(self.cipher, key, &sealed, &etag) {
             return Ok(Some(Look::Settled(Outcome::Skipped(reason))));
         }
@@ -517,11 +524,11 @@ impl Held {
     async fn find(
         backend: &dyn Backend,
         cipher: &Cipher,
-        keys: impl Iterator<Item = &str>,
+        objects: &[(String, u64)],
         rewrites: &mut Rewrites,
     ) -> Result<Self> {
         let mut held = Held::default();
-        for key in keys {
+        for (key, size) in objects {
             // A backup's copies of a collection's records are nobody's to settle,
             // and no sweep looks for the entries next to them: holding those back
             // would keep this from ever finishing.
@@ -533,22 +540,24 @@ impl Held {
             if tombstone_of.is_none() && expiry_mark_of.is_none() && !is_txn && !is_aborted {
                 continue;
             }
-            backend.evict(key);
-            let (mut sealed, mut etag) = backend.get(key).await?;
-            let mut key = Cow::Borrowed(key);
+            let mut stored = read_object(backend, key).await?;
+            let mut key = Cow::Borrowed(key.as_str());
             // A sweep may have replaced the record since it was listed.
-            if etag.is_none()
+            if matches!(stored, StoredObject::Gone)
                 && let Some(replacement) = aborted_key(&key)
             {
-                (sealed, etag) = backend.get_uncached(&replacement).await?;
+                stored = read_object(backend, &replacement).await?;
                 key = Cow::Owned(replacement);
                 is_aborted = true;
             }
+            let sealed = match stored {
+                StoredObject::Gone => continue,
+                StoredObject::Found { sealed, .. } => sealed,
+                // What it names has to be left alone all the same.
+                StoredObject::Damaged => damaged_body(backend, &key, *size).await?.unwrap_or_default(),
+            };
             // One that doesn't open is reported later, with everything else
             // that doesn't.
-            let Some(_) = etag else {
-                continue;
-            };
             let Ok(plain) = cipher.open(&key, &sealed) else {
                 if tombstone_of.is_some() {
                     held.oldest_owed_ms = Some(0);

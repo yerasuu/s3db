@@ -6,6 +6,7 @@ use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::index::Segment;
 use crate::index_hash::IndexHasher;
+use crate::payload::{StoredObject, read_object};
 use crate::sharded_index::{ShardedIndex, open_claim};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
@@ -87,10 +88,11 @@ impl Layout<'_> {
     }
 
     async fn read(self, backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Held> {
-        let (sealed, etag) = backend.get_uncached(key).await?;
-        if etag.is_none() {
-            return Ok(Held::Nothing);
-        }
+        let sealed = match read_object(backend, key).await? {
+            StoredObject::Gone => return Ok(Held::Nothing),
+            StoredObject::Found { sealed, etag: Some(_) } => sealed,
+            StoredObject::Found { etag: None, .. } | StoredObject::Damaged => return Ok(Held::Unreadable),
+        };
         let opened = match self {
             Layout::Flat(_) => cipher.open(key, &sealed).map(Some),
             Layout::Sharded(..) => open_claim(cipher, key, &sealed),

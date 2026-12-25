@@ -77,7 +77,7 @@ use crate::encryption_conf::{
 };
 use crate::error::ErrorKind;
 use crate::fingerprint::{BucketFingerprint, KeyDigest};
-use crate::payload::{get_json_plain, put_json_plain};
+use crate::payload::{StoredObject, get_json_plain, put_json_plain, read_object};
 use crate::spool::Queued;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -664,7 +664,8 @@ pub struct KeyUsageReport {
     pub still_encrypted_under_this_key: u64,
     /// The keys of the objects that no key in the ring opens, so there is no
     /// telling what they need: damaged, never sealed by this crate, or sealed
-    /// with an AAD other than their own key.
+    /// with an AAD other than their own key. Also those that the store has and can't
+    /// give, as the `files` engine if the `.s3dbrev` of the object is damaged.
     pub unreadable: Vec<String>,
     /// Files with a write that the spool set aside (see [`crate::spool`]) and this
     /// key sealed. Not counted in the fields above, which are about objects.
@@ -773,13 +774,16 @@ async fn usage_of_stored(backend: &dyn Backend, ring: &KeyRing, key_id: &str, pr
         };
         let object = match start {
             Some(start) => start,
-            None => {
-                let (sealed, etag) = backend.get(&key).await?;
-                if etag.is_none() {
-                    continue; // vanished between listing and reading
+            None => match read_object(backend, &key).await? {
+                StoredObject::Gone => continue, // vanished between listing and reading
+                // Also without a version: it needs its key all the same.
+                StoredObject::Found { sealed, .. } => sealed,
+                StoredObject::Damaged => {
+                    report.checked += 1;
+                    report.unreadable.push(key);
+                    continue;
                 }
-                sealed
-            }
+            },
         };
         report.checked += 1;
         if let Some(own) = own
@@ -870,7 +874,7 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
         }
         bail!(
             "refusing to forget {key_id}: of {} objects, {} are still encrypted under it (run reencrypt) and {} \
-             can't be opened with any other key{}.{set_aside} forget_key_unchecked skips this check",
+             can't be read, or opened with any other key{}.{set_aside} forget_key_unchecked skips this check",
             report.checked,
             report.still_encrypted_under_this_key,
             report.unreadable.len(),

@@ -32,7 +32,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, EncryptionMode};
 use crate::clock::now_ms;
 use crate::collection::{Collection, Tombstone};
-use crate::payload::{get_record_or_default, list_all_keys, put_json};
+use crate::payload::{StoredObject, get_record_or_default, list_all_keys, put_json, read_object};
 use crate::record_format::{RecordFormat, decode_readable};
 use crate::tombstones::Filed;
 use anyhow::Result;
@@ -289,8 +289,8 @@ impl OwedDelete {
 /// The digests of everything that migrations and `reencrypt` made of the versions
 /// that `deletes` are for.
 ///
-/// A record that doesn't open is passed over: the caller goes through the whole
-/// bucket and reports it on its own.
+/// A record that doesn't open, or that the store can't give, is passed over: the
+/// caller goes through the whole bucket and reports it on its own.
 pub(crate) async fn all_made_of(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -336,7 +336,9 @@ pub(crate) async fn all_made_of(
 }
 
 async fn read_readable<T: DeserializeOwned>(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Option<T>> {
-    let (sealed, _) = backend.get_uncached(key).await?;
+    let StoredObject::Found { sealed, .. } = read_object(backend, key).await? else {
+        return Ok(None);
+    };
     match cipher.open(key, &sealed) {
         Ok(plain) => decode_readable(key, &plain),
         Err(_) => Ok(None),

@@ -3,13 +3,14 @@
 use super::apply::Step;
 use super::detect::{Detection, Family, MAX_EXAMPLES};
 use super::release::{Era, Release, V0_1_0, V0_2_1, V0_3_0, V0_4_0, V0_6_3, V0_7_0, V0_7_1};
-use super::shapes::unlike_the_last;
+use super::shapes::first_entries;
 use crate::backend::Backend;
 use crate::cipher::{Cipher, SealedFormat, SealedLayout, SealedWith};
 use crate::collection::{Collection, PurgeState, Tombstone};
 use crate::history_times::dated_version;
 use crate::key_rotation::set_aside::in_older_formats;
 use crate::migrate::{BASELINE_NAME, SchemaState};
+use crate::payload::{StoredObject, damaged_body, read_object};
 use crate::record_format::{decode_readable, ensure_known};
 use crate::snapshot;
 use crate::tombstones::{Place, parse_key};
@@ -65,7 +66,9 @@ pub enum Issue {
     /// Records in a format of a later release than this one.
     NewerRecords,
     /// Records the given cipher doesn't open, or that aren't what their key
-    /// says.
+    /// says. Also those that the store has and can't give, or not with a version: in
+    /// the `files` engine, if the `.s3dbrev` of the record is damaged or missing. What
+    /// such a one holds is reported as well, if it can be told.
     UnreadableRecords,
     /// A [`crate::txn::run`] that didn't finish, written by v0.7.0 or later.
     UnfinishedTransactions,
@@ -251,8 +254,13 @@ impl CheckReport {
 ///
 /// # Errors
 ///
-/// Only if the backend fails, or a file its spool set aside can't be read. A record that can't be opened or decoded is a
-/// finding.
+/// Only if the backend fails, or a file its spool set aside can't be read. A record that
+/// can't be opened or decoded, or that the backend has and can't give, is a finding.
+///
+/// **What isn't a record isn't read whole**, apart from the first entries of some
+/// collections: that every entry, archived version and blob can be read is for
+/// [`scan_key_usage`](crate::key_rotation::scan_key_usage) or
+/// [`reencrypt`](crate::key_rotation::reencrypt) to say.
 pub async fn check(backend: &dyn Backend, cipher: Option<&Cipher>, options: &CheckOptions<'_>) -> Result<CheckReport> {
     let mut scan = scan(backend, cipher, options.sealed_formats).await?;
     if let Some(cipher) = cipher {
@@ -273,13 +281,13 @@ async fn scan(backend: &dyn Backend, cipher: Option<&Cipher>, sealed_formats: bo
     for (key, size) in backend.list_prefix("").await? {
         scan.detection.objects += 1;
         if key == ENCRYPTION_CONFIG_KEY {
-            scan.encryption_config(backend).await?;
+            scan.encryption_config(backend, size).await?;
             continue;
         }
         if sealed_formats {
             scan.sealed_format(backend, &key, size).await?;
         }
-        scan.record(backend, cipher, &key).await?;
+        scan.record(backend, cipher, &key, size).await?;
     }
     if sealed_formats {
         for path in in_older_formats(backend).await? {
@@ -329,6 +337,9 @@ struct Scan {
     fields_explained: HashSet<String>,
     /// No release up to v0.6.3 opens the bucket.
     closed_to_v0_6: bool,
+    /// The last [`Issue::UnreadableRecords`]: a record may be so in several ways, and
+    /// counts once.
+    last_unreadable: String,
 }
 
 impl Scan {
@@ -346,8 +357,12 @@ impl Scan {
             if self.fields_explained.contains(collection.prefix.as_ref()) {
                 continue;
             }
-            for key in unlike_the_last(backend, cipher, collection).await? {
+            let entries = first_entries(backend, cipher, collection).await?;
+            for key in entries.unlike_the_last {
                 self.find(Issue::MixedEntryFields, &collection.prefix, &key);
+            }
+            for key in entries.damaged {
+                self.find_unreadable(&key);
             }
         }
         Ok(())
@@ -378,13 +393,40 @@ impl Scan {
         }
     }
 
+    fn find_unreadable(&mut self, key: &str) {
+        if self.last_unreadable != key {
+            self.last_unreadable = key.to_string();
+            self.find(Issue::UnreadableRecords, "", key);
+        }
+    }
+
+    /// What is stored at `key`, `None` if it is gone. One whose version can't be told
+    /// is a finding, and is looked into all the same: an unfinished operation blocks
+    /// [`apply`](super::apply) whatever is wrong with its record.
+    async fn stored_record(&mut self, backend: &dyn Backend, key: &str, size: u64) -> Result<Option<Vec<u8>>> {
+        match read_object(backend, key).await? {
+            StoredObject::Gone => Ok(None),
+            StoredObject::Found { sealed, etag } => {
+                if etag.is_none() {
+                    self.find_unreadable(key);
+                }
+                Ok(Some(sealed))
+            }
+            StoredObject::Damaged => {
+                self.find_unreadable(key);
+                damaged_body(backend, key, size).await
+            }
+        }
+    }
+
     /// The config is JSON in the clear, and its fields say who wrote it. A
     /// release never rewrites one into a newer shape on its own, so this is the
     /// release that created the bucket or last migrated it.
-    async fn encryption_config(&mut self, backend: &dyn Backend) -> Result<()> {
-        let (bytes, _etag) = backend.get_uncached(ENCRYPTION_CONFIG_KEY).await?;
+    async fn encryption_config(&mut self, backend: &dyn Backend, size: u64) -> Result<()> {
+        let stored = self.stored_record(backend, ENCRYPTION_CONFIG_KEY, size).await?;
+        let bytes = stored.unwrap_or_default();
         let Ok(serde_json::Value::Object(config)) = serde_json::from_slice(&bytes) else {
-            self.find(Issue::UnreadableRecords, "", ENCRYPTION_CONFIG_KEY);
+            self.find_unreadable(ENCRYPTION_CONFIG_KEY);
             return Ok(());
         };
         let has = |field: &str| config.get(field).is_some_and(|value| !value.is_null() && value != "");
@@ -427,7 +469,7 @@ impl Scan {
         Ok(())
     }
 
-    async fn record(&mut self, backend: &dyn Backend, cipher: Option<&Cipher>, key: &str) -> Result<()> {
+    async fn record(&mut self, backend: &dyn Backend, cipher: Option<&Cipher>, key: &str, size: u64) -> Result<()> {
         let Some(kind) = Kind::of(key) else {
             return Ok(());
         };
@@ -518,12 +560,11 @@ impl Scan {
             }
             return Ok(());
         };
-        let (sealed, etag) = backend.get_uncached(key).await?;
-        if etag.is_none() {
-            return Ok(()); // gone since it was listed
-        }
+        let Some(sealed) = self.stored_record(backend, key, size).await? else {
+            return Ok(());
+        };
         let Ok(plain) = cipher.open(key, &sealed) else {
-            self.find(Issue::UnreadableRecords, "", key);
+            self.find_unreadable(key);
             return Ok(());
         };
         if ensure_known(key, &plain).is_err() {
@@ -531,7 +572,7 @@ impl Scan {
             return Ok(());
         }
         let Ok(fields) = crate::msgpack::from_slice::<Fields>(&plain) else {
-            self.find(Issue::UnreadableRecords, "", key);
+            self.find_unreadable(key);
             return Ok(());
         };
         let current = fields.contains_key("format");
@@ -561,7 +602,7 @@ impl Scan {
                                 self.find(Issue::LegacyUnfinishedTransactions, "", &op.key);
                             }
                         }
-                        Err(_) => self.find(Issue::UnreadableRecords, "", key),
+                        Err(_) => self.find_unreadable(key),
                     }
                 } else {
                     self.find(Issue::UnfinishedTransactions, "", key);
@@ -599,7 +640,7 @@ impl Scan {
                         self.find(Issue::PendingDeletes, prefix, key);
                     }
                     Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => self.find(Issue::UnreadableRecords, "", key),
+                    Ok(None) | Err(_) => self.find_unreadable(key),
                 }
             }
             Kind::ExpiryMark { prefix } => {
@@ -615,7 +656,7 @@ impl Scan {
                 let (era, mark) = era_of(V0_4_0, Some(("history_applied", V0_7_0)));
                 self.detection.add(Family::SchemaState, era, mark, key);
                 let Ok(Some(state)) = decode_readable::<SchemaState>(key, &plain) else {
-                    self.find(Issue::UnreadableRecords, "", key);
+                    self.find_unreadable(key);
                     return Ok(());
                 };
                 // Before v0.7.0 the cursor only said where the run had got to,
@@ -728,7 +769,9 @@ fn triage(issue: Issue) -> (Severity, Option<Step>, &'static str) {
             Action,
             None,
             "not opened by this cipher, or not what the key says: check the passphrase and key ring, \
-             then look at each with `s3db-inspect get`",
+             then look at each with `s3db-inspect get`. If that says `invalid version counter`, or that \
+             there is no such key, the `.s3dbrev` file next to the object is damaged or missing: the README \
+             says how to write it again",
         ),
         Issue::UnfinishedTransactions => (
             Blocker,

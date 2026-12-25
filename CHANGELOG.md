@@ -562,6 +562,26 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   can't be read. If the counter is missing the lease is honoured, where it was
   ignored and the versions it protects could be pruned. Reading any object with a
   damaged counter is now an `ErrorKind::Corrupt`.
+- `files` engine: one object whose version counter (`.s3dbrev`) is damaged no longer
+  stops the passes that go over many. The README says how to repair it.
+  - `key_rotation::reencrypt` and `scan_key_usage` failed. They go on and have it in
+    `unreadable`, so the report isn't complete and `forget_key` refuses.
+  - `compat::check` failed, and with it `compat::apply`. A record like that is now an
+    `Issue::UnreadableRecords`, and what it says still counts: an unfinished
+    transaction blocks `apply`. What a step had to leave is in
+    `ApplyReport::unmigrated`, and `Step::SettleDeletes` goes on with the other
+    collections when the sweep of one fails.
+  - `gc::sweep` with `history_max_age` stopped at such an entry. It keeps all the
+    history of that one, prunes the rest and returns the error at the end. The time of
+    an archived version like that counts in `GcReport::history_times_unreadable`, and
+    `Collection::forget_history_version` removes it.
+  - A damaged tombstone no longer stops `migrate_entries`, nor a damaged archive time
+    `migrate_history` if it isn't needed, nor the restore of a backup that has it. A
+    damaged entry or archived version still does, and nothing is recorded as done.
+- `files` engine: an object that lost its version counter no longer passes for deleted
+  in `reencrypt` and `scan_key_usage`, after which `forget_key` could drop the key it
+  needs. Nor does `backup_collection` leave it out of a backup that said it was whole.
+  `compat::check` reports it if it is a record.
 - `RetryBackend` and the circuit breaker: an object that is stored and can't be read
   (`ErrorKind::Corrupt`) is no longer read five times over, which was enough to open the
   breaker and cut off every other read for 10 s.

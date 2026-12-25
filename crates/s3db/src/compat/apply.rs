@@ -415,6 +415,7 @@ async fn settle_deletes(
         };
     }
     let mut changed = 0;
+    let mut first_failure = None;
     for collection in collections {
         match crate::gc::sweep(backend, cipher, collection, &settle_only()).await {
             Ok(swept) => {
@@ -442,10 +443,14 @@ async fn settle_deletes(
                     });
                 }
             }
-            Err(error) => return failed(&error.context(format!("sweeping {}", collection.prefix))),
+            // A sweep also fails over a single object that can't be read, which is no
+            // reason to leave the other collections for later.
+            Err(error) => {
+                first_failure.get_or_insert(error.context(format!("sweeping {}", collection.prefix)));
+            }
         }
     }
-    StepOutcome::Done { changed }
+    first_failure.map_or(StepOutcome::Done { changed }, |error| failed(&error))
 }
 
 async fn move_tombstones(backend: &dyn Backend, cipher: &Cipher, unmigrated: &mut Vec<Unmigrated>) -> Result<u64> {
@@ -503,7 +508,7 @@ async fn hash_indexes(
         let skipped = copied
             .skipped
             .into_iter()
-            .map(|key| (key, "not an entry of the index as described, or it doesn't open"));
+            .map(|key| (key, "not an entry of the index as described, or it can't be read"));
         unmigrated.extend(conflicts.chain(skipped).map(|(key, reason)| Unmigrated {
             step: Step::HashIndexes,
             key,
@@ -530,11 +535,13 @@ fn left_by_reseal(resealed: ReencryptReport) -> impl Iterator<Item = Unmigrated>
         };
         (key, reason)
     });
-    let unreadable = resealed
-        .unreadable
-        .into_iter()
-        .chain(resealed.set_aside_unreadable.into_iter().map(file))
-        .map(|key| (key, "the cipher doesn't open it"));
+    let set_aside_unreadable = resealed.set_aside_unreadable.into_iter().map(file);
+    let unreadable = resealed.unreadable.into_iter().chain(set_aside_unreadable).map(|key| {
+        (
+            key,
+            "the cipher doesn't open it, or the store can't give it or its version",
+        )
+    });
     skipped.chain(unreadable).map(|(key, reason)| Unmigrated {
         step: Step::ResealOlderFormats,
         key,

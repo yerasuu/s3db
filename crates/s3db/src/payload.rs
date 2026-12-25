@@ -6,7 +6,7 @@
 
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::error::ErrorKind;
+use crate::error::{ErrorKind, is_corrupt};
 use crate::record_format::ensure_known;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -112,6 +112,53 @@ fn open(key: &str, sealed: &[u8], cipher: &Cipher) -> Result<Vec<u8>> {
         .open(key, sealed)
         .with_context(|| format!("couldn't open {key}"))
         .map_err(|e| ErrorKind::Corrupt.tag(e))
+}
+
+/// What [`read_object`] finds at a key.
+pub(crate) enum StoredObject {
+    Gone,
+    Found {
+        sealed: Vec<u8>,
+        /// `None` if the `files` engine has the object without its version counter,
+        /// lost or never written. Most reads take such a one for absent, and nothing
+        /// can replace it on condition that it hasn't changed.
+        etag: Option<String>,
+    },
+    /// The store has it and can't give it, as the `files` engine if the version
+    /// counter is damaged. [`damaged_body`] may still tell what it holds.
+    Damaged,
+}
+
+/// [`Backend::get_uncached`] for a pass over many objects, which one that can't be
+/// read must neither stop nor be left out of what the pass reports.
+///
+/// # Errors
+///
+/// When the store doesn't answer: the object may well be readable then.
+pub(crate) async fn read_object(backend: &dyn Backend, key: &str) -> Result<StoredObject> {
+    match backend.get_uncached(key).await {
+        // No sealed object is empty, nor is any other this crate stores.
+        Ok((sealed, None)) if sealed.is_empty() => Ok(StoredObject::Gone),
+        Ok((sealed, etag)) => Ok(StoredObject::Found { sealed, etag }),
+        Err(error) if is_corrupt(&error) => {
+            tracing::warn!(target: "s3db::payload", key = %crate::redact::key(key), cause = %crate::redact::cause(error.as_ref()), "the store has an object and can't give it");
+            Ok(StoredObject::Damaged)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The body of a [`StoredObject::Damaged`], listed with `size` bytes, by a read that
+/// doesn't ask for its version. `None` if the store can't give that either. Only for
+/// finding out what depends on it: which version this is can't be told.
+pub(crate) async fn damaged_body(backend: &dyn Backend, key: &str, size: u64) -> Result<Option<Vec<u8>>> {
+    match backend.get_range(key, 0, size).await {
+        Ok(body) => Ok(Some(body)),
+        // It has changed since it was listed.
+        Err(error) if matches!(ErrorKind::of(&error), ErrorKind::InvalidInput | ErrorKind::NotFound) => Ok(None),
+        Err(error) if is_corrupt(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// The second half of [`get_json`], for a caller that may not need the value it

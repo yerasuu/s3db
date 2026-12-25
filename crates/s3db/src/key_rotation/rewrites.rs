@@ -4,6 +4,7 @@
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::collection::{Collection, Tombstone};
+use crate::payload::{StoredObject, read_object};
 use crate::tombstones;
 use crate::txn::sealed_hash;
 use anyhow::{Context, Result};
@@ -111,7 +112,11 @@ impl Rewrites {
                 .open(&rewrite.key, &entry)
                 .with_context(|| format!("couldn't open {}", rewrite.key))?;
             let archive_key = owner.history_key(name, old_etag)?;
-            let (archive, _) = backend.get_uncached(&archive_key).await?;
+            // Without its archive nothing proves whose the entry is, and the nonce is
+            // left to tell.
+            let StoredObject::Found { sealed: archive, .. } = read_object(backend, &archive_key).await? else {
+                continue;
+            };
             if cipher.open(&archive_key, &archive).ok().as_ref() != Some(&plain) {
                 continue;
             }
