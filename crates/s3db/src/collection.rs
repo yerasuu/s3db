@@ -1616,7 +1616,11 @@ impl Collection {
     pub async fn retry_pending_purge(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<bool> {
         let filings = tombstones::load(backend, cipher, self, name).await?;
         let mut is_settled = false;
+        // The last first, so those that wait for it come after.
         for filed in filings.iter() {
+            if !is_settled && filings.has_to_wait(filed) {
+                continue;
+            }
             let settled = !filed.is_pending()
                 || self.retry_purge(backend, cipher, name, &filings, filed).await? == Retried::Settled;
             if filings.current().is_some_and(|(current, _)| current.key == filed.key) {

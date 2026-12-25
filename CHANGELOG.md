@@ -675,6 +675,11 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   more than 100 bytes after its last `/` and no recorded time costs one more read, and
   creating an entry with one up to two. Older releases don't read the new key: to them
   such an entry has no creation time.
+- Of two deletes of different values of a name that ran at once and both died before
+  recording theirs as done, `restore` brings back the later value and `gc::sweep` keeps
+  its tombstone, by when each delete last found its value there. If the clocks of the two
+  machines disagree by more than the time between those moments, it may still be the
+  other one; both values stay in the history.
 - Requests: `delete` lists the tombstones of the name where it read one, and sends one
   more request if there were any. `restore`, `forget_tombstone` and
   `retry_pending_purge` need one read and one listing more. So does each archived version that a sweep prunes, and

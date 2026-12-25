@@ -22,6 +22,7 @@ mod rewrite_records;
 mod sharded_index;
 mod snapshots;
 mod spool_replay;
+mod tombstone_races;
 mod tombstones;
 mod ttl;
 mod two_times;

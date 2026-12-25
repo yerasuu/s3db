@@ -368,14 +368,22 @@ async fn sweep_tombstones(
         return Ok(());
     };
     let is_older = |deleted_at_ms: u64, age: Duration| now_ms().saturating_sub(deleted_at_ms) > age.as_millis() as u64;
+    let mut is_last_settled = false;
+    // The last first, so those that wait for it come after.
     for filed in filings.iter().filter(|filed| filed.is_pending()) {
+        if !is_last_settled && filings.has_to_wait(filed) {
+            continue;
+        }
         let is_due = |deleted_at_ms| is_older(deleted_at_ms, config.tombstone_retry_age);
         if !filed.record.as_ref().is_ok_and(|record| is_due(record.deleted_at_ms)) {
             continue;
         }
         report.tombstones_retried += 1;
         match collection.retry_purge(backend, cipher, name, filings, filed).await? {
-            Retried::Settled => report.tombstones_purged_now += 1,
+            Retried::Settled => {
+                report.tombstones_purged_now += 1;
+                is_last_settled |= filings.current().is_some_and(|(last, _)| last.key == filed.key);
+            }
             Retried::InDoubt => report.tombstones_in_doubt += 1,
             Retried::Owed => {}
         }

@@ -30,6 +30,11 @@
 //! replaced, and later than the one of the delete of that newer value. What
 //! gives it away is [`Tombstone::seen`]: a delete of a newer value would have
 //! seen it, and it would have seen a delete of an older one.
+//!
+//! If both died before they settled theirs, neither says that it was confirmed, and
+//! their order may be either. The one that found its version there later counts then:
+//! [`Tombstone::read_at_ms`]. That goes by the clocks of the two machines, and nothing
+//! else that is stored tells.
 
 use crate::backend::{Backend, Cas, is_permanent, is_refused};
 use crate::cipher::Cipher;
@@ -146,6 +151,18 @@ impl Filed {
 
     pub(crate) fn is_pending(&self) -> bool {
         matches!(&self.record, Ok(record) if record.purge_state == PurgeState::Pending)
+    }
+
+    /// Whether `later`, the next in order, is of a delete that didn't find this one,
+    /// and of another version. Then either may be the last.
+    fn is_unseen_by(&self, later: &Filed) -> bool {
+        let (Ok(ours), Ok(theirs)) = (&self.record, &later.record) else {
+            return false;
+        };
+        self.order < later.order
+            && self.order.at > theirs.seen
+            && ours.restore_etag.is_some()
+            && ours.restore_etag != theirs.restore_etag
     }
 
     /// Deletes it. A shared key may be another delete's by now, if a release up to
@@ -290,10 +307,16 @@ impl Filings {
             return false;
         }
         self.filed.iter().any(|earlier| {
-            let names_another = matches!(&earlier.record, Ok(earlier)
-                if earlier.restore_etag.is_some() && earlier.restore_etag != record.restore_etag);
-            earlier.order < filed.order && earlier.order.at > record.seen && names_another
+            let was_read_later = |older: &Tombstone| older.read_at_ms != 0 && record.read_at_ms >= older.read_at_ms;
+            earlier.is_unseen_by(filed) && (earlier.is_purged() || !earlier.record.as_ref().is_ok_and(was_read_later))
         })
+    }
+
+    /// Whether `filed`, which is owed, has to stay so until the last one is settled.
+    /// Settled first, it would pass for the one that was confirmed of the two.
+    pub(crate) fn has_to_wait(&self, filed: &Filed) -> bool {
+        self.current()
+            .is_some_and(|(current, _)| current.is_pending() && filed.is_unseen_by(current))
     }
 
     fn deciding(&self) -> Option<&Filed> {
