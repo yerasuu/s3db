@@ -5,7 +5,8 @@ use super::{
 use crate::backend::{Backend, Cas, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::collection::{Collection, CreatedAt, Tombstone};
+use crate::collection::{Collection, CreatedAt, StoredTimes, Tombstone};
+use crate::naming::validate_segment;
 use crate::payload::{get_record_or_default, list_all_keys, put_json};
 use crate::record_format::RecordFormat;
 use crate::ttl;
@@ -43,6 +44,49 @@ async fn write_record<T: Serialize>((backend, cipher): (&dyn Backend, &Cipher), 
     write_over(backend, key, &sealed, None).await
 }
 
+/// Copies when `version` of `name` was archived. `false` if that isn't stored, or is
+/// in the backup already: a version may have two such records, of which one counts.
+///
+/// Read, and not just copied: a record that says nothing would only be noticed by a
+/// restore, when the collection may be gone.
+async fn copy_times(
+    (src_backend, src_cipher): (&dyn Backend, &Cipher),
+    collection: &Collection,
+    dest: (&dyn Backend, &Cipher),
+    view: &Collection,
+    (name, version): (&str, &str),
+    written: &mut HashSet<String>,
+) -> Result<bool> {
+    let usual = view.history_timestamp_key(name, version)?;
+    let short = view.short_timestamp_key(name, version)?;
+    if written.contains(&usual) || written.contains(&short) {
+        return Ok(false);
+    }
+    let (times, record) = match collection.stored_times(src_backend, src_cipher, name, version).await? {
+        StoredTimes::Found { times, record } => (times, record),
+        StoredTimes::Missing => return Ok(false),
+        StoredTimes::Damaged { error, .. } | StoredTimes::NewerFormat(error) => return Err(error),
+    };
+    // Under the same one of its two keys, where an interrupted run has left it.
+    let is_usual = record.key == collection.history_timestamp_key(name, version)?;
+    let dest_key = if is_usual {
+        match write_record(dest, &usual, &times).await {
+            Ok(()) => usual,
+            // The backup's own prefix may leave no room for the usual key.
+            Err(error) if is_refused(&error) => {
+                write_record(dest, &short, &times).await?;
+                short
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        write_record(dest, &short, &times).await?;
+        short
+    };
+    written.insert(dest_key);
+    Ok(true)
+}
+
 /// Backs up every live entity, every archived version, creation time and expiry
 /// deadline (and, by default, every tombstone) in `collection` from `source` to
 /// `destination` -- the two can be the same backend/cipher (a backup
@@ -59,10 +103,12 @@ async fn write_record<T: Serialize>((backend, cipher): (&dyn Backend, &Cipher), 
 /// not deleted here because nothing proves that nobody else needs them. Both
 /// need another id.
 ///
-/// Also when an entity, an archived version, a creation time or a deadline can't
-/// be opened. A damaged version nobody needs goes with
-/// [`Collection::forget_history_version`]; a damaged time, by deleting the object
-/// the error names.
+/// Also when an entity or an archived version can't be opened, or a time (when a
+/// version was archived, when an entry was created or when it expires) can't be read.
+/// A damaged version nobody needs goes with [`Collection::forget_history_version`]; a
+/// damaged time, which is [`crate::ErrorKind::Corrupt`], by deleting the object the
+/// error names. With [`crate::ErrorKind::Config`] a newer version of this crate wrote
+/// it: leave it there, and take the backup with that version.
 pub async fn backup_collection(
     source: Source<'_>,
     destination: Destination<'_>,
@@ -120,19 +166,24 @@ pub async fn backup_collection(
         let Some(object) = collection.history_object(&key) else {
             continue; // not this crate's
         };
-        let mut dest_key = format!("{prefix}{}", &key[collection.prefix.len()..]);
-        if written.contains(&dest_key) {
-            continue; // of two times of one version, the one that counts is listed first
-        }
-        let copied = match copy_object(src, &key, dest, &dest_key).await {
-            // The backup's own prefix may leave no room for the usual key.
-            Err(error) if object.is_timestamp && is_refused(&error) => {
-                dest_key = view.short_timestamp_key(object.name, object.version)?;
-                copy_object(src, &key, dest, &dest_key).await?
+        if object.is_timestamp {
+            if validate_segment(object.version, "etag").is_ok()
+                && copy_times(
+                    src,
+                    collection,
+                    dest,
+                    &view,
+                    (object.name, object.version),
+                    &mut written,
+                )
+                .await?
+            {
+                history_objects += 1;
             }
-            copied => copied?,
-        };
-        if copied {
+            continue;
+        }
+        let dest_key = format!("{prefix}{}", &key[collection.prefix.len()..]);
+        if copy_object(src, &key, dest, &dest_key).await? {
             written.insert(dest_key);
             history_objects += 1;
         }

@@ -403,6 +403,12 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - `restore_collection` replaces a damaged record of when a version was archived in the
   destination with the one the backup has. It used to stay, and no `gc::sweep` ever
   pruned that version.
+- `backup_collection` fails if a record of when a version was archived opens but makes
+  no sense (`ErrorKind::Corrupt`), as it did for one that doesn't open, or if a newer
+  version wrote it (`ErrorKind::Config`). It copied them, and that only showed when the
+  backup was restored. Delete the damaged object the error names; leave the newer one,
+  and take the backup with that version. Of two such records of a version, only the one
+  that counts is copied.
 
 ### Backends
 
