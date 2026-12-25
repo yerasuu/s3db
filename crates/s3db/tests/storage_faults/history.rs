@@ -250,7 +250,7 @@ async fn the_history_sweep_keeps_a_version_replaced_while_it_runs() {
         built.history_max_age = Some(Duration::ZERO);
         built
     };
-    sweep(backend.as_ref(), &cipher, &COUNTERS, &config).await.unwrap();
+    let _ = sweep(backend.as_ref(), &cipher, &COUNTERS, &config).await.unwrap();
 
     assert!(!backend.has_faults(), "the race was never set up");
     let seen = snapshot.get::<u32>(backend.as_ref(), &cipher, &COUNTERS, "a").await;

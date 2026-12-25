@@ -311,7 +311,7 @@ async fn the_sweep_leaves_the_tombstone_of_a_later_delete() {
         built.tombstone_purge_age = Duration::ZERO;
         built
     };
-    sweep(backend.as_ref(), &cipher, &USERS, &config).await.unwrap();
+    let _ = sweep(backend.as_ref(), &cipher, &USERS, &config).await.unwrap();
     let backend = backend.sibling();
     USERS.restore::<u32>(backend.as_ref(), &cipher, "a").await.unwrap();
     assert_eq!(value(&backend, &cipher).await, Some(2));

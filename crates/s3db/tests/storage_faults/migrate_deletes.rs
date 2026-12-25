@@ -187,7 +187,7 @@ impl Bucket {
             built.tombstone_retry_age = Duration::ZERO;
             built
         };
-        sweep(self.b(), &self.cipher, &self.collection, &config).await.unwrap();
+        let _ = sweep(self.b(), &self.cipher, &self.collection, &config).await.unwrap();
     }
 
     async fn assert_a_is_deleted_by_the_sweep(&self, b: &str) {

@@ -102,7 +102,7 @@ async fn of_two_deletes_that_died_the_one_of_the_newer_value_counts() {
         both_died(&backend, &cipher).await;
         let b = backend.as_ref();
         for _ in 0..sweeps {
-            sweep_with(b, &cipher, Duration::ZERO, 24 * HOUR).await;
+            let _ = sweep_with(b, &cipher, Duration::ZERO, 24 * HOUR).await;
         }
         USERS.restore::<u32>(b, &cipher, "a").await.unwrap();
         assert_eq!(value(b, &cipher).await, Some(2), "after {sweeps} sweeps");
@@ -125,9 +125,9 @@ async fn a_sweep_between_the_ages_of_two_deletes_that_died_keeps_the_newer() {
     let stored = put_json(b, &older, &aged, etag.as_deref(), &cipher).await.unwrap();
     assert_eq!(stored, Cas::Ok);
 
-    sweep_with(b, &cipher, HOUR, 24 * HOUR).await;
+    let _ = sweep_with(b, &cipher, HOUR, 24 * HOUR).await;
     assert!(USERS.retry_pending_purge(b, &cipher, "a").await.unwrap());
-    sweep_with(b, &cipher, Duration::ZERO, 24 * HOUR).await;
+    let _ = sweep_with(b, &cipher, Duration::ZERO, 24 * HOUR).await;
     assert_eq!(keys(b).await.len(), 1);
     USERS.restore::<u32>(b, &cipher, "a").await.unwrap();
     assert_eq!(value(b, &cipher).await, Some(2));

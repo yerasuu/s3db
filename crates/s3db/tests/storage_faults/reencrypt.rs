@@ -67,7 +67,7 @@ async fn sweep_now(backend: &Faulty, cipher: &Cipher, collection: &Collection) {
         built.tombstone_retry_age = Duration::ZERO;
         built
     };
-    sweep(backend, cipher, collection, &config).await.unwrap();
+    let _ = sweep(backend, cipher, collection, &config).await.unwrap();
 }
 
 async fn tombstone(backend: &Faulty, ring: &KeyRing, collection: &Collection) -> Tombstone {

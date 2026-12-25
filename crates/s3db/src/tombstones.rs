@@ -382,6 +382,13 @@ impl Filings {
             .any(|filed| matches!(&filed.record, Ok(record) if record.restore_etag.as_deref() == Some(version)))
     }
 
+    /// What decides, if it is stored and can't be read. Not one that the backend failed to
+    /// give, which says nothing of it.
+    pub(crate) fn unreadable(&self) -> Option<&Filed> {
+        self.deciding()
+            .filter(|filed| filed.is_newer || filed.record.as_ref().is_err_and(is_corrupt))
+    }
+
     /// Fails if what decides can't be read.
     pub(crate) fn readable(mut self) -> Result<Self> {
         let failed = self.filed.iter().position(|filed| !self.is_doubtful(filed));

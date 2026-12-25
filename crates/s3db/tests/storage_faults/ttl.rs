@@ -600,7 +600,7 @@ async fn an_entry_whose_delete_is_refused_takes_a_new_deadline() {
                 built
             };
             tokio::time::sleep(Duration::from_millis(5)).await;
-            s3db::gc::sweep(backend.as_ref(), &cipher, &SESSIONS, &gc)
+            let _ = s3db::gc::sweep(backend.as_ref(), &cipher, &SESSIONS, &gc)
                 .await
                 .unwrap();
             assert_eq!(sweep(&backend, &cipher, &config).await.unwrap().expired, 0);

@@ -295,7 +295,7 @@ async fn a_late_tombstone_of_an_older_value_does_not_count() {
         died_with_a_late_tombstone(&backend, &cipher).await;
         let b = backend.as_ref();
         for _ in 0..sweeps {
-            sweep_with(b, &cipher, MONTH).await;
+            let _ = sweep_with(b, &cipher, MONTH).await;
         }
         restore(b, &cipher).await;
         assert_eq!(value(b, &cipher).await, Some(2), "after {sweeps} sweeps");
@@ -458,7 +458,7 @@ async fn a_migration_keeps_an_unconfirmed_delete_of_v0_7_1_owed() {
     assert!(migrated.unwrap().is_clean());
     let (_, after) = only(b, &cipher).await;
     assert_ne!(after["restore_etag"], before["restore_etag"]);
-    sweep_with(b, &cipher, MONTH).await;
+    let _ = sweep_with(b, &cipher, MONTH).await;
     assert_eq!(value(b, &cipher).await, None);
 }
 

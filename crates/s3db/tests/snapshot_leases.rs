@@ -99,7 +99,7 @@ async fn sweep_deletes_expired_leases_and_keeps_live_ones() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
 
-    sweep(&backend, &cipher, &Collection::new("widgets"), &GcConfig::default())
+    let _ = sweep(&backend, &cipher, &Collection::new("widgets"), &GcConfig::default())
         .await
         .unwrap();
 
@@ -146,7 +146,7 @@ async fn an_unreadable_lease_of_an_older_release_counts_from_the_first_sweep_tha
     // One without the key can't read the record either, and must not start again.
     let other = Cipher::derive("another passphrase", &[12u8; SALT_LEN]).unwrap();
     let elsewhere = Collection::new("elsewhere");
-    sweep(&backend, &other, &elsewhere, &GcConfig::default()).await.unwrap();
+    let _ = sweep(&backend, &other, &elsewhere, &GcConfig::default()).await.unwrap();
     assert_eq!(outcome(&prune(&backend, &cipher, DAY).await), (1, 0, 0));
     assert_eq!(keys(&backend, FIRST_SEEN).await, seen);
 
@@ -388,7 +388,7 @@ async fn an_unreadable_lease_of_an_older_release_is_forgotten_after_the_configur
     let forget = async |age| forget_unreadable_leases(&backend, &cipher, &gc(age)).await.unwrap();
 
     assert_eq!(forget(Duration::ZERO).await, 0, "no sweep has seen it");
-    sweep(&backend, &cipher, &WIDGETS, &gc(DAY)).await.unwrap();
+    let _ = sweep(&backend, &cipher, &WIDGETS, &gc(DAY)).await.unwrap();
     tick().await;
     assert_eq!(forget(DAY).await, 0);
     assert_eq!(forget(Duration::from_millis(1)).await, 1);
@@ -407,7 +407,7 @@ async fn a_lease_of_a_newer_format_is_forgotten_only_if_its_key_says_it_is_over(
         assert_eq!(put_json(&backend, key, &lease, None, &cipher).await.unwrap(), Cas::Ok);
     }
     let config = gc(Duration::ZERO);
-    sweep(&backend, &cipher, &WIDGETS, &config).await.unwrap();
+    let _ = sweep(&backend, &cipher, &WIDGETS, &config).await.unwrap();
     tick().await;
 
     assert_eq!(forget_unreadable_leases(&backend, &cipher, &config).await.unwrap(), 1);

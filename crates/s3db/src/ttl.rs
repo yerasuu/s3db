@@ -183,6 +183,13 @@ pub struct ExpiryReport {
     pub failures: Vec<ExpiryFailure>,
 }
 
+impl ExpiryReport {
+    /// `true` when no entry that was due is left for another sweep.
+    pub fn is_complete(&self) -> bool {
+        self.failures.is_empty() && self.unarchivable == 0
+    }
+}
+
 /// A due entry [`expire_due`] couldn't expire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

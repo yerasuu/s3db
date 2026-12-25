@@ -11,6 +11,17 @@
   **Check the new `ReindexReport::is_complete` where you only had `?`**: until it is
   `true`, somebody else can claim a value that an entry has. The store failing is
   still an error, and so is a `ShardedIndex` whose layout record is damaged.
+- `gc::sweep` and `MaintenanceScanner::run` return `Ok` when they find damaged
+  objects, no longer the error of the first one, so what they did isn't lost. The
+  tombstones and entries they couldn't read are in the new `GcReport::unreadable`,
+  tombstones written by a newer version of this crate included, with
+  `ErrorKind::Config`. **Check the new `is_complete` of `GcReport` or
+  `MaintenanceReport` where you only had `?`**: it is `false` if anything couldn't be
+  read or finished. `ExpiryReport` has one too. The store failing is still an error.
+  `GcReport` is no longer `Copy`.
+- `compat::apply`: a damaged tombstone no longer makes `Step::SettleDeletes`
+  `StepOutcome::Failed`. The step is `Done` with its count, and the tombstone is in
+  `ApplyReport::unmigrated`, so the report still isn't complete.
 - `restore_collection` returns a `RestoreReport` instead of the `BackupManifest`,
   which is its `manifest` field. `undated_versions` counts the archived versions
   whose time the backup has lost to damage, until now only said in the log.
@@ -617,7 +628,7 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
     `ApplyReport::unmigrated`, and `Step::SettleDeletes` goes on with the other
     collections when the sweep of one fails.
   - `gc::sweep` with `history_max_age` stopped at such an entry. It keeps all the
-    history of that one, prunes the rest and returns the error at the end. The time of
+    history of that one, prunes the rest and has it in `GcReport::unreadable`. The time of
     an archived version like that counts in `GcReport::history_times_unreadable`, and
     `Collection::forget_history_version` removes it.
   - A damaged tombstone no longer stops `migrate_entries`, nor a damaged archive time
@@ -669,8 +680,8 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   the index, no longer leaves out the entries listed after it. They are indexed, and the
   damaged ones are in `ReindexReport::unreadable`.
 - `MaintenanceScanner::run`: a damaged object in one collection, such as a tombstone, no
-  longer keeps the collections after it from being swept and expired. The first such error
-  is returned at the end.
+  longer keeps the collections after it from being swept and expired. It is in the report
+  of its own.
 - `RetryBackend` and the circuit breaker: an object that is stored and can't be read
   (`ErrorKind::Corrupt`) is no longer read five times over, which was enough to open the
   breaker and cut off every other read for 10 s.

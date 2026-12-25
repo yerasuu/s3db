@@ -94,7 +94,7 @@ async fn an_overwritten_value_is_archived_under_its_own_etag() {
         built.history_max_age = Some(Duration::from_secs(3600));
         built
     };
-    gc::sweep(&backend, &cipher(), &DOCS, &config).await.unwrap();
+    let _ = gc::sweep(&backend, &cipher(), &DOCS, &config).await.unwrap();
     assert_eq!(DOCS.list_versions(&backend, "acct").await.unwrap(), [etag]);
 }
 

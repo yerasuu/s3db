@@ -447,9 +447,14 @@ async fn settle_deletes(
                         reason: format!("{left} deletes are still not confirmed"),
                     });
                 }
+                unmigrated.extend(swept.unreadable.into_iter().map(|left| Unmigrated {
+                    step: Step::SettleDeletes,
+                    key: left.key,
+                    reason: left.error,
+                }));
             }
-            // A sweep also fails over a single object that can't be read, which is no
-            // reason to leave the other collections for later.
+            // A sweep also fails over a single tombstone that the store didn't give, which
+            // is no reason to leave the other collections for later.
             Err(error) => {
                 first_failure.get_or_insert(error.context(format!("sweeping {}", collection.prefix)));
             }

@@ -257,7 +257,7 @@ async fn a_snapshot_lease_that_cannot_be_read_is_a_warning() {
         (Duration::ZERO, "too old by now to protect archived versions"),
     ] {
         let config = s3db::GcConfig::default().with_unreadable_lease_max_age(max_age);
-        s3db::gc::sweep(&backend, &cipher, &people, &config).await.unwrap();
+        let _ = s3db::gc::sweep(&backend, &cipher, &people, &config).await.unwrap();
 
         let events = std::mem::take(&mut *capture.0.lock().unwrap());
         let warnings: Vec<_> = events

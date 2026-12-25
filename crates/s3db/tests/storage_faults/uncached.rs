@@ -344,7 +344,7 @@ async fn prune_history(s: &Setup, max_age: Duration) {
         built.history_max_age = Some(max_age);
         built
     };
-    sweep(s.ours.as_ref(), &s.cipher, &SESSIONS, &config).await.unwrap();
+    let _ = sweep(s.ours.as_ref(), &s.cipher, &SESSIONS, &config).await.unwrap();
 }
 
 #[tokio::test]

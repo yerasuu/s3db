@@ -342,17 +342,23 @@ async fn deletes_of_the_other_collections_are_settled() {
     let (_, etag) = backend.get(&key).await.unwrap();
     let stored = put_json(&backend, &key, &owed, etag.as_deref(), &cipher).await.unwrap();
     assert_eq!(stored, Cas::Ok);
-    damage(dir.path(), &keys(&backend, "notes/.deleted/").await[0]);
+    let damaged = keys(&backend, "notes/.deleted/").await.remove(0);
+    damage(dir.path(), &damaged);
 
     let options = ApplyOptions::default()
         .with_steps([Step::SettleDeletes])
         .with_collections([&NOTES, &OTHERS]);
     let applied = apply(&backend, &cipher, &options).await.unwrap();
     assert!(!applied.is_complete());
-    assert!(matches!(
+    assert_eq!(
         applied.outcome(Step::SettleDeletes),
-        Some(StepOutcome::Failed { .. })
-    ));
+        Some(&StepOutcome::Done { changed: 1 })
+    );
+    assert_eq!(applied.unmigrated.len(), 1, "{applied:?}");
+    assert_eq!(
+        (applied.unmigrated[0].step, applied.unmigrated[0].key.as_str()),
+        (Step::SettleDeletes, damaged.as_str())
+    );
     let (_, settled) = OTHERS.list_tombstones(&backend, &cipher).await.unwrap().remove(0);
     assert_eq!(settled.purge_state, PurgeState::Purged);
 }
@@ -408,13 +414,17 @@ async fn a_sweep_keeps_the_history_of_an_entry_it_cannot_read() {
     let history = with_history(&backend, &cipher).await;
     let was = damage(dir.path(), "notes/a.json");
 
-    let error = sweep(&backend, &cipher, &NOTES, &prune()).await.unwrap_err();
-    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+    let report = sweep(&backend, &cipher, &NOTES, &prune()).await.unwrap();
+    assert!(!report.is_complete());
+    assert_eq!(report.history_versions_pruned, 1);
+    assert_eq!(unreadable_keys(&report.unreadable), ["notes/a.json"]);
+    assert_eq!(report.unreadable[0].kind, ErrorKind::Corrupt);
     let left = keys(&backend, "notes/.history/").await;
     assert_eq!(left, history[..2], "that of `a` stays, that of `b` goes");
 
     std::fs::write(counter(dir.path(), "notes/a.json"), was).unwrap();
     let report = sweep(&backend, &cipher, &NOTES, &prune()).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
     assert_eq!(report.history_versions_pruned, 1);
     assert_eq!(get(&backend, &cipher, "a").await, Some(2));
 }
@@ -433,6 +443,7 @@ async fn a_sweep_counts_a_time_it_cannot_read_and_keeps_its_version() {
         (report.history_times_unreadable, report.history_versions_pruned),
         (1, 1)
     );
+    assert!(!report.is_complete());
     assert_eq!(keys(&backend, "notes/.history/").await, history[..2]);
 
     let version = NOTES.list_versions(&backend, "a").await.unwrap().remove(0);
@@ -457,8 +468,9 @@ async fn a_tombstone_that_cannot_be_read_only_stops_what_needs_it() {
     let history = keys(&backend, "notes/.history/a/").await;
     assert!(!history.is_empty());
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let error = sweep(&backend, &cipher, &NOTES, &prune()).await.unwrap_err();
-    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+    let report = sweep(&backend, &cipher, &NOTES, &prune()).await.unwrap();
+    assert!(!report.is_complete());
+    assert_eq!(unreadable_keys(&report.unreadable), [tombstone.as_str()]);
     assert_eq!(keys(&backend, "notes/.history/a/").await, history);
     assert!(dir.path().join(&tombstone).exists());
     NOTES.restore::<u32>(&backend, &cipher, "a").await.unwrap_err();
@@ -698,13 +710,16 @@ async fn the_maintenance_of_the_other_collections_goes_on() {
             .await
             .unwrap();
     }
-    damage(dir.path(), &keys(&backend, "notes/.deleted/").await[0]);
+    let damaged = keys(&backend, "notes/.deleted/").await.remove(0);
+    damage(dir.path(), &damaged);
     tokio::time::sleep(Duration::from_millis(5)).await;
 
     let scanner = MaintenanceScanner::new(GcConfig::default().with_tombstone_purge_age(Duration::ZERO));
-    let error = scanner.run(&backend, &cipher, &[&NOTES, &OTHERS]).await.unwrap_err();
-    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
-    assert!(format!("{error:#}").contains("notes"), "{error:#}");
+    let reports = scanner.run(&backend, &cipher, &[&NOTES, &OTHERS]).await.unwrap();
+    assert_eq!(unreadable_keys(&reports[0].gc.unreadable), [damaged.as_str()]);
+    assert_eq!([reports[0].is_complete(), reports[1].is_complete()], [false, true]);
+    // What was done with the damaged collection isn't lost.
+    assert_eq!([reports[0].expiry.expired, reports[1].expiry.expired], [1, 1]);
     for collection in [&NOTES, &OTHERS] {
         assert!(collection.list_names(&backend).await.unwrap().is_empty());
     }

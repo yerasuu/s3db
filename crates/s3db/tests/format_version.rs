@@ -206,8 +206,12 @@ async fn a_newer_tombstone_is_refused_and_left() {
         let mut config = GcConfig::default();
         config.tombstone_retry_age = Duration::ZERO;
         config.tombstone_purge_age = Duration::ZERO;
-        // Whether it reports that as an error or not.
-        let _ = s3db::gc::sweep(&backend, &cipher, &USERS, &config).await;
+        let report = s3db::gc::sweep(&backend, &cipher, &USERS, &config).await.unwrap();
+        assert!(!report.is_complete(), "{engine:?}");
+        assert_eq!(report.unreadable.len(), 1, "{engine:?}: {report:?}");
+        assert_eq!(report.unreadable[0].key, TOMBSTONE, "{engine:?}");
+        // Not `Corrupt`, for which the remedy is to delete it.
+        assert_eq!(report.unreadable[0].kind, ErrorKind::Config, "{engine:?}");
 
         assert_eq!(backend.get(TOMBSTONE).await.unwrap(), before, "{engine:?}");
     }

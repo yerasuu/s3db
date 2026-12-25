@@ -4,7 +4,7 @@
 
 use s3db::cipher::SALT_LEN;
 use s3db::gc::sweep;
-use s3db::{Backend, Cipher, Collection, GcConfig, LocalBackend, LocalEngine, LocalParams};
+use s3db::{Backend, Cipher, Collection, ErrorKind, GcConfig, LocalBackend, LocalEngine, LocalParams};
 use std::time::Duration;
 
 #[tokio::test]
@@ -43,7 +43,7 @@ async fn sweep_prunes_a_deleted_entrys_history_but_keeps_it_restorable() {
         built.tombstone_purge_age = Duration::ZERO;
         built
     };
-    sweep(&backend, &cipher, &coll, &forget_tombstone).await.unwrap();
+    let _ = sweep(&backend, &cipher, &coll, &forget_tombstone).await.unwrap();
     assert!(coll.list_versions(&backend, "a").await.unwrap().is_empty());
 }
 
@@ -78,7 +78,14 @@ async fn an_unreadable_tombstone_does_not_stop_history_pruning() {
         built
     };
 
-    assert!(sweep(&backend, &cipher, &coll, &config).await.is_err());
+    let report = sweep(&backend, &cipher, &coll, &config).await.unwrap();
+    assert!(!report.is_complete());
+    assert_eq!(report.history_versions_pruned, 1);
+    // Once, although both of its versions ask for it.
+    let [unreadable] = &report.unreadable[..] else {
+        panic!("{report:?}");
+    };
+    assert_eq!((&unreadable.key, unreadable.kind), (&tombstone, ErrorKind::Corrupt));
 
     assert!(coll.list_versions(&backend, "a").await.unwrap().is_empty());
     assert_eq!(coll.list_versions(&backend, "0").await.unwrap().len(), 2);

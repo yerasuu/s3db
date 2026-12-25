@@ -22,7 +22,6 @@
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::collection::Collection;
-use crate::error::is_corrupt;
 use crate::gc::{self, GcConfig, GcReport};
 use crate::ttl::{self, ExpiryConfig, ExpiryReport};
 use anyhow::Result;
@@ -31,11 +30,17 @@ use std::time::SystemTime;
 /// One collection's maintenance outcome.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
+#[must_use = "what couldn't be read or finished is only reported here"]
 pub struct MaintenanceReport {
     pub gc: GcReport,
-    /// Look at its [`ExpiryReport::failures`]: they are no error of
-    /// [`MaintenanceScanner::run`].
     pub expiry: ExpiryReport,
+}
+
+impl MaintenanceReport {
+    /// `true` when both passes read and finished all they had to in this collection.
+    pub fn is_complete(&self) -> bool {
+        self.gc.is_complete() && self.expiry.is_complete()
+    }
 }
 
 pub struct MaintenanceScanner {
@@ -60,8 +65,12 @@ impl MaintenanceScanner {
 
     /// Runs every recurring pass over every collection in `collections`, in
     /// order, returning one [`MaintenanceReport`] per collection (same
-    /// order). An entry that couldn't be expired is not an error: it is in
-    /// [`ExpiryReport::failures`].
+    /// order).
+    ///
+    /// **Look at [`MaintenanceReport::is_complete`] of each.** An entry that couldn't be
+    /// expired is not an error, nor is a damaged object: they are in
+    /// [`ExpiryReport::failures`] and [`GcReport::unreadable`], and neither stops the
+    /// passes over the rest.
     ///
     /// Expiry runs before GC on purpose: a hard expiry leaves nothing for GC
     /// to do, but a *soft* one writes a tombstone, and running GC afterwards
@@ -70,11 +79,9 @@ impl MaintenanceScanner {
     ///
     /// # Errors
     ///
-    /// When the store fails: the passes that were left are not run. A damaged object
-    /// ([`ErrorKind::Corrupt`](crate::ErrorKind::Corrupt)) that fails the pass of one
-    /// collection doesn't stop the others, as every later run would meet it again: the
-    /// first such error is returned once they are done. To have the reports of the rest
-    /// then, call [`ttl::expire_due`] and [`gc::sweep`] for each collection instead.
+    /// When the store fails: the passes that were left are not run. To have the reports of
+    /// those that were, call [`ttl::expire_due`] and [`gc::sweep`] for each collection
+    /// instead.
     pub async fn run(
         &self,
         backend: &dyn Backend,
@@ -83,18 +90,11 @@ impl MaintenanceScanner {
     ) -> Result<Vec<MaintenanceReport>> {
         let now = SystemTime::now();
         let mut reports = Vec::with_capacity(collections.len());
-        let mut first_damaged = None;
         for collection in collections {
             let expiry = ttl::expire_due(backend, cipher, collection, now, &self.expiry_config).await?;
-            match gc::sweep(backend, cipher, collection, &self.gc_config).await {
-                Ok(gc) => reports.push(MaintenanceReport { gc, expiry }),
-                Err(error) if is_corrupt(&error) => {
-                    tracing::warn!(target: "s3db::maintenance", collection = %collection.prefix, cause = %crate::redact::cause(error.as_ref()), "a damaged object failed the sweep of a collection, going on with the others");
-                    first_damaged.get_or_insert(error.context(format!("sweeping {}", collection.prefix)));
-                }
-                Err(error) => return Err(error),
-            }
+            let gc = gc::sweep(backend, cipher, collection, &self.gc_config).await?;
+            reports.push(MaintenanceReport { gc, expiry });
         }
-        first_damaged.map_or(Ok(reports), Err)
+        Ok(reports)
     }
 }

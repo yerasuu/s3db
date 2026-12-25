@@ -31,7 +31,7 @@ async fn a_delete_during_the_history_sweep_stays_restorable() {
         built.history_max_age = Some(Duration::ZERO);
         built
     };
-    sweep(backend.as_ref(), &cipher, &WIDGETS, &config).await.unwrap();
+    let _ = sweep(backend.as_ref(), &cipher, &WIDGETS, &config).await.unwrap();
     // Not reached if the sweep leaves the archive alone.
     if backend.has_faults() {
         WIDGETS.delete(backend.as_ref(), &cipher, "a").await.unwrap();

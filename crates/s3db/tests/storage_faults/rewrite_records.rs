@@ -102,7 +102,7 @@ async fn late_delete(dir: &std::path::Path, steps: &'static [Step]) -> Bucket {
     for prefix in [MIGRATED, REENCRYPTED] {
         age_records(&bucket, prefix, 2).await;
     }
-    sweep_of(&bucket, &PLAIN).await;
+    let _ = sweep_of(&bucket, &PLAIN).await;
     for prefix in [MIGRATED, REENCRYPTED] {
         assert_eq!(records_at(b, prefix).await, Vec::<String>::new());
     }
@@ -294,11 +294,11 @@ async fn a_sweep_removes_the_records_of_a_reencrypt() {
     bucket.cipher = Arc::new(ring.cipher().unwrap());
 
     // A delete may still be on its way to storing its tombstone.
-    sweep_of(&bucket, &PLAIN).await;
+    let _ = sweep_of(&bucket, &PLAIN).await;
     assert_eq!(records_at(bucket.b(), REENCRYPTED).await.len(), 1);
 
     age_records(&bucket, REENCRYPTED, 2).await;
-    sweep_of(&bucket, &OTHER).await;
+    let _ = sweep_of(&bucket, &OTHER).await;
     assert_eq!(records_at(bucket.b(), REENCRYPTED).await, Vec::<String>::new());
     // What it leaves is an object like any other to the rest of the crate.
     assert!(reencrypt(bucket.b(), &ring, u64::MAX).await.unwrap().is_complete());
@@ -311,12 +311,12 @@ async fn a_sweep_keeps_the_records_that_a_delete_in_another_collection_needs() {
     let (bucket, _) = delete_during(dir.path(), &[Step::Reencrypt, Step::Reencrypt]).await;
     age_records(&bucket, REENCRYPTED, 2).await;
     stopped_for(&bucket, 3).await;
-    sweep_of(&bucket, &OTHER).await;
+    let _ = sweep_of(&bucket, &OTHER).await;
     assert_eq!(records_at(bucket.b(), REENCRYPTED).await.len(), 2);
 
     // Listing everything is too much to do in every sweep.
     bucket.backend.next(Op::List, "", Fault::Fail);
-    sweep_of(&bucket, &OTHER).await;
+    let _ = sweep_of(&bucket, &OTHER).await;
     assert!(bucket.backend.has_faults(), "it listed the bucket again");
 
     assert_eq!(sweep_of(&bucket, &PLAIN).await.tombstones_purged_now, 1);
@@ -333,10 +333,10 @@ async fn records_stay_if_it_cannot_be_noted_that_they_go() {
         age_records(&bucket, prefix, 2).await;
         let note = format!("{prefix}pruned.json");
         bucket.backend.next(Op::Put, &note, Fault::Fail);
-        sweep_of(&bucket, &PLAIN).await;
+        let _ = sweep_of(&bucket, &PLAIN).await;
         assert!(!bucket.backend.has_faults());
         assert_eq!(records_at(bucket.b(), prefix).await.len(), 1, "{prefix}");
-        sweep_of(&bucket, &PLAIN).await;
+        let _ = sweep_of(&bucket, &PLAIN).await;
         assert_eq!(records_at(bucket.b(), prefix).await, Vec::<String>::new(), "{prefix}");
     }
 }
@@ -370,7 +370,7 @@ async fn a_delete_of_such_an_entry_is_not_taken_for_done_without_the_record() {
         let dir = tempfile::tempdir().unwrap();
         let (bucket, _) = rewritten_long_after_its_record(dir.path(), steps).await;
         let before = records_at(bucket.b(), REENCRYPTED).await.len();
-        sweep_of(&bucket, &OTHER).await;
+        let _ = sweep_of(&bucket, &OTHER).await;
         assert_eq!(records_at(bucket.b(), REENCRYPTED).await.len(), before - 1);
         assert_in_doubt(&bucket).await;
     }
@@ -381,7 +381,7 @@ async fn a_delete_of_such_an_entry_is_not_taken_for_done_without_the_record() {
 async fn another_value_encrypted_again_stays_and_settles_such_a_delete() {
     let dir = tempfile::tempdir().unwrap();
     let (mut bucket, mut ring) = rewritten_long_after_its_record(dir.path(), REWRITTEN_LATE[0]).await;
-    sweep_of(&bucket, &OTHER).await;
+    let _ = sweep_of(&bucket, &OTHER).await;
     let full_name = "Another".to_string();
     bucket.write("a", &Old { full_name }).await;
     rotate(bucket.b(), &mut ring, "p9").await.unwrap();

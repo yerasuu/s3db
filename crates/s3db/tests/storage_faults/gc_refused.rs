@@ -254,3 +254,45 @@ async fn an_unreadable_lease_the_store_refuses_to_delete_is_an_error_and_the_nex
     assert!(forget().await.is_err());
     assert_eq!(forget().await.unwrap(), 1);
 }
+
+/// Unlike a damaged one, it may be read the next time, and nothing is known of it.
+#[tokio::test]
+async fn a_tombstone_the_store_does_not_return_is_an_error_of_the_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    create(&backend, &cipher, 1).await;
+    WIDGETS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+
+    backend.next(Op::Get, TOMBSTONE, Fault::Fail);
+    let failed = sweep(backend.as_ref(), &cipher, &WIDGETS, &GcConfig::default()).await;
+
+    let error = failed.unwrap_err();
+    assert!(format!("{error:#}").contains("injected"), "{error:#}");
+    assert!(sweep_now(&backend, &cipher).await.is_complete());
+}
+
+/// It could be read when the sweep began, so it is found out by the retry of its delete.
+#[tokio::test]
+async fn a_tombstone_damaged_while_it_is_settled_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    create(&backend, &cipher, 1).await;
+    backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
+    WIDGETS.delete(backend.as_ref(), &cipher, "a").await.unwrap_err();
+    let (tombstone, _) = backend.list_prefix("widgets/.deleted/").await.unwrap().remove(0);
+
+    let (other, key) = (backend.sibling(), tombstone.clone());
+    let damage = async move {
+        let (_, etag) = other.get(&key).await.unwrap();
+        let _ = other.put_cas(&key, b"damaged".to_vec(), etag.as_deref()).await.unwrap();
+    };
+    backend.next(Op::Put, TOMBSTONE, Fault::After(Box::pin(damage)));
+    let report = sweep_now(&backend, &cipher).await;
+
+    assert!(!report.is_complete());
+    assert_eq!(report.unreadable.len(), 1, "{report:?}");
+    assert_eq!(
+        (&report.unreadable[0].key, report.unreadable[0].kind),
+        (&tombstone, ErrorKind::Corrupt)
+    );
+}
