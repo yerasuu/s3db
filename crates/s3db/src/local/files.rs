@@ -60,7 +60,7 @@
 
 mod repair;
 
-use super::{DB_FILENAME, UNNUMBERED_PREFIX, clock_version, next_version, redb_backend, version_at};
+use super::{DB_FILENAME, MAX_VERSION, UNNUMBERED_PREFIX, clock_version, next_version, redb_backend, version_at};
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, clash, displaced, is_refused, permanent, refused};
 use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::config::LocalParams;
@@ -89,9 +89,6 @@ const FLOOR_KEY: &str = ".s3db-etag-floor";
 /// How much earlier than a file was written its time may say: some file systems keep it
 /// in steps of two seconds, rounded down.
 const FILE_TIME_STEP: Duration = Duration::from_secs(2);
-/// The highest version that one which is lost is taken to have been. No clock gives it,
-/// and a time or a counter out of all reason would use up the versions of the bucket.
-const MAX_LOST_VERSION: u64 = 1 << 62;
 /// How many keys [`FilesBackend::delete_many`] deletes at once — each
 /// delete takes its own `flock`, so a bit of overlap is still worth
 /// something even though this is all local disk (no network round trip to
@@ -136,7 +133,7 @@ fn highest_counter(root: &Path) -> Result<u64> {
         if path.to_str().is_some_and(|path| path.ends_with(REV_SUFFIX))
             && let Ok(counter) = std::fs::read_to_string(path)
             && let Ok(version) = counter.trim().parse::<u64>()
-            && version <= MAX_LOST_VERSION
+            && version <= MAX_VERSION
         {
             highest = highest.max(version);
         }
@@ -145,13 +142,13 @@ fn highest_counter(root: &Path) -> Result<u64> {
     Ok(highest)
 }
 
-/// A version no lower than those that the objects under `root` without a counter had from
-/// the clock, `0` if there are none.
+/// A version no lower than those that the objects under `root` without a counter, or with
+/// one above [`MAX_VERSION`], had from the clock, `0` if there are none.
 fn highest_lost(root: &Path) -> Result<u64> {
     let mut highest = 0;
     let _ = visit_files(root, |path| {
         if !path.file_name().and_then(|name| name.to_str()).is_some_and(is_reserved)
-            && !with_suffix(path, REV_SUFFIX).exists()
+            && lost_its_version(path)
             && let Ok(found) = std::fs::metadata(path)
         {
             highest = highest.max(version_by_time_of(&found));
@@ -159,6 +156,14 @@ fn highest_lost(root: &Path) -> Result<u64> {
         ControlFlow::Continue(())
     })?;
     Ok(highest)
+}
+
+/// Whether the object at `path` has no counter, or one above [`MAX_VERSION`].
+fn lost_its_version(path: &Path) -> bool {
+    match std::fs::read_to_string(with_suffix(path, REV_SUFFIX)) {
+        Ok(counter) => counter.trim().parse::<u64>().is_ok_and(|version| version > MAX_VERSION),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -535,7 +540,7 @@ impl FilesBackend {
     /// above it.
     async fn recorded_floor(&self) -> Result<Option<u64>> {
         match read_rev(&self.rev_path(FLOOR_KEY)).await {
-            Ok(floor) => Ok(Some(floor.unwrap_or(0))),
+            Ok(floor) => Ok(Some(floor.unwrap_or(0)).filter(|floor| *floor <= MAX_VERSION)),
             Err(e) if is_corrupt(&e) => Ok(None),
             Err(e) => Err(e),
         }
@@ -558,11 +563,14 @@ impl FilesBackend {
     /// floor read needs: a delete of this same key can't be half recorded,
     /// and the floor file itself is only ever replaced whole.
     ///
+    /// A `current` above [`MAX_VERSION`] is taken for lost. What it was before the damage
+    /// is covered by [`Self::lost_version`] or, if it was ahead of the clock, the floor.
+    ///
     /// The floor goes up with every version that is ahead of the clock, as they are after
     /// that was set back. Should this key lose its counter, neither the clock nor
     /// [`Self::lost_version`] would tell that it had them.
     async fn version_after(&self, key: &str, current: Option<u64>) -> Result<u64> {
-        let previous = match current {
+        let previous = match current.filter(|version| *version <= MAX_VERSION) {
             Some(version) => version,
             None => {
                 let floor = match self.recorded_floor().await? {
@@ -617,11 +625,11 @@ impl FilesBackend {
 
     /// [`Self::raise_floor`] with whatever version `key` has, or [`Self::lost_version`].
     /// An unreadable counter doesn't stop the delete, which is the only way to recover
-    /// that key.
+    /// that key. One above [`MAX_VERSION`] would leave no version for the keys created later.
     async fn record_deleted_version(&self, key: &str) -> Result<()> {
         let version = match read_rev(&self.rev_path(key)).await {
-            Ok(Some(version)) => version,
-            Ok(None) => self.lost_version(key).await?,
+            Ok(Some(version)) if version <= MAX_VERSION => version,
+            Ok(_) => self.lost_version(key).await?,
             Err(e) => {
                 tracing::warn!(target: "s3db::local::files", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "deleting a key with an unreadable version counter");
                 self.lost_version(key).await?
@@ -796,7 +804,7 @@ async fn version_when_written(path: &Path) -> Result<u64> {
 fn version_by_time_of(file: &std::fs::Metadata) -> u64 {
     let written = file.modified().ok();
     let version = written.and_then(|at| version_at(at.checked_add(FILE_TIME_STEP)?));
-    version.filter(|version| *version <= MAX_LOST_VERSION).unwrap_or(0)
+    version.filter(|version| *version <= MAX_VERSION).unwrap_or(0)
 }
 
 /// The etag of an object that has no version counter. Made from the body, so that it
@@ -1146,7 +1154,7 @@ impl Backend for FilesBackend {
         if !exists(&self.data_path(key)).await? {
             return Ok(Cas::Conflict);
         }
-        self.raise_floor(current).await?;
+        self.record_deleted_version(key).await?;
         self.remove_files(key).await?;
         drop(lock_file);
         Ok(Cas::Ok)

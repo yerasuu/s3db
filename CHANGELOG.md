@@ -689,6 +689,12 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
 - `files` engine: an entry can be replaced and deleted again when the record of when its
   version was archived, left by a write that didn't land, has a damaged version counter.
   Every `put`, `update` and `delete` of it failed. The record is written again.
+- `local` backends, both engines: an object whose version is a number that no clock gives
+  (above 2^62, from a damaged or hand-written `.s3dbrev`) can be replaced, and gets one of
+  the clock's again. With the highest there is, every write of it failed. Deleting one
+  recorded its number for the whole bucket, where nothing could be created any more: a
+  bucket left like that works again. `check_counters` and `repair_counters` have such a
+  counter in `CounterReport::damaged`, and such a record in `floor`.
 - `reindex`, on every kind of index: a damaged entry, or a damaged object in its place in
   the index, no longer leaves out the entries listed after it. They are indexed, and the
   damaged ones are in `ReindexReport::unreadable`.

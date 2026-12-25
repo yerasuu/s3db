@@ -39,7 +39,7 @@
 //! [`crate::index::SecondaryIndex::resolve_range`] uses.
 
 use super::shared_database::SharedDatabase;
-use super::{DB_FILENAME, files, next_version};
+use super::{DB_FILENAME, MAX_VERSION, clock_version, files, next_version};
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use crate::backend::{Backend, Cas, DeleteOutcome, permanent};
 use crate::config::LocalParams;
@@ -71,15 +71,29 @@ fn refusal(root: &std::path::Path) -> anyhow::Error {
     ))
 }
 
-/// The version the next write of `key` gets.
+/// The version the next write of `key` gets. A row can have one above [`MAX_VERSION`] from
+/// a damaged counter of the `files` engine: the version before the damage was one of the
+/// clock's, or of the floor's.
 fn version_after(table: &Table<&str, (u64, &[u8])>, floor: &Table<(), u64>, key: &str) -> Result<u64> {
-    match table.get(key).context("reading from redb")? {
-        Some(row) => next_version(row.value().0),
+    let current = table.get(key).context("reading from redb")?.map(|row| row.value().0);
+    match current.filter(|version| *version <= MAX_VERSION) {
+        Some(version) => next_version(version),
         None => next_version(read_floor(floor)?),
     }
 }
 
+/// The clock stands in for a floor above [`MAX_VERSION`], as the delete of a row with such a
+/// version left it: nothing could be created any more.
 fn read_floor(floor: &Table<(), u64>) -> Result<u64> {
+    let recorded = recorded_floor(floor)?;
+    Ok(if recorded <= MAX_VERSION {
+        recorded
+    } else {
+        clock_version()
+    })
+}
+
+fn recorded_floor(floor: &Table<(), u64>) -> Result<u64> {
     Ok(floor
         .get(())
         .context("reading the redb etag floor")?
@@ -87,8 +101,15 @@ fn read_floor(floor: &Table<(), u64>) -> Result<u64> {
 }
 
 fn raise_floor(floor: &mut Table<(), u64>, version: u64) -> Result<()> {
-    if version > read_floor(floor)? {
-        floor.insert((), version).context("writing the redb etag floor")?;
+    // What the version was before the damage can't be told, only that the clock is above it.
+    let version = if version <= MAX_VERSION {
+        version
+    } else {
+        clock_version()
+    };
+    let raised = version.max(read_floor(floor)?);
+    if raised != recorded_floor(floor)? {
+        floor.insert((), raised).context("writing the redb etag floor")?;
     }
     Ok(())
 }

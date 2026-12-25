@@ -41,6 +41,10 @@ const DB_FILENAME: &str = "s3db.redb";
 /// version number does.
 const UNNUMBERED_PREFIX: &str = "unnumbered-";
 
+/// The highest version there can be. No clock gives it, so a number above it is damage:
+/// counting on from one would use up those of the whole bucket.
+const MAX_VERSION: u64 = 1 << 62;
+
 /// Whether `etag` is of an object whose version number is lost, or was never stored.
 /// What names a version of that object by its number can't be told to mean this one or
 /// another.

@@ -2,10 +2,11 @@
 //! nothing in the bucket tells whether damage is one bad file or a disk that is failing.
 
 use super::{
-    DB_FILENAME, FILE_TIME_STEP, FLOOR_KEY, FilesBackend, MAX_LOST_VERSION, REV_SUFFIX, clock_version, holds_object,
-    is_reserved, read_rev, relative_key, visit_files, with_suffix, write_atomic,
+    DB_FILENAME, FILE_TIME_STEP, FLOOR_KEY, FilesBackend, REV_SUFFIX, clock_version, holds_object, is_reserved,
+    read_rev, relative_key, visit_files, with_suffix, write_atomic,
 };
 use crate::error::is_corrupt;
+use crate::local::MAX_VERSION;
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
@@ -16,8 +17,9 @@ use std::path::Path;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CounterReport {
-    /// Keys whose counter isn't a number, sorted. A delete that was cut off can have left
-    /// one without its object, which keeps that key from being created.
+    /// Keys whose counter isn't a number, or is one that no clock gives (above 2^62),
+    /// sorted. A delete that was cut off can have left one without its object, and if it
+    /// isn't a number that keeps the key from being created.
     pub damaged: Vec<String>,
     /// Keys of the objects without a counter, sorted. They work without it, and the next
     /// write gives them one.
@@ -136,7 +138,8 @@ impl FilesBackend {
         };
         let rev_path = self.rev_path(key);
         let fault = match read_rev(&rev_path).await {
-            Ok(Some(_)) => return Ok(None),
+            Ok(Some(version)) if version <= MAX_VERSION => return Ok(None),
+            Ok(Some(_)) => Fault::Damaged,
             Ok(None) if !holds_object(&self.data_path(key)).await? => return Ok(None),
             Ok(None) => Fault::Missing,
             Err(e) if is_corrupt(&e) => Fault::Damaged,
@@ -170,7 +173,8 @@ fn look_at(key: &str, path: &Path, found: &mut Found) {
     if let Some(counted) = key.strip_suffix(REV_SUFFIX).filter(|_| !has_counter) {
         let version = std::fs::read_to_string(path)
             .ok()
-            .and_then(|counter| counter.trim().parse().ok());
+            .and_then(|counter| counter.trim().parse().ok())
+            .filter(|version| *version <= MAX_VERSION);
         match version {
             Some(version) => found.saw(version),
             // Not an object's: `floor` in the report tells of it.
@@ -194,7 +198,7 @@ fn look_at(key: &str, path: &Path, found: &mut Found) {
 
 impl Found {
     fn saw(&mut self, version: u64) {
-        if version <= MAX_LOST_VERSION {
+        if version <= MAX_VERSION {
             self.highest = self.highest.max(version);
         }
     }
