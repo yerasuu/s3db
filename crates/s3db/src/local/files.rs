@@ -65,6 +65,8 @@ const LOCK_SUFFIX: &str = ".s3dblock";
 /// Prefix of the file a write fills before renaming it into place. A crash in
 /// between leaves it behind.
 pub(super) const TMP_PREFIX: &str = ".s3db-tmp-";
+/// How many random characters follow [`TMP_PREFIX`].
+const TMP_RANDOM_LEN: usize = 6;
 /// Names the floor's counter and lock files (`.s3db-etag-floor.s3dbrev`,
 /// `.s3db-etag-floor.s3dblock`) at the bucket root. Built from the sidecar
 /// suffixes so that listings, an older version's included, already skip them.
@@ -217,6 +219,25 @@ impl FilesBackend {
         Ok(holds_object(&self.data_path(key)).await? || exists(&self.rev_path(key)).await?)
     }
 
+    /// Fails, refused, if the file system can't hold the path of the temporary file
+    /// that a write of `key` fills. For who can't turn back by the time it writes.
+    async fn refuse_no_room(&self, key: &str) -> Result<()> {
+        if let Some(dir) = self.data_path(key).parent() {
+            // Of the length `tempfile` gives it, which makes the path absolute first.
+            // Too long a path is told before looking for it, so nothing has to be there.
+            let name = format!("{TMP_PREFIX}{}", "x".repeat(TMP_RANDOM_LEN));
+            let dir = if dir.is_absolute() {
+                dir.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .context("finding the current directory")?
+                    .join(dir)
+            };
+            metadata(&dir.join(name)).await?;
+        }
+        Ok(())
+    }
+
     /// Fails if `key` can't be created because a path is either a file or a
     /// directory: `a` and `a/b` can't both be objects, whether the other one is
     /// stored or about to be, in `batch` (sorted). A directory outlives the
@@ -324,6 +345,7 @@ impl FilesBackend {
         // and what was created before is seen here.
         let lock_file = lock_key(&self.lock_path(FLOOR_KEY), true).await?;
         for key in batch {
+            self.refuse_no_room(key).await?;
             self.refuse_clash(key, batch).await?;
             self.refuse_locked_above(key, batch).await?;
         }
@@ -572,8 +594,9 @@ async fn metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
 /// The error of a call on `path`, refused if no file can have that name: one
 /// too long (255 bytes at most on nearly every file system, a sidecar's suffix
 /// included) or with a NUL. The limit is the file system's, so it is learnt from
-/// its answer. A key's lock file is the first of its files that is opened, and
-/// the one with the longest name, so nothing of the key is stored by then.
+/// its answer. Nothing of the key is stored by then: the first of its files that a
+/// write opens is its lock, whose name is longer than those of its body and counter,
+/// and the next the temporary one of the body, see [`create_temp`].
 fn path_error(error: std::io::Error, path: &Path, doing: &str) -> anyhow::Error {
     let impossible =
         error.kind() == std::io::ErrorKind::InvalidFilename || path.as_os_str().as_encoded_bytes().contains(&0);
@@ -621,16 +644,23 @@ async fn fsync_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("syncing {}", dir.display()))
 }
 
+/// Creates the file in `dir` that a write fills. Its path can be too long where that
+/// of the key's lock is not: its name has 16 bytes, and that of the lock fewer if the
+/// key ends in a part of less than 7.
+fn create_temp(dir: &Path) -> Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(TMP_PREFIX)
+        .rand_bytes(TMP_RANDOM_LEN)
+        .tempfile_in(dir)
+        .map_err(|e| path_error(e, dir, "creating temp file in"))
+}
+
 /// Writes `bytes` to `path` via a temp-file-then-rename so a reader never
 /// sees a half-written file.
 async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("local storage path has no parent directory")?;
     create_dir_private(dir).await?;
-    let tmp = tempfile::Builder::new()
-        .prefix(TMP_PREFIX)
-        .tempfile_in(dir)
-        .with_context(|| format!("creating temp file in {}", dir.display()))?;
-    let tmp_path = tmp.into_temp_path();
+    let tmp_path = create_temp(dir)?.into_temp_path();
     fs::write(&tmp_path, bytes)
         .await
         .with_context(|| format!("writing {}", tmp_path.display()))?;
@@ -656,11 +686,7 @@ async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 async fn write_atomic_from_file(path: &Path, source: &Path) -> Result<()> {
     let dir = path.parent().context("local storage path has no parent directory")?;
     create_dir_private(dir).await?;
-    let tmp = tempfile::Builder::new()
-        .prefix(TMP_PREFIX)
-        .tempfile_in(dir)
-        .with_context(|| format!("creating temp file in {}", dir.display()))?;
-    let tmp_path = tmp.into_temp_path();
+    let tmp_path = create_temp(dir)?.into_temp_path();
     {
         let mut src = File::open(source)
             .await
@@ -765,6 +791,7 @@ impl Backend for FilesBackend {
             ensure_creatable(key)?;
         }
         if let Some(batch) = crate::backend::committing() {
+            self.refuse_no_room(key).await?;
             self.refuse_clash(key, &batch).await?;
         }
         let Some(lock_file) = self.lock_existing(key, false).await? else {

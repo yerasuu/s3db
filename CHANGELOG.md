@@ -456,6 +456,12 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   more per queued creation, one for each `/` in its key. Deletes that keep no
   copy, such as `delete_without_archive` or those of index claims, stores with
   SSE-KMS, and history already pruned are not covered: see the `spool` module.
+- `files` engine: a write whose temporary file would have a path over the system's
+  limit (4095 bytes on Linux) is now `ErrorKind::Refused`, like any other key too long
+  for the file system. It happened up to 6 bytes below the limit with a key ending in a
+  part of less than 7 bytes (`…/k`), or further below if the bucket is a relative path.
+  The error looked like a passing one, so it was retried, counted by the circuit
+  breaker and queued in the spool for good.
 - `RetryBackend`: a `delete_cas` that had to be retried, and whose outcome can't be
   read back, is now an error. It was reported as `Cas::Conflict`, which says the key
   was not the expected version, so nothing was deleted by this call.
@@ -501,6 +507,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   them. Its value is set aside as above and the transaction finished. A `SpooledBackend` built by
   hand may still hold that write and deliver it once the path is free: look at
   the key before resolving the object.
+- `files` engine: a `run_update` with a key too close to the path limit to be written
+  (see Backends) fails and writes nothing. It committed, left the other keys written
+  and returned `Unfinished`, and no sweep could finish it.
 - `files` engine: a `run_update` creating `a` while something else creates `a/b`,
   or the other way round, no longer commits a value it can't write, which stayed
   locked or was set aside. One of the two wins. A `run_update` that loses writes
