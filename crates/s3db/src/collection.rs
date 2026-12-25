@@ -1571,11 +1571,16 @@ impl Collection {
     /// # Errors
     ///
     /// When the listing fails or any tombstone can't be read: the first such
-    /// failure, after every one of them was tried and logged.
+    /// failure, after every one of them was tried and logged. The error says the name
+    /// it is of, which takes a listing of the creation times, and one of the whole
+    /// history if it isn't there. An entry deleted with [`Self::delete_without_archive`]
+    /// may have left neither: then it only says the key.
     pub async fn list_tombstones(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<Vec<(String, Tombstone)>> {
         let mut out = Vec::new();
         let mut first_failure = None;
-        for mut filings in tombstones::load_all(backend, cipher, self).await? {
+        let mut all = tombstones::load_all(backend, cipher, self).await?;
+        self.name_unreadable(backend, &mut all).await;
+        for mut filings in all {
             // A later one may have been stored after the listing.
             if filings.is_changing
                 && let Some(name) = filings.name().map(str::to_string)
@@ -1595,6 +1600,28 @@ impl Collection {
             }
         }
         first_failure.map_or(Ok(out), Err)
+    }
+
+    /// Says whose the tombstones in `all` are that can't be read, and so don't tell: by
+    /// the names that were created here or have an archived version. That is nearly
+    /// every one ever deleted, the rest being known only by the key of its tombstone.
+    /// The history is only listed for those the creation times don't have.
+    async fn name_unreadable(&self, backend: &dyn Backend, all: &mut [Filings]) {
+        for by_creation in [true, false] {
+            if all.iter().all(|filings| filings.name().is_some()) {
+                return;
+            }
+            let names = if by_creation {
+                self.created_names(backend).await
+            } else {
+                self.list_history_names(backend).await
+            };
+            // It only makes an error say more, so failing here is none.
+            let Ok(names) = names else { continue };
+            for filings in all.iter_mut().filter(|filings| filings.name().is_none()) {
+                filings.find_name(&names);
+            }
+        }
     }
 
     /// The error says whose it is, and only goes out at debug level.

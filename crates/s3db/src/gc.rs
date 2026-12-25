@@ -188,10 +188,11 @@ pub struct GcReport {
 ///
 /// A tombstone that can't be read doesn't stop the rest of the sweep: the first
 /// such failure is returned once it is over. The history of that entry is kept,
-/// since nothing tells which version [`Collection::restore`] needs. The same goes
-/// for an entry that the store has and can't give ([`crate::ErrorKind::Corrupt`], as
-/// the `files` engine with a damaged version counter): nothing tells which of its
-/// versions is the live one.
+/// since nothing tells which version [`Collection::restore`] needs. The error says the
+/// key of the tombstone, and [`Collection::list_tombstones`] the name it is of. The
+/// same goes for the history of an entry that the store has and can't give
+/// ([`crate::ErrorKind::Corrupt`], as the `files` engine with a damaged version
+/// counter): nothing tells which of its versions is the live one.
 ///
 /// A tombstone whose delete or removal the backend refuses is not an error, nor is
 /// an archived version it doesn't remove or date: they show in the [`GcReport`],

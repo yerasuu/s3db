@@ -47,7 +47,7 @@ use crate::payload::{delete_confirmed, delete_unchanged, encode, list_all_keys, 
 use crate::record_format::decode_readable;
 use anyhow::{Context, Result, anyhow};
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const DIR: &str = "/.deleted/";
 const BY_HASH: &str = ".by-hash/";
@@ -303,6 +303,15 @@ impl Filings {
 
     pub(crate) fn name(&self) -> Option<&str> {
         self.name.as_deref()
+    }
+
+    /// Finds whose they are among `names`, by the hash in their key.
+    pub(crate) fn find_name(&mut self, names: &BTreeSet<String>) {
+        let hash = self.filed.iter().find_map(|filed| match parse_key(&filed.key)?.1 {
+            Place::Own { name_hash, .. } => Some(name_hash),
+            Place::Shared { .. } => None,
+        });
+        self.name = hash.and_then(|hash| names.iter().find(|name| digest(name.as_bytes()) == hash).cloned());
     }
 
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &Filed> {

@@ -375,3 +375,35 @@ async fn a_tombstone_that_changes_while_it_is_forgotten_goes_all_the_same() {
     assert!(!backend.has_faults());
     assert!(keys(b).await.is_empty());
 }
+
+/// Its key only has a hash of the name.
+#[tokio::test]
+async fn a_tombstone_that_does_not_open_says_whose_it_is() {
+    for recorded in ["creation and history", "history", "nothing"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        let b = backend.as_ref();
+        let name = "someone/else";
+        for name in ["a", name] {
+            assert_eq!(USERS.put(b, &cipher, name, &1u32, None).await.unwrap(), Cas::Ok);
+        }
+        if recorded == "nothing" {
+            USERS.delete_without_archive(b, &cipher, name).await.unwrap();
+        } else {
+            USERS.delete(b, &cipher, name).await.unwrap();
+        }
+        if recorded != "creation and history" {
+            let _ = b.delete("users/.created/someone/else.json").await.unwrap();
+        }
+        let key = keys(b).await.remove(0);
+        let (_, etag) = b.get(&key).await.unwrap();
+        let damaged = b.put_cas(&key, b"damaged".to_vec(), etag.as_deref()).await;
+        assert_eq!(damaged.unwrap(), Cas::Ok);
+
+        let error = USERS.list_tombstones(b, &cipher).await.unwrap_err();
+        let whose = if recorded == "nothing" { &key } else { name };
+        let expected = format!("reading the tombstone of {whose}");
+        assert_eq!(error.to_string(), expected, "{recorded}");
+        assert!(format!("{error:#}").contains(&key), "{error:#}");
+    }
+}

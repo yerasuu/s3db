@@ -185,8 +185,8 @@
 
 - `Collection::forget_tombstone` returns `bool`, whether it removed the tombstone,
   and an error if the delete was refused or not confirmed. It used to answer `Ok(())`
-  whatever happened. `GcReport` has a new public field, `tombstones_forget_failed`: code that
-  builds or destructures one has to name it.
+  whatever happened. `GcReport` has two new public fields, `tombstones_forget_failed` and
+  `tombstones_replaced`: code that builds or destructures one has to name them.
 
 - `Collection::forget_history_version` returns `bool`, whether there was such a version
   to remove, and an error if its delete was refused or not confirmed: the version may
@@ -688,6 +688,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - `compat::apply` moving the tombstone of a name while `Collection::restore`,
   `forget_tombstone` or a backup restore removes it no longer leaves a copy, which called
   the entry deleted. Those calls take one more read for a tombstone of v0.7.1 or older.
+- `Collection::list_tombstones` says in its error the name of the deleted entry whose
+  tombstone can't be read, and not only its key, which has a hash of it. When there is
+  such a tombstone it lists the creation times for that, and the history if needed.
 - Requests: `delete` lists the tombstones of the name where it read one, and sends one
   more request if there were any. `restore`, `forget_tombstone` and
   `retry_pending_purge` need one read and one listing more. So does each archived version that a sweep prunes, and
