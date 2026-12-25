@@ -50,6 +50,7 @@ mod fingerprint;
 pub mod gc;
 pub mod hashed_copy;
 pub mod health;
+mod history_times;
 pub mod index;
 pub mod index_hash;
 pub mod key_rotation;

@@ -8,11 +8,11 @@ use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::error::ErrorKind;
+use crate::history_times::TimeRecord;
 use crate::migrate::rewrites::{Deleted, Lineage, lineage};
 use crate::naming::{ensure_creatable, validate_path};
 use crate::payload::{
-    decode, delete_best_effort, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, open_json,
-    put_json,
+    decode, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, open_json, put_json,
 };
 use crate::record_format::{RecordFormat, decode_readable, ensure_known};
 use crate::tombstones::{self, Filed, Filings};
@@ -144,7 +144,7 @@ pub(crate) enum StoredTimes {
     Missing,
     Found {
         times: HistoryTimestamp,
-        etag: String,
+        record: TimeRecord,
     },
     /// Damaged or sealed under another key, which can't be told apart.
     Damaged(anyhow::Error),
@@ -153,18 +153,20 @@ pub(crate) enum StoredTimes {
 }
 
 impl StoredTimes {
-    /// Of the object read at `key`.
-    fn open(key: &str, (sealed, etag): (Vec<u8>, Option<String>), cipher: &Cipher) -> Self {
+    fn open(record: TimeRecord, cipher: &Cipher) -> Self {
+        let TimeRecord { key, sealed, etag } = &record;
+        if etag.is_none() {
+            return StoredTimes::Missing;
+        }
         // Asked first: the decoding error of a later format would only say that the
         // record is invalid.
-        if let Ok(plain) = cipher.open(key, &sealed)
+        if let Ok(plain) = cipher.open(key, sealed)
             && let Err(error) = ensure_known(key, &plain)
         {
             return StoredTimes::NewerFormat(error);
         }
-        match open_json::<HistoryTimestamp>(key, (sealed, etag), cipher) {
-            Ok((times, Some(etag))) => StoredTimes::Found { times, etag },
-            Ok((_, None)) => StoredTimes::Missing,
+        match open_json::<HistoryTimestamp>(key, (sealed.clone(), etag.clone()), cipher) {
+            Ok((times, _)) => StoredTimes::Found { times, record },
             Err(error) => StoredTimes::Damaged(ErrorKind::Corrupt.tag(error)),
         }
     }
@@ -1075,7 +1077,13 @@ impl Collection {
         etag: &str,
     ) -> Result<Option<u64>> {
         let key = self.history_timestamp_key(name, etag)?;
-        Ok(match StoredTimes::open(&key, backend.get(&key).await?, cipher) {
+        let (sealed, record_etag) = backend.get(&key).await?;
+        let record = TimeRecord {
+            key,
+            sealed,
+            etag: record_etag,
+        };
+        Ok(match StoredTimes::open(record, cipher) {
             StoredTimes::Found { times, .. } => times.first_seen_at_ms.is_none().then_some(times.archived_at_ms),
             StoredTimes::Missing => None,
             StoredTimes::Damaged(error) | StoredTimes::NewerFormat(error) => {
@@ -1128,9 +1136,7 @@ impl Collection {
         name: &str,
         etag: &str,
     ) -> Result<StoredTimes> {
-        let key = self.history_timestamp_key(name, etag)?;
-        let found = backend.get_uncached(&key).await?;
-        Ok(StoredTimes::open(&key, found, cipher))
+        Ok(StoredTimes::open(self.find_times(backend, name, etag).await?, cipher))
     }
 
     /// Soft-delete: archives whatever value currently lives at `name` (so
@@ -1737,6 +1743,10 @@ impl Collection {
     /// a time record left without its version is removed all the same. Two calls
     /// for one version at the same time may both answer `true`.
     ///
+    /// If restoring a backup brings that version back meanwhile, it keeps its time.
+    /// One exception: on a store without conditional deletes, where a sweep had given
+    /// the version a time for want of its own, it may be left with that one.
+    ///
     /// Failing to remove the time record is no error: it holds nothing of the
     /// value, and calling this again removes it, as does [`crate::gc::sweep`] with
     /// [`crate::GcConfig::history_max_age`].
@@ -1747,8 +1757,24 @@ impl Collection {
     /// delete: it may still be there. Its time is kept then, so that
     /// [`crate::gc::sweep`] can still tell its age and tries again.
     pub async fn forget_history_version(&self, backend: &dyn Backend, name: &str, version: &str) -> Result<bool> {
+        let was_there = self.forget_archive(backend, name, version).await?;
+        // Read only now: the less time until it is deleted, the less can be written
+        // over it meanwhile. That matters if a sweep made it up, which can't be told
+        // without the cipher, and the store has no conditional delete.
+        let forgotten = match self.find_times(backend, name, version).await {
+            Ok(times) => self.forget_times(backend, name, version, times, false).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = forgotten {
+            tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't remove the time of an archived version that is gone");
+        }
+        Ok(was_there)
+    }
+
+    /// The part of [`Self::forget_history_version`] for the version itself. Its time
+    /// is left without it.
+    pub(crate) async fn forget_archive(&self, backend: &dyn Backend, name: &str, version: &str) -> Result<bool> {
         let key = self.history_key(name, version)?;
-        let timestamp_key = self.history_timestamp_key(name, version)?;
         // A delete is confirmed for an absent key too. Listed instead of read, so
         // as not to download a value only to delete it.
         let found = backend
@@ -1756,7 +1782,6 @@ impl Collection {
             .await
             .with_context(|| format!("looking for {key} before deleting it"))?;
         delete_confirmed(backend, &key).await?;
-        delete_best_effort(backend, &timestamp_key).await;
         Ok(found.entries.first().is_some_and(|(first, _)| *first == key))
     }
 

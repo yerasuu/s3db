@@ -3,7 +3,9 @@
 
 use crate::faulty::{Fault, Faulty, Op, Unconditional};
 use anyhow::Result;
-use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_collection, restore_collection};
+use s3db::backup::{
+    BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
+};
 use s3db::gc::sweep;
 use s3db::{Backend, Cas, Cipher, Collection, CompressionStrategy, ErrorKind, GcConfig, GcReport, ReadSnapshot};
 use serde_json::json;
@@ -374,6 +376,110 @@ async fn without_conditional_deletes_a_time_a_restore_would_replace_stays() {
     sweep_older_than(&backend, &cipher, Duration::ZERO).await;
 
     assert!(exists(&backend, &time_key(&version)).await);
+}
+
+async fn back_up(live: &dyn Backend, backup: &dyn Backend, cipher: &Cipher) {
+    backup_collection(
+        Source::new(live, cipher),
+        Destination::new(backup, cipher),
+        &WIDGETS,
+        "daily",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn bring_back(backup: &dyn Backend, dest: &dyn Backend, cipher: &Cipher) {
+    restore_collection(
+        Source::new(backup, cipher),
+        Destination::new(dest, cipher),
+        &WIDGETS,
+        "daily",
+        RestoreOptions::default().on_existing(OnExisting::Overwrite),
+    )
+    .await
+    .unwrap();
+}
+
+/// The restore finds the time still there and counts on it.
+#[tokio::test]
+async fn a_version_restored_while_it_is_pruned_keeps_its_time() {
+    for (by_sweep, conditional) in [(true, false), (false, false), (true, true), (false, true)] {
+        let case = format!("by a sweep: {by_sweep}, conditional deletes: {conditional}");
+        let dir = tempfile::tempdir().unwrap();
+        let (inner, cipher) = Faulty::new(&dir.path().join("live"));
+        let version = overwritten(inner.as_ref(), &cipher).await;
+        let archived_at = time_of(inner.as_ref(), &cipher, &version).await;
+        assert!(archived_at.is_some());
+        let (backup, _) = Faulty::new(&dir.path().join("backup"));
+        back_up(inner.as_ref(), backup.as_ref(), &cipher).await;
+
+        let (other, other_cipher) = (inner.sibling(), Arc::clone(&cipher));
+        let restores = async move { bring_back(backup.as_ref(), other.as_ref(), &other_cipher).await };
+        let op = if conditional { Op::DeleteCas } else { Op::Delete };
+        inner.next(op, &time_key(&version), Fault::After(Box::pin(restores)));
+        let backend: Arc<dyn Backend> = if conditional {
+            Arc::clone(&inner) as _
+        } else {
+            Arc::new(Unconditional(Arc::clone(&inner)))
+        };
+        if by_sweep {
+            let report = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+            assert_eq!(report.history_versions_pruned, 1, "{case}");
+        } else {
+            let removed = WIDGETS.forget_history_version(backend.as_ref(), "a", &version).await;
+            assert!(removed.unwrap(), "{case}");
+        }
+
+        assert!(!inner.has_faults(), "{case}: the race was never set up");
+        assert!(exists(backend.as_ref(), &value_key(&version)).await, "{case}");
+        assert_eq!(
+            time_of(backend.as_ref(), &cipher, &version).await,
+            archived_at,
+            "{case}"
+        );
+    }
+}
+
+/// The time there is one a sweep made up, which gives way to the backup's.
+#[tokio::test]
+async fn a_version_dated_by_a_sweep_and_restored_while_it_is_pruned_gets_its_own_time() {
+    for conditional in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (inner, cipher) = Faulty::new(&dir.path().join("live"));
+        let version = overwritten(inner.as_ref(), &cipher).await;
+        let archived_at = time_of(inner.as_ref(), &cipher, &version).await;
+        let (backup, _) = Faulty::new(&dir.path().join("backup"));
+        back_up(inner.as_ref(), backup.as_ref(), &cipher).await;
+        remove(inner.as_ref(), &time_key(&version)).await;
+        let found = sweep_older_than(inner.as_ref(), &cipher, HOUR).await;
+        assert_eq!(found.history_versions_dated, 1);
+
+        // Behind the delete of the value, and before anything looks for it again.
+        let (other, other_cipher) = (inner.sibling(), Arc::clone(&cipher));
+        let restores = async move { bring_back(backup.as_ref(), other.as_ref(), &other_cipher).await };
+        let (op, backend): (_, Arc<dyn Backend>) = if conditional {
+            (Op::DeleteCas, Arc::clone(&inner) as _)
+        } else {
+            (Op::Get, Arc::new(Unconditional(Arc::clone(&inner))))
+        };
+        let at = if conditional {
+            time_key(&version)
+        } else {
+            value_key(&version)
+        };
+        inner.next(op, &at, Fault::After(Box::pin(restores)));
+        let report = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+
+        assert_eq!(report.history_versions_pruned, 1, "{conditional}");
+        assert!(!inner.has_faults(), "{conditional}: the race was never set up");
+        assert_eq!(
+            time_of(backend.as_ref(), &cipher, &version).await,
+            archived_at,
+            "{conditional}"
+        );
+    }
 }
 
 async fn overwrite(backend: &dyn Backend, key: &str, body: Vec<u8>) {

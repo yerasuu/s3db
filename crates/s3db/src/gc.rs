@@ -20,12 +20,12 @@
 //! like this one are meant to share a single pass instead of each scanning
 //! independently).
 
-use crate::backend::{Backend, Cas, is_permanent};
+use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{Collection, HistoryTimestamp, Retried, StoredTimes};
 use crate::migrate::rewrites::prune;
-use crate::payload::{delete_confirmed, put_json};
+use crate::payload::put_json;
 use crate::snapshot;
 use crate::tombstones::{self, Filed, Filings};
 use anyhow::Result;
@@ -235,8 +235,8 @@ pub async fn sweep(
                 }
                 // Every read that a version is pruned by is uncached: another
                 // process may have archived or deleted the entry since.
-                let times = match collection.stored_times(backend, cipher, &name, &version).await? {
-                    StoredTimes::Found { times, .. } => times,
+                let (times, record) = match collection.stored_times(backend, cipher, &name, &version).await? {
+                    StoredTimes::Found { times, record } => (times, record),
                     StoredTimes::Missing => {
                         match date_version(backend, cipher, collection, &name, &version).await {
                             Ok(Cas::Ok) => report.history_versions_dated += 1,
@@ -278,9 +278,18 @@ pub async fn sweep(
                 if filings.name_version(&version) {
                     continue;
                 }
-                match collection.forget_history_version(backend, &name, &version).await {
-                    Ok(true) => report.history_versions_pruned += 1,
-                    Ok(false) => {} // another sweep got here first
+                match collection.forget_archive(backend, &name, &version).await {
+                    Ok(was_there) => {
+                        // If not, another sweep got here first.
+                        report.history_versions_pruned += usize::from(was_there);
+                        let is_made_up = times.first_seen_at_ms.is_some();
+                        if let Err(error) = collection
+                            .forget_times(backend, &name, &version, record, is_made_up)
+                            .await
+                        {
+                            warn_time_left(collection, &name, &error);
+                        }
+                    }
                     Err(error) => {
                         report.history_versions_prune_failed += 1;
                         tracing::warn!(target: "s3db::gc", collection = %collection.prefix, name = %crate::redact::name(&name), cause = %crate::redact::cause(error.as_ref()), "couldn't remove an old archived version");
@@ -292,11 +301,22 @@ pub async fn sweep(
                     // The age is what keeps a record from the future, by the clock
                     // of another machine: a writer leaves such a one as it is.
                     // That of the live version is the next one to be moved up.
-                    Ok(StoredTimes::Found { times, etag })
+                    Ok(StoredTimes::Found { times, record })
                         if now_ms().saturating_sub(times.aged_from_ms()) > max_age_ms
                             && live_etag.as_ref() != Some(&version) =>
                     {
-                        forget_orphan_time(backend, cipher, collection, &name, &version, (&times, &etag)).await
+                        // Read before looking for the value, which is the order that
+                        // `forget_times` counts on.
+                        match collection.is_archived(backend, &name, &version).await {
+                            Ok(true) => Ok(()),
+                            Ok(false) => {
+                                let is_made_up = times.first_seen_at_ms.is_some();
+                                collection
+                                    .forget_times(backend, &name, &version, record, is_made_up)
+                                    .await
+                            }
+                            Err(error) => Err(error),
+                        }
                     }
                     Ok(StoredTimes::Found { .. } | StoredTimes::Missing) => Ok(()),
                     Ok(StoredTimes::Damaged(error)) => {
@@ -312,7 +332,7 @@ pub async fn sweep(
                     Err(error) => Err(error),
                 };
                 if let Err(error) = forgotten {
-                    tracing::warn!(target: "s3db::gc", collection = %collection.prefix, name = %crate::redact::name(&name), cause = %crate::redact::cause(error.as_ref()), "couldn't remove the time of an archived version that is gone");
+                    warn_time_left(collection, &name, &error);
                 }
             }
         }
@@ -410,50 +430,11 @@ fn warn_unreadable_time(collection: &Collection, name: &str, error: &anyhow::Err
     tracing::warn!(target: "s3db::gc", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't read the time of an archived version, kept as it is");
 }
 
+fn warn_time_left(collection: &Collection, name: &str, error: &anyhow::Error) {
+    tracing::warn!(target: "s3db::gc", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't remove the time of an archived version that is gone");
+}
+
 /// Apart from [`warn_unreadable_time`], whose remedy would delete a good record.
 fn warn_newer_time(collection: &Collection, name: &str, error: &anyhow::Error) {
     tracing::warn!(target: "s3db::gc", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "a newer version of s3db wrote the time of an archived version, kept as it is: sweep with that version");
-}
-
-/// Deletes the time of a `version` that isn't there and wasn't live before `found`,
-/// its record and etag, was read.
-///
-/// The value may be archived again under that same version meanwhile. Whoever
-/// does it stores the value first and then writes its own time over this one,
-/// so the order here is the opposite: the record is read before looking for the
-/// value, and deleted only as it was read.
-///
-/// Without a conditional delete a plain one does, because here nobody has a new time
-/// to write. No two sealed objects are the same, with encryption disabled either, so
-/// this version doesn't go live again. Whoever replaced it had stored its archive
-/// before that, so the one missing now was removed on purpose. What can still come is
-/// the archive out of a backup, and that keeps the time it finds. Only one that a
-/// sweep made up gives way to the backup's, which the delete could take: it stays.
-async fn forget_orphan_time(
-    backend: &dyn Backend,
-    cipher: &Cipher,
-    collection: &Collection,
-    name: &str,
-    version: &str,
-    found: (&HistoryTimestamp, &str),
-) -> Result<()> {
-    let (times, etag) = found;
-    let key = collection.history_timestamp_key(name, version)?;
-    let archive_key = collection.history_key(name, version)?;
-    if backend.get_uncached(&archive_key).await?.1.is_some() {
-        return Ok(());
-    }
-    let deleted = match backend.delete_cas(&key, etag).await {
-        Err(error) if is_permanent(&error) && times.first_seen_at_ms.is_none() => {
-            delete_confirmed(backend, &key).await.map(|()| Cas::Ok)
-        }
-        deleted => deleted,
-    };
-    // A restore that brings the version back keeps the time it finds, so this may
-    // have been deleted after it counted on it. Also after an error, which may
-    // only be a lost reply.
-    if !matches!(deleted, Ok(Cas::Conflict)) && backend.get_uncached(&archive_key).await?.1.is_some() {
-        let _ = put_json(backend, &key, times, None, cipher).await?;
-    }
-    deleted.map(|_| ())
 }

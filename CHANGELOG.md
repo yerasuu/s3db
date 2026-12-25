@@ -597,6 +597,13 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   that is gone again. The exception there is a time that a sweep wrote for a version
   that had none: restoring a backup may replace it at that moment, so it stays, with a
   warning in the log.
+- `gc::sweep` and `Collection::forget_history_version`: an archived version that a
+  backup restore brings back while it is being removed keeps the record of when it was
+  archived. The restore found that record still there and counted on it, and then it was
+  deleted. It is now deleted conditionally, and put back if the version is there again.
+  On a store without conditional deletes (R2, MinIO) `gc::sweep` leaves a time that a
+  sweep wrote for a version that had none, as above. Each version removed costs one
+  more read, and `forget_history_version` two.
 
 - `gc::sweep` with `history_max_age` set no longer stops with an error at a record of
   when a version was archived that can't be read: damaged, sealed under another key or
