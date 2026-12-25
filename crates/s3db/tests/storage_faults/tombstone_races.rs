@@ -310,3 +310,68 @@ async fn an_interrupted_move_is_finished_with_the_copy_as_it_is() {
     assert_eq!(keys(b).await, [copy.as_str()]);
     assert_eq!(record(b, &cipher, &copy).await["purge_state"], "Purged");
 }
+
+#[tokio::test]
+async fn only_one_of_two_calls_at_once_forgets_a_tombstone() {
+    for of_v0_7_1 in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        let b = backend.as_ref();
+        if of_v0_7_1 {
+            deleted_by_v0_7_1(b, &cipher).await;
+        } else {
+            write(b, &cipher, 1).await;
+            USERS.delete(b, &cipher, "a").await.unwrap();
+        }
+        let (other, other_cipher) = (backend.sibling(), cipher.clone());
+        let first = async move {
+            let forgotten = USERS.forget_tombstone(other.as_ref(), &other_cipher, "a").await;
+            assert!(forgotten.unwrap());
+        };
+        // Once both have read it.
+        let key = keys(b).await.remove(0);
+        backend.next(Op::DeleteCas, &key, Fault::After(Box::pin(first)));
+        assert!(!USERS.forget_tombstone(b, &cipher, "a").await.unwrap());
+        assert!(!backend.has_faults());
+    }
+}
+
+#[tokio::test]
+async fn only_one_of_two_sweeps_at_once_counts_a_tombstone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let b = backend.as_ref();
+    write(b, &cipher, 1).await;
+    USERS.delete(b, &cipher, "a").await.unwrap();
+    let (other, other_cipher) = (backend.sibling(), cipher.clone());
+    let first = async move {
+        let report = sweep_with(other.as_ref(), &other_cipher, Duration::ZERO, Duration::ZERO).await;
+        assert_eq!(report.tombstones_forgotten, 1);
+    };
+    backend.next(Op::DeleteCas, OWN, Fault::After(Box::pin(first)));
+    let report = sweep_with(b, &cipher, Duration::ZERO, Duration::ZERO).await;
+    assert!(!backend.has_faults());
+    assert_eq!(report, GcReport::default());
+}
+
+/// Sealed again while the call was at it, it is still the tombstone of that delete.
+#[tokio::test]
+async fn a_tombstone_that_changes_while_it_is_forgotten_goes_all_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let b = backend.as_ref();
+    write(b, &cipher, 1).await;
+    USERS.delete(b, &cipher, "a").await.unwrap();
+    let (other, other_cipher) = (backend.sibling(), cipher.clone());
+    let key = keys(b).await.remove(0);
+    let reseal = async move {
+        let same = record(other.as_ref(), &other_cipher, &key).await;
+        let (_, etag) = other.get(&key).await.unwrap();
+        let stored = put_json(other.as_ref(), &key, &same, etag.as_deref(), &other_cipher).await;
+        assert_eq!(stored.unwrap(), Cas::Ok);
+    };
+    backend.next(Op::DeleteCas, OWN, Fault::After(Box::pin(reseal)));
+    assert!(USERS.forget_tombstone(b, &cipher, "a").await.unwrap());
+    assert!(!backend.has_faults());
+    assert!(keys(b).await.is_empty());
+}

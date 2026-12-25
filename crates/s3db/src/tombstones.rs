@@ -165,67 +165,67 @@ impl Filed {
             && ours.restore_etag != theirs.restore_etag
     }
 
-    /// Deletes it. A shared key may be another delete's by now, if a release up to
-    /// v0.7.1 still writes to the bucket: that one stays.
-    pub(crate) async fn remove(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
-        if self.is_shared {
-            return remove_shared(backend, cipher, self).await;
+    /// Deletes it. `false` if it was gone already: of several calls for one tombstone,
+    /// only one gets `true`. On a store without conditional deletes, all those that are
+    /// at it at the same time may.
+    ///
+    /// A shared key may be another delete's by now, if a release up to v0.7.1 still
+    /// writes to the bucket: that one stays, and it is `false` too.
+    pub(crate) async fn remove(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<bool> {
+        let mut etag = self.etag.clone();
+        for _ in 0..MAX_UPDATE_ATTEMPTS {
+            let Some(expected) = etag else {
+                // The store has it and can't tell its version, so no delete that is
+                // conditional on one can ever land.
+                delete_confirmed(backend, &self.key).await?;
+                return Ok(true);
+            };
+            match backend.delete_cas(&self.key, &expected).await {
+                Ok(Cas::Ok) => return Ok(true),
+                Ok(Cas::Conflict) => {}
+                // For a shared key, checked here instead of by the store. What could
+                // come in between is only a delete by an older release, which aren't
+                // to run any more.
+                Err(error) if is_permanent(&error) => {
+                    if !self.is_shared || backend.get_uncached(&self.key).await?.1.as_ref() == Some(&expected) {
+                        delete_confirmed(backend, &self.key).await?;
+                        return Ok(true);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+            // A sweep may only have settled it, or `reencrypt` sealed it again.
+            let Some(current) = read(backend, cipher, &self.key).await? else {
+                return Ok(false);
+            };
+            let is_same = matches!((&self.record, &current.record), (Ok(ours), Ok(theirs))
+                if ours.deleted_at_ms == theirs.deleted_at_ms);
+            if self.is_shared && !is_same {
+                return Ok(false);
+            }
+            etag = current.etag;
         }
-        delete_confirmed(backend, &self.key).await
+        crate::error::fail!(Conflict, "{}: it kept changing while it was being removed", self.key)
     }
 
     /// Deletes the copy that [`move_shared`] may have made of this one. For whoever
     /// has undone or forgotten the delete, and only once [`Self::remove`] is done: it
     /// looks at this one again after storing the copy, so one of the two sees the other.
-    pub(crate) async fn remove_copy(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
+    /// `true` as there.
+    pub(crate) async fn remove_copy(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<bool> {
         let (Some((prefix, Place::Shared { name })), Ok(record)) = (parse_key(&self.key), &self.record) else {
-            return Ok(());
+            return Ok(false);
         };
-        let key = copy_key(prefix, name, record);
-        let is_copy = read(backend, cipher, &key)
-            .await?
-            .is_some_and(|copy| copy.record.is_ok_and(|copy| copy.restore_etag == record.restore_etag));
-        if is_copy {
-            delete_confirmed(backend, &key).await?;
-        }
-        Ok(())
-    }
-}
-
-async fn remove_shared(backend: &dyn Backend, cipher: &Cipher, filed: &Filed) -> Result<()> {
-    let mut etag = filed.etag.clone();
-    if etag.is_none() {
-        // Its version can't be told, so no other delete of it can ever land.
-        return delete_confirmed(backend, &filed.key).await;
-    }
-    for _ in 0..MAX_UPDATE_ATTEMPTS {
-        let Some(expected) = etag else {
-            return Ok(());
+        let copy = read(backend, cipher, &copy_key(prefix, name, record)).await?;
+        let is_copy = |copy: &Filed| {
+            let copy = copy.record.as_ref();
+            copy.is_ok_and(|copy| copy.restore_etag == record.restore_etag)
         };
-        match backend.delete_cas(&filed.key, &expected).await {
-            Ok(Cas::Ok) => return Ok(()),
-            Ok(Cas::Conflict) => {}
-            // Checked here instead of by the store. What could come in between is
-            // only a delete by an older release, which aren't to run any more.
-            Err(error) if is_permanent(&error) => {
-                if backend.get_uncached(&filed.key).await?.1.as_ref() == Some(&expected) {
-                    return delete_confirmed(backend, &filed.key).await;
-                }
-            }
-            Err(error) => return Err(error),
+        match copy.filter(is_copy) {
+            Some(copy) => copy.remove(backend, cipher).await,
+            None => Ok(false),
         }
-        // A sweep may only have settled it, or `reencrypt` sealed it again.
-        let Some(current) = read(backend, cipher, &filed.key).await? else {
-            return Ok(());
-        };
-        let is_same = matches!((&filed.record, &current.record), (Ok(ours), Ok(theirs))
-            if ours.deleted_at_ms == theirs.deleted_at_ms);
-        if !is_same {
-            return Ok(());
-        }
-        etag = current.etag;
     }
-    crate::error::fail!(Conflict, "{}: it kept changing while it was being removed", filed.key)
 }
 
 /// The tombstone at `key`, `None` if there is none. An error is the backend's:

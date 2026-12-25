@@ -128,12 +128,16 @@ pub struct GcReport {
     /// settles the delete when the value is still the deleted one. Otherwise read the
     /// value, delete the entry and store it again.
     pub tombstones_in_doubt: usize,
-    /// Tombstone records this sweep removed: those past
-    /// [`GcConfig::tombstone_purge_age`], and any that a later delete of the same
-    /// name had left behind.
+    /// Names whose tombstone this sweep removed for being past
+    /// [`GcConfig::tombstone_purge_age`]. One that somebody else removed at the same
+    /// time doesn't count, except on a store without [`Backend::delete_cas`] (R2, MinIO),
+    /// where every sweep that was at it may count it.
     pub tombstones_forgotten: usize,
-    /// Tombstone records whose removal the backend refused or didn't confirm. The
-    /// next sweep tries again.
+    /// Tombstone records this sweep removed because a later delete of the same name had
+    /// taken their place and left them behind. That name still has the one of the last.
+    pub tombstones_replaced: usize,
+    /// Tombstone records of either kind whose removal the backend refused or didn't
+    /// confirm. The next sweep tries again.
     pub tombstones_forget_failed: usize,
     /// Archived versions this sweep removed.
     pub history_versions_pruned: usize,
@@ -393,7 +397,17 @@ async fn sweep_tombstones(
     }
     let mut is_alone = true;
     for filed in filings.others() {
-        is_alone &= filings.is_superseded(filed) && forget(backend, cipher, collection, name, filed, report).await;
+        if !filings.is_superseded(filed) {
+            is_alone = false;
+            continue;
+        }
+        match forget(backend, cipher, collection, name, filed).await {
+            Some(was_removed) => report.tombstones_replaced += usize::from(was_removed),
+            None => {
+                report.tombstones_forget_failed += 1;
+                is_alone = false;
+            }
+        }
     }
     // With an older one still there, that would be the one to restore.
     if is_alone
@@ -401,29 +415,28 @@ async fn sweep_tombstones(
         && !last.is_pending()
         && is_older(tombstone.deleted_at_ms, config.tombstone_purge_age)
     {
-        forget(backend, cipher, collection, name, last, report).await;
+        match forget(backend, cipher, collection, name, last).await {
+            Some(was_removed) => report.tombstones_forgotten += usize::from(was_removed),
+            None => report.tombstones_forget_failed += 1,
+        }
     }
     Ok(())
 }
 
-/// Removes one tombstone. Failing to is not an error of the sweep.
+/// Removes one tombstone, and says whether it was this call that did. `None` if it
+/// may still be there, which is not an error of the sweep.
 async fn forget(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,
     name: &str,
     filed: &Filed,
-    report: &mut GcReport,
-) -> bool {
+) -> Option<bool> {
     match filed.remove(backend, cipher).await {
-        Ok(()) => {
-            report.tombstones_forgotten += 1;
-            true
-        }
+        Ok(was_removed) => Some(was_removed),
         Err(error) => {
-            report.tombstones_forget_failed += 1;
             tracing::warn!(target: "s3db::gc", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't remove an old tombstone");
-            false
+            None
         }
     }
 }

@@ -148,7 +148,7 @@ async fn a_restore_that_cannot_remove_the_tombstone_says_so() {
     write(backend.as_ref(), &cipher, 1).await;
     delete(backend.as_ref(), &cipher).await;
 
-    backend.next(Op::Delete, OWN, Fault::Fail);
+    backend.next(Op::DeleteCas, OWN, Fault::Fail);
     let failed = USERS.restore::<u32>(backend.as_ref(), &cipher, "a").await.unwrap_err();
     assert!(failed.to_string().contains("was restored"), "{failed:#}");
     assert!(!backend.has_faults());
@@ -221,7 +221,7 @@ async fn a_sweep_removes_replaced_tombstones_and_keeps_the_last() {
         assert_eq!(named.len(), 1, "one per name");
         let backend = Unconditional(backend);
         let report = sweep_with(&backend, &cipher, MONTH).await;
-        assert_eq!((report.tombstones_forgotten, report.tombstones_forget_failed), (1, 0));
+        assert_eq!((report.tombstones_replaced, report.tombstones_forgotten), (1, 0));
         restore(&backend, &cipher).await;
         assert_eq!(value(&backend, &cipher).await, Some(2), "of v0.7.1: {of_v0_7_1}");
     }
@@ -240,10 +240,10 @@ async fn the_last_tombstone_outlives_those_it_replaced() {
     delete(b, &cipher).await;
     store(b, &cipher, &first, &record).await;
 
-    backend.next(Op::Delete, &first, Fault::Fail);
+    backend.next(Op::DeleteCas, &first, Fault::Fail);
     let report = sweep_with(b, &cipher, Duration::ZERO).await;
     assert_eq!((report.tombstones_forgotten, report.tombstones_forget_failed), (0, 1));
-    backend.next(Op::Delete, &first, Fault::Fail);
+    backend.next(Op::DeleteCas, &first, Fault::Fail);
     assert!(USERS.forget_tombstone(b, &cipher, "a").await.is_err());
     restore(b, &cipher).await;
     assert_eq!(value(b, &cipher).await, Some(2));

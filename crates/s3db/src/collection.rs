@@ -1743,9 +1743,10 @@ impl Collection {
     /// delete still isn't confirmed would destroy the one durable sign that
     /// a retry is still owed.
     ///
-    /// `true` if the record was there and is gone. `false` if there was nothing to
-    /// remove: no tombstone, or a `Pending` one. Two calls at the same time may both
-    /// answer `true`.
+    /// `true` if this call removed the record. `false` if there was nothing to remove,
+    /// which is no tombstone or a `Pending` one, or if somebody else removed it
+    /// meanwhile. On a store without [`Backend::delete_cas`] (R2, MinIO), two calls at
+    /// the same time may both answer `true`.
     ///
     /// # Errors
     ///
@@ -1758,19 +1759,20 @@ impl Collection {
             return Ok(false);
         };
         // Each delete has its own, so none of these can be of one made since.
+        let mut was_removed = false;
         for filed in filings.others().chain([last]) {
-            filed
+            was_removed = filed
                 .remove(backend, cipher)
                 .await
                 .with_context(|| format!("removing the tombstone of {name}"))?;
         }
         for filed in filings.iter() {
-            filed
+            was_removed |= filed
                 .remove_copy(backend, cipher)
                 .await
                 .with_context(|| format!("removing the copy of the tombstone of {name}"))?;
         }
-        Ok(true)
+        Ok(was_removed)
     }
 
     /// Removes one archived version of `name` for good, and the record of when

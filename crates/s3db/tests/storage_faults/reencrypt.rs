@@ -321,7 +321,11 @@ async fn an_entry_restored_while_its_delete_is_kept_owed_stays() {
         reached.send(()).unwrap();
         run_finished.await.unwrap();
     };
-    other.next(Op::Delete, "plain/.deleted/.by-hash/*", Fault::After(Box::pin(pause)));
+    other.next(
+        Op::DeleteCas,
+        "plain/.deleted/.by-hash/*",
+        Fault::After(Box::pin(pause)),
+    );
     let (restoring, restored) = tokio::sync::oneshot::channel();
     let start_restore = async move {
         let restore = tokio::spawn(async move { PLAIN.restore::<u32>(other.as_ref(), &cipher, "a").await });
