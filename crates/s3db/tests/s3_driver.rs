@@ -1,6 +1,7 @@
 //! The S3 driver against a loopback HTTP stub: what it does when a response
 //! is lost, never comes, or comes slowly. Nothing here leaves the machine.
 
+#[cfg(feature = "streaming")]
 use s3db::ErrorKind;
 use s3db::{Backend, BackendConfig, Cas, DeleteOutcome, RetryBackend, S3Params, build_backend};
 use std::sync::{Arc, Mutex};
