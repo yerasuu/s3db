@@ -64,13 +64,20 @@ pub(crate) fn is_unnumbered(etag: &str) -> bool {
 /// recreated would otherwise count up through its predecessor's versions. The
 /// result is still the plain `u64` those releases read.
 fn next_version(previous: u64) -> Result<u64> {
-    // A clock that can't be read as a `u64` only loses the second guarantee.
-    let clock = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| u64::try_from(elapsed.as_micros()).ok())
-        .unwrap_or(0);
-    Ok(previous.checked_add(1).context("version counter exhausted")?.max(clock))
+    let next = previous.checked_add(1).context("version counter exhausted")?;
+    Ok(next.max(clock_version()))
+}
+
+/// The lowest version that [`next_version`] gives now. A clock that can't be read as a
+/// `u64` only loses what that has from it.
+fn clock_version() -> u64 {
+    version_at(SystemTime::now()).unwrap_or(0)
+}
+
+/// The version that a clock at `time` stands for.
+fn version_at(time: SystemTime) -> Option<u64> {
+    let elapsed = time.duration_since(UNIX_EPOCH).ok()?;
+    u64::try_from(elapsed.as_micros()).ok()
 }
 
 /// Picks [`LocalParams::engine`]'s implementation and forwards every

@@ -601,6 +601,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   - The lock of a `run_update` didn't hold its key, whose place could be taken by a
     directory. One left by a crash now stays until `recover_stale_updates`, as on any
     other store.
+- `files` engine: a damaged `.s3db-etag-floor.s3dbrev`, one file for the whole bucket,
+  no longer makes every create and delete there fail, and `s3db-local-migrate` with
+  them. The first create or delete makes it again, no lower than any version still
+  stored, the clock and the time the file was written.
 - `RetryBackend` and the circuit breaker: an object that is stored and can't be read
   (`ErrorKind::Corrupt`) is no longer read five times over, which was enough to open the
   breaker and cut off every other read for 10 s.

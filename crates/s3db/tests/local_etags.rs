@@ -5,7 +5,8 @@
 
 use s3db::cipher::SALT_LEN;
 use s3db::{Backend, BatchOp, Cas, Cipher, Collection, LocalBackend, LocalEngine, LocalParams, RedbBackend};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ENGINES: [LocalEngine; 2] = [LocalEngine::Files, LocalEngine::Redb];
 
@@ -257,4 +258,70 @@ async fn a_bulk_load_does_not_reissue_versions_deleted_from_that_database() {
     // Also covers version 1, which every bulk load used to stamp.
     assert_refused(&backend, "k", &stale, b"loaded", "stale").await;
     assert_refused(&backend, "k", "1", b"loaded", "first version").await;
+}
+
+fn counter(root: &Path, key: &str) -> PathBuf {
+    root.join(format!("{key}.s3dbrev"))
+}
+
+fn set_modified(path: &Path, at: SystemTime) {
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(at).unwrap();
+}
+
+/// The time that a clock an hour ahead of this one gives, and the version it stamps.
+fn before_the_clock_was_set_back() -> (SystemTime, u64) {
+    let then = SystemTime::now() + Duration::from_secs(3600);
+    let version = then.duration_since(UNIX_EPOCH).unwrap().as_micros();
+    (then, version.try_into().unwrap())
+}
+
+const FLOOR: &str = ".s3db-etag-floor";
+
+/// It is one file for the whole bucket, so nothing could be created or deleted there.
+#[tokio::test]
+async fn a_damaged_floor_stops_neither_creates_nor_deletes() {
+    for damage in ["", "garbage"] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = open(dir.path(), LocalEngine::Files);
+        for key in ["k", "other"] {
+            assert_eq!(backend.put_cas(key, b"first".to_vec(), None).await.unwrap(), Cas::Ok);
+        }
+        let stale = etag(&backend, "k").await;
+        assert_eq!(backend.delete_cas("k", &stale).await.unwrap(), Cas::Ok);
+        std::fs::write(counter(dir.path(), FLOOR), damage).unwrap();
+
+        assert_eq!(backend.delete("other").await.unwrap().confirmed, 1, "{damage:?}");
+        std::fs::write(counter(dir.path(), FLOOR), damage).unwrap();
+        assert_eq!(
+            backend.put_cas("k", b"second".to_vec(), None).await.unwrap(),
+            Cas::Ok,
+            "{damage:?}"
+        );
+        assert_refused(&backend, "k", &stale, b"second", damage).await;
+        // Made again, not worked out by every create from then on.
+        let floor = std::fs::read_to_string(counter(dir.path(), FLOOR)).unwrap();
+        assert!(floor.parse::<u64>().unwrap() >= stale.parse().unwrap(), "{floor}");
+    }
+}
+
+/// What it was is gone, but not all that tells how high it can have been.
+#[tokio::test]
+async fn a_damaged_floor_is_made_again_above_the_versions_ahead_of_the_clock() {
+    const AHEAD: u64 = 1 << 60;
+    let (then, version) = before_the_clock_was_set_back();
+    for (at_least, is_told_by_file) in [(AHEAD, false), (version, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = open(dir.path(), LocalEngine::Files);
+        std::fs::write(counter(dir.path(), FLOOR), "garbage").unwrap();
+        if is_told_by_file {
+            set_modified(&counter(dir.path(), FLOOR), then);
+        } else {
+            std::fs::create_dir(dir.path().join("d")).unwrap();
+            write_old_format(dir.path(), LocalEngine::Files, "d/k", b"there", AHEAD);
+        }
+        assert_eq!(backend.put_cas("k", b"new".to_vec(), None).await.unwrap(), Cas::Ok);
+        let created: u64 = etag(&backend, "k").await.parse().unwrap();
+        assert!(created > at_least, "{created}");
+    }
 }

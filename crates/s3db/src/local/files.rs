@@ -58,13 +58,16 @@
 //! which every writer looks at before making a directory: see
 //! [`FilesBackend::reserve`] and [`FilesBackend::create_parents`].
 
-use super::{DB_FILENAME, UNNUMBERED_PREFIX, next_version, redb_backend};
+use super::{DB_FILENAME, UNNUMBERED_PREFIX, clock_version, next_version, redb_backend, version_at};
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, clash, displaced, is_refused, permanent, refused};
 use crate::config::LocalParams;
+use crate::error::is_corrupt;
 use anyhow::{Context, Result};
 use redb::{DatabaseError, ReadOnlyDatabase};
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 use tokio::fs::{self, File, OpenOptions};
 
 const REV_SUFFIX: &str = ".s3dbrev";
@@ -78,6 +81,12 @@ const TMP_RANDOM_LEN: usize = 6;
 /// `.s3db-etag-floor.s3dblock`) at the bucket root. Built from the sidecar
 /// suffixes so that listings, an older version's included, already skip them.
 const FLOOR_KEY: &str = ".s3db-etag-floor";
+/// How much earlier than a file was written its time may say: some file systems keep it
+/// in steps of two seconds, rounded down.
+const FILE_TIME_STEP: Duration = Duration::from_secs(2);
+/// The highest version that one which is lost is taken to have been. No clock gives it,
+/// and a time or a counter out of all reason would use up the versions of the bucket.
+const MAX_LOST_VERSION: u64 = 1 << 62;
 /// How many keys [`FilesBackend::delete_many`] deletes at once — each
 /// delete takes its own `flock`, so a bit of overlap is still worth
 /// something even though this is all local disk (no network round trip to
@@ -90,6 +99,35 @@ const REDB_MAGIC: &[u8] = b"redb\x1a\x0a\xa9\x0d\x0a";
 /// Whether `root` has an object this engine wrote, told by its version
 /// counter. The floor's counter alone doesn't count: nothing is left to show.
 pub(super) fn holds_data(root: &Path) -> Result<bool> {
+    let found = visit_files(root, |path| {
+        let counted = path.to_str().and_then(|path| path.strip_suffix(REV_SUFFIX));
+        if counted.is_some_and(|object| Path::new(object).is_file()) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    })?;
+    Ok(found.is_break())
+}
+
+/// The highest version that a counter under `root` has, `0` if there is none. One that
+/// can't be read says nothing.
+fn highest_counter(root: &Path) -> Result<u64> {
+    let mut highest = 0;
+    let _ = visit_files(root, |path| {
+        if path.to_str().is_some_and(|path| path.ends_with(REV_SUFFIX))
+            && let Ok(counter) = std::fs::read_to_string(path)
+            && let Ok(version) = counter.trim().parse::<u64>()
+            && version <= MAX_LOST_VERSION
+        {
+            highest = highest.max(version);
+        }
+        ControlFlow::Continue(())
+    })?;
+    Ok(highest)
+}
+
+/// Calls `visit` with every file under `root`, in no order, until it breaks.
+fn visit_files(root: &Path, mut visit: impl FnMut(&Path) -> ControlFlow<()>) -> Result<ControlFlow<()>> {
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         let entries = match std::fs::read_dir(&dir) {
@@ -108,14 +146,12 @@ pub(super) fn holds_data(root: &Path) -> Result<bool> {
                 dirs.push(entry.path());
                 continue;
             }
-            let path = entry.path();
-            let counted = path.to_str().and_then(|path| path.strip_suffix(REV_SUFFIX));
-            if counted.is_some_and(|object| Path::new(object).is_file()) {
-                return Ok(true);
+            if visit(&entry.path()).is_break() {
+                return Ok(ControlFlow::Break(()));
             }
         }
     }
-    Ok(false)
+    Ok(ControlFlow::Continue(()))
 }
 
 /// Refuses `root` if the `redb` engine has stored anything there: its objects
@@ -441,8 +477,35 @@ impl FilesBackend {
     /// The highest version a delete in this bucket has recorded, `0` if none
     /// has. Every key created from now on gets a version above it. Public for
     /// `s3db-local-migrate`, which has to carry it into the new engine.
+    ///
+    /// If that record is damaged, a version at least as high as far as what is left
+    /// tells. The next create or delete stores it.
     pub async fn etag_floor(&self) -> Result<u64> {
-        Ok(read_rev(&self.rev_path(FLOOR_KEY)).await?.unwrap_or(0))
+        match self.recorded_floor().await? {
+            Some(floor) => Ok(floor),
+            None => self.floor_from_the_rest().await,
+        }
+    }
+
+    /// [`Self::etag_floor`] as recorded, `None` if that is damaged.
+    async fn recorded_floor(&self) -> Result<Option<u64>> {
+        match read_rev(&self.rev_path(FLOOR_KEY)).await {
+            Ok(floor) => Ok(Some(floor.unwrap_or(0))),
+            Err(e) if is_corrupt(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// What stands in for a damaged floor. A deleted version was given by the clock
+    /// before the floor was written with it, or counted on from another that was ahead
+    /// of the clock. After those, all there is to go by is the versions still stored.
+    async fn floor_from_the_rest(&self) -> Result<u64> {
+        let root = self.root.clone();
+        let highest = tokio::task::spawn_blocking(move || highest_counter(&root))
+            .await
+            .context("version counter scan panicked")??;
+        let written = version_when_written(&self.rev_path(FLOOR_KEY)).await?;
+        Ok(highest.max(written).max(clock_version()))
     }
 
     /// The version the next write of a key gets, `current` being the one it
@@ -450,23 +513,40 @@ impl FilesBackend {
     /// floor read needs: a delete of this same key can't be half recorded,
     /// and the floor file itself is only ever replaced whole.
     async fn version_after(&self, current: Option<u64>) -> Result<u64> {
-        match current {
-            Some(version) => next_version(version),
-            None => next_version(self.etag_floor().await?),
+        if let Some(version) = current {
+            return next_version(version);
         }
+        let floor = match self.recorded_floor().await? {
+            Some(floor) => floor,
+            // Stored, since finding it out again takes going through the whole bucket.
+            None => self.raise_floor(0).await?,
+        };
+        next_version(floor)
     }
 
-    /// Records `deleted` in the floor. Runs before the counter is removed, so
-    /// a crash in between leaves a floor that is too high, never too low. The
-    /// floor has its own lock because deletes of different keys share it;
+    /// Records `deleted` in the floor and returns what that is then. Runs before the
+    /// counter is removed, so a crash in between leaves a floor that is too high, never
+    /// too low. The floor has its own lock because deletes of different keys share it;
     /// always taken after a key's lock, never before one.
-    async fn raise_floor(&self, deleted: u64) -> Result<()> {
+    ///
+    /// A damaged floor is replaced: it is one for the whole bucket, where nothing could
+    /// be created or deleted any more.
+    async fn raise_floor(&self, deleted: u64) -> Result<u64> {
         let lock_file = lock_key(&self.lock_path(FLOOR_KEY), true).await?;
-        if deleted > self.etag_floor().await? {
-            write_atomic(&self.rev_path(FLOOR_KEY), deleted.to_string().as_bytes()).await?;
+        let recorded = self.recorded_floor().await?;
+        let floor = match recorded {
+            Some(floor) => floor.max(deleted),
+            None => {
+                let floor = self.floor_from_the_rest().await?.max(deleted);
+                tracing::warn!(target: "s3db::local::files", floor, "the record of the highest version deleted was damaged, it was made again from the rest of the bucket");
+                floor
+            }
+        };
+        if recorded != Some(floor) {
+            write_atomic(&self.rev_path(FLOOR_KEY), floor.to_string().as_bytes()).await?;
         }
         drop(lock_file);
-        Ok(())
+        Ok(floor)
     }
 
     /// [`Self::raise_floor`] with whatever version `key` has. An unreadable
@@ -475,7 +555,7 @@ impl FilesBackend {
     /// it broke are behind the clock.
     async fn record_deleted_version(&self, key: &str) -> Result<()> {
         match read_rev(&self.rev_path(key)).await {
-            Ok(Some(version)) => self.raise_floor(version).await,
+            Ok(Some(version)) => self.raise_floor(version).await.map(|_| ()),
             Ok(None) => Ok(()),
             Err(e) => {
                 tracing::warn!(target: "s3db::local::files", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "deleting a key with an unreadable version counter");
@@ -636,6 +716,14 @@ async fn read_rev(path: &Path) -> Result<Option<u64>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
+}
+
+/// A version no lower than any that the clock had given when the file at `path` was
+/// written, `0` if there is none.
+async fn version_when_written(path: &Path) -> Result<u64> {
+    let written = metadata(path).await?.and_then(|found| found.modified().ok());
+    let version = written.and_then(|at| version_at(at.checked_add(FILE_TIME_STEP)?));
+    Ok(version.filter(|version| *version <= MAX_LOST_VERSION).unwrap_or(0))
 }
 
 /// The etag of an object that has no version counter. Made from the body, so that it
@@ -980,7 +1068,7 @@ impl Backend for FilesBackend {
         if !exists(&self.data_path(key)).await? {
             return Ok(Cas::Conflict);
         }
-        self.raise_floor(current).await?;
+        let _ = self.raise_floor(current).await?;
         self.remove_files(key).await?;
         drop(lock_file);
         Ok(Cas::Ok)
