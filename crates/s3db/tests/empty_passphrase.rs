@@ -1,6 +1,7 @@
 //! An empty passphrase protects nothing, so no new key may be created under
 //! one. Buckets that already were still have to open.
 
+use s3db::ErrorKind;
 use s3db::bootstrap::{change_passphrase, get_or_create_cipher, get_or_create_cipher_for, open_cipher};
 use s3db::key_rotation::{get_or_create_keyring, rotate};
 use s3db::{Backend, Cas, EncryptionMode, LocalBackend, LocalEngine, LocalParams};
@@ -61,8 +62,10 @@ async fn creating_a_bucket_with_an_empty_passphrase_is_refused() {
 
     let err = get_or_create_cipher(&backend, "").await.unwrap_err();
     assert!(format!("{err:#}").contains("empty passphrase"), "{err:#}");
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Config, "{:#}", err);
     let err = get_or_create_keyring(&backend, "", &HashMap::new()).await.unwrap_err();
     assert!(format!("{err:#}").contains("empty passphrase"), "{err:#}");
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Config, "{:#}", err);
 
     assert_eq!(backend.get(CONFIG_KEY).await.unwrap(), (Vec::new(), None));
 }
@@ -77,6 +80,7 @@ async fn rotating_to_an_empty_passphrase_is_refused() {
 
     let err = rotate(&backend, &mut ring, "").await.unwrap_err();
     assert!(format!("{err:#}").contains("empty passphrase"), "{err:#}");
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Config, "{:#}", err);
     assert_eq!(backend.get(CONFIG_KEY).await.unwrap(), before);
     assert_eq!(ring.active_key_id(), active);
 }
@@ -119,6 +123,7 @@ async fn changing_to_an_empty_passphrase_is_refused() {
 
     let err = change_passphrase(&backend, "p1", "").await.unwrap_err();
     assert!(format!("{err:#}").contains("empty passphrase"), "{err:#}");
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Config, "{:#}", err);
     assert_eq!(backend.get(CONFIG_KEY).await.unwrap(), before);
 }
 

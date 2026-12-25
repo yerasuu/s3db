@@ -210,7 +210,8 @@ fn too_long() -> String {
 #[tokio::test]
 async fn a_write_to_a_key_too_long_for_s3_is_never_sent() {
     let (backend, seen) = server(|_| (200, String::new())).await;
-    assert!(backend.put_cas(&too_long(), b"v".to_vec(), None).await.is_err());
+    let error = backend.put_cas(&too_long(), b"v".to_vec(), None).await.unwrap_err();
+    assert_eq!(s3db::ErrorKind::of(&error), s3db::ErrorKind::Refused, "{error:#}");
     assert!(
         backend
             .put_cas(&too_long(), b"v".to_vec(), Some("\"e\""))

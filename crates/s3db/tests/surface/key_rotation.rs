@@ -1,3 +1,4 @@
+use s3db::ErrorKind;
 use s3db::backend::{Backend, Cas};
 use s3db::cipher::CompressionStrategy;
 use s3db::key_rotation::*;
@@ -202,6 +203,7 @@ async fn scan_key_usage_refuses_an_unknown_key_id() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("not-a-real-key-id"), "{err}");
+    assert_eq!(ErrorKind::of(&err), ErrorKind::NotFound, "{:#}", err);
 }
 
 /// `EncryptionConfig` decides which key is active and which keys exist at
@@ -282,4 +284,5 @@ async fn deleting_the_config_of_a_populated_bucket_refuses_to_re_key() {
 
     let err = get_or_create_keyring(&b, "first", &HashMap::new()).await.unwrap_err();
     assert!(format!("{err:#}").contains("refusing to initialize"), "{err:#}");
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Config, "{:#}", err);
 }

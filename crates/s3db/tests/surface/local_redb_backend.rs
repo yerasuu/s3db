@@ -1,3 +1,4 @@
+use s3db::ErrorKind;
 use s3db::*;
 
 use s3db::atomic::{AtomicBackend, BatchOp, BatchOutcome};
@@ -198,7 +199,8 @@ async fn get_stream_errors_on_a_missing_key() {
     let dir = tempfile::tempdir().unwrap();
     let dest_dir = tempfile::tempdir().unwrap();
     let dest = dest_dir.path().join("dest");
-    assert!(backend(dir.path()).get_stream("nope", &dest).await.is_err());
+    let error = backend(dir.path()).get_stream("nope", &dest).await.err().unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::NotFound, "{:#}", error);
 }
 
 #[tokio::test]
@@ -302,7 +304,8 @@ async fn get_range_returns_exactly_the_requested_slice() {
 #[tokio::test]
 async fn get_range_errors_on_a_missing_key() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(backend(dir.path()).get_range("nope", 0, 1).await.is_err());
+    let error = backend(dir.path()).get_range("nope", 0, 1).await.err().unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::NotFound, "{:#}", error);
 }
 
 #[tokio::test]
@@ -316,7 +319,8 @@ async fn get_range_errors_when_the_range_exceeds_the_stored_size() {
     let dir = tempfile::tempdir().unwrap();
     let b = backend(dir.path());
     let _ = b.put_cas("k", b"short".to_vec(), None).await.unwrap();
-    assert!(b.get_range("k", 0, 1000).await.is_err());
+    let error = b.get_range("k", 0, 1000).await.err().unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
 }
 
 #[cfg(unix)]

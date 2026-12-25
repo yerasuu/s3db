@@ -1,4 +1,5 @@
 use crate::faulty::{Fault, Faulty, Op};
+use s3db::ErrorKind;
 use s3db::MIN_ORPHAN_PART_AGE;
 use s3db::{Backend, Blob, BlobManifest, Cas, Cipher, list_all_keys, put_json};
 use std::sync::Arc;
@@ -202,7 +203,12 @@ async fn a_forged_manifest_is_an_error_whatever_sizes_it_declares() {
             .await
             .unwrap();
         let read = DOCS.get(&backend, &cipher, "a").await;
-        assert!(read.is_err(), "{total_len} bytes in {parts} parts");
+        let error = read.expect_err("a forged manifest was read");
+        assert_eq!(
+            ErrorKind::of(&error),
+            ErrorKind::Corrupt,
+            "{total_len} bytes in {parts} parts: {error:#}"
+        );
     }
 }
 

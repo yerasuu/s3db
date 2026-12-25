@@ -1,4 +1,5 @@
 use crate::faulty::{Fault, Faulty, Op};
+use s3db::ErrorKind;
 use s3db::cipher::SALT_LEN;
 use s3db::gc::sweep;
 use s3db::ttl::{expire_due, set_expiry};
@@ -264,7 +265,12 @@ async fn restore_does_not_replace_an_entry_created_while_it_runs() {
     USERS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
 
     backend.next(Op::Put, ENTRY, update_to(&backend, &cipher, 2));
-    assert!(USERS.restore::<u32>(backend.as_ref(), &cipher, "a").await.is_err());
+    let error = USERS
+        .restore::<u32>(backend.as_ref(), &cipher, "a")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{:#}", error);
     assert_eq!(value(&backend, &cipher).await, Some(2));
 }
 

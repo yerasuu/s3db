@@ -1,5 +1,6 @@
 use crate::common;
 use anyhow::Result;
+use s3db::ErrorKind;
 use s3db::LocalBackend;
 use s3db::backend::{Backend, Cas};
 use s3db::batch_loader::MemoryBudget;
@@ -291,6 +292,7 @@ async fn restore_refuses_to_replace_an_entry_created_after_the_delete() {
 
     let err = coll.restore::<Widget>(&backend, &cipher, "a").await.unwrap_err();
     assert!(format!("{err:#}").contains("holds a different value"), "{err:#}");
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Conflict, "{:#}", err);
     let (value, _) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
     assert_eq!(value, Some(Widget { count: 99 }));
 
@@ -640,17 +642,15 @@ async fn rejects_a_name_that_would_reach_a_reserved_namespace() {
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
     for bad in ["", ".deleted/a", "a/.history/b", "../elsewhere", "a//b", ".hidden"] {
-        assert!(coll.key(bad).is_err(), "{bad:?} should be refused by key()");
-        assert!(
-            coll.put(&backend, &cipher, bad, &Widget { count: 1 }, None)
-                .await
-                .is_err(),
-            "{bad:?} should be refused by put()"
-        );
-        assert!(
-            coll.delete(&backend, &cipher, bad).await.is_err(),
-            "{bad:?} should be refused by delete()"
-        );
+        let errors = [
+            coll.key(bad).err(),
+            coll.put(&backend, &cipher, bad, &Widget { count: 1 }, None).await.err(),
+            coll.delete(&backend, &cipher, bad).await.err(),
+        ];
+        for error in errors {
+            let error = error.unwrap_or_else(|| panic!("{bad:?} should be refused"));
+            assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{bad:?}: {error:#}");
+        }
     }
 }
 

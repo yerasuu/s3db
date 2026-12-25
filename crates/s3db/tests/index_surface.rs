@@ -2,6 +2,7 @@
 //! pass that the key layout has to survive.
 #![allow(deprecated)]
 
+use s3db::ErrorKind;
 use s3db::{Cipher, LocalBackend, LocalEngine, LocalParams, MultiIndex, SecondaryIndex, Segment, put_json};
 
 fn backend(root: &std::path::Path, engine: LocalEngine) -> LocalBackend {
@@ -86,12 +87,11 @@ async fn an_empty_typed_value_cannot_be_claimed_but_an_old_claim_can_be_released
         let c = cipher();
         let index = SecondaryIndex::new("works", "slug", Segment::Base64);
 
-        assert!(index.claim_once_typed(&b, &c, "", &1u8).await.is_err(), "{engine:?}");
+        let error = index.claim_once_typed(&b, &c, "", &1u8).await.err().unwrap();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
         let no_bytes: &[u8] = &[];
-        assert!(
-            index.claim_once_typed(&b, &c, no_bytes, &1u8).await.is_err(),
-            "{engine:?}"
-        );
+        let error = index.claim_once_typed(&b, &c, no_bytes, &1u8).await.err().unwrap();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
         assert!(index.claim_once_typed(&b, &c, &0u64, &1u8).await.unwrap(), "{engine:?}");
 
         let _ = put_json(&b, &index.key_typed(""), &7u8, None, &c).await.unwrap();

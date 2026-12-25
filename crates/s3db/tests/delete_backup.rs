@@ -1,6 +1,7 @@
 //! Deleting the backups under one id, and nothing else.
 
 use anyhow::Result;
+use s3db::ErrorKind;
 use s3db::backup::{
     BackupOptions, BlobSource, Destination, RestoreOptions, Source, backup_blobs, backup_collection, delete_backup,
     restore_blobs, restore_collection,
@@ -210,6 +211,12 @@ async fn a_name_that_is_not_a_stored_backup_is_refused() {
     ] {
         let error = delete_backup(bucket.as_ref(), id).await.unwrap_err();
         assert!(error.to_string().contains("backup id"), "{id:?}: {error:#}");
+        let kind = if ["dail", "weekly"].contains(&id) {
+            ErrorKind::NotFound
+        } else {
+            ErrorKind::InvalidInput
+        };
+        assert_eq!(ErrorKind::of(&error), kind, "{id:?}: {error:#}");
     }
 
     assert_eq!(list_all_keys(bucket.as_ref(), "").await.unwrap(), before);
@@ -252,7 +259,11 @@ async fn a_partly_deleted_backup_never_restores_as_a_whole_one() {
             .await
             .unwrap();
         }
-        let finished = delete_backup(backup.as_ref(), "daily").await.is_ok();
+        let outcome = delete_backup(backup.as_ref(), "daily").await;
+        if let Err(error) = &outcome {
+            assert_eq!(ErrorKind::of(error), ErrorKind::Unconfirmed, "{:#}", error);
+        }
+        let finished = outcome.is_ok();
         let as_backend: Arc<dyn Backend> = backup.clone();
         seen.push(restorable(&as_backend, &at.join("fresh"), "daily").await);
         if finished {

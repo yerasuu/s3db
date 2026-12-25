@@ -3,6 +3,7 @@
 //! and may not do to data that is already committed.
 
 use anyhow::{Result, bail};
+use s3db::ErrorKind;
 use s3db::key_rotation::{SkipReason, get_or_create_keyring, reencrypt, rotate};
 use s3db::txn::{self, TxnOp};
 use s3db::{
@@ -925,7 +926,8 @@ async fn an_update_with_an_empty_key_is_refused_and_leaves_nothing() {
         UpdateOp::create("data/a".into(), &1i64).unwrap(),
         UpdateOp::create(String::new(), &2i64).unwrap(),
     ];
-    assert!(run_update(&*backend, &cipher(), ops).await.is_err());
+    let error = run_update(&*backend, &cipher(), ops).await.err().unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
     assert!(keys(&backend, "").await.is_empty());
 }
 
@@ -958,7 +960,8 @@ async fn a_batch_with_an_empty_key_is_refused_and_leaves_nothing() {
         TxnOp::create("data/a".into(), &1i64).unwrap(),
         TxnOp::create(String::new(), &2i64).unwrap(),
     ];
-    assert!(txn::run(&*backend, &cipher(), ops).await.is_err());
+    let error = txn::run(&*backend, &cipher(), ops).await.err().unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
     assert!(keys(&backend, "").await.is_empty());
 }
 

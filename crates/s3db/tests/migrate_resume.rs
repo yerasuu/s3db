@@ -559,6 +559,7 @@ async fn a_run_overtaken_by_another_runner_stops() {
 
     faulty.on_put(STATE_KEY, 1, Fault::Overtaken);
     let err = rename(&backend, &cipher).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Conflict, "{:#}", err);
     assert!(err.to_string().contains("another migration runner"), "{err}");
 }
 
@@ -571,6 +572,7 @@ async fn a_baseline_that_lost_its_write_is_an_error() {
     let err = baseline(backend.as_ref(), &cipher, &PEOPLE, 3, "adopted")
         .await
         .unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Conflict, "{:#}", err);
     assert!(err.to_string().contains("nothing was recorded"), "{err}");
     let state = schema_state(backend.as_ref(), &cipher, &PEOPLE).await.unwrap();
     assert_eq!(state, SchemaState::default());
@@ -757,6 +759,7 @@ async fn a_history_pass_out_of_order_is_refused_with_nothing_rewritten() {
     let before = raw_history(&backend).await;
 
     let err = rename_history(&backend, &cipher, 0).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::InvalidInput, "{:#}", err);
     assert!(err.to_string().contains("version 0"), "{err}");
     let err = rename_history(&backend, &cipher, 2).await.unwrap_err();
     assert!(err.to_string().contains("run migrate_entries"), "{err}");
@@ -767,6 +770,7 @@ async fn a_history_pass_out_of_order_is_refused_with_nothing_rewritten() {
     faulty.on_put(&archives(&backend).await[0], 1, Fault::Fail);
     assert!(rename_history(&backend, &cipher, 1).await.is_err());
     let err = rename_history(&backend, &cipher, 3).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Conflict, "{:#}", err);
     assert!(err.to_string().contains("unfinished history pass"), "{err}");
     assert_eq!(raw_history(&backend).await, before);
 
@@ -914,12 +918,14 @@ async fn an_unfinished_migration_is_only_dropped_by_abandoning_it() {
     let err = baseline(backend.as_ref(), &cipher, &PEOPLE, 3, "adopted")
         .await
         .unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Conflict, "{:#}", err);
     assert!(err.to_string().contains("abandon_migration"), "{err:#}");
     assert_eq!(schema_state(backend.as_ref(), &cipher, &PEOPLE).await.unwrap(), before);
 
-    abandon_migration(backend.as_ref(), &cipher, &PEOPLE, 2)
+    let err = abandon_migration(backend.as_ref(), &cipher, &PEOPLE, 2)
         .await
         .unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::NotFound, "{:#}", err);
     let abandoned = abandon_migration(backend.as_ref(), &cipher, &PEOPLE, 1).await.unwrap();
     assert_eq!(Some(abandoned), before.in_progress);
     let state = schema_state(backend.as_ref(), &cipher, &PEOPLE).await.unwrap();

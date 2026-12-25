@@ -2,6 +2,7 @@
 //! can pin that: without it, a store holding two buckets under one passphrase
 //! can serve either as the other.
 
+use s3db::ErrorKind;
 use s3db::bootstrap::{
     ENCRYPTION_META_KEY, MigrationOutcome, bucket_fingerprint, change_passphrase, get_or_create_cipher,
     migrate_unwrapped_meta, open_cipher, open_pinned_cipher,
@@ -168,6 +169,7 @@ async fn a_newer_format_is_refused_by_name_and_left_alone() {
     ] {
         let msg = format!("{err:#}");
         assert!(msg.contains("format 99") && msg.contains("newer version"), "{msg}");
+        assert_eq!(ErrorKind::of(&err), ErrorKind::Config, "{:#}", err);
     }
     assert_eq!((raw_config(&single).await, raw_config(&ring).await), before);
 }
@@ -277,6 +279,7 @@ async fn a_pinned_bucket_cannot_be_swapped_for_another_under_the_same_passphrase
     let msg = format!("{err:#}");
     assert!(msg.contains("not the pinned bucket"), "{msg}");
     assert!(msg.contains(&pin.to_string()), "{msg}");
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Config, "{:#}", err);
     // Undetected without the pin, which is what the documentation says.
     open_cipher(&ours, "pw").await.unwrap();
 }
@@ -322,6 +325,7 @@ async fn opening_a_pinned_bucket_never_creates_one() {
         bucket_fingerprint(&empty, "pw").await.map(drop).unwrap_err(),
     ] {
         assert!(format!("{err:#}").contains("Refusing to create one"), "{err:#}");
+        assert_eq!(ErrorKind::of(&err), ErrorKind::Config, "{:#}", err);
     }
     assert!(empty.list_prefix("").await.unwrap().is_empty());
 }
@@ -410,7 +414,8 @@ async fn a_fingerprint_is_stored_as_text_and_a_damaged_one_is_refused() {
     let signed = format!("+{}", &text[1..]);
     let wide = "é".repeat(32);
     for damaged in ["", &text[1..], &format!("{text}0"), &signed, &wide] {
-        assert!(damaged.parse::<BucketFingerprint>().is_err(), "{damaged:?}");
+        let error = damaged.parse::<BucketFingerprint>().err().unwrap();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
         assert!(serde_json::from_value::<BucketFingerprint>(json!(damaged)).is_err());
     }
 }

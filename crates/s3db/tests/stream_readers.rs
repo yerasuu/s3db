@@ -4,6 +4,7 @@
 #![allow(deprecated)] // the `files` engine still has to work until it is removed
 
 use anyhow::Result;
+use s3db::ErrorKind;
 use s3db::{Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, RequestCache};
 use std::path::Path;
 use std::sync::Arc;
@@ -79,7 +80,9 @@ async fn a_writer_receives_the_stored_bytes() {
 
         let mut received = Vec::new();
         let missing = backend.get_stream_to("missing", &mut received).await;
-        assert!(missing.is_err() && received.is_empty(), "{name}");
+        let error = missing.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::NotFound, "{name}: {error:#}");
+        assert!(received.is_empty(), "{name}");
     }
 }
 

@@ -3,6 +3,7 @@
 
 use crate::faulty::{Fault, Faulty, Op};
 use anyhow::Result;
+use s3db::ErrorKind;
 use s3db::migrate::{InProgress, migrate_entries, schema_state};
 use s3db::{Backend, Cipher, Collection, MigrationReport, RetryBackend, Rewrite, SchemaState, put_json};
 use serde::{Deserialize, Serialize};
@@ -90,6 +91,7 @@ async fn a_run_that_takes_over_never_transforms_what_the_other_wrote() {
         let first = first.await.unwrap().unwrap_err();
 
         assert!(second.is_clean(), "{op:?} {earlier}: {second:?}");
+        assert_eq!(ErrorKind::of(&first), ErrorKind::Conflict, "{:#}", first);
         assert!(first.to_string().contains("another migration runner"), "{first}");
         for name in ["a", "b"] {
             let (value, _) = PEOPLE.get::<New>(one.as_ref(), &cipher, name).await.unwrap();

@@ -195,11 +195,13 @@ async fn unopened(config: &str, with_rotation: bool) -> anyhow::Error {
 #[tokio::test]
 async fn the_encryption_config_is_not_quoted() {
     let error = unopened("{\n  \"wrapped_key\": 987654321\n}", false).await;
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{:#}", error);
     assert_hides(&error, "987654321");
     let text = format!("{error:#}");
     assert!(text.contains("invalid type: integer at line 2 column"), "{text}");
 
     let error = unopened(r#"{"active_key_id": "k", "keys": "hunter2"}"#, true).await;
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{:#}", error);
     assert_hides(&error, "hunter2");
 
     // Not JSON at all: what the parser says of it is only where.

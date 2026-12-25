@@ -1,5 +1,6 @@
 //! A table with a schema only ever holds rows it can flush.
 
+use s3db::ErrorKind;
 use s3db::{
     Backend, Cipher, ColumnDef, LocalBackend, LocalEngine, LocalParams, Predicate, Schema, Table, TableConfig, Value,
     ValueKind, WriterAccess,
@@ -59,7 +60,9 @@ async fn a_bad_row_already_in_the_log_is_named_and_can_be_deleted() {
     let table = Table::open(config(dir.path()).with_schema(numbers()), WriterAccess::SingleProcess)
         .await
         .unwrap();
-    let error = format!("{:#}", table.flush().await.unwrap_err());
+    let error = table.flush().await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
+    let error = format!("{error:#}");
     assert!(error.contains(&format!("{:?}", b"bad")), "which row? {error}");
     table.delete(b"bad".to_vec()).await.unwrap();
     table.flush().await.unwrap().unwrap();
@@ -183,6 +186,7 @@ async fn a_column_of_another_kind_than_the_schema_is_refused() {
             .await
             .unwrap();
         let error = table.get_typed(b"a").await.expect_err("not of the declared kind");
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{:#}", error);
         let error = format!("{error:#}");
         assert!(
             error.contains("Int64") && error.contains(&format!("{kind:?}")),

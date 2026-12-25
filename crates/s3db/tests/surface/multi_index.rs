@@ -1,3 +1,4 @@
+use s3db::ErrorKind;
 use s3db::backend::Backend;
 use s3db::batch_loader::MemoryBudget;
 use s3db::cipher::{Cipher, CompressionStrategy};
@@ -249,14 +250,17 @@ async fn refuses_a_member_name_that_would_escape_its_value() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     for bad in ["", "../elsewhere", "a//b", ".hidden", "a/.hidden/b"] {
-        assert!(BY_GENRE.entry_key("action", bad).is_err(), "{bad:?}");
-        assert!(
+        let errors = [
+            BY_GENRE.entry_key("action", bad).err(),
             BY_GENRE
                 .add_member(backend.as_ref(), &cipher, "action", bad)
                 .await
-                .is_err(),
-            "{bad:?}"
-        );
+                .err(),
+        ];
+        for error in errors {
+            let error = error.unwrap_or_else(|| panic!("{bad:?} should be refused"));
+            assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{bad:?}: {error:#}");
+        }
     }
 }
 

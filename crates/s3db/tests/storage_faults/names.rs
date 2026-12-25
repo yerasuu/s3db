@@ -1,4 +1,5 @@
 use crate::faulty::Faulty;
+use s3db::ErrorKind;
 use s3db::gc::sweep;
 use s3db::{Collection, GcConfig};
 use std::time::Duration;
@@ -49,5 +50,6 @@ async fn a_page_of_no_names_is_refused() {
     for after in [None, Some("a")] {
         let err = REPOS.list_names_page(backend.as_ref(), after, 0).await.unwrap_err();
         assert!(err.to_string().contains("limit"), "{err}");
+        assert_eq!(ErrorKind::of(&err), ErrorKind::InvalidInput, "{:#}", err);
     }
 }

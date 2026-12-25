@@ -1,3 +1,4 @@
+use s3db::ErrorKind;
 use s3db::LocalBackend;
 use s3db::atomic::*;
 use s3db::backend::Backend;
@@ -344,7 +345,9 @@ async fn put_with_index_refuses_a_row_or_pointer_over_the_object_limit() {
             },
         )
         .await;
-        let error = refused.unwrap_err().to_string();
+        let error = refused.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
+        let error = error.to_string();
         assert!(error.contains("limit for a single object"), "{error:.300}");
         assert!(backend.list_prefix("").await.unwrap().is_empty());
     }

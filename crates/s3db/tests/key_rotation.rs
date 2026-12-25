@@ -3,6 +3,7 @@
 //! They and `change_passphrase` also have to recognise their own write when it
 //! is reported as a conflict.
 
+use s3db::ErrorKind;
 use s3db::bootstrap::{change_passphrase, get_or_create_cipher, open_cipher};
 use s3db::key_rotation::{KeyRing, KeyUsageReport, forget_key, get_or_create_keyring, rotate, scan_key_usage};
 use s3db::{Backend, Cas, DeleteOutcome, LocalBackend, LocalEngine, LocalParams};
@@ -66,6 +67,7 @@ async fn rotate_refuses_a_ring_from_before_another_rotation() {
 
     let err = rotate(&backend, &mut stale, "p4").await.unwrap_err();
     assert!(format!("{err:#}").contains("stale KeyRing"), "{err:#}");
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Conflict, "{:#}", err);
     assert_eq!(backend.get(CONFIG_KEY).await.unwrap(), before);
     assert_eq!(
         stale.active_key_id(),

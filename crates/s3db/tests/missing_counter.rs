@@ -135,9 +135,11 @@ async fn an_empty_entry_is_damaged_and_not_absent() {
     assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
     NOTES.delete(&backend, &cipher, "a").await.unwrap_err();
     let (source, destination) = (Source::new(&backend, &cipher), Destination::new(&backend, &cipher));
-    backup_collection(source, destination, &NOTES, "monday", BackupOptions::default())
+    let error = backup_collection(source, destination, &NOTES, "monday", BackupOptions::default())
         .await
-        .unwrap_err();
+        .err()
+        .unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{:#}", error);
     assert!(dir.path().join(ENTRY).exists());
     NOTES.delete_without_archive(&backend, &cipher, "a").await.unwrap();
     assert!(!dir.path().join(ENTRY).exists());

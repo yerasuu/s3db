@@ -1,4 +1,5 @@
 use super::*;
+use crate::ErrorKind;
 use crate::cipher::SALT_LEN;
 use crate::local::LocalBackend;
 
@@ -39,6 +40,7 @@ fn a_tag_fails_under_a_different_key() {
 fn a_missing_tag_is_refused_rather_than_treated_as_unauthenticated() {
     let err = verify(&test_cipher("pw"), b"payload", "", "k").unwrap_err();
     assert!(format!("{err:#}").contains("no authentication tag"), "{err:#}");
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Corrupt, "{:#}", err);
 }
 
 #[test]

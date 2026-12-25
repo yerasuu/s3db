@@ -1,5 +1,6 @@
 //! A `SecondaryLsmIndex` reaches the bucket, and the processes that read it.
 
+use s3db::ErrorKind;
 use s3db::lsm::{WriterAccess, WriterLease, tick};
 use s3db::{
     Backend, Cas, Cipher, LocalBackend, LocalEngine, LocalParams, LsmMaintenanceConfig, MemValue, SecondaryLsmIndex,
@@ -72,8 +73,10 @@ async fn a_read_only_index_refuses_writes_and_creates_no_log() {
     let reader = SecondaryLsmIndex::open_read_only(config(dir.path(), "reader.wal"))
         .await
         .unwrap();
-    assert!(reader.put(b"open", b"row0").await.is_err());
-    assert!(reader.delete(b"open", b"row0").await.is_err());
+    let error = reader.put(b"open", b"row0").await.err().unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
+    let error = reader.delete(b"open", b"row0").await.err().unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
     assert!(!dir.path().join("reader.wal").exists());
 }
 
@@ -93,7 +96,8 @@ async fn an_index_can_renew_and_release_its_writer_lease() {
 
     index.table().release_lease().await;
     assert_eq!(index.table().lease_holder().await.unwrap(), None);
-    assert!(index.put(b"open", b"row1").await.is_err());
+    let error = index.put(b"open", b"row1").await.err().unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
 }
 
 /// Every key of up to `len` bytes made of those that the stored form treats

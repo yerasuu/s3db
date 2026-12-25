@@ -1,3 +1,4 @@
+use s3db::ErrorKind;
 use s3db::cipher::Cipher;
 use s3db::index::*;
 
@@ -378,8 +379,9 @@ async fn resolve_range_refuses_a_base64_segment() {
     let err = idx
         .resolve_range::<Pointer>(&backend, &cipher, "a", "z")
         .await
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::InvalidInput, "{:#}", err);
+    let err = err.to_string();
     assert!(err.contains("Segment::Raw"), "got: {err}");
 }
 

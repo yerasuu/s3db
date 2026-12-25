@@ -3,6 +3,7 @@
 
 use crate::faulty::{Fault, Op};
 use crate::migrate_deletes::{Bucket, New, Old, PLAIN, REENCRYPTED, Step, delete_during, records_at, with_keyring};
+use s3db::ErrorKind;
 use s3db::compat::{self, ApplyOptions, Step as Upgrade};
 use s3db::gc::sweep;
 use s3db::key_rotation::{KeyRing, reencrypt, rotate};
@@ -150,7 +151,8 @@ async fn a_value_written_over_the_entry_of_such_a_delete_stays() {
         bucket.write("a", &New { display }).await;
         assert_in_doubt(&bucket).await;
         let restored = PLAIN.restore::<Old>(bucket.b(), &bucket.cipher, "a").await;
-        assert!(restored.is_err(), "{steps:?}");
+        let error = restored.err().unwrap_or_else(|| panic!("{steps:?}"));
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{:#}", error);
         assert_eq!(bucket.display("a").await.as_deref(), Some("Another"), "{steps:?}");
     }
 }

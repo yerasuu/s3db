@@ -6,6 +6,7 @@ mod blob;
 mod coalescer;
 mod collection_delete;
 mod error_kinds;
+mod exhaustion;
 mod faulty;
 mod gc_race;
 mod gc_refused;

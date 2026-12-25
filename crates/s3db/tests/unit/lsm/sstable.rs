@@ -1,4 +1,5 @@
 use super::*;
+use crate::ErrorKind;
 
 const KEY: &str = "audit_log/sst/test.sst";
 
@@ -57,7 +58,14 @@ fn a_block_sealed_under_one_sstable_key_does_not_open_under_another() {
     let (object, meta) = build(&cipher, KEY, None, &rows, 10).unwrap();
     let entry = &meta.block_index[0];
     let sealed = &object[entry.offset as usize..entry.offset as usize + entry.len as usize];
-    assert!(decode_block(&cipher, "different/key.sst", None, 0, sealed).is_err());
+    assert_eq!(
+        ErrorKind::of(
+            &decode_block(&cipher, "different/key.sst", None, 0, sealed)
+                .err()
+                .unwrap()
+        ),
+        ErrorKind::Corrupt
+    );
 }
 
 #[test]
@@ -68,7 +76,10 @@ fn a_block_read_at_the_wrong_index_does_not_open() {
     let entry = &meta.block_index[0];
     let sealed = &object[entry.offset as usize..entry.offset as usize + entry.len as usize];
     // This is block 0's sealed bytes, but claiming it's block 1.
-    assert!(decode_block(&cipher, KEY, None, 1, sealed).is_err());
+    assert_eq!(
+        ErrorKind::of(&decode_block(&cipher, KEY, None, 1, sealed).err().unwrap()),
+        ErrorKind::Corrupt
+    );
 }
 
 /// The whole point of storing `(offset, len)` in the block index: they must
@@ -137,7 +148,10 @@ fn open_footer_bytes_from_just_the_footer_range_matches_open_footer() {
 #[test]
 fn read_all_rejects_an_object_too_short_for_a_footer() {
     let cipher = test_cipher();
-    assert!(read_all(&cipher, KEY, None, &[1, 2, 3]).is_err());
+    assert_eq!(
+        ErrorKind::of(&read_all(&cipher, KEY, None, &[1, 2, 3]).err().unwrap()),
+        ErrorKind::Corrupt
+    );
 }
 
 #[test]
@@ -148,7 +162,10 @@ fn read_all_rejects_a_truncated_block_payload() {
     // Corrupt the first block's declared payload length to run past the
     // actual object -- must error, not panic or silently truncate.
     object[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert!(read_all(&cipher, KEY, None, &object).is_err());
+    assert_eq!(
+        ErrorKind::of(&read_all(&cipher, KEY, None, &object).err().unwrap()),
+        ErrorKind::Corrupt
+    );
 }
 
 #[test]

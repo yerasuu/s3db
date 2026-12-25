@@ -1,4 +1,5 @@
 use crate::faulty::{Fault, Faulty, Op};
+use s3db::ErrorKind;
 use s3db::backup::{
     BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
 };
@@ -294,7 +295,9 @@ async fn an_entry_still_to_be_deleted_takes_no_new_deadline() {
     fails_on_a(backend.as_ref(), &cipher, &hard()).await;
 
     let renewed = set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", at(9_000)).await;
-    assert!(renewed.unwrap_err().to_string().contains("purging"));
+    let error = renewed.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{:#}", error);
+    assert!(error.to_string().contains("purging"));
     assert_eq!(sweep(&backend, &cipher, &hard()).await.unwrap().expired, 1);
     assert_eq!(value(&backend, &cipher, "a").await, None);
 }
@@ -369,7 +372,9 @@ async fn an_expiry_is_not_cancelled_once_a_sweep_is_deleting_the_entry() {
         let (other, other_cipher) = (backend.sibling(), Arc::clone(&cipher));
         let cancels = async move {
             let cancelled = clear_expiry(other.as_ref(), &other_cipher, &SESSIONS, "a").await;
-            assert!(cancelled.unwrap_err().to_string().contains("purging"));
+            let error = cancelled.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{:#}", error);
+            assert!(error.to_string().contains("purging"));
         };
         backend.next(Op::DeleteCas, ENTRY, Fault::After(Box::pin(cancels)));
 

@@ -2,6 +2,7 @@
 //! whose prefixes nest.
 
 use anyhow::{Result, bail};
+use s3db::ErrorKind;
 use s3db::backup::{
     BackupOptions, BlobSource, Destination, OnExisting, RestoreOptions, Source, abandon_restore, backup_blobs,
     backup_collection, restore_blobs, restore_collection,
@@ -141,6 +142,7 @@ async fn a_finished_backup_is_not_written_to_again() {
     put(&live, &USERS, "b", 2).await;
     let error = back_up(&live, &backup, &USERS).await.unwrap_err();
     assert!(error.to_string().contains("daily"), "{error}");
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{:#}", error);
 
     assert_eq!(restored(&backup, &USERS).await, named(&[("a", 1)]));
 }
@@ -536,9 +538,11 @@ async fn an_abandoned_restore_makes_room_for_another_backup() {
     assert!(restore("bad").await.is_err());
     live.writes_left.store(usize::MAX, Ordering::SeqCst);
     let _ = backup.delete(".conf/backups/bad/users/b.json").await.unwrap();
-    assert!(restore("bad").await.is_err());
+    let error = restore("bad").await.err().unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{:#}", error);
     let refused = restore("good").await.unwrap_err();
     assert!(refused.to_string().contains("abandon_restore"), "{refused:#}");
+    assert_eq!(ErrorKind::of(&refused), ErrorKind::Conflict, "{:#}", refused);
 
     let abandoned = abandon_restore(&live, &cipher, &USERS).await.unwrap();
 
@@ -767,6 +771,7 @@ async fn a_restore_refuses_a_collection_that_holds_entries() {
 
     let refused = restore(RestoreOptions::default()).await.unwrap_err();
     assert!(refused.to_string().contains("OnExisting::Overwrite"), "{refused:#}");
+    assert_eq!(ErrorKind::of(&refused), ErrorKind::Conflict, "{:#}", refused);
     assert_eq!(list_all_keys(&live, "").await.unwrap(), before);
 
     USERS.delete(&live, &cipher, "b").await.unwrap();
@@ -822,6 +827,7 @@ async fn a_restore_refuses_blobs_other_than_those_of_the_backup() {
 
         let refused = restore(RestoreOptions::default()).await.unwrap_err();
         assert!(refused.to_string().contains("OnExisting::Overwrite"), "{refused:#}");
+        assert_eq!(ErrorKind::of(&refused), ErrorKind::Conflict, "{:#}", refused);
         assert_eq!(list_all_keys(live.as_ref(), "").await.unwrap(), before, "{case}");
         let (kept, _) = PAGES.get(&live, &cipher, name).await.unwrap();
         assert_eq!(kept.as_deref(), Some(body), "{case}");

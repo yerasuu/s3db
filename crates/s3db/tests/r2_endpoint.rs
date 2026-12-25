@@ -1,5 +1,6 @@
 //! `account_id` becomes part of the host signed requests are sent to.
 
+use s3db::ErrorKind;
 use s3db::{R2Params, S3Backend};
 
 fn params(account_id: &str) -> R2Params {
@@ -16,7 +17,10 @@ fn an_account_id_cannot_redirect_the_endpoint() {
         "evil.example:443",
         "a b",
     ] {
-        assert!(S3Backend::new_r2(&params(bad)).is_err(), "{bad:?} should be refused");
+        let error = S3Backend::new_r2(&params(bad))
+            .err()
+            .unwrap_or_else(|| panic!("{bad:?} should be refused"));
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{:#}", error);
     }
 }
 

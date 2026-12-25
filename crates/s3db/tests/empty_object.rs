@@ -1,6 +1,7 @@
 //! An existing object with no bytes is damage or tampering, never a default
 //! value: nothing this crate seals is empty.
 
+use s3db::ErrorKind;
 use s3db::bootstrap::get_or_create_cipher;
 use s3db::key_rotation::get_or_create_keyring;
 use s3db::{Backend, Cas, Cipher, Collection, LocalBackend, LocalEngine, LocalParams, get_json, put_json};
@@ -87,6 +88,7 @@ async fn an_emptied_encryption_config_is_reported_as_empty() {
         .await
         .unwrap_err();
     for err in [cipher, ring] {
+        assert_eq!(ErrorKind::of(&err), ErrorKind::Corrupt, "{err:#}");
         let err = format!("{err:#}");
         assert!(err.contains(key) && err.contains("exists but is empty"), "{err}");
     }

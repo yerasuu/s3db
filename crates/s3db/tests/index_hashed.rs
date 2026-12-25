@@ -3,6 +3,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use s3db::ErrorKind;
 use s3db::{
     Backend, Cas, Cipher, CipherAlgorithm, IndexHasher, LocalBackend, LocalEngine, LocalParams, MultiIndex,
     SecondaryIndex, Segment, list_all_keys,
@@ -56,7 +57,8 @@ async fn a_hashed_key_is_a_fixed_length_name_in_a_directory_of_its_own() {
     assert_eq!(index.key_typed(EMAIL), key, "a string and its bytes are one value");
     assert_eq!(index.key(&"x".repeat(4000)).unwrap().len(), key.len());
     assert_ne!(index.key("ana@example.orh").unwrap(), key);
-    assert!(index.key("").is_err());
+    let error = index.key("").err().unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
 
     // The same secret read again names the value the same way.
     let again = SecondaryIndex::new("users.index", "email", hashed(&b).await);
@@ -158,6 +160,7 @@ async fn a_hashed_index_has_no_order_to_range_over() {
     assert!(index.claim_once(&b, &c, "2024-01", &1u32).await.unwrap());
 
     let error = index.resolve_range::<u32>(&b, &c, "2024", "2025").await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
     assert!(format!("{error:#}").contains("Segment::Hashed"), "{error:#}");
 }
 

@@ -1,5 +1,6 @@
 //! What `bootstrap` makes of a bucket it did not set up itself.
 
+use s3db::ErrorKind;
 use s3db::bootstrap::{change_passphrase, get_or_create_cipher, migrate_unwrapped_meta, open_cipher};
 use s3db::key_rotation::get_or_create_keyring;
 use s3db::{
@@ -38,6 +39,7 @@ async fn a_keyring_bucket_is_named_as_one() {
         let msg = format!("{err:#}");
         assert!(msg.contains("get_or_create_keyring"), "{msg}");
         assert!(!msg.contains("migrat"), "{msg}");
+        assert_eq!(ErrorKind::of(&err), ErrorKind::Config, "{:#}", err);
     }
     assert_eq!(backend.get(CONFIG_KEY).await.unwrap(), before);
 }
@@ -57,6 +59,7 @@ async fn a_single_key_bucket_is_named_as_one() {
     let msg = format!("{err:#}");
     assert!(msg.contains("get_or_create_cipher"), "{msg}");
     assert!(!msg.contains("missing field"), "{msg}");
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Config, "{:#}", err);
     assert_eq!(backend.get(CONFIG_KEY).await.unwrap(), before);
 }
 

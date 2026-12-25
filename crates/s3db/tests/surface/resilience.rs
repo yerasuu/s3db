@@ -1,4 +1,5 @@
 use anyhow::Result;
+use s3db::ErrorKind;
 use s3db::backend::{Backend, Cas, DeleteOutcome};
 use s3db::resilience::*;
 use s3db::{Cipher, CipherAlgorithm, Collection, Update};
@@ -262,7 +263,8 @@ async fn a_delete_that_cannot_be_confirmed_is_an_error_not_a_conflict() {
 
     let deleted = retry.delete_cas("k", &etag.unwrap()).await;
 
-    assert!(deleted.is_err(), "{deleted:?}");
+    let error = deleted.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
 }
 
 #[tokio::test]
@@ -424,6 +426,7 @@ async fn a_cached_read_is_served_while_the_circuit_breaker_is_open() {
         assert!(stack.get("uncached").await.is_err());
     }
     let err = stack.get("uncached").await.unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Unconfirmed, "{:#}", err);
     assert!(
         format!("{err:#}").contains("circuit breaker open"),
         "expected the breaker to be open: {err:#}"

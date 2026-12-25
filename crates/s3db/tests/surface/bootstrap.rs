@@ -1,4 +1,5 @@
 use crate::common;
+use s3db::ErrorKind;
 use s3db::LocalBackend;
 use s3db::backend::Backend;
 use s3db::bootstrap::*;
@@ -36,8 +37,9 @@ async fn disabled_refuses_a_bucket_that_was_bootstrapped_encrypted() {
         .unwrap();
     let err = get_or_create_cipher_for(&backend, EncryptionMode::Disabled, "pw")
         .await
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Config, "{:#}", err);
+    let err = err.to_string();
     assert!(err.contains("encryption enabled"), "got: {err}");
 }
 
@@ -58,6 +60,7 @@ async fn deleting_the_config_of_a_populated_bucket_refuses_to_re_key() {
     let err = get_or_create_cipher(&backend, "pw").await.unwrap_err();
     let msg = format!("{err:#}");
     assert!(msg.contains("refusing to initialize"), "{msg}");
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Config, "{:#}", err);
 }
 
 #[tokio::test]

@@ -691,7 +691,9 @@ async fn a_table_with_no_rows_per_block_is_refused_before_it_takes_any() {
         WriterAccess::SingleProcess,
     )
     .await;
-    let error = opened.err().expect("opened a table that can never flush").to_string();
+    let error = opened.err().expect("opened a table that can never flush");
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
+    let error = error.to_string();
     assert!(error.contains("rows_per_block"), "{error}");
     assert!(!wal_path(dir.path()).exists());
 }
@@ -921,7 +923,9 @@ async fn a_root_no_flush_can_store_under_is_refused_before_it_takes_rows() {
         "a/../../esc",
     ] {
         let error = Table::open(at(root), WriterAccess::SingleProcess).await.err();
-        let error = error.unwrap_or_else(|| panic!("opened at {root:?}")).to_string();
+        let error = error.unwrap_or_else(|| panic!("opened at {root:?}"));
+        assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
+        let error = error.to_string();
         assert!(error.contains("table root"), "{root:?}: {error}");
         assert!(!wal_path(dir.path()).exists(), "{root:?}");
     }

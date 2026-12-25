@@ -1,5 +1,6 @@
 use crate::common;
 use anyhow::Result;
+use s3db::ErrorKind;
 use s3db::LocalBackend;
 use s3db::backend::{Backend, Cas};
 use s3db::cipher::Cipher;
@@ -52,7 +53,8 @@ async fn put_json_rejects_an_object_over_the_size_limit() {
         count: 1,
         name: "x".repeat(MAX_OBJECT_BYTES),
     };
-    assert!(put_json(&backend, "k", &big, None, &cipher).await.is_err());
+    let error = put_json(&backend, "k", &big, None, &cipher).await.err().unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
 }
 
 /// What an entry may nest at most, counted as MessagePack arrays and maps.
@@ -192,7 +194,8 @@ async fn delete_prefix_refuses_an_empty_prefix() {
     let (backend, _cipher) = test_backend_and_cipher(dir.path());
     let _ = backend.put_cas("k", b"body".to_vec(), None).await.unwrap();
 
-    assert!(delete_prefix(&backend, "").await.is_err());
+    let error = delete_prefix(&backend, "").await.err().unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
     assert_eq!(
         list_all_keys(&backend, "").await.unwrap().len(),
         1,
@@ -220,7 +223,11 @@ async fn delete_prefix_refuses_whatever_reaches_the_encryption_config() {
         ".conf/encryption.json",
         ".conf/txn/",
     ] {
-        assert!(delete_prefix(&backend, prefix).await.is_err(), "{prefix:?}");
+        let error = delete_prefix(&backend, prefix)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{prefix:?}"));
+        assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
     }
     assert_eq!(list_all_keys(&backend, "").await.unwrap().len(), keys.len());
 

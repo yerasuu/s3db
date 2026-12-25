@@ -2,6 +2,7 @@
 //! whoever took it, and one nobody took stays with its holder.
 
 use anyhow::{Result, bail};
+use s3db::ErrorKind;
 use s3db::lsm::WriterLease;
 use s3db::{
     Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, RequestCache, Table, TableConfig,
@@ -397,7 +398,9 @@ async fn a_table_told_its_lease_is_lost_stops_writing() {
     table.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
     backend.take_over().await;
 
-    let error = table.renew_lease().await.unwrap_err().to_string();
+    let error = table.renew_lease().await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{:#}", error);
+    let error = error.to_string();
     assert!(error.contains("lease lost"), "{error}");
     let refused = [
         table.put(b"k".to_vec(), b"w".to_vec()).await,
@@ -407,7 +410,9 @@ async fn a_table_told_its_lease_is_lost_stops_writing() {
         table.renew_lease().await,
     ];
     for answer in refused {
-        let error = answer.unwrap_err().to_string();
+        let error = answer.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{:#}", error);
+        let error = error.to_string();
         assert!(error.contains("lost"), "{error}");
     }
     assert!(backend.list_prefix("t/sst/").await.unwrap().is_empty());

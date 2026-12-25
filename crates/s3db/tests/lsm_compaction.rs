@@ -1,6 +1,7 @@
 //! What a compaction leaves in the bucket, and what it reports.
 
 use anyhow::{Result, bail};
+use s3db::ErrorKind;
 use s3db::lsm::tick;
 use s3db::{
     Backend, CacheConfig, CachedBackend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams,
@@ -295,6 +296,7 @@ async fn an_sstable_with_blocks_cut_out_stops_the_compaction() {
         let _ = backend.put_cas(&newer, cut, etag.as_deref()).await.unwrap();
         let before = stored(backend.as_ref()).await;
         let error = table.compact().await.expect_err("merged what was left of it");
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{:#}", error);
         assert!(format!("{error:#}").contains(&newer), "{error:#}");
         assert_eq!(stored(backend.as_ref()).await, before, "{keep} blocks left");
 

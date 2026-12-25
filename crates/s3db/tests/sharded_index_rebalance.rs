@@ -5,6 +5,7 @@
 
 use anyhow::{Result, bail};
 use futures::future::BoxFuture;
+use s3db::ErrorKind;
 use s3db::{
     Backend, CacheConfig, CachedBackend, Cas, Cipher, CipherAlgorithm, DeleteOutcome, LocalBackend, LocalEngine,
     LocalParams, NoopMetrics, Segment, ShardedIndex, put_json,
@@ -738,6 +739,7 @@ async fn an_impossible_shard_layout_is_an_error() {
         let errors = tokio::time::timeout(std::time::Duration::from_secs(20), all).await;
         for (call, error) in errors.expect(&context).into_iter().enumerate() {
             let error = error.unwrap_or_else(|| panic!("{context}: call {call} went ahead"));
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{:#}", error);
             assert!(error.to_string().contains("shard layout"), "{context}: {error:#}");
         }
     }

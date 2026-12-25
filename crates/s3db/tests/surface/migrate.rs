@@ -1,3 +1,4 @@
+use s3db::ErrorKind;
 use s3db::backend::Backend;
 use s3db::cipher::Cipher;
 use s3db::migrate::*;
@@ -265,6 +266,7 @@ async fn a_cursor_from_a_different_version_is_refused_not_discarded() {
     })
     .await
     .unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Conflict, "{:#}", err);
     assert!(err.to_string().contains("unfinished migration"), "{err}");
 }
 
@@ -289,6 +291,7 @@ async fn baseline_adopts_an_existing_collection_without_rewriting() {
     let err = s3db::migrate::baseline(backend.as_ref(), &cipher, &WORKS, 1, "backwards")
         .await
         .unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::InvalidInput, "{:#}", err);
     assert!(err.to_string().contains("refusing to lower"), "{err}");
 }
 
@@ -302,6 +305,7 @@ async fn version_zero_is_rejected_as_a_migration() {
         })
         .await
         .unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::InvalidInput, "{:#}", err);
     assert!(err.to_string().contains("version 0"), "{err}");
 }
 
@@ -354,6 +358,7 @@ async fn require_max_known_version_refuses_a_binary_older_than_the_recorded_migr
     let err = s3db::migrate::require_max_known_version(backend.as_ref(), &cipher, &WORKS, 0)
         .await
         .unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Config, "{:#}", err);
     assert!(err.to_string().contains("rollback"), "{err}");
 }
 

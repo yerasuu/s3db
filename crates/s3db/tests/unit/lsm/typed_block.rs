@@ -1,4 +1,5 @@
 use super::*;
+use crate::ErrorKind;
 use crate::lsm::value::ColumnDef;
 
 fn schema() -> Schema {
@@ -111,7 +112,10 @@ fn decode_rejects_a_column_count_mismatch() {
         name: "only_one".to_string(),
         kind: ValueKind::Int64,
     }]);
-    assert!(decode(&wrong_schema, &bytes).is_err());
+    assert_eq!(
+        ErrorKind::of(&decode(&wrong_schema, &bytes).err().unwrap()),
+        ErrorKind::Corrupt
+    );
 }
 
 #[test]
@@ -158,6 +162,9 @@ fn decode_rejects_a_column_with_fewer_or_more_values_than_rows() {
             ],
         };
         let bytes = rmp_serde::to_vec_named(&block).unwrap();
-        assert!(decode(&schema(), &bytes).is_err(), "{ages:?}");
+        assert_eq!(
+            ErrorKind::of(&decode(&schema(), &bytes).err().unwrap()),
+            ErrorKind::Corrupt
+        );
     }
 }

@@ -275,7 +275,9 @@ mod older_versions {
         let older = database_file(dir.path());
         older.try_lock().unwrap();
 
-        let error = format!("{:#}", bucket(dir.path()).get("counter").await.unwrap_err());
+        let error = bucket(dir.path()).get("counter").await.unwrap_err();
+        assert_eq!(s3db::ErrorKind::of(&error), s3db::ErrorKind::Conflict, "{error:#}");
+        let error = format!("{error:#}");
         assert!(error.contains("older version"), "{error}");
 
         drop(older);

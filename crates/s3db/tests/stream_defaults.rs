@@ -2,6 +2,7 @@
 //! `streaming` feature, and answers for it with an error nobody retries.
 
 use anyhow::Result;
+use s3db::ErrorKind;
 use s3db::{
     Backend, Cas, CircuitBreakerConfig, DeleteOutcome, NoopMetrics, ResilienceConfig, RetryBackend,
     build_resilient_backend,
@@ -46,7 +47,12 @@ async fn stream_errors(backend: &dyn Backend, file: &Path) -> [String; 3] {
         backend.get_stream_to("k", &mut received).await,
     ];
     assert!(received.is_empty());
-    errors.map(|result| result.unwrap_err().to_string())
+    errors.map(|result| {
+        let error = result.unwrap_err();
+        // Retrying can't give the backend a method it doesn't have.
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
+        error.to_string()
+    })
 }
 
 #[tokio::test]
@@ -65,6 +71,12 @@ async fn a_backend_without_streaming_says_so() {
         }
     }
     assert!(!file.exists());
+}
+
+#[tokio::test]
+async fn a_backend_without_conditional_delete_refuses_it() {
+    let error = Minimal.delete_cas("k", "etag").await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
 }
 
 /// Nothing is wrong with the store, so the breaker must stay closed.

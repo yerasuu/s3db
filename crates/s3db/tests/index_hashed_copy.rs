@@ -303,8 +303,9 @@ async fn base64_names_are_not_copied_as_if_they_were_the_values() {
         hashed("key").copy_to_hashed(&b, &c, Segment::Raw, &fingerprint).await,
         new_roles.copy_to_hashed(&b, &c, Segment::Raw, &role).await,
     ] {
-        let error = format!("{:#}", refused.unwrap_err());
-        assert!(error.contains("every entry of"), "{error}");
+        let error = refused.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
+        assert!(format!("{error:#}").contains("every entry of"), "{error:#}");
     }
     assert_eq!(list_all_keys(&b, "").await.unwrap(), before);
 
@@ -418,8 +419,14 @@ async fn an_entry_written_without_the_key_does_not_vouch_for_the_copy() {
         assert_eq!(b.put_cas(&forged, b"x".to_vec(), None).await.unwrap(), Cas::Ok);
     }
     let (new, new_roles) = (emails(Segment::Hashed(h.clone())), roles(Segment::Hashed(h)));
-    assert!(new.copy_to_hashed(&b, &c, Segment::Raw, "ana").await.is_err());
-    assert!(new_roles.copy_to_hashed(&b, &c, Segment::Raw, "admin").await.is_err());
+    let error = new.copy_to_hashed(&b, &c, Segment::Raw, "ana").await.err().unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
+    let error = new_roles
+        .copy_to_hashed(&b, &c, Segment::Raw, "admin")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
 
     // One that does open is found behind it.
     roles(Segment::Raw).add_member(&b, &c, "admin", "joe").await.unwrap();
@@ -427,6 +434,7 @@ async fn an_entry_written_without_the_key_does_not_vouch_for_the_copy() {
         .copy_to_hashed(&b, &c, Segment::Base64, "admin")
         .await
         .unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
     assert!(format!("{error:#}").contains("Pass Segment::Raw"), "{error:#}");
     let report = new_roles.copy_to_hashed(&b, &c, Segment::Raw, "admin").await.unwrap();
     assert_eq!((report.copied, report.skipped.len()), (1, 1), "{report:?}");

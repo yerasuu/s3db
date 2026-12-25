@@ -1,3 +1,4 @@
+use s3db::ErrorKind;
 use s3db::cipher::Cipher;
 use s3db::index::Segment;
 use s3db::payload::get_json;
@@ -130,7 +131,8 @@ async fn begin_rebalance_refuses_to_stack_a_second_one() {
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let idx = ShardedIndex::new(".conf/index", "namespace", Segment::Raw);
     idx.begin_rebalance(&backend, &cipher).await.unwrap();
-    assert!(idx.begin_rebalance(&backend, &cipher).await.is_err());
+    let error = idx.begin_rebalance(&backend, &cipher).await.err().unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{:#}", error);
 }
 
 #[tokio::test]
@@ -210,6 +212,7 @@ async fn a_rebalanced_index_without_its_epoch_record_refuses_to_work() {
             ];
             for (call, error) in errors.into_iter().enumerate() {
                 let error = error.unwrap_or_else(|| panic!("{bits} bits: call {call} went ahead"));
+                assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{:#}", error);
                 assert!(error.to_string().contains(EPOCH_KEY), "{error:#}");
             }
         }

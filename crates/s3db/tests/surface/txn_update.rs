@@ -1,3 +1,4 @@
+use s3db::ErrorKind;
 use s3db::LocalBackend;
 use s3db::backend::Backend;
 use s3db::cipher::Cipher;
@@ -168,6 +169,7 @@ async fn a_duplicate_key_in_one_batch_is_refused() {
     .unwrap_err();
 
     assert!(err.to_string().contains("twice"), "{err}");
+    assert_eq!(ErrorKind::of(&err), ErrorKind::InvalidInput, "{:#}", err);
     assert_eq!(value_at(&backend, &cipher, "a").await, None);
 }
 

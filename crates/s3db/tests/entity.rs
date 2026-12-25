@@ -7,6 +7,7 @@
 //! the public API to work with (no internal test helper to reuse).
 #![allow(deprecated)]
 
+use s3db::ErrorKind;
 use s3db::{Backend, Cipher, Entity, LocalBackend, LocalEngine, LocalParams};
 use std::sync::Arc;
 
@@ -303,11 +304,14 @@ async fn a_raw_segment_index_refuses_a_path_unsafe_value() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     for bad in ["", "a/b", "..", ".hidden"] {
-        assert!(
-            Widget::find_by_owner(&backend, &cipher, bad).await.is_err(),
-            "{bad:?} should be refused"
-        );
-        assert!(Widget::OWNER_INDEX.key(bad).is_err(), "{bad:?} should be refused");
+        let errors = [
+            Widget::find_by_owner(&backend, &cipher, bad).await.err(),
+            Widget::OWNER_INDEX.key(bad).err(),
+        ];
+        for error in errors {
+            let error = error.unwrap_or_else(|| panic!("{bad:?} should be refused"));
+            assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{bad:?}: {error:#}");
+        }
     }
 }
 

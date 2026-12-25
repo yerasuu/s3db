@@ -1,4 +1,5 @@
 use super::*;
+use crate::ErrorKind;
 
 #[test]
 fn never_false_negative_for_inserted_keys() {
@@ -54,7 +55,10 @@ fn to_bytes_and_from_bytes_round_trip() {
 fn from_bytes_rejects_a_truncated_header() {
     let mut bytes = Bloom::new(10).to_bytes();
     bytes.truncate(MARKER.len() + 3);
-    assert!(Bloom::from_bytes(&bytes).is_err());
+    assert_eq!(
+        ErrorKind::of(&Bloom::from_bytes(&bytes).err().unwrap()),
+        ErrorKind::Corrupt
+    );
 }
 
 #[test]
@@ -62,7 +66,10 @@ fn from_bytes_rejects_a_body_length_mismatch() {
     let bloom = Bloom::new(10);
     let mut bytes = bloom.to_bytes();
     bytes.truncate(bytes.len() - 4); // chop off part of the last word
-    assert!(Bloom::from_bytes(&bytes).is_err());
+    assert_eq!(
+        ErrorKind::of(&Bloom::from_bytes(&bytes).err().unwrap()),
+        ErrorKind::Corrupt
+    );
 }
 
 /// A 12-byte header declaring zero bits passes the body-length check on its
@@ -73,7 +80,10 @@ fn from_bytes_rejects_a_zero_bit_filter() {
     let mut bytes = MARKER.to_vec();
     bytes.extend_from_slice(&0u64.to_le_bytes());
     bytes.extend_from_slice(&7u32.to_le_bytes());
-    assert!(Bloom::from_bytes(&bytes).is_err());
+    assert_eq!(
+        ErrorKind::of(&Bloom::from_bytes(&bytes).err().unwrap()),
+        ErrorKind::Corrupt
+    );
 }
 
 #[test]
@@ -83,7 +93,10 @@ fn from_bytes_rejects_a_hash_count_no_filter_has() {
         bytes.extend_from_slice(&64u64.to_le_bytes());
         bytes.extend_from_slice(&k.to_le_bytes());
         bytes.extend_from_slice(&0u64.to_le_bytes());
-        assert!(Bloom::from_bytes(&bytes).is_err(), "{k}");
+        assert_eq!(
+            ErrorKind::of(&Bloom::from_bytes(&bytes).err().unwrap()),
+            ErrorKind::Corrupt
+        );
     }
 }
 

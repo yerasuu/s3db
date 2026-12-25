@@ -1,5 +1,6 @@
 use crate::common;
 use anyhow::Result;
+use s3db::ErrorKind;
 use s3db::backend::DeleteOutcome;
 use s3db::backend::{Backend, Cas};
 use s3db::cipher::Cipher;
@@ -400,6 +401,7 @@ async fn put_typed_rejects_a_row_that_does_not_match_the_schema() {
         .put_typed(b"a".to_vec(), vec![Value::Text("wrong shape".into())])
         .await
         .unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::InvalidInput, "{:#}", err);
     assert!(err.to_string().contains("value"), "got: {err}");
 }
 
@@ -828,6 +830,7 @@ async fn a_read_only_table_reads_flushed_rows_and_refuses_every_write() {
         reader.compact().await.map(|_| ()),
     ] {
         let err = result.unwrap_err();
+        assert_eq!(ErrorKind::of(&err), ErrorKind::InvalidInput, "{:#}", err);
         assert!(err.to_string().contains("read-only"), "{err}");
     }
 }
@@ -888,11 +891,13 @@ async fn a_table_holding_a_lease_writes_normally_and_reports_its_holder() {
     assert_eq!(table.lease_holder().await.unwrap(), None);
 
     let err = table.put(LsmKey::from(b"x".to_vec()), b"1".to_vec()).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::InvalidInput, "{:#}", err);
     assert!(
         err.to_string().contains("released its writer lease"),
         "giving up the lease must revoke this handle's right to write, not restore it: {err}"
     );
-    assert!(table.renew_lease().await.is_err(), "and there is nothing left to renew");
+    let error = table.renew_lease().await.err().unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
 }
 
 #[tokio::test]

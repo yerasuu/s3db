@@ -1,4 +1,5 @@
 use super::*;
+use crate::ErrorKind;
 use std::sync::Arc;
 
 fn test_backend(root: &std::path::Path) -> Arc<dyn crate::backend::Backend> {
@@ -31,6 +32,7 @@ async fn a_locally_expired_lease_stops_the_writes() {
 
     let err = table.put(b"k".to_vec(), b"v".to_vec()).await.unwrap_err();
 
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Conflict, "{:#}", err);
     assert!(err.to_string().contains("expired locally"), "{err}");
     assert!(err.to_string().contains("writer-a"), "{err}");
     // Renewing brings it back, which is what a renewal timer is for.

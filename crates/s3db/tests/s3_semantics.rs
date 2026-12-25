@@ -496,6 +496,7 @@ async fn delete_cas_is_refused_where_the_endpoint_cannot_check_the_etag() {
         let current = fake.store("k", b"newer");
         for expected in [&stale, &current] {
             let err = s3.delete_cas("k", expected).await.unwrap_err();
+            assert_eq!(ErrorKind::of(&err), ErrorKind::Refused, "{:#}", err);
             assert!(format!("{err:#}").contains("no conditional delete"), "{err:#}");
         }
         assert_eq!(fake.keys(), ["k"], "the object stays and the probe's is cleaned up");
@@ -1299,6 +1300,7 @@ async fn an_entry_is_deleted_without_conditional_deletes_only_if_allowed() {
         for settings in ["", "allow_unconditional_delete = false"] {
             let (fake, s3, cipher) = one_user(endpoint, settings).await;
             let err = USERS.delete(&s3, &cipher, "a").await.unwrap_err();
+            assert_eq!(ErrorKind::of(&err), ErrorKind::Refused, "{:#}", err);
             assert!(format!("{err:#}").contains("no conditional delete"), "{err:#}");
             assert!(!USERS.retry_pending_purge(&s3, &cipher, "a").await.unwrap());
             assert_eq!(user(&s3, &cipher).await, Some(1));
@@ -1416,6 +1418,7 @@ async fn allowing_plain_deletes_does_not_reach_other_conditional_deletes() {
     assert_eq!(begun.unwrap(), Cas::Ok);
     let index = ShardedIndex::new("idx", "name", Segment::Raw);
     let err = index.complete_rebalance(s3.as_ref(), &cipher).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Refused, "{:#}", err);
     assert!(format!("{err:#}").contains("no conditional delete"), "{err:#}");
     for name in names {
         let (held, _) = index.resolve::<u32>(s3.as_ref(), &cipher, name).await.unwrap();

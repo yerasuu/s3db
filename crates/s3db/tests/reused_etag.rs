@@ -2,6 +2,7 @@
 //! the `local` engines of 0.6.3 and earlier left them: they numbered a name
 //! created again after a delete from 1 once more.
 
+use s3db::ErrorKind;
 use s3db::{
     Backend, Cas, Cipher, CipherAlgorithm, Collection, GcConfig, LocalBackend, LocalEngine, LocalParams, gc, put_json,
 };
@@ -111,7 +112,8 @@ async fn an_archive_that_does_not_open_is_not_written_over() {
         .await
         .unwrap();
 
-    assert!(DOCS.delete(&backend, &cipher(), "acct").await.is_err());
+    let error = DOCS.delete(&backend, &cipher(), "acct").await.err().unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{:#}", error);
 
     assert_eq!(DOCS.get(&backend, &cipher(), "acct").await.unwrap().0, Some(2u32));
     assert_eq!(backend.get(&archive).await.unwrap().0, body);

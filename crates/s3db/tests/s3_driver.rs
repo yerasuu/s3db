@@ -1,6 +1,7 @@
 //! The S3 driver against a loopback HTTP stub: what it does when a response
 //! is lost, never comes, or comes slowly. Nothing here leaves the machine.
 
+use s3db::ErrorKind;
 use s3db::{Backend, BackendConfig, Cas, DeleteOutcome, RetryBackend, S3Params, build_backend};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -375,6 +376,7 @@ async fn an_upload_never_answered_is_attempted_four_times() {
         advance(Duration::from_secs(400)).await;
     }
     let err = call.await.unwrap().unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Unconfirmed, "{:#}", err);
     assert!(err.to_string().contains("not answered"), "{err:#}");
     assert_eq!(stub.count("PUT"), 4);
 }
@@ -432,6 +434,7 @@ async fn a_download_cut_short_is_an_error() {
 
     let (_stub, s3) = Stub::start(Behaviour::CutResponseBody, None).await;
     let err = s3.get_stream_to("k", &mut Vec::new()).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&err), ErrorKind::NotFound, "{:#}", err);
     assert!(err.to_string().contains("doesn't exist"), "{err}");
 }
 

@@ -1,4 +1,5 @@
 use crate::common;
+use s3db::ErrorKind;
 use s3db::MIN_ORPHAN_PART_AGE;
 use s3db::backend::{Backend, Cas};
 use s3db::blob::*;
@@ -195,6 +196,7 @@ async fn get_refuses_to_return_a_truncated_body() {
         err.to_string().contains("missing"),
         "a broken blob must not read as a short body: {err}"
     );
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Corrupt, "{:#}", err);
 }
 
 #[tokio::test]
@@ -244,11 +246,12 @@ async fn rejects_a_body_over_the_ceiling_without_writing_anything() {
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let blob = Blob::new("pages").with_part_bytes(1024).with_max_total_bytes(2048);
 
-    assert!(
-        blob.put(backend.as_ref(), &cipher, "k", &body_of(4096), None)
-            .await
-            .is_err()
-    );
+    let error = blob
+        .put(backend.as_ref(), &cipher, "k", &body_of(4096), None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
     assert_eq!(
         s3db::payload::list_all_keys(backend.as_ref(), "pages/").await.unwrap(),
         Vec::<String>::new(),
@@ -401,10 +404,12 @@ async fn an_orphan_sweep_refuses_a_minimum_age_below_the_floor() {
     let one = blob()
         .sweep_orphan_parts(backend.as_ref(), &cipher, "k", too_young)
         .await;
-    assert!(one.is_err(), "{one:?}");
+    let error = one.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{error:#}");
     // Also with nothing stored, where no name reaches the check above.
     let all = blob()
         .sweep_all_orphan_parts(backend.as_ref(), &cipher, too_young)
         .await;
-    assert!(all.is_err(), "{all:?}");
+    let error = all.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{error:#}");
 }

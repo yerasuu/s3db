@@ -1,4 +1,5 @@
 use super::*;
+use crate::ErrorKind;
 use crate::local::LocalBackend;
 
 const DEFAULT_ALGORITHM: CipherAlgorithm = CipherAlgorithm::XChaCha20Poly1305;
@@ -93,6 +94,7 @@ fn a_config_without_a_wrapped_key_names_the_migration() {
     meta.wrapped_key = String::new();
     let err = open_meta("pw", DEFAULT_ALGORITHM, &meta).unwrap_err();
     assert!(format!("{err:#}").contains("no wrapped data key"), "{err:#}");
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Config, "{:#}", err);
 }
 
 #[test]
@@ -101,6 +103,7 @@ fn a_config_from_a_different_kdf_parameter_set_is_refused_by_name() {
     meta.kdf_version = KDF_VERSION + 1;
     let err = open_meta("pw", DEFAULT_ALGORITHM, &meta).unwrap_err();
     assert!(format!("{err:#}").contains("KDF parameter set"), "{err:#}");
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Config, "{:#}", err);
 }
 
 #[tokio::test]
@@ -224,6 +227,7 @@ async fn a_wrong_passphrase_migrates_nothing() {
         .await
         .expect_err("a wrong passphrase must not rewrite the config");
     assert!(err.to_string().contains("verifier"), "{err}");
+    assert_eq!(ErrorKind::of(&err), ErrorKind::Config, "{:#}", err);
 
     let (after, _) = get_json_plain::<EncryptionMeta>(&backend, ENCRYPTION_META_KEY)
         .await
