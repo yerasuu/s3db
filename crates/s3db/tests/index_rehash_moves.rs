@@ -30,6 +30,8 @@ enum Event {
     Rebalance,
     Abandon,
     Complete,
+    /// Moves the index too, and completes the rehash.
+    RehashAll,
 }
 
 /// A bucket with small pages, whose writes can run out, and where `event` happens
@@ -89,6 +91,11 @@ impl Bucket {
             }
             Event::Abandon => IndexHasher::abandon_rehash(b, &c).await.unwrap(),
             Event::Complete => drop(IndexHasher::complete_rehash(b, &c).await.unwrap()),
+            Event::RehashAll => {
+                let next = IndexHasher::begin_rehash(b, &c).await.unwrap();
+                assert!(index.rehash(b, &next).await.unwrap().is_complete());
+                IndexHasher::complete_rehash(b, &c).await.unwrap();
+            }
         }
     }
 }
@@ -546,6 +553,7 @@ async fn moves_whatever_happens(index: Index, event: Event, can_delete_cas: bool
                     assert_eq!(found, Some(id), "{at} {value}");
                 }
             }
+            Event::RehashAll => unreachable!(),
         }
     }
 }
@@ -570,6 +578,98 @@ async fn a_rehash_that_ends_while_an_index_is_moved_loses_nothing() {
     for index in INDEXES {
         moves_whatever_happens(index, Event::Abandon, true).await;
         moves_whatever_happens(index, Event::Complete, false).await;
+    }
+}
+
+/// The hashed layout moves its claims from one shard to another while the clear
+/// looks for them where they were.
+#[tokio::test]
+async fn a_rebalance_begun_while_a_sharded_index_is_cleared_loses_nothing() {
+    let c = cipher();
+    for (event, has_values) in [
+        (Event::BeginRebalance, true),
+        (Event::Rebalance, true),
+        (Event::Rebalance, false),
+    ] {
+        for calls in 0.. {
+            let at = format!("{event:?} {has_values} {calls}");
+            let dir = tempfile::tempdir().unwrap();
+            let b = Bucket::new(dir.path(), LocalEngine::Redb);
+            let plain = ShardedIndex::new("users.index", "nick", Segment::Raw);
+            for (value, id) in VALUES {
+                assert!(plain.claim_once(&b, &c, value, &id).await.unwrap());
+            }
+            let first = IndexHasher::get_or_create(&b, &c).await.unwrap();
+            Index::Nicks.claim_all(&b, &first).await;
+            let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
+            assert!(Index::Nicks.rehash(&b, &next).await.unwrap().is_complete());
+            // Only the old secret has it, so a clear must leave it there.
+            Index::Nicks.claim(&b, &first, "late", 9).await;
+            if !has_values {
+                assert_eq!(drop_values(&b, &c, &Index::Nicks.prefix(".h1")).await, 6);
+            }
+            let next = IndexHasher::complete_rehash(&b, &c).await.unwrap();
+
+            b.after(calls, event, Index::Nicks);
+            let result = Index::Nicks.clear(&b, &next).await;
+            if !b.stop() {
+                assert_eq!(result.unwrap().missing.len(), 1, "{at}");
+                assert!(calls > 10, "{at}");
+                break;
+            }
+            Index::Nicks.assert_has_all(&b, &next, &at).await;
+            assert_eq!(Index::Nicks.find(&b, &first, "late").await, Some(9), "{at}");
+            nicks(&next).complete_rebalance(&b, &c).await.unwrap();
+            let report = Index::Nicks.clear(&b, &next).await.unwrap();
+            assert_eq!(report.missing.len(), 1, "{at}: {report:?}");
+            Index::Nicks.assert_has_all(&b, &next, &at).await;
+            assert_eq!(Index::Nicks.find(&b, &first, "late").await, Some(9), "{at}");
+            assert_eq!(plain.resolve::<u32>(&b, &c, "ana").await.unwrap().0, None, "{at}");
+        }
+    }
+}
+
+/// Its entries sort after those already listed, so the clear comes to them on a
+/// later page without having known of that secret when it began.
+#[tokio::test]
+async fn a_whole_rehash_between_two_listing_pages_is_not_cleared() {
+    let c = cipher();
+    for index in INDEXES {
+        for can_delete_cas in [true, false] {
+            let mut saw_its_entries = false;
+            for calls in 0.. {
+                let at = format!("{index:?} {can_delete_cas} {calls}");
+                let dir = tempfile::tempdir().unwrap();
+                let mut b = Bucket::new(dir.path(), LocalEngine::Redb);
+                b.can_delete_cas = can_delete_cas;
+                let first = IndexHasher::get_or_create(&b, &c).await.unwrap();
+                index.claim_all(&b, &first).await;
+                let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
+                assert!(index.rehash(&b, &next).await.unwrap().is_complete());
+                let current = IndexHasher::complete_rehash(&b, &c).await.unwrap();
+
+                b.after(calls, Event::RehashAll, index);
+                let result = index.clear(&b, &current).await;
+                if !b.stop() {
+                    assert!(result.unwrap().is_complete(), "{at}");
+                    break;
+                }
+                let newest = IndexHasher::open(&b, &c).await.unwrap();
+                assert_eq!(newest.generation(), 3, "{at}");
+                index.assert_has_all(&b, &newest, &at).await;
+                if let Ok(report) = result {
+                    assert!(
+                        report.missing.is_empty() && report.conflicts.is_empty(),
+                        "{at}: {report:?}"
+                    );
+                    saw_its_entries |= report.unconfirmed == VALUES.len() as u64;
+                }
+                let report = index.clear(&b, &newest).await.unwrap();
+                assert!(report.is_complete(), "{at}: {report:?}");
+                index.assert_has_all(&b, &newest, &at).await;
+            }
+            assert!(saw_its_entries, "{index:?}");
+        }
     }
 }
 
