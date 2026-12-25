@@ -26,11 +26,12 @@ struct IndexSpec {
     root: String,
     kind: String,
     from: Segment,
+    known: Vec<u8>,
 }
 
 enum Index {
-    Secondary(SecondaryIndex, Segment),
-    Multi(MultiIndex, Segment),
+    Secondary(SecondaryIndex, Segment, Vec<u8>),
+    Multi(MultiIndex, Segment, Vec<u8>),
 }
 
 #[derive(Default)]
@@ -217,15 +218,33 @@ fn described_collection(spec: &str) -> Result<Collection> {
     Ok(collection)
 }
 
-/// `secondary:<root>/<kind>,from=raw|base64`, or `multi:` for a `MultiIndex`.
+/// `secondary:<root>/<kind>,from=raw|base64,known=<value>`, or `multi:` for a
+/// `MultiIndex`, and `known-hex=` for a value that isn't text.
 fn index(spec: &str) -> Result<IndexSpec> {
-    let wrong = || format!("--index {spec:?} isn't secondary|multi:<root>/<kind>,from=raw|base64");
-    let (name, from) = spec.rsplit_once(",from=").with_context(wrong)?;
-    let from = match from {
-        "raw" => Segment::Raw,
-        "base64" => Segment::Base64,
+    let wrong = || format!("--index {spec:?} isn't secondary|multi:<root>/<kind>,from=raw|base64,known=<value>");
+    // The root, the kind and the value can hold commas, so the first place where
+    // all of what goes between them is found is where it is.
+    let (at, from, known) = spec
+        .match_indices(",from=")
+        .find_map(|(at, separator)| {
+            let (from, known) = spec[at + separator.len()..].split_once(',')?;
+            let from = match from {
+                "raw" => Segment::Raw,
+                "base64" => Segment::Base64,
+                _ => return None,
+            };
+            known.starts_with("known").then_some((at, from, known))
+        })
+        .with_context(wrong)?;
+    let known = match known.split_once('=') {
+        Some(("known", text)) => text.as_bytes().to_vec(),
+        Some(("known-hex", digits)) => hex_bytes(digits).context("known-hex takes pairs of hexadecimal digits")?,
         _ => bail!(wrong()),
     };
+    if known.is_empty() {
+        bail!("--index {spec:?} needs a value the index has now after known=");
+    }
+    let name = &spec[..at];
     let (shape, path) = name.split_once(':').with_context(wrong)?;
     let is_multi = match shape {
         "secondary" => false,
@@ -242,7 +261,19 @@ fn index(spec: &str) -> Result<IndexSpec> {
         root: root.to_string(),
         kind: kind.to_string(),
         from,
+        known,
     })
+}
+
+fn hex_bytes(digits: &str) -> Option<Vec<u8>> {
+    // `from_str_radix` also takes a leading `+`.
+    if !digits.len().is_multiple_of(2) || !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
+    }
+    let pairs = digits.as_bytes().chunks(2);
+    pairs
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect()
 }
 
 async fn apply_steps(backend: &dyn Backend, cipher: &Cipher, args: Args) -> Result<()> {
@@ -304,24 +335,30 @@ async fn hash_indexes(
         .map(|spec| {
             let segment = Segment::Hashed(hasher.clone());
             if spec.is_multi {
-                Index::Multi(MultiIndex::new_owned(spec.root, spec.kind, segment), spec.from)
+                Index::Multi(
+                    MultiIndex::new_owned(spec.root, spec.kind, segment),
+                    spec.from,
+                    spec.known,
+                )
             } else {
                 // As the suffix of a collection: `'static`, for one run.
                 let index = SecondaryIndex::new(spec.root.leak(), spec.kind.leak(), segment);
-                Index::Secondary(index, spec.from)
+                Index::Secondary(index, spec.from, spec.known)
             }
         })
         .collect();
     let options = options
         .with_steps([Step::HashIndexes])
         .with_hashed_indexes(indexes.iter().map(|index| match index {
-            Index::Secondary(index, from) => HashedIndex::Secondary {
+            Index::Secondary(index, from, known) => HashedIndex::Secondary {
                 index,
                 from: from.clone(),
+                known,
             },
-            Index::Multi(index, from) => HashedIndex::Multi {
+            Index::Multi(index, from, known) => HashedIndex::Multi {
                 index,
                 from: from.clone(),
+                known,
             },
         }));
     apply(backend, cipher, &options).await

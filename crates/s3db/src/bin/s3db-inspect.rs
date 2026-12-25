@@ -94,10 +94,16 @@ collections:
                           and a backslash \\\\ (quote them for the shell)
 
 indexes, for hash-indexes:
-  --index <index>         secondary:<root>/<kind>,from=<raw|base64> or
-                          multi:<root>/<kind>,from=<raw|base64>, where from is
-                          the segment its entries have now,
-                          e.g. secondary:idx/email,from=base64
+  --index <index>         secondary:<root>/<kind>,from=<raw|base64>,known=<value>
+                          or multi:<root>/<kind>,from=<raw|base64>,known=<value>,
+                          where from is the segment its entries have now and known
+                          a value it has now, everything after the =,
+                          e.g. secondary:idx/email,from=base64,known=ana@x.org
+                          Nothing is copied unless its entry is found, because
+                          nothing else tells a wrong from or path. Take it from
+                          the application's data, not from the names `ls` shows.
+                          known-hex=<digits> gives the bytes of a typed key, for a
+                          u64 its 16 digits: known-hex=000000000000002a
 
 backend:
   --local <dir>           a `local` driver directory, of either engine

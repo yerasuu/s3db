@@ -811,9 +811,11 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - `SecondaryIndex::copy_to_hashed` and `MultiIndex::copy_to_hashed` copy the
   entries of an existing index to their hashed names, and `clear_unhashed` (also
   on `ShardedIndex`) deletes the old layout afterwards. Both are safe to run
-  again after an interruption. Copying from `Segment::Raw` is refused when every
-  entry has a name that `Segment::Base64` could have given: hashing the encoded
-  names would make, without any error, an index that finds none of the values.
+  again after an interruption. The copy takes a value the index is known to have,
+  and is refused with nothing written unless its entry is found under the name the
+  segment given makes: with the wrong segment, or a mistyped root or kind, it would
+  end without any error and find none of the values. Copying from `Segment::Raw` is
+  also refused when every entry has a name that `Segment::Base64` could have given.
 - `IndexHasher::begin_rehash`, `complete_rehash`, `abandon_rehash` and
   `rehash_pending` replace the secret, for after a data key leaked: the indexes
   are made again under the new one in a directory of their own (`.h1-2/`) while
@@ -850,7 +852,7 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
     `CheckOptions::collections` (`compat check --collections`). One that had rewritten every entry, or that kept the
     names of the fields, can't be found. If the entries are meant to differ, `migrate::baseline` settles it.
   - `s3db-inspect compat check`, `compat apply` and `compat config` do the same from a shell. `--collection`
-    describes a collection with another suffix or with hash buckets, `--index` the indexes of `hash-indexes`, and
+    describes a collection with another suffix or with hash buckets, `--index` the indexes of `hash-indexes`, each with a value it has now (`known=` or `known-hex=`), and
     `--algorithm` and `--max-object-bytes` set what `apply` seals with and how large an object it reseals. A comma
     that is part of the name of a collection is written `\,`. An
     argument they don't take is an error. `.conf/index-hash.json` is only created once nothing blocks

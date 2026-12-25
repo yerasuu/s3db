@@ -17,7 +17,7 @@
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::index::{SecondaryIndex, Segment};
+use crate::index::{IndexKey, SecondaryIndex, Segment};
 use crate::index_hash::IndexHasher;
 use crate::multi_index::MultiIndex;
 use crate::payload::SweepReport;
@@ -58,24 +58,38 @@ impl SecondaryIndex {
     /// until now, to its hashed name. `self` is the index as it will be:
     /// same `root` and `kind`, with [`Segment::Hashed`].
     ///
+    /// `known` is a value this index has now, as the application passes it to
+    /// [`Self::resolve`] or [`Self::resolve_typed`]. Nothing stored says how the
+    /// names were made, and with the wrong `from`, or a mistyped `root` or
+    /// `kind`, the copy would end without an error and find none of the values:
+    /// so it starts only once it has opened the entry of `known` under the name
+    /// `from` gives it. Take it from the application's own data. One read from a
+    /// listing of the bucket proves nothing, since it is a name already.
+    ///
     /// Nothing is deleted or changed in the old layout. Run it with writers
     /// stopped, again after an interruption, and until the report is complete;
     /// then switch the application to this index and call
-    /// [`Self::clear_unhashed`].
+    /// [`Self::clear_unhashed`]. Before that, which can't be undone, resolve in
+    /// this index some more values that the application has: `known` vouches for
+    /// the entries made as its own was, and for no others.
     ///
     /// Entries made with `claim_once_typed` are base64 whatever the segment
     /// was: for an index that only has those, pass [`Segment::Base64`]. One
     /// under [`Segment::Raw`] that mixes them with `&str` values can't be told
-    /// apart and is not for this.
+    /// apart and is not for this, whatever `known` is.
     ///
     /// # Errors
     ///
     /// When this index isn't hashed or `from` is, and when the bucket can't be
     /// read or written. What was copied before an error stays copied.
     ///
+    /// Before anything is copied, when `known` has no entry that opens under the
+    /// name `from` gives it, which is also how an index with no entries, or
+    /// cleared already, ends.
+    ///
     /// With [`Segment::Raw`], also when every entry has a name that
-    /// [`Segment::Base64`] could have given, before anything is copied: hashing
-    /// the encoded names would make an index that finds none of the values.
+    /// [`Segment::Base64`] could have given, in case `known` was one of those
+    /// names and not a value.
     /// Text is always recognised, and so are bytes, 8 or more, whose length
     /// isn't a multiple of 3. An index of values that really are such names is
     /// refused too: make its hashed one with [`Self::reindex`] or by claiming
@@ -85,9 +99,10 @@ impl SecondaryIndex {
         backend: &dyn Backend,
         cipher: &Cipher,
         from: Segment,
+        known: &(impl IndexKey + ?Sized),
     ) -> Result<HashedCopyReport> {
-        let copy = HashedCopy::new(self.root, self.kind, &self.segment, &from)?;
-        copy.run(backend, cipher, split_pointer).await
+        let copy = HashedCopy::new(self.root, self.kind, &self.segment, &from, Shape::Pointers)?;
+        copy.run(backend, cipher, &known.key_bytes()).await
     }
 
     /// Deletes every entry of this index that isn't under its hashed names:
@@ -107,7 +122,7 @@ impl SecondaryIndex {
 
 impl MultiIndex {
     /// [`SecondaryIndex::copy_to_hashed`] for the memberships of this index,
-    /// payloads included.
+    /// payloads included. `known` is a value that has members now.
     ///
     /// # Errors
     ///
@@ -117,9 +132,10 @@ impl MultiIndex {
         backend: &dyn Backend,
         cipher: &Cipher,
         from: Segment,
+        known: &(impl IndexKey + ?Sized),
     ) -> Result<HashedCopyReport> {
-        let copy = HashedCopy::new(&self.root, &self.kind, &self.segment, &from)?;
-        copy.run(backend, cipher, split_membership).await
+        let copy = HashedCopy::new(&self.root, &self.kind, &self.segment, &from, Shape::Memberships)?;
+        copy.run(backend, cipher, &known.key_bytes()).await
     }
 
     /// [`SecondaryIndex::clear_unhashed`] for this index.
@@ -132,16 +148,30 @@ impl MultiIndex {
     }
 }
 
-/// `<value>.json`: the value, and the suffix.
-fn split_pointer(name: &str) -> Option<(&str, &str)> {
-    let value = name.strip_suffix(".json").filter(|value| !value.contains('/'))?;
-    Some((value, ".json"))
+/// How the keys of an index go on after its prefix.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// `<value>.json`
+    Pointers,
+    /// `<value>/<member>.json`
+    Memberships,
 }
 
-/// `<value>/<member>.json`: the value, and the rest with its `/`.
-fn split_membership(name: &str) -> Option<(&str, &str)> {
-    let (value, _member) = name.split_once('/')?;
-    name.ends_with(".json").then(|| name.split_at(value.len()))
+impl Shape {
+    /// The encoded value in `name`, what follows the index's prefix in a key,
+    /// and whatever comes after it. `None` for a key that isn't an entry.
+    fn split(self, name: &str) -> Option<(&str, &str)> {
+        match self {
+            Shape::Pointers => {
+                let value = name.strip_suffix(".json").filter(|value| !value.contains('/'))?;
+                Some((value, ".json"))
+            }
+            Shape::Memberships => {
+                let (value, _member) = name.split_once('/')?;
+                name.ends_with(".json").then(|| name.split_at(value.len()))
+            }
+        }
+    }
 }
 
 /// One index being copied from its old layout to its hashed one.
@@ -150,6 +180,7 @@ struct HashedCopy<'a> {
     kind: &'a str,
     hasher: &'a IndexHasher,
     from: &'a Segment,
+    shape: Shape,
 }
 
 enum Copied {
@@ -160,7 +191,7 @@ enum Copied {
 }
 
 impl<'a> HashedCopy<'a> {
-    fn new(root: &'a str, kind: &'a str, to: &'a Segment, from: &'a Segment) -> Result<Self> {
+    fn new(root: &'a str, kind: &'a str, to: &'a Segment, from: &'a Segment, shape: Shape) -> Result<Self> {
         let Segment::Hashed(hasher) = to else {
             bail!("copy_to_hashed: {root}/{kind} isn't a hashed index, there is nowhere to copy to");
         };
@@ -172,22 +203,16 @@ impl<'a> HashedCopy<'a> {
             kind,
             hasher,
             from,
+            shape,
         })
     }
 
-    /// `split` takes what follows the index's prefix in a key and gives the
-    /// encoded value and whatever comes after it, or `None` for a key that
-    /// isn't an entry.
-    async fn run(
-        &self,
-        backend: &dyn Backend,
-        cipher: &Cipher,
-        split: fn(&str) -> Option<(&str, &str)>,
-    ) -> Result<HashedCopyReport> {
+    async fn run(&self, backend: &dyn Backend, cipher: &Cipher, known: &[u8]) -> Result<HashedCopyReport> {
         let old = self.from.directory(self.root, self.kind);
         let new = Segment::Hashed(self.hasher.clone()).directory(self.root, self.kind);
+        self.require_known(backend, cipher, &old, known).await?;
         if matches!(self.from, Segment::Raw) {
-            self.refuse_encoded_names(backend, cipher, &old, split).await?;
+            self.refuse_encoded_names(backend, cipher, &old).await?;
         }
         let mut report = HashedCopyReport::default();
         let mut after: Option<String> = None;
@@ -201,7 +226,10 @@ impl<'a> HashedCopy<'a> {
                     continue;
                 }
                 report.checked += 1;
-                let value = split(name).and_then(|(encoded, rest)| Some((self.value(encoded)?, rest)));
+                let value = self
+                    .shape
+                    .split(name)
+                    .and_then(|(encoded, rest)| Some((self.value(encoded)?, rest)));
                 let Some((value, rest)) = value else {
                     report.skipped.push(key.clone());
                     continue;
@@ -221,33 +249,87 @@ impl<'a> HashedCopy<'a> {
         }
     }
 
-    /// Fails unless something under `old` shows that its names are the values
-    /// themselves. Any name is a valid raw one, so nothing later would notice
-    /// that these were encoded.
-    async fn refuse_encoded_names(
+    /// Fails unless `known` has an entry under the name `from` gives it.
+    async fn require_known(&self, backend: &dyn Backend, cipher: &Cipher, old: &str, known: &[u8]) -> Result<()> {
+        if self.has_entry(backend, cipher, old, self.from, known).await? {
+            return Ok(());
+        }
+        let other = match self.from {
+            Segment::Raw => Segment::Base64,
+            _ => Segment::Raw,
+        };
+        // The value itself stays out of the message, which may be logged: it is
+        // what a hashed index hides.
+        let (root, kind, from) = (self.root, self.kind, self.from);
+        if self.has_entry(backend, cipher, old, &other, known).await? {
+            crate::error::fail!(
+                InvalidInput,
+                "copy_to_hashed: {root}/{kind} has the known value under the name Segment::{other:?} gives it, not \
+                 Segment::{from:?}. Nothing was copied. Pass Segment::{other:?}"
+            );
+        }
+        crate::error::fail!(
+            InvalidInput,
+            "copy_to_hashed: {root}/{kind} has no entry that opens for the known value under the name \
+             Segment::{from:?} gives it. Nothing was copied. Check the root, the kind, whether it is a SecondaryIndex \
+             or a MultiIndex, and that the value is in it, written as the application passes it. An index with no \
+             entries, or cleared already, has nothing to copy"
+        );
+    }
+
+    /// Whether `value` has an entry in `old` under the name `segment` gives it.
+    /// It has to open, because anybody who can write to the bucket can add a name.
+    async fn has_entry(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         old: &str,
-        split: fn(&str) -> Option<(&str, &str)>,
-    ) -> Result<()> {
+        segment: &Segment,
+        value: &[u8],
+    ) -> Result<bool> {
+        let Some(name) = segment.plain_name(value) else {
+            return Ok(false);
+        };
+        let prefix = match self.shape {
+            Shape::Pointers => return opens(backend, cipher, &format!("{old}{name}.json")).await,
+            Shape::Memberships => format!("{old}{name}/"),
+        };
+        let mut after: Option<String> = None;
+        loop {
+            let page = backend.list_page(&prefix, after.as_deref(), PAGE_KEYS).await?;
+            for (key, _size) in &page.entries {
+                if key.ends_with(".json") && opens(backend, cipher, key).await? {
+                    return Ok(true);
+                }
+            }
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => return Ok(false),
+            }
+        }
+    }
+
+    /// Fails unless something under `old` shows that its names are the values
+    /// themselves. Any name is a valid raw one, so a known value copied from a
+    /// listing passes for one when it is an encoded name.
+    async fn refuse_encoded_names(&self, backend: &dyn Backend, cipher: &Cipher, old: &str) -> Result<()> {
         let mut has_encoded = false;
         let mut after: Option<String> = None;
         loop {
             let page = backend.list_page(old, after.as_deref(), PAGE_KEYS).await?;
             for (key, _size) in &page.entries {
                 let name = key.strip_prefix(old).filter(|name| !name.starts_with('.'));
-                let Some((value, _)) = name.and_then(split).filter(|(value, _)| !value.is_empty()) else {
+                let Some((value, _)) = name
+                    .and_then(|name| self.shape.split(name))
+                    .filter(|(value, _)| !value.is_empty())
+                else {
                     continue;
                 };
                 if may_be_base64(value) {
                     has_encoded = true;
                     continue;
                 }
-                // Only an entry that opens counts, because anybody who can write
-                // to the bucket can add a name.
-                let (sealed, etag) = backend.get_uncached(key).await?;
-                if etag.is_some() && cipher.open(key, &sealed).is_ok() {
+                if opens(backend, cipher, key).await? {
                     return Ok(());
                 }
             }
@@ -302,6 +384,12 @@ fn may_be_base64(name: &str) -> bool {
     };
     let is_typed_key = bytes.len() >= size_of::<u64>() && bytes.len() % 3 != 0;
     is_typed_key || std::str::from_utf8(&bytes).is_ok()
+}
+
+/// Whether `key` holds something sealed for it with the key of `cipher`.
+async fn opens(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<bool> {
+    let (sealed, etag) = backend.get_uncached(key).await?;
+    Ok(etag.is_some() && cipher.open(key, &sealed).is_ok())
 }
 
 /// Seals what `old_key` holds for `new_key`, unless something is there.

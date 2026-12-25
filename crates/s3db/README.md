@@ -182,14 +182,35 @@ A hashed index has no `resolve_range`. A passphrase change doesn't touch the sec
 loses every hashed index, which then has to be made again with `reindex`: `IndexHasher::open` fails rather than
 create another.
 
-An index that already has entries moves in two steps, with its writers stopped: `copy_to_hashed` (on the hashed
-`SecondaryIndex` or `MultiIndex`, given the segment it had) copies every entry to its hashed name, and once the
-application reads the hashed index, `clear_unhashed` deletes the old ones. Both can be run again after an
-interruption. The copy refuses `Segment::Raw` when every name is one `Segment::Base64` could have given, as those of
-`claim_once_typed` are whatever the segment; an index whose values really look like that is made again with `reindex`.
-It can't tell in every case, nor when `Segment::Base64` is given for raw names, so check that the hashed index resolves
-a known value before clearing the old one. A `ShardedIndex` is made again with `reindex` instead, then
-`clear_unhashed`. The old names stay in the provider's logs and in the old versions of a versioned bucket.
+An index that already has entries moves in two steps, with its writers stopped: `copy_to_hashed`, on the hashed
+`SecondaryIndex` or `MultiIndex`, copies every entry to its hashed name, and once the application reads the hashed
+index, `clear_unhashed` deletes the old ones. Both can be run again after an interruption.
+
+```rust
+let by_email = SecondaryIndex::new("users.index", "email", Segment::Hashed(hasher));
+// The segment the entries have now, and a value one of them is known to have.
+let report = by_email.copy_to_hashed(&backend, &cipher, Segment::Raw, "ana@example.org").await?;
+```
+
+Nothing stored says how the names were made, and with the wrong segment every value would be hashed wrong and every
+lookup would miss. So the copy is refused, with nothing written, unless the entry of the known value is found under the
+name that segment gives it. Take the value from the application's data, not from a listing, which shows names and not
+values. The entries of `claim_once_typed` are base64 whatever the segment: pass `Segment::Base64` and the typed value.
+The copy also refuses `Segment::Raw` when every name is one `Segment::Base64` could have given; an index whose values
+really look like that is made again with `reindex`. One under `Segment::Raw` that mixes typed keys and text can't be
+copied right, and the copy can't tell: use `reindex` for the text and claim the typed keys again.
+
+The copy leaves the old entries as they were. Before `clear_unhashed`, which can't be undone, check that:
+
+1. the report `is_complete()` and `checked` is about the number of entries the index should have;
+2. the hashed index resolves several values taken from the application's data (`resolve`, `resolve_typed`, or `members`
+   for a `MultiIndex`), of each kind it holds, and gives for each what the old index does.
+
+If a lookup misses, don't clear: the old index is intact, and what the copy made is all under `<root>/<kind>/.h1/`
+(`.h1-<n>/` after a rehash). Make the hashed index with `reindex` instead, once that directory is emptied.
+
+A `ShardedIndex` is made again with `reindex` instead, then `clear_unhashed`. The old names stay in the provider's logs
+and in the old versions of a versioned bucket.
 
 Sizes are close to exact. Entries, index values and blob parts are not compressed: a sealed object is the length of its
 MessagePack form plus 41 bytes. LSM blocks may be compressed, and an SSTable shows how many blocks it has and how long
@@ -348,8 +369,9 @@ formats that are still read but weaker than the current ones, and leftovers noth
    In the shell, `--collections p,q` names collections with entries at `<prefix>/<name>.json`, and
    `--collection <prefix>[,suffix=<suffix>][,hash-buckets=<n>]` one with another layout. A comma that is part of
    their names is written `\,`. `HashIndexes` takes
-   `--index secondary:<root>/<kind>,from=<raw|base64>` (or `multi:`). `--algorithm` must name what the application
-   seals with (`x_cha_cha20_poly1305`, the default, or `aes256_gcm`): it is what `apply` writes.
+   `--index secondary:<root>/<kind>,from=<raw|base64>,known=<value>` (or `multi:`), where `known` is a value the index
+   has now (`known-hex=` for the bytes of a typed key): without its entry nothing is copied. `--algorithm` must name
+   what the application seals with (`x_cha_cha20_poly1305`, the default, or `aes256_gcm`): it is what `apply` writes.
    In a bucket with key rotation, `S3DB_PASSPHRASE` is the active key's passphrase and `S3DB_RETIRED_PASSPHRASES` a
    JSON object with the retired ones by key id. For one written with encryption disabled, give `--unencrypted` before
    `compat`; `hash-indexes` can't run there, and `--algorithm` applies to neither.

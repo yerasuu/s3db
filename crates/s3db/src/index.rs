@@ -156,6 +156,16 @@ impl Segment {
         }
     }
 
+    /// What the entry of `value` is called in an index that isn't hashed. `None`
+    /// if this segment can't name it.
+    pub(crate) fn plain_name(&self, value: &[u8]) -> Option<String> {
+        match self {
+            Segment::Raw => self.encode(std::str::from_utf8(value).ok()?).ok(),
+            Segment::Base64 => (!value.is_empty()).then(|| base64_segment(value)),
+            Segment::Hashed(_) => None,
+        }
+    }
+
     /// Reverses [`Self::encode`] -- [`crate::sharded_index::ShardedIndex`]'s
     /// rebalance needs the original `raw` back from a listed key's segment
     /// to recompute which new shard it belongs in, since a shard listing

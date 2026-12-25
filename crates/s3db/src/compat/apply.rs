@@ -50,12 +50,24 @@ pub enum Step {
 }
 
 /// An index for [`Step::HashIndexes`]: as it will be, with
-/// [`Segment::Hashed`], and the segment its entries have now.
+/// [`Segment::Hashed`], the segment its entries have now, and the bytes of a
+/// value it has now (`as_bytes()` of a `&str`,
+/// [`IndexKey::key_bytes`](crate::IndexKey::key_bytes) of a typed one), without
+/// which nothing would tell that the rest is right: see
+/// [`SecondaryIndex::copy_to_hashed`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum HashedIndex<'a> {
-    Secondary { index: &'a SecondaryIndex, from: Segment },
-    Multi { index: &'a MultiIndex, from: Segment },
+    Secondary {
+        index: &'a SecondaryIndex,
+        from: Segment,
+        known: &'a [u8],
+    },
+    Multi {
+        index: &'a MultiIndex,
+        from: Segment,
+        known: &'a [u8],
+    },
 }
 
 impl Step {
@@ -469,8 +481,12 @@ async fn hash_indexes(
     let mut changed = 0;
     for index in indexes {
         let copied = match index {
-            HashedIndex::Secondary { index, from } => index.copy_to_hashed(backend, cipher, from.clone()).await,
-            HashedIndex::Multi { index, from } => index.copy_to_hashed(backend, cipher, from.clone()).await,
+            HashedIndex::Secondary { index, from, known } => {
+                index.copy_to_hashed(backend, cipher, from.clone(), *known).await
+            }
+            HashedIndex::Multi { index, from, known } => {
+                index.copy_to_hashed(backend, cipher, from.clone(), *known).await
+            }
         };
         let copied = match copied {
             Ok(copied) => copied,

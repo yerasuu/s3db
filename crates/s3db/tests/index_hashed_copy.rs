@@ -3,8 +3,8 @@
 
 use anyhow::{Result, bail};
 use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, IndexHasher, LocalBackend, LocalEngine,
-    LocalParams, MultiIndex, SecondaryIndex, Segment, ShardedIndex, list_all_keys,
+    Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, ErrorKind, IndexHasher, IndexKey, LocalBackend,
+    LocalEngine, LocalParams, MultiIndex, SecondaryIndex, Segment, ShardedIndex, list_all_keys,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -104,7 +104,10 @@ async fn a_unique_index_is_copied_then_cleared_whatever_its_entries_hold() {
         );
         let new = emails(Segment::Hashed(hasher(&b).await));
 
-        let report = new.copy_to_hashed(&b, &c, plain.clone()).await.unwrap();
+        let report = new
+            .copy_to_hashed(&b, &c, plain.clone(), address(0).as_str())
+            .await
+            .unwrap();
         assert!(report.is_complete(), "{report:?}");
         assert_eq!((report.checked, report.copied), (6, 6));
 
@@ -120,7 +123,10 @@ async fn a_unique_index_is_copied_then_cleared_whatever_its_entries_hold() {
         );
         assert!(!new.claim_once(&b, &c, &address(0), &"thief".to_string()).await.unwrap());
 
-        let again = new.copy_to_hashed(&b, &c, plain.clone()).await.unwrap();
+        let again = new
+            .copy_to_hashed(&b, &c, plain.clone(), address(0).as_str())
+            .await
+            .unwrap();
         assert!(again.is_complete(), "{again:?}");
         assert_eq!((again.checked, again.copied), (6, 0));
 
@@ -152,7 +158,7 @@ async fn typed_keys_are_copied_from_their_base64_names() {
     }
     let new = SecondaryIndex::new("users.index", "uid", Segment::Hashed(hasher(&b).await));
 
-    let report = new.copy_to_hashed(&b, &c, Segment::Base64).await.unwrap();
+    let report = new.copy_to_hashed(&b, &c, Segment::Base64, &7u64).await.unwrap();
     assert!(report.is_complete(), "{report:?}");
     assert_eq!(report.copied, 2);
     assert_eq!(
@@ -161,8 +167,8 @@ async fn typed_keys_are_copied_from_their_base64_names() {
     );
 }
 
-/// Every name is a valid raw one, so this would report a complete copy that
-/// finds none of the values.
+/// A known value copied from a listing is a name already, so it is found as a raw
+/// one. This would report a complete copy that finds none of the values.
 #[tokio::test]
 async fn base64_names_are_not_copied_as_if_they_were_the_values() {
     let dir = tempfile::tempdir().unwrap();
@@ -196,18 +202,26 @@ async fn base64_names_are_not_copied_as_if_they_were_the_values() {
 
     let before = list_all_keys(&b, "").await.unwrap();
     let new_roles = roles(Segment::Hashed(h.clone()));
+    let listed = |key: String| key.split('/').nth(2).unwrap().trim_end_matches(".json").to_string();
+    let email = listed(old.key(&address(0)).unwrap());
+    let id = listed(ids.key_typed(&u64::MAX));
+    let fingerprint = listed(fingerprints.key_typed(&[200; 32][..]));
+    let role = listed(members.entry_key("admin", "ana").unwrap());
     for refused in [
-        hashed("email").copy_to_hashed(&b, &c, Segment::Raw).await,
-        hashed("uid").copy_to_hashed(&b, &c, Segment::Raw).await,
-        hashed("key").copy_to_hashed(&b, &c, Segment::Raw).await,
-        new_roles.copy_to_hashed(&b, &c, Segment::Raw).await,
+        hashed("email").copy_to_hashed(&b, &c, Segment::Raw, &email).await,
+        hashed("uid").copy_to_hashed(&b, &c, Segment::Raw, &id).await,
+        hashed("key").copy_to_hashed(&b, &c, Segment::Raw, &fingerprint).await,
+        new_roles.copy_to_hashed(&b, &c, Segment::Raw, &role).await,
     ] {
         let error = format!("{:#}", refused.unwrap_err());
-        assert!(error.contains("Segment::Base64"), "{error}");
+        assert!(error.contains("every entry of"), "{error}");
     }
     assert_eq!(list_all_keys(&b, "").await.unwrap(), before);
 
-    let report = hashed("uid").copy_to_hashed(&b, &c, Segment::Base64).await.unwrap();
+    let report = hashed("uid")
+        .copy_to_hashed(&b, &c, Segment::Base64, &u64::MAX)
+        .await
+        .unwrap();
     assert!(report.is_complete() && report.copied == 20, "{report:?}");
 }
 
@@ -227,12 +241,105 @@ async fn identifiers_that_happen_to_decode_are_copied_as_raw() {
         let old = SecondaryIndex::new("users.index", kind, Segment::Raw);
         assert!(old.claim_once(&b, &c, value, &1u32).await.unwrap());
         let new = SecondaryIndex::new("users.index", kind, Segment::Hashed(h.clone()));
-        let report = new.copy_to_hashed(&b, &c, Segment::Raw).await.unwrap();
+        let report = new.copy_to_hashed(&b, &c, Segment::Raw, value).await.unwrap();
         assert!(report.is_complete() && report.copied == 1, "{kind}: {report:?}");
         assert_eq!(new.resolve::<u32>(&b, &c, value).await.unwrap().0, Some(1));
     }
-    let empty = SecondaryIndex::new("users.index", "none", Segment::Hashed(h));
-    assert_eq!(empty.copy_to_hashed(&b, &c, Segment::Raw).await.unwrap().checked, 0);
+}
+
+/// Tries every wrong description of an index that has only `value`, then the right one.
+async fn only_the_right_segment_copies<K: IndexKey + ?Sized>(b: &Bucket, kind: &'static str, value: &K, from: Segment) {
+    let c = cipher();
+    let hasher = hasher(b).await;
+    let new = SecondaryIndex::new("users.index", kind, Segment::Hashed(hasher.clone()));
+    let before = list_all_keys(b, "").await.unwrap();
+    let (wrong, right) = match from {
+        Segment::Raw => (Segment::Base64, "Segment::Raw"),
+        _ => (Segment::Raw, "Segment::Base64"),
+    };
+    let error = new.copy_to_hashed(b, &c, wrong, value).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput);
+    assert!(
+        format!("{error:#}").contains(&format!("Pass {right}")),
+        "{kind}: {error:#}"
+    );
+
+    let mistyped = SecondaryIndex::new("users.index", "typo", Segment::Hashed(hasher.clone()));
+    let multi = MultiIndex::new("users.index", kind, Segment::Hashed(hasher));
+    for refused in [
+        mistyped.copy_to_hashed(b, &c, from.clone(), value).await,
+        multi.copy_to_hashed(b, &c, from.clone(), value).await,
+        new.copy_to_hashed(b, &c, from.clone(), "never claimed").await,
+        new.copy_to_hashed(b, &c, from.clone(), "").await,
+        new.copy_to_hashed(b, &c, from.clone(), "../email/ana").await,
+    ] {
+        let error = format!("{:#}", refused.unwrap_err());
+        assert!(error.contains("has no entry"), "{kind}: {error}");
+        assert!(!error.contains("never claimed"), "{kind}: {error}");
+    }
+    assert_eq!(list_all_keys(b, "").await.unwrap(), before, "{kind}");
+
+    let report = new.copy_to_hashed(b, &c, from, value).await.unwrap();
+    assert!(report.is_complete() && report.copied == 1, "{kind}: {report:?}");
+    let found = new.resolve_typed::<u32>(b, &c, value).await.unwrap().0;
+    assert_eq!(found, Some(1), "{kind}");
+}
+
+/// These names decode, so nothing stored tells that they aren't base64.
+#[tokio::test]
+async fn raw_names_that_decode_are_not_copied_as_base64() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    for (kind, value) in [
+        ("uuid", "7c9e6679-7425-40de-944b-e07fc1f90ae7"),
+        ("hex", "7c9e6679742540de944be07fc1f90ae7"),
+        ("role", "user"),
+    ] {
+        let old = SecondaryIndex::new("users.index", kind, Segment::Raw);
+        assert!(old.claim_once(&b, &cipher(), value, &1u32).await.unwrap());
+        only_the_right_segment_copies(&b, kind, value, Segment::Raw).await;
+    }
+}
+
+/// Of these lengths, the names of typed keys look like any others.
+#[tokio::test]
+async fn typed_keys_of_any_length_are_not_copied_as_raw() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    for (kind, len) in [("three", 3), ("four", 4), ("seven", 7), ("nine", 9), ("long", 33)] {
+        let value = vec![200u8; len];
+        let old = SecondaryIndex::new("users.index", kind, Segment::Raw);
+        assert!(old.claim_once_typed(&b, &cipher(), &value[..], &1u32).await.unwrap());
+        only_the_right_segment_copies(&b, kind, &value[..], Segment::Base64).await;
+    }
+}
+
+/// Anybody who can write to the bucket can give an object any name.
+#[tokio::test]
+async fn an_entry_written_without_the_key_does_not_vouch_for_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let h = hasher(&b).await;
+    let ids = SecondaryIndex::new("users.index", "email", Segment::Raw);
+    assert!(ids.claim_once_typed(&b, &c, &[200u8; 6][..], &1u32).await.unwrap());
+    let forged_member = roles(Segment::Raw).entry_key("admin", "eve").unwrap();
+    for forged in [ids.key("ana").unwrap(), forged_member] {
+        assert_eq!(b.put_cas(&forged, b"x".to_vec(), None).await.unwrap(), Cas::Ok);
+    }
+    let (new, new_roles) = (emails(Segment::Hashed(h.clone())), roles(Segment::Hashed(h)));
+    assert!(new.copy_to_hashed(&b, &c, Segment::Raw, "ana").await.is_err());
+    assert!(new_roles.copy_to_hashed(&b, &c, Segment::Raw, "admin").await.is_err());
+
+    // One that does open is found behind it.
+    roles(Segment::Raw).add_member(&b, &c, "admin", "joe").await.unwrap();
+    let error = new_roles
+        .copy_to_hashed(&b, &c, Segment::Base64, "admin")
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("Pass Segment::Raw"), "{error:#}");
+    let report = new_roles.copy_to_hashed(&b, &c, Segment::Raw, "admin").await.unwrap();
+    assert_eq!((report.copied, report.skipped.len()), (1, 1), "{report:?}");
 }
 
 #[tokio::test]
@@ -247,13 +354,13 @@ async fn an_interrupted_copy_is_finished_by_the_next_run() {
     let new = emails(Segment::Hashed(hasher(&b).await));
 
     b.writes_left.store(3, Ordering::SeqCst);
-    assert!(new.copy_to_hashed(&b, &c, Segment::Base64).await.is_err());
+    assert!(new.copy_to_hashed(&b, &c, Segment::Base64, &address(0)).await.is_err());
     b.writes_left.store(u32::MAX, Ordering::SeqCst);
     for n in 0..8 {
         assert_eq!(old.resolve::<usize>(&b, &c, &address(n)).await.unwrap().0, Some(n));
     }
 
-    let report = new.copy_to_hashed(&b, &c, Segment::Base64).await.unwrap();
+    let report = new.copy_to_hashed(&b, &c, Segment::Base64, &address(0)).await.unwrap();
     assert!(report.is_complete(), "{report:?}");
     assert_eq!((report.checked, report.copied), (8, 5));
     for n in 0..8 {
@@ -283,7 +390,10 @@ async fn what_the_copy_cannot_vouch_for_is_reported_and_not_copied() {
         assert_eq!(b.put_cas(key, b"x".to_vec(), None).await.unwrap(), Cas::Ok);
     }
 
-    let report = new.copy_to_hashed(&b, &c, Segment::Base64).await.unwrap();
+    let report = new
+        .copy_to_hashed(&b, &c, Segment::Base64, "ana@example.org")
+        .await
+        .unwrap();
     assert!(!report.is_complete());
     assert_eq!((report.checked, report.copied), (5, 1));
     assert_eq!(report.conflicts, [old.key("eve@example.org").unwrap()]);
@@ -312,7 +422,7 @@ async fn a_multi_index_is_copied_with_its_members_and_payloads() {
         old.add_member(&b, &c, "guest", "joe").await.unwrap();
         let new = roles(Segment::Hashed(hasher(&b).await));
 
-        let report = new.copy_to_hashed(&b, &c, plain.clone()).await.unwrap();
+        let report = new.copy_to_hashed(&b, &c, plain.clone(), "admin").await.unwrap();
         assert!(report.is_complete(), "{report:?}");
         assert_eq!((report.checked, report.copied), (3, 3));
         assert_eq!(new.members(&b, &c, "admin").await.unwrap(), ["ana", "team/eve"]);
@@ -339,9 +449,11 @@ async fn copying_and_clearing_refuse_an_index_they_would_damage() {
     let new = emails(Segment::Hashed(h.clone()));
     assert!(new.claim_once(&b, &c, "ana", &1u32).await.unwrap());
 
-    assert!(plain.copy_to_hashed(&b, &c, Segment::Raw).await.is_err());
+    assert!(plain.copy_to_hashed(&b, &c, Segment::Raw, "ana").await.is_err());
     assert!(
-        new.copy_to_hashed(&b, &c, Segment::Hashed(h.clone())).await.is_err(),
+        new.copy_to_hashed(&b, &c, Segment::Hashed(h.clone()), "ana")
+            .await
+            .is_err(),
         "a hash doesn't say its value"
     );
     for refused in [

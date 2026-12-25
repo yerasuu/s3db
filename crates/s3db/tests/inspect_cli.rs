@@ -603,9 +603,9 @@ async fn compat_apply_hashes_the_indexes_described() {
     unblocked_fixture(dir.path(), "v0.7.1/files-xchacha", LocalEngine::Files).await;
     let indexes = [
         "--index",
-        "secondary:idx/email,from=base64",
+        "secondary:idx/email,from=base64,known=carl@x.org",
         "--index",
-        "multi:idx/age,from=base64",
+        "multi:idx/age,from=base64,known=52",
     ];
 
     // Ignoring them would report success with nothing copied.
@@ -697,7 +697,33 @@ async fn compat_rejects_what_it_does_not_take() {
         (&["check", "--collection", "widgets,sufix=.bin"], "neither"),
         (&["check", "--collection", "widgets,hash-buckets=0"], "above 0"),
         (&["apply", "--index", "secondary:idx/email"], "isn't"),
-        (&["apply", "--index", "secondary:idx/../email,from=raw"], "isn't"),
+        (
+            &["apply", "--index", "secondary:idx/../email,from=raw,known=ana"],
+            "isn't",
+        ),
+        // Without a known value nothing would tell a wrong segment.
+        (&["apply", "--index", "secondary:idx/email,from=raw"], "known=<value>"),
+        (&["apply", "--index", "secondary:idx/email,from=hex,known=ana"], "isn't"),
+        (
+            &["apply", "--index", "secondary:idx/email,from=raw,known="],
+            "needs a value",
+        ),
+        (
+            &["apply", "--index", "secondary:idx/email,from=raw,known-hex="],
+            "needs a value",
+        ),
+        (
+            &["apply", "--index", "secondary:idx/email,from=raw,known-hex=0"],
+            "pairs",
+        ),
+        (
+            &["apply", "--index", "secondary:idx/email,from=raw,known-hex=+1"],
+            "pairs",
+        ),
+        (
+            &["apply", "--index", "secondary:idx/email,from=raw,known-hex=\u{e9}"],
+            "pairs",
+        ),
         (&["apply", "--algorithm", "aes"], "unknown algorithm"),
     ] {
         let out = run(dir.path(), Some(PASSPHRASE), &[&["compat"], args].concat());
@@ -722,7 +748,7 @@ async fn compat_apply_that_is_refused_creates_no_hash_secret() {
             "--steps",
             "hash-indexes",
             "--index",
-            "secondary:idx/email,from=base64",
+            "secondary:idx/email,from=base64,known=carl@x.org",
         ],
     );
     let text = &refused.stdout;
@@ -766,7 +792,7 @@ async fn compat_apply_does_not_hash_base64_names_as_raw_values() {
     let wrong = run(
         dir.path(),
         Some(PASSPHRASE),
-        &[&args[..], &["secondary:idx/email,from=raw"]].concat(),
+        &[&args[..], &["secondary:idx/email,from=raw,known=ana@x.org"]].concat(),
     );
     assert!(!wrong.success, "{}", wrong.stdout);
     assert!(wrong.stdout.contains("FAILED"), "{}{}", wrong.stdout, wrong.stderr);
@@ -777,9 +803,37 @@ async fn compat_apply_does_not_hash_base64_names_as_raw_values() {
     let right = run(
         dir.path(),
         Some(PASSPHRASE),
-        &[&args[..], &["secondary:idx/email,from=base64"]].concat(),
+        &[&args[..], &["secondary:idx/email,from=base64,known=ana@x.org"]].concat(),
     );
     assert!(right.success, "{}{}", right.stdout, right.stderr);
+}
+
+/// A mistyped path has nothing to copy, and saying `done` would hide that.
+#[tokio::test]
+async fn compat_apply_fails_on_an_index_that_is_not_as_described() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    let backend = backend(dir.path());
+    let cipher = s3db::bootstrap::open_cipher(&backend, PASSPHRASE).await.unwrap();
+    let old = s3db::SecondaryIndex::new("idx", "uid", s3db::Segment::Raw);
+    assert!(old.claim_once_typed(&backend, &cipher, &42u64, &"ana").await.unwrap());
+
+    let args = ["compat", "apply", "--steps", "hash-indexes", "--index"];
+    for wrong in [
+        "secondary:idx/uidd,from=base64,known-hex=000000000000002a",
+        "multi:idx/uid,from=base64,known-hex=000000000000002a",
+        "secondary:idx/uid,from=base64,known=42",
+        "secondary:idx/uid,from=raw,known-hex=000000000000002a",
+    ] {
+        let out = run(dir.path(), Some(PASSPHRASE), &[&args[..], &[wrong]].concat());
+        assert!(!out.success && out.stdout.contains("FAILED"), "{wrong}: {}", out.stdout);
+    }
+    assert_eq!(backend.list_prefix("idx/").await.unwrap().len(), 1);
+
+    let right = "secondary:idx/uid,from=base64,known-hex=000000000000002A";
+    let out = run(dir.path(), Some(PASSPHRASE), &[&args[..], &[right]].concat());
+    assert!(out.success, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("done, 1 changed"), "{}", out.stdout);
 }
 
 /// An object keeps the algorithm it was sealed with, which in a bucket that has
@@ -870,7 +924,11 @@ async fn compat_takes_names_that_hold_a_comma() {
     let backend = backend(dir.path());
     let cipher = s3db::bootstrap::open_cipher(&backend, PASSPHRASE).await.unwrap();
     let old = s3db::SecondaryIndex::new("idx,from=x", "e,mail", s3db::Segment::Base64);
-    assert!(old.claim_once(&backend, &cipher, "ana@x.org", &"ana").await.unwrap());
+    assert!(
+        old.claim_once(&backend, &cipher, "ana,from=raw,known=@x.org", &"ana")
+            .await
+            .unwrap()
+    );
     let hashed = run(
         dir.path(),
         Some(PASSPHRASE),
@@ -880,7 +938,7 @@ async fn compat_takes_names_that_hold_a_comma() {
             "--steps",
             "hash-indexes",
             "--index",
-            "secondary:idx,from=x/e,mail,from=base64",
+            "secondary:idx,from=x/e,mail,from=base64,known=ana,from=raw,known=@x.org",
         ],
     );
     assert!(
@@ -1002,7 +1060,7 @@ async fn an_unencrypted_bucket_is_only_opened_when_said_to_be_one() {
             "--steps",
             "hash-indexes",
             "--index",
-            "secondary:idx/email,from=raw",
+            "secondary:idx/email,from=raw,known=ana",
         ],
     );
     assert!(

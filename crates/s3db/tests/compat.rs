@@ -1175,10 +1175,12 @@ async fn hashed_copies_of_an_index_of_v0_7_1_are_made_only_when_asked() {
         HashedIndex::Secondary {
             index: &by_email,
             from: Segment::Base64,
+            known: b"carl@x.org",
         },
         HashedIndex::Multi {
             index: &by_age,
             from: Segment::Base64,
+            known: b"52",
         },
     ]);
     let report = apply(db, &cipher, &options).await.unwrap();
