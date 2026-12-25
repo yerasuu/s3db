@@ -578,6 +578,25 @@ async fn the_log_of_a_replaced_writer_without_a_lease_is_refused() {
     }
 }
 
+/// The end of the file may be all that is left of a row that was acknowledged.
+#[tokio::test]
+async fn a_refused_log_keeps_its_incomplete_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path());
+    let (a, b) = (Host::new(&bucket, dir.path(), "a"), Host::new(&bucket, dir.path(), "b"));
+    let table = a.open().await;
+    put(&table, "first", "v").await;
+    put(&table, "second", "v").await;
+    drop(table);
+    let mut log = std::fs::read(&a.wal).unwrap();
+    log.truncate(log.len() - 3);
+    std::fs::write(&a.wal, &log).unwrap();
+
+    drop(b.open().await);
+    a.refusal().await;
+    assert_eq!(std::fs::read(&a.wal).unwrap(), log);
+}
+
 /// Neither of them opened the table, so they are no reason to stop.
 #[tokio::test]
 async fn an_open_that_fails_does_not_replace_the_writer() {

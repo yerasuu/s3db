@@ -853,6 +853,8 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   fail with a `Conflict`, or give the lease up for lost, when all that changed it
   meanwhile was `key_rotation::reencrypt` sealing it again. The stored lease has a
   new field for it, a random id per acquisition, which v0.7.x ignores.
+- A log that `Table::open` refuses keeps an incomplete record at its end, instead of
+  losing it before the refusal.
 
 ### New APIs
 

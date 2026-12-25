@@ -46,8 +46,8 @@
 //!
 //! A torn tail has to be cut off before anything is appended after it:
 //! left in place, its length prefix would swallow the next acknowledged
-//! frames. [`Wal::recover`] does that for a tail a crash left, and every append
-//! does it for one an earlier failed or cancelled append left.
+//! frames. Every append does that first, for a tail a crash left as much as for
+//! one from an earlier failed or cancelled append.
 //!
 //! [`Wal::rotate`] lets [`super::Table::flush`] hand off the current file to
 //! a sibling `<path>.rotating` name and keep appending new writes to a
@@ -358,8 +358,8 @@ pub struct Wal {
     /// has to start.
     intact_len: u64,
     /// Set while an append is in progress, so it stays set when that append
-    /// fails or its future is dropped: `file` may then hold part of a frame
-    /// past `intact_len`.
+    /// fails or its future is dropped, and from the start if an earlier process
+    /// left one: `file` may then hold part of a frame past `intact_len`.
     append_unfinished: bool,
     /// Set from before `path` is renamed or created until its directory is
     /// synced, so that it stays set if that fails or is cancelled.
@@ -374,11 +374,12 @@ pub fn wal_aad(root: &str) -> String {
 }
 
 impl Wal {
-    /// Opens (creating if missing) `path` for appending, cutting off a torn tail
-    /// first (see this module's doc comment), and returns the state it
-    /// describes, from a single read of the file -- so the tail that gets cut
-    /// off is exactly the one the returned rows stop at. Errors on a damaged
-    /// log, leaving the file untouched. `lock` is the one on `path`.
+    /// Opens (creating if missing) `path` for appending, and returns the state it
+    /// describes, from a single read of the file -- so a torn tail (see this
+    /// module's doc comment) is exactly what the returned rows stop at. The first
+    /// append cuts it off, not this: the table may still refuse the log, whose
+    /// file is then all there is to examine. Errors on a damaged log, leaving the
+    /// file untouched. `lock` is the one on `path`.
     pub(super) async fn recover(lock: WalLock, path: PathBuf, cipher: Cipher, aad: String) -> Result<RecoveredWal> {
         let mut options = OpenOptions::new();
         options.create(true).append(true);
@@ -405,7 +406,7 @@ impl Wal {
             cipher,
             aad,
             intact_len: intact_len as u64,
-            append_unfinished: false,
+            append_unfinished: intact_len < bytes.len(),
             dir_unsynced: true,
             _lock: lock,
         };
@@ -414,9 +415,8 @@ impl Wal {
                 target: "s3db::lsm",
                 path = %wal.path.display(),
                 dropped_bytes = bytes.len() - intact_len,
-                "cutting off a WAL record a crash left incomplete"
+                "the log ends in a record a crash left incomplete, which the next write cuts off"
             );
-            wal.truncate_to_intact().await?;
         }
         // Even if the file was already there: whoever created it may not have
         // got this far.
