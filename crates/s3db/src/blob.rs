@@ -51,6 +51,7 @@ use crate::payload::{
     MAX_OBJECT_BYTES, SweepReport, get_cached_record, get_record_or_default, list_all_keys, put_json, sweep_prefix,
 };
 use crate::record_format::{RecordFormat, decode_readable};
+use crate::record_keys::stored_as;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -240,16 +241,19 @@ impl Blob {
         if expected_etag.is_none() {
             ensure_creatable(backend, &self.manifest_key(name)?, name, "blob name").await?;
         }
-        self.put_any_name(backend, cipher, name, body, expected_etag).await
+        self.put_any_name(backend, cipher, name, None, body, expected_etag)
+            .await
     }
 
     /// [`Self::put`] for a name some bucket already accepted: a backup has to
-    /// be able to copy it, and to bring it back.
+    /// be able to copy it, and to bring it back. `whose` goes into the manifest: the name
+    /// it had there, for a backup that has it at another one.
     pub(crate) async fn put_any_name(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
+        whose: Option<&str>,
         body: &[u8],
         expected_etag: Option<&str>,
     ) -> Result<Cas> {
@@ -295,7 +299,8 @@ impl Blob {
             written_at_ms: now_ms(),
         };
         let manifest_key = self.manifest_key(name)?;
-        let mut cas = match put_json(backend, &manifest_key, &manifest, expected_etag, cipher).await {
+        let stored = stored_as(whose, &manifest);
+        let mut cas = match put_json(backend, &manifest_key, &stored, expected_etag, cipher).await {
             // The store will never have it there, so nothing can name these parts. After any
             // other error the manifest may have landed.
             Err(error) if is_refused(&error) || is_clash(&error) => {

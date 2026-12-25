@@ -55,7 +55,7 @@
 //! | An entry claimed by an expiry sweep that stopped | v0.4.0 on | Read; the next `expire_due` frees it |
 //! | Index entries under `.h1/` without their value | builds of v0.8.0 from before its release | Read. A rehash reports them instead of moving them ([`Issue::HashedWithoutValue`]); `reindex`, or writing one again through its index, gives it the value |
 //! | Backups, manifest without `kind`; the layout of v0.6.3 for prefixes with `/` | v0.1.0 to v0.7.1 | Restored as before |
-//! | Backups with entries, tombstones, creation times or deadlines under a `.by-hash/`, for names whose usual key the store refuses | v0.8.0 on | Restored. Older releases fail to restore them |
+//! | Backups with entries, blobs, tombstones, creation times or deadlines under a `.by-hash/`, for names whose usual key the store refuses | v0.8.0 on | Restored. Older releases fail to restore them |
 //! | LSM tables: `MANIFEST.json` without `generation`, SSTables with an unmarked bloom filter | v0.3.0 to v0.6.3 | Read; a compaction rewrites them |
 //! | `SecondaryLsmIndex` entries | v0.3.0 on | Read, and written the same way unless the secondary key contains a `0x00` |
 //! | `SecondaryLsmIndex` entries whose secondary key contains a `0x00`, escaped | v0.8.0 on | Read. Older releases refused such keys |

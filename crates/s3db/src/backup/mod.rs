@@ -50,10 +50,17 @@
 //! against the key before it writes anything. Releases up to v0.7.1 can't restore a
 //! backup that has any. The collection restored into needs room for the entry itself:
 //! on that engine, one whose keys end in `.json` has none.
+//!
+//! [`backup_blobs`] does the same with a blob, manifest and parts, whenever the destination
+//! can't hold its `<name>.json`. That includes a name with any component over 255 bytes on
+//! the `files` engine, and there one of `a` and `a.json/b`. [`restore_blobs`] reads those
+//! whole before it writes anything. It needs a destination that has room for the names
+//! themselves, which are those the blobs came from: S3, R2 or the `redb` engine.
 
 mod blobs;
 mod create;
 mod delete;
+mod long_blobs;
 mod long_entries;
 mod objects;
 mod options;

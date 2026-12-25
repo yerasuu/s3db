@@ -490,6 +490,14 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   on the `files` engine, one with a suffix like `/.conf/config.json`.
 - For the same reason a backup on the `files` engine can hold both an entry with more than
   100 bytes in the last part of its name and one named `<name>.json/<other>`.
+- `backup_blobs` holds a blob whose `<name>.json` the destination refuses: on the `files`
+  engine, a name with 242 bytes or more in its last part or over 255 in any other, and one
+  of two such as `a` and `a.json/b`. It failed. The blob goes to
+  `.by-hash/<SHA-256 of the name>.json` of the backup, with the name in it, and its parts to
+  `.by-hash/.parts/<SHA-256>/`, only for those names. Older releases can't restore a backup
+  that has any. `restore_blobs` reads each whole and checks it against its key before
+  writing anything. Restore them into S3, R2 or the `redb` engine: `files` has no room for
+  a blob with such a name.
 - `Blob::put` removes the parts it wrote when the store refuses the blob for its name. They
   stayed until `sweep_orphan_parts`.
 - `restore_collection` refuses before writing anything a backup with a tombstone that

@@ -69,10 +69,7 @@ impl<'a> RecordKey<'a> {
 
     /// What to store here for `record`, which has to be a struct.
     pub(crate) fn stored<T: Serialize>(&self, record: T) -> impl Serialize + use<'a, T> {
-        Stored {
-            name: (self.layout == Layout::Hashed).then_some(self.name),
-            record,
-        }
+        stored_as((self.layout == Layout::Hashed).then_some(self.name), record)
     }
 
     pub(crate) async fn put<T: Serialize>(
@@ -84,6 +81,12 @@ impl<'a> RecordKey<'a> {
     ) -> Result<Cas> {
         put_json(backend, &self.key, &self.stored(record), expected_etag, cipher).await
     }
+}
+
+/// What to store for `record`, which has to be a struct, where its key doesn't tell the
+/// `name` it is of. With `None` it does.
+pub(crate) fn stored_as<'a, T: Serialize>(name: Option<&'a str>, record: T) -> impl Serialize + use<'a, T> {
+    Stored { name, record }
 }
 
 /// Where the records under `prefix` are that are at their hashed key.

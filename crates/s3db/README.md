@@ -161,7 +161,7 @@ Object keys are stored as they are, so listing the bucket shows:
 | `<prefix>/.parts/<name>/<time>-<random>/<part>` | when a blob was written and how many parts it has |
 | `<table>/sst/<time>-<random>.sst` | LSM table names and when each SSTable was written |
 | `.conf/reencrypted/<time>.json`, `.conf/reencrypted/pruned.json` | when `reencrypt` ran and roughly how many entries it rewrote |
-| `.conf/backups/<id>/…` | backup ids and, again, the prefixes and names they hold. A name with no room for `.json` after it is only there as its plain SHA-256, except in `.history/` |
+| `.conf/backups/<id>/…` | backup ids and, again, the prefixes and names they hold. A name with no room for `.json` after it is only there as its plain SHA-256, blobs included, except in `.history/` |
 | `.conf/txn-update/.locks/<key>.json` | which keys a transaction holds, including one a crash left locked |
 
 `Segment::Raw` is the value itself and `Segment::Base64` is reversible encoding, not a hash: neither hides the value,
