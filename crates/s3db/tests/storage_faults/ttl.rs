@@ -813,6 +813,110 @@ async fn a_deadline_set_again_is_met_without_conditional_deletes() {
     }
 }
 
+/// `a` is due and was deleted without its deadline.
+async fn due_name_without_entry(root: &std::path::Path) -> (Arc<Faulty>, Arc<Cipher>) {
+    let (backend, cipher) = due_entry(root).await;
+    let _ = backend.delete(ENTRY).await.unwrap();
+    (backend, cipher)
+}
+
+/// It used to stay claimed, and every sweep reported it as a failure.
+#[tokio::test]
+async fn a_due_name_without_an_entry_is_done_with_without_conditional_deletes() {
+    for config in [hard(), soft()] {
+        // Without a claim, and with the one such a sweep used to leave behind.
+        for claimed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher) = due_name_without_entry(dir.path()).await;
+            if claimed {
+                backend.next(Op::DeleteCas, DEADLINE, Fault::Fail);
+                fails_on_a(backend.as_ref(), &cipher, &config).await;
+            }
+            let refusing = NoConditionalDelete(Arc::clone(&backend));
+
+            let report = expire_due(&refusing, &cipher, &SESSIONS, at(2_000), &config)
+                .await
+                .unwrap();
+            assert!(report.failures.is_empty(), "{claimed} {report:?}");
+            assert_eq!(report.expired, 1, "{claimed}");
+            assert_eq!(backend.get(DEADLINE).await.unwrap().1, None);
+            let left = list_all_keys(&refusing, "sessions/.expiry/").await.unwrap();
+            assert_eq!(left, Vec::<String>::new());
+        }
+    }
+}
+
+/// The claim left on a name without an entry has nothing to do with the one
+/// created since, which has to stay and take a deadline of its own.
+#[tokio::test]
+async fn a_name_reused_after_a_half_done_expiry_is_released_without_conditional_deletes() {
+    for config in [hard(), soft()] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = due_name_without_entry(dir.path()).await;
+        backend.next(Op::DeleteCas, DEADLINE, Fault::Fail);
+        fails_on_a(backend.as_ref(), &cipher, &config).await;
+        put(&backend, &cipher, "a", 2).await;
+        let refusing = NoConditionalDelete(Arc::clone(&backend));
+
+        for stale in [1, 0] {
+            let report = expire_due(&refusing, &cipher, &SESSIONS, at(2_000), &config)
+                .await
+                .unwrap();
+            assert!(report.failures.is_empty(), "{report:?}");
+            assert_eq!((report.expired, report.stale_markers), (0, stale));
+        }
+        assert_eq!(value(&backend, &cipher, "a").await, Some(2));
+        assert_eq!(backend.get(DEADLINE).await.unwrap().1, None);
+
+        set_expiry(&refusing, &cipher, &SESSIONS, "a", at(1_000)).await.unwrap();
+        assert_expires_now(&backend, &cipher, &config).await;
+    }
+}
+
+/// The due marker goes with a plain delete there, which also takes the one of an
+/// entry created meanwhile and given the same deadline.
+#[tokio::test]
+async fn a_deadline_set_again_as_its_name_is_done_with_is_met_without_conditional_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = due_name_without_entry(dir.path()).await;
+    let due_marker = due_marker(&backend).await;
+    set_again_before_its_marker_goes(&backend, &cipher, &due_marker);
+    let refusing = NoConditionalDelete(Arc::clone(&backend));
+
+    let report = expire_due(&refusing, &cipher, &SESSIONS, at(2_000), &hard())
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{report:?}");
+
+    let other = backend.sibling();
+    assert_eq!(value(&other, &cipher, "a").await, Some(2));
+    assert_expires_now(&other, &cipher, &hard()).await;
+}
+
+/// The conditional write is what ends the claim; the plain delete is a cleanup.
+#[tokio::test]
+async fn a_claim_whose_record_stays_is_over_without_conditional_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = due_name_without_entry(dir.path()).await;
+    let refusing = NoConditionalDelete(Arc::clone(&backend));
+    backend.next(Op::Delete, DEADLINE, Fault::Fail);
+
+    let report = expire_due(&refusing, &cipher, &SESSIONS, at(2_000), &hard())
+        .await
+        .unwrap();
+    assert!(!backend.has_faults());
+    assert!(report.failures.is_empty(), "{report:?}");
+    put(&backend, &cipher, "a", 2).await;
+    assert_eq!(expiry_of(&refusing, &cipher, &SESSIONS, "a").await.unwrap(), None);
+    assert_eq!(
+        expire_due(&refusing, &cipher, &SESSIONS, at(2_000), &hard())
+            .await
+            .unwrap(),
+        ExpiryReport::default()
+    );
+    assert_eq!(value(&backend, &cipher, "a").await, Some(2));
+}
+
 /// It used to fail, and so did every attempt to finish it.
 #[tokio::test]
 async fn a_restore_replaces_a_damaged_deadline_without_conditional_deletes() {

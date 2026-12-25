@@ -80,7 +80,7 @@ const EXPIRY_PAGE: usize = 500;
 /// see [`Claim`].
 const CLAIMED_FOR_PURGE_MS: u64 = u64::MAX;
 
-/// What [`clear_expiry`] writes over a deadline it can't delete conditionally,
+/// What [`clear_expiry`] and a sweep write over a record they can't delete conditionally,
 /// which says that there is none. No due marker is filed under it, so no sweep
 /// claims the entry while it is there. To v0.7.1 and older it is a deadline that
 /// never comes.
@@ -684,6 +684,10 @@ async fn drop_cleared(backend: &dyn Backend, reverse_key: &str, etag: &str) {
 /// that same deadline, already past, can leave an entry that has a deadline and
 /// doesn't expire; setting it again schedules it.
 ///
+/// There too, the deadline of a due name that holds no entry is removed as
+/// [`clear_expiry`] does it, and at the same cost: a [`set_expiry`] of that name
+/// that lands between two of its requests is lost although it returned `Ok`.
+///
 /// An entry that couldn't be expired doesn't stop the ones after it, and is **not
 /// an error of this call**: it is in [`ExpiryReport::failures`]. Its markers stay
 /// in place, so the next sweep picks it up where this one left it. An entry that
@@ -964,22 +968,29 @@ impl Purge<'_> {
     /// again; an entry merely rewritten since looks the same, and keeping it
     /// without a deadline is the mistake that can be undone.
     async fn release(&self, claim_etag: &str) -> Result<DueMarker> {
-        Ok(if self.drop_markers(claim_etag).await? {
-            DueMarker::Stale
-        } else {
-            DueMarker::Kept
-        })
+        self.drop_markers(claim_etag).await
     }
 
-    /// `false` if the reverse marker is no longer the one `claim_etag` names.
-    /// The due marker goes last, and only with the claim: it is the only way a
-    /// sweep finds a claim that is still there.
-    async fn drop_markers(&self, claim_etag: &str) -> Result<bool> {
-        let dropped = self.backend.delete_cas(self.reverse_key, claim_etag).await? == Cas::Ok;
-        if dropped {
-            self.due_marker.drop(self.backend).await;
+    /// `Kept` if the reverse marker is no longer the one `claim_etag` names, or the
+    /// deadline has been set again since. The due marker goes last, and only with
+    /// the claim: it is the only way a sweep finds a claim that is still there.
+    ///
+    /// Without conditional deletes the claim is ended as [`clear_expiry`] cancels a
+    /// deadline. Left there, every later sweep would take it over and fail again.
+    async fn drop_markers(&self, claim_etag: &str) -> Result<DueMarker> {
+        let (backend, cipher) = (self.backend, self.cipher);
+        let dropped = match backend.delete_cas(self.reverse_key, claim_etag).await {
+            Err(e) if is_permanent(&e) => {
+                clear_without_delete_cas(backend, cipher, self.reverse_key, claim_etag).await?
+            }
+            outcome => outcome?,
+        };
+        if dropped == Cas::Conflict {
+            return Ok(DueMarker::Kept);
         }
-        Ok(dropped)
+        self.due_marker
+            .drop_stale(backend, cipher, self.reverse_key, self.deadline)
+            .await
     }
 }
 
