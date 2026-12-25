@@ -699,6 +699,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   time has a damaged version counter, and when the copy of it that a write which didn't
   land had archived does. Every `put`, `update` and `delete` of it failed. The version then
   archived has no creation time, and that copy can be read once `repair_counters` is run.
+- `files` engine: `gc::sweep` and `Collection::retry_pending_purge` finish an unconfirmed
+  delete when the creation time of the entry, or the archived copy of what was deleted, has
+  a damaged version counter. It stayed pending for as long as the damage did.
 - `reindex`, on every kind of index: a damaged entry, or a damaged object in its place in
   the index, no longer leaves out the entries listed after it. They are indexed, and the
   damaged ones are in `ReindexReport::unreadable`.

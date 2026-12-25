@@ -327,7 +327,11 @@ async fn has_contents_of(
         .open(&collection.key(name)?, sealed)
         .map_err(|e| crate::error::ErrorKind::Corrupt.tag(e))?;
     let archive_key = collection.history_key(name, version)?;
-    let (archive, _) = backend.get_uncached(&archive_key).await?;
+    let archive = match backend.get_uncached(&archive_key).await {
+        Ok((archive, _)) => archive,
+        Err(error) if crate::error::is_corrupt(&error) => return Ok(true),
+        Err(error) => return Err(error),
+    };
     Ok(cipher
         .open(&archive_key, &archive)
         .map_or(true, |archived| archived == live))

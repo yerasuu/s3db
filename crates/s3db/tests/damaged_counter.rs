@@ -848,6 +848,40 @@ async fn an_entry_stays_if_what_is_archived_under_its_version_is_another_value()
     assert_eq!(get(&backend, &cipher, "a").await, Some(1));
 }
 
+/// Makes the delete of `a` that has just been made one that wasn't confirmed.
+async fn owe_delete(backend: &dyn Backend, cipher: &Cipher) {
+    let (_, mut owed) = NOTES.list_tombstones(backend, cipher).await.unwrap().remove(0);
+    owed.purge_state = PurgeState::Pending;
+    let key = keys(backend, "notes/.deleted/").await.remove(0);
+    let (_, etag) = backend.get(&key).await.unwrap();
+    let stored = put_json(backend, &key, &owed, etag.as_deref(), cipher).await;
+    assert_eq!(stored.unwrap(), Cas::Ok);
+}
+
+/// Neither the creation time nor the archived copy is needed to finish it.
+#[tokio::test]
+async fn a_delete_does_not_stay_pending_over_a_record_it_can_do_without() {
+    for is_created_again in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = files(dir.path());
+        let cipher = cipher();
+        put(&backend, &cipher, &NOTES, "a", 1).await;
+        NOTES.delete(&backend, &cipher, "a").await.unwrap();
+        owe_delete(&backend, &cipher).await;
+        if is_created_again {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            put(&backend, &cipher, &NOTES, "a", 2).await;
+            let copy = keys(&backend, "notes/.history/a/").await.remove(0);
+            damage(dir.path(), &copy);
+        } else {
+            damage(dir.path(), "notes/.created/a.json");
+        }
+        let is_settled = NOTES.retry_pending_purge(&backend, &cipher, "a").await.unwrap();
+        assert!(is_settled, "created again: {is_created_again}");
+        assert_eq!(get(&backend, &cipher, "a").await, is_created_again.then_some(2));
+    }
+}
+
 fn now_ms() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     now.as_millis().try_into().unwrap()
