@@ -448,6 +448,15 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   - `SecondaryLsmIndex` no longer quotes a stored key it can't read, which holds the
     indexed value, and `s3db-inspect --config` a credential of the wrong type.
 
+- `Blob`: a manifest that names the parts of another blob as its own is now
+  `ErrorKind::Corrupt`, in `get`, `head`, `put`, the orphan sweeps, `backup_blobs` and
+  `restore_blobs`. In a bucket without encryption, whoever can write to it could store
+  one: `get` of `a` then returned the contents of `a/b`, and the next `put` of `a`
+  deleted the parts of `a/b`. `Blob::delete` still removes a blob with such a manifest,
+  and leaves the parts of the others.
+  - A stray object right under `.parts/a/b/` no longer makes `put`, `delete` or an
+    orphan sweep of `a` remove the parts of `a/b`.
+
 ### Backups
 
 - `restore_collection` no longer reports a finished restore as failed when only the

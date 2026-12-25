@@ -3,6 +3,7 @@
 
 mod backed_up_times;
 mod blob;
+mod blob_generation;
 mod coalescer;
 mod collection_delete;
 mod error_kinds;

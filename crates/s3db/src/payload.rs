@@ -450,6 +450,15 @@ pub async fn delete_prefix(backend: &dyn Backend, prefix: &str) -> Result<SweepR
 /// keeps these calls off the encryption config is that every one names a
 /// directory at least one level below the caller's own root.
 pub(crate) async fn sweep_prefix(backend: &dyn Backend, prefix: &str) -> Result<SweepReport> {
+    sweep_matching(backend, prefix, |_| true).await
+}
+
+/// [`sweep_prefix`] for the keys that `matches` takes. The report is of those alone.
+pub(crate) async fn sweep_matching(
+    backend: &dyn Backend,
+    prefix: &str,
+    matches: impl Fn(&str) -> bool,
+) -> Result<SweepReport> {
     let mut report = SweepReport::default();
     for _pass in 0..MAX_SWEEP_PASSES {
         let mut listed_anything = false;
@@ -464,15 +473,18 @@ pub(crate) async fn sweep_prefix(backend: &dyn Backend, prefix: &str) -> Result<
             if page.entries.is_empty() {
                 break;
             }
-            listed_anything = true;
             let ListPage { entries, next_after } = page;
-            let keys: Vec<String> = entries.into_iter().map(|(key, _size)| key).collect();
+            let mut keys: Vec<String> = entries.into_iter().map(|(key, _size)| key).collect();
             let exhausted = next_after.is_none();
             after = next_after.or_else(|| keys.last().cloned());
-            report.attempted += keys.len();
-            let outcome = backend.delete_many(&keys).await?;
-            report.confirmed += outcome.confirmed;
-            confirmed_this_pass += outcome.confirmed;
+            keys.retain(|key| matches(key));
+            if !keys.is_empty() {
+                listed_anything = true;
+                report.attempted += keys.len();
+                let outcome = backend.delete_many(&keys).await?;
+                report.confirmed += outcome.confirmed;
+                confirmed_this_pass += outcome.confirmed;
+            }
             if exhausted {
                 break;
             }
@@ -482,11 +494,11 @@ pub(crate) async fn sweep_prefix(backend: &dyn Backend, prefix: &str) -> Result<
             return Ok(report);
         }
         if confirmed_this_pass == 0 {
-            report.remaining = count_prefix(backend, prefix).await?.objects as usize;
+            report.remaining = count_matching(backend, prefix, &matches).await?.objects as usize;
             return Ok(report);
         }
     }
-    report.remaining = count_prefix(backend, prefix).await?.objects as usize;
+    report.remaining = count_matching(backend, prefix, &matches).await?.objects as usize;
     Ok(report)
 }
 
@@ -508,12 +520,18 @@ pub struct PrefixUsage {
 /// [`crate::Collection::update`] instead: this is still O(number of keys) in
 /// requests, every call.
 pub async fn count_prefix(backend: &dyn Backend, prefix: &str) -> Result<PrefixUsage> {
+    count_matching(backend, prefix, |_| true).await
+}
+
+async fn count_matching(backend: &dyn Backend, prefix: &str, matches: impl Fn(&str) -> bool) -> Result<PrefixUsage> {
     let mut usage = PrefixUsage::default();
     let mut after: Option<String> = None;
     loop {
         let page = backend.list_page(prefix, after.as_deref(), SWEEP_PAGE_KEYS).await?;
-        usage.objects += page.entries.len() as u64;
-        usage.bytes += page.entries.iter().map(|(_key, size)| *size).sum::<u64>();
+        for (_, size) in page.entries.iter().filter(|(key, _)| matches(key)) {
+            usage.objects += 1;
+            usage.bytes += size;
+        }
         match page.next_after {
             // Paged so that counting a huge prefix costs one page of memory
             // rather than one entry per key -- the count itself is the answer,

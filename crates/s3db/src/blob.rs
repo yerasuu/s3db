@@ -46,9 +46,9 @@ use crate::backend::{Backend, Cas, delete_entry, is_clash, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, UPDATE_BASE_BACKOFF};
-use crate::naming::{ensure_creatable, validate_path};
+use crate::naming::{ensure_creatable, validate_path, validate_segment};
 use crate::payload::{
-    MAX_OBJECT_BYTES, SweepReport, get_cached_record, get_record_or_default, list_all_keys, put_json, sweep_prefix,
+    MAX_OBJECT_BYTES, SweepReport, get_cached_record, get_record_or_default, list_all_keys, put_json, sweep_matching,
 };
 use crate::record_format::{RecordFormat, decode_readable};
 use crate::record_keys::stored_as;
@@ -184,6 +184,40 @@ impl Blob {
         Ok(format!("{}/.parts/{name}", self.prefix))
     }
 
+    /// The manifest of `name` as it is stored now, and its etag. The default if there is
+    /// none.
+    async fn stored_manifest(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+    ) -> Result<(BlobManifest, Option<String>)> {
+        let key = self.manifest_key(name)?;
+        let stored = get_record_or_default(backend, &key, cipher).await?;
+        Self::with_own_generation(&key, stored)
+    }
+
+    /// `stored`, read from `key`, unless its generation reaches out of its blob's parts.
+    /// Without encryption anyone who can write to the bucket can store any manifest, and
+    /// `b/<generation>` in the one of `a` names the parts of the blob `a/b`.
+    fn with_own_generation(
+        key: &str,
+        stored: (BlobManifest, Option<String>),
+    ) -> Result<(BlobManifest, Option<String>)> {
+        if stored.1.is_some() && !Self::is_generation(&stored.0.generation) {
+            crate::error::fail!(
+                Corrupt,
+                "{key}: the generation in this blob manifest can't be one of its own"
+            );
+        }
+        Ok(stored)
+    }
+
+    /// Whether this is a single component of a key, as every generation is.
+    fn is_generation(generation: &str) -> bool {
+        validate_segment(generation, "blob generation").is_ok()
+    }
+
     fn part_key(&self, name: &str, generation: &str, index: u32) -> Result<String> {
         Ok(format!("{}/{generation}/{index:04}", self.parts_prefix(name)?))
     }
@@ -229,7 +263,8 @@ impl Blob {
     ///
     /// Besides a failed write, when `body` is over [`Self::max_total_bytes`] or
     /// this would create a blob whose name is longer than 512 bytes. One already
-    /// stored under such a name can still be read, overwritten and deleted.
+    /// stored under such a name can still be read, overwritten and deleted. Also
+    /// when the manifest now stored is damaged: [`Self::delete`] removes that one.
     pub async fn put(
         &self,
         backend: &dyn Backend,
@@ -270,9 +305,7 @@ impl Blob {
         let generation = Self::new_generation()?;
         // Uncached, or the parts of a blob another process stored since would be
         // left behind once this write replaces it.
-        let previous = get_record_or_default::<BlobManifest>(backend, &self.manifest_key(name)?, cipher)
-            .await?
-            .0;
+        let previous = self.stored_manifest(backend, cipher, name).await?.0;
 
         // Parts first, manifest last -- see the module doc.
         let mut parts: u32 = 0;
@@ -304,7 +337,7 @@ impl Blob {
             // The store will never have it there, so nothing can name these parts. After any
             // other error the manifest may have landed.
             Err(error) if is_refused(&error) || is_clash(&error) => {
-                let _ = sweep_prefix(backend, &format!("{}/{generation}/", self.parts_prefix(name)?)).await;
+                let _ = self.sweep_generations(backend, name, [generation]).await;
                 return Err(error);
             }
             written => written?,
@@ -312,7 +345,7 @@ impl Blob {
         if cas == Cas::Conflict {
             // Perhaps with this very write, landed without a reply and sent
             // again: deleting its parts would destroy the blob now stored.
-            match get_record_or_default::<BlobManifest>(backend, &manifest_key, cipher).await {
+            match self.stored_manifest(backend, cipher, name).await {
                 Ok((stored, _)) if stored.generation == generation => cas = Cas::Ok,
                 Ok(_) => {}
                 Err(e) => {
@@ -331,15 +364,11 @@ impl Blob {
             // reclaim, not a wrong answer.
             Cas::Ok => {
                 if !previous.generation.is_empty() && previous.generation != generation {
-                    let _ = sweep_prefix(
-                        backend,
-                        &format!("{}/{}/", self.parts_prefix(name)?, previous.generation),
-                    )
-                    .await;
+                    let _ = self.sweep_generations(backend, name, [previous.generation]).await;
                 }
             }
             Cas::Conflict => {
-                let _ = sweep_prefix(backend, &format!("{}/{generation}/", self.parts_prefix(name)?)).await;
+                let _ = self.sweep_generations(backend, name, [generation]).await;
             }
         }
         Ok(cas)
@@ -354,7 +383,8 @@ impl Blob {
         cipher: &Cipher,
         name: &str,
     ) -> Result<(Option<BlobManifest>, Option<String>)> {
-        let (manifest, etag) = get_cached_record::<BlobManifest>(backend, &self.manifest_key(name)?, cipher).await?;
+        let key = self.manifest_key(name)?;
+        let (manifest, etag) = Self::with_own_generation(&key, get_cached_record(backend, &key, cipher).await?)?;
         Ok((etag.is_some().then_some(manifest), etag))
     }
 
@@ -385,8 +415,7 @@ impl Blob {
         cipher: &Arc<Cipher>,
         name: &str,
     ) -> Result<(Option<Vec<u8>>, Option<String>)> {
-        let (manifest, etag) =
-            get_record_or_default::<BlobManifest>(backend.as_ref(), &self.manifest_key(name)?, cipher).await?;
+        let (manifest, etag) = self.stored_manifest(backend.as_ref(), cipher, name).await?;
         let manifest = etag.is_some().then_some(manifest);
         self.assemble(backend, cipher, name, (manifest, etag)).await
     }
@@ -394,8 +423,7 @@ impl Blob {
     /// Whether what is stored as `name` is exactly `body`. Uncached, and one part at
     /// a time. A blob that lacks a part holds nothing.
     pub(crate) async fn holds(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, body: &[u8]) -> Result<bool> {
-        let (manifest, etag) =
-            get_record_or_default::<BlobManifest>(backend, &self.manifest_key(name)?, cipher).await?;
+        let (manifest, etag) = self.stored_manifest(backend, cipher, name).await?;
         if etag.is_none() || manifest.total_len != body.len() as u64 {
             return Ok(false);
         }
@@ -518,15 +546,15 @@ impl Blob {
             // looked for would be reported as deleted and stay there.
             let (sealed, etag) = backend.get_uncached(&manifest_key).await?;
             let Some(etag) = etag else {
-                return self.sweep_retired(backend, name, retired).await;
+                return self.sweep_generations(backend, name, retired).await;
             };
             let manifest = match cipher.open(&manifest_key, &sealed) {
                 Ok(plain) => decode_readable::<BlobManifest>(&manifest_key, &plain)?,
                 Err(_) => None,
             };
             let generation = match manifest {
-                Some(manifest) => Some(manifest.generation),
-                None => {
+                Some(manifest) if Self::is_generation(&manifest.generation) => Some(manifest.generation),
+                _ => {
                     tracing::warn!(target: "s3db::blob", prefix = %self.prefix, name = %crate::redact::name(name), "deleting a blob whose manifest can't be read, its parts are left for the orphan sweep");
                     None
                 }
@@ -534,7 +562,7 @@ impl Blob {
             match delete_entry(backend, &manifest_key, &etag).await {
                 Ok(Cas::Ok) => {
                     retired.extend(generation);
-                    return self.sweep_retired(backend, name, retired).await;
+                    return self.sweep_generations(backend, name, retired).await;
                 }
                 // Replaced or gone, perhaps by this very request if it was
                 // retried. Either way that manifest is no longer the blob's.
@@ -543,7 +571,7 @@ impl Blob {
                 Err(e) => match backend.get_uncached(&manifest_key).await {
                     Ok((_, current)) if current.as_ref() != Some(&etag) => {
                         retired.extend(generation);
-                        return self.sweep_retired(backend, name, retired).await;
+                        return self.sweep_generations(backend, name, retired).await;
                     }
                     _ => return Err(e),
                 },
@@ -554,23 +582,6 @@ impl Blob {
             Conflict,
             "{manifest_key}: too many CAS conflicts (gave up after {MAX_UPDATE_ATTEMPTS} attempts)"
         )
-    }
-
-    /// Sweeps `retired`, which come from stored manifests: only what is a
-    /// generation of `name` is touched. Without encryption anyone can write a
-    /// manifest whose generation is really the name of a nested blob.
-    async fn sweep_retired(
-        &self,
-        backend: &dyn Backend,
-        name: &str,
-        mut retired: BTreeSet<String>,
-    ) -> Result<SweepReport> {
-        if retired.is_empty() {
-            return Ok(SweepReport::default());
-        }
-        let stored = self.generations(backend, name).await?;
-        retired.retain(|generation| stored.contains(generation));
-        self.sweep_generations(backend, name, retired).await
     }
 
     /// Every generation with parts of `name` itself. The same listing carries
@@ -588,6 +599,9 @@ impl Blob {
             .collect())
     }
 
+    /// Only what is right below a generation, as its parts are: `a/2024-05` is a blob name
+    /// as good as any, so what is stored under one generation of `a` may be the parts of a
+    /// nested blob.
     async fn sweep_generations(
         &self,
         backend: &dyn Backend,
@@ -597,7 +611,9 @@ impl Blob {
         let parts_prefix = self.parts_prefix(name)?;
         let mut report = SweepReport::default();
         for generation in generations {
-            let swept = sweep_prefix(backend, &format!("{parts_prefix}/{generation}/")).await?;
+            let prefix = format!("{parts_prefix}/{generation}/");
+            let is_part = |key: &str| key.strip_prefix(&prefix).is_some_and(|index| !index.contains('/'));
+            let swept = sweep_matching(backend, &prefix, is_part).await?;
             report.attempted += swept.attempted;
             report.confirmed += swept.confirmed;
             report.remaining += swept.remaining;
@@ -656,10 +672,7 @@ impl Blob {
         let min_age_ms = Self::orphan_age_ms(min_age)?;
         // Uncached: next to an older manifest, the parts of the blob stored now
         // look like orphans. Empty if there is no blob, which no generation is.
-        let live = get_record_or_default::<BlobManifest>(backend, &self.manifest_key(name)?, cipher)
-            .await?
-            .0
-            .generation;
+        let live = self.stored_manifest(backend, cipher, name).await?.0.generation;
         let now = now_ms();
         let orphans = self
             .generations(backend, name)
