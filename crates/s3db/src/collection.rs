@@ -941,9 +941,9 @@ impl Collection {
             let record = HistoryTimestamp {
                 format: RecordFormat::CURRENT,
                 archived_at_ms: now_ms(),
-                // The oldest, for a backend whose etags depend only on the
-                // content: with encryption off, the same value stored again
-                // after a delete is the same version.
+                // The oldest: an etag that depends only on the content comes back
+                // whenever the same sealed bytes do, as those of equal values did
+                // before 0.2.1 with encryption off.
                 created_at_ms: stored
                     .and_then(|stored| stored.created_at_ms)
                     .into_iter()

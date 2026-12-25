@@ -36,8 +36,8 @@
 //! that is not deleted by the sweeps that follow: they only drop the old
 //! deadline, so it needs one of its own to expire. [`set_expiry`] sets it right
 //! away; it fails only while the version being deleted is still there. Two
-//! versions are told apart by etag: with encryption off, on a store whose etag
-//! is a hash of the content (S3), writing the same bytes again is no new version.
+//! versions are told apart by etag, and every write seals different bytes, so the
+//! same value written again is a new version, encrypted or not.
 //!
 //! **Deadlines are stored in whole milliseconds.** One in between is rounded up,
 //! so an entry never expires before the time it was given.
@@ -360,9 +360,8 @@ async fn set_found(
     Ok(stored)
 }
 
-/// Writes a due marker. Its content only has to differ from any other's: on a
-/// store whose etag is a hash of the content, with encryption off, a marker
-/// written again would otherwise be the same version as before.
+/// Writes a due marker. What it holds means nothing: it only has to differ from
+/// any other's, so that writing it again is a new version on every store.
 async fn put_due(backend: &dyn Backend, cipher: &Cipher, key: &str, expected_etag: Option<&str>) -> Result<Cas> {
     let mut unique = [0u8; 8];
     getrandom::fill(&mut unique).map_err(|e| anyhow::anyhow!("generating an expiry marker: {e}"))?;

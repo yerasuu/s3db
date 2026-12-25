@@ -981,9 +981,8 @@ impl ShardedIndex {
 /// way there. MessagePack never uses it, so no claim's own value starts with it.
 /// What comes next tells it from an entry with its value, see [`HashedEntry`].
 const IN_TRANSIT: u8 = MARK;
-/// Follows [`IN_TRANSIT`] in a reservation. Then come random bytes: with
-/// encryption off, on a store whose etag is a hash of the content, two
-/// reservations could be taken for one another without them.
+/// Follows [`IN_TRANSIT`] in a reservation. Then come random bytes, which keep two
+/// reservations apart whatever the sealing does. Part of the stored layout.
 const RESERVATION: u8 = 0;
 /// Follows [`IN_TRANSIT`] in a copy whose old key may still be there. Then come
 /// the [`sealed_hash`] of the write it was made from and the claim as it was.

@@ -140,8 +140,8 @@ async fn a_rewrite_that_could_not_be_confirmed_is_not_repeated_by_the_next_run()
     assert_transformed_once(&faulty, &cipher).await;
 }
 
-/// Unencrypted on S3, an identical record has an identical etag, and saving it
-/// again would leave the other runner's still current.
+/// The other runner's etag has to stop being current, so the record is saved anew
+/// before the first entry is read.
 #[tokio::test]
 async fn a_resume_changes_the_record_before_it_reads_an_entry() {
     let dir = tempfile::tempdir().unwrap();
