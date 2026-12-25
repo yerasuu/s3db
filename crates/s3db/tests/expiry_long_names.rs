@@ -174,3 +174,29 @@ async fn a_claimed_entry_with_a_long_name_is_left_for_the_sweep() {
         assert_eq!(left.map(|(_, reason)| *reason), Some(SkipReason::ExpiryClaimed));
     }
 }
+
+/// Its usual key is the directory that holds the deadline of the other one.
+#[tokio::test]
+async fn a_name_expires_next_to_the_same_one_with_json_after_it() {
+    for length in [237, 241] {
+        for same_deadline in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let backend = open(dir.path(), LocalEngine::Files);
+            let name = format!("team/{}", "n".repeat(length));
+            let longer = format!("{name}.json");
+            create(&backend, &longer).await;
+            create(&backend, &name).await;
+            set(&backend, &longer, if same_deadline { 5 } else { FAR }).await;
+            set(&backend, &name, FAR).await;
+            assert_eq!(deadline(&backend, &name).await, Some(at(FAR)));
+            set(&backend, &name, 5).await;
+            assert_eq!(deadline(&backend, &name).await, Some(at(5)));
+
+            let report = expire(&backend).await;
+            assert_eq!(report.failures.len(), 0, "{report:?}");
+            assert_eq!(report.expired, 1 + u64::from(same_deadline), "{report:?}");
+            assert_eq!(value(&backend, &name).await, None);
+            assert_eq!(value(&backend, &longer).await, (!same_deadline).then_some(1));
+        }
+    }
+}

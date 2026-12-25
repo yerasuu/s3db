@@ -783,6 +783,13 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   deadline that isn't there costs one more read. In a bucket moved from such a store,
   setting a deadline while another call clears it and sets it again doesn't leave one at
   each key.
+- On the `files` engine, a name of 237 to 241 bytes and the same one with `.json` after it
+  can both have a creation time and a deadline if the longer one has its own first. The
+  shorter one then keeps its records where names with no room for `.json` do. In the
+  opposite order the longer one still can't be created or given a deadline.
+- The `files` engine answers `ErrorKind::Refused` to a write at a key that is a directory
+  of others. It was `ErrorKind::Other`, which `ResilientBackend` retried and
+  `SpooledBackend` queued for good.
 - Of two deletes of different values of a name that ran at once and both died before
   recording theirs as done, `restore` brings back the later value and `gc::sweep` keeps
   its tombstone, by when each delete last found its value there. If the clocks of the two

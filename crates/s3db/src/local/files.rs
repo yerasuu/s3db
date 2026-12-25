@@ -839,6 +839,16 @@ fn create_temp(dir: &Path) -> Result<tempfile::NamedTempFile> {
         .map_err(|e| path_error(e, dir, "creating temp file in"))
 }
 
+/// Renames a finished temporary file to `path`. With a directory there no retry will:
+/// nothing removes one, and it is for the keys under it.
+fn move_into_place(file: tempfile::TempPath, path: &Path) -> Result<()> {
+    file.persist(path).map_err(|e| {
+        let is_taken = e.error.kind() == std::io::ErrorKind::IsADirectory;
+        let error = anyhow::Error::new(e).context(format!("moving temp file -> {}", path.display()));
+        if is_taken { clash(error) } else { error }
+    })
+}
+
 /// Writes `bytes` to `path` via a temp-file-then-rename so a reader never
 /// sees a half-written file.
 async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -857,9 +867,7 @@ async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .await
         .with_context(|| format!("syncing {}", tmp_path.display()))?;
     drop(file);
-    tmp_path
-        .persist(path)
-        .with_context(|| format!("moving temp file -> {}", path.display()))?;
+    move_into_place(tmp_path, path)?;
     fsync_dir(dir).await
 }
 
@@ -886,9 +894,7 @@ async fn write_atomic_from_file(path: &Path, source: &Path) -> Result<()> {
             .await
             .with_context(|| format!("syncing {}", tmp_path.display()))?;
     }
-    tmp_path
-        .persist(path)
-        .with_context(|| format!("moving temp file -> {}", path.display()))?;
+    move_into_place(tmp_path, path)?;
     fsync_dir(dir).await
 }
 

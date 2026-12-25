@@ -4,7 +4,7 @@
 //! releases that accepted every name left it.
 #![allow(deprecated)]
 
-use s3db::{Backend, Cas, LocalBackend, LocalEngine, LocalParams, RetryBackend};
+use s3db::{Backend, Cas, ErrorKind, LocalBackend, LocalEngine, LocalParams, RetryBackend};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -377,4 +377,20 @@ async fn a_backslash_in_a_key_is_listed_as_written() {
     let backend = files(dir.path());
     create(&backend, r"a\b", b"x").await;
     assert_eq!(keys(&backend, "").await, [r"a\b"]);
+}
+
+/// Asked again, it would never go through: nothing removes the directory.
+#[tokio::test]
+async fn a_write_where_other_keys_have_their_directory_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    create(&backend, "repos/foo/config", b"data").await;
+
+    let error = backend.put_cas("repos/foo", b"9".to_vec(), None).await.unwrap_err();
+
+    assert!(s3db::backend::is_permanent(&error), "{error:#}");
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Refused);
+    assert_eq!(backend.get("repos/foo").await.unwrap(), (Vec::new(), None));
+    assert_eq!(backend.get("repos/foo/config").await.unwrap().0, b"data");
+    assert_eq!(keys(&backend, "").await, ["repos/foo/config"]);
 }

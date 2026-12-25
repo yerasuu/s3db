@@ -8,8 +8,13 @@
 //!
 //! As with [`crate::history_times`], the short key is for when the usual one is
 //! refused, and a bucket can be moved to where either fits.
+//!
+//! On the `files` engine the short key of `<name>.json` needs a directory where the
+//! usual one of `<name>` is a file. With the first there, `<name>` takes its short key as
+//! well. With `<name>` there, `<name>.json` has nowhere to put its record. It takes a
+//! name of 237 to 241 bytes to have both.
 
-use crate::backend::{Backend, is_refused};
+use crate::backend::{Backend, is_clash, is_refused};
 use crate::payload::list_all_keys;
 use anyhow::Result;
 use std::collections::BTreeSet;
@@ -27,11 +32,18 @@ pub(crate) fn may_lack_room(name: &str) -> bool {
         .is_some_and(|last| last.len() > ROOMY_COMPONENT_BYTES)
 }
 
+/// Whether a record of `name` goes to its short key after `error`, from writing it at the
+/// usual one. Only with a name that [`find`] looks for there: at any other's it would
+/// never be read.
+pub(crate) fn needs_short(name: &str, error: &anyhow::Error) -> bool {
+    may_lack_room(name) && (is_refused(error) || is_clash(error))
+}
+
 /// Which of its two keys a record is at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Layout {
     Usual,
-    /// For a store that refuses the usual one.
+    /// For when the usual one can't be written, see [`needs_short`].
     Short,
 }
 

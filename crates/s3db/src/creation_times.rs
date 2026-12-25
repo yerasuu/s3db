@@ -1,12 +1,12 @@
 //! The object that says when an entry of a [`Collection`] was created, under
 //! `<prefix>/.created/` as [`crate::record_keys`] says.
 
-use crate::backend::{Backend, Cas, is_refused};
+use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, CreatedAt};
 use crate::naming::validate_path;
 use crate::payload::put_json;
-use crate::record_keys::{self, Found, Layout, Read, may_lack_room};
+use crate::record_keys::{self, Found, Layout, Read, may_lack_room, needs_short};
 use anyhow::Result;
 
 impl Collection {
@@ -50,7 +50,7 @@ impl Collection {
             return Ok(Cas::Conflict);
         }
         match put_json(backend, &self.created_at_key(name)?, record, None, cipher).await {
-            Err(error) if is_refused(&error) => {
+            Err(error) if needs_short(name, &error) => {
                 put_json(backend, &self.created_key(name, Layout::Short)?, record, None, cipher).await
             }
             stored => stored,

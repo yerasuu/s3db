@@ -152,3 +152,24 @@ async fn a_backup_holds_the_time_of_a_long_name() {
         }
     }
 }
+
+/// Its usual key is the directory that holds the time of the other one.
+#[tokio::test]
+async fn a_name_has_a_creation_time_next_to_the_same_one_with_json_after_it() {
+    for length in [237, 241] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = open(dir.path(), LocalEngine::Files);
+        let name = format!("team/{}", "n".repeat(length));
+        let longer = format!("{name}.json");
+        put(&backend, &longer, 1).await;
+        tick().await;
+        put(&backend, &name, 2).await;
+
+        let (first, second) = (created_at(&backend, &longer).await, created_at(&backend, &name).await);
+        assert!(first.is_some() && second > first, "{length}: {first:?} {second:?}");
+        REPOS.delete(&backend, &cipher(), &name).await.unwrap();
+        REPOS.restore::<u32>(&backend, &cipher(), &name).await.unwrap();
+        assert_eq!(created_at(&backend, &name).await, second);
+        assert_eq!(value(&backend, &longer).await, Some(1));
+    }
+}

@@ -42,7 +42,7 @@
 //! **Deadlines are stored in whole milliseconds.** One in between is rounded up,
 //! so an entry never expires before the time it was given.
 
-use crate::backend::{Backend, Cas, delete_entry, is_permanent, is_refused};
+use crate::backend::{Backend, Cas, delete_entry, is_permanent};
 use crate::cipher::Cipher;
 use crate::clock;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, SoftPurge, UPDATE_BASE_BACKOFF};
@@ -50,7 +50,7 @@ use crate::naming::validate_path;
 use crate::ordinal;
 use crate::payload::{delete_best_effort, get_record_or_default, open_record, put_json};
 use crate::record_format::{RecordFormat, decode_readable};
-use crate::record_keys::{self, Found, Layout, Read, may_lack_room};
+use crate::record_keys::{self, Found, Layout, Read, needs_short};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -265,7 +265,7 @@ pub(crate) async fn set_expiry_ms(
     name: &str,
     expires_at_ms: u64,
 ) -> Result<()> {
-    let mut is_usual_refused = false;
+    let mut is_short = false;
     let mut attempts = 0;
     // CAS-with-reread, not a single blind attempt: a `Cas::Conflict` means a
     // concurrent `set_expiry`/`clear_expiry` (or `expire_due`'s own claim,
@@ -278,7 +278,7 @@ pub(crate) async fn set_expiry_ms(
         // set at its other key since, and writing here too would leave a second one
         // that comes back when the first is cleared.
         let mut found = find_deadline(backend, collection, name, Read::Uncached).await?;
-        if is_usual_refused && found.etag.is_none() {
+        if is_short && found.etag.is_none() {
             found.layout = Layout::Short;
             found.key = Layout::Short.key(&expiry_at_prefix(collection), name);
         }
@@ -287,7 +287,7 @@ pub(crate) async fn set_expiry_ms(
             Ok(Cas::Ok) => return Ok(()),
             Ok(Cas::Conflict) => attempts += 1,
             // Not every store refuses to read a key that it refuses to write.
-            Err(error) if is_new && may_lack_room(name) && is_refused(&error) => is_usual_refused = true,
+            Err(error) if is_new && needs_short(name, &error) => is_short = true,
             Err(error) => return Err(error),
         }
     }
