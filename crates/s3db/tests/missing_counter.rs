@@ -8,7 +8,7 @@ use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_co
 use s3db::cipher::SALT_LEN;
 use s3db::compat::{CheckOptions, check};
 use s3db::gc::sweep;
-use s3db::key_rotation::{SkipReason, get_or_create_keyring, reencrypt, rotate};
+use s3db::key_rotation::{SkipReason, forget_key, get_or_create_keyring, reencrypt, rotate};
 use s3db::migrate::migrate_entries;
 use s3db::{
     Backend, Cas, Cipher, Collection, ErrorKind, GcConfig, LocalBackend, LocalEngine, LocalParams, PurgeState, Rewrite,
@@ -295,6 +295,34 @@ async fn numbering_it_again_does_not_settle_the_delete_it_is_owed() {
         assert!(NOTES.retry_pending_purge(&backend, &cipher, "a").await.unwrap());
         assert_eq!(get(&backend, &cipher).await, Some(1));
     }
+}
+
+/// Files that nobody stored through this crate are objects of this engine too, and an
+/// empty one could be an entry cut short.
+#[tokio::test]
+async fn a_stray_empty_file_is_reported_and_keeps_the_old_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let mut ring = get_or_create_keyring(&backend, "p1", &HashMap::new()).await.unwrap();
+    let old = ring.active_key_id().to_string();
+    put(&backend, &ring.cipher().unwrap(), 1).await;
+    rotate(&backend, &mut ring, "p2").await.unwrap();
+    let strays = [".gitkeep", "notes/.gitkeep"];
+    for stray in strays {
+        std::fs::write(dir.path().join(stray), b"").unwrap();
+    }
+
+    let report = reencrypt(&backend, &ring, u64::MAX).await.unwrap();
+    assert_eq!(report.unreadable, strays);
+    assert!(!report.is_complete());
+    let refused = forget_key(&backend, &ring, &old).await.unwrap_err();
+    assert!(format!("{refused:#}").contains(".gitkeep"), "{refused:#}");
+
+    for stray in strays {
+        std::fs::remove_file(dir.path().join(stray)).unwrap();
+    }
+    assert!(reencrypt(&backend, &ring, u64::MAX).await.unwrap().is_complete());
+    forget_key(&backend, &ring, &old).await.unwrap();
 }
 
 /// Its place could be taken by a directory between the commit and the write.

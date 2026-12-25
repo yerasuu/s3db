@@ -697,3 +697,121 @@ fn now_ms() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     now.as_millis().try_into().unwrap()
 }
+
+/// `files` behind everything that an application puts in front of it.
+fn resilient(dir: &Path) -> Arc<dyn Backend> {
+    let config = ResilienceConfig::default().with_base_backoff(Duration::from_millis(1));
+    build_resilient_backend(Arc::new(files(dir)), config, Arc::new(NoopMetrics)).backend
+}
+
+#[tokio::test]
+async fn clearing_an_old_index_leaves_what_it_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = &*resilient(dir.path());
+    let cipher = cipher();
+    let old = SecondaryIndex::new("idx", "email", Segment::Raw);
+    for value in ["ana@x", "bo@x", "cai@x", "dan@x"] {
+        old.claim_once(backend, &cipher, value, &value).await.unwrap();
+    }
+    let hasher = IndexHasher::get_or_create(backend, &cipher).await.unwrap();
+    let new = SecondaryIndex::new("idx", "email", Segment::Hashed(hasher));
+    let copied = new
+        .copy_to_hashed(backend, &cipher, Segment::Raw, "ana@x")
+        .await
+        .unwrap();
+    assert!(copied.is_complete(), "{copied:?}");
+    let was = damage(dir.path(), "idx/email/bo@x.json");
+    // The copy of the other one: nothing shows any more that the index has it.
+    let hashed = new.key("cai@x").unwrap();
+    let hashed_was = damage(dir.path(), &hashed);
+
+    let cleared = new
+        .clear_unhashed(backend, &cipher, Segment::Raw, "ana@x")
+        .await
+        .unwrap();
+    assert!(!cleared.is_complete(), "{cleared:?}");
+    assert_eq!((cleared.checked, cleared.deleted), (4, 2), "{cleared:?}");
+    let left = keys(backend, "idx/email/").await;
+    for key in ["idx/email/bo@x.json", "idx/email/cai@x.json"] {
+        assert!(left.iter().any(|left| left == key), "{key}: {left:?}");
+    }
+
+    std::fs::write(counter(dir.path(), "idx/email/bo@x.json"), was).unwrap();
+    std::fs::write(counter(dir.path(), &hashed), hashed_was).unwrap();
+    let cleared = new
+        .clear_unhashed(backend, &cipher, Segment::Raw, "ana@x")
+        .await
+        .unwrap();
+    assert!(cleared.is_complete(), "{cleared:?}");
+    assert_eq!(cleared.deleted, 2);
+}
+
+#[tokio::test]
+async fn an_upgrade_through_the_whole_stack_goes_on_past_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = &*resilient(dir.path());
+    let cipher = cipher();
+    let old = SecondaryIndex::new("idx", "email", Segment::Raw);
+    let values: Vec<String> = (0..20).map(|n| format!("user{n:02}@x")).collect();
+    for value in &values {
+        old.claim_once(backend, &cipher, value, value).await.unwrap();
+    }
+    // More of them than the failures that open the circuit breaker.
+    let damaged: Vec<String> = values[..10]
+        .iter()
+        .map(|value| format!("idx/email/{value}.json"))
+        .collect();
+    for key in &damaged {
+        damage(dir.path(), key);
+    }
+    let hasher = IndexHasher::get_or_create(backend, &cipher).await.unwrap();
+    let hashed = SecondaryIndex::new("idx", "email", Segment::Hashed(hasher));
+    let index = HashedIndex::Secondary {
+        index: &hashed,
+        from: Segment::Raw,
+        known: values[19].as_bytes(),
+    };
+    let options = ApplyOptions::default()
+        .with_steps([Step::HashIndexes])
+        .with_hashed_indexes([index]);
+    let applied = apply(backend, &cipher, &options).await.unwrap();
+    assert_eq!(
+        applied.outcome(Step::HashIndexes),
+        Some(&StepOutcome::Done { changed: 10 }),
+        "{applied:?}"
+    );
+    let mut left: Vec<_> = applied.unmigrated.iter().map(|left| left.key.clone()).collect();
+    left.sort();
+    assert_eq!(left, damaged);
+}
+
+/// Word for word what the README tells to run.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_repair_that_the_readme_gives_works() {
+    let readme = include_str!("../README.md");
+    let start = readme.find("`printf %s").unwrap() + 1;
+    let command = readme[start..].split('`').next().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let cipher = cipher();
+    put(&backend, &cipher, &NOTES, "a", 1).await;
+    put(&backend, &cipher, &NOTES, "a", 2).await;
+    let (_, stale) = NOTES.get::<u32>(&backend, &cipher, "a").await.unwrap();
+    let stale = stale.unwrap();
+    damage(dir.path(), "notes/a.json");
+    // The command goes by whole seconds, and stopping every process takes longer.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let command = command.replace("<key>", &dir.path().join("notes/a.json").to_string_lossy());
+    let run = std::process::Command::new("sh").arg("-c").arg(command).status();
+    assert!(run.unwrap().success());
+    assert_eq!(get(&backend, &cipher, "a").await, Some(2));
+    let (_, etag) = NOTES.get::<u32>(&backend, &cipher, "a").await.unwrap();
+    assert!(etag.unwrap().parse::<u64>().unwrap() > stale.parse().unwrap());
+    let put_stale = NOTES.put(&backend, &cipher, "a", &9, Some(&stale)).await;
+    assert_eq!(put_stale.unwrap(), Cas::Conflict);
+    put(&backend, &cipher, &NOTES, "a", 3).await;
+    assert_eq!(get(&backend, &cipher, "a").await, Some(3));
+    assert_eq!(NOTES.list_versions(&backend, "a").await.unwrap().len(), 2);
+}
