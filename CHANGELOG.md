@@ -420,6 +420,11 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   (`self.inner.as_spool()`). The provided body returns `None`, right for a driver;
   in a decorator it hides the spool, and `forget_key` can drop a key that a file
   there still needs.
+- `key_rotation::forget_key` refuses while writes are queued in that spool, its own or
+  left by a process that is gone, since they may be sealed under the key. Run
+  `SpooledBackend::recover_pending` first. Files that another backend has open or that
+  changed in the last minute can't be checked: the log warns of them.
+  `forget_key_unchecked` still checks nothing.
 - A sweep that adopted a spool file and couldn't deliver all of it made the file
   look new, so sweeps in the following minute left it out. They now count and
   retry it.

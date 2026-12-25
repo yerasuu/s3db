@@ -1,0 +1,80 @@
+//! What a spool still owes the store, for whoever must not go on until it is
+//! delivered. See the notes of [`super`].
+
+use super::{SpooledBackend, open_if_unlocked, pending_in, pending_one, restore_modified};
+use anyhow::Result;
+use redb::Database;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Default)]
+pub(crate) struct Queued {
+    pub(crate) writes: usize,
+    /// Those that hold the writes, and those that can't be read, which may hold more.
+    pub(crate) files: Vec<PathBuf>,
+    /// How many files somebody else has open, or may be about to.
+    pub(crate) not_seen: usize,
+}
+
+impl Queued {
+    /// A file that can't be read counts as holding something, as it does in a sweep.
+    fn add(&mut self, path: &Path, outcome: Result<usize>) {
+        let writes = outcome.unwrap_or_else(|e| {
+            tracing::warn!(target: "s3db::spool", path = %path.display(), cause = %crate::redact::cause(e.as_ref()), "couldn't read a spool file");
+            1
+        });
+        if writes > 0 {
+            self.writes += writes;
+            self.files.push(path.to_path_buf());
+        }
+    }
+}
+
+impl SpooledBackend {
+    /// The writes that a [`Self::recover_pending`] would find, replaying none.
+    pub(crate) async fn queued(&self) -> Result<Queued> {
+        let mut queued = Queued::default();
+        if let Some((path, db)) = self.spool.own.get() {
+            let outcome = self.left_in_own(db).await;
+            queued.add(path, outcome);
+        }
+        for (path, modified) in self.spool.orphan_candidates(&mut queued.not_seen).await? {
+            match open_if_unlocked(path.clone()).await {
+                Ok(None) => queued.not_seen += 1,
+                Ok(Some(db)) => {
+                    let outcome = left_in_orphan(db).await;
+                    restore_modified(&path, modified).await;
+                    queued.add(&path, outcome);
+                }
+                // Drained by a sweep since it was listed.
+                Err(_) if matches!(tokio::fs::try_exists(&path).await, Ok(false)) => {}
+                Err(e) => {
+                    restore_modified(&path, modified).await;
+                    queued.add(&path, Err(e));
+                }
+            }
+        }
+        Ok(queued)
+    }
+
+    /// Waits for the calls that have an intent here to end: every write in progress
+    /// has one, so a backend in use would otherwise hardly ever be without any.
+    async fn left_in_own(&self, db: &Arc<Database>) -> Result<usize> {
+        let scan = pending_in(Arc::clone(db)).await?;
+        let mut left = scan.undecodable;
+        for (op_id, _) in scan.pending {
+            let _claim = self.spool.claim_waiting(&op_id).await;
+            if pending_one(Arc::clone(db), op_id).await?.is_some() {
+                left += 1;
+            }
+        }
+        Ok(left)
+    }
+}
+
+async fn left_in_orphan(db: Arc<Database>) -> Result<usize> {
+    let scan = pending_in(Arc::clone(&db)).await;
+    super::close(db).await?;
+    let scan = scan?;
+    Ok(scan.pending.len() + scan.undecodable)
+}

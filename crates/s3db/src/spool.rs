@@ -28,8 +28,8 @@
 //! them; a sealed body only opens under that same key ([`crate::Cipher::open`]).
 //! After a key rotation, [`crate::key_rotation::reencrypt`] seals the body again
 //! under the new data key, and [`crate::key_rotation::forget_key`] refuses while a
-//! file still needs the old one. Both only see the spool that the backend they get
-//! answers with ([`Backend::as_spool`]).
+//! file still needs the old one, or while a write is queued. Both only see the spool
+//! that the backend they get answers with ([`Backend::as_spool`]).
 //! Store its value under another key, or call `put_cas` with it again if the server
 //! takes the key by now, and then delete the file.
 //!
@@ -166,6 +166,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Notify, OnceCell};
 
+mod queued;
 mod rejected;
 
 pub(crate) use rejected::{Rejected, RejectedFile};
@@ -480,6 +481,14 @@ async fn open_if_unlocked(path: PathBuf) -> Result<Option<Arc<Database>>> {
     .context("spool open task panicked")?
 }
 
+/// `redb` can panic while closing a damaged file, so the last handle is dropped
+/// where that turns into an error for this file alone.
+async fn close(db: Arc<Database>) -> Result<()> {
+    tokio::task::spawn_blocking(move || drop(db))
+        .await
+        .context("closing the spool file panicked, it is damaged")
+}
+
 /// Puts back the time an orphan had before it was opened: `redb` rewrites a file
 /// on open, and one that looks new is left alone by the next sweep. The file was
 /// old enough already, so this exposes no owner that [`MIN_ORPHAN_AGE`] protects.
@@ -660,11 +669,7 @@ impl SpooledBackend {
     /// Replays an orphan's entries and deletes it once empty.
     async fn drain(&self, path: &Path, db: Arc<Database>, report: &mut RecoveryReport) -> Result<()> {
         let replayed = self.replay(Arc::clone(&db), report).await;
-        // `redb` can panic while closing a damaged file, so the last handle is
-        // dropped where that turns into an error for this file alone.
-        tokio::task::spawn_blocking(move || drop(db))
-            .await
-            .context("closing the spool file panicked, it is damaged")?;
+        close(db).await?;
         if replayed? == 0 {
             tokio::fs::remove_file(path)
                 .await

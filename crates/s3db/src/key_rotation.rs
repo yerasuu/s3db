@@ -48,8 +48,8 @@
 //!    writes that the spool of the backend it gets has set aside (see
 //!    [`crate::spool`]), so run it once from every machine that has a spool. A
 //!    decorator of your own has to forward [`Backend::as_spool`] for that.
-//! 5. [`forget_key`]. Up to here, whoever holds the old key can still forge
-//!    objects that the ring accepts.
+//! 5. [`forget_key`], which refuses while that spool has writes queued. Up to here,
+//!    whoever holds the old key can still forge objects that the ring accepts.
 //!
 //! What this module deliberately does NOT solve: surviving a process
 //! restart during a rotation's grace window still requires the caller to
@@ -777,9 +777,14 @@ pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec
 ///
 /// **Have every process load the ring again first**, and flush LSM tables and
 /// spools: this can't see what another process is about to write with the old
-/// key, nor what is only on local disk, except the writes that the spool under
-/// `backend` (see [`Backend::as_spool`]) set aside. See the module doc for the whole
-/// order.
+/// key, nor what is only on local disk, except in the spool under `backend` (see
+/// [`Backend::as_spool`]). See the module doc for the whole order.
+///
+/// Of that spool it checks the writes set aside and the queue, whatever key the
+/// queued ones need, once the writes in progress through `backend` have ended. As in
+/// [`crate::SpooledBackend::recover_pending`], files that another backend has open, or
+/// modified less than a minute ago, can't be looked into. Those don't stop it: a
+/// warning in the log says how many there were.
 ///
 /// A no-op (`Ok(())`) if `key_id` is already gone or was never retired. Doesn't
 /// touch the in-memory `KeyRing`: [`KeyRing::forget_retired`] is separate, and
@@ -787,16 +792,19 @@ pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec
 ///
 /// # Errors
 ///
-/// Changing nothing: when an object, or a write that the spool set aside, needs the
-/// key or can't be opened with any other ([`reencrypt`] takes care of the former,
-/// [`forget_key_unchecked`] is for when the latter are known not to matter), when
-/// another process rotated since `ring` was loaded, or when the stored config
+/// Changing nothing: when writes are queued in the spool (deliver them with
+/// [`crate::SpooledBackend::recover_pending`]), when an object, or a write that the
+/// spool set aside, needs the key or can't be opened with any other ([`reencrypt`]
+/// takes care of the former, [`forget_key_unchecked`] is for when the latter are
+/// known not to matter), when another process rotated since `ring` was loaded, or when the stored config
 /// doesn't authenticate.
 pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> Result<()> {
     let (config, etag) = read_config(backend).await?;
     if etag.is_none() || without_key(ring, config, key_id)?.is_none() {
         return Ok(());
     }
+    // Before the bucket and the writes set aside, which is where a sweep moves them.
+    ensure_nothing_queued(backend, key_id).await?;
     let report = usage(backend, ring, key_id, "").await?;
     if !report.is_unused() {
         let example = report.unreadable.first();
@@ -826,6 +834,29 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
         );
     }
     forget_key_unchecked(backend, ring, key_id).await
+}
+
+/// Refuses while the spool under `backend` owes the store a write, which may be
+/// sealed under `key_id` and isn't in the bucket for [`usage`] to find.
+async fn ensure_nothing_queued(backend: &dyn Backend, key_id: &str) -> Result<()> {
+    let Some(spool) = backend.as_spool() else {
+        return Ok(());
+    };
+    let queued = spool.queued().await?;
+    if let Some(path) = queued.files.first() {
+        bail!(
+            "refusing to forget {key_id}: at least {} writes are still queued in its spool, in {} files ({}, for \
+             one). Deliver them with SpooledBackend::recover_pending, then run reencrypt; a file that can't be \
+             read has to be moved elsewhere. forget_key_unchecked skips this check",
+            queued.writes,
+            queued.files.len(),
+            path.display()
+        );
+    }
+    if queued.not_seen > 0 {
+        tracing::warn!(target: "s3db::key_rotation", key_id, files = queued.not_seen, "spool files in use or just modified weren't checked for queued writes");
+    }
+    Ok(())
 }
 
 /// [`forget_key`] without looking at a single object or file. **Whatever still

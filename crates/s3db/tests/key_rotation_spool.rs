@@ -1,17 +1,21 @@
-//! A key rotation has to find the spool under whatever wraps it: a write set aside in a
-//! hidden one is lost with the key it was sealed under.
+//! A key rotation has to find the spool under whatever wraps it, and to wait for the
+//! writes queued there: a hidden one is lost with the key it was sealed under.
 
-use anyhow::Result;
-use s3db::key_rotation::{KeyRing, forget_key, get_or_create_keyring, reencrypt, rotate, scan_key_usage};
+use anyhow::{Result, bail};
+use s3db::key_rotation::{
+    KeyRing, forget_key, forget_key_unchecked, get_or_create_keyring, reencrypt, rotate, scan_key_usage,
+};
 use s3db::{
     Backend, CacheConfig, CachedBackend, Cas, Cipher, CompressionStrategy, DeleteOutcome, LocalBackend, LocalEngine,
     LocalParams, MeteredBackend, NoopMetrics, RequestCache, ResilienceConfig, RetryBackend, SpooledBackend,
     ThrottledBackend, build_resilient_backend,
 };
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
+use tokio::sync::Notify;
 
 const NO_LIMIT: u64 = u64::MAX;
 const KEY: &str = "notes/a.json";
@@ -20,11 +24,23 @@ const KEY: &str = "notes/a.json";
 #[derive(Debug)]
 struct Own {
     inner: Arc<dyn Backend>,
+    /// While set, conditional writes fail.
+    down: AtomicBool,
+    /// While set, they wait for `release`.
+    slow: AtomicBool,
+    entered: Notify,
+    release: Notify,
 }
 
 impl Own {
     fn new(inner: Arc<dyn Backend>) -> Arc<Self> {
-        Arc::new(Own { inner })
+        Arc::new(Own {
+            inner,
+            down: AtomicBool::new(false),
+            slow: AtomicBool::new(false),
+            entered: Notify::new(),
+            release: Notify::new(),
+        })
     }
 }
 
@@ -40,6 +56,13 @@ impl Backend for Own {
         self.inner.get(key).await
     }
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        if self.slow.load(Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        if self.down.load(Ordering::SeqCst) {
+            bail!("remote unreachable");
+        }
         self.inner.put_cas(key, body, expected_etag).await
     }
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
@@ -80,6 +103,29 @@ async fn rotated(dir: &Path) -> (Arc<Own>, KeyRing, String, Cipher) {
 
 fn sealed(cipher: &Cipher) -> Vec<u8> {
     cipher.seal(KEY, b"v", CompressionStrategy::None).unwrap()
+}
+
+fn spool_files(spool: &Path) -> Vec<PathBuf> {
+    let files = std::fs::read_dir(spool).unwrap().map(|entry| entry.unwrap().path());
+    files.filter(|path| path.is_file()).collect()
+}
+
+/// Makes `file` look like one whose owner is long gone.
+fn age(file: &Path) -> SystemTime {
+    let old = SystemTime::now() - Duration::from_secs(120);
+    let handle = std::fs::File::options().write(true).open(file).unwrap();
+    handle.set_modified(old).unwrap();
+    std::fs::metadata(file).unwrap().modified().unwrap()
+}
+
+/// Leaves a write that failed in a spool file whose owner is gone.
+async fn abandon_a_write(store: &Arc<Own>, spool: &Path, body: Vec<u8>) -> PathBuf {
+    store.down.store(true, Ordering::SeqCst);
+    let dead = SpooledBackend::new(store.clone(), spool);
+    assert!(dead.put_cas(KEY, body, None).await.is_err());
+    drop(dead);
+    store.down.store(false, Ordering::SeqCst);
+    spool_files(spool).remove(0)
 }
 
 #[tokio::test]
@@ -125,4 +171,108 @@ async fn every_layer_of_this_crate_shows_the_spool_under_it() {
         let shown = layer.as_spool().unwrap_or_else(|| panic!("{layer:?}"));
         assert!(std::ptr::eq(shown, spool.as_ref()), "{layer:?}");
     }
+}
+
+#[tokio::test]
+async fn a_key_is_not_forgotten_while_a_write_is_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, mut ring, old, old_cipher) = rotated(dir.path()).await;
+    let spool = Arc::new(SpooledBackend::new(store.clone(), dir.path().join("spool")));
+    let backend = RequestCache::new(spool.clone());
+    store.down.store(true, Ordering::SeqCst);
+    assert!(backend.put_cas(KEY, sealed(&old_cipher), None).await.is_err());
+    store.down.store(false, Ordering::SeqCst);
+
+    let refused = forget_key(&backend, &ring, &old).await.unwrap_err();
+    assert!(format!("{refused:#}").contains("queued"), "{refused:#}");
+    assert_eq!(store.get(KEY).await.unwrap().1, None, "checking delivers nothing");
+
+    // Once delivered it is an object like any other.
+    assert_eq!(spool.recover_pending().await.unwrap().resolved, 1);
+    let refused = forget_key(&backend, &ring, &old).await.unwrap_err();
+    assert!(!format!("{refused:#}").contains("queued"), "{refused:#}");
+    reencrypt(&backend, &ring, NO_LIMIT).await.unwrap();
+    forget_key(&backend, &ring, &old).await.unwrap();
+    ring.forget_retired(&old);
+    assert_eq!(ring.open(KEY, &store.get(KEY).await.unwrap().0).unwrap(), b"v");
+}
+
+#[tokio::test]
+async fn a_key_is_not_forgotten_while_a_dead_process_left_a_write_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, old, old_cipher) = rotated(dir.path()).await;
+    let root = dir.path().join("spool");
+    let file = abandon_a_write(&store, &root, sealed(&old_cipher)).await;
+    let modified = age(&file);
+    let backend = SpooledBackend::new(store.clone(), &root);
+
+    // Twice, as looking at the file must not make it pass for a new one.
+    for _ in 0..2 {
+        let refused = forget_key(&backend, &ring, &old).await.unwrap_err();
+        let name = file.file_name().unwrap().to_str().unwrap();
+        assert!(format!("{refused:#}").contains(name), "{refused:#}");
+        assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), modified);
+    }
+    forget_key_unchecked(&backend, &ring, &old).await.unwrap();
+    // Nothing left to forget, so nothing to check.
+    forget_key(&backend, &ring, &old).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_spool_file_that_cannot_be_read_blocks_forgetting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, old, _) = rotated(dir.path()).await;
+    let root = dir.path().join("spool");
+    std::fs::create_dir(&root).unwrap();
+    let damaged = root.join("damaged.redb");
+    std::fs::write(&damaged, b"not a database").unwrap();
+    age(&damaged);
+    let backend = SpooledBackend::new(store, &root);
+
+    let refused = forget_key(&backend, &ring, &old).await.unwrap_err();
+    assert!(format!("{refused:#}").contains("damaged.redb"), "{refused:#}");
+    std::fs::remove_file(damaged).unwrap();
+    forget_key(&backend, &ring, &old).await.unwrap();
+}
+
+/// Every write has an intent while it runs, so refusing over those would refuse
+/// almost always in a busy process.
+#[tokio::test]
+async fn a_write_in_progress_is_waited_for() {
+    for fails in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, ring, old, _) = rotated(dir.path()).await;
+        let backend = Arc::new(SpooledBackend::new(store.clone(), dir.path().join("spool")));
+        store.slow.store(true, Ordering::SeqCst);
+        store.down.store(fails, Ordering::SeqCst);
+        let (writer, body) = (backend.clone(), sealed(ring.active_only()));
+        let write = tokio::spawn(async move { writer.put_cas(KEY, body, None).await });
+        store.entered.notified().await;
+        store.slow.store(false, Ordering::SeqCst);
+
+        let mut forgetting = Box::pin(forget_key(backend.as_ref(), &ring, &old));
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut forgetting).await;
+        assert!(early.is_err(), "{early:?}");
+        store.release.notify_one();
+        assert_eq!(write.await.unwrap().is_err(), fails);
+        assert_eq!(forgetting.await.is_err(), fails);
+    }
+}
+
+/// What another backend has open can't be looked into, and it may be open for as long
+/// as a server runs.
+#[tokio::test]
+async fn a_spool_file_in_use_elsewhere_does_not_block_forgetting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, old, _) = rotated(dir.path()).await;
+    let root = dir.path().join("spool");
+    let server = SpooledBackend::new(store.clone(), &root);
+    let cas = server.put_cas(KEY, sealed(ring.active_only()), None).await.unwrap();
+    assert_eq!(cas, Cas::Ok);
+    for file in spool_files(&root) {
+        age(&file);
+    }
+    forget_key(&SpooledBackend::new(store, &root), &ring, &old)
+        .await
+        .unwrap();
 }
