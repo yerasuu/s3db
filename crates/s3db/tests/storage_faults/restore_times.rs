@@ -8,8 +8,8 @@ use crate::history_undated::{
     unreadable, value_key,
 };
 use anyhow::Result;
-use s3db::backup::{Destination, OnExisting, RestoreOptions, Source, restore_collection};
-use s3db::{Backend, BackupManifest, Cas, Cipher, ErrorKind, list_all_keys};
+use s3db::backup::{Destination, OnExisting, RestoreOptions, RestoreReport, Source, restore_collection};
+use s3db::{Backend, Cas, Cipher, ErrorKind, list_all_keys};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,7 +58,7 @@ impl Backup {
         }
     }
 
-    async fn restore(&self, dest: &dyn Backend) -> Result<BackupManifest> {
+    async fn restore(&self, dest: &dyn Backend) -> Result<RestoreReport> {
         restore_collection(
             Source::new(self.stored.as_ref(), &self.cipher),
             Destination::new(dest, &self.cipher),
@@ -105,6 +105,7 @@ async fn a_damaged_time_in_the_backup_costs_only_that_time() {
             let restored = backup.restore(fresh.as_ref()).await;
 
             assert!(restored.is_ok(), "{case}: {restored:?}");
+            assert_eq!(restored.unwrap().undated_versions, 2, "{case}");
             backup.assert_back_undated(fresh.as_ref(), &case).await;
         }
     }
@@ -123,8 +124,9 @@ async fn a_damaged_time_in_the_backup_leaves_the_one_the_collection_has() {
     assert!(times.iter().all(Option::is_some));
     backup.spoil("damaged", false).await;
 
-    backup.restore(live).await.unwrap();
+    let report = backup.restore(live).await.unwrap();
 
+    assert_eq!(report.undated_versions, 2);
     for (version, time) in backup.versions.iter().zip(times) {
         assert_eq!(time_of(live, &backup.cipher, version).await, time);
     }
@@ -198,6 +200,7 @@ async fn a_restore_under_way_when_a_time_is_damaged_can_be_finished() {
             assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{error:#}");
         } else {
             assert!(restored.is_ok(), "{what}: {restored:?}");
+            assert_eq!(restored.unwrap().undated_versions, 2, "{what}");
             backup.assert_back_undated(fresh.as_ref(), what).await;
         }
     }
@@ -211,4 +214,16 @@ async fn remove_times(backend: &dyn Backend) {
             remove(backend, &key).await;
         }
     }
+}
+
+#[tokio::test]
+async fn a_restore_of_a_whole_backup_reports_no_time_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let backup = Backup::new(dir.path()).await;
+    let (fresh, _) = Faulty::new(&dir.path().join("fresh"));
+
+    let report = backup.restore(fresh.as_ref()).await.unwrap();
+
+    assert_eq!(report.undated_versions, 0);
+    assert_eq!(report.manifest.backup_id, "daily");
 }

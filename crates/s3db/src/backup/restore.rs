@@ -76,6 +76,22 @@ pub struct RestoreProgress {
     /// them.
     #[serde(default)]
     pub times_restored: Option<u64>,
+    /// What [`RestoreReport::undated_versions`] will say, so far.
+    #[serde(default)]
+    pub undated_versions: u64,
+}
+
+/// What [`restore_collection`] did.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct RestoreReport {
+    /// The manifest of the backup restored, unchanged.
+    pub manifest: BackupManifest,
+    /// Archived versions whose time the backup has lost, because its record of
+    /// when they were archived is damaged. A destination that has no time of its
+    /// own for one of them gets it back undated: no [`crate::ReadSnapshot`] finds
+    /// it, and [`crate::gc::sweep`] counts its age from when it first sees it.
+    pub undated_versions: u64,
 }
 
 fn restore_progress_key(collection: &Collection) -> String {
@@ -157,7 +173,7 @@ async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_i
 
 /// Restores every entity, tombstone, archived version, creation time and expiry
 /// deadline (whichever the backup has) from a prior [`backup_collection`] call back into `collection` at
-/// `destination`. Returns the original manifest, unchanged
+/// `destination`. Its [`RestoreReport`] holds the original manifest, unchanged
 /// -- a caller restoring from this inherits the exact same
 /// `BackupConsistency::FuzzySnapshot` caveat the backup itself was taken
 /// under, and should treat the restored result with the same care, not
@@ -174,7 +190,7 @@ async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_i
 /// The whole backup is read once before the first write, so one that is
 /// incomplete or damaged is refused with the collection as it was. The one thing that
 /// may be damaged is the record of when a version was archived: the version comes
-/// back without that time, with a warning in the log. No
+/// back without that time, counted in [`RestoreReport::undated_versions`]. No
 /// [`crate::ReadSnapshot`] finds it then, and [`crate::gc::sweep`] counts its age
 /// from when it first sees it. A version that `collection` has already keeps the
 /// time it has there, unless that one is damaged and the backup's isn't.
@@ -227,7 +243,7 @@ pub async fn restore_collection(
     collection: &Collection,
     backup_id: &str,
     options: RestoreOptions,
-) -> Result<BackupManifest> {
+) -> Result<RestoreReport> {
     let (backup_backend, backup_cipher) = (source.backend, source.cipher);
     let (dest_backend, dest_cipher) = (destination.backend, destination.cipher);
     let (manifest, prefix) = find_backup(backup_backend, backup_cipher, backup_id, &collection.prefix)
@@ -409,7 +425,10 @@ pub async fn restore_collection(
             _ => return Err(e),
         }
     }
-    Ok(manifest)
+    Ok(RestoreReport {
+        manifest,
+        undated_versions: progress.undated_versions,
+    })
 }
 
 /// Gives up the unfinished restore of `collection`: forgets its cursor and

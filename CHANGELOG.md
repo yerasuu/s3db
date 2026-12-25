@@ -4,6 +4,10 @@
 
 ### Breaking changes
 
+- `restore_collection` returns a `RestoreReport` instead of the `BackupManifest`,
+  which is its `manifest` field. `undated_versions` counts the archived versions
+  whose time the backup has lost to damage, until now only said in the log.
+
 - `CacheConfig::max_bytes` defaults to 256 MiB instead of no limit, which let a
   full cache take about 2.5 GiB. Set it to keep more, or to `None` (`null` in
   JSON) for no limit.

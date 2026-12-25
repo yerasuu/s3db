@@ -1157,7 +1157,7 @@ impl Collection {
         }
     }
 
-    fn warn_undated(&self, name: &str, error: &anyhow::Error) {
+    pub(crate) fn warn_undated(&self, name: &str, error: &anyhow::Error) {
         tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't read when a version was archived, taking it as unknown");
     }
 

@@ -632,8 +632,8 @@ async fn an_older_versions_unfinished_restore_is_finished() {
     )
     .await;
     let restored = restored.unwrap();
-    assert!(!restored.includes_history);
-    assert_eq!(restored.kind, None);
+    assert!(!restored.manifest.includes_history);
+    assert_eq!(restored.manifest.kind, None);
 
     USERS.restore::<u32>(&live, &cipher(), "gone").await.unwrap();
     assert_eq!(entries(&live, &USERS).await, named(&[("gone", 5), ("kept", 3)]));
@@ -770,8 +770,8 @@ async fn a_restore_refuses_a_collection_that_holds_entries() {
     assert_eq!(list_all_keys(&live, "").await.unwrap(), before);
 
     USERS.delete(&live, &cipher, "b").await.unwrap();
-    let manifest = restore(RestoreOptions::default()).await.unwrap();
-    assert_eq!(manifest.kind, Some(BackupKind::Collection));
+    let report = restore(RestoreOptions::default()).await.unwrap();
+    assert_eq!(report.manifest.kind, Some(BackupKind::Collection));
     assert_eq!(entries(&live, &USERS).await, named(&[("a", 1)]));
 
     put(&live, &USERS, "a", 3).await;

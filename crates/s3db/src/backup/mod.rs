@@ -55,7 +55,7 @@ pub use blobs::{backup_blobs, restore_blobs};
 pub use create::backup_collection;
 pub use delete::delete_backup;
 pub use options::{BackupOptions, BlobSource, Destination, OnExisting, RestoreOptions, Source};
-pub use restore::{RestorePhase, RestoreProgress, abandon_restore, restore_collection};
+pub use restore::{RestorePhase, RestoreProgress, RestoreReport, abandon_restore, restore_collection};
 
 use crate::backend::{Backend, Cas};
 #[cfg(doc)]

@@ -70,6 +70,7 @@ async fn restore(backup: &dyn Backend, to: &dyn Backend) -> anyhow::Result<Backu
         RestoreOptions::default().on_existing(OnExisting::Overwrite),
     )
     .await
+    .map(|report| report.manifest)
 }
 
 /// How many entries a sweep at `now` deletes.

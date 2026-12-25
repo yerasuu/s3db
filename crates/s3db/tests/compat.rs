@@ -965,7 +965,7 @@ async fn a_v0_7_1_backup_is_restored_after_the_upgrade() {
         .await
         .unwrap();
 
-    let manifest = restore_collection(
+    let report = restore_collection(
         Source::new(bucket.db.as_ref(), &cipher),
         Destination::new(live.as_ref(), &live_cipher),
         &USERS,
@@ -974,7 +974,7 @@ async fn a_v0_7_1_backup_is_restored_after_the_upgrade() {
     )
     .await
     .unwrap();
-    assert_eq!(manifest.kind, None);
+    assert_eq!(report.manifest.kind, None);
     let (ana, _) = USERS.get::<User>(live.as_ref(), &live_cipher, "ana").await.unwrap();
     assert_eq!(ana, Some(user("ana@x.org", 32)));
 }

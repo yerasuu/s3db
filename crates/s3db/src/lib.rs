@@ -89,7 +89,7 @@ mod s3;
 
 pub use atomic::{AtomicBackend, BatchOp, BatchOutcome, PointerPut, RowPut, put_with_index};
 pub use backend::{Backend, Cas, DeleteOutcome, ListPage, build_backend};
-pub use backup::{BackupConsistency, BackupKind, BackupManifest, RestorePhase, RestoreProgress};
+pub use backup::{BackupConsistency, BackupKind, BackupManifest, RestorePhase, RestoreProgress, RestoreReport};
 pub use batch_loader::{BatchLoader, MemoryBudget};
 pub use blob::{Blob, BlobManifest, DEFAULT_MAX_BLOB_BYTES, DEFAULT_PART_BYTES, MIN_ORPHAN_PART_AGE};
 pub use cache::{CacheBacking, CacheConfig, CachedBackend, TypedCache, TypedRead};

@@ -125,29 +125,49 @@ pub(super) async fn read_object(ctx: &RestoreCtx<'_>, key: &str) -> Result<Vec<u
 /// there already: an etag is only unique within the bucket it comes from, so
 /// the destination may have archived another value under it. Returns the version
 /// it can be read back by, or `None` if the backup doesn't have it.
-async fn restore_version(ctx: &RestoreCtx<'_>, name: &str, version: &str) -> Result<Option<String>> {
+async fn restore_version(ctx: &RestoreCtx<'_>, name: &str, version: &str) -> Result<Option<RestoredVersion>> {
     let key = ctx.backup_view.history_key(name, version)?;
     let (sealed, found) = ctx.backup_backend.get_uncached(&key).await?;
     if found.is_none() {
         return Ok(None);
     }
+    // A damaged one is none. The next sweep dates the version when it finds it,
+    // so it is pruned later than it would have been, never sooner.
+    let (times, lost_time) = match ctx
+        .backup_view
+        .stored_times(ctx.backup_backend, ctx.backup_cipher, name, version)
+        .await?
+    {
+        StoredTimes::Found { times, .. } => (Some(times), false),
+        StoredTimes::Missing => (None, false),
+        StoredTimes::Damaged { error, .. } => {
+            ctx.backup_view.warn_undated(name, &error);
+            (None, true)
+        }
+        StoredTimes::NewerFormat(error) => return Err(error),
+    };
     let archived = Archived {
         plain: ctx
             .backup_cipher
             .open(&key, &sealed)
             .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, format!("couldn't open {key}")))?,
-        // A damaged one is none. The next sweep dates the version when it finds it,
-        // so it is pruned later than it would have been, never sooner.
-        times: ctx
-            .backup_view
-            .version_times(ctx.backup_backend, ctx.backup_cipher, name, version)
-            .await?,
+        times,
     };
     let stored = ctx
         .collection
         .archive_beside(ctx.dest_backend, ctx.dest_cipher, name, version, 1, &archived)
         .await?;
-    Ok(Some(stored))
+    Ok(Some(RestoredVersion {
+        version: stored,
+        lost_time,
+    }))
+}
+
+struct RestoredVersion {
+    /// What it can be read back by in the destination.
+    version: String,
+    /// The backup has a time for it that can't be read.
+    lost_time: bool,
 }
 
 /// Fails if the time of an archived version, which the backup has at `key`, stops
@@ -215,9 +235,14 @@ pub(super) async fn restore_one_key(ctx: &RestoreCtx<'_>, key: &str, progress: &
     } else if let Some(object) = ctx.backup_view.history_object(key) {
         // A timestamp goes with its version, which decides where it belongs.
         if !object.is_timestamp {
-            restore_version(ctx, object.name, object.version)
+            let restored = restore_version(ctx, object.name, object.version)
                 .await?
                 .ok_or_else(|| vanished(ctx, key))?;
+            // Counted here only: a tombstone restores its version too, and every
+            // version is listed here once.
+            if restored.lost_time {
+                progress.undated_versions = progress.undated_versions.saturating_add(1);
+            }
         }
         progress.history_restored = progress.history_restored.saturating_add(1);
     } else if let Some(name) = recorded_name(key, &ctx.backup_view.created_prefix()) {
@@ -271,7 +296,9 @@ pub(super) async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, key: &str, name:
     if ctx.includes_history
         && let Some(version) = tombstone.restore_etag.take()
     {
-        tombstone.restore_etag = restore_version(ctx, name, &version).await?;
+        tombstone.restore_etag = restore_version(ctx, name, &version)
+            .await?
+            .map(|restored| restored.version);
     }
     let (dest_backend, dest_cipher) = (ctx.dest_backend, ctx.dest_cipher);
     let (replaced, last) = tombstones::list(dest_backend, ctx.collection, name).await?;
