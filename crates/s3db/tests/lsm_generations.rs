@@ -608,3 +608,69 @@ async fn a_dead_writer_without_a_lease_blocks_nobody() {
     let table = host.open_as("a").await.unwrap();
     assert_eq!(get(&table, "k").await.as_deref(), Some("v"));
 }
+
+/// What someone does by hand about a lease that looks stuck. Whoever opens the
+/// table next finds nothing of the generations there were, unless a flush says.
+async fn delete_lease(bucket: &Bucket) {
+    let _ = bucket.delete("t/WRITER-LEASE.json").await.unwrap();
+    // Generations are told apart by the millisecond.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+}
+
+#[tokio::test]
+async fn a_writer_without_a_lease_replaced_after_its_record_was_deleted_stops() {
+    for leased in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = Bucket::new(dir.path());
+        let (a, b) = (Host::new(&bucket, dir.path(), "a"), Host::new(&bucket, dir.path(), "b"));
+        let earlier = a.open().await;
+        put(&earlier, "k", "old").await;
+        delete_lease(&bucket).await;
+
+        let later = open_after(&b, leased).await;
+        put(&later, "k", "new").await;
+        assert_replaced(earlier.flush().await);
+        later.flush().await.unwrap().unwrap();
+        assert_eq!(get(&later, "k").await.as_deref(), Some("new"), "leased: {leased}");
+    }
+}
+
+#[tokio::test]
+async fn a_flush_does_not_go_over_that_of_a_holder_that_came_after_the_lease_was_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path());
+    let (a, b) = (Host::new(&bucket, dir.path(), "a"), Host::new(&bucket, dir.path(), "b"));
+    for _ in 0..2 {
+        a.open_as("a").await.unwrap();
+    }
+    let first = a.open_as("a").await.unwrap();
+    put(&first, "k", "old").await;
+    delete_lease(&bucket).await;
+
+    let second = b.open_as("b").await.unwrap();
+    publish(&second, "k", "new").await;
+    assert_replaced(first.flush().await);
+    assert_eq!(get(&second, "k").await.as_deref(), Some("new"));
+}
+
+#[tokio::test]
+async fn a_log_from_before_the_lease_was_deleted_is_refused_after_another_writer() {
+    for flushed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = Bucket::new(dir.path());
+        let (a, b) = (Host::new(&bucket, dir.path(), "a"), Host::new(&bucket, dir.path(), "b"));
+        for _ in 0..3 {
+            put(&a.open_as("a").await.unwrap(), "k", "old").await;
+        }
+        delete_lease(&bucket).await;
+
+        let table = b.open_as("b").await.unwrap();
+        put(&table, "k", "new").await;
+        if flushed {
+            table.flush().await.unwrap().unwrap();
+        }
+        table.release_lease().await;
+        drop(table);
+        assert!(a.open_as("a").await.is_err(), "flushed: {flushed}");
+    }
+}

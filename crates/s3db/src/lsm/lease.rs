@@ -68,6 +68,17 @@
 //!   by CAS; only a flush that lands before the later one's first is not caught.
 //!   A `SingleProcess` one, with no renewal to learn it from, also reads the
 //!   stored lease before publishing, so that one is caught as well.
+//!
+//! Generations follow the wall clock, so that they don't start over if the stored
+//! lease is deleted by hand. There is no need to: one whose holder is gone can be
+//! taken over once it expires. Deleting it still loses something:
+//!
+//! - which writer last opened the table, unless that one flushed. Until another
+//!   one opens it, an earlier one's log is accepted again.
+//! - the order of two writers whose clocks disagree by more than the time between
+//!   their opens, if the first never flushed.
+//! - the `SingleProcess` handle there is, which takes it for having been replaced
+//!   and stops at its next flush.
 
 use crate::backend::Backend;
 use crate::cipher::{Cipher, CompressionStrategy};
@@ -104,9 +115,9 @@ pub struct LeaseRecord {
     pub acquired_at_ms: u64,
     pub renewed_at_ms: u64,
     pub ttl_ms: u64,
-    /// Which acquisition of the lease this is: one more than the previous one,
-    /// whoever had it, or more if the table remembers later ones. Survives the
-    /// release.
+    /// Which acquisition of the lease this is: the time of it in milliseconds, or
+    /// one more than the last one that the lease or the table remembers if that
+    /// isn't later. Survives the release.
     #[serde(default)]
     pub generation: u64,
     /// The last [`Self::generation`] whose holder opened the table to write. Rows
@@ -123,6 +134,11 @@ impl LeaseRecord {
             last_opened,
             ..LeaseRecord::default()
         }
+    }
+
+    /// The generation of whoever acquires the lease after this.
+    fn next_generation(&self, now: u64) -> u64 {
+        now.max(self.generation.saturating_add(1))
     }
 
     /// Whether this lease has gone unrenewed for longer than its own TTL,
@@ -264,7 +280,7 @@ an LSM table supports one writer; open it read-only to read it",
             acquired_at_ms: now,
             renewed_at_ms: now,
             ttl_ms: ttl.as_millis() as u64,
-            generation: existing.generation + 1,
+            generation: existing.next_generation(now),
             last_opened: existing.last_opened,
         };
         Self::take(backend, cipher, root, record, ttl, etag.as_deref()).await
@@ -292,7 +308,7 @@ it can't be opened as the only writer; open it read-only to read it",
                 existing.ttl_ms
             );
         }
-        let record = LeaseRecord::released(existing.generation + 1, existing.last_opened);
+        let record = LeaseRecord::released(existing.next_generation(now), existing.last_opened);
         Self::take(backend, cipher, root, record, Duration::ZERO, etag.as_deref()).await
     }
 
@@ -352,10 +368,11 @@ it can't be opened as the only writer; open it read-only to read it",
     }
 
     /// Moves this lease past every generation the table remembers, up to
-    /// `latest`, and returns its own. They are ahead of the stored lease when
-    /// someone deleted it, or a version without generations rewrote it.
+    /// `latest`, and returns its own. They can be ahead of it when someone deleted
+    /// the stored lease, or a version without generations rewrote it, and this
+    /// host's clock is behind that of an earlier writer.
     pub(super) fn outrank(&mut self, latest: u64) -> u64 {
-        self.generation = self.generation.max(latest + 1);
+        self.generation = self.generation.max(latest.saturating_add(1));
         self.generation
     }
 

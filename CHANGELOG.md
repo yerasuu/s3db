@@ -721,6 +721,12 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   read the lease from the store instead of a cache. A cache holding an older
   record could refuse a lease that was free or report an earlier holder, at the
   cost of one uncached read each.
+- Deleting `{root}/WRITER-LEASE.json` by hand no longer starts the writer
+  generations over. A writer replaced afterwards could go on without noticing and
+  put its older rows over newer ones, in a flush or when its log was opened again.
+  `LeaseRecord::generation` is now the time of the acquisition in milliseconds, or
+  one more than the last if that isn't later. Tables of v0.7.x go on from there.
+  Better not delete it at all: an expired lease is taken over anyway.
 
 ### New APIs
 

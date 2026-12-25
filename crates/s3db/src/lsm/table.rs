@@ -427,7 +427,8 @@ impl Table {
         }
         // Without the lock, or a slow bucket would hold up every put.
         let last_opened = stored_last_opened(self.backend.as_ref(), &self.cipher, &self.root).await?;
-        // Not only a later one: a lease that was deleted starts over.
+        // Not only a later one: if the lease was deleted, there may be none, or that
+        // of a host whose clock is behind.
         if last_opened == self.writer {
             return Ok(());
         }
