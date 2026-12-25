@@ -14,7 +14,7 @@
 //! The commands that decrypt (`rebind` among them) work only on a single-key
 //! bucket with encryption enabled: not on a `key_rotation` keyring one, nor on
 //! one written with encryption disabled. In particular it opens the
-//! bucket's cipher with [`s3db::bootstrap::open_cipher`], never
+//! bucket's cipher with [`s3db::bootstrap::open_cipher_with_algorithm`], never
 //! `get_or_create_cipher`: a mistyped path must fail, not become a freshly
 //! initialized empty bucket whose encryption config was written by a command
 //! that was only meant to look at it.
@@ -30,7 +30,7 @@ mod msgpack;
 mod shared;
 
 use anyhow::{Context, Result, anyhow, bail};
-use s3db::{Backend, BackendConfig, Cipher, Collection, build_backend};
+use s3db::{Backend, BackendConfig, Cipher, CipherAlgorithm, Collection, build_backend};
 use shared::printable;
 use std::sync::Arc;
 
@@ -54,24 +54,46 @@ commands:
                           rewrap a bucket bootstrapped before the data key was
                           wrapped: same key, no object re-encrypted. Prints the
                           current config (keep a copy) unless --apply is given
-  compat check [--quick] [--collections p,q]
+  compat check [--quick] [--collections p,q] [--collection <spec>]...
                           which releases wrote what is in the bucket and what it
                           needs. Writes nothing. Without S3DB_PASSPHRASE, only
                           what needs no key; --quick skips reading the start of
                           every object, and with it the sealed formats.
                           --collections compares the fields of the first entries
-                          of these, given by prefix, for a migration that v0.6.3
-                          or older left halfway without a record
-  compat apply [--steps a,b] [--collections p,q] [--max-age-secs N] [--delete]
-                          run the steps (default: all but remove-wal):
-                          recover-transactions, recover-updates, settle-deletes
-                          (on the collections given by prefix), move-tombstones,
-                          reseal, remove-wal (needs --delete). Transactions younger
-                          than --max-age-secs (default 300) are left, and block the
-                          rest
+                          of these for a migration that v0.6.3 or older left
+                          halfway without a record
+  compat apply [--steps a,b] [--collections p,q] [--collection <spec>]...
+               [--index <index>]... [--algorithm <name>] [--max-age-secs N]
+               [--max-object-bytes N] [--delete]
+                          run the steps (default: all but remove-wal and
+                          hash-indexes): recover-transactions, recover-updates,
+                          settle-deletes (on the collections given),
+                          move-tombstones, reseal, remove-wal (needs --delete),
+                          hash-indexes (copies the --index ones to names made
+                          with a keyed hash, deletes nothing, and creates
+                          .conf/index-hash.json if the bucket has none).
+                          Transactions younger than --max-age-secs (default 300)
+                          are left, and block the rest. reseal leaves objects over
+                          --max-object-bytes (default 67108864). --algorithm is
+                          what writes are sealed with, so give the one the
+                          application uses: x_cha_cha20_poly1305 (default) or
+                          aes256_gcm
   compat config <file.json>
                           print a JSON config with the keys of older releases
                           renamed; the file isn't changed
+
+collections:
+  --collections p,q       by prefix, for entries at <prefix>/<name>.json
+  --collection <spec>     one with another layout, as the application defines it:
+                          <prefix>[,suffix=<suffix>][,hash-buckets=<n>]
+                          e.g. repos,suffix=/.conf/config.json or
+                          users,hash-buckets=256
+
+indexes, for hash-indexes:
+  --index <index>         secondary:<root>/<kind>,from=<raw|base64> or
+                          multi:<root>/<kind>,from=<raw|base64>, where from is
+                          the segment its entries have now,
+                          e.g. secondary:idx/email,from=base64
 
 backend:
   --local <dir>           a `local` driver directory, of either engine
@@ -127,14 +149,7 @@ async fn run() -> Result<()> {
         "rm" => rm(&backend, operands).await,
         "rebind" => rebind(&backend, operands).await,
         "migrate-bootstrap" => migrate_bootstrap(&backend, operands).await,
-        "compat" => {
-            // `check` also works without the key, on what needs none.
-            let cipher = match std::env::var_os("S3DB_PASSPHRASE") {
-                Some(_) => Some(cipher_for(&backend).await?),
-                None => None,
-            };
-            compat::run(&backend, cipher, operands).await
-        }
+        "compat" => compat::run(&backend, operands).await,
         "--help" | "-h" | "help" => {
             println!("{USAGE}");
             Ok(())
@@ -180,9 +195,14 @@ async fn local_backend(dir: &str) -> Result<Arc<dyn Backend>> {
 /// these commands never need it, and a listing shouldn't fail for want of a
 /// passphrase.
 async fn cipher_for(backend: &Arc<dyn Backend>) -> Result<Cipher> {
+    cipher_with(backend, CipherAlgorithm::default()).await
+}
+
+/// [`cipher_for`], sealing what it writes with `algorithm`.
+async fn cipher_with(backend: &Arc<dyn Backend>, algorithm: CipherAlgorithm) -> Result<Cipher> {
     let passphrase = std::env::var("S3DB_PASSPHRASE")
         .context("S3DB_PASSPHRASE is not set (it is read from the environment, never from an argument)")?;
-    s3db::bootstrap::open_cipher(backend.as_ref(), &passphrase).await
+    s3db::bootstrap::open_cipher_with_algorithm(backend.as_ref(), algorithm, &passphrase).await
 }
 
 fn operand<'a>(operands: &'a [String], index: usize, what: &str) -> Result<&'a str> {

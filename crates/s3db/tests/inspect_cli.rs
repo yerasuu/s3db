@@ -516,3 +516,183 @@ fn compat_config_prints_the_file_with_its_keys_renamed() {
     );
     assert!(notes.contains("left session.ttl"), "{notes}");
 }
+
+const FIXTURE_PASSPHRASE: &str = "compat fixture passphrase";
+
+/// A copy of a compat fixture whose unfinished migration was given up, so that
+/// nothing but unfinished transactions blocks `apply`.
+async fn unblocked_fixture(root: &std::path::Path, fixture: &str, engine: LocalEngine) {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/compat")
+        .join(fixture);
+    copy_dir(&source, root);
+    let backend = LocalBackend::new(&LocalParams::new(root.to_string_lossy().to_string(), engine));
+    let cipher = s3db::bootstrap::open_cipher(&backend, FIXTURE_PASSPHRASE)
+        .await
+        .unwrap();
+    s3db::migrate::abandon_migration(&backend, &cipher, &Collection::new("items"), 2)
+        .await
+        .unwrap();
+}
+
+/// A collection that doesn't keep its entries at `<prefix>/<name>.json` is
+/// looked at when its layout is given.
+#[tokio::test]
+async fn compat_takes_the_layout_of_a_collection() {
+    #[derive(serde::Serialize)]
+    struct Renamed {
+        total: u32,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compat/v0.6.3/redb-aes");
+    copy_dir(&fixture, dir.path());
+    {
+        let backend = LocalBackend::new(&LocalParams::new(
+            dir.path().to_string_lossy().to_string(),
+            LocalEngine::Redb,
+        ));
+        let cipher = s3db::bootstrap::open_cipher(&backend, FIXTURE_PASSPHRASE)
+            .await
+            .unwrap();
+        for collection in [
+            Collection::new_with_suffix("repos", "/.conf/config.json"),
+            Collection::new("sharded").with_hash_prefix(4),
+        ] {
+            let renamed = collection.key("a").unwrap();
+            let _ = s3db::put_json(&backend, &renamed, &Renamed { total: 0 }, None, &cipher)
+                .await
+                .unwrap();
+            let current = collection.key("b").unwrap();
+            let _ = s3db::put_json(&backend, &current, &Widget { count: 1 }, None, &cipher)
+                .await
+                .unwrap();
+        }
+    }
+
+    let checked = run(
+        dir.path(),
+        Some(FIXTURE_PASSPHRASE),
+        &[
+            "compat",
+            "check",
+            "--quick",
+            "--collection",
+            "repos,suffix=/.conf/config.json",
+            "--collection",
+            "sharded/,hash-buckets=4",
+        ],
+    );
+    let text = &checked.stdout;
+    assert!(checked.success, "{text}{}", checked.stderr);
+    assert!(text.contains("MixedEntryFields in repos, 1"), "{text}");
+    assert!(text.contains("MixedEntryFields in sharded, 1"), "{text}");
+}
+
+#[tokio::test]
+async fn compat_apply_hashes_the_indexes_described() {
+    let dir = tempfile::tempdir().unwrap();
+    unblocked_fixture(dir.path(), "v0.7.1/files-xchacha", LocalEngine::Files).await;
+    let indexes = [
+        "--index",
+        "secondary:idx/email,from=base64",
+        "--index",
+        "multi:idx/age,from=base64",
+    ];
+
+    // Ignoring them would report success with nothing copied.
+    let unasked = run(
+        dir.path(),
+        Some(FIXTURE_PASSPHRASE),
+        &[&["compat", "apply"], &indexes[..]].concat(),
+    );
+    assert!(!unasked.success, "{}", unasked.stdout);
+    assert!(unasked.stderr.contains("hash-indexes"), "{}", unasked.stderr);
+
+    let steps = [
+        "compat",
+        "apply",
+        "--max-age-secs",
+        "0",
+        "--steps",
+        "recover-transactions,recover-updates,hash-indexes",
+    ];
+    let applied = run(
+        dir.path(),
+        Some(FIXTURE_PASSPHRASE),
+        &[&steps[..], &indexes[..]].concat(),
+    );
+    let text = &applied.stdout;
+    assert!(applied.success, "{text}{}", applied.stderr);
+    assert!(text.contains("hash-indexes           done, 8 changed"), "{text}");
+
+    let backend = backend(dir.path());
+    let cipher = s3db::bootstrap::open_cipher(&backend, FIXTURE_PASSPHRASE)
+        .await
+        .unwrap();
+    let hasher = s3db::IndexHasher::open(&backend, &cipher).await.unwrap();
+    let by_email = s3db::SecondaryIndex::new("idx", "email", s3db::Segment::Hashed(hasher));
+    let (name, _) = by_email
+        .resolve::<String>(&backend, &cipher, "carl@x.org")
+        .await
+        .unwrap();
+    assert_eq!(name.as_deref(), Some("carl"));
+}
+
+/// What `apply` writes is sealed with the algorithm given, and objects over the
+/// size given are left.
+#[tokio::test]
+async fn compat_apply_takes_the_algorithm_and_the_size_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    unblocked_fixture(dir.path(), "v0.7.1/redb-aes", LocalEngine::Redb).await;
+    let reseal = [
+        "compat",
+        "apply",
+        "--max-age-secs",
+        "0",
+        "--steps",
+        "recover-transactions,recover-updates,reseal",
+        "--algorithm",
+        "aes256_gcm",
+    ];
+
+    let left = run(
+        dir.path(),
+        Some(FIXTURE_PASSPHRASE),
+        &[&reseal[..], &["--max-object-bytes", "1"]].concat(),
+    );
+    assert!(left.stdout.contains("larger than"), "{}{}", left.stdout, left.stderr);
+
+    let resealed = run(dir.path(), Some(FIXTURE_PASSPHRASE), &reseal);
+    assert!(resealed.stdout.contains("reseal"), "{}", resealed.stderr);
+    let backend = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().to_string(),
+        LocalEngine::Redb,
+    ));
+    let (ana, _) = backend.get("users/ana.json").await.unwrap();
+    assert_eq!(
+        s3db::Cipher::sealed_format(&ana).unwrap().sealed_with,
+        s3db::cipher::SealedWith::Aes256Gcm
+    );
+}
+
+/// A flag that is ignored would leave `apply` writing with a default.
+#[tokio::test]
+async fn compat_rejects_what_it_does_not_take() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    for (args, said) in [
+        (&["apply", "--colection", "widgets"][..], "unrecognized argument"),
+        (&["check", "--delete"], "unrecognized argument"),
+        (&["check", "--collection"], "needs a value"),
+        (&["check", "--collections", "/"], "needs a prefix"),
+        (&["check", "--collection", "widgets,sufix=.bin"], "neither"),
+        (&["check", "--collection", "widgets,hash-buckets=0"], "above 0"),
+        (&["apply", "--index", "secondary:idx/email"], "isn't"),
+        (&["apply", "--index", "secondary:idx/../email,from=raw"], "isn't"),
+        (&["apply", "--algorithm", "aes"], "unknown algorithm"),
+    ] {
+        let out = run(dir.path(), Some(PASSPHRASE), &[&["compat"], args].concat());
+        assert!(!out.success, "{args:?}: {}", out.stdout);
+        assert!(out.stderr.contains(said), "{args:?}: {}", out.stderr);
+    }
+}

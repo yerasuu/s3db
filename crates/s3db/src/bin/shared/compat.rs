@@ -2,64 +2,225 @@
 
 use super::shared::printable;
 use anyhow::{Context, Result, bail};
-use s3db::compat::{ApplyOptions, CheckOptions, CheckReport, Step, StepOutcome, apply, check, config};
-use s3db::{Backend, Cipher, Collection};
+use s3db::compat::{ApplyOptions, CheckOptions, CheckReport, HashedIndex, Step, StepOutcome, apply, check, config};
+use s3db::index::Segment;
+use s3db::{Backend, Cipher, CipherAlgorithm, Collection, IndexHasher, MultiIndex, SecondaryIndex};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub async fn run(backend: &Arc<dyn Backend>, cipher: Option<Cipher>, operands: &[String]) -> Result<()> {
+/// Which command a flag is given to: one that doesn't take it is an error, since
+/// a mistyped flag that is ignored would leave `apply` writing with a default.
+#[derive(Clone, Copy, PartialEq)]
+enum Command {
+    Check,
+    Apply,
+}
+
+/// An `--index`, until there is a bucket secret to build the index with.
+struct IndexSpec {
+    is_multi: bool,
+    root: String,
+    kind: String,
+    from: Segment,
+}
+
+enum Index {
+    Secondary(SecondaryIndex, Segment),
+    Multi(MultiIndex, Segment),
+}
+
+#[derive(Default)]
+struct Args {
+    quick: bool,
+    delete: bool,
+    steps: Option<Vec<Step>>,
+    collections: Vec<Collection>,
+    indexes: Vec<IndexSpec>,
+    algorithm: CipherAlgorithm,
+    max_age: Option<Duration>,
+    max_object_bytes: Option<u64>,
+}
+
+pub async fn run(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
     let (command, flags) = operands.split_first().context("compat needs check, apply or config")?;
-    match command.as_str() {
-        "check" => {
-            let collections = collections_in(flags)?;
+    let command = match command.as_str() {
+        "check" => Command::Check,
+        "apply" => Command::Apply,
+        other => bail!("unrecognized compat command {other:?}"),
+    };
+    // Before the key is derived, so that a mistake costs nothing.
+    let args = parse(command, flags)?;
+    let has_passphrase = std::env::var_os("S3DB_PASSPHRASE").is_some();
+    match command {
+        // It also works without the key, on what needs none.
+        Command::Check => {
+            let cipher = match has_passphrase {
+                true => Some(super::cipher_for(backend).await?),
+                false => None,
+            };
             let options = CheckOptions::default()
-                .with_sealed_formats(!flags.iter().any(|flag| flag == "--quick"))
-                .with_collections(&collections);
+                .with_sealed_formats(!args.quick)
+                .with_collections(&args.collections);
             let report = check(backend.as_ref(), cipher.as_ref(), &options).await?;
             print_check(&report);
             Ok(())
         }
-        "apply" => {
-            let cipher = cipher.context("S3DB_PASSPHRASE is not set: compat apply needs the bucket's key")?;
-            apply_steps(backend.as_ref(), &cipher, flags).await
+        Command::Apply => {
+            if !has_passphrase {
+                bail!("S3DB_PASSPHRASE is not set: compat apply needs the bucket's key");
+            }
+            let cipher = super::cipher_with(backend, args.algorithm).await?;
+            apply_steps(backend.as_ref(), &cipher, args).await
         }
-        other => bail!("unrecognized compat command {other:?}"),
     }
 }
 
-/// The value after `flag`, if it is there.
-fn value_of<'a>(flags: &'a [String], flag: &str) -> Result<Option<&'a str>> {
-    match flags.iter().position(|given| given == flag) {
-        None => Ok(None),
-        Some(at) => flags
-            .get(at + 1)
-            .map(|value| Some(value.as_str()))
-            .with_context(|| format!("{flag} needs a value")),
+fn parse(command: Command, flags: &[String]) -> Result<Args> {
+    let mut args = Args::default();
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        let mut value = || {
+            flags
+                .next()
+                .map(String::as_str)
+                .with_context(|| format!("{flag} needs a value"))
+        };
+        match (command, flag.as_str()) {
+            (Command::Check, "--quick") => args.quick = true,
+            (_, "--collections") => {
+                for prefix in value()?.split(',') {
+                    args.collections.push(collection(prefix)?);
+                }
+            }
+            (_, "--collection") => args.collections.push(described_collection(value()?)?),
+            (Command::Apply, "--delete") => args.delete = true,
+            (Command::Apply, "--steps") => {
+                let steps = value()?.split(',').map(str::parse).collect::<Result<Vec<Step>>>()?;
+                args.steps.get_or_insert_default().extend(steps);
+            }
+            (Command::Apply, "--index") => args.indexes.push(index(value()?)?),
+            (Command::Apply, "--algorithm") => {
+                let name = value()?;
+                // The names a config file has for them.
+                args.algorithm = serde_json::from_value(serde_json::Value::String(name.to_string()))
+                    .with_context(|| format!("unknown algorithm {name:?}: x_cha_cha20_poly1305 or aes256_gcm"))?;
+            }
+            (Command::Apply, "--max-age-secs") => {
+                let seconds = value()?.parse().context("--max-age-secs takes a number of seconds")?;
+                args.max_age = Some(Duration::from_secs(seconds));
+            }
+            (Command::Apply, "--max-object-bytes") => {
+                let bytes = value()?.parse().context("--max-object-bytes takes a number of bytes")?;
+                args.max_object_bytes = Some(bytes);
+            }
+            _ => bail!("unrecognized argument {flag:?}\n{}", super::USAGE),
+        }
     }
+    Ok(args)
 }
 
-fn collections_in(flags: &[String]) -> Result<Vec<Collection>> {
-    let prefixes = value_of(flags, "--collections")?;
-    Ok(prefixes
-        .into_iter()
-        .flat_map(|prefixes| prefixes.split(','))
-        .map(|prefix| Collection::new_owned(prefix.to_string()))
-        .collect())
+fn collection(prefix: &str) -> Result<Collection> {
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        bail!("a collection needs a prefix");
+    }
+    Ok(Collection::new_owned(prefix.to_string()))
 }
 
-async fn apply_steps(backend: &dyn Backend, cipher: &Cipher, flags: &[String]) -> Result<()> {
-    let collections = collections_in(flags)?;
+/// `<prefix>[,suffix=<suffix>][,hash-buckets=<n>]`.
+fn described_collection(spec: &str) -> Result<Collection> {
+    let mut parts = spec.split(',');
+    let mut collection = collection(parts.next().unwrap_or_default())?;
+    for part in parts {
+        match part.split_once('=') {
+            Some(("suffix", suffix)) if !suffix.is_empty() => {
+                // A collection's suffix is `'static`, and this lives as long as the process.
+                collection.suffix = suffix.to_string().leak();
+            }
+            Some(("hash-buckets", buckets)) => {
+                // None at all would divide by zero when a key is built.
+                let buckets = buckets
+                    .parse()
+                    .ok()
+                    .filter(|buckets| *buckets > 0)
+                    .context("hash-buckets takes a number above 0")?;
+                collection = collection.with_hash_prefix(buckets);
+            }
+            _ => bail!("{part:?} in --collection {spec:?} is neither suffix=<suffix> nor hash-buckets=<n>"),
+        }
+    }
+    Ok(collection)
+}
+
+/// `secondary:<root>/<kind>,from=raw|base64`, or `multi:` for a `MultiIndex`.
+fn index(spec: &str) -> Result<IndexSpec> {
+    let wrong = || format!("--index {spec:?} isn't secondary|multi:<root>/<kind>,from=raw|base64");
+    let (name, from) = spec.split_once(",from=").with_context(wrong)?;
+    let from = match from {
+        "raw" => Segment::Raw,
+        "base64" => Segment::Base64,
+        _ => bail!(wrong()),
+    };
+    let (shape, path) = name.split_once(':').with_context(wrong)?;
+    let is_multi = match shape {
+        "secondary" => false,
+        "multi" => true,
+        _ => bail!(wrong()),
+    };
+    let (root, kind) = path.rsplit_once('/').with_context(wrong)?;
+    // An empty or dotted component would name another part of the bucket.
+    if path.split('/').any(|part| part.is_empty() || part.starts_with('.')) {
+        bail!(wrong());
+    }
+    Ok(IndexSpec {
+        is_multi,
+        root: root.to_string(),
+        kind: kind.to_string(),
+        from,
+    })
+}
+
+async fn apply_steps(backend: &dyn Backend, cipher: &Cipher, args: Args) -> Result<()> {
     let mut options = ApplyOptions::default()
-        .with_collections(&collections)
-        .with_allow_delete(flags.iter().any(|flag| flag == "--delete"));
-    if let Some(steps) = value_of(flags, "--steps")? {
-        let steps = steps.split(',').map(str::parse).collect::<Result<Vec<Step>>>()?;
+        .with_collections(&args.collections)
+        .with_allow_delete(args.delete);
+    if let Some(steps) = args.steps {
         options = options.with_steps(steps);
     }
-    if let Some(seconds) = value_of(flags, "--max-age-secs")? {
-        let seconds = seconds.parse().context("--max-age-secs takes a number of seconds")?;
-        options = options.with_transaction_max_age(Duration::from_secs(seconds));
+    if let Some(max_age) = args.max_age {
+        options = options.with_transaction_max_age(max_age);
     }
+    if let Some(bytes) = args.max_object_bytes {
+        options = options.with_max_object_bytes(bytes);
+    }
+
+    let mut indexes = Vec::new();
+    if !args.indexes.is_empty() {
+        if !options.steps.contains(&Step::HashIndexes) {
+            bail!("--index is for the hash-indexes step, which only runs when --steps names it");
+        }
+        let hasher = IndexHasher::get_or_create(backend, cipher).await?;
+        for spec in args.indexes {
+            let segment = Segment::Hashed(hasher.clone());
+            indexes.push(if spec.is_multi {
+                Index::Multi(MultiIndex::new_owned(spec.root, spec.kind, segment), spec.from)
+            } else {
+                // As the suffix of a collection: `'static`, for one run.
+                let index = SecondaryIndex::new(spec.root.leak(), spec.kind.leak(), segment);
+                Index::Secondary(index, spec.from)
+            });
+        }
+    }
+    let options = options.with_hashed_indexes(indexes.iter().map(|index| match index {
+        Index::Secondary(index, from) => HashedIndex::Secondary {
+            index,
+            from: from.clone(),
+        },
+        Index::Multi(index, from) => HashedIndex::Multi {
+            index,
+            from: from.clone(),
+        },
+    }));
 
     let report = apply(backend, cipher, &options).await?;
     for (step, outcome) in &report.steps {
