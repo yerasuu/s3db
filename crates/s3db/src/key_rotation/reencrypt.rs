@@ -88,7 +88,8 @@ pub enum SkipReason {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReencryptReport {
-    /// Objects looked at, those already under the active key included.
+    /// Objects looked at, those already under the active key included. Each counts
+    /// once, also if the bucket was gone over twice.
     pub checked: u64,
     /// Objects written again under the active key.
     pub rewritten: u64,
@@ -108,8 +109,9 @@ pub struct ReencryptReport {
     /// Such files that no key in the ring opens, or that aren't in the form the
     /// spool gives them. Left as they are.
     pub set_aside_unreadable: Vec<PathBuf>,
-    /// Writes that were queued in the spool when this began, whatever key sealed them.
-    /// They are left there, and may land under a retired key later: deliver them with
+    /// Writes that were queued in the spool when this began, whatever key sealed them,
+    /// or by its end in a file that couldn't be looked into before. They are left there,
+    /// and may land under a retired key later: deliver them with
     /// [`crate::SpooledBackend::recover_pending`] and run this again. A spool file that
     /// can't be read counts as one.
     pub queued: usize,
@@ -197,37 +199,30 @@ impl ReencryptReport {
 ///
 /// **What else isn't in the bucket isn't covered**: the rows in the local log of an
 /// [`crate::lsm::Table`], and writes waiting in a spool. Those of the spool under
-/// `backend` are only counted, once the writes in progress through it have ended.
+/// `backend` are only counted, once the writes in progress through it have ended. As in
+/// [`super::forget_key`], if a spool file that couldn't be looked into is let go of while
+/// this runs, what it held may have just landed, and the bucket is gone over once more;
+/// one still in use at the end is only a warning in the log, not in the report.
 /// Flush every table and let the spools drain before forgetting a key.
 pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: u64) -> Result<ReencryptReport> {
     let cipher = ring.cipher()?;
-    // Before listing: one delivered from then on isn't in the list.
-    let queued = queue::look(backend, "").await?;
-    let listed_at_ms = now_ms();
-    let objects = backend.list_prefix("").await?;
-    let mut rewrites = Rewrites::default();
-    let held = Held::find(backend, &cipher, &objects, &mut rewrites).await?;
-    prune_reencrypted(backend, &cipher, listed_at_ms, held.oldest_owed_ms).await;
     let target = Target::ActiveKey(ring.active_only());
-    let report = reencrypt_all(
-        backend,
-        target,
-        &cipher,
-        &held,
-        objects,
-        max_object_bytes,
-        &mut rewrites,
-    )
-    .await;
-    // Those entries can be told by their nonces too, but a sweep of v0.7.1 or
-    // older doesn't look at them. After an error as well, because the next run
-    // finds them already rewritten.
-    let kept = rewrites.keep_deletes_owed(backend, &cipher).await;
-    let mut report = report?;
-    kept?;
+    // Before listing: one delivered from then on isn't in the list.
+    let mut queued = queue::look(backend, "").await?;
+    let mut report = go_over(backend, target, &cipher, max_object_bytes).await?;
+    // As in `usage`, and for the same reason only once.
+    if queued.files.is_empty() && !queued.not_seen.is_empty() {
+        let later = queue::look(backend, "").await?;
+        if later.files.is_empty() && queued.may_have_landed(&later) {
+            let earlier = report;
+            report = go_over(backend, target, &cipher, max_object_bytes).await?;
+            report.rewritten += earlier.rewritten;
+            report.set_aside_rewritten += earlier.set_aside_rewritten;
+        }
+        queued = later;
+    }
     report.queued = queued.writes;
     report.queued_files = queued.files;
-    set_aside::reencrypt(backend, target, &cipher, max_object_bytes, &mut report).await?;
     Ok(report)
 }
 
@@ -246,13 +241,25 @@ pub(crate) async fn reseal_older_formats(
     cipher: &Cipher,
     max_object_bytes: u64,
 ) -> Result<ReencryptReport> {
+    go_over(backend, Target::CurrentFormat, cipher, max_object_bytes).await
+}
+
+/// Leaves everything in the bucket, and what its spool set aside, as `target` says.
+async fn go_over(
+    backend: &dyn Backend,
+    target: Target<'_>,
+    cipher: &Cipher,
+    max_object_bytes: u64,
+) -> Result<ReencryptReport> {
     let listed_at_ms = now_ms();
     let objects = backend.list_prefix("").await?;
     let mut rewrites = Rewrites::default();
     let held = Held::find(backend, cipher, &objects, &mut rewrites).await?;
     prune_reencrypted(backend, cipher, listed_at_ms, held.oldest_owed_ms).await;
-    let target = Target::CurrentFormat;
     let report = reencrypt_all(backend, target, cipher, &held, objects, max_object_bytes, &mut rewrites).await;
+    // Those entries can be told by their nonces too, but a sweep of v0.7.1 or
+    // older doesn't look at them. After an error as well, because the next run
+    // finds them already rewritten.
     let kept = rewrites.keep_deletes_owed(backend, cipher).await;
     let mut report = report?;
     kept?;

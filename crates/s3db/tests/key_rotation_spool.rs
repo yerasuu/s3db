@@ -554,3 +554,51 @@ async fn a_write_delivered_during_the_check_is_found() {
         assert!(format!("{refused:#}").contains("1 are still encrypted"), "{refused:#}");
     }
 }
+
+/// As for `forget_key`: a report that calls this complete would send whoever reads it to
+/// drop a key that what has just landed still needs.
+#[tokio::test]
+async fn a_write_delivered_during_a_reencrypt_is_encrypted_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, old, old_cipher) = rotated(dir.path()).await;
+    let root = dir.path().join("spool");
+    // Younger than a minute, so nobody looks into it yet.
+    let file = abandon_a_write(&store, &root, sealed(&old_cipher)).await;
+    let backend = SpooledBackend::new(store.clone(), &root);
+    let other = SpooledBackend::new(store.clone(), &root);
+
+    store.hold_list.store(true, Ordering::SeqCst);
+    let deliver = async {
+        store.listed.notified().await;
+        age(&file);
+        assert_eq!(other.recover_pending().await.unwrap().resolved, 1);
+        store.release_list.notify_one();
+    };
+    let (report, ()) = tokio::join!(reencrypt(&backend, &ring, NO_LIMIT), deliver);
+    let report = report.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(report.rewritten, 1);
+    let usage = scan_key_usage(&backend, &ring, &old, "").await.unwrap();
+    assert!(usage.is_unused(), "{usage:?}");
+}
+
+/// Its owner let go of it meanwhile, with the write still in it.
+#[tokio::test]
+async fn a_write_that_shows_up_in_the_queue_during_a_reencrypt_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, _, old_cipher) = rotated(dir.path()).await;
+    let root = dir.path().join("spool");
+    let file = abandon_a_write(&store, &root, sealed(&old_cipher)).await;
+    let backend = SpooledBackend::new(store.clone(), &root);
+
+    store.hold_list.store(true, Ordering::SeqCst);
+    let let_go = async {
+        store.listed.notified().await;
+        age(&file);
+        store.release_list.notify_one();
+    };
+    let (report, ()) = tokio::join!(reencrypt(&backend, &ring, NO_LIMIT), let_go);
+    let report = report.unwrap();
+    assert!(!report.is_complete(), "{report:?}");
+    assert_eq!((report.queued, report.queued_files), (1, vec![file]));
+}

@@ -459,6 +459,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   it checks. It waits for a `recover_pending` already running on the same backend, and
   goes over the bucket a second time if a spool file that was in use at first, or less
   than a minute old, was let go of meanwhile. No write waits for either.
+- Nor does `reencrypt`, whose report could say `is_complete` over such a write. It goes
+  over the bucket again in the same case, and then encrypts that write too; one that is
+  still queued by then counts in `queued`.
 - A sweep that adopted a spool file and couldn't deliver all of it made the file
   look new, so sweeps in the following minute left it out. They now count and
   retry it.
