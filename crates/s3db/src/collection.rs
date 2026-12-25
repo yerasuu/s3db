@@ -7,13 +7,14 @@ use crate::backend::{Backend, Cas, delete_entry, is_permanent};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
+use crate::creation_times::CreationRecord;
 use crate::error::ErrorKind;
 use crate::history_times::{TimeRecord, TimesOrigin, dated_version};
 use crate::migrate::rewrites::{Deleted, Lineage, lineage};
 use crate::naming::{ensure_creatable, validate_path};
 use crate::payload::{
     decode, delete_confirmed, encode, get_cached_record, get_json, get_record_or_default, list_all_keys, open_json,
-    put_json,
+    open_record, put_json,
 };
 use crate::record_format::{RecordFormat, decode_readable, ensure_known};
 use crate::tombstones::{self, Filed, Filings};
@@ -207,7 +208,7 @@ pub(crate) struct HistoryObject<'a> {
     pub(crate) is_timestamp: bool,
 }
 
-/// Companion record at `{prefix}/.created/{name}.json` -- see
+/// Companion record under `{prefix}/.created/` -- see [`crate::creation_times`] and
 /// [`Collection::put`]/[`Collection::created_at`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct CreatedAt {
@@ -626,21 +627,11 @@ impl Collection {
                 created_at_ms: at_ms,
                 last_created_at_ms: None,
             };
-            put_json(backend, &self.created_at_key(name)?, &record, None, cipher).await
+            self.store_creation(backend, cipher, name, &record).await
         };
         if !matches!(recorded.await, Ok(Cas::Ok)) {
             self.record_created_at(backend, cipher, name, at_ms).await;
         }
-    }
-
-    /// Where [`Self::created_at_key`] puts every creation time.
-    pub(crate) fn created_prefix(&self) -> String {
-        format!("{}/.created/", self.prefix)
-    }
-
-    pub(crate) fn created_at_key(&self, name: &str) -> Result<String> {
-        validate_path(name, "entity name")?;
-        Ok(format!("{}{name}.json", self.created_prefix()))
     }
 
     /// Records that `name`, which has a creation time already, was created again
@@ -649,9 +640,9 @@ impl Collection {
     /// the entry for the one before it.
     async fn record_created_at(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, at_ms: u64) {
         let recorded = async {
-            let key = self.created_at_key(name)?;
             for attempt in 0..MAX_UPDATE_ATTEMPTS {
-                let (record, etag) = get_record_or_default::<CreatedAt>(backend, &key, cipher).await?;
+                let CreationRecord { key, sealed, etag } = self.find_creation(backend, name).await?;
+                let (record, etag) = open_record::<CreatedAt>(&key, (sealed, etag), cipher)?;
                 if etag.is_none() || record.last() >= at_ms {
                     return Ok(());
                 }
@@ -666,7 +657,7 @@ impl Collection {
             }
             crate::error::fail!(
                 Conflict,
-                "too many CAS conflicts on {key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)"
+                "too many CAS conflicts on the creation time of {name} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)"
             )
         };
         if let Err(e) = recorded.await {
@@ -683,25 +674,23 @@ impl Collection {
         cipher: &Cipher,
         name: &str,
     ) -> Result<Option<u64>> {
-        let (record, _) = self
-            .readable_creation(backend, cipher, &self.created_at_key(name)?)
-            .await?;
+        let (record, _) = self.readable_creation(backend, cipher, name).await?;
         Ok(record.map(|record| record.last()))
     }
 
-    /// The creation times at `key`, `None` if they don't open, and their etag.
+    /// The creation times of `name`, `None` if they don't open, and where they are.
     async fn readable_creation(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
-        key: &str,
-    ) -> Result<(Option<CreatedAt>, Option<String>)> {
-        let (sealed, etag) = backend.get_uncached(key).await?;
-        let record = match cipher.open(key, &sealed) {
-            Ok(plain) => decode_readable(key, &plain)?,
+        name: &str,
+    ) -> Result<(Option<CreatedAt>, CreationRecord)> {
+        let found = self.find_creation(backend, name).await?;
+        let record = match cipher.open(&found.key, &found.sealed) {
+            Ok(plain) => decode_readable(&found.key, &plain)?,
             Err(_) => None,
         };
-        Ok((record, etag))
+        Ok((record, found))
     }
 
     /// Gives `name` the creation time `backed_up` has for it, before its entry is
@@ -720,9 +709,8 @@ impl Collection {
         backed_up: Option<CreatedAt>,
         came_back_at: Option<u64>,
     ) -> Result<()> {
-        let key = self.created_at_key(name)?;
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
-            let (stored, etag) = self.readable_creation(backend, cipher, &key).await?;
+            let (stored, found) = self.readable_creation(backend, cipher, name).await?;
             let Some(first) = backed_up.or(stored) else {
                 return Ok(());
             };
@@ -738,14 +726,21 @@ impl Collection {
                 created_at_ms: first.created_at_ms,
                 last_created_at_ms: (last > first.created_at_ms).then_some(last),
             };
-            if stored == Some(record) || put_json(backend, &key, &record, etag.as_deref(), cipher).await? == Cas::Ok {
+            if stored == Some(record) {
+                return Ok(());
+            }
+            let written = match &found.etag {
+                Some(etag) => put_json(backend, &found.key, &record, Some(etag), cipher).await?,
+                None => self.store_creation(backend, cipher, name, &record).await?,
+            };
+            if written == Cas::Ok {
                 return Ok(());
             }
             tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
         }
         crate::error::fail!(
             Conflict,
-            "too many CAS conflicts on {key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)"
+            "too many CAS conflicts on the creation time of {name} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)"
         )
     }
 
@@ -756,7 +751,8 @@ impl Collection {
         cipher: &Cipher,
         name: &str,
     ) -> Result<Option<CreatedAt>> {
-        let (record, etag) = get_cached_record::<CreatedAt>(backend, &self.created_at_key(name)?, cipher).await?;
+        let CreationRecord { key, sealed, etag } = self.find_creation_cached(backend, name).await?;
+        let (record, etag) = open_record::<CreatedAt>(&key, (sealed, etag), cipher)?;
         Ok(etag.map(|_| record))
     }
 
@@ -769,7 +765,8 @@ impl Collection {
         cipher: &Cipher,
         name: &str,
     ) -> Result<Option<u64>> {
-        let (record, etag) = get_record_or_default::<CreatedAt>(backend, &self.created_at_key(name)?, cipher).await?;
+        let CreationRecord { key, sealed, etag } = self.find_creation(backend, name).await?;
+        let (record, etag) = open_record::<CreatedAt>(&key, (sealed, etag), cipher)?;
         Ok(etag.map(|_| record.last()))
     }
 

@@ -7,7 +7,7 @@ use crate::clock::now_ms;
 use crate::collection::{Archived, Collection, CreatedAt, StoredTimes, Tombstone};
 use crate::history_times::TimeRecord;
 use crate::naming::validate_path;
-use crate::payload::{get_record, put_json};
+use crate::payload::get_record;
 use crate::tombstones::{self, Filed};
 use crate::ttl::{self, ExpiryAt};
 use anyhow::{Context, Result, anyhow};
@@ -177,8 +177,10 @@ async fn restore_creation_of_absent(ctx: &RestoreCtx<'_>, key: &str, name: &str)
         .await?
         .with_context(|| vanished(ctx, key))?;
     // A `Conflict` is a time the destination has already.
-    let dest_key = ctx.collection.created_at_key(name)?;
-    let _ = put_json(ctx.dest_backend, &dest_key, &creation, None, ctx.dest_cipher).await?;
+    let _ = ctx
+        .collection
+        .store_creation(ctx.dest_backend, ctx.dest_cipher, name, &creation)
+        .await?;
     Ok(())
 }
 

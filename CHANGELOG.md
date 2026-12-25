@@ -667,6 +667,14 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - `Collection::delete_without_archive` works on an entry whose name is too long to have
   `.json` after it, as in a collection with a suffix like `/.conf/config.json` on the
   `files` engine.
+- So does everything else on such an entry (242 bytes or more in the last part of the
+  name): `delete`, overwriting it with `put` or `update`, `created_at`, `ReadSnapshot::get`
+  and restoring a backup over it failed, because the time it was created had no key that
+  fits. Where the store refuses `<prefix>/.created/<name>.json`, that time is now at
+  `<prefix>/.created/<name>/.time`; everywhere else it stays where it was. A name with
+  more than 100 bytes after its last `/` and no recorded time costs one more read, and
+  creating an entry with one up to two. Older releases don't read the new key: to them
+  such an entry has no creation time.
 - Requests: `delete` lists the tombstones of the name where it read one, and sends one
   more request if there were any. `restore`, `forget_tombstone` and
   `retry_pending_purge` need one read and one listing more. So does each archived version that a sweep prunes, and
