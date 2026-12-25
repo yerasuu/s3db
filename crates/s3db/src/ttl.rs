@@ -74,10 +74,9 @@ const EXPIRY_PAGE: usize = 500;
 /// "successful" rename along with it.
 ///
 /// A claim outlives the sweep that wrote it when that sweep dies or can't tell
-/// whether its delete landed, and it doesn't record which deadline it replaced.
-/// It doesn't need to: it is only ever written once the entry is due, so
-/// whichever sweep finds it finishes the job. What it does record is the entry,
-/// see [`Claim`].
+/// whether its delete landed. It is only ever written once the entry is due, so
+/// whichever sweep finds it finishes the job. It records the entry and the deadline
+/// it replaced, see [`Claim`].
 const CLAIMED_FOR_PURGE_MS: u64 = u64::MAX;
 
 /// What [`clear_expiry`] and a sweep write over a record they can't delete conditionally,
@@ -118,6 +117,10 @@ struct Claim {
     /// How many later sweeps have taken this claim over. Each one changes it
     /// before deleting, which tells the sweep it took it from to stop.
     takeovers: u64,
+    /// The deadline the claim replaced, for [`expiry_of`] and for giving it back.
+    /// Missing in a claim written by v0.7.1 or older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deadline_ms: Option<u64>,
 }
 
 /// How [`expire_due`] removes an expired entry.
@@ -471,8 +474,8 @@ pub async fn set_ttl(
 enum Deadline {
     None,
     At(u64),
-    /// A sweep is deleting the entry. The claim doesn't record the deadline it
-    /// replaced, only that it had passed.
+    /// A sweep of v0.7.1 or older is deleting the entry. Its claim doesn't record
+    /// the deadline it replaced, only that it had passed.
     Passed,
 }
 
@@ -487,21 +490,22 @@ impl Deadline {
         // A claim on an earlier entry of that name is no deadline of this one.
         let entry_etag = backend.get_uncached(&collection.key(name)?).await?.1;
         let covered = marker.claim.as_ref().is_none_or(|claim| claim.entry_etag == entry_etag);
-        Ok(if entry_etag.is_some() && covered {
-            Deadline::Passed
-        } else {
-            Deadline::None
-        })
+        if entry_etag.is_none() || !covered {
+            return Ok(Deadline::None);
+        }
+        let replaced = marker.claim.as_ref().and_then(|claim| claim.deadline_ms);
+        Ok(replaced.map_or(Deadline::Passed, Deadline::At))
     }
 }
 
 /// `name`'s current deadline, or `None` if it has none. One `get`, and up to two
 /// more while a sweep is deleting the entry or if it was told never to expire.
 ///
-/// While a sweep is deleting the entry this is [`UNIX_EPOCH`]: the deadline has
-/// passed, but which one it was is no longer stored. Once the entry is gone, or
-/// for one written since under the same name, it is `None`, which also stands for
-/// a deadline later than this platform's [`SystemTime`] can say.
+/// While a sweep is deleting the entry this is still the deadline that has passed,
+/// or [`UNIX_EPOCH`] if the sweep is one of v0.7.1 or older, which didn't store it.
+/// Once the entry is gone, or for one written since under the same name, it is
+/// `None`, which also stands for a deadline later than this platform's
+/// [`SystemTime`] can say.
 ///
 /// Cheap enough to call on every read, so a cache in `backend` may answer it: a
 /// change made by another process can go unnoticed for the cache's TTL.
@@ -525,7 +529,7 @@ pub async fn expiry_of(
 }
 
 /// The deadline a backup keeps for `name`: that of [`expiry_of`], except that one
-/// a sweep is acting on is the time of the backup.
+/// known only to have passed is the time of the backup.
 pub(crate) async fn expiry_to_back_up(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -793,6 +797,7 @@ async fn expire_one(
         claim: Claim {
             entry_etag,
             takeovers: 0,
+            deadline_ms: (!claimed).then_some(deadline),
         },
     };
     if let Some(earlier) = current.claim {
@@ -951,16 +956,19 @@ impl Purge<'_> {
     /// under it, and left there it makes [`set_expiry`] and [`clear_expiry`]
     /// refuse an entry that no sweep is going to remove.
     async fn unclaim(&self, claim_etag: &str) -> Result<Cas> {
+        // The due marker that led here may be a stale one of another deadline.
+        let deadline = self.claim.deadline_ms.unwrap_or(self.deadline);
+        let due_key = due_key(self.collection, self.name, deadline)?;
         let marker = ReverseMarker {
             format: RecordFormat::CURRENT,
-            expires_at_ms: self.deadline,
+            expires_at_ms: deadline,
             claim: None,
         };
         let cas = put_json(self.backend, self.reverse_key, &marker, Some(claim_etag), self.cipher).await?;
         if cas == Cas::Ok {
             // As in `set_expiry`: a sweep that read another deadline before the
             // claim may be about to drop this marker as stale.
-            renew_due(self.backend, self.cipher, &self.due_marker.key).await?;
+            renew_due(self.backend, self.cipher, &due_key).await?;
         }
         Ok(cas)
     }

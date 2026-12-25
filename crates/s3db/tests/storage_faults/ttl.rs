@@ -1048,22 +1048,89 @@ async fn a_restore_replaces_a_damaged_deadline_without_conditional_deletes() {
     }
 }
 
-/// It used to answer with the mark of the sweep, millions of years ahead.
+/// It used to answer 1970, and before that the mark of the sweep, millions of
+/// years ahead.
 #[tokio::test]
-async fn an_entry_being_expired_is_not_reported_as_valid() {
-    for old_claim in [false, true] {
+async fn an_entry_being_expired_keeps_its_deadline() {
+    for config in [hard(), soft()] {
         let dir = tempfile::tempdir().unwrap();
         let (backend, cipher) = due_entry(dir.path()).await;
-        let before = SystemTime::now();
-        if old_claim {
-            put_old_claim(&backend, &cipher).await;
-        } else {
+        for _ in 0..2 {
+            // The second sweep takes over the claim of the first.
             backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
-            fails_on_a(backend.as_ref(), &cipher, &hard()).await;
+            fails_on_a(backend.as_ref(), &cipher, &config).await;
+            let deadline = expiry_of(backend.as_ref(), &cipher, &SESSIONS, "a").await.unwrap();
+            assert_eq!(deadline, Some(at(1_000)), "{config:?}");
+        }
+        assert_expires_now(&backend, &cipher, &config).await;
+    }
+}
+
+/// Looked at while the delete that such a store refuses is under way.
+#[tokio::test]
+async fn an_entry_keeps_its_deadline_during_a_sweep_without_conditional_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = due_entry(dir.path()).await;
+    let (other, other_cipher) = (backend.sibling(), Arc::clone(&cipher));
+    let looks = async move {
+        let mark = get_json::<ExpiryAt>(other.as_ref(), DEADLINE, &other_cipher).await;
+        assert_eq!(mark.unwrap().0.expires_at_ms, u64::MAX, "not claimed yet");
+        let deadline = expiry_of(other.as_ref(), &other_cipher, &SESSIONS, "a").await;
+        assert_eq!(deadline.unwrap(), Some(at(1_000)));
+    };
+    // The first read is the one that makes the claim.
+    backend.next(Op::Get, ENTRY, Fault::After(Box::pin(async {})));
+    backend.next(Op::Get, ENTRY, Fault::After(Box::pin(looks)));
+    fails_on_a(&NoConditionalDelete(Arc::clone(&backend)), &cipher, &hard()).await;
+    assert!(!backend.has_faults());
+}
+
+/// The marker of a replaced deadline can be what brings the next sweep to the
+/// claim, and the entry used to be left with that deadline.
+#[tokio::test]
+async fn an_entry_that_could_not_expire_gets_back_the_deadline_it_had() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = due_entry(dir.path()).await;
+    let refusing = NoConditionalDelete(Arc::clone(&backend));
+    // The marker of 1000 stays there.
+    set_expiry(&refusing, &cipher, &SESSIONS, "a", at(1_500)).await.unwrap();
+    let markers = list_all_keys(&refusing, "sessions/.expiry/").await.unwrap();
+    assert_eq!(markers.len(), 2);
+    let (stale, etag) = backend.get(&markers[0]).await.unwrap();
+    let _ = backend.delete_cas(&markers[0], &etag.unwrap()).await.unwrap();
+    backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
+    fails_on_a(backend.as_ref(), &cipher, &hard()).await;
+    let _ = backend.put_cas(&markers[0], stale, None).await.unwrap();
+
+    let report = expire_due(&refusing, &cipher, &SESSIONS, at(1_200), &hard()).await;
+    assert_eq!(report.unwrap().failures.len(), 1);
+    let deadline = expiry_of(&refusing, &cipher, &SESSIONS, "a").await.unwrap();
+    assert_eq!(deadline, Some(at(1_500)));
+    assert_expires_now(&backend, &cipher, &hard()).await;
+}
+
+/// Claims of older releases, without the deadline they replaced: it has passed.
+#[tokio::test]
+async fn an_entry_claimed_by_an_older_release_is_not_reported_as_valid() {
+    for with_entry in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = due_entry(dir.path()).await;
+        if with_entry {
+            let (_, entry) = backend.get(ENTRY).await.unwrap();
+            let (_, etag) = backend.get(DEADLINE).await.unwrap();
+            let claim = serde_json::json!({
+                "expires_at_ms": u64::MAX,
+                "claim": { "entry_etag": entry, "takeovers": 0 },
+            });
+            let cas = put_json(backend.as_ref(), DEADLINE, &claim, etag.as_deref(), &cipher).await;
+            assert_eq!(cas.unwrap(), Cas::Ok);
+        } else {
+            put_old_claim(&backend, &cipher).await;
         }
 
         let deadline = expiry_of(backend.as_ref(), &cipher, &SESSIONS, "a").await.unwrap();
-        assert!(deadline.is_some_and(|due| due < before), "{old_claim} {deadline:?}");
+        assert_eq!(deadline, Some(UNIX_EPOCH), "{with_entry}");
+        assert_expires_now(&backend, &cipher, &hard()).await;
     }
 }
 

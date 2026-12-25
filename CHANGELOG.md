@@ -357,8 +357,11 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - What AES-256-GCM wrote before stays readable, and nothing has to be encrypted
   again. It gets the new protection (see Security) when it is next written.
 - The default XChaCha20-Poly1305 and unencrypted buckets keep their formats.
-- To v0.7.x, the record left by a cancelled deadline on a store without conditional
-  deletes is a deadline that never comes.
+- The mark an expiry sweep leaves while it deletes an entry
+  (`<prefix>/.expiry-at/<name>.json`) has a new `deadline_ms` field in its `claim`.
+  Marks without it are read as before, and v0.7.x ignores it. To v0.7.x, the record
+  left by a cancelled deadline on a store without conditional deletes is a deadline
+  that never comes.
 
 ### Security
 
@@ -677,10 +680,13 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   every sweep, also after an entry had been created again under it. As with
   `clear_expiry`, a small object stays there for each name that expired, until it is
   given a deadline again.
-- TTL: `expiry_of` answers `UNIX_EPOCH`, a deadline that has passed, while a sweep
-  is deleting the entry. It used to be a time millions of years ahead, which made
-  the entry look valid. It is `None` once that entry is gone, also for one written
+- TTL: `expiry_of` goes on answering the entry's deadline while a sweep is deleting
+  it. It used to be a time millions of years ahead, which made the entry look valid.
+  If the sweep was one of v0.7.1 or older it is `UNIX_EPOCH`, since those don't store
+  which deadline it was. It is `None` once that entry is gone, also for one written
   since under the same name.
+- TTL: an entry that couldn't be expired gets back the deadline it had. It could get
+  an earlier one that had been replaced, if the marker of that one was still there.
 
 ### LSM tables
 
