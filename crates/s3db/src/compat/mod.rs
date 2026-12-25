@@ -56,6 +56,7 @@
 //! | LSM tables: `MANIFEST.json` without `generation`, SSTables with an unmarked bloom filter | v0.3.0 to v0.6.3 | Read; a compaction rewrites them |
 //! | `SecondaryLsmIndex` entries | v0.3.0 on | Read, and written the same way unless the secondary key contains a `0x00` |
 //! | `SecondaryLsmIndex` entries whose secondary key contains a `0x00`, escaped | v0.8.0 on | Read. Older releases refused such keys |
+//! | Local logs of LSM tables without a count of their records | v0.4.1 to v0.7.1 | Read, and continued as they are; the next flush begins one with a count. Until then, one cut exactly between two records passes for a whole one |
 //! | `local` directories of both engines, counter etags | every release | Read |
 //! | Spool files, `spool.redb` included | v0.4.11 on | Adopted by `SpooledBackend::recover_pending` |
 //! | Cache files written as `dir/<key>` | up to v0.6.3 | Ignored: delete them by hand |
@@ -103,6 +104,7 @@
 //! | Tombstones, each under `<prefix>/.deleted/.by-hash/` | **Not found** by older releases: `restore` has nothing to restore, and a `gc::sweep` fails on one that is due |
 //! | `SecondaryLsmIndex` entries whose secondary key contains a `0x00` | **Not read** by any older release: a `scan` with one in its range fails ("not a composite secondary-index key"). `lookup` of other keys, writes, flushes and compactions work, and keep them. Delete them with this release first |
 //! | Deadlines, backups, other LSM tables | Read by v0.7.x. A backup's `kind` and `.rewrites/` are ignored |
+//! | Local logs of LSM tables | **Refused** by v0.7.x ("isn't a valid record"), which changes nothing in them; one whose first bytes are damaged too it takes for an empty log, and overwrites. Flush and close every table, then move its log away |
 //! | The record left by a deadline that was cancelled or carried out where deletes can't be conditional | v0.7.x takes it for a deadline that never comes, and replaces it with the next one set |
 //! | `.conf/encryption.json` of a bucket created by v0.7.0 or later | **Not opened** by v0.6.3 or older, by design |
 //! | SSTables, logs and streams | Not read by v0.6.3 or older |

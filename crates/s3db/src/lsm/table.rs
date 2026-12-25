@@ -130,12 +130,23 @@ pub struct LogContents {
     /// delete, for [`Table::delete`]. A [`MemValue::Put`] holds the bytes that
     /// [`Table::put`] takes, also in a table with a schema.
     pub rows: BTreeMap<LsmKey, MemValue>,
-    /// How much of the end of the log isn't a whole record. Zero means that none
-    /// was cut short. A crash during a write leaves some, and nobody was told that
-    /// write had landed; if there was no crash, the file lost acknowledged rows.
-    /// Doesn't count what [`Table::open`] already found damaged in the rows a flush
-    /// had set aside: that file is kept as `<wal_path>.damaged-<n>`.
+    /// How much of the end of the log isn't a whole record. A crash during a write
+    /// leaves some, and nobody was told that write had landed: that is all there is
+    /// to it if `missing_records` is zero. In a log begun by v0.7.x or older, which
+    /// doesn't count its records, it may also be all that is left of acknowledged
+    /// rows. Doesn't count what [`Table::open`] already found damaged in the rows a
+    /// flush had set aside: that file is kept as `<wal_path>.damaged-<n>`.
     pub unreadable_bytes: u64,
+    /// How many acknowledged writes the end of the log has lost, some of which may
+    /// be the table's own notes and not rows. The file was cut short, or the disk
+    /// dropped what it had confirmed, and any row here may have been replaced or
+    /// deleted by one of them.
+    ///
+    /// Always zero in a log begun by v0.7.x or older, until a flush starts a new
+    /// one. Can't tell the loss of only the very last write if the power also
+    /// went right after it, nor of a file emptied, deleted or replaced by an older
+    /// copy.
+    pub missing_records: u64,
 }
 
 /// `start <= key < end`, `None` for no bound.
@@ -247,6 +258,9 @@ impl Table {
     /// [`TableConfig::wal_path`] open; dropping that one is what frees it. Also
     /// fails, before touching the log, if [`TableConfig::root`] is invalid or
     /// the lease was acquired for another root.
+    ///
+    /// Also fails if the log is damaged before its end, or has fewer records than
+    /// were acknowledged. Only a write that a crash interrupted is dropped.
     ///
     /// Also fails, giving up none of them, if the log holds rows from before a
     /// flush that isn't its own: another writer has published since, or the log
@@ -370,8 +384,8 @@ impl Table {
     /// - [`ErrorKind::Corrupt`](crate::ErrorKind::Corrupt), returning no row, if it
     ///   is damaged before its end, or is from another [`TableConfig::root`] or key.
     ///
-    /// A damaged end is not an error, see [`LogContents::unreadable_bytes`]. A log
-    /// cut exactly between two records can't be told from a whole one.
+    /// A damaged end is not an error: look at [`LogContents::unreadable_bytes`] and
+    /// [`LogContents::missing_records`].
     pub async fn read_log(config: &TableConfig) -> Result<LogContents> {
         super::wal::read_log(&config.wal_path, &config.cipher, &super::wal::wal_aad(&config.root))
             .await

@@ -106,6 +106,23 @@
   - Opening writes `{root}/WRITER-LEASE.json` twice, and each flush reads it once.
     `renew_lease`, which did nothing on such a table, reads it too.
   - Processes on v0.7.x don't look at any of this: stop them first.
+- LSM tables: the local log counts its records, so that one cut short exactly
+  between two of them is noticed.
+  - v0.7.x and older can't read a log begun by this version: from v0.4.1 on they
+    refuse it with "holds a sealed frame that isn't a valid record". Before going
+    back, flush and close every table and move its log away.
+  - A log begun by an older version is read as before, and goes on without a count
+    until the next flush, or until the table is opened with no rows left in it. Until
+    then the older version can read it too.
+  - `Table::open` fails with `ErrorKind::Corrupt` if acknowledged writes are missing
+    at the end of the log, where it used to open without them. That includes a log cut
+    in the middle of an acknowledged one, which passed for a write interrupted by a
+    crash. One that was interrupted is still dropped, as before. If the disk or a
+    virtual machine confirms writes that it doesn't keep, a power loss can now
+    stop a table from opening. `Table::read_log` returns the rows still there.
+  - What it can't tell: the loss of only the very last write, if the power also went
+    right after it; a log emptied, deleted or cut within its first bytes; and an older
+    copy of the whole file.
 - `WriterLease` is no longer `Clone`. Renew the lease of an open table with
   `Table::renew_lease` instead of through a copy, which left the table with a stale
   one. If `Table::open` fails, acquire the lease again: the same holder id gets it at
@@ -198,7 +215,7 @@
   still be there. It used to answer `Ok(())` whatever happened. `GcReport` has another
   new public field, `history_versions_prune_failed`.
 
-The stored format doesn't change: tables, logs, history and deadlines of v0.7.x open as they are.
+Tables, logs, history and deadlines of v0.7.x open as they are.
 
 - `backup`: `backup_collection`, `restore_collection`, `backup_blobs` and
   `restore_blobs` take a source and a destination of different types instead of two
@@ -979,8 +996,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - `Table::read_log(&config)` returns the rows in a table's local log without opening
   the table or changing the log. It is how to get back what a writer acknowledged and
   can't publish any more because another one opened the table. The `LogContents` it
-  returns has the last write of each key, deletes included, and in `unreadable_bytes`
-  how much of the end of the log is not a whole record. A log damaged before its end,
+  returns has the last write of each key, deletes included, in `unreadable_bytes`
+  how much of the end of the log is not a whole record, and in `missing_records` how
+  many acknowledged writes are gone from it. A log damaged before its end,
   or from another table or key, is an `ErrorKind::Corrupt`. Compare the rows with the
   table's before writing them again: nothing tells which are newer. Read the log
   before `forget_key` drops the key it was written under.

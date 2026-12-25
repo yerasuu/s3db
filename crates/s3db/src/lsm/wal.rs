@@ -25,6 +25,26 @@
 //! the table has moved past. Records ahead of the first mark come from a table
 //! that hadn't flushed, or from a version that wrote none.
 //!
+//! Since v0.8.0 the first frame is a header, `[tag: u8][carried: u64 LE][numbered: u64 LE]`,
+//! and every record is written as `[tag: u8][number: u64 LE][record]`, numbered
+//! from one. Without that, a log that lost whole records at its end is as good
+//! as one that never had them. `carried` is how many frames, numbered or not,
+//! [`heal_rotating_wal`] put between the header and the first number.
+//! `numbered` is how many records after those have been acknowledged. It is
+//! rewritten in place after each append is synced, never before, and gets to
+//! disk with the next one: so it can be behind what the log holds, which is no
+//! damage, but never ahead unless acknowledged records are missing.
+//!
+//! What this can't tell, because the file is then one that this code also
+//! writes: the loss of just the last record, if the power also went before the
+//! header that counts it was written out; a log cut within its header or to
+//! nothing, which is what the first append leaves if interrupted; and an older
+//! copy of the whole log put in its place.
+//!
+//! A log an older version began goes on without numbers until it is emptied or
+//! rotated, so that version can still read it. A numbered one it refuses, at its
+//! first frame, for not being a valid record.
+//!
 //! Sealed, not raw: this file holds every acknowledged write until the next
 //! flush, so writing it in the clear would put the same rows on local disk
 //! that the bucket only ever sees encrypted -- and a `.rotating` leftover
@@ -41,8 +61,8 @@
 //! as torn too. Anything else is a hard error, because silently
 //! continuing would drop acknowledged writes: a frame that is complete but
 //! doesn't open (a WAL from another table, a different key, or tampering), a
-//! length no append ever writes, or an incomplete frame with intact ones
-//! after it.
+//! length no append ever writes, an incomplete frame with intact ones
+//! after it, or fewer records than the header counts.
 //!
 //! A torn tail has to be cut off before anything is appended after it:
 //! left in place, its length prefix would swallow the next acknowledged
@@ -61,8 +81,9 @@
 //!
 //! The rotated file was synced whole before it got that name, so unlike the
 //! live log's, a torn tail in it is no crash's doing: it held acknowledged
-//! writes. What can be read is folded back all the same, and the file is kept
-//! as `<path>.damaged-<n>`, which nothing here reads or removes again.
+//! writes. Neither are records missing at its end. What can be read is folded
+//! back all the same, and the file is kept as `<path>.damaged-<n>`, which nothing
+//! here reads or removes again.
 //!
 //! The renames and removals of those two files are plain blocking calls, not
 //! `tokio::fs` ones: a `tokio::fs` operation still runs after its future is
@@ -81,7 +102,7 @@ use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::fs::TryLockError;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
@@ -91,6 +112,12 @@ const TAG_DELETE: u8 = 1;
 const TAG_MARK: u8 = 2;
 /// Of a whole mark record: its tag, two counters and a flush id.
 const MARK_LEN: usize = 1 + 8 + 16 + 8;
+const TAG_NUMBERED: u8 = 3;
+/// What a numbered record has before the record itself: its tag and number.
+const NUMBER_LEN: usize = 1 + 8;
+const TAG_HEADER: u8 = 4;
+/// Of a whole header record: its tag and two counters.
+const HEADER_LEN: usize = 1 + 8 + 8;
 
 /// The one fixed sibling name [`Wal::rotate`] hands the current file off
 /// to. A single fixed name (not a generation counter) is enough because
@@ -233,21 +260,21 @@ pub async fn heal_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Resul
         return Ok(None);
     };
     sync_dir(dir_of(path)).await?;
-    retire_folded(path, folded.dropped_bytes).await?;
+    retire_folded(path, folded.lost).await?;
     Ok(Some((folded.file, folded.len)))
 }
 
 /// Gets the rotated file out of the way once [`fold_rotating_wal`]'s result is
-/// durable: removed, or kept under a name of its own if `dropped_bytes` of it
-/// couldn't be read.
+/// durable: removed, or kept under a name of its own if some of it is missing
+/// or couldn't be read.
 ///
 /// Removing is best-effort: folding it in again changes nothing, since its
 /// records go before the ones already folded. Keeping is not, because the next
 /// rotation would replace a damaged file still there. A rename and not a copy,
 /// so that it needs no room and dying at any point leaves exactly one of them.
-async fn retire_folded(path: &Path, dropped_bytes: usize) -> Result<()> {
+async fn retire_folded(path: &Path, lost: Lost) -> Result<()> {
     let rotating = rotating_path(path);
-    if dropped_bytes == 0 {
+    if lost.bytes == 0 && lost.records == 0 {
         let _ = std::fs::remove_file(&rotating);
         return Ok(());
     }
@@ -269,7 +296,8 @@ async fn retire_folded(path: &Path, dropped_bytes: usize) -> Result<()> {
         target: "s3db::lsm",
         path = %rotating.display(),
         kept = %kept.display(),
-        dropped_bytes,
+        dropped_bytes = lost.bytes,
+        missing_records = lost.records,
         "the log an unfinished flush left is damaged at its end, dropping acknowledged writes that can't be read; \
          the damaged file is kept"
     );
@@ -280,9 +308,20 @@ async fn retire_folded(path: &Path, dropped_bytes: usize) -> Result<()> {
 /// What [`fold_rotating_wal`] put at the log's path.
 struct FoldedLog {
     file: fs::File,
+    /// Another handle on `file`, see [`Wal::head`].
+    head: std::fs::File,
     len: u64,
-    /// How much of the rotated file's end couldn't be read, and isn't in `file`.
-    dropped_bytes: usize,
+    header: Option<Header>,
+    lost: Lost,
+}
+
+/// What the end of the rotated file should have added to the log and didn't.
+#[derive(Clone, Copy)]
+struct Lost {
+    /// That are there, and couldn't be read.
+    bytes: usize,
+    /// That were acknowledged, as far as the file says.
+    records: u64,
 }
 
 /// [`heal_rotating_wal`] up to where `path` has everything but isn't durable
@@ -306,11 +345,26 @@ async fn fold_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Op
     };
     // A torn tail is only harmless at the very end of a log: `path`'s frames
     // are about to follow this one, and it would swallow them.
-    let intact_len = decode_log(&rotating, &old_bytes, cipher, aad)?.intact_len;
-    let dropped_bytes = old_bytes.len() - intact_len;
-    let mut combined = old_bytes;
-    combined.truncate(intact_len);
-    combined.extend_from_slice(&current_bytes);
+    let older = decode_log(&rotating, &old_bytes, cipher, aad)?;
+    let older_frames = &old_bytes[older.frames_at..older.intact_len];
+    let (header, current_frames_at) = match read_header(&current_bytes, cipher, aad) {
+        Some((current, frames_at)) => {
+            let carried = older.records.saturating_add(current.carried);
+            (Some(Header { carried, ..current }), frames_at)
+        }
+        None if older.header.is_some() => {
+            let carried = older.records + decode_log(path, &current_bytes, cipher, aad)?.records;
+            (Some(Header { carried, numbered: 0 }), 0)
+        }
+        // Both as an older version left them, which can still read the result.
+        None => (None, 0),
+    };
+    let mut combined = match &header {
+        Some(header) => seal_frame(cipher, aad, &header.to_record())?,
+        None => Vec::new(),
+    };
+    combined.extend_from_slice(older_frames);
+    combined.extend_from_slice(&current_bytes[current_frames_at..]);
 
     let dir = dir_of(path);
     let tmp = tempfile::Builder::new()
@@ -332,14 +386,20 @@ async fn fold_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Op
     file.sync_all()
         .await
         .with_context(|| format!("syncing {}", tmp_path.display()))?;
+    let head = open_head(&tmp_path)?;
     tmp_path
         .persist(path)
         .with_context(|| format!("healing WAL -> {}", path.display()))?;
 
     Ok(Some(FoldedLog {
         file,
+        head,
         len: combined.len() as u64,
-        dropped_bytes,
+        header,
+        lost: Lost {
+            bytes: old_bytes.len() - older.intact_len,
+            records: older.missing,
+        },
     }))
 }
 
@@ -364,6 +424,7 @@ pub(super) async fn read_log(path: &Path, cipher: &Cipher, aad: &str) -> Result<
     let mut contents = LogContents {
         rows: BTreeMap::new(),
         unreadable_bytes: 0,
+        missing_records: 0,
     };
     // Oldest first, so that newer rows replace them.
     for file in [&rotating, path] {
@@ -375,6 +436,7 @@ pub(super) async fn read_log(path: &Path, cipher: &Cipher, aad: &str) -> Result<
         let decoded = decode_log(file, &bytes, cipher, aad)?;
         contents.rows.extend(decoded.rows);
         contents.unreadable_bytes += (bytes.len() - decoded.intact_len) as u64;
+        contents.missing_records = contents.missing_records.saturating_add(decoded.missing);
     }
     Ok(contents)
 }
@@ -388,6 +450,12 @@ const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 pub struct Wal {
     path: PathBuf,
     file: fs::File,
+    /// `file` again, to rewrite its header with: on Unix, one that is open for
+    /// appending writes at the end wherever it is told to.
+    head: std::fs::File,
+    /// `None` in a log an older version began, which goes on without numbers. In
+    /// an empty one, the header its first append writes.
+    header: Option<Header>,
     cipher: Cipher,
     /// What every frame's AEAD binds -- see this module's doc comment.
     aad: String,
@@ -402,6 +470,58 @@ pub struct Wal {
     /// synced, so that it stays set if that fails or is cancelled.
     dir_unsynced: bool,
     _lock: WalLock,
+}
+
+/// What a log says of itself in its first frame, see this module's doc comment.
+#[derive(Debug, Clone, Copy, Default)]
+struct Header {
+    carried: u64,
+    numbered: u64,
+}
+
+impl Header {
+    /// Saturating because with encryption disabled nothing vouches for either.
+    fn records(self) -> u64 {
+        self.carried.saturating_add(self.numbered)
+    }
+
+    fn to_record(self) -> [u8; HEADER_LEN] {
+        let mut record = [TAG_HEADER; HEADER_LEN];
+        record[1..9].copy_from_slice(&self.carried.to_le_bytes());
+        record[9..].copy_from_slice(&self.numbered.to_le_bytes());
+        record
+    }
+}
+
+/// The header `log` starts with, and where the frames after it do.
+fn read_header(log: &[u8], cipher: &Cipher, aad: &str) -> Option<(Header, usize)> {
+    let frame = next_frame(log)?;
+    match parse_whole_record(&cipher.open(aad, frame.sealed).ok()?)? {
+        Record::Header(header) => Some((header, frame.consumed)),
+        _ => None,
+    }
+}
+
+/// A handle that can write over the start of the log at `path`.
+fn open_head(path: &Path) -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .with_context(|| format!("opening WAL {} to count its records", path.display()))
+}
+
+fn seal_frame(cipher: &Cipher, aad: &str, record: &[u8]) -> Result<Vec<u8>> {
+    let sealed = cipher.seal(aad, record, CompressionStrategy::None)?;
+    crate::error::check!(
+        InvalidInput,
+        sealed.len() <= MAX_FRAME_LEN,
+        "a record of {} bytes sealed is over the {MAX_FRAME_LEN}-byte frame ceiling",
+        sealed.len()
+    );
+    let mut frame = Vec::with_capacity(4 + sealed.len());
+    frame.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&sealed);
+    Ok(frame)
 }
 
 /// The AAD every frame of the WAL for the table rooted at `root` is sealed
@@ -436,10 +556,34 @@ impl Wal {
             rows,
             follows,
             intact_len,
+            header,
+            records,
+            missing,
+            ..
         } = decode_log(&path, &bytes, &cipher, &aad)?;
+        crate::error::check!(
+            Corrupt,
+            missing == 0,
+            "WAL {} has lost {missing} acknowledged record(s) at its end: it was cut short, or the disk dropped \
+             writes it had confirmed. Table::read_log returns the rows still in it; move the file away to open the \
+             table without them",
+            path.display()
+        );
+        let header = match header {
+            // It may have one record more than it counts.
+            Some(header) => Some(Header {
+                numbered: records - header.carried,
+                ..header
+            }),
+            None if intact_len == 0 => Some(Header::default()),
+            None => None,
+        };
+        let head = open_head(&path)?;
         let mut wal = Wal {
             path,
             file,
+            head,
+            header,
             cipher,
             aad,
             intact_len: intact_len as u64,
@@ -490,21 +634,9 @@ impl Wal {
     }
 
     async fn append_record(&mut self, record: &[u8]) -> Result<()> {
-        let sealed = self
-            .cipher
-            .seal(&self.aad, record, CompressionStrategy::None)
+        let frame = self
+            .frame_for(record)
             .with_context(|| format!("sealing a WAL record for {}", self.path.display()))?;
-        if sealed.len() > MAX_FRAME_LEN {
-            crate::error::fail!(
-                InvalidInput,
-                "WAL record for {} is {} bytes sealed, over the {MAX_FRAME_LEN}-byte frame ceiling",
-                self.path.display(),
-                sealed.len()
-            );
-        }
-        let mut frame = Vec::with_capacity(4 + sealed.len());
-        frame.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
-        frame.extend_from_slice(&sealed);
         self.ensure_dir_synced().await?;
         self.discard_unfinished_append().await?;
         self.append_unfinished = true;
@@ -527,7 +659,56 @@ impl Wal {
             .with_context(|| format!("syncing WAL {}", self.path.display()))?;
         self.intact_len += frame.len() as u64;
         self.append_unfinished = false;
+        if let Some(header) = &mut self.header {
+            header.numbered += 1;
+            // The record is on disk and would be replayed, so this can't fail the
+            // write. The count stays behind until the next one, no worse.
+            if let Err(error) = self.write_header() {
+                tracing::warn!(
+                    target: "s3db::lsm",
+                    path = %self.path.display(),
+                    error = format!("{error:#}"),
+                    "couldn't count the last record in the log's header, so losing it would go unnoticed"
+                );
+            }
+        }
         Ok(())
+    }
+
+    /// What appending `record` adds to the file.
+    fn frame_for(&self, record: &[u8]) -> Result<Vec<u8>> {
+        let Some(header) = &self.header else {
+            return seal_frame(&self.cipher, &self.aad, record);
+        };
+        let mut numbered = Vec::with_capacity(NUMBER_LEN + record.len());
+        numbered.push(TAG_NUMBERED);
+        numbered.extend_from_slice(&(header.numbered + 1).to_le_bytes());
+        numbered.extend_from_slice(record);
+        let frame = seal_frame(&self.cipher, &self.aad, &numbered)?;
+        if self.intact_len > 0 {
+            return Ok(frame);
+        }
+        // Together, so that a log's first write takes no more syncs than others.
+        let mut start = seal_frame(&self.cipher, &self.aad, &header.to_record())?;
+        start.extend_from_slice(&frame);
+        Ok(start)
+    }
+
+    /// Writes the header over the one the file has: every cipher that opens that
+    /// one seals to the same length. It lies within the first sector, which a disk
+    /// writes whole or not at all.
+    ///
+    /// Blocking, and so impossible to cancel: landing later, it could hide a newer
+    /// one. It only reaches the page cache.
+    fn write_header(&mut self) -> Result<()> {
+        let Some(header) = self.header.filter(|_| self.intact_len > 0) else {
+            return Ok(());
+        };
+        let frame = seal_frame(&self.cipher, &self.aad, &header.to_record())?;
+        self.head
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| self.head.write_all(&frame))
+            .with_context(|| format!("writing the header of WAL {}", self.path.display()))
     }
 
     /// Removes whatever an append that failed or was cancelled left behind.
@@ -575,6 +756,7 @@ impl Wal {
             .await
             .with_context(|| format!("truncating WAL {}", self.path.display()))?;
         self.intact_len = 0;
+        self.header = Some(Header::default());
         Ok(())
     }
 
@@ -590,12 +772,16 @@ impl Wal {
     /// append: its handle follows its file wherever a rename took it.
     pub async fn rotate(&mut self) -> Result<PathBuf> {
         self.discard_unfinished_append().await?;
+        // Folding takes the count from the file.
+        self.write_header()?;
         if let Some(folded) = fold_rotating_wal(&self.path, &self.cipher, &self.aad).await? {
             self.file = folded.file;
+            self.head = folded.head;
             self.intact_len = folded.len;
+            self.header = folded.header;
             self.dir_unsynced = true;
             self.ensure_dir_synced().await?;
-            retire_folded(&self.path, folded.dropped_bytes).await?;
+            retire_folded(&self.path, folded.lost).await?;
         }
         let rotating = rotating_path(&self.path);
         self.dir_unsynced = true;
@@ -608,8 +794,10 @@ impl Wal {
         let file = options
             .open(&self.path)
             .with_context(|| format!("reopening WAL {}", self.path.display()))?;
+        self.head = open_head(&self.path)?;
         self.file = fs::File::from_std(file);
         self.intact_len = 0;
+        self.header = Some(Header::default());
         self.ensure_dir_synced().await?;
         Ok(rotating)
     }
@@ -631,13 +819,23 @@ struct DecodedLog {
     /// one when a flush was interrupted; empty in an empty log.
     follows: Vec<Generation>,
     intact_len: usize,
+    /// `None` in the log of an older version, and in one with no whole frame.
+    header: Option<Header>,
+    /// Where the first frame after the header starts.
+    frames_at: usize,
+    /// How many whole frames there are, the header aside.
+    records: u64,
+    /// How many acknowledged records the header counts past the last one here.
+    missing: u64,
 }
 
 /// `path` only names the log in errors.
 fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<DecodedLog> {
     let mut rows = BTreeMap::new();
     let mut follows = Vec::new();
-    let mut pos = 0usize;
+    let (header, frames_at) = read_header(bytes, cipher, aad).map_or((None, 0), |(header, at)| (Some(header), at));
+    let mut records = 0u64;
+    let mut pos = frames_at;
     while pos < bytes.len() {
         let tail = &bytes[pos..];
         let Some(frame) = next_frame(tail) else {
@@ -673,8 +871,24 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
                 ))));
             }
         };
+        let (number, record) = split_number(&record);
+        let in_order = match &header {
+            // A log without a header has no numbers either.
+            None => number.is_none(),
+            // Carried over with the number each had in the file it was in.
+            Some(header) if records < header.carried => true,
+            Some(header) => number == Some(records - header.carried + 1),
+        };
+        crate::error::check!(
+            Corrupt,
+            in_order,
+            "WAL {} has a record at byte {pos} that doesn't follow the one before it: others are missing or out of \
+             place. Refusing to replay it rather than silently dropping acknowledged writes.",
+            path.display()
+        );
         pos += frame.consumed;
-        match parse_record(&record) {
+        records += 1;
+        match parse_record(record) {
             Some((_consumed, Record::Row(key, value))) => {
                 if follows.is_empty() {
                     follows.push(Generation::default());
@@ -685,7 +899,7 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
             // A frame that opened but doesn't parse can't come from a
             // partial write (the AEAD tag covers the whole record), so
             // this is a real inconsistency rather than the crash case.
-            None => crate::error::fail!(
+            Some((_, Record::Header(_))) | None => crate::error::fail!(
                 Corrupt,
                 "WAL {} holds a sealed frame that isn't a valid record",
                 path.display()
@@ -696,6 +910,10 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
         rows,
         follows,
         intact_len: pos,
+        header,
+        frames_at,
+        records,
+        missing: header.map_or(0, |header| header.records().saturating_sub(records)),
     })
 }
 
@@ -790,7 +1008,7 @@ fn holds_intact_frame(tail: &[u8], cipher: &Cipher, aad: &str) -> bool {
                 frame.sealed.len() <= ALWAYS_TRIED_FRAME_LEN || can_follow_a_frame(&tail[at + frame.consumed..])
             })
             .and_then(|frame| cipher.open(aad, frame.sealed).ok())
-            .is_some_and(|record| parse_record(&record).is_some_and(|(consumed, ..)| consumed == record.len()))
+            .is_some_and(|record| parse_whole_record(&record).is_some())
     })
 }
 
@@ -819,6 +1037,22 @@ fn next_frame(buf: &[u8]) -> Option<Frame<'_>> {
 enum Record {
     Row(LsmKey, MemValue),
     Mark(Generation),
+    Header(Header),
+}
+
+/// The number of an opened record, `None` if it has none, and the record itself.
+fn split_number(opened: &[u8]) -> (Option<u64>, &[u8]) {
+    match opened.split_first_chunk::<NUMBER_LEN>() {
+        Some(([TAG_NUMBERED, number @ ..], record)) => (Some(u64::from_le_bytes(*number)), record),
+        _ => (None, opened),
+    }
+}
+
+/// What an opened frame holds, numbered or not, if it is all one record.
+fn parse_whole_record(opened: &[u8]) -> Option<Record> {
+    let (_, record) = split_number(opened);
+    let (consumed, parsed) = parse_record(record)?;
+    (consumed == record.len()).then_some(parsed)
 }
 
 /// Parses one record from the start of `buf`, returning it and the bytes it
@@ -835,6 +1069,14 @@ fn parse_record(buf: &[u8]) -> Option<(usize, Record)> {
             writer: u64::from_le_bytes(*rest.first_chunk::<8>()?),
         };
         return Some((MARK_LEN, Record::Mark(generation)));
+    }
+    if tag == TAG_HEADER {
+        let (carried, rest) = rest.split_first_chunk::<8>()?;
+        let header = Header {
+            carried: u64::from_le_bytes(*carried),
+            numbered: u64::from_le_bytes(*rest.first_chunk::<8>()?),
+        };
+        return Some((HEADER_LEN, Record::Header(header)));
     }
     let key_len = u32::from_le_bytes(rest.get(0..4)?.try_into().ok()?) as usize;
     let rest = &rest[4..];

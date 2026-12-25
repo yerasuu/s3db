@@ -350,9 +350,10 @@ Flush before handing a table over to another machine. A log left with unflushed 
 
 ```rust
 let log = Table::read_log(&old_config).await?;
-if log.unreadable_bytes > 0 {
-    // The end of the file is not a whole record: a write a crash interrupted, or damage.
+if log.missing_records > 0 {
+    // The file lost that many acknowledged writes at its end: these rows may be out of date.
 }
+// `log.unreadable_bytes` alone is a write that a crash interrupted, which nobody was told had landed.
 let mut conflicts = Vec::new();
 for (key, value) in log.rows {
     match (table.get(&key).await?, value) {
@@ -366,6 +367,8 @@ table.flush().await?;
 ```
 
 A key the table doesn't have may also have been deleted since. The library never removes a refused log: delete `wal_path` and `<wal_path>.rotating`, if there is one, when you no longer need them. Read it before `forget_key` drops the key it was written under. A log damaged before its end is an `ErrorKind::Corrupt` and returns nothing.
+
+The log counts its records, so `Table::open` refuses one that lost acknowledged writes, wherever it was cut. Not noticed: the loss of only the last write when the power also went right after it, a log emptied, deleted or cut within its first bytes, and an older copy of the whole file. A log begun by v0.7.x or older has no count until the next flush.
 
 The WAL takes one writable handle at a time: a second `Table::open` on the same `wal_path`, in this process or another, fails until the first is dropped. The lock is an advisory one on a `<wal_path>.lock` file, which is left in place on purpose; do not delete it while the table is open. On a filesystem without file locks the table opens anyway, with a warning and without this check.
 

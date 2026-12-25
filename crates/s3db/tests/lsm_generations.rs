@@ -586,7 +586,7 @@ async fn the_log_of_a_replaced_writer_without_a_lease_is_refused() {
     }
 }
 
-/// The end of the file may be all that is left of a row that was acknowledged.
+/// Nothing is lost by a refusal, not even what no table would replay.
 #[tokio::test]
 async fn a_refused_log_keeps_its_incomplete_end() {
     let dir = tempfile::tempdir().unwrap();
@@ -594,14 +594,18 @@ async fn a_refused_log_keeps_its_incomplete_end() {
     let (a, b) = (Host::new(&bucket, dir.path(), "a"), Host::new(&bucket, dir.path(), "b"));
     let table = a.open().await;
     put(&table, "first", "v").await;
+    let mut log = std::fs::read(&a.wal).unwrap();
     put(&table, "second", "v").await;
     drop(table);
-    let mut log = std::fs::read(&a.wal).unwrap();
-    log.truncate(log.len() - 3);
+    // As a crash leaves it: with the start it had before that write, which
+    // doesn't count it.
+    let whole = std::fs::read(&a.wal).unwrap();
+    log.extend_from_slice(&whole[log.len()..whole.len() - 3]);
     std::fs::write(&a.wal, &log).unwrap();
 
     drop(b.open().await);
-    a.refusal().await;
+    let refused = Table::open(a.config(), WriterAccess::SingleProcess).await;
+    assert_replaced(refused);
     assert_eq!(std::fs::read(&a.wal).unwrap(), log);
 }
 

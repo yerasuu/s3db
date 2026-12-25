@@ -1,6 +1,6 @@
 //! LSM logs as versions before the marks wrote them, which no public call does
-//! any more: rows only, and keys of any length. The format is in `lsm::wal`'s
-//! module doc.
+//! any more: rows only, without numbers, and keys of any length. The format is in
+//! `lsm::wal`'s module doc.
 
 use s3db::{Cipher, CompressionStrategy};
 

@@ -129,13 +129,22 @@ impl Backend for Gated {
     }
 }
 
-/// A log holding `a` and `b`, plus the offset `b`'s frame starts at.
+/// Puts `key`, and returns the log as it was right before that write was
+/// acknowledged, when it is all there and not counted yet. Also where it starts.
+async fn put_unacknowledged(table: &Table, dir: &Path, key: &[u8], value: Vec<u8>) -> (Vec<u8>, usize) {
+    let mut log = std::fs::read(wal_path(dir)).unwrap();
+    let last_frame = log.len();
+    table.put(key.to_vec(), value).await.unwrap();
+    log.extend_from_slice(&std::fs::read(wal_path(dir)).unwrap()[last_frame..]);
+    (log, last_frame)
+}
+
+/// A log holding `a` and an unacknowledged `b`, plus the offset `b`'s frame
+/// starts at.
 async fn log_with_two_rows(dir: &Path) -> (Vec<u8>, usize) {
     let table = open(dir).await;
     table.put(b"a".to_vec(), vec![1; 64]).await.unwrap();
-    let second_frame = std::fs::read(wal_path(dir)).unwrap().len();
-    table.put(b"b".to_vec(), vec![2; 64]).await.unwrap();
-    (std::fs::read(wal_path(dir)).unwrap(), second_frame)
+    put_unacknowledged(&table, dir, b"b", vec![2; 64]).await
 }
 
 #[tokio::test]
@@ -183,21 +192,19 @@ async fn a_damaged_length_before_acknowledged_rows_is_refused_and_the_log_left_a
     }
 }
 
-/// `a`, then `b` with a value long enough to span several disk sectors, plus
-/// the offset `b`'s frame starts at.
+/// `a`, then an unacknowledged `b` with a value long enough to span several disk
+/// sectors, plus the offset `b`'s frame starts at.
 async fn log_with_a_long_last_row(dir: &Path) -> (Vec<u8>, usize) {
     let table = open(dir).await;
     table.put(b"a".to_vec(), vec![1; 64]).await.unwrap();
-    let last_frame = std::fs::read(wal_path(dir)).unwrap().len();
-    table.put(b"b".to_vec(), vec![2; 16 * 1024]).await.unwrap();
-    (std::fs::read(wal_path(dir)).unwrap(), last_frame)
+    put_unacknowledged(&table, dir, b"b", vec![2; 16 * 1024]).await
 }
 
 /// A power loss can persist the file's new size and only some of the pages of
 /// the write that grew it, and the others read back as zeros.
 #[tokio::test]
 async fn a_last_write_only_partly_on_disk_does_not_keep_the_table_from_opening() {
-    let whole = 4 + 24 + 1 + (1 + 4 + 1 + 4 + 16 * 1024) + 16;
+    let whole = 4 + 24 + 1 + (9 + 1 + 4 + 1 + 4 + 16 * 1024) + 16;
     for (name, missing) in [
         ("all but the length", 4..whole),
         ("its end", whole - 4096..whole),
@@ -850,10 +857,8 @@ async fn a_large_torn_tail_does_not_make_opening_slow() {
     let dir = tempfile::tempdir().unwrap();
     let table = open(dir.path()).await;
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
-    table.put(b"big".to_vec(), vec![7; 8 * 1024 * 1024]).await.unwrap();
+    let (log, _) = put_unacknowledged(&table, dir.path(), b"big", vec![7; 8 * 1024 * 1024]).await;
     drop(table);
-    // Before opening it again, which adds to the log after the large row.
-    let log = std::fs::read(wal_path(dir.path())).unwrap();
 
     let start = Instant::now();
     drop(open(dir.path()).await);
