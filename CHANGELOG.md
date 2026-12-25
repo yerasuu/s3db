@@ -4,6 +4,13 @@
 
 ### Breaking changes
 
+- `reindex`, on every kind of index, returns `Ok` when it finds damaged objects, no
+  longer the error of the first one. What was indexed stays in the counts, and the
+  damaged objects are in the new `ReindexReport::unreadable`, each an
+  `UnreadableObject` with its `key`, the `kind` of its error and the error as text.
+  **Check the new `ReindexReport::is_complete` where you only had `?`**: until it is
+  `true`, somebody else can claim a value that an entry has. The store failing is
+  still an error, and so is a `ShardedIndex` whose layout record is damaged.
 - `restore_collection` returns a `RestoreReport` instead of the `BackupManifest`,
   which is its `manifest` field. `undated_versions` counts the archived versions
   whose time the backup has lost to damage, until now only said in the log.
@@ -660,7 +667,7 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   Every `put`, `update` and `delete` of it failed. The record is written again.
 - `reindex`, on every kind of index: a damaged entry, or a damaged object in its place in
   the index, no longer leaves out the entries listed after it. They are indexed, and the
-  error of the first damaged one is returned at the end.
+  damaged ones are in `ReindexReport::unreadable`.
 - `MaintenanceScanner::run`: a damaged object in one collection, such as a tombstone, no
   longer keeps the collections after it from being swept and expired. The first such error
   is returned at the end.

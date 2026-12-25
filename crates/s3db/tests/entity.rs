@@ -504,7 +504,7 @@ async fn generic_code_can_spawn_the_operations_of_any_entity() {
 
     let found = tokio::spawn(async move {
         assert!(alice.claim_email(to.as_ref(), &cipher).await.unwrap());
-        Account::reindex_email(to.as_ref(), &cipher).await.unwrap();
+        let _ = Account::reindex_email(to.as_ref(), &cipher).await.unwrap();
         let found = Account::find_by_email(to.as_ref(), &cipher, "alice@example.com").await;
         assert!(alice.release_email(to.as_ref(), &cipher).await.unwrap());
         found.unwrap()

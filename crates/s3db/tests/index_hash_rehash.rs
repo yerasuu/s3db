@@ -51,7 +51,7 @@ async fn index_all(backend: &dyn Backend, cipher: &Cipher, hasher: &IndexHasher)
         .await
         .unwrap();
     assert!(report.conflicts.is_empty(), "{report:?}");
-    genres(hasher)
+    let _ = genres(hasher)
         .reindex(backend, cipher, &WORKS, |name: &str, work: &Work| {
             let name = name.to_string();
             work.genres
@@ -129,7 +129,7 @@ async fn a_rehash_moves_the_indexes_to_a_new_secret_and_directory() {
     assert_eq!(IndexHasher::open(&b, &c).await.unwrap().generation(), 1);
 
     // Interrupted after one index: readers of the current secret see no change.
-    slugs(&next)
+    let _ = slugs(&next)
         .reindex(&b, &c, &WORKS, |name: &str, work: &Work| {
             Some((work.slug.clone(), name.to_string()))
         })

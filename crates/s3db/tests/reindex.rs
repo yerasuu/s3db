@@ -3,8 +3,8 @@
 
 use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_collection, restore_collection};
 use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, Collection, Entity, LocalBackend, LocalEngine, LocalParams, MultiIndex,
-    ReindexReport, SecondaryIndex, Segment, ShardedIndex,
+    Backend, Cas, Cipher, CipherAlgorithm, Collection, Entity, ErrorKind, LocalBackend, LocalEngine, LocalParams,
+    MultiIndex, ReindexReport, SecondaryIndex, Segment, ShardedIndex,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -243,23 +243,31 @@ async fn a_large_collection_is_indexed_whole() {
     }
 }
 
-/// Going on without the entry would return a report that looks complete.
 #[tokio::test]
-async fn an_entry_that_cannot_be_indexed_is_an_error_naming_it() {
+async fn an_entry_with_a_value_the_index_does_not_take_is_an_error_naming_it() {
     let dir = tempfile::tempdir().unwrap();
     let b = local(dir.path());
     put_work(&b, "good", "good", &[]).await;
     put_work(&b, "slashed", "not/a/segment", &[]).await;
     let error = format!("{:#}", reindex_slugs(&b).await.unwrap_err());
     assert!(error.contains("slashed"), "{error}");
+}
 
+#[tokio::test]
+async fn a_damaged_entry_is_in_the_report_which_is_not_complete() {
     let dir = tempfile::tempdir().unwrap();
     let b = local(dir.path());
     put_work(&b, "good", "good", &[]).await;
     let key = WORKS.key("damaged").unwrap();
     let _ = b.put_cas(&key, b"not sealed".to_vec(), None).await.unwrap();
-    let error = format!("{:#}", reindex_slugs(&b).await.unwrap_err());
-    assert!(error.contains(&key), "{error}");
+    let report = reindex_slugs(&b).await.unwrap();
+    assert!(!report.is_complete());
+    assert_eq!((report.entities, report.indexed), (1, 1));
+    assert_eq!(report.unreadable.len(), 1, "{report:?}");
+    assert_eq!(
+        (&report.unreadable[0].key, report.unreadable[0].kind),
+        (&key, ErrorKind::Corrupt)
+    );
 }
 
 /// A server runs it as a task.

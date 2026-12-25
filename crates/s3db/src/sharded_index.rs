@@ -61,6 +61,7 @@
 use crate::backend::{Backend, Cas, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
+use crate::error::is_corrupt;
 use crate::hashed_copy::UnhashedClearReport;
 use crate::hashed_copy::clear::{Clear, Layout};
 use crate::index::Segment;
@@ -505,7 +506,7 @@ impl ShardedIndex {
     ///
     /// An index that lost everything, its layout record too, starts over
     /// unsharded: rebalance it again if it needs to be. With claims left but no
-    /// record, this fails like any other call.
+    /// record, or a damaged one, this fails like any other call.
     pub async fn reindex<T, P, I>(
         &self,
         backend: &dyn Backend,
@@ -529,11 +530,35 @@ impl ShardedIndex {
                     .with_context(|| format!("reindex: couldn't index entry {name:?}"));
                 match held {
                     Ok(held) => report.record(&name, raw, held),
-                    Err(error) => entities.go_on_past(error)?,
+                    Err(error) if is_corrupt(&error) => {
+                        let place = self.unreadable_place(backend, cipher, &raw).await?;
+                        entities.go_on_past(|| Ok(place), error)?;
+                    }
+                    Err(error) => return Err(error),
                 }
             }
         }
-        entities.finish(report)
+        Ok(entities.finish(report))
+    }
+
+    /// Which of the keys `raw` can live under has the object that can't be read.
+    ///
+    /// # Errors
+    ///
+    /// When it is the layout record: without it no value has a place.
+    async fn unreadable_place(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str) -> Result<String> {
+        let epoch = self.fetch_epoch(backend, cipher, Read::Uncached).await?;
+        for key in self.lookup_keys(raw, epoch)? {
+            let is_unreadable = match read_uncached(backend, &key).await {
+                Ok(stored) => stored.is_some_and(|(sealed, _)| open_entry(cipher, &key, &sealed).is_err()),
+                Err(error) => is_corrupt(&error),
+            };
+            if is_unreadable {
+                return Ok(key);
+            }
+        }
+        // It opens and doesn't hold a pointer of this index.
+        self.key_for(raw, epoch.prefix_bits)
     }
 
     /// Whether `raw` points at `value` once this returns, claiming it if it was

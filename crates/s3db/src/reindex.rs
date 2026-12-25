@@ -7,7 +7,7 @@
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::collection::Collection;
-use crate::error::is_corrupt;
+use crate::error::{UnreadableObject, is_corrupt};
 use crate::payload::get_json_uncached;
 use anyhow::Result;
 use serde::de::DeserializeOwned;
@@ -18,6 +18,7 @@ const REINDEX_PAGE: usize = 200;
 /// What one `reindex` did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
+#[must_use = "entries that weren't indexed are only reported here"]
 pub struct ReindexReport {
     /// Entries of the collection read.
     pub entities: u64,
@@ -26,6 +27,13 @@ pub struct ReindexReport {
     /// Unique values left as they were, because the index has them for something
     /// else. Always empty for a [`crate::MultiIndex`].
     pub conflicts: Vec<ReindexConflict>,
+    /// Damaged objects that left an entry without its index entry: the entry itself, or
+    /// what the index holds in its place. Such a place comes once for each entry that
+    /// has it, and the error says which. Repair or delete them and run this again: until
+    /// then somebody else can claim a value that one of those entries has.
+    ///
+    /// With a cipher of another passphrase that is every entry.
+    pub unreadable: Vec<UnreadableObject>,
 }
 
 /// A unique value an entry has and the index gives to another: either two
@@ -40,6 +48,11 @@ pub struct ReindexConflict {
 }
 
 impl ReindexReport {
+    /// `true` when every entry of the collection has its index entries.
+    pub fn is_complete(&self) -> bool {
+        self.conflicts.is_empty() && self.unreadable.is_empty()
+    }
+
     /// Counts what became of the claim of `raw` for the entry `name`.
     pub(crate) fn record(&mut self, name: &str, raw: String, held: bool) {
         if held {
@@ -60,8 +73,7 @@ pub(crate) struct Entities<'a> {
     names: std::vec::IntoIter<String>,
     after: Option<String>,
     listed_all: bool,
-    /// The first that couldn't be read or indexed for being damaged.
-    first_damaged: Option<anyhow::Error>,
+    unreadable: Vec<UnreadableObject>,
 }
 
 impl<'a> Entities<'a> {
@@ -73,29 +85,31 @@ impl<'a> Entities<'a> {
             names: Vec::new().into_iter(),
             after: None,
             listed_all: false,
-            first_damaged: None,
+            unreadable: Vec::new(),
         }
     }
 
-    /// Goes on past `error` if it is of a damaged object, which no other run gets past
-    /// either, so that it doesn't keep the entries after it out of the index.
+    /// Goes on past `error` if it is of a damaged object, the one at `key`. No other run
+    /// gets past it either, and it must not keep the entries after it out of the index.
+    /// `key` is only asked then: for a value the index doesn't take it fails, and with an
+    /// error that doesn't name the entry.
     ///
     /// # Errors
     ///
     /// Any other `error`, which says nothing of the rest.
-    pub(crate) fn go_on_past(&mut self, error: anyhow::Error) -> Result<()> {
+    pub(crate) fn go_on_past(&mut self, key: impl FnOnce() -> Result<String>, error: anyhow::Error) -> Result<()> {
         if !is_corrupt(&error) {
             return Err(error);
         }
         tracing::warn!(target: "s3db::reindex", collection = %self.collection.prefix, cause = %crate::redact::cause(error.as_ref()), "couldn't index a damaged entry, going on with the rest");
-        self.first_damaged.get_or_insert(error);
+        self.unreadable.push(UnreadableObject::new(key()?, &error));
         Ok(())
     }
 
-    /// `report`, or the error of the first damaged object: the report has no place for
-    /// those, and without them would look complete.
-    pub(crate) fn finish(self, report: ReindexReport) -> Result<ReindexReport> {
-        self.first_damaged.map_or(Ok(report), Err)
+    /// `report` with the damaged objects, without which it would look complete.
+    pub(crate) fn finish(self, report: ReindexReport) -> ReindexReport {
+        let unreadable = self.unreadable;
+        ReindexReport { unreadable, ..report }
     }
 
     pub(crate) async fn next<T: DeserializeOwned + Default>(&mut self) -> Result<Option<(String, T)>> {
@@ -105,7 +119,10 @@ impl<'a> Entities<'a> {
                 match get_json_uncached::<T>(self.backend, &key, self.cipher).await {
                     Ok((entity, Some(_))) => return Ok(Some((name, entity))),
                     Ok((_, None)) => {} // deleted since the listing
-                    Err(error) => self.go_on_past(error.context(format!("reindex: couldn't read {key}")))?,
+                    Err(error) => {
+                        let error = error.context(format!("reindex: couldn't read {key}"));
+                        self.go_on_past(|| Ok(key), error)?;
+                    }
                 }
             }
             if self.listed_all {

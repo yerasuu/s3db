@@ -407,13 +407,12 @@ impl SecondaryIndex {
     ///
     /// # Errors
     ///
-    /// When an entry can't be read or its value isn't one this index takes. The
+    /// When the store fails, or the value of an entry isn't one this index takes. The
     /// error names the entry; those listed before it are indexed, the rest aren't.
     ///
-    /// An entry that is damaged, or whose place in this index is
-    /// ([`crate::ErrorKind::Corrupt`]), is an error too, the first of them, but only once
-    /// all the others are indexed. Repair or delete it and run this again. Until then
-    /// somebody else can claim its value.
+    /// An entry that is damaged, or whose place in this index is, is no error and
+    /// doesn't stop the others: it is in [`ReindexReport::unreadable`], and the report
+    /// is not [complete](ReindexReport::is_complete).
     pub async fn reindex<T, P, I>(
         &self,
         backend: &dyn Backend,
@@ -437,11 +436,11 @@ impl SecondaryIndex {
                     .with_context(|| format!("reindex: couldn't index entry {name:?}"));
                 match held {
                     Ok(held) => report.record(&name, raw, held),
-                    Err(error) => entities.go_on_past(error)?,
+                    Err(error) => entities.go_on_past(|| self.key(&raw), error)?,
                 }
             }
         }
-        entities.finish(report)
+        Ok(entities.finish(report))
     }
 
     /// Whether `raw` points at `value` once this returns, claiming it if it was

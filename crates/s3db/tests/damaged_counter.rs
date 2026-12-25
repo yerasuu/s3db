@@ -16,8 +16,8 @@ use s3db::migrate::{migrate_entries, migrate_history, schema_state};
 use s3db::ttl::set_expiry;
 use s3db::{
     Backend, Cas, Cipher, Collection, ErrorKind, GcConfig, IndexHasher, LocalBackend, LocalEngine, LocalParams,
-    MultiIndex, PurgeState, ResilienceConfig, Rewrite, SecondaryIndex, Segment, ShardedIndex, build_resilient_backend,
-    put_json,
+    MultiIndex, PurgeState, ResilienceConfig, Rewrite, SecondaryIndex, Segment, ShardedIndex, UnreadableObject,
+    build_resilient_backend, put_json,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -48,6 +48,10 @@ fn damage(dir: &Path, key: &str) -> Vec<u8> {
     let was = std::fs::read(&counter).unwrap();
     std::fs::write(counter, b"garbage").unwrap();
     was
+}
+
+fn unreadable_keys(unreadable: &[UnreadableObject]) -> Vec<&str> {
+    unreadable.iter().map(|left| left.key.as_str()).collect()
 }
 
 async fn put(backend: &dyn Backend, cipher: &Cipher, collection: &Collection, name: &str, value: u32) {
@@ -587,7 +591,7 @@ async fn the_other_time_of_a_version_serves_when_the_usual_one_cannot_be_read() 
 }
 
 #[tokio::test]
-async fn a_reindex_goes_on_past_it_and_is_an_error_at_the_end() {
+async fn a_reindex_goes_on_past_it_and_reports_it() {
     let dir = tempfile::tempdir().unwrap();
     let backend = files(dir.path());
     let cipher = cipher();
@@ -600,35 +604,84 @@ async fn a_reindex_goes_on_past_it_and_is_an_error_at_the_end() {
     let sharded = ShardedIndex::new("idx", "sharded", Segment::Raw);
     let pointer = |name: &str, value: &u32| Some((value.to_string(), name.to_string()));
     let member = |name: &str, _: &u32| [("all".to_string(), name.to_string(), ())];
+    let sharded_place = "idx/sharded/0/1.json";
 
-    // The second time an entry of the index can't be read either.
+    // The second time the place of `b` in each index can't be read either.
     for is_index_damaged in [false, true] {
+        let places = ["idx/value/1.json", "idx/all/all/b.json", sharded_place];
         if is_index_damaged {
-            damage(dir.path(), "idx/value/1.json");
+            for place in places {
+                damage(dir.path(), place);
+            }
         }
         let reports = [
             unique.reindex(&backend, &cipher, &NOTES, pointer).await,
             shared.reindex(&backend, &cipher, &NOTES, member).await,
             sharded.reindex(&backend, &cipher, &NOTES, pointer).await,
         ];
-        for report in reports {
-            let error = report.unwrap_err();
-            assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
-            assert!(format!("{error:#}").contains("notes/a.json"), "{error:#}");
+        for (report, place) in reports.into_iter().zip(places) {
+            let report = report.unwrap();
+            assert!(!report.is_complete());
+            assert_eq!(report.entities, 2);
+            assert_eq!(report.indexed, 2 - u64::from(is_index_damaged));
+            let expected = &["notes/a.json", place][..1 + usize::from(is_index_damaged)];
+            assert_eq!(unreadable_keys(&report.unreadable), expected);
+            assert!(report.unreadable.iter().all(|left| left.kind == ErrorKind::Corrupt));
+            if is_index_damaged {
+                let error = &report.unreadable[1].error;
+                assert!(error.contains("couldn't index entry \"b\""), "{error}");
+            }
         }
     }
     let (found, _) = unique.resolve::<String>(&backend, &cipher, "2").await.unwrap();
     assert_eq!(found.as_deref(), Some("c"));
     let (found, _) = sharded.resolve::<String>(&backend, &cipher, "2").await.unwrap();
     assert_eq!(found.as_deref(), Some("c"));
-    assert_eq!(shared.members(&backend, &cipher, "all").await.unwrap(), ["b", "c"]);
 
     std::fs::write(counter(dir.path(), "notes/a.json"), was).unwrap();
-    let error = unique.reindex(&backend, &cipher, &NOTES, pointer).await.unwrap_err();
-    assert!(format!("{error:#}").contains("\"b\""), "{error:#}");
     let _ = backend.delete("idx/value/1.json").await.unwrap();
     let report = unique.reindex(&backend, &cipher, &NOTES, pointer).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
     assert_eq!((report.entities, report.indexed), (3, 3));
+}
+
+/// Without its layout no value has a place, so there is no index to report on.
+#[tokio::test]
+async fn a_reindex_fails_if_the_index_has_lost_its_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let cipher = cipher();
+    put(&backend, &cipher, &NOTES, "a", 1).await;
+    let sharded = || ShardedIndex::new("idx", "sharded", Segment::Raw);
+    sharded().begin_rebalance(&backend, &cipher).await.unwrap();
+    sharded().complete_rebalance(&backend, &cipher).await.unwrap();
+    damage(dir.path(), "idx/sharded/.shard-epoch.json");
+
+    let pointer = |name: &str, value: &u32| Some((value.to_string(), name.to_string()));
+    let failed = sharded().reindex(&backend, &cipher, &NOTES, pointer).await;
+    let error = failed.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+    assert!(format!("{error:#}").contains(".shard-epoch"), "{error:#}");
+}
+
+/// While a rebalance is halfway a value has two places, and the report has to say which
+/// of them to repair or delete.
+#[tokio::test]
+async fn a_reindex_during_a_rebalance_says_which_place_is_damaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let cipher = cipher();
+    put(&backend, &cipher, &NOTES, "a", 1).await;
+    let sharded = || ShardedIndex::new("idx", "sharded", Segment::Raw);
+    let pointer = |name: &str, value: &u32| Some((value.to_string(), name.to_string()));
+    let report = sharded().reindex(&backend, &cipher, &NOTES, pointer).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    let place = keys(&backend, "idx/sharded/").await.remove(0);
+    sharded().begin_rebalance(&backend, &cipher).await.unwrap();
+    damage(dir.path(), &place);
+
+    let report = sharded().reindex(&backend, &cipher, &NOTES, pointer).await.unwrap();
+    assert_eq!(unreadable_keys(&report.unreadable), [place.as_str()]);
 }
 
 #[tokio::test]

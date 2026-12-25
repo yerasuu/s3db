@@ -155,6 +155,30 @@ impl std::error::Error for Tagged {
     }
 }
 
+/// A stored object that a pass over many couldn't read, and so left as it was. The
+/// report of the pass has it, and isn't complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UnreadableObject {
+    pub key: String,
+    /// [`ErrorKind::Corrupt`], or [`ErrorKind::Config`] for a record that a newer version
+    /// of this crate wrote: nothing is wrong with that one, so don't delete it.
+    pub kind: ErrorKind,
+    /// The error with its causes, as text. Like the key it may quote names and indexed
+    /// values, so it is not for a log that isn't to have them.
+    pub error: String,
+}
+
+impl UnreadableObject {
+    pub(crate) fn new(key: String, error: &anyhow::Error) -> Self {
+        UnreadableObject {
+            key,
+            kind: ErrorKind::of(error),
+            error: format!("{error:#}"),
+        }
+    }
+}
+
 /// Whether `err` says that something is stored and can't be read, which no other
 /// attempt changes, instead of the store failing to answer.
 pub(crate) fn is_corrupt(err: &anyhow::Error) -> bool {
