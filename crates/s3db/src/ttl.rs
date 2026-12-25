@@ -164,11 +164,12 @@ impl Default for ExpiryConfig {
 #[non_exhaustive]
 #[must_use = "entries that couldn't be expired are only reported in `failures`"]
 pub struct ExpiryReport {
-    /// Entries removed.
+    /// Entries removed, also when it was a sweep that didn't finish that deleted one
+    /// and this one that cleared its markers.
     pub expired: u64,
     /// Due markers dropped without removing anything: the entry had been
-    /// re-scheduled to a later deadline, was already gone, or was written after
-    /// an unfinished sweep began deleting the one before it.
+    /// re-scheduled to a later deadline, was already gone when a sweep first came to
+    /// it, or was written after an unfinished sweep began deleting the one before it.
     pub stale_markers: u64,
     /// Due entries a soft expiry left in place because they can't be decrypted,
     /// so no copy could be kept. Every sweep counts them again and expires them
@@ -905,6 +906,8 @@ impl Purge<'_> {
                 }
             }
             let outcome = match entry_etag {
+                // Nor was there one when this claim was made, so no sweep removed it.
+                None if self.claim.entry_etag.is_none() => return self.drop_markers(&claim_etag).await,
                 None => SoftPurge::Confirmed(PurgeState::Purged),
                 Some(_) if config.soft && cipher.open(self.entry_key, &sealed).is_err() => {
                     return Ok(match self.unclaim(&claim_etag).await? {

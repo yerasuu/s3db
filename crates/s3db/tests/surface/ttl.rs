@@ -372,7 +372,8 @@ async fn an_expiry_on_a_nonexistent_entry_is_allowed_and_harmless() {
         .await
         .unwrap();
 
-    assert_eq!(report.expired, 1, "the marker fires and cleans itself up: {report:?}");
+    let counts = (report.expired, report.stale_markers);
+    assert_eq!(counts, (0, 1), "the marker fires and cleans itself up: {report:?}");
     assert_eq!(
         s3db::payload::list_all_keys(&backend, "sessions/.expiry/")
             .await

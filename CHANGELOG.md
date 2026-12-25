@@ -699,6 +699,8 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   If the sweep was one of v0.7.1 or older it is `UNIX_EPOCH`, since those don't store
   which deadline it was. It is `None` once that entry is gone, also for one written
   since under the same name.
+- TTL: a due name whose entry was already gone counts in
+  `ExpiryReport::stale_markers`, as documented, and no longer in `expired`.
 - TTL: an entry that couldn't be expired gets back the deadline it had. It could get
   an earlier one that had been replaced, if the marker of that one was still there.
 

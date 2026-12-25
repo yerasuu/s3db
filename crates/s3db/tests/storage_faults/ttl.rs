@@ -906,6 +906,20 @@ async fn a_deadline_set_again_is_met_without_conditional_deletes() {
     }
 }
 
+/// It was counted as an entry that the sweep had removed.
+#[tokio::test]
+async fn a_due_name_whose_entry_is_already_gone_did_not_expire() {
+    for config in [hard(), soft()] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = due_name_without_entry(dir.path()).await;
+
+        for stale in [1, 0] {
+            let report = sweep(&backend, &cipher, &config).await.unwrap();
+            assert_eq!((report.expired, report.stale_markers), (0, stale), "{report:?}");
+        }
+    }
+}
+
 /// `a` is due and was deleted without its deadline.
 async fn due_name_without_entry(root: &std::path::Path) -> (Arc<Faulty>, Arc<Cipher>) {
     let (backend, cipher) = due_entry(root).await;
@@ -931,7 +945,7 @@ async fn a_due_name_without_an_entry_is_done_with_without_conditional_deletes() 
                 .await
                 .unwrap();
             assert!(report.failures.is_empty(), "{claimed} {report:?}");
-            assert_eq!(report.expired, 1, "{claimed}");
+            assert_eq!((report.expired, report.stale_markers), (0, 1), "{claimed}");
             assert_eq!(expiry_of(&refusing, &cipher, &SESSIONS, "a").await.unwrap(), None);
             let left = list_all_keys(&refusing, "sessions/.expiry/").await.unwrap();
             assert_eq!(left, Vec::<String>::new());
