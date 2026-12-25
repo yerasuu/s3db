@@ -1,6 +1,6 @@
 use super::{
     BackupConsistency, BackupKind, BackupManifest, BackupOptions, Destination, Source, already_used, backup_prefix,
-    find_backup, manifest_key, recorded_names, write_over,
+    find_backup, manifest_key, write_over,
 };
 use crate::backend::{Backend, Cas, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
@@ -9,6 +9,7 @@ use crate::collection::{Collection, CreatedAt, StoredTimes, Tombstone};
 use crate::naming::validate_segment;
 use crate::payload::{list_all_keys, open_record, put_json};
 use crate::record_format::RecordFormat;
+use crate::record_keys;
 use crate::ttl;
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -190,7 +191,7 @@ pub async fn backup_collection(
     }
 
     let mut creation_times = 0;
-    for name in collection.created_names(src_backend).await? {
+    for name in record_keys::names(src_backend, &collection.created_prefix()).await? {
         let found = collection.find_creation(src_backend, &name).await?;
         let (creation, etag) = open_record::<CreatedAt>(&found.key, (found.sealed, found.etag), src_cipher)?;
         if etag.is_some() {
@@ -201,7 +202,7 @@ pub async fn backup_collection(
         }
     }
     let mut expiry_deadlines = 0;
-    for name in recorded_names(src_backend, &ttl::expiry_at_prefix(collection)).await? {
+    for name in record_keys::names(src_backend, &ttl::expiry_at_prefix(collection)).await? {
         if let Some(expiry) = ttl::expiry_to_back_up(src_backend, src_cipher, collection, &name).await? {
             let dest_key = ttl::expiry_at_key(&view, &name)?;
             write_record(dest, &dest_key, &expiry).await?;

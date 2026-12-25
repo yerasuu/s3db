@@ -45,6 +45,7 @@
 //! | Times of archived versions at `<version>.meta.json` | v0.1.0 on | Read, and written there still |
 //! | Times of archived versions at `<version>.time`, where the store refuses the usual key for its length | v0.8.0 on | Read. Older releases take those versions for ones without a time |
 //! | Creation times at `<prefix>/.created/<name>/.time`, where the store refuses `<name>.json` for its length | v0.8.0 on | Read. To older releases those entries have no creation time, and they can neither delete nor overwrite them there |
+//! | Deadlines and their markers at `<name>/.time` under `<prefix>/.expiry-at/` and `<prefix>/.expiry/<deadline>/`, where the store refuses `<name>.json` for its length | v0.8.0 on | Read. Older releases don't see them, so those entries don't expire there |
 //! | Archived versions that lost the record of their time | up to v0.7.1 | Read; `gc::sweep` dates them when it first sees them and prunes them later |
 //! | `.conf/snapshots/<random>.json`, a lease named by a random id alone | v0.1.0 to v0.7.1 | Read. One that can't be holds back all history pruning for [`crate::GcConfig::unreadable_lease_max_age`], from the first sweep that finds it. That is recorded under `.conf/snapshots-unreadable/` |
 //! | `.conf/snapshots/<opened>-<duration>-<random>.json` | v0.8.0 on | Read. One that can't be only holds back what its name says |

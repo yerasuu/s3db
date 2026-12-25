@@ -680,6 +680,12 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   more than 100 bytes after its last `/` and no recorded time costs one more read, and
   creating an entry with one up to two. Older releases don't read the new key: to them
   such an entry has no creation time.
+- `ttl::set_expiry`, `set_ttl`, `clear_expiry` and `expiry_of` work on those names too,
+  which they refused. Where the store refuses the usual keys, the deadline is at
+  `<prefix>/.expiry-at/<name>/.time` and its due marker at
+  `<prefix>/.expiry/<deadline>/<name>/.time`. Older releases don't see those, so there
+  such an entry doesn't expire. With more than 100 bytes after the last `/`, looking for a
+  deadline that isn't there costs one more read.
 - Of two deletes of different values of a name that ran at once and both died before
   recording theirs as done, `restore` brings back the later value and `gc::sweep` keeps
   its tombstone, by when each delete last found its value there. If the clocks of the two

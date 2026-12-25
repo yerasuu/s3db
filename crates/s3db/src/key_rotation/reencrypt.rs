@@ -13,6 +13,7 @@ use crate::migrate::rewrites::{OwedDelete, REWRITES_PER_OBJECT, all_made_of, sto
 use crate::migrate::{PendingRewrite, digest};
 use crate::payload::{MAX_OBJECT_BYTES, StoredObject, damaged_body, read_object};
 use crate::record_format::{decode_readable, ensure_known};
+use crate::record_keys;
 use crate::tombstones;
 use crate::txn::{ABORTED_PREFIX, AbortedAttempt, aborted_key, sealed_hash};
 use anyhow::Result;
@@ -503,7 +504,7 @@ struct ExpiryMark {
 /// The collection and the entry of a deadline's mark, by its key.
 fn expiry_mark_of(key: &str) -> Option<(&str, &str)> {
     let (collection, file) = key.split_once("/.expiry-at/")?;
-    Some((collection, file.strip_suffix(".json")?))
+    Some((collection, record_keys::name_in(file)?))
 }
 
 #[derive(Deserialize)]

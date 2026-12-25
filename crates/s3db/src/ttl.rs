@@ -42,14 +42,15 @@
 //! **Deadlines are stored in whole milliseconds.** One in between is rounded up,
 //! so an entry never expires before the time it was given.
 
-use crate::backend::{Backend, Cas, delete_entry, is_permanent};
+use crate::backend::{Backend, Cas, delete_entry, is_permanent, is_refused};
 use crate::cipher::Cipher;
 use crate::clock;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, SoftPurge, UPDATE_BASE_BACKOFF};
 use crate::naming::validate_path;
 use crate::ordinal;
-use crate::payload::{delete_best_effort, get_cached_record, get_record_or_default, put_json};
+use crate::payload::{delete_best_effort, get_record_or_default, open_record, put_json};
 use crate::record_format::{RecordFormat, decode_readable};
+use crate::record_keys::{self, Found, Layout, Read, may_lack_room};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -90,7 +91,8 @@ const CLAIMED_FOR_PURGE_MS: u64 = u64::MAX;
 const CLEARED_MS: u64 = u64::MAX - 1;
 
 /// One entry's current deadline as it is stored, at
-/// `<prefix>/.expiry-at/<name>.json`. [`expiry_of`] reads it.
+/// `<prefix>/.expiry-at/<name>.json`, or where [`crate::record_keys`] says if that
+/// key is refused. [`expiry_of`] reads it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ExpiryAt {
     pub(crate) expires_at_ms: u64,
@@ -194,23 +196,28 @@ fn due_prefix(collection: &Collection) -> String {
     format!("{}/.expiry/", collection.prefix)
 }
 
-fn due_key(collection: &Collection, name: &str, expires_at_ms: u64) -> Result<String> {
+/// The due marker is in the same [`Layout`] as the deadline: what refuses the usual
+/// key of one refuses the other's, which ends the same way.
+fn due_key(collection: &Collection, name: &str, layout: Layout, expires_at_ms: u64) -> Result<String> {
     validate_path(name, "entity name")?;
-    Ok(format!(
-        "{}{}/{name}.json",
-        due_prefix(collection),
-        ordinal::encode_u64(expires_at_ms)
-    ))
+    let prefix = format!("{}{}/", due_prefix(collection), ordinal::encode_u64(expires_at_ms));
+    Ok(layout.key(&prefix, name))
 }
 
-/// Where [`expiry_at_key`] puts every entry's deadline.
+/// Where every entry's deadline is.
 pub(crate) fn expiry_at_prefix(collection: &Collection) -> String {
     format!("{}/.expiry-at/", collection.prefix)
 }
 
 pub(crate) fn expiry_at_key(collection: &Collection, name: &str) -> Result<String> {
     validate_path(name, "entity name")?;
-    Ok(format!("{}{name}.json", expiry_at_prefix(collection)))
+    Ok(Layout::Usual.key(&expiry_at_prefix(collection), name))
+}
+
+/// What is stored as the deadline of `name`, and where.
+async fn find_deadline(backend: &dyn Backend, collection: &Collection, name: &str, how: Read) -> Result<Found> {
+    validate_path(name, "entity name")?;
+    record_keys::find(backend, &expiry_at_prefix(collection), name, how).await
 }
 
 /// Schedules `name` for removal at or after `expires_at`.
@@ -251,12 +258,42 @@ pub(crate) async fn set_expiry_ms(
     name: &str,
     expires_at_ms: u64,
 ) -> Result<()> {
-    let reverse_key = expiry_at_key(collection, name)?;
+    let found = find_deadline(backend, collection, name, Read::Uncached).await?;
+    let is_new = found.etag.is_none() && found.layout == Layout::Usual;
+    match set_found(backend, cipher, collection, name, expires_at_ms, found).await {
+        // Not every store refuses to read a key that it refuses to write.
+        Err(error) if is_new && may_lack_room(name) && is_refused(&error) => {
+            let absent = Found {
+                layout: Layout::Short,
+                key: Layout::Short.key(&expiry_at_prefix(collection), name),
+                sealed: Vec::new(),
+                etag: None,
+            };
+            set_found(backend, cipher, collection, name, expires_at_ms, absent).await
+        }
+        set => set,
+    }
+}
+
+/// [`set_expiry_ms`] over what was found stored.
+async fn set_found(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    name: &str,
+    expires_at_ms: u64,
+    found: Found,
+) -> Result<()> {
+    let Found {
+        layout,
+        key: reverse_key,
+        sealed,
+        etag,
+    } = found;
     let entry_key = collection.key(name)?;
 
-    let new_due = due_key(collection, name, expires_at_ms)?;
-    let (mut previous_value, mut reverse_etag) =
-        get_record_or_default::<ReverseMarker>(backend, &reverse_key, cipher).await?;
+    let new_due = due_key(collection, name, layout, expires_at_ms)?;
+    let (mut previous_value, mut reverse_etag) = open_record::<ReverseMarker>(&reverse_key, (sealed, etag), cipher)?;
     // CAS-with-reread, not a single blind attempt: a `Cas::Conflict` means a
     // concurrent `set_expiry`/`clear_expiry` (or `expire_due`'s own claim,
     // see `CLAIMED_FOR_PURGE_MS`) changed this name's reverse marker since
@@ -296,7 +333,13 @@ pub(crate) async fn set_expiry_ms(
             && previous_value.claim.is_none()
             && previous_value.expires_at_ms != expires_at_ms
         {
-            Some(DueMarkerSeen::read(backend, due_key(collection, name, previous_value.expires_at_ms)?).await?)
+            Some(
+                DueMarkerSeen::read(
+                    backend,
+                    due_key(collection, name, layout, previous_value.expires_at_ms)?,
+                )
+                .await?,
+            )
         } else {
             None
         };
@@ -443,8 +486,13 @@ async fn is_claimed(
     if marker.claim.is_some() || marker.expires_at_ms != CLAIMED_FOR_PURGE_MS {
         return Ok(marker.claim.is_some());
     }
-    let never = due_key(collection, name, CLAIMED_FOR_PURGE_MS)?;
-    Ok(backend.get_uncached(&never).await?.1.is_none())
+    let never = format!(
+        "{}{}/",
+        due_prefix(collection),
+        ordinal::encode_u64(CLAIMED_FOR_PURGE_MS)
+    );
+    let due = record_keys::find(backend, &never, name, Read::Uncached).await?;
+    Ok(due.etag.is_none())
 }
 
 /// Whether the entry a claim covers is no longer stored, so that all the claim
@@ -518,7 +566,8 @@ pub async fn expiry_of(
 ) -> Result<Option<SystemTime>> {
     // As what is stored there, not as `ExpiryAt`, which takes any record with a
     // deadline in it, one of a later format included.
-    let (marker, etag) = get_cached_record::<ReverseMarker>(backend, &expiry_at_key(collection, name)?, cipher).await?;
+    let Found { key, sealed, etag, .. } = find_deadline(backend, collection, name, Read::Cached).await?;
+    let (marker, etag) = open_record::<ReverseMarker>(&key, (sealed, etag), cipher)?;
     if etag.is_none() {
         return Ok(None);
     }
@@ -537,8 +586,8 @@ pub(crate) async fn expiry_to_back_up(
     collection: &Collection,
     name: &str,
 ) -> Result<Option<ExpiryAt>> {
-    let (marker, etag) =
-        get_record_or_default::<ReverseMarker>(backend, &expiry_at_key(collection, name)?, cipher).await?;
+    let Found { key, sealed, etag, .. } = find_deadline(backend, collection, name, Read::Uncached).await?;
+    let (marker, etag) = open_record::<ReverseMarker>(&key, (sealed, etag), cipher)?;
     if etag.is_none() {
         return Ok(None);
     }
@@ -559,8 +608,7 @@ pub(crate) async fn restore_expiry(
     name: &str,
     backed_up: Option<u64>,
 ) -> Result<()> {
-    let key = expiry_at_key(collection, name)?;
-    let (sealed, etag) = backend.get_uncached(&key).await?;
+    let Found { key, sealed, etag, .. } = find_deadline(backend, collection, name, Read::Uncached).await?;
     // Failing over one that can't be read would leave the restore unfinished for
     // good, and it is being replaced anyway. A `Conflict` is another one's, read
     // again below. One of a later format is not damage, and stays. It is written
@@ -594,10 +642,15 @@ pub(crate) async fn restore_expiry(
 /// `name` may still expire; call this again. It also fails once a sweep has
 /// begun deleting the entry, which is then past saving.
 pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &Collection, name: &str) -> Result<()> {
-    let reverse_key = expiry_at_key(collection, name)?;
     let entry_key = collection.key(name)?;
     for _ in 0..MAX_UPDATE_ATTEMPTS {
-        let (current, etag) = get_record_or_default::<ReverseMarker>(backend, &reverse_key, cipher).await?;
+        let Found {
+            layout,
+            key: reverse_key,
+            sealed,
+            etag,
+        } = find_deadline(backend, collection, name, Read::Uncached).await?;
+        let (current, etag) = open_record::<ReverseMarker>(&reverse_key, (sealed, etag), cipher)?;
         let Some(etag) = etag else { return Ok(()) };
         if current.expires_at_ms == CLEARED_MS {
             // Only where that is conditional, see `CLEARED_MS`.
@@ -617,7 +670,7 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
         // Conditional, so that a sweep claiming the entry since that read is
         // noticed. Only this marker decides: without it, a due marker left
         // behind is stale and the sweep drops it.
-        let due = DueMarkerSeen::read(backend, due_key(collection, name, current.expires_at_ms)?).await?;
+        let due = DueMarkerSeen::read(backend, due_key(collection, name, layout, current.expires_at_ms)?).await?;
         let cancelled = match backend.delete_cas(&reverse_key, &etag).await {
             Err(e) if is_permanent(&e) => put_cleared(backend, cipher, &reverse_key, &etag).await?,
             outcome => outcome?,
@@ -658,8 +711,7 @@ pub(crate) async fn has_expiry_record(
     collection: &Collection,
     name: &str,
 ) -> Result<bool> {
-    let key = expiry_at_key(collection, name)?;
-    let (sealed, etag) = backend.get_uncached(&key).await?;
+    let Found { key, sealed, etag, .. } = find_deadline(backend, collection, name, Read::Uncached).await?;
     let cleared = || {
         let plain = cipher.open(&key, &sealed).ok()?;
         let marker = decode_readable::<ReverseMarker>(&key, &plain).ok()??;
@@ -770,10 +822,15 @@ async fn expire_one(
     name: &str,
     config: &ExpiryConfig,
 ) -> Result<DueMarker> {
-    let reverse_key = expiry_at_key(collection, name)?;
     let entry_key = collection.key(name)?;
     let due_marker = DueMarkerSeen::read(backend, due_marker.to_string()).await?;
-    let (current, etag) = get_record_or_default::<ReverseMarker>(backend, &reverse_key, cipher).await?;
+    let Found {
+        layout,
+        key: reverse_key,
+        sealed,
+        etag,
+    } = find_deadline(backend, collection, name, Read::Uncached).await?;
+    let (current, etag) = open_record::<ReverseMarker>(&reverse_key, (sealed, etag), cipher)?;
     let Some(etag) = etag else {
         // Cleared, or never existed.
         return due_marker.drop_stale(backend, cipher, &reverse_key, deadline).await;
@@ -793,6 +850,7 @@ async fn expire_one(
         name,
         due_marker,
         deadline,
+        layout,
         reverse_key: &reverse_key,
         entry_key: &entry_key,
         resumed: claimed,
@@ -840,6 +898,7 @@ struct Purge<'a> {
     due_marker: DueMarkerSeen,
     /// The one `due_marker` is filed under.
     deadline: u64,
+    layout: Layout,
     reverse_key: &'a str,
     entry_key: &'a str,
     /// The claim was started by an earlier sweep, which may have deleted the
@@ -963,7 +1022,7 @@ impl Purge<'_> {
     async fn unclaim(&self, claim_etag: &str) -> Result<Cas> {
         // The due marker that led here may be a stale one of another deadline.
         let deadline = self.claim.deadline_ms.unwrap_or(self.deadline);
-        let due_key = due_key(self.collection, self.name, deadline)?;
+        let due_key = due_key(self.collection, self.name, self.layout, deadline)?;
         let marker = ReverseMarker {
             format: RecordFormat::CURRENT,
             expires_at_ms: deadline,
@@ -1013,6 +1072,6 @@ fn parse_due_key(key: &str, prefix: &str) -> Option<(u64, String)> {
     let rest = key.strip_prefix(prefix)?;
     let (bucket, name_and_suffix) = rest.split_once('/')?;
     let deadline = ordinal::decode_u64(bucket)?;
-    let name = name_and_suffix.strip_suffix(".json")?;
+    let name = record_keys::name_in(name_and_suffix)?;
     Some((deadline, name.to_string()))
 }

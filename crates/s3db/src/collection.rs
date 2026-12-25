@@ -7,7 +7,6 @@ use crate::backend::{Backend, Cas, delete_entry, is_permanent};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::creation_times::CreationRecord;
 use crate::error::ErrorKind;
 use crate::history_times::{TimeRecord, TimesOrigin, dated_version};
 use crate::migrate::rewrites::{Deleted, Lineage, lineage};
@@ -17,6 +16,7 @@ use crate::payload::{
     open_record, put_json,
 };
 use crate::record_format::{RecordFormat, decode_readable, ensure_known};
+use crate::record_keys::{self, Found};
 use crate::tombstones::{self, Filed, Filings};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
@@ -208,7 +208,7 @@ pub(crate) struct HistoryObject<'a> {
     pub(crate) is_timestamp: bool,
 }
 
-/// Companion record under `{prefix}/.created/` -- see [`crate::creation_times`] and
+/// Companion record under `{prefix}/.created/` -- see [`crate::record_keys`] and
 /// [`Collection::put`]/[`Collection::created_at`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct CreatedAt {
@@ -641,7 +641,7 @@ impl Collection {
     async fn record_created_at(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, at_ms: u64) {
         let recorded = async {
             for attempt in 0..MAX_UPDATE_ATTEMPTS {
-                let CreationRecord { key, sealed, etag } = self.find_creation(backend, name).await?;
+                let Found { key, sealed, etag, .. } = self.find_creation(backend, name).await?;
                 let (record, etag) = open_record::<CreatedAt>(&key, (sealed, etag), cipher)?;
                 if etag.is_none() || record.last() >= at_ms {
                     return Ok(());
@@ -684,7 +684,7 @@ impl Collection {
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
-    ) -> Result<(Option<CreatedAt>, CreationRecord)> {
+    ) -> Result<(Option<CreatedAt>, Found)> {
         let found = self.find_creation(backend, name).await?;
         let record = match cipher.open(&found.key, &found.sealed) {
             Ok(plain) => decode_readable(&found.key, &plain)?,
@@ -751,7 +751,7 @@ impl Collection {
         cipher: &Cipher,
         name: &str,
     ) -> Result<Option<CreatedAt>> {
-        let CreationRecord { key, sealed, etag } = self.find_creation_cached(backend, name).await?;
+        let Found { key, sealed, etag, .. } = self.find_creation_cached(backend, name).await?;
         let (record, etag) = open_record::<CreatedAt>(&key, (sealed, etag), cipher)?;
         Ok(etag.map(|_| record))
     }
@@ -765,7 +765,7 @@ impl Collection {
         cipher: &Cipher,
         name: &str,
     ) -> Result<Option<u64>> {
-        let CreationRecord { key, sealed, etag } = self.find_creation(backend, name).await?;
+        let Found { key, sealed, etag, .. } = self.find_creation(backend, name).await?;
         let (record, etag) = open_record::<CreatedAt>(&key, (sealed, etag), cipher)?;
         Ok(etag.map(|_| record.last()))
     }
@@ -1612,7 +1612,7 @@ impl Collection {
                 return;
             }
             let names = if by_creation {
-                self.created_names(backend).await
+                record_keys::names(backend, &self.created_prefix()).await
             } else {
                 self.list_history_names(backend).await
             };
