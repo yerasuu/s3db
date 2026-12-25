@@ -76,19 +76,50 @@
 //! those [`crate::recover_stale_updates`] finishes leave no intent here; they
 //! still get the read-back above.
 //!
-//! What it can't rule out: a write whose outcome stayed unknown (every attempt
+//! - A creation whose value the key's history already holds is not replayed: the
+//!   write landed, its reply was lost, and the value was overwritten or deleted
+//!   since. [`crate::Collection`] archives a value before replacing or deleting it,
+//!   under the etag it had, and on `s3`/`r2` that etag is the MD5 of the body. Every
+//!   sealed body has a nonce of its own, so no other write leaves that version. If
+//!   the history can't be read for a reason that may pass, the creation stays
+//!   queued.
+//!
+//! What it can't rule out: a creation whose outcome stayed unknown (every attempt
 //! at the remote call failed without an answer and so did the read-back, or the
 //! process died or the call was cancelled mid-request) that did land, and whose
-//! key another process deleted before the next sweep. It looks the same as one
-//! that never reached the store and is still owed, so it stays queued. The
-//! backend keeps no record of a deletion, so the replay of an `expected_etag =
-//! None` ("must not exist") write finds the key absent and creates it again. A
-//! replay whose `expected_etag` is a version the key returns to with the same
-//! etag (identical bytes on a content-hashed etag) also applies again; sealed
-//! bodies carry a random nonce, so that needs an unencrypted caller. And a
-//! caller that got an error and retried the write itself may see it applied
-//! twice, once by its retry and once by the replay; that is the delivery
-//! guarantee this module gives.
+//! key another process deleted before the next sweep without leaving that version
+//! behind. It looks the same as one that never reached the store and is still
+//! owed, so it stays queued, and its replay finds the key absent and creates it
+//! again. That is the case of:
+//!
+//! - a key that no `Collection` deletes: an index claim, a
+//!   [`crate::collection::Singleton`], a blob, a direct [`Backend::delete`];
+//! - [`crate::Collection::delete_without_archive`], and an expiry that isn't `soft`;
+//! - an entry that [`crate::key_rotation::reencrypt`] or [`crate::migrate`] stored
+//!   again before the delete, under another etag;
+//! - a version already removed, by [`crate::GcConfig::history_max_age`] or
+//!   [`crate::Collection::forget_history_version`]: keep history for longer than
+//!   writes stay queued;
+//! - a store whose etags aren't the MD5 of the body, as S3 with SSE-KMS or SSE-C;
+//! - a collection whose suffix is neither `.json` nor starts with `/.`.
+//!
+//! Nor does it tell when a creation never landed because somebody else's got there
+//! first, if that value was deleted by the time of the sweep: the replay creates
+//! the key. A tombstone can't settle it. Its time is from the clock of whoever
+//! deleted, and one from just before the creation would pass for a later one, which
+//! would lose a write that is owed.
+//!
+//! The other way round, a caller that stores the very bytes of a sealed value that
+//! was already archived, through [`Backend::put_cas`] and not by sealing it again,
+//! can have that creation dropped if it fails and is left to the queue. Every drop
+//! for this reason is logged.
+//!
+//! An update has a narrower gap: a replay whose `expected_etag` is a version the
+//! key returns to with the same etag (identical bytes on a content-hashed etag)
+//! applies again, which takes a caller that stores bytes it didn't seal. And a
+//! caller that got an error and retried the write itself may see it applied twice,
+//! once by its retry and once by the replay; that is the delivery guarantee this
+//! module gives.
 //!
 //! Not run automatically: like [`crate::txn_update::recover_stale_updates`],
 //! calling [`SpooledBackend::recover_pending`] at startup and periodically is the
@@ -123,7 +154,9 @@
 //! and for files written before owners were named, which any backend adopts.
 
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage};
+use crate::collection::Collection;
 use anyhow::{Context, Result};
+use md5::{Digest, Md5};
 use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -465,6 +498,35 @@ async fn restore_modified(path: &Path, modified: SystemTime) {
     }
 }
 
+/// Where a [`Collection`] archives `body` once it is no longer the value of `key`,
+/// on a store whose etags are the MD5 of the body, quoted as S3 returns them.
+///
+/// The queue only has the key, which doesn't say where the collection's prefix
+/// ends, so there is one for each place it can. A wrong one finds nothing: no
+/// other body has that etag.
+fn archives_of(key: &str, body: &[u8]) -> Vec<String> {
+    let digest: String = Md5::digest(body).iter().map(|byte| format!("{byte:02x}")).collect();
+    let etag = format!("\"{digest}\"");
+    let mut archives = Vec::new();
+    for (end, _) in key.match_indices('/') {
+        let collection = Collection::new_owned(key[..end].to_string());
+        let rest = &key[end + 1..];
+        // No component of a name starts with a dot, so one that does is the suffix's.
+        let name = rest.split_once("/.").map(|(name, _)| name);
+        let Some(name) = name.or_else(|| rest.strip_suffix(".json")) else {
+            continue;
+        };
+        // What may be the bucket of `Collection::with_hash_prefix`.
+        let unhashed = name
+            .split_once('/')
+            .filter(|(bucket, _)| (4..=8).contains(&bucket.len()) && bucket.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|(_, name)| name);
+        let names = std::iter::once(name).chain(unhashed);
+        archives.extend(names.filter_map(|name| collection.history_key(name, &etag).ok()));
+    }
+    archives
+}
+
 /// The store `driver` writes to, if it is one that can tell.
 pub(crate) fn owner_of(driver: &dyn Backend) -> Option<String> {
     driver
@@ -665,6 +727,11 @@ impl SpooledBackend {
             Err(e) if !crate::backend::is_permanent(&e) => return Err(e),
             Ok(false) | Err(_) => {}
         }
+        // After the read above: a write gone by then had been archived by then.
+        if creates && self.is_archived(&pending.key, &pending.body).await? {
+            tracing::info!(target: "s3db::spool", key = %crate::redact::key(&pending.key), "a pending creation had landed and its value was replaced or deleted since: dropped");
+            return Ok(());
+        }
         let replayed = self
             .inner
             .put_cas(&pending.key, pending.body.clone(), pending.expected_etag.as_deref())
@@ -682,6 +749,21 @@ impl SpooledBackend {
     async fn holds(&self, key: &str, body: &[u8]) -> Result<bool> {
         let (stored, etag) = self.inner.get(key).await?;
         Ok(etag.is_some() && stored == body)
+    }
+
+    /// Whether `body` was once stored at `key` and archived when it was replaced or
+    /// deleted, see this module's doc comment. An error is one that may pass:
+    /// history that can't be read at all is no reason to keep a write for good.
+    async fn is_archived(&self, key: &str, body: &[u8]) -> Result<bool> {
+        for archive in archives_of(key, body) {
+            // Uncached, or an earlier look could hide what others have archived.
+            match self.inner.get_uncached(&archive).await {
+                Ok((_, Some(_))) => return Ok(true),
+                Err(e) if !crate::backend::is_permanent(&e) => return Err(e),
+                Ok((_, None)) | Err(_) => {}
+            }
+        }
+        Ok(false)
     }
 
     /// After the remote call failed: `true` if it landed anyway and its

@@ -83,6 +83,9 @@ lru = "0.19.2"
 sha2 = { version = "0.11.3", features = ["zeroize"] }
 # Already in the tree through `s3db-crypto`: `index_hash` names index entries by it.
 hmac = { version = "0.13.0", features = ["zeroize"] }
+# Already in the tree through the AWS SDK: not for security, `spool` finds by it the
+# etag that S3 gave a write whose reply was lost.
+md-5 = "0.11.0"
 redb = "5.0.1"
 tracing = "0.1.45"
 zeroize = { version = "1.9.2", features = ["serde"] }

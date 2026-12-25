@@ -418,6 +418,14 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   existed, so nothing was left to deliver, and `recover_pending` could create the
   key again after somebody deleted it. A creation that got no answer at all, as
   during an outage, is still queued.
+- `SpooledBackend`: a creation that got no answer but did land no longer comes back
+  if somebody else deleted the entry before `recover_pending` ran. On `s3`/`r2` it
+  looks for the value in the entry's history, where `Collection::delete`, `put` and
+  `update` leave it, and drops the queued write, with a log line, if it is there.
+  Creations that never reached the store are still delivered. It costs a read or
+  more per queued creation, one for each `/` in its key. Deletes that keep no
+  copy, such as `delete_without_archive` or those of index claims, stores with
+  SSE-KMS, and history already pruned are not covered: see the `spool` module.
 - `RetryBackend`: a `delete_cas` that had to be retried, and whose outcome can't be
   read back, is now an error. It was reported as `Cas::Conflict`, which says the key
   was not the expected version, so nothing was deleted by this call.
