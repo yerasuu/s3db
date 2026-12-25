@@ -882,6 +882,33 @@ async fn a_delete_does_not_stay_pending_over_a_record_it_can_do_without() {
     }
 }
 
+/// Nothing tells a wrong key or type from damage, so every entry is read and reported, and
+/// the index isn't touched.
+#[tokio::test]
+async fn a_reindex_with_another_key_or_type_reports_every_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let cipher = cipher();
+    for name in ["a", "b", "c"] {
+        put(&backend, &cipher, &NOTES, name, 1).await;
+    }
+    let index = SecondaryIndex::new("idx", "value", Segment::Raw);
+    let other = Cipher::derive("another passphrase", &[7; SALT_LEN]).unwrap();
+    let by_key = index.reindex(&backend, &other, &NOTES, |name: &str, value: &u32| {
+        Some((value.to_string(), name.to_string()))
+    });
+    let by_type = index.reindex(&backend, &cipher, &NOTES, |name: &str, value: &Vec<String>| {
+        Some((value.join(""), name.to_string()))
+    });
+    for report in [by_key.await.unwrap(), by_type.await.unwrap()] {
+        assert!(!report.is_complete());
+        assert_eq!((report.entities, report.indexed), (0, 0));
+        let all = ["notes/a.json", "notes/b.json", "notes/c.json"];
+        assert_eq!(unreadable_keys(&report.unreadable), all);
+    }
+    assert!(keys(&backend, "idx/").await.is_empty());
+}
+
 fn now_ms() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     now.as_millis().try_into().unwrap()
