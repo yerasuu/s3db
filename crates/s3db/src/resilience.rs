@@ -280,6 +280,14 @@ impl AsyncWrite for WatchedWriter<'_> {
     }
 }
 
+/// Whether another attempt would fail the same way: the store refuses the request,
+/// or it has the object and can't give it, as the `files` engine with a damaged
+/// version counter. The latter says nothing about the other objects, so it must
+/// not open the breaker for them either.
+fn is_final(err: &anyhow::Error) -> bool {
+    crate::backend::is_permanent(err) || crate::error::is_corrupt(err)
+}
+
 /// Records a counter per call (`s3db_backend_<op>_total`) and per outcome
 /// (`s3db_backend_<op>_errors_total` on `Err`, or on a delete left
 /// unconfirmed) -- the outermost layer, so
@@ -490,7 +498,7 @@ impl RetryBackend {
                 // auth failure, not found, ...) -- fail fast instead of
                 // burning `max_retries` round trips against a request
                 // that's never going to succeed.
-                Err(err) if crate::backend::is_permanent(&err) => return Err(err),
+                Err(err) if is_final(&err) => return Err(err),
                 Err(err) if attempt >= self.max_retries => return Err(err),
                 Err(_) => {
                     tokio::time::sleep(self.backoff_for(attempt)).await;
@@ -523,7 +531,7 @@ impl RetryBackend {
             let (result, transient) = watch_delete(self.attempt(f())).await;
             let retry = match &result {
                 Ok(outcome) => !transient.is_empty() && !outcome.all_confirmed(),
-                Err(err) => !crate::backend::is_permanent(err),
+                Err(err) => !is_final(err),
             };
             if !retry || attempt >= self.max_retries {
                 return result;
@@ -558,7 +566,7 @@ impl RetryBackend {
                         pending = Cow::Owned(transient);
                     }
                 }
-                Err(err) if crate::backend::is_permanent(&err) || attempt >= self.max_retries => return Err(err),
+                Err(err) if is_final(&err) || attempt >= self.max_retries => return Err(err),
                 Err(_) => {}
             }
             tokio::time::sleep(self.backoff_for(attempt)).await;
@@ -600,7 +608,7 @@ impl RetryBackend {
                     };
                 }
                 Ok(value) => return Ok(value),
-                Err(err) if crate::backend::is_permanent(&err) => return Err(err),
+                Err(err) if is_final(&err) => return Err(err),
                 Err(err) if attempt >= self.max_retries => return Err(err),
                 Err(_) => {
                     retried_after_failure = true;
@@ -636,7 +644,7 @@ impl RetryBackend {
                     };
                 }
                 Ok(value) => return Ok(value),
-                Err(err) if crate::backend::is_permanent(&err) => return Err(err),
+                Err(err) if is_final(&err) => return Err(err),
                 Err(err) if attempt >= self.max_retries => return Err(err),
                 Err(_) => {
                     retried_after_failure = true;
@@ -653,7 +661,7 @@ impl RetryBackend {
         loop {
             match self.attempt(self.inner.get(key)).await {
                 Ok((_, etag)) => return Ok(etag.is_none()),
-                Err(err) if crate::backend::is_permanent(&err) => return Err(err),
+                Err(err) if is_final(&err) => return Err(err),
                 Err(err) if attempt >= self.max_retries => return Err(err),
                 Err(_) => {
                     tokio::time::sleep(self.backoff_for(attempt)).await;
@@ -675,7 +683,7 @@ impl RetryBackend {
         loop {
             match self.attempt(self.inner.get(key)).await {
                 Ok((current_body, _etag)) => return Ok(current_body == *body),
-                Err(err) if crate::backend::is_permanent(&err) => return Err(err),
+                Err(err) if is_final(&err) => return Err(err),
                 Err(err) if attempt >= self.max_retries => return Err(err),
                 Err(_) => {
                     tokio::time::sleep(self.backoff_for(attempt)).await;
@@ -932,7 +940,7 @@ impl Admission<'_> {
         self.unsettled_trial = false;
         match result {
             Ok(_) => self.breaker.record_success(),
-            Err(err) if crate::backend::is_permanent(err) => self.breaker.record_rejection(),
+            Err(err) if is_final(err) => self.breaker.record_rejection(),
             Err(_) => self.breaker.record_failure(),
         }
     }

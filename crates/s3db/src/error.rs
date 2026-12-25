@@ -127,6 +127,12 @@ impl std::error::Error for Tagged {
     }
 }
 
+/// Whether `err` says that something is stored and can't be read, which no other
+/// attempt changes, instead of the store failing to answer.
+pub(crate) fn is_corrupt(err: &anyhow::Error) -> bool {
+    ErrorKind::of(err) == ErrorKind::Corrupt
+}
+
 /// `downcast_ref`, also looking under the classes given on top of the error:
 /// a [`Tagged`] hides what it wraps, and what [`crate::backend`] marks must
 /// stay visible whatever class a layer above gives it.

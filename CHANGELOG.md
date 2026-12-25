@@ -562,6 +562,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   can't be read. If the counter is missing the lease is honoured, where it was
   ignored and the versions it protects could be pruned. Reading any object with a
   damaged counter is now an `ErrorKind::Corrupt`.
+- `RetryBackend` and the circuit breaker: an object that is stored and can't be read
+  (`ErrorKind::Corrupt`) is no longer read five times over, which was enough to open the
+  breaker and cut off every other read for 10 s.
 - `Collection::list_all`, `find_all` and `MultiIndex::members_with` no longer leave
   out, without an error, an entry that `CachedBackend` or `RequestCache` remembers as
   absent, read before another process created it. A listed key that reads as
