@@ -34,10 +34,10 @@ use crate::clock::now_ms;
 use crate::collection::{Collection, HistoryTimestamp};
 use crate::error::ErrorKind;
 use crate::payload::{
-    delete_best_effort, delete_confirmed, get_json, get_json_uncached, list_all_keys, open_json, put_json,
+    decode, delete_best_effort, delete_confirmed, get_json, get_json_uncached, list_all_keys, open_json, put_json,
 };
-use crate::record_format::RecordFormat;
-use anyhow::{Result, bail};
+use crate::record_format::{RecordFormat, ensure_known};
+use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -303,6 +303,53 @@ async fn list_first_seen(backend: &dyn Backend) -> Result<Vec<FirstSeen>> {
         .collect())
 }
 
+/// When a sweep first found `lease`, a file name, unreadable.
+///
+/// The earliest, since two sweeps may each have stored theirs. One in the future
+/// came from a clock that was ahead, and would hold for longer.
+fn first_seen_at(first_seen: &[FirstSeen], lease: &str, now: u64) -> Option<u64> {
+    first_seen
+        .iter()
+        .filter(|seen| seen.lease == lease && seen.at_ms <= now)
+        .map(|seen| seen.at_ms)
+        .min()
+}
+
+enum StoredLease {
+    /// Closed since it was listed.
+    Gone,
+    Readable(SnapshotLease),
+    /// The error is [`ErrorKind::Config`] for one that a newer version wrote.
+    Unreadable(anyhow::Error),
+}
+
+/// # Errors
+///
+/// When the backend fails: the lease may well be readable then.
+async fn read_lease(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<StoredLease> {
+    // Uncached, because a damaged copy in a cache isn't the lease.
+    let (sealed, etag) = match backend.get_uncached(key).await {
+        Ok(object) => object,
+        // The store has it and can't give it, as the `files` engine with a damaged
+        // version counter: asking again won't help.
+        Err(error) if ErrorKind::of(&error) == ErrorKind::Corrupt => return Ok(StoredLease::Unreadable(error)),
+        Err(error) => return Err(error.context(format!("reading the snapshot lease {key}"))),
+    };
+    // Not by the etag alone: that engine gives none if the counter is lost, and the
+    // lease is there all the same.
+    if etag.is_none() && sealed.is_empty() {
+        return Ok(StoredLease::Gone);
+    }
+    let lease = cipher
+        .open(key, &sealed)
+        .with_context(|| format!("couldn't open {key}"))
+        .and_then(|plain| {
+            ensure_known(key, &plain)?;
+            decode(key, &plain)
+        });
+    Ok(lease.map_or_else(StoredLease::Unreadable, StoredLease::Readable))
+}
+
 /// What the leases in the bucket keep a sweep from pruning.
 #[derive(Default)]
 pub(crate) struct Protected {
@@ -352,26 +399,22 @@ pub(crate) async fn sweep_leases(
     let mut protected = Protected::default();
     let mut first_failure = None;
     for key in &keys {
-        // Uncached, because a damaged copy in a cache isn't the lease.
-        let object = match backend.get_uncached(key).await {
-            Ok(object) => object,
-            Err(error) => {
-                first_failure.get_or_insert(error.context(format!("reading the snapshot lease {key}")));
-                continue;
-            }
-        };
-        let error = match open_json::<SnapshotLease>(key, object, cipher) {
-            Ok((_, None)) => continue, // closed since it was listed
-            Ok((lease, Some(_))) if is_live(&lease, now) => {
+        let error = match read_lease(backend, cipher, key).await {
+            Ok(StoredLease::Gone) => continue,
+            Ok(StoredLease::Readable(lease)) if is_live(&lease, now) => {
                 let last = lease.timestamp_ms.saturating_add(lease.max_duration_ms);
                 protected.windows.push((lease.timestamp_ms, last));
                 continue;
             }
-            Ok((_, Some(_))) => {
+            Ok(StoredLease::Readable(_)) => {
                 delete_best_effort(backend, key).await;
                 continue;
             }
-            Err(error) => error,
+            Ok(StoredLease::Unreadable(error)) => error,
+            Err(error) => {
+                first_failure.get_or_insert(error);
+                continue;
+            }
         };
         let honoured = if let Some((opened_ms, duration_ms)) = window_in_key(key) {
             let age = now.saturating_sub(opened_ms);
@@ -383,13 +426,7 @@ pub(crate) async fn sweep_leases(
             honoured
         } else {
             let lease = key.strip_prefix(&lease_prefix).unwrap_or(key);
-            // The earliest, since two sweeps may each have stored theirs. One in the
-            // future came from a clock that was ahead, and would hold for longer.
-            let seen_at_ms = first_seen
-                .iter()
-                .filter(|seen| seen.lease == lease && seen.at_ms <= now)
-                .map(|seen| seen.at_ms)
-                .min();
+            let seen_at_ms = first_seen_at(&first_seen, lease, now);
             if seen_at_ms.is_none() {
                 record_first_seen(backend, cipher, lease, now).await;
             }
@@ -442,8 +479,9 @@ pub async fn list_leases(backend: &dyn Backend, cipher: &Cipher) -> Result<Vec<S
     let now = now_ms();
     let mut leases = Vec::new();
     for key in list_all_keys(backend, &format!("{SNAPSHOT_PREFIX}/")).await? {
-        let (lease, etag) = get_json::<SnapshotLease>(backend, &key, cipher).await?;
-        if etag.is_some() && is_live(&lease, now) {
+        // One closed since it was listed reads as the default, which isn't live.
+        let (lease, _) = get_json::<SnapshotLease>(backend, &key, cipher).await?;
+        if is_live(&lease, now) {
             leases.push(lease);
         }
     }

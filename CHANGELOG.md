@@ -525,6 +525,11 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   v0.7.1 or older doesn't say, so it holds back all of them, counting from the first
   sweep that can't read it, which that sweep records under
   `.conf/snapshots-unreadable/`. v0.7.x reads the new leases as before.
+- `files` engine: a snapshot lease whose version counter (`.s3dbrev`) is damaged no
+  longer makes every `gc::sweep` with `history_max_age` fail: it counts as one that
+  can't be read. If the counter is missing the lease is honoured, where it was
+  ignored and the versions it protects could be pruned. Reading any object with a
+  damaged counter is now an `ErrorKind::Corrupt`.
 - `Collection::list_all`, `find_all` and `MultiIndex::members_with` no longer leave
   out, without an error, an entry that `CachedBackend` or `RequestCache` remembers as
   absent, read before another process created it. A listed key that reads as

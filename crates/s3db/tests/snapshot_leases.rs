@@ -4,11 +4,12 @@
 
 use s3db::cipher::SALT_LEN;
 use s3db::gc::sweep;
+use s3db::snapshot::list_leases;
 use s3db::{
-    Backend, Cas, Cipher, Collection, GcConfig, GcReport, LocalBackend, LocalEngine, LocalParams, ReadSnapshot,
-    put_json,
+    Backend, Cas, Cipher, Collection, ErrorKind, GcConfig, GcReport, LocalBackend, LocalEngine, LocalParams,
+    ReadSnapshot, put_json,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const WIDGETS: Collection = Collection::new("widgets");
@@ -288,4 +289,61 @@ async fn a_readable_lease_is_kept_to_its_own_duration_only() {
     snapshot.close(&backend).await.unwrap();
     assert!(keys(&backend, LEASES).await.is_empty());
     assert_eq!(outcome(&prune(&backend, &cipher, Duration::ZERO).await), (0, 0, 1));
+}
+
+/// The file that says which version of the object `key` is the stored one.
+fn counter(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.s3dbrev"))
+}
+
+/// The store has the lease and can't give it: it's as unreadable as a damaged one.
+#[tokio::test]
+async fn a_lease_whose_version_counter_is_damaged_does_not_fail_the_sweep() {
+    for damaged in [&b"garbage"[..], b"", b"\xff\xfe"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = setup(dir.path());
+        put(&backend, &cipher, 1).await;
+        put(&backend, &cipher, 2).await;
+        let snapshot = ReadSnapshot::open(&backend, &cipher, Duration::from_secs(300))
+            .await
+            .unwrap();
+        tick().await;
+        put(&backend, &cipher, 3).await;
+        let lease = format!("{LEASES}{}.json", snapshot.snapshot_id());
+        std::fs::write(counter(dir.path(), &lease), damaged).unwrap();
+
+        assert_eq!(outcome(&prune(&backend, &cipher, DAY).await), (1, 0, 1), "{damaged:?}");
+        let seen: Option<u32> = snapshot.get(&backend, &cipher, &WIDGETS, "a").await.unwrap();
+        assert_eq!(seen, Some(2));
+
+        let late = prune(&backend, &cipher, Duration::from_millis(5)).await;
+        assert_eq!(outcome(&late), (0, 1, 1), "{damaged:?}");
+        let error = backend.get(&lease).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+        assert_eq!(keys(&backend, LEASES).await, [lease]);
+    }
+}
+
+#[tokio::test]
+async fn a_lease_without_its_version_counter_still_protects() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = setup(dir.path());
+    put(&backend, &cipher, 1).await;
+    let snapshot = ReadSnapshot::open(&backend, &cipher, Duration::from_secs(300))
+        .await
+        .unwrap();
+    let expired = ReadSnapshot::open(&backend, &cipher, Duration::ZERO).await.unwrap();
+    tick().await;
+    put(&backend, &cipher, 2).await;
+    let lease = format!("{LEASES}{}.json", snapshot.snapshot_id());
+    let expired = format!("{LEASES}{}.json", expired.snapshot_id());
+    for key in [&lease, &expired] {
+        std::fs::remove_file(counter(dir.path(), key)).unwrap();
+    }
+
+    assert_eq!(outcome(&prune(&backend, &cipher, DAY).await), (0, 0, 0));
+    assert_eq!(keys(&backend, LEASES).await, [lease]);
+    let listed = list_leases(&backend, &cipher).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].snapshot_id, snapshot.snapshot_id());
 }

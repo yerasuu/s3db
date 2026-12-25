@@ -581,13 +581,17 @@ fn path_error(error: std::io::Error, path: &Path, doing: &str) -> anyhow::Error 
     if impossible { refused(error) } else { error }
 }
 
-/// Reads the decimal counter in `path`, or `None` if it doesn't exist yet.
+/// Reads the decimal counter in `path`, or `None` if it doesn't exist yet. One
+/// that isn't a number is damage, not a failure of the disk: no retry reads it.
 async fn read_rev(path: &Path) -> Result<Option<u64>> {
-    match fs::read_to_string(path).await {
-        Ok(s) => {
-            Ok(Some(s.trim().parse().with_context(|| {
-                format!("{}: invalid version counter", path.display())
-            })?))
+    match fs::read(path).await {
+        Ok(bytes) => {
+            let counter = std::str::from_utf8(&bytes)
+                .map_err(anyhow::Error::new)
+                .and_then(|digits| Ok(digits.trim().parse()?))
+                .with_context(|| format!("{}: invalid version counter", path.display()))
+                .map_err(|e| crate::error::ErrorKind::Corrupt.tag(e))?;
+            Ok(Some(counter))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
