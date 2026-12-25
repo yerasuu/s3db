@@ -231,5 +231,10 @@ pub enum LocalEngine {
     /// A single `redb` database file — see [`crate::RedbBackend`].
     /// Real ACID transactions, native range scans, no CAS emulation.
     /// Several processes can have it open and write to it.
+    ///
+    /// It refuses a directory with data of the [`Self::Files`] engine, told by its version
+    /// counters, its lock files or `.conf/encryption.json`. Any other file is taken for an
+    /// unrelated one: the database is created next to it, and a bucket copied without all
+    /// three opens as an empty one.
     Redb,
 }
