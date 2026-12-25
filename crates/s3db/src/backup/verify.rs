@@ -1,8 +1,11 @@
-use super::objects::{RestoreCtx, check_history_time, history_prefix, read_object, read_record, tombstones_prefix};
-use super::{BackupManifest, recorded_names};
-use crate::collection::{CreatedAt, Tombstone};
+use super::BackupManifest;
+use super::objects::{
+    RestoreCtx, backed_up_creation, backed_up_expiry, check_history_time, history_prefix, read_object, read_tombstone,
+    tombstones_prefix, vanished,
+};
 use crate::payload::list_all_keys;
-use crate::ttl::{self, ExpiryAt};
+use crate::record_keys::recorded_name;
+use crate::ttl;
 use anyhow::Result;
 
 /// What [`check_count`] calls [`BackupManifest::history_objects`].
@@ -67,22 +70,26 @@ pub(super) async fn check_backup(ctx: &RestoreCtx<'_>, manifest: &BackupManifest
     }
     let (mut created, mut expiring) = (Vec::new(), Vec::new());
     if manifest.includes_times {
-        created = recorded_names(ctx.backup_backend, &view.created_prefix()).await?;
-        expiring = recorded_names(ctx.backup_backend, &ttl::expiry_at_prefix(view)).await?;
+        created = list_all_keys(ctx.backup_backend, &view.created_prefix()).await?;
+        created.retain(|key| recorded_name(key, &view.created_prefix()).is_some());
+        expiring = list_all_keys(ctx.backup_backend, &ttl::expiry_at_prefix(view)).await?;
+        expiring.retain(|key| recorded_name(key, &ttl::expiry_at_prefix(view)).is_some());
         let found = created.len().saturating_add(expiring.len()) as u64;
         check_count(ctx.backup_id, TIMES, expected_times(manifest), found)?;
     }
     for name in &names {
         read_object(ctx, &view.key(name)?).await?;
     }
-    for name in &created {
-        read_record::<CreatedAt>(ctx, &view.created_at_key(name)?).await?;
+    for key in &created {
+        let name = recorded_name(key, &view.created_prefix()).unwrap_or_default();
+        backed_up_creation(ctx, name).await?.ok_or_else(|| vanished(ctx, key))?;
     }
-    for name in &expiring {
-        read_record::<ExpiryAt>(ctx, &ttl::expiry_at_key(view, name)?).await?;
+    for key in &expiring {
+        let name = recorded_name(key, &ttl::expiry_at_prefix(view)).unwrap_or_default();
+        backed_up_expiry(ctx, name).await?.ok_or_else(|| vanished(ctx, key))?;
     }
     for key in &tombstones {
-        read_record::<Tombstone>(ctx, key).await?;
+        read_tombstone(ctx, key).await?;
     }
     for key in &history {
         if view.history_object(key).is_some_and(|object| object.is_timestamp) {

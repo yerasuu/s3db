@@ -1,6 +1,6 @@
 #[cfg(doc)]
 use super::restore_collection;
-use super::{RestoreProgress, recorded_name, write_over};
+use super::{RestoreProgress, write_over};
 use crate::backend::Backend;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
@@ -8,7 +8,8 @@ use crate::collection::{Archived, Collection, CreatedAt, StoredTimes, Tombstone}
 use crate::error::ErrorKind;
 use crate::history_times::TimeRecord;
 use crate::naming::validate_path;
-use crate::payload::get_record;
+use crate::payload::{get_record, open_record};
+use crate::record_keys::{self, Read, recorded_name};
 use crate::tombstones::{self, Filed};
 use crate::ttl::{self, ExpiryAt};
 use anyhow::{Context, Result, anyhow};
@@ -187,7 +188,7 @@ async fn is_free(ctx: &RestoreCtx<'_>, key: &str) -> Result<bool> {
     Ok(ctx.dest_backend.get_uncached(key).await?.1.is_none())
 }
 
-fn vanished(ctx: &RestoreCtx<'_>, key: &str) -> anyhow::Error {
+pub(super) fn vanished(ctx: &RestoreCtx<'_>, key: &str) -> anyhow::Error {
     ErrorKind::Corrupt.tag(anyhow!("{key}: vanished from backup {}", ctx.backup_id))
 }
 
@@ -225,12 +226,9 @@ async fn restore_expiry_of_absent(ctx: &RestoreCtx<'_>, key: &str, name: &str) -
 
 /// Restores what is at `key`, one of the backup's objects other than an entity.
 pub(super) async fn restore_one_key(ctx: &RestoreCtx<'_>, key: &str, progress: &mut RestoreProgress) -> Result<()> {
-    let tombstones_prefix = tombstones_prefix(ctx.backup_view);
-    if let Some(name) = key
-        .strip_prefix(&tombstones_prefix)
-        .and_then(|s| s.strip_suffix(".json"))
-    {
-        restore_one_tombstone(ctx, key, name).await?;
+    if key.starts_with(&tombstones_prefix(ctx.backup_view)) && key.ends_with(".json") {
+        let (name, tombstone) = read_tombstone(ctx, key).await?;
+        restore_one_tombstone(ctx, &name, tombstone).await?;
         progress.tombstones_restored = progress.tombstones_restored.saturating_add(1);
     } else if let Some(object) = ctx.backup_view.history_object(key) {
         // A timestamp goes with its version, which decides where it belongs.
@@ -268,21 +266,32 @@ pub(super) fn history_prefix(backup_view: &Collection) -> String {
     format!("{}/.history/", backup_view.prefix)
 }
 
-/// [`restore_one_entity`]'s tombstone counterpart -- same immutable-backup
-/// reasoning for a vanished read. It comes after any the destination has of that
-/// name, which it takes the place of. The copy in the backup has one key per name,
+/// The tombstone at `key` of the backup and the name it is of. Fails if it isn't the one
+/// its key says.
+pub(super) async fn read_tombstone(ctx: &RestoreCtx<'_>, key: &str) -> Result<(String, Tombstone)> {
+    let tombstone = backed_up::<Tombstone>(ctx, key)
+        .await?
+        .ok_or_else(|| vanished(ctx, key))?;
+    let name = key
+        .strip_prefix(&tombstones_prefix(ctx.backup_view))
+        .and_then(tombstones::place_in)
+        .and_then(|place| tombstones::name_at(place, &tombstone))
+        .map(str::to_string);
+    match name {
+        Some(name) => Ok((name, tombstone)),
+        None => crate::error::fail!(Corrupt, "{key} is not a tombstone, or not the one of its key"),
+    }
+}
+
+/// [`restore_one_entity`]'s tombstone counterpart. It comes after any the destination
+/// has of that name, which it takes the place of. The copy in the backup has one key per name,
 /// also in those of this release: there is nobody to change it, so nothing to tell
 /// apart.
-pub(super) async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, key: &str, name: &str) -> Result<()> {
-    // `name` is a raw backend key stripped of its prefix/suffix, not a name
-    // that's been through `Collection::key` yet -- unlike
-    // `restore_one_entity`, which gets that validation for free from
-    // `backup_view.key`/`ctx.collection.key`. Skipping it here would let a
-    // `/`, leading-`.`, or `..` component in a backup's own tombstone key
-    // relocate the restored object into a sibling namespace on `dest_backend`
-    // instead of refusing it outright.
+pub(super) async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, name: &str, mut tombstone: Tombstone) -> Result<()> {
+    // The name comes from the backup, not from a caller. Skipping this would let a
+    // `/`, leading-`.`, or `..` component in it relocate the restored object into a
+    // sibling namespace on `dest_backend` instead of refusing it outright.
     validate_path(name, "entity name")?;
-    let mut tombstone = read_record::<Tombstone>(ctx, key).await?;
     // Created again since the backup, or deleted while it was being taken. The
     // tombstone would call a live entry deleted, and keep naming an older
     // archived version as the way back to it.
@@ -310,27 +319,29 @@ pub(super) async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, key: &str, name:
     Ok(())
 }
 
-/// [`read_object`] for one that isn't the caller's data.
-pub(super) async fn read_record<T: DeserializeOwned>(ctx: &RestoreCtx<'_>, key: &str) -> Result<T> {
-    backed_up::<T>(ctx, key).await?.ok_or_else(|| {
-        ErrorKind::Corrupt.tag(anyhow!(
-            "{key}: listed as part of backup {} but vanished before it could be read",
-            ctx.backup_id
-        ))
-    })
-}
-
 /// The record at `key` of the backup, `None` if it has none.
 async fn backed_up<T: DeserializeOwned>(ctx: &RestoreCtx<'_>, key: &str) -> Result<Option<T>> {
     let found = get_record::<T>(ctx.backup_backend, key, ctx.backup_cipher).await?;
     Ok(found.map(|(record, _)| record))
 }
 
-async fn backed_up_creation(ctx: &RestoreCtx<'_>, name: &str) -> Result<Option<CreatedAt>> {
-    backed_up(ctx, &ctx.backup_view.created_at_key(name)?).await
+/// What the backup has under `prefix` about `name`.
+async fn backed_up_about<T: DeserializeOwned + Default>(
+    ctx: &RestoreCtx<'_>,
+    prefix: &str,
+    name: &str,
+) -> Result<Option<T>> {
+    validate_path(name, "entity name")?;
+    let found = record_keys::find(ctx.backup_backend, prefix, name, Read::Uncached).await?;
+    let (record, etag) = open_record::<T>(&found.key, (found.sealed, found.etag), ctx.backup_cipher)?;
+    Ok(etag.map(|_| record))
 }
 
-async fn backed_up_expiry(ctx: &RestoreCtx<'_>, name: &str) -> Result<Option<u64>> {
-    let record = backed_up::<ExpiryAt>(ctx, &ttl::expiry_at_key(ctx.backup_view, name)?).await?;
+pub(super) async fn backed_up_creation(ctx: &RestoreCtx<'_>, name: &str) -> Result<Option<CreatedAt>> {
+    backed_up_about(ctx, &ctx.backup_view.created_prefix(), name).await
+}
+
+pub(super) async fn backed_up_expiry(ctx: &RestoreCtx<'_>, name: &str) -> Result<Option<u64>> {
+    let record = backed_up_about::<ExpiryAt>(ctx, &ttl::expiry_at_prefix(ctx.backup_view), name).await?;
     Ok(record.map(|record| record.expires_at_ms))
 }

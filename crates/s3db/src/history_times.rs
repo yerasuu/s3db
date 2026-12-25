@@ -158,7 +158,11 @@ impl Collection {
         };
         Ok(match StoredTimes::open(record, cipher) {
             StoredTimes::Found { times, mut record } => {
-                if let StoredTimes::Damaged { error, record: mut usual } = found {
+                if let StoredTimes::Damaged {
+                    error,
+                    record: mut usual,
+                } = found
+                {
                     // As it was read: one that the store can't give is deleted otherwise.
                     usual.damage = usual.etag.is_none().then_some(error);
                     record.instead_of = Some(Box::new(usual));

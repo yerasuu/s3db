@@ -58,18 +58,13 @@ async fn restore_one_tombstone_refuses_a_name_that_would_escape_the_deleted_name
     let (backend, cipher) = test_backend_and_cipher(dir.path(), 53);
     let coll = Collection::new("widgets");
 
-    // A well-formed key holding the tombstone content -- what matters here
-    // is the `name` argument below, which in the real restore loop comes
-    // straight from stripping a *listed* backup key with no validation of
-    // its own. A tampered or untrusted backup source can list anything.
-    let key = ".conf/backups/backup1/widgets/.deleted/evil.json";
+    // A tampered or untrusted backup source can name anything.
     let tombstone = Tombstone {
         format: crate::RecordFormat::CURRENT,
         deleted_at_ms: 1,
         purge_state: crate::collection::PurgeState::Purged,
         ..Tombstone::default()
     };
-    let _ = put_json(&backend, key, &tombstone, None, &cipher).await.unwrap();
 
     let ctx = RestoreCtx {
         backup_backend: &backend,
@@ -83,7 +78,7 @@ async fn restore_one_tombstone_refuses_a_name_that_would_escape_the_deleted_name
         includes_times: true,
         started_at_ms: 0,
     };
-    let err = restore_one_tombstone(&ctx, key, "../../evil").await.unwrap_err();
+    let err = restore_one_tombstone(&ctx, "../../evil", tombstone).await.unwrap_err();
     assert!(err.to_string().contains("entity name"), "unexpected error: {err}");
     assert!(
         crate::payload::get_json::<Tombstone>(&backend, "evil.json", &cipher)

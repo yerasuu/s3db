@@ -64,10 +64,10 @@ use crate::cipher::Cipher;
 #[cfg(doc)]
 use crate::collection::Collection;
 use crate::index::Segment;
-use crate::naming::{validate_path, validate_segment};
+use crate::naming::validate_segment;
 #[cfg(doc)]
 use crate::payload::get_json;
-use crate::payload::{get_record, list_all_keys};
+use crate::payload::get_record;
 use crate::record_format::RecordFormat;
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -228,18 +228,4 @@ async fn write_over(backend: &dyn Backend, key: &str, sealed: &[u8], mut expecte
         Conflict,
         "{key}: too many CAS conflicts writing it (giving up after 3 attempts)"
     )
-}
-
-/// The name `key` belongs to among the records under `prefix`, `None` if this
-/// crate didn't write it.
-fn recorded_name<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
-    let name = key.strip_prefix(prefix)?.strip_suffix(".json")?;
-    validate_path(name, "entity name").is_ok().then_some(name)
-}
-
-/// Every name with a record under `prefix`.
-async fn recorded_names(backend: &dyn Backend, prefix: &str) -> Result<Vec<String>> {
-    let keys = list_all_keys(backend, prefix).await?;
-    let names = keys.iter().filter_map(|key| recorded_name(key, prefix));
-    Ok(names.map(str::to_string).collect())
 }

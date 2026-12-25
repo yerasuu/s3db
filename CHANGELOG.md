@@ -460,6 +460,16 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
 - `backup_collection` finishes a backup that an older release left interrupted with both
   records of when a version was archived. Run again under the same id, it failed with
   `ErrorKind::Conflict` over the one it doesn't copy any more.
+- A backup to a store that leaves a name no room for `.json` (242 bytes or more in the
+  last part of it on the `files` engine) holds the tombstone, the creation time and the
+  deadline of an entry with such a name. It failed. They go to
+  `.deleted/.by-hash/<SHA-256 of the name>/`, `.created/<name>/.time` and
+  `.expiry-at/<name>/.time` of the backup, only for those names, and older releases can't
+  restore a backup that has them. The value of a live entry is still kept at
+  `<name>.json`, so such a backup of one fails with `ErrorKind::Refused`: use the `redb`
+  engine or S3 for it.
+- `restore_collection` refuses before writing anything a backup with a tombstone that
+  isn't the one its key says. It was found out halfway.
 
 ### Backends
 

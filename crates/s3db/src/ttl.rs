@@ -216,11 +216,6 @@ pub(crate) fn expiry_at_prefix(collection: &Collection) -> String {
     format!("{}/.expiry-at/", collection.prefix)
 }
 
-pub(crate) fn expiry_at_key(collection: &Collection, name: &str) -> Result<String> {
-    validate_path(name, "entity name")?;
-    Ok(Layout::Usual.key(&expiry_at_prefix(collection), name))
-}
-
 /// What is stored as the deadline of `name`, and where.
 async fn find_deadline(backend: &dyn Backend, collection: &Collection, name: &str, how: Read) -> Result<Found> {
     validate_path(name, "entity name")?;

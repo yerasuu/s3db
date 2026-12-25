@@ -77,10 +77,15 @@ pub(crate) enum Place<'a> {
 /// `None` if no release stored a tombstone there.
 pub(crate) fn parse_key(key: &str) -> Option<(&str, Place<'_>)> {
     let (collection, rest) = key.split_once(DIR)?;
+    Some((collection, place_in(rest)?))
+}
+
+/// The place that `rest`, what a key has after `.deleted/`, says.
+pub(crate) fn place_in(rest: &str) -> Option<Place<'_>> {
     let rest = rest.strip_suffix(".json")?;
     let Some(own) = rest.strip_prefix(BY_HASH) else {
         validate_path(rest, "entity name").ok()?;
-        return Some((collection, Place::Shared { name: rest }));
+        return Some(Place::Shared { name: rest });
     };
     let (name_hash, id) = own.split_once('/')?;
     let (at, unique) = id.split_once('-')?;
@@ -88,7 +93,7 @@ pub(crate) fn parse_key(key: &str) -> Option<(&str, Place<'_>)> {
         at: parse_hex(at)?,
         unique: parse_hex(unique)?,
     };
-    Some((collection, Place::Own { name_hash, order }))
+    Some(Place::Own { name_hash, order })
 }
 
 /// Only as [`own_key`] writes it: two spellings of one number would be two keys.
@@ -119,6 +124,13 @@ fn own_prefix(collection: &Collection, name: &str) -> String {
 fn own_key(collection: &Collection, name: &str, order: Order) -> String {
     let Order { at, unique } = order;
     format!("{}{at:016x}-{unique:016x}.json", own_prefix(collection, name))
+}
+
+/// Where a backup, seen as the collection `view`, has the tombstone of a `name` that
+/// leaves no room for the key it has there otherwise. Always the same, so that a backup
+/// taken again under the same id writes over it. The record has to say the name.
+pub(crate) fn long_name_backup_key(view: &Collection, name: &str) -> String {
+    own_key(view, name, Order { at: 0, unique: 0 })
 }
 
 /// One stored tombstone.

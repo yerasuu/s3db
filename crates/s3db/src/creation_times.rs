@@ -20,7 +20,7 @@ impl Collection {
         Ok(layout.key(&self.created_prefix(), name))
     }
 
-    pub(crate) fn created_at_key(&self, name: &str) -> Result<String> {
+    fn created_at_key(&self, name: &str) -> Result<String> {
         self.created_key(name, Layout::Usual)
     }
 

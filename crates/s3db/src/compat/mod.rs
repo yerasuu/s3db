@@ -53,6 +53,7 @@
 //! | Creation times, deadlines and their marks, writer leases | as introduced | Read |
 //! | An entry claimed by an expiry sweep that stopped | v0.4.0 on | Read; the next `expire_due` frees it |
 //! | Backups, manifest without `kind`; the layout of v0.6.3 for prefixes with `/` | v0.1.0 to v0.7.1 | Restored as before |
+//! | Backups with tombstones under `.deleted/.by-hash/`, or creation times and deadlines at `<name>/.time`, for names whose usual key the store refuses | v0.8.0 on | Restored. Older releases fail to restore them |
 //! | LSM tables: `MANIFEST.json` without `generation`, SSTables with an unmarked bloom filter | v0.3.0 to v0.6.3 | Read; a compaction rewrites them |
 //! | `SecondaryLsmIndex` entries | v0.3.0 on | Read, and written the same way unless the secondary key contains a `0x00` |
 //! | `SecondaryLsmIndex` entries whose secondary key contains a `0x00`, escaped | v0.8.0 on | Read. Older releases refused such keys |

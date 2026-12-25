@@ -63,16 +63,20 @@ pub(crate) fn name_in(rest: &str) -> Option<&str> {
         .or_else(|| rest.strip_suffix(SHORT_SUFFIX))
 }
 
+/// The name of the record at `key`, one of those under `prefix`. `None` if this crate
+/// didn't write it.
+pub(crate) fn recorded_name<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
+    let name = name_in(key.strip_prefix(prefix)?)?;
+    crate::naming::validate_path(name, "entity name")
+        .is_ok()
+        .then_some(name)
+}
+
 /// Every name with a record under `prefix`.
 pub(crate) async fn names(backend: &dyn Backend, prefix: &str) -> Result<BTreeSet<String>> {
     let keys = list_all_keys(backend, prefix).await?;
-    let names = keys.iter().filter_map(|key| {
-        let name = name_in(key.strip_prefix(prefix)?)?;
-        crate::naming::validate_path(name, "entity name")
-            .is_ok()
-            .then(|| name.to_string())
-    });
-    Ok(names.collect())
+    let names = keys.iter().filter_map(|key| recorded_name(key, prefix));
+    Ok(names.map(str::to_string).collect())
 }
 
 /// One record as stored, sealed.

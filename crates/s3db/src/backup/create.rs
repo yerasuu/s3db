@@ -9,7 +9,8 @@ use crate::collection::{Collection, CreatedAt, StoredTimes, Tombstone};
 use crate::naming::validate_segment;
 use crate::payload::{list_all_keys, open_record, put_json};
 use crate::record_format::RecordFormat;
-use crate::record_keys;
+use crate::record_keys::{self, Layout, needs_short};
+use crate::tombstones;
 use crate::ttl;
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -43,6 +44,50 @@ async fn write_record<T: Serialize>((backend, cipher): (&dyn Backend, &Cipher), 
     let plain = rmp_serde::to_vec_named(value).with_context(|| format!("serializing {key}"))?;
     let sealed = cipher.seal(key, &plain, CompressionStrategy::None)?;
     write_over(backend, key, &sealed, None).await
+}
+
+/// Writes to the backup what the collection keeps under `prefix`, a prefix of the backup,
+/// about `name`. Returns the key it is at.
+async fn write_about<T: Serialize>(
+    dest: (&dyn Backend, &Cipher),
+    prefix: &str,
+    name: &str,
+    value: &T,
+) -> Result<String> {
+    let usual = Layout::Usual.key(prefix, name);
+    match write_record(dest, &usual, value).await {
+        Err(error) if needs_short(name, &error) => {
+            let short = Layout::Short.key(prefix, name);
+            write_record(dest, &short, value).await?;
+            Ok(short)
+        }
+        written => written.map(|()| usual),
+    }
+}
+
+/// Writes the `tombstone` of `name` to the backup. Returns the key it is at.
+async fn write_tombstone(
+    dest: (&dyn Backend, &Cipher),
+    view: &Collection,
+    name: String,
+    tombstone: Tombstone,
+) -> Result<String> {
+    // The key says the name here, as in every backup so far, and there is
+    // no other to compare the order with.
+    let tombstone = Tombstone {
+        name: String::new(),
+        seen: 0,
+        ..tombstone
+    };
+    let usual = format!("{}/.deleted/{name}.json", view.prefix);
+    match write_record(dest, &usual, &tombstone).await {
+        Err(error) if needs_short(&name, &error) => {
+            let hashed = tombstones::long_name_backup_key(view, &name);
+            write_record(dest, &hashed, &Tombstone { name, ..tombstone }).await?;
+            Ok(hashed)
+        }
+        written => written.map(|()| usual),
+    }
 }
 
 /// Copies when `version` of `name` was archived. `false` if that isn't stored, or is
@@ -135,6 +180,10 @@ async fn write_twin(
 /// damaged time, which is [`crate::ErrorKind::Corrupt`], by deleting the object the
 /// error names. With [`crate::ErrorKind::Config`] a newer version of this crate wrote
 /// it: leave it there, and take the backup with that version.
+///
+/// [`crate::ErrorKind::Refused`] if the destination has no room for `<name>.json`, where a
+/// backup keeps the value of a live entry: on the `files` engine, with more than 241
+/// bytes after the last `/` of the name.
 pub async fn backup_collection(
     source: Source<'_>,
     destination: Destination<'_>,
@@ -167,26 +216,17 @@ pub async fn backup_collection(
         }
     }
 
+    let view = Collection::new_owned(prefix.clone());
     let mut tombstone_count = 0;
     if include_tombstones {
         for (name, tombstone) in collection.list_tombstones(src_backend, src_cipher).await? {
-            // The key says the name here, as in every backup so far, and there is
-            // no other to compare the order with.
-            let tombstone = Tombstone {
-                name: String::new(),
-                seen: 0,
-                ..tombstone
-            };
-            let dest_key = format!("{prefix}/.deleted/{name}.json");
-            write_record(dest, &dest_key, &tombstone).await?;
-            written.insert(dest_key);
+            written.insert(write_tombstone(dest, &view, name, tombstone).await?);
             tombstone_count += 1;
         }
     }
 
     // After the tombstones: each one is written once the version it names is
     // archived, so every version named by one copied above is listed here.
-    let view = Collection::new_owned(prefix.clone());
     let mut history_objects = 0;
     for key in list_all_keys(src_backend, &format!("{}/.history/", collection.prefix)).await? {
         let Some(object) = collection.history_object(&key) else {
@@ -215,23 +255,29 @@ pub async fn backup_collection(
         }
     }
 
+    // In reverse, so that `<name>.json` comes before `<name>`: of two that can't both have
+    // their usual keys, the second is the one that can do without.
     let mut creation_times = 0;
-    for name in record_keys::names(src_backend, &collection.created_prefix()).await? {
-        let found = collection.find_creation(src_backend, &name).await?;
+    for name in record_keys::names(src_backend, &collection.created_prefix())
+        .await?
+        .iter()
+        .rev()
+    {
+        let found = collection.find_creation(src_backend, name).await?;
         let (creation, etag) = open_record::<CreatedAt>(&found.key, (found.sealed, found.etag), src_cipher)?;
         if etag.is_some() {
-            let dest_key = view.created_at_key(&name)?;
-            write_record(dest, &dest_key, &creation).await?;
-            written.insert(dest_key);
+            written.insert(write_about(dest, &view.created_prefix(), name, &creation).await?);
             creation_times += 1;
         }
     }
     let mut expiry_deadlines = 0;
-    for name in record_keys::names(src_backend, &ttl::expiry_at_prefix(collection)).await? {
-        if let Some(expiry) = ttl::expiry_to_back_up(src_backend, src_cipher, collection, &name).await? {
-            let dest_key = ttl::expiry_at_key(&view, &name)?;
-            write_record(dest, &dest_key, &expiry).await?;
-            written.insert(dest_key);
+    for name in record_keys::names(src_backend, &ttl::expiry_at_prefix(collection))
+        .await?
+        .iter()
+        .rev()
+    {
+        if let Some(expiry) = ttl::expiry_to_back_up(src_backend, src_cipher, collection, name).await? {
+            written.insert(write_about(dest, &ttl::expiry_at_prefix(&view), name, &expiry).await?);
             expiry_deadlines += 1;
         }
     }
