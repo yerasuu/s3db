@@ -154,7 +154,7 @@ impl ReencryptReport {
 /// ring, or the delete stays pending. An entry that migrations rewrote while its
 /// delete was pending is left for after that sweep.
 ///
-/// Two cases can't be told from an equal value that somebody wrote since, because
+/// Three cases can't be told from an equal value that somebody wrote since, because
 /// what would tell is missing. In them nothing is deleted, and sweeps leave the delete
 /// pending and count it in [`crate::GcReport::tombstones_in_doubt`]:
 ///
@@ -163,8 +163,12 @@ impl ReencryptReport {
 /// - The process that was deleting stopped for more than a day before it could record
 ///   the delete, died right after that, and in between the entry was rewritten more
 ///   than once and the records of that were deleted.
+/// - A run stopped for more than a day between recording a rewrite and making it, the
+///   entry was rewritten once more after that, and the first record was deleted in the
+///   meantime. Only an entry that was itself rewritten can be in this doubt, and only
+///   if it holds the same as the one deleted or was migrated.
 ///
-/// A third one leaves no trace: a sweep by v0.7.1 or older after a run was killed
+/// A fourth one leaves no trace: a sweep by v0.7.1 or older after a run was killed
 /// records such a delete as done, and the entry stays, to be deleted again.
 ///
 /// **How a rewritten entry is recognised.** Its nonce isn't random: it is

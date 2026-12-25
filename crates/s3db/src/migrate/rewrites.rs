@@ -24,6 +24,10 @@
 //! Records don't stay for good (see [`prune`]), and a delete can be stopped for any
 //! time before it stores its tombstone. So what was pruned is recorded as well, and
 //! a delete from before that is left owed instead of taken for done.
+//!
+//! Nor does the time of a record of `reencrypt` say when the rewrites in it were made: the
+//! run may have been stopped in between for longer than records are kept. [`lineage`]
+//! allows for that where it matters, which is an entry rewritten once more since.
 
 pub(crate) mod prune;
 
@@ -157,6 +161,13 @@ async fn reencrypted_since(backend: &dyn Backend, live_at_ms: u64) -> Result<Vec
     Ok(keys)
 }
 
+/// The other records of `reencrypt`.
+async fn reencrypted_until(backend: &dyn Backend, live_at_ms: u64) -> Result<Vec<String>> {
+    let mut keys = list_all_keys(backend, REENCRYPTED_PREFIX).await?;
+    keys.retain(|key| stored_at_ms(REENCRYPTED_PREFIX, key).is_some_and(|at| !may_need(live_at_ms, at)));
+    Ok(keys)
+}
+
 /// The version that a delete is for.
 #[derive(Clone, Copy)]
 pub(crate) struct Deleted<'a> {
@@ -221,12 +232,27 @@ pub(crate) async fn lineage(
         return Ok(Lineage::Rewritten);
     }
     let was_migrated = !rewrites.is_empty();
+    let is_rewrite = |rewrites: &[PendingRewrite]| rewrites.iter().any(|rewrite| rewrite.new_sealed.contains(&current));
     for key in reencrypted_since(backend, deleted.live_at_ms).await? {
         let (stored, _) = get_record_or_default::<Rewritten>(backend, &key, cipher).await?;
         rewrites.extend(stored.rewrites.into_iter().filter(|rewrite| rewrite.name == entry_key));
     }
     if made_of(&rewrites, replaced).contains(current.as_str()) {
         return Ok(Lineage::Rewritten);
+    }
+    // A run may stop for any time between a record and the rewrite it is about, so what
+    // replaced the version deleted can be in one too old to be looked at above. Then the
+    // entry is what a later rewrite made of that, on record since: only such an entry is
+    // worth reading the rest for.
+    let may_lack_first = is_rewrite(&rewrites);
+    if may_lack_first {
+        for key in reencrypted_until(backend, deleted.live_at_ms).await? {
+            let (stored, _) = get_record_or_default::<Rewritten>(backend, &key, cipher).await?;
+            rewrites.extend(stored.rewrites.into_iter().filter(|rewrite| rewrite.name == entry_key));
+        }
+        if made_of(&rewrites, replaced).contains(current.as_str()) {
+            return Ok(Lineage::Rewritten);
+        }
     }
 
     // An object of the `files` engine without its version number, or made of one, may
@@ -239,10 +265,13 @@ pub(crate) async fn lineage(
     let mut is_unknown = lost_number
         || prune::was_pruned(backend, cipher, &rewrites_prefix(collection), deleted.live_at_ms).await?
         || prune::was_pruned(backend, cipher, REENCRYPTED_PREFIX, deleted.live_at_ms).await?;
-    if !is_unknown && deleted.is_from_older_release && cipher.mode() != EncryptionMode::Disabled {
+    // That old record may be gone as well, whatever its time.
+    let lacks_record = deleted.is_from_older_release
+        || (may_lack_first && prune::was_pruned(backend, cipher, REENCRYPTED_PREFIX, 0).await?);
+    if !is_unknown && lacks_record && cipher.mode() != EncryptionMode::Disabled {
         // A migration since then changed the contents, and nothing says what they
         // were before it.
-        is_unknown = (was_migrated && rewrites.iter().any(|rewrite| rewrite.new_sealed.contains(&current)))
+        is_unknown = (was_migrated && is_rewrite(&rewrites))
             || has_contents_of(backend, cipher, collection, name, sealed, replaced).await?;
     }
     if !is_unknown {

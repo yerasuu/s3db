@@ -5,7 +5,7 @@ use crate::faulty::{Fault, Op};
 use crate::migrate_deletes::{Bucket, New, Old, PLAIN, REENCRYPTED, Step, delete_during, records_at, with_keyring};
 use s3db::compat::{self, ApplyOptions, Step as Upgrade};
 use s3db::gc::sweep;
-use s3db::key_rotation::{reencrypt, rotate};
+use s3db::key_rotation::{KeyRing, reencrypt, rotate};
 use s3db::{Backend, Cas, Collection, CompressionStrategy, GcConfig, GcReport, PurgeState, get_json, put_json};
 use serde_json::Value;
 use std::sync::Arc;
@@ -27,14 +27,18 @@ async fn sweep_of(bucket: &Bucket, collection: &Collection) -> GcReport {
 
 /// Makes the records under `prefix` look `days` older.
 async fn age_records(bucket: &Bucket, prefix: &str, days: u64) {
-    let (b, cipher) = (bucket.b(), &bucket.cipher);
-    for key in records_at(b, prefix).await {
-        let (record, _) = get_json::<Value>(b, &key, cipher).await.unwrap();
-        let stored_at: u64 = key[prefix.len()..].strip_suffix(".json").unwrap().parse().unwrap();
-        let aged = format!("{prefix}{:020}.json", stored_at - days * DAY_MS);
-        assert_eq!(put_json(b, &aged, &record, None, cipher).await.unwrap(), Cas::Ok);
-        let _ = b.delete(&key).await.unwrap();
+    for key in records_at(bucket.b(), prefix).await {
+        age_record(bucket, prefix, &key, days).await;
     }
+}
+
+async fn age_record(bucket: &Bucket, prefix: &str, key: &str, days: u64) {
+    let (b, cipher) = (bucket.b(), &bucket.cipher);
+    let (record, _) = get_json::<Value>(b, key, cipher).await.unwrap();
+    let stored_at: u64 = key[prefix.len()..].strip_suffix(".json").unwrap().parse().unwrap();
+    let aged = format!("{prefix}{:020}.json", stored_at - days * DAY_MS);
+    assert_eq!(put_json(b, &aged, &record, None, cipher).await.unwrap(), Cas::Ok);
+    let _ = b.delete(key).await.unwrap();
 }
 
 /// Changes the only tombstone there is.
@@ -335,4 +339,55 @@ async fn records_stay_if_it_cannot_be_noted_that_they_go() {
         sweep_of(&bucket, &PLAIN).await;
         assert_eq!(records_at(bucket.b(), prefix).await, Vec::<String>::new(), "{prefix}");
     }
+}
+
+/// `a` was rewritten by a `reencrypt` that had stopped for two days between recording it
+/// and writing it, and once more after that. Its delete had read it just before.
+async fn rewritten_long_after_its_record(dir: &std::path::Path, steps: &'static [Step]) -> (Bucket, KeyRing) {
+    let (bucket, ring) = delete_during(dir, steps).await;
+    let first = records_at(bucket.b(), REENCRYPTED).await.remove(0);
+    age_record(&bucket, REENCRYPTED, &first, 2).await;
+    (bucket, ring)
+}
+
+const REWRITTEN_LATE: [&[Step]; 2] = [&[Step::Reencrypt, Step::Reencrypt], &[Step::Reencrypt, Step::Migrate]];
+
+#[tokio::test]
+async fn a_delete_of_an_entry_rewritten_long_after_its_record_is_finished() {
+    for steps in REWRITTEN_LATE {
+        let dir = tempfile::tempdir().unwrap();
+        let (bucket, _) = rewritten_long_after_its_record(dir.path(), steps).await;
+        let report = sweep_of(&bucket, &PLAIN).await;
+        assert!(!exists(&bucket).await, "{steps:?}");
+        assert_eq!((report.tombstones_purged_now, report.tombstones_in_doubt), (1, 0));
+    }
+}
+
+/// Going by its age, no delete could need that record any more.
+#[tokio::test]
+async fn a_delete_of_such_an_entry_is_not_taken_for_done_without_the_record() {
+    for steps in REWRITTEN_LATE {
+        let dir = tempfile::tempdir().unwrap();
+        let (bucket, _) = rewritten_long_after_its_record(dir.path(), steps).await;
+        let before = records_at(bucket.b(), REENCRYPTED).await.len();
+        sweep_of(&bucket, &OTHER).await;
+        assert_eq!(records_at(bucket.b(), REENCRYPTED).await.len(), before - 1);
+        assert_in_doubt(&bucket).await;
+    }
+}
+
+/// That records are gone is no reason to doubt what clearly is another value.
+#[tokio::test]
+async fn another_value_encrypted_again_stays_and_settles_such_a_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut bucket, mut ring) = rewritten_long_after_its_record(dir.path(), REWRITTEN_LATE[0]).await;
+    sweep_of(&bucket, &OTHER).await;
+    let full_name = "Another".to_string();
+    bucket.write("a", &Old { full_name }).await;
+    rotate(bucket.b(), &mut ring, "p9").await.unwrap();
+    bucket.cipher = Arc::new(ring.cipher().unwrap());
+    assert!(reencrypt(bucket.b(), &ring, u64::MAX).await.unwrap().is_complete());
+    let report = sweep_of(&bucket, &PLAIN).await;
+    assert_eq!((report.tombstones_purged_now, report.tombstones_in_doubt), (1, 0));
+    assert!(exists(&bucket).await);
 }

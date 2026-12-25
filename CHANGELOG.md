@@ -647,13 +647,16 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - `gc::sweep` no longer records a `delete` as done when nothing tells whether the entry
   there is the deleted one, rewritten, or a value somebody wrote since. It leaves the
   entry and the delete as they are, counts it in the new
-  `GcReport::tombstones_in_doubt` and warns in the log. Two cases:
+  `GcReport::tombstones_in_doubt` and warns in the log. Three cases:
   - A `reencrypt` of v0.7.1 or older rewrote the entry and was killed. It recorded
     nothing, so the entry looks the same as an equal value written later.
   - The process of the delete was stopped for more than a day, recorded it and died,
     and meanwhile the entry was rewritten more than once and the records of that were
     pruned. Up to when they were is now noted in `pruned.json` next to them. While they
     are there, a delete stopped for that long is finished.
+  - A `reencrypt` was stopped for more than a day between recording a rewrite and making
+    it, the entry was rewritten again later, and the first record was pruned in the
+    meantime. While it is there, the delete is finished.
 
   To settle one, delete the entry again, or call `Collection::restore` if it still holds
   the deleted value.
