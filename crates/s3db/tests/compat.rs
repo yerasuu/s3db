@@ -5,7 +5,8 @@
 //! each tag (`fixtures/compat/generate/`), which also left there what a process
 //! that dies leaves: half a transaction, a `run_update` past its commit point,
 //! a delete that isn't confirmed, a migration with its cursor, an entry claimed
-//! by an expiry sweep and a `.conf/wal/` record. Each test works on a copy.
+//! by an expiry sweep and a `.conf/wal/` record. Those with a `spool/` next to
+//! the bucket also have a write that never reached it. Each test works on a copy.
 
 use s3db::backup::{Destination, RestoreOptions, Source, restore_collection};
 use s3db::bootstrap::{MigrationOutcome, get_or_create_cipher_for, migrate_unwrapped_meta};
@@ -23,7 +24,7 @@ use s3db::{
     Singleton, SpooledBackend, Table, TableConfig, WriterAccess, build_backend,
 };
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
@@ -62,6 +63,17 @@ const AES: EncryptionMode = EncryptionMode::Enabled {
     algorithm: CipherAlgorithm::Aes256Gcm,
 };
 
+/// Buckets of releases that wrapped the data key and recorded no format number.
+const V0_4_TO_V0_6: [&str; 7] = [
+    "v0.4.0/redb-aes",
+    "v0.4.11/redb-aes",
+    "v0.5.0/redb-aes",
+    "v0.6.0/redb-aes",
+    "v0.6.1/redb-aes",
+    "v0.6.2/redb-aes",
+    "v0.6.3/redb-aes",
+];
+
 /// Every step but the one that is a choice, not an upgrade.
 const STEPS_OF_AN_UPGRADE: [Step; 6] = [
     Step::RecoverTransactions,
@@ -91,11 +103,15 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
+fn fixture_path(fixture: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/compat")
+        .join(fixture)
+}
+
 /// `fixture` is `<tag>/<engine>-<cipher>`.
 fn bucket(fixture: &str) -> Bucket {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/compat")
-        .join(fixture);
+    let source = fixture_path(fixture);
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("bucket");
     copy_dir(&source, &root);
@@ -240,10 +256,141 @@ async fn v0_7_1_data_is_read_as_it_is() {
 }
 
 #[tokio::test]
-async fn data_of_v0_5_and_v0_6_is_read_as_it_is() {
-    for fixture in ["v0.5.0/redb-aes", "v0.6.3/redb-aes"] {
+async fn data_of_v0_4_to_v0_6_is_read_as_it_is() {
+    for fixture in V0_4_TO_V0_6 {
         let (bucket, cipher) = open(fixture, AES).await;
         assert_data_reads(&bucket, &cipher).await;
+    }
+}
+
+#[tokio::test]
+async fn data_of_v0_7_0_is_read_as_it_is() {
+    for (fixture, mode) in [("v0.7.0/files-xchacha", XCHACHA), ("v0.7.0/redb-aes", AES)] {
+        let (bucket, cipher) = open(fixture, mode).await;
+        assert_data_reads(&bucket, &cipher).await;
+    }
+}
+
+/// v0.7.0 wrote what v0.7.1 did, so it is found, blocks and is brought up to date
+/// the same way.
+#[tokio::test]
+async fn buckets_of_v0_7_0_are_told_apart_and_brought_up_to_date() {
+    for (fixture, mode) in [("v0.7.0/files-xchacha", XCHACHA), ("v0.7.0/redb-aes", AES)] {
+        let (bucket, cipher) = open(fixture, mode).await;
+        let db = bucket.db.as_ref();
+        let report = full_check(&bucket, &cipher).await;
+
+        assert_eq!(
+            eras(&report, Family::EncryptionConfig),
+            [Era {
+                since: Release::new(7, 0),
+                until: None
+            }]
+        );
+        assert_eq!(eras(&report, Family::Transactions), [between((7, 0), (7, 1))]);
+        assert_eq!(eras(&report, Family::SchemaState), [between((7, 0), (7, 1))]);
+        assert_eq!(eras(&report, Family::LsmManifests), [between((7, 0), (7, 1))]);
+        assert_eq!(eras(&report, Family::Tombstones), [between((1, 0), (7, 1))]);
+
+        let mut found = issues(&report);
+        found.retain(|(issue, _, _)| *issue != Issue::OlderSealedFormats);
+        let mut expected = unfinished_since_v0_4(Issue::UnfinishedTransactions, 1);
+        expected.push((Issue::ClaimedExpiries, "sessions", 1));
+        expected.push((Issue::UnfinishedMigration, "items", 1));
+        assert_eq!(found, sorted(expected), "{fixture}");
+        let resealing = report.of(Issue::OlderSealedFormats).count();
+        assert_eq!(resealing, usize::from(mode == AES), "{fixture}");
+        if mode == AES {
+            assert_eq!(eras(&report, Family::SealedObjects), [between((2, 1), (7, 1))]);
+            assert_eq!(eras(&report, Family::Streams), [between((7, 0), (7, 1))]);
+        }
+
+        let options = ApplyOptions::default()
+            .with_transaction_max_age(Duration::ZERO)
+            .with_collections([&USERS, &ITEMS, &SESSIONS])
+            .with_allow_delete(true)
+            .with_steps(STEPS_OF_AN_UPGRADE);
+        let blocked = apply(db, &cipher, &options).await.unwrap();
+        let blockers: Vec<_> = blocked.blocked_by.iter().map(|finding| finding.issue).collect();
+        assert_eq!(blockers, [Issue::UnfinishedMigration], "{fixture}");
+
+        abandon_migration(db, &cipher, &ITEMS, 2).await.unwrap();
+        let expired = s3db::ttl::expire_due(db, &cipher, &SESSIONS, SystemTime::now(), &ExpiryConfig::default())
+            .await
+            .unwrap();
+        assert!(expired.failures.is_empty(), "{expired:?}");
+        let applied = apply(db, &cipher, &options).await.unwrap();
+        assert!(applied.is_complete(), "{fixture}: {applied:?}");
+        let after = full_check(&bucket, &cipher).await;
+        assert_eq!(issues(&after), [(Issue::HistoryBehindSchema, "items", 1)], "{fixture}");
+        assert!(
+            after
+                .detection
+                .of(Family::SealedObjects)
+                .chain(after.detection.of(Family::Streams))
+                .all(|evidence| evidence.era.is_current())
+        );
+        assert_data_reads(&bucket, &cipher).await;
+    }
+}
+
+/// The spool of each release since there is one: what it still owed the bucket is
+/// told, left in its file by `apply`, and delivered by this release.
+#[tokio::test]
+async fn writes_queued_by_older_releases_are_reported_and_delivered() {
+    for tag in ["v0.4.11", "v0.6.0", "v0.6.1", "v0.6.2", "v0.7.0"] {
+        let (bucket, cipher) = open(&format!("{tag}/redb-aes"), AES).await;
+        let spool = bucket.dir.path().join("spool");
+        copy_dir(&fixture_path(&format!("{tag}/spool")), &spool);
+        let files: Vec<_> = std::fs::read_dir(&spool)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{tag}: {files:?}");
+        // One changed in the last minute is taken for one in use.
+        let handle = std::fs::File::options().write(true).open(&files[0]).unwrap();
+        handle
+            .set_modified(SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+        drop(handle);
+        let file = files[0].display().to_string();
+        let db = SpooledBackend::new(bucket.db.clone(), &spool);
+        if schema_state(&db, &cipher, &ITEMS).await.unwrap().in_progress.is_some() {
+            abandon_migration(&db, &cipher, &ITEMS, 2).await.unwrap();
+        }
+
+        let count = async |db: &dyn Backend| {
+            let report = check(db, Some(&cipher), &CheckOptions::default()).await.unwrap();
+            report
+                .of(Issue::OlderSealedFormats)
+                .map(|finding| finding.count)
+                .sum::<u64>()
+        };
+        assert_eq!(count(&db).await, count(bucket.db.as_ref()).await + 1, "{tag}");
+
+        let options = ApplyOptions::default()
+            .with_transaction_max_age(Duration::ZERO)
+            .with_collections([&USERS, &ITEMS, &SESSIONS]);
+        let applied = apply(&db, &cipher, &options).await.unwrap();
+        assert!(applied.blocked_by.is_empty(), "{tag}: {applied:?}");
+        assert!(
+            applied
+                .unmigrated
+                .iter()
+                .any(|left| left.key == file && left.reason.contains("recover_pending")),
+            "{tag}: {applied:?}"
+        );
+
+        assert_eq!(db.recover_pending().await.unwrap().resolved, 1, "{tag}");
+        let (eve, _) = USERS.get::<User>(&db, &cipher, "eve").await.unwrap();
+        assert_eq!(eve, Some(user("eve@x.org", 27)), "{tag}");
+        let expired = s3db::ttl::expire_due(&db, &cipher, &SESSIONS, SystemTime::now(), &ExpiryConfig::default())
+            .await
+            .unwrap();
+        assert!(expired.failures.is_empty(), "{expired:?}");
+        let again = apply(&db, &cipher, &options).await.unwrap();
+        assert!(again.is_complete(), "{tag}: {again:?}");
+        assert_eq!(count(&db).await, 0, "{tag}");
     }
 }
 
@@ -833,13 +980,14 @@ async fn a_v0_7_1_backup_is_restored_after_the_upgrade() {
 }
 
 #[tokio::test]
-async fn buckets_of_v0_5_and_v0_6_are_told_apart_and_brought_up_to_date() {
-    for fixture in ["v0.5.0/redb-aes", "v0.6.3/redb-aes"] {
+async fn buckets_of_v0_4_to_v0_6_are_told_apart_and_brought_up_to_date() {
+    for fixture in V0_4_TO_V0_6 {
         let (bucket, cipher) = open(fixture, AES).await;
         let db = bucket.db.as_ref();
         let report = full_check(&bucket, &cipher).await;
 
         assert_eq!(eras(&report, Family::EncryptionConfig), [between((4, 0), (6, 3))]);
+        assert_eq!(eras(&report, Family::SealedObjects), [between((2, 1), (7, 1))]);
         assert_eq!(eras(&report, Family::Streams), [between((2, 1), (6, 3))]);
         assert_eq!(eras(&report, Family::Transactions), [between((1, 0), (6, 3))]);
         assert_eq!(eras(&report, Family::SchemaState), [between((4, 0), (6, 3))]);
@@ -852,9 +1000,9 @@ async fn buckets_of_v0_5_and_v0_6_are_told_apart_and_brought_up_to_date() {
         // them it had created. These releases stored a migration's cursor once
         // every 200 entries, so the one that died here left none.
         let mut expected = unfinished_since_v0_4(Issue::LegacyUnfinishedTransactions, 2);
-        // v0.6.3 did mark the entry, with a deadline that never comes.
+        // v0.6.x did mark the entry, with a deadline that never comes.
         let claimed = (Issue::ClaimedExpiries, "sessions", 1);
-        if fixture.starts_with("v0.6.3") {
+        if fixture.starts_with("v0.6.") {
             expected.push(claimed);
         }
         assert_eq!(found, sorted(expected), "{fixture}");
@@ -896,6 +1044,7 @@ async fn buckets_of_v0_5_and_v0_6_are_told_apart_and_brought_up_to_date() {
 async fn a_bucket_of_v0_3_or_older_opens_once_its_data_key_is_wrapped() {
     for (fixture, mode, algorithm) in [
         ("v0.1.0/files-xchacha", XCHACHA, CipherAlgorithm::XChaCha20Poly1305),
+        ("v0.2.1/files-aes", AES, CipherAlgorithm::Aes256Gcm),
         ("v0.3.0/redb-aes", AES, CipherAlgorithm::Aes256Gcm),
     ] {
         let bucket = bucket(fixture);
@@ -921,6 +1070,14 @@ async fn a_bucket_of_v0_3_or_older_opens_once_its_data_key_is_wrapped() {
         assert_eq!(report.of(Issue::UnwrappedEncryptionConfig).count(), 0);
         assert_eq!(report.of(Issue::UnreadableRecords).count(), 0, "{:?}", report.findings);
         assert_eq!(report.of(Issue::LegacyUnfinishedTransactions).next().unwrap().count, 2);
+        if mode == AES {
+            // Not the only one: reading the table has this release write to it.
+            assert!(
+                eras(&report, Family::SealedObjects).contains(&between((2, 1), (7, 1))),
+                "{fixture}"
+            );
+            assert!(report.of(Issue::OlderSealedFormats).next().is_some(), "{fixture}");
+        }
         let stream = report.detection.of(Family::Streams).next().unwrap();
         assert_eq!(stream.era.until, Some(Release::new(6, 3)));
 

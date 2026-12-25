@@ -3,7 +3,10 @@
 //! checkout of the tag as an example and runs it there, with a `--cfg` for
 //! each thing that release didn't have yet.
 //!
-//! `gen <out dir> <files|redb> <xchacha|aes|plain>`
+//! `gen <out dir> <files|redb> <xchacha|aes|plain> [spool dir]`
+//!
+//! With a spool dir (v0.4.11 on) it also leaves there a write that never
+//! reached the bucket: `users/eve.json`.
 //!
 //! Besides ordinary data it leaves what a process that died leaves: a
 //! transaction and a `run_update` halfway, a delete that isn't confirmed, a
@@ -25,6 +28,8 @@ use s3db::index::{SecondaryIndex, Segment};
 use s3db::migrate::{Rewrite, migrate_entries};
 #[cfg(not(no_v04))]
 use s3db::multi_index::MultiIndex;
+#[cfg(not(no_spool))]
+use s3db::SpooledBackend;
 use s3db::sharded_index::ShardedIndex;
 use s3db::snapshot::ReadSnapshot;
 #[cfg(not(no_v04))]
@@ -169,8 +174,8 @@ fn user(email: &str, age: u32) -> User {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [out, engine, mode] = args.as_slice() else {
-        bail!("usage: gen <out dir> <files|redb> <xchacha|aes|plain>");
+    let [out, engine, mode, spool @ ..] = args.as_slice() else {
+        bail!("usage: gen <out dir> <files|redb> <xchacha|aes|plain> [spool dir]");
     };
     std::fs::create_dir_all(out)?;
     #[cfg(no_engine)]
@@ -382,6 +387,17 @@ async fn main() -> Result<()> {
     }
 
     std::fs::remove_dir_all(&tmp)?;
+
+    #[cfg(no_spool)]
+    anyhow::ensure!(spool.is_empty(), "this release has no spool");
+    #[cfg(not(no_spool))]
+    if let Some(spool) = spool.first() {
+        // Queued by a process whose store stopped answering.
+        let dying: Arc<dyn Backend> = Arc::new(Dying::new(&db, 0, i64::MAX));
+        let spooled = SpooledBackend::new(dying, spool);
+        let queued = USERS.put(&spooled, &cipher, "eve", &user("eve@x.org", 27), None).await;
+        anyhow::ensure!(queued.is_err(), "the write reached the store");
+    }
 
     // A snapshot lease nobody closed.
     let _ = ReadSnapshot::open(db_ref, &cipher, Duration::from_secs(1)).await?;
