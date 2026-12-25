@@ -17,6 +17,10 @@ const EXTENSION: &str = "json";
 /// alone, so that nothing a person or their editor left there is taken for one.
 const UNFINISHED: (&str, &str) = (".s3db-rejected-", ".tmp");
 
+/// How much of a file is enough to tell that it may be a write: more than what comes
+/// before the body in one, as a key takes 1024 bytes at most, 6 for each if escaped.
+const START_LEN: u64 = 8 * 1024;
+
 /// A [`super::PendingWrite`] as it is set aside, for a person to read.
 #[derive(Serialize, Deserialize)]
 struct RejectedWrite {
@@ -46,7 +50,8 @@ pub(crate) enum Rejected {
     /// No write of this store: another's, something else a person keeps there, or gone
     /// since it was listed.
     Nothing,
-    /// Named as this crate does, but not in the form it gives them.
+    /// Not in the form this crate gives them, but named as it does, or with what is left
+    /// of a write in it.
     Damaged,
     File(RejectedFile),
 }
@@ -229,7 +234,7 @@ impl SpooledBackend {
             let looked = async {
                 // Not the entry's own, which is the link's if it is one.
                 let metadata = tokio::fs::metadata(&path).await?;
-                let may_be_one = metadata.is_file() && (has_extension(&path) || starts_as_json(&path).await?);
+                let may_be_one = metadata.is_file() && (has_extension(&path) || starts_as_write(&path).await?);
                 std::io::Result::Ok(may_be_one.then_some(metadata.len()))
             };
             match looked.await {
@@ -255,7 +260,7 @@ impl SpooledBackend {
             .ok()
             .and_then(|write| Some((BASE64.decode(&write.body).ok()?, write)));
         let Some((body, write)) = decoded else {
-            if has_extension(path) {
+            if has_extension(path) || holds_part_of_write(&raw) {
                 return Ok(Rejected::Damaged);
             }
             not_a_write(path);
@@ -285,13 +290,23 @@ fn has_extension(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION))
 }
 
-/// Whether the file may be a JSON object, so that a large one that isn't, whatever it
-/// is, doesn't get read whole.
-async fn starts_as_json(path: &Path) -> std::io::Result<bool> {
-    let mut start = Vec::with_capacity(64);
+/// Whether the file may be a write, whole or not, so that a large one that isn't,
+/// whatever it is, doesn't get read whole.
+async fn starts_as_write(path: &Path) -> std::io::Result<bool> {
+    let mut start = Vec::new();
     let file = tokio::fs::File::open(path).await?;
-    file.take(64).read_to_end(&mut start).await?;
-    Ok(start.trim_ascii_start().starts_with(b"{"))
+    file.take(START_LEN).read_to_end(&mut start).await?;
+    Ok(start.trim_ascii_start().starts_with(b"{") || holds_part_of_write(&start))
+}
+
+/// Whether a file that can't be read as a write has the names of one's fields. A
+/// value is at stake only if there is some of the body, and the other one comes before
+/// it in what this crate writes.
+fn holds_part_of_write(contents: &[u8]) -> bool {
+    let fields: [&[u8]; 2] = [b"\"body\"", b"\"expected_etag\""];
+    fields
+        .iter()
+        .any(|field| contents.windows(field.len()).any(|window| window == *field))
 }
 
 /// A person may keep anything there, so it stops nothing, but if it was a write once,

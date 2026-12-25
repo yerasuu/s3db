@@ -33,8 +33,10 @@
 //! under the new data key, and [`crate::key_rotation::forget_key`] refuses while a
 //! file still needs the old one, or while a write is queued. Both only see the spool
 //! that the backend they get answers with ([`Backend::as_spool`]). They go by what a
-//! file of that directory holds, so it can be renamed. One that isn't a write is left
-//! out with a warning, or counted as unreadable if its name ends in `.json`.
+//! file of that directory holds, so it can be renamed. One that can't be read as a write
+//! counts as unreadable if its name ends in `.json` or it has the name of a write's
+//! fields in it (`"body"`, `"expected_etag"`), as a damaged one does; any other is left
+//! out with a warning.
 //! Store its value under another key, or call `put_cas` with it again if the server
 //! takes the key by now, and then delete the file.
 //!

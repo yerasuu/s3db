@@ -384,7 +384,7 @@ async fn a_file_left_half_written_is_removed_unless_in_use() {
     let write = write_of(&old_cipher, b"v");
     let half = &write[..write.len() / 2];
     // Of a person or a program of theirs, by their names.
-    let theirs = [".tmpAb12Cd", "draft.tmp", ".0a.json.swp"].map(|name| rejected.join(name));
+    let theirs = [".0a.json.swp", ".tmpAb12Cd", "draft.tmp"].map(|name| rejected.join(name));
     for path in &theirs {
         std::fs::write(path, half).unwrap();
         age(path);
@@ -394,12 +394,11 @@ async fn a_file_left_half_written_is_removed_unless_in_use() {
             if by_sweep {
                 assert_eq!(backend.recover_pending().await.unwrap().still_pending, 0);
             } else {
-                assert!(
-                    reencrypt(backend.as_ref(), &ring, NO_LIMIT)
-                        .await
-                        .unwrap()
-                        .is_complete()
-                );
+                // Not deleted, but each may be what is left of a write.
+                let mut left = reencrypt(backend.as_ref(), &ring, NO_LIMIT).await.unwrap();
+                assert_eq!(left.set_aside_unreadable, theirs);
+                left.set_aside_unreadable.clear();
+                assert!(left.is_complete(), "{left:?}");
             }
         };
         std::fs::write(&unfinished, half).unwrap();
@@ -459,6 +458,41 @@ async fn a_write_set_aside_is_known_by_what_it_holds() {
     for (name, text) in theirs {
         assert_eq!(std::fs::read_to_string(rejected.join(name)).unwrap(), text);
     }
+}
+
+/// Renamed and damaged, it may still be all there is of a value, and a warning in the
+/// log stops nobody from dropping the key it needs.
+#[tokio::test]
+async fn a_renamed_write_that_no_longer_parses_blocks_forgetting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, old, old_cipher) = rotated(dir.path()).await;
+    let root = dir.path().join("spool");
+    let rejected = root.join("rejected");
+    std::fs::create_dir_all(&rejected).unwrap();
+    let file = rejected.join("0a.json.bak");
+    let whole = write_of(&old_cipher, b"v");
+    let backend = SpooledBackend::new(store, &root);
+    let half = &whole[..whole.len() / 2];
+    let damaged = [
+        half.to_string(),
+        format!("\u{feff}{whole}"),
+        format!("[{whole}]"),
+        whole.replace("\"key\"", "\"kee\""),
+        whole.replace("\"body\":\"", "\"body\":\"?"),
+    ];
+    let left = [file.clone()];
+    for text in damaged {
+        std::fs::write(&file, &text).unwrap();
+        let usage = scan_key_usage(&backend, &ring, &old, "").await.unwrap();
+        assert_eq!(usage.set_aside_unreadable, left, "{text}");
+        let refused = forget_key(&backend, &ring, &old).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("0a.json.bak"), "{refused:#}");
+        let report = reencrypt(&backend, &ring, NO_LIMIT).await.unwrap();
+        assert_eq!(report.set_aside_unreadable, left, "{text}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+    std::fs::remove_file(&file).unwrap();
+    forget_key(&backend, &ring, &old).await.unwrap();
 }
 
 /// Several stores may share the directory, and the keys of one say nothing about what
