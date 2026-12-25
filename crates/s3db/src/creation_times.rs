@@ -5,8 +5,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, CreatedAt};
 use crate::naming::validate_path;
-use crate::payload::put_json;
-use crate::record_keys::{self, Found, Layout, Read, may_lack_room, needs_short};
+use crate::record_keys::{self, Found, Layout, Read, RecordKey, may_lack_room, needs_hashed};
 use anyhow::Result;
 
 impl Collection {
@@ -15,23 +14,14 @@ impl Collection {
         format!("{}/.created/", self.prefix)
     }
 
-    fn created_key(&self, name: &str, layout: Layout) -> Result<String> {
-        validate_path(name, "entity name")?;
-        Ok(layout.key(&self.created_prefix(), name))
-    }
-
-    fn created_at_key(&self, name: &str) -> Result<String> {
-        self.created_key(name, Layout::Usual)
-    }
-
     /// What is stored now as the creation times of `name`.
-    pub(crate) async fn find_creation(&self, backend: &dyn Backend, name: &str) -> Result<Found> {
+    pub(crate) async fn find_creation<'a>(&self, backend: &dyn Backend, name: &'a str) -> Result<Found<'a>> {
         validate_path(name, "entity name")?;
         record_keys::find(backend, &self.created_prefix(), name, Read::Uncached).await
     }
 
     /// [`Self::find_creation`] where an answer from a cache will do.
-    pub(crate) async fn find_creation_cached(&self, backend: &dyn Backend, name: &str) -> Result<Found> {
+    pub(crate) async fn find_creation_cached<'a>(&self, backend: &dyn Backend, name: &'a str) -> Result<Found<'a>> {
         validate_path(name, "entity name")?;
         record_keys::find(backend, &self.created_prefix(), name, Read::Cached).await
     }
@@ -45,14 +35,14 @@ impl Collection {
         name: &str,
         record: &CreatedAt,
     ) -> Result<Cas> {
+        validate_path(name, "entity name")?;
+        let at = |layout| RecordKey::new(&self.created_prefix(), name, layout);
         // Only the store tells of what is at the key written to, not at the other one.
         if may_lack_room(name) && self.find_creation(backend, name).await?.etag.is_some() {
             return Ok(Cas::Conflict);
         }
-        match put_json(backend, &self.created_at_key(name)?, record, None, cipher).await {
-            Err(error) if needs_short(name, &error) => {
-                put_json(backend, &self.created_key(name, Layout::Short)?, record, None, cipher).await
-            }
+        match at(Layout::Usual).put(backend, cipher, record, None).await {
+            Err(error) if needs_hashed(name, &error) => at(Layout::Hashed).put(backend, cipher, record, None).await,
             stored => stored,
         }
     }

@@ -1,10 +1,10 @@
 use super::BackupManifest;
 use super::objects::{
     RestoreCtx, backed_up_creation, backed_up_expiry, check_history_time, history_prefix, read_object, read_tombstone,
-    tombstones_prefix, vanished,
+    tombstones_prefix, vanished, whose_record,
 };
 use crate::payload::list_all_keys;
-use crate::record_keys::recorded_name;
+use crate::record_keys::recorded;
 use crate::ttl;
 use anyhow::Result;
 
@@ -71,9 +71,9 @@ pub(super) async fn check_backup(ctx: &RestoreCtx<'_>, manifest: &BackupManifest
     let (mut created, mut expiring) = (Vec::new(), Vec::new());
     if manifest.includes_times {
         created = list_all_keys(ctx.backup_backend, &view.created_prefix()).await?;
-        created.retain(|key| recorded_name(key, &view.created_prefix()).is_some());
+        created.retain(|key| recorded(key, &view.created_prefix()).is_some());
         expiring = list_all_keys(ctx.backup_backend, &ttl::expiry_at_prefix(view)).await?;
-        expiring.retain(|key| recorded_name(key, &ttl::expiry_at_prefix(view)).is_some());
+        expiring.retain(|key| recorded(key, &ttl::expiry_at_prefix(view)).is_some());
         let found = created.len().saturating_add(expiring.len()) as u64;
         check_count(ctx.backup_id, TIMES, expected_times(manifest), found)?;
     }
@@ -81,12 +81,18 @@ pub(super) async fn check_backup(ctx: &RestoreCtx<'_>, manifest: &BackupManifest
         read_object(ctx, &view.key(name)?).await?;
     }
     for key in &created {
-        let name = recorded_name(key, &view.created_prefix()).unwrap_or_default();
-        backed_up_creation(ctx, name).await?.ok_or_else(|| vanished(ctx, key))?;
+        let name = whose_record(ctx, key, &view.created_prefix())
+            .await?
+            .unwrap_or_default();
+        backed_up_creation(ctx, &name)
+            .await?
+            .ok_or_else(|| vanished(ctx, key))?;
     }
     for key in &expiring {
-        let name = recorded_name(key, &ttl::expiry_at_prefix(view)).unwrap_or_default();
-        backed_up_expiry(ctx, name).await?.ok_or_else(|| vanished(ctx, key))?;
+        let name = whose_record(ctx, key, &ttl::expiry_at_prefix(view))
+            .await?
+            .unwrap_or_default();
+        backed_up_expiry(ctx, &name).await?.ok_or_else(|| vanished(ctx, key))?;
     }
     for key in &tombstones {
         read_tombstone(ctx, key).await?;

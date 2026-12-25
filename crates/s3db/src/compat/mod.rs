@@ -44,8 +44,8 @@
 //! | Archived versions under `<prefix>/.history/` | every release | Read. `put` keeps them since v0.8.0, so a migrated collection may need `migrate_history` |
 //! | Times of archived versions at `<version>.meta.json` | v0.1.0 on | Read, and written there still |
 //! | Times of archived versions at `<version>.time`, where the store refuses the usual key for its length | v0.8.0 on | Read. Older releases take those versions for ones without a time |
-//! | Creation times at `<prefix>/.created/<name>/.time`, where the store refuses `<name>.json` for its length | v0.8.0 on | Read. To older releases those entries have no creation time, and they can neither delete nor overwrite them there |
-//! | Deadlines and their markers at `<name>/.time` under `<prefix>/.expiry-at/` and `<prefix>/.expiry/<deadline>/`, where the store refuses `<name>.json` for its length | v0.8.0 on | Read. Older releases don't see them, so those entries don't expire there |
+//! | Creation times at `<prefix>/.created/.by-hash/<SHA-256 of the name>.json`, where the store refuses `<name>.json` for its length | v0.8.0 on | Read. To older releases those entries have no creation time, and they can neither delete nor overwrite them there |
+//! | Deadlines and their markers at `.by-hash/<SHA-256 of the name>.json` under `<prefix>/.expiry-at/` and `<prefix>/.expiry/<deadline>/`, where the store refuses `<name>.json` for its length | v0.8.0 on | Read. Older releases don't see them, so those entries don't expire there |
 //! | Archived versions that lost the record of their time | up to v0.7.1 | Read; `gc::sweep` dates them when it first sees them and prunes them later |
 //! | `.conf/snapshots/<random>.json`, a lease named by a random id alone | v0.1.0 to v0.7.1 | Read. One that can't be holds back all history pruning for [`crate::GcConfig::unreadable_lease_max_age`], from the first sweep that finds it. That is recorded under `.conf/snapshots-unreadable/` |
 //! | `.conf/snapshots/<opened>-<duration>-<random>.json` | v0.8.0 on | Read. One that can't be only holds back what its name says |
@@ -55,7 +55,7 @@
 //! | An entry claimed by an expiry sweep that stopped | v0.4.0 on | Read; the next `expire_due` frees it |
 //! | Index entries under `.h1/` without their value | builds of v0.8.0 from before its release | Read. A rehash reports them instead of moving them ([`Issue::HashedWithoutValue`]); `reindex`, or writing one again through its index, gives it the value |
 //! | Backups, manifest without `kind`; the layout of v0.6.3 for prefixes with `/` | v0.1.0 to v0.7.1 | Restored as before |
-//! | Backups with tombstones under `.deleted/.by-hash/`, or creation times and deadlines at `<name>/.time`, for names whose usual key the store refuses | v0.8.0 on | Restored. Older releases fail to restore them |
+//! | Backups with tombstones, creation times or deadlines under a `.by-hash/`, for names whose usual key the store refuses | v0.8.0 on | Restored. Older releases fail to restore them |
 //! | LSM tables: `MANIFEST.json` without `generation`, SSTables with an unmarked bloom filter | v0.3.0 to v0.6.3 | Read; a compaction rewrites them |
 //! | `SecondaryLsmIndex` entries | v0.3.0 on | Read, and written the same way unless the secondary key contains a `0x00` |
 //! | `SecondaryLsmIndex` entries whose secondary key contains a `0x00`, escaped | v0.8.0 on | Read. Older releases refused such keys |

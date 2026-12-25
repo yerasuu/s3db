@@ -482,9 +482,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
 - A backup to a store that leaves a name no room for `.json` (242 bytes or more in the
   last part of it on the `files` engine) holds the tombstone, the creation time and the
   deadline of an entry with such a name. It failed. They go to
-  `.deleted/.by-hash/<SHA-256 of the name>/`, `.created/<name>/.time` and
-  `.expiry-at/<name>/.time` of the backup, only for those names, and older releases can't
-  restore a backup that has them. The value of a live entry is still kept at
+  `.deleted/.by-hash/<SHA-256 of the name>/`, `.created/.by-hash/<SHA-256>.json` and
+  `.expiry-at/.by-hash/<SHA-256>.json` of the backup, only for those names, and older
+  releases can't restore a backup that has them. The value of a live entry is still kept at
   `<name>.json`, so such a backup of one fails with `ErrorKind::Refused`: use the `redb`
   engine or S3 for it.
 - `restore_collection` refuses before writing anything a backup with a tombstone that
@@ -815,22 +815,24 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   name): `delete`, overwriting it with `put` or `update`, `created_at`, `ReadSnapshot::get`
   and restoring a backup over it failed, because the time it was created had no key that
   fits. Where the store refuses `<prefix>/.created/<name>.json`, that time is now at
-  `<prefix>/.created/<name>/.time`; everywhere else it stays where it was. A name with
+  `<prefix>/.created/.by-hash/<SHA-256 of the name>.json`, with the name in it; everywhere
+  else it stays where it was. A name with
   more than 100 bytes after its last `/` and no recorded time costs one more read, and
   creating an entry with one up to two. Older releases don't read the new key: to them
   such an entry has no creation time.
 - `ttl::set_expiry`, `set_ttl`, `clear_expiry` and `expiry_of` work on those names too,
   which they refused. Where the store refuses the usual keys, the deadline is at
-  `<prefix>/.expiry-at/<name>/.time` and its due marker at
-  `<prefix>/.expiry/<deadline>/<name>/.time`. Older releases don't see those, so there
-  such an entry doesn't expire. With more than 100 bytes after the last `/`, looking for a
-  deadline that isn't there costs one more read. In a bucket moved from such a store,
+  `<prefix>/.expiry-at/.by-hash/<SHA-256 of the name>.json` and its due marker at
+  `<prefix>/.expiry/<deadline>/.by-hash/<SHA-256>.json`, both with the name in them. Older
+  releases don't see those, so there such an entry doesn't expire. With more than 100 bytes
+  after the last `/`, looking for a deadline that isn't there costs one more read, and
+  `expire_due` reads each due marker at such a key once more. If a marker there is damaged
+  and so is the deadline, nothing tells whose it is: `ExpiryFailure::name` is then the key
+  of the marker. In a bucket moved from such a store,
   setting a deadline while another call clears it and sets it again doesn't leave one at
   each key.
 - On the `files` engine, a name of 237 to 241 bytes and the same one with `.json` after it
-  can both have a creation time and a deadline if the longer one has its own first. The
-  shorter one then keeps its records where names with no room for `.json` do. In the
-  opposite order the longer one still can't be created or given a deadline.
+  can both have a creation time and a deadline, whichever is created first.
 - The `files` engine answers `ErrorKind::Refused` to a write at a key that is a directory
   of others. It was `ErrorKind::Other`, which `ResilientBackend` retried and
   `SpooledBackend` queued for good.

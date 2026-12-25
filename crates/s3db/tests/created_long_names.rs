@@ -7,6 +7,7 @@ use s3db::{
     Backend, Cas, Cipher, CipherAlgorithm, Collection, LocalBackend, LocalEngine, LocalParams, PurgeState,
     ReadSnapshot, list_all_keys,
 };
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::Duration;
 
@@ -24,6 +25,10 @@ fn cipher() -> Cipher {
 /// With `.json` and the suffix of a lock file after it, 242 bytes are already too many.
 fn names() -> [String; 3] {
     [242, 250, 255].map(|length| format!("team/{}", "n".repeat(length)))
+}
+
+fn name_hash(name: &str) -> String {
+    Sha256::digest(name).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Record times are in milliseconds: this puts the next one strictly later.
@@ -153,23 +158,59 @@ async fn a_backup_holds_the_time_of_a_long_name() {
     }
 }
 
-/// Its usual key is the directory that holds the time of the other one.
+/// What the first one calls the record of its time is the second one itself.
 #[tokio::test]
 async fn a_name_has_a_creation_time_next_to_the_same_one_with_json_after_it() {
     for length in [237, 241] {
-        let dir = tempfile::tempdir().unwrap();
-        let backend = open(dir.path(), LocalEngine::Files);
         let name = format!("team/{}", "n".repeat(length));
         let longer = format!("{name}.json");
-        put(&backend, &longer, 1).await;
-        tick().await;
-        put(&backend, &name, 2).await;
+        for [first, second] in [[&longer, &name], [&name, &longer]] {
+            let dir = tempfile::tempdir().unwrap();
+            let backend = open(dir.path(), LocalEngine::Files);
+            put(&backend, first, 1).await;
+            tick().await;
+            put(&backend, second, 2).await;
 
-        let (first, second) = (created_at(&backend, &longer).await, created_at(&backend, &name).await);
-        assert!(first.is_some() && second > first, "{length}: {first:?} {second:?}");
+            let created = [created_at(&backend, first).await, created_at(&backend, second).await];
+            assert!(created[0].is_some() && created[1] > created[0], "{length}: {created:?}");
+            for (name, created, expected) in [(first, created[0], 1), (second, created[1], 2)] {
+                REPOS.delete(&backend, &cipher(), name).await.unwrap();
+                REPOS.restore::<u32>(&backend, &cipher(), name).await.unwrap();
+                assert_eq!(created_at(&backend, name).await, created);
+                assert_eq!(value(&backend, name).await, Some(expected));
+            }
+        }
+    }
+}
+
+/// The key of its creation time doesn't tell the name, only what is stored there. With
+/// that damaged too, the archived version does.
+#[tokio::test]
+async fn the_name_of_a_damaged_tombstone_is_told_by_a_hashed_creation_time() {
+    for with_creation in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = open(dir.path(), LocalEngine::Files);
+        let [name, ..] = names();
+        put(&backend, &name, 1).await;
         REPOS.delete(&backend, &cipher(), &name).await.unwrap();
-        REPOS.restore::<u32>(&backend, &cipher(), &name).await.unwrap();
-        assert_eq!(created_at(&backend, &name).await, second);
-        assert_eq!(value(&backend, &longer).await, Some(1));
+        let hash = name_hash(&name);
+        let tombstones = format!("repos/.deleted/.by-hash/{hash}/");
+        let mut damaged = list_all_keys(&backend, &tombstones).await.unwrap();
+        if with_creation {
+            for archived in list_all_keys(&backend, "repos/.history/").await.unwrap() {
+                let _ = backend.delete(&archived).await.unwrap();
+            }
+        } else {
+            damaged.push(format!("repos/.created/.by-hash/{hash}.json"));
+        }
+        for key in damaged {
+            let (_, etag) = backend.get(&key).await.unwrap();
+            assert!(etag.is_some(), "{key}");
+            let put = backend.put_cas(&key, b"damaged".to_vec(), etag.as_deref()).await;
+            assert_eq!(put.unwrap(), Cas::Ok);
+        }
+
+        let error = REPOS.list_tombstones(&backend, &cipher()).await.unwrap_err();
+        assert!(format!("{error:#}").contains(&name), "{with_creation}: {error:#}");
     }
 }

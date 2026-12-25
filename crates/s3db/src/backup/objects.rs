@@ -9,7 +9,7 @@ use crate::error::ErrorKind;
 use crate::history_times::TimeRecord;
 use crate::naming::validate_path;
 use crate::payload::{get_record, open_record};
-use crate::record_keys::{self, Read, recorded_name};
+use crate::record_keys::{self, Read, Whose};
 use crate::tombstones::{self, Filed};
 use crate::ttl::{self, ExpiryAt};
 use anyhow::{Context, Result, anyhow};
@@ -243,11 +243,11 @@ pub(super) async fn restore_one_key(ctx: &RestoreCtx<'_>, key: &str, progress: &
             }
         }
         progress.history_restored = progress.history_restored.saturating_add(1);
-    } else if let Some(name) = recorded_name(key, &ctx.backup_view.created_prefix()) {
-        restore_creation_of_absent(ctx, key, name).await?;
+    } else if let Some(name) = whose_record(ctx, key, &ctx.backup_view.created_prefix()).await? {
+        restore_creation_of_absent(ctx, key, &name).await?;
         count_time(progress);
-    } else if let Some(name) = recorded_name(key, &ttl::expiry_at_prefix(ctx.backup_view)) {
-        restore_expiry_of_absent(ctx, key, name).await?;
+    } else if let Some(name) = whose_record(ctx, key, &ttl::expiry_at_prefix(ctx.backup_view)).await? {
+        restore_expiry_of_absent(ctx, key, &name).await?;
         count_time(progress);
     }
     // Anything else is a foreign key -- left alone, not guessed at.
@@ -325,6 +325,19 @@ async fn backed_up<T: DeserializeOwned>(ctx: &RestoreCtx<'_>, key: &str) -> Resu
     Ok(found.map(|(record, _)| record))
 }
 
+/// The name that the record at `key` of the backup is of, one of those under `prefix`.
+/// `None` for a foreign key.
+pub(super) async fn whose_record(ctx: &RestoreCtx<'_>, key: &str, prefix: &str) -> Result<Option<String>> {
+    match record_keys::recorded(key, prefix) {
+        None => Ok(None),
+        Some(Whose::Name(name)) => Ok(Some(name.to_string())),
+        Some(Whose::Hash(hash)) => record_keys::name_at(ctx.backup_backend, ctx.backup_cipher, key, hash)
+            .await?
+            .ok_or_else(|| vanished(ctx, key))
+            .map(Some),
+    }
+}
+
 /// What the backup has under `prefix` about `name`.
 async fn backed_up_about<T: DeserializeOwned + Default>(
     ctx: &RestoreCtx<'_>,
@@ -333,7 +346,7 @@ async fn backed_up_about<T: DeserializeOwned + Default>(
 ) -> Result<Option<T>> {
     validate_path(name, "entity name")?;
     let found = record_keys::find(ctx.backup_backend, prefix, name, Read::Uncached).await?;
-    let (record, etag) = open_record::<T>(&found.key, (found.sealed, found.etag), ctx.backup_cipher)?;
+    let (record, etag) = open_record::<T>(&found.at.key, (found.sealed, found.etag), ctx.backup_cipher)?;
     Ok(etag.map(|_| record))
 }
 

@@ -7,6 +7,7 @@ use s3db::{
     Backend, Cas, Cipher, Collection, DeleteOutcome, ExpiryConfig, ExpiryReport, GcConfig, MAX_UPDATE_ATTEMPTS,
     get_json, list_all_keys, put_json,
 };
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1164,6 +1165,12 @@ async fn a_half_done_expiry_is_no_deadline_of_the_entry_created_after_it() {
     }
 }
 
+/// Where a record is in `files` if the name leaves no room for the usual key.
+fn hashed_key(prefix: &str, name: &str) -> String {
+    let hash: String = Sha256::digest(name).iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{prefix}.by-hash/{hash}.json")
+}
+
 /// The deadline of a long name as in a bucket that was moved from a store with no room
 /// for the usual keys.
 async fn moved_deadline(backend: &Faulty, cipher: &Cipher, name: &str, ms: u64) {
@@ -1171,9 +1178,12 @@ async fn moved_deadline(backend: &Faulty, cipher: &Cipher, name: &str, ms: u64) 
     set_expiry(backend, cipher, &SESSIONS, name, at(ms)).await.unwrap();
     for prefix in ["sessions/.expiry-at/", "sessions/.expiry/"] {
         let usual = list_all_keys(backend, prefix).await.unwrap().remove(0);
-        let (record, _) = get_json::<serde_json::Value>(backend, &usual, cipher).await.unwrap();
-        let short = format!("{}/.time", usual.strip_suffix(".json").unwrap());
-        let moved = put_json(backend, &short, &record, None, cipher).await.unwrap();
+        let (mut record, _) = get_json::<serde_json::Value>(backend, &usual, cipher).await.unwrap();
+        record["name"] = serde_json::Value::from(name);
+        let own_prefix = usual.strip_suffix(&format!("{name}.json")).unwrap();
+        let moved = put_json(backend, &hashed_key(own_prefix, name), &record, None, cipher)
+            .await
+            .unwrap();
         assert_eq!(moved, Cas::Ok);
         let _ = backend.delete(&usual).await.unwrap();
     }
@@ -1195,8 +1205,8 @@ async fn a_long_name_whose_deadline_is_cleared_and_set_twice_at_once_has_one() {
             .await
             .unwrap();
     };
-    let short = format!("sessions/.expiry-at/{name}/.time");
-    backend.next(Op::Put, &short, Fault::After(Box::pin(meanwhile)));
+    let hashed = hashed_key("sessions/.expiry-at/", &name);
+    backend.next(Op::Put, &hashed, Fault::After(Box::pin(meanwhile)));
 
     set_expiry(b, &cipher, &SESSIONS, &name, at(1_500)).await.unwrap();
 
@@ -1223,8 +1233,8 @@ async fn a_deadline_set_as_that_of_a_moved_bucket_is_cleared_is_met() {
             .await
             .unwrap();
     };
-    let short = format!("sessions/.expiry-at/{name}/.time");
-    backend.next(Op::Put, &short, Fault::After(Box::pin(cleared)));
+    let hashed = hashed_key("sessions/.expiry-at/", &name);
+    backend.next(Op::Put, &hashed, Fault::After(Box::pin(cleared)));
 
     set_expiry(b, &cipher, &SESSIONS, &name, at(1_500)).await.unwrap();
 

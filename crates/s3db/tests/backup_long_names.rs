@@ -166,22 +166,77 @@ async fn a_tombstone_of_a_backup_that_is_not_the_one_of_its_key_is_refused() {
     }
 }
 
-/// The usual key of the first is where the second has its record.
+/// What the first calls its records is the second itself.
 #[tokio::test]
 async fn a_backup_in_files_holds_a_name_and_the_same_one_with_json_after_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let live = open(&dir.path().join("live"), LocalEngine::Redb);
     let name = "n".repeat(238);
     let longer = format!("{name}.json");
-    let created = [deleted(&live, &longer).await, deleted(&live, &name).await];
-    let backup = open(&dir.path().join("backup"), LocalEngine::Files);
+    for names in [[&longer, &name], [&name, &longer]] {
+        for engine in [LocalEngine::Files, LocalEngine::Redb] {
+            let dir = tempfile::tempdir().unwrap();
+            let live = open(&dir.path().join("live"), engine);
+            let created = [deleted(&live, names[0]).await, deleted(&live, names[1]).await];
+            let backup = open(&dir.path().join("backup"), LocalEngine::Files);
 
-    back_up(&live, &backup).await.unwrap();
+            back_up(&live, &backup).await.unwrap();
 
-    let dest = open(&dir.path().join("dest"), LocalEngine::Redb);
-    restore(&backup, &dest).await.unwrap();
-    assert_restorable(&dest, &longer, created[0]).await;
-    assert_restorable(&dest, &name, created[1]).await;
+            let dest = open(&dir.path().join("dest"), engine);
+            restore(&backup, &dest).await.unwrap();
+            assert_restorable(&dest, names[0], created[0]).await;
+            assert_restorable(&dest, names[1], created[1]).await;
+        }
+    }
+}
+
+/// Neither its creation time nor its deadline says whose it is but by what it holds.
+#[tokio::test]
+async fn a_backup_with_a_time_of_a_long_name_that_is_not_the_one_of_its_key_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = open(&dir.path().join("live"), LocalEngine::Files);
+    deleted(&live, &names()[0]).await;
+    for records in [".created", ".expiry-at"] {
+        for whose in [json!("short"), json!("../../evil"), json!(null)] {
+            let backup = open(
+                &dir.path().join(format!("{records}{whose}").replace('/', "_")),
+                LocalEngine::Files,
+            );
+            back_up(&live, &backup).await.unwrap();
+            let mut keys = list_all_keys(&backup, &format!("{BACKUP}/{records}/")).await.unwrap();
+            let key = keys.remove(0);
+            assert!(keys.is_empty() && key.contains("/.by-hash/"), "{key} {keys:?}");
+            let (mut record, etag) = get_json::<Value>(&backup, &key, &cipher()).await.unwrap();
+            assert_eq!(record["name"], json!(names()[0]));
+            record["name"] = whose.clone();
+            let put = put_json(&backup, &key, &record, etag.as_deref(), &cipher()).await;
+            assert_eq!(put.unwrap(), Cas::Ok);
+
+            let dest = open(&dir.path().join("dest"), LocalEngine::Files);
+            let error = restore(&backup, &dest).await.unwrap_err();
+
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{whose}: {error:#}");
+            assert_eq!(list_all_keys(&dest, "").await.unwrap(), Vec::<String>::new());
+        }
+    }
+}
+
+/// Left out without a word, it would be missed when the collection is gone.
+#[tokio::test]
+async fn a_backup_fails_over_a_damaged_time_of_a_long_name() {
+    for records in ["repos/.created/", "repos/.expiry-at/"] {
+        let dir = tempfile::tempdir().unwrap();
+        let live = open(&dir.path().join("live"), LocalEngine::Files);
+        deleted(&live, &names()[0]).await;
+        let key = list_all_keys(&live, records).await.unwrap().remove(0);
+        let (_, etag) = live.get(&key).await.unwrap();
+        let put = live.put_cas(&key, b"damaged".to_vec(), etag.as_deref()).await;
+        assert_eq!(put.unwrap(), Cas::Ok);
+
+        let backup = open(&dir.path().join("backup"), LocalEngine::Files);
+        let error = back_up(&live, &backup).await.unwrap_err();
+
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+        assert!(format!("{error:#}").contains(&key), "{error:#}");
+    }
 }
 
 #[tokio::test]

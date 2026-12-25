@@ -13,7 +13,7 @@ use crate::migrate::rewrites::{OwedDelete, REWRITES_PER_OBJECT, all_made_of, sto
 use crate::migrate::{PendingRewrite, digest};
 use crate::payload::{MAX_OBJECT_BYTES, StoredObject, damaged_body, read_object};
 use crate::record_format::{decode_readable, ensure_known};
-use crate::record_keys;
+use crate::record_keys::{self, Whose};
 use crate::spool::Counts;
 use crate::tombstones;
 use crate::txn::{ABORTED_PREFIX, AbortedAttempt, aborted_key, sealed_hash};
@@ -533,10 +533,10 @@ struct ExpiryMark {
     expires_at_ms: u64,
 }
 
-/// The collection and the entry of a deadline's mark, by its key.
-fn expiry_mark_of(key: &str) -> Option<(&str, &str)> {
+/// The collection of a deadline's mark, and what its key tells of the entry.
+fn expiry_mark_of(key: &str) -> Option<(&str, Whose<'_>)> {
     let (collection, file) = key.split_once("/.expiry-at/")?;
-    Some((collection, record_keys::name_in(file)?))
+    Some((collection, record_keys::whose(file)?))
 }
 
 #[derive(Deserialize)]
@@ -596,11 +596,15 @@ impl Held {
                 }
                 continue;
             };
-            if let Some((collection, name)) = expiry_mark_of {
+            if let Some((collection, whose)) = expiry_mark_of {
                 let claimed = crate::msgpack::from_slice::<ExpiryMark>(&plain)
                     .is_ok_and(|mark| mark.expires_at_ms == EXPIRY_CLAIMED_MS);
-                if claimed {
-                    held.expiry_claims.push((format!("{collection}/"), name.to_string()));
+                let name = match whose {
+                    Whose::Name(name) => Some(name.to_string()),
+                    Whose::Hash(hash) => record_keys::name_in(&plain, hash),
+                };
+                if let Some(name) = name.filter(|_| claimed) {
+                    held.expiry_claims.push((format!("{collection}/"), name));
                 }
                 continue;
             }

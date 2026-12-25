@@ -151,6 +151,7 @@ Object keys are stored as they are, so listing the bucket shows:
 |---|---|
 | `<prefix>/<name>.json` | collection prefix and entry name; blobs alike |
 | `<prefix>/.history/<name>/…`, `.created/` | which entries have archived versions or were created |
+| `<prefix>/.created/.by-hash/<hash>.json`, `.expiry-at/.by-hash/…`, `.expiry/<deadline>/.by-hash/…` | the same as without the hash, but not the name: only for names with no room for `.json` after them, and a plain SHA-256 as below |
 | `<prefix>/.deleted/.by-hash/<hash>/<time>-<random>.json` | how many entries were deleted and when. The hash is a plain SHA-256 of the name: anyone who guesses the name can confirm it |
 | `<prefix>/.rewrites/<time>.json`, `.rewrites/pruned.json` | when a migration ran and roughly how many entries it rewrote |
 | `<prefix>/.expiry/<deadline>/<name>.json`, `.expiry-at/` | which entries expire, and when |

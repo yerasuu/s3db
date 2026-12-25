@@ -3,24 +3,27 @@
 //!
 //! It is `<prefix><name>.json`. A store may take the name as a path component and not
 //! with `.json` after it (the `files` engine with one over 241 bytes): there it is
-//! `<prefix><name>/.time`, which fits wherever an archived version does. No name has a
-//! component starting with a dot, so it can't be the key of another one.
+//! `<prefix>.by-hash/<SHA-256 of the name>.json`, which has room wherever a tombstone
+//! does. No name has a component starting with a dot, so it can't be the key of another
+//! one, nor need a directory where another one is a file.
 //!
-//! As with [`crate::history_times`], the short key is for when the usual one is
+//! That key doesn't tell the name, so the record there does, sealed with the rest. Whoever
+//! lists them reads each one for it, and checks it against the hash.
+//!
+//! As with [`crate::history_times`], the hashed key is for when the usual one is
 //! refused, and a bucket can be moved to where either fits.
-//!
-//! On the `files` engine the short key of `<name>.json` needs a directory where the
-//! usual one of `<name>` is a file. With the first there, `<name>` takes its short key as
-//! well. With `<name>` there, `<name>.json` has nowhere to put its record. It takes a
-//! name of 237 to 241 bytes to have both.
 
-use crate::backend::{Backend, is_clash, is_refused};
-use crate::payload::list_all_keys;
+use crate::backend::{Backend, Cas, is_clash, is_refused};
+use crate::cipher::Cipher;
+use crate::migrate::digest;
+use crate::naming::validate_path;
+use crate::payload::{get_record, list_all_keys, put_json};
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-const USUAL_SUFFIX: &str = ".json";
-const SHORT_SUFFIX: &str = "/.time";
+const SUFFIX: &str = ".json";
+const BY_HASH: &str = ".by-hash/";
 
 /// A component up to this many bytes has room for `.json` in every store there is, so
 /// looking for its record takes no second read.
@@ -32,10 +35,10 @@ pub(crate) fn may_lack_room(name: &str) -> bool {
         .is_some_and(|last| last.len() > ROOMY_COMPONENT_BYTES)
 }
 
-/// Whether a record of `name` goes to its short key after `error`, from writing it at the
+/// Whether a record of `name` goes to its hashed key after `error`, from writing it at the
 /// usual one. Only with a name that [`find`] looks for there: at any other's it would
 /// never be read.
-pub(crate) fn needs_short(name: &str, error: &anyhow::Error) -> bool {
+pub(crate) fn needs_hashed(name: &str, error: &anyhow::Error) -> bool {
     may_lack_room(name) && (is_refused(error) || is_clash(error))
 }
 
@@ -43,47 +46,162 @@ pub(crate) fn needs_short(name: &str, error: &anyhow::Error) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Layout {
     Usual,
-    /// For when the usual one can't be written, see [`needs_short`].
-    Short,
+    /// For when the usual one can't be written, see [`needs_hashed`].
+    Hashed,
 }
 
-impl Layout {
-    pub(crate) fn key(self, prefix: &str, name: &str) -> String {
-        let suffix = match self {
-            Layout::Usual => USUAL_SUFFIX,
-            Layout::Short => SHORT_SUFFIX,
+/// The place of a record of `name`, which the caller has validated.
+#[derive(Debug, Clone)]
+pub(crate) struct RecordKey<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) layout: Layout,
+    pub(crate) key: String,
+}
+
+impl<'a> RecordKey<'a> {
+    pub(crate) fn new(prefix: &str, name: &'a str, layout: Layout) -> Self {
+        let key = match layout {
+            Layout::Usual => format!("{prefix}{name}{SUFFIX}"),
+            Layout::Hashed => hashed_key(prefix, &digest(name.as_bytes())),
         };
-        format!("{prefix}{name}{suffix}")
+        RecordKey { name, layout, key }
+    }
+
+    /// What to store here for `record`, which has to be a struct.
+    pub(crate) fn stored<T: Serialize>(&self, record: T) -> impl Serialize + use<'a, T> {
+        Stored {
+            name: (self.layout == Layout::Hashed).then_some(self.name),
+            record,
+        }
+    }
+
+    pub(crate) async fn put<T: Serialize>(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        record: &T,
+        expected_etag: Option<&str>,
+    ) -> Result<Cas> {
+        put_json(backend, &self.key, &self.stored(record), expected_etag, cipher).await
     }
 }
 
-/// The name of the record at `rest`, a key without its prefix. Not validated.
-pub(crate) fn name_in(rest: &str) -> Option<&str> {
-    rest.strip_suffix(USUAL_SUFFIX)
-        .or_else(|| rest.strip_suffix(SHORT_SUFFIX))
+/// Where the record under `prefix` is of the name with that hash.
+pub(crate) fn hashed_key(prefix: &str, name_hash: &str) -> String {
+    format!("{prefix}{BY_HASH}{name_hash}{SUFFIX}")
 }
 
-/// The name of the record at `key`, one of those under `prefix`. `None` if this crate
+/// A record with the name it is of, if its key doesn't tell.
+#[derive(Serialize)]
+struct Stored<'a, T> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(flatten)]
+    record: T,
+}
+
+/// The one field that every record at a hashed key has.
+#[derive(Deserialize)]
+struct Named {
+    name: String,
+}
+
+/// What the key of a record tells of whose it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Whose<'a> {
+    /// Not validated.
+    Name(&'a str),
+    /// For [`name_at`], or [`name_in`] with the record at hand.
+    Hash(&'a str),
+}
+
+/// Whose the record at `rest` is, a key without its prefix. `None` if this crate
 /// didn't write it.
-pub(crate) fn recorded_name<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
-    let name = name_in(key.strip_prefix(prefix)?)?;
-    crate::naming::validate_path(name, "entity name")
-        .is_ok()
-        .then_some(name)
+pub(crate) fn whose(rest: &str) -> Option<Whose<'_>> {
+    let file = rest.strip_suffix(SUFFIX)?;
+    let Some(hash) = file.strip_prefix(BY_HASH) else {
+        return Some(Whose::Name(file));
+    };
+    let is_ours = hash.len() == 64 && hash.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    is_ours.then_some(Whose::Hash(hash))
 }
 
-/// Every name with a record under `prefix`.
-pub(crate) async fn names(backend: &dyn Backend, prefix: &str) -> Result<BTreeSet<String>> {
-    let keys = list_all_keys(backend, prefix).await?;
-    let names = keys.iter().filter_map(|key| recorded_name(key, prefix));
-    Ok(names.map(str::to_string).collect())
+/// [`whose`] of `key`, one of those under `prefix`, and only with a valid name.
+pub(crate) fn recorded<'a>(key: &'a str, prefix: &str) -> Option<Whose<'a>> {
+    let whose = whose(key.strip_prefix(prefix)?)?;
+    match whose {
+        Whose::Name(name) => validate_path(name, "entity name").is_ok().then_some(whose),
+        Whose::Hash(_) => Some(whose),
+    }
+}
+
+/// The name in the record `plain`, opened, that is at the hashed key of `name_hash`.
+/// `None` if it isn't the one its key says.
+pub(crate) fn name_in(plain: &[u8], name_hash: &str) -> Option<String> {
+    let Named { name } = crate::msgpack::from_slice(plain).ok()?;
+    is_named(&name, name_hash).then_some(name)
+}
+
+fn is_named(name: &str, name_hash: &str) -> bool {
+    validate_path(name, "entity name").is_ok() && digest(name.as_bytes()) == name_hash
+}
+
+/// The name of the record at `key`, the hashed one of `name_hash`. `None` if it is gone.
+///
+/// # Errors
+///
+/// [`crate::ErrorKind::Corrupt`] if it can't be read, or isn't the one its key says.
+pub(crate) async fn name_at(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    key: &str,
+    name_hash: &str,
+) -> Result<Option<String>> {
+    let Some((Named { name }, _)) = get_record(backend, key, cipher).await? else {
+        return Ok(None);
+    };
+    if !is_named(&name, name_hash) {
+        crate::error::fail!(Corrupt, "{key} is not the record its key says");
+    }
+    Ok(Some(name))
+}
+
+/// Every name with a record under some prefix.
+pub(crate) struct Names {
+    pub(crate) known: BTreeSet<String>,
+    /// Why the first of those that don't tell theirs doesn't, if there is any.
+    pub(crate) unread: Option<anyhow::Error>,
+}
+
+/// # Errors
+///
+/// Only when the listing fails.
+pub(crate) async fn names(backend: &dyn Backend, cipher: &Cipher, prefix: &str) -> Result<Names> {
+    let mut names = Names {
+        known: BTreeSet::new(),
+        unread: None,
+    };
+    for key in list_all_keys(backend, prefix).await? {
+        match recorded(&key, prefix) {
+            Some(Whose::Name(name)) => {
+                names.known.insert(name.to_string());
+            }
+            Some(Whose::Hash(hash)) => match name_at(backend, cipher, &key, hash).await {
+                Ok(name) => names.known.extend(name),
+                Err(error) => {
+                    names.unread.get_or_insert(error);
+                }
+            },
+            None => {}
+        }
+    }
+    Ok(names)
 }
 
 /// One record as stored, sealed.
-pub(crate) struct Found {
+pub(crate) struct Found<'a> {
     /// Where it is, or where one would go if there is none.
-    pub(crate) layout: Layout,
-    pub(crate) key: String,
+    pub(crate) at: RecordKey<'a>,
     pub(crate) sealed: Vec<u8>,
     /// `None` if there is no such object.
     pub(crate) etag: Option<String>,
@@ -96,31 +214,26 @@ pub(crate) enum Read {
     Uncached,
 }
 
-async fn read(backend: &dyn Backend, layout: Layout, prefix: &str, name: &str, how: Read) -> Result<Found> {
-    let key = layout.key(prefix, name);
+async fn read<'a>(backend: &dyn Backend, at: RecordKey<'a>, how: Read) -> Result<Found<'a>> {
     let (sealed, etag) = match how {
-        Read::Cached => backend.get(&key).await?,
-        Read::Uncached => backend.get_uncached(&key).await?,
+        Read::Cached => backend.get(&at.key).await?,
+        Read::Uncached => backend.get_uncached(&at.key).await?,
     };
-    Ok(Found {
-        layout,
-        key,
-        sealed,
-        etag,
-    })
+    Ok(Found { at, sealed, etag })
 }
 
 /// The record under `prefix` of `name`, which the caller has validated.
-pub(crate) async fn find(backend: &dyn Backend, prefix: &str, name: &str, how: Read) -> Result<Found> {
-    let usual = match read(backend, Layout::Usual, prefix, name, how).await {
+pub(crate) async fn find<'a>(backend: &dyn Backend, prefix: &str, name: &'a str, how: Read) -> Result<Found<'a>> {
+    let usual = match read(backend, RecordKey::new(prefix, name, Layout::Usual), how).await {
         Ok(usual) if usual.etag.is_some() || !may_lack_room(name) => return Ok(usual),
         Ok(absent) => Some(absent),
         Err(error) if is_refused(&error) => None,
         Err(error) => return Err(error),
     };
-    match (read(backend, Layout::Short, prefix, name, how).await, usual) {
-        (Ok(short), Some(usual)) if short.etag.is_none() => Ok(usual),
+    let hashed = RecordKey::new(prefix, name, Layout::Hashed);
+    match (read(backend, hashed, how).await, usual) {
+        (Ok(hashed), Some(usual)) if hashed.etag.is_none() => Ok(usual),
         (Err(error), Some(usual)) if is_refused(&error) => Ok(usual),
-        (short, _) => short,
+        (hashed, _) => hashed,
     }
 }

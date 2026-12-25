@@ -680,8 +680,8 @@ impl Collection {
     async fn record_created_at(&self, backend: &dyn Backend, cipher: &Cipher, name: &str, at_ms: u64) {
         let recorded = async {
             for attempt in 0..MAX_UPDATE_ATTEMPTS {
-                let Found { key, sealed, etag, .. } = self.find_creation(backend, name).await?;
-                let (record, etag) = open_record::<CreatedAt>(&key, (sealed, etag), cipher)?;
+                let Found { at, sealed, etag } = self.find_creation(backend, name).await?;
+                let (record, etag) = open_record::<CreatedAt>(&at.key, (sealed, etag), cipher)?;
                 if etag.is_none() || record.last() >= at_ms {
                     return Ok(());
                 }
@@ -689,7 +689,7 @@ impl Collection {
                     last_created_at_ms: Some(at_ms),
                     ..record
                 };
-                if put_json(backend, &key, &record, etag.as_deref(), cipher).await? == Cas::Ok {
+                if at.put(backend, cipher, &record, etag.as_deref()).await? == Cas::Ok {
                     return Ok(());
                 }
                 tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
@@ -724,15 +724,15 @@ impl Collection {
     }
 
     /// The creation times of `name`, `None` if they don't open, and where they are.
-    async fn readable_creation(
+    async fn readable_creation<'a>(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
-        name: &str,
-    ) -> Result<(Option<CreatedAt>, Found)> {
+        name: &'a str,
+    ) -> Result<(Option<CreatedAt>, Found<'a>)> {
         let found = self.find_creation(backend, name).await?;
-        let record = match cipher.open(&found.key, &found.sealed) {
-            Ok(plain) => decode_readable(&found.key, &plain)?,
+        let record = match cipher.open(&found.at.key, &found.sealed) {
+            Ok(plain) => decode_readable(&found.at.key, &plain)?,
             Err(_) => None,
         };
         Ok((record, found))
@@ -775,7 +775,7 @@ impl Collection {
                 return Ok(());
             }
             let written = match &found.etag {
-                Some(etag) => put_json(backend, &found.key, &record, Some(etag), cipher).await?,
+                Some(etag) => found.at.put(backend, cipher, &record, Some(etag)).await?,
                 None => self.store_creation(backend, cipher, name, &record).await?,
             };
             if written == Cas::Ok {
@@ -796,8 +796,8 @@ impl Collection {
         cipher: &Cipher,
         name: &str,
     ) -> Result<Option<CreatedAt>> {
-        let Found { key, sealed, etag, .. } = self.find_creation_cached(backend, name).await?;
-        let (record, etag) = open_record::<CreatedAt>(&key, (sealed, etag), cipher)?;
+        let Found { at, sealed, etag } = self.find_creation_cached(backend, name).await?;
+        let (record, etag) = open_record::<CreatedAt>(&at.key, (sealed, etag), cipher)?;
         Ok(etag.map(|_| record))
     }
 
@@ -810,8 +810,8 @@ impl Collection {
         cipher: &Cipher,
         name: &str,
     ) -> Result<Option<u64>> {
-        let Found { key, sealed, etag, .. } = self.find_creation(backend, name).await?;
-        let (record, etag) = open_record::<CreatedAt>(&key, (sealed, etag), cipher)?;
+        let Found { at, sealed, etag } = self.find_creation(backend, name).await?;
+        let (record, etag) = open_record::<CreatedAt>(&at.key, (sealed, etag), cipher)?;
         Ok(etag.map(|_| record.last()))
     }
 
@@ -1655,7 +1655,7 @@ impl Collection {
         let mut out = Vec::new();
         let mut first_failure = None;
         let mut all = tombstones::load_all(backend, cipher, self).await?;
-        self.name_unreadable(backend, &mut all).await;
+        self.name_unreadable(backend, cipher, &mut all).await;
         for mut filings in all {
             // A later one may have been stored after the listing.
             if filings.is_changing
@@ -1682,13 +1682,15 @@ impl Collection {
     /// the names that were created here or have an archived version. That is nearly
     /// every one ever deleted, the rest being known only by the key of its tombstone.
     /// The history is only listed for those the creation times don't have.
-    async fn name_unreadable(&self, backend: &dyn Backend, all: &mut [Filings]) {
+    async fn name_unreadable(&self, backend: &dyn Backend, cipher: &Cipher, all: &mut [Filings]) {
         for by_creation in [true, false] {
             if all.iter().all(|filings| filings.name().is_some()) {
                 return;
             }
             let names = if by_creation {
-                record_keys::names(backend, &self.created_prefix()).await
+                record_keys::names(backend, cipher, &self.created_prefix())
+                    .await
+                    .map(|names| names.known)
             } else {
                 self.list_history_names(backend).await
             };

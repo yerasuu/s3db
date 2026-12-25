@@ -175,28 +175,90 @@ async fn a_claimed_entry_with_a_long_name_is_left_for_the_sweep() {
     }
 }
 
-/// Its usual key is the directory that holds the deadline of the other one.
+/// What the first one calls the record of its deadline is the second one itself.
 #[tokio::test]
 async fn a_name_expires_next_to_the_same_one_with_json_after_it() {
     for length in [237, 241] {
-        for same_deadline in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
-            let backend = open(dir.path(), LocalEngine::Files);
-            let name = format!("team/{}", "n".repeat(length));
-            let longer = format!("{name}.json");
-            create(&backend, &longer).await;
-            create(&backend, &name).await;
-            set(&backend, &longer, if same_deadline { 5 } else { FAR }).await;
-            set(&backend, &name, FAR).await;
-            assert_eq!(deadline(&backend, &name).await, Some(at(FAR)));
-            set(&backend, &name, 5).await;
-            assert_eq!(deadline(&backend, &name).await, Some(at(5)));
+        let name = format!("team/{}", "n".repeat(length));
+        let longer = format!("{name}.json");
+        for [first, second] in [[&longer, &name], [&name, &longer]] {
+            for same_deadline in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let backend = open(dir.path(), LocalEngine::Files);
+                create(&backend, first).await;
+                create(&backend, second).await;
+                set(&backend, first, if same_deadline { 5 } else { FAR }).await;
+                set(&backend, second, FAR).await;
+                assert_eq!(deadline(&backend, second).await, Some(at(FAR)));
+                set(&backend, second, 5).await;
+                assert_eq!(deadline(&backend, second).await, Some(at(5)));
 
-            let report = expire(&backend).await;
-            assert_eq!(report.failures.len(), 0, "{report:?}");
-            assert_eq!(report.expired, 1 + u64::from(same_deadline), "{report:?}");
-            assert_eq!(value(&backend, &name).await, None);
-            assert_eq!(value(&backend, &longer).await, (!same_deadline).then_some(1));
+                let report = expire(&backend).await;
+                assert_eq!(report.failures.len(), 0, "{report:?}");
+                assert_eq!(report.expired, 1 + u64::from(same_deadline), "{report:?}");
+                assert_eq!(value(&backend, second).await, None);
+                assert_eq!(value(&backend, first).await, (!same_deadline).then_some(1));
+            }
         }
     }
+}
+
+/// Damages what is stored at `key`.
+async fn damage(backend: &dyn Backend, key: &str) {
+    let (_, etag) = backend.get(key).await.unwrap();
+    assert!(etag.is_some(), "{key}");
+    let put = backend.put_cas(key, b"damaged".to_vec(), etag.as_deref()).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+}
+
+/// The key of the marker has only the hash of the name, and what it holds is lost. The
+/// deadline tells the name as well, unless it is damaged too.
+#[tokio::test]
+async fn an_entry_with_a_long_name_and_a_damaged_marker_expires() {
+    for with_deadline in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = open(dir.path(), LocalEngine::Files);
+        let [name, other, _] = names();
+        for name in [&name, &other] {
+            create(&backend, name).await;
+        }
+        set(&backend, &name, 5).await;
+        let [marker, record] = records(&backend).await.try_into().unwrap();
+        damage(&backend, &marker).await;
+        if !with_deadline {
+            damage(&backend, &record).await;
+        }
+        set(&backend, &other, 6).await;
+
+        let report = expire(&backend).await;
+        assert_eq!(report.expired, 1 + u64::from(with_deadline), "{report:?}");
+        assert_eq!(value(&backend, &other).await, None);
+        assert_eq!(value(&backend, &name).await, (!with_deadline).then_some(1));
+        let failed: Vec<_> = report.failures.iter().map(|failure| &failure.name).collect();
+        let expected = if with_deadline { vec![] } else { vec![&marker] };
+        assert_eq!(failed, expected);
+    }
+}
+
+/// Stored there by somebody else, on a bucket without encryption.
+#[tokio::test]
+async fn a_marker_that_names_another_entry_expires_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = open(dir.path(), LocalEngine::Files);
+    let [name, other, _] = names();
+    for name in [&name, &other] {
+        create(&backend, name).await;
+    }
+    set(&backend, &name, 5).await;
+    for key in records(&backend).await {
+        let (mut record, etag) = get_json::<Value>(&backend, &key, &cipher()).await.unwrap();
+        assert_eq!(record["name"], Value::from(name.as_str()), "{key}");
+        record["name"] = Value::from(other.as_str());
+        let put = put_json(&backend, &key, &record, etag.as_deref(), &cipher()).await;
+        assert_eq!(put.unwrap(), Cas::Ok);
+    }
+
+    let report = expire(&backend).await;
+    assert_eq!((report.expired, report.failures.len()), (0, 1), "{report:?}");
+    assert_eq!(value(&backend, &other).await, Some(1));
 }
