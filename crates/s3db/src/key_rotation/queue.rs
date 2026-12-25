@@ -4,7 +4,7 @@
 use super::stored;
 use crate::backend::Backend;
 use crate::spool::{Counts, Queued};
-use anyhow::{Result, bail};
+use anyhow::Result;
 use std::path::PathBuf;
 
 /// What the spool under `backend` owes the store at keys that start with `prefix`.
@@ -38,7 +38,8 @@ pub(super) async fn look_for(backend: &dyn Backend, counts: Counts<'_>) -> Resul
 /// Refuses to forget `key_id` over any write, which may be sealed under it.
 pub(super) fn ensure_empty(writes: usize, files: &[PathBuf], key_id: &str) -> Result<()> {
     if let Some(path) = files.first() {
-        bail!(
+        crate::error::fail!(
+            Conflict,
             "refusing to forget {key_id}: at least {} writes are still queued in its spool, in {} files ({}, for \
              one). Deliver them with SpooledBackend::recover_pending, then run reencrypt; a file that can't be \
              read has to be moved elsewhere. forget_key_unchecked skips this check",

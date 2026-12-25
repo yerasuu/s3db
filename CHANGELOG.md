@@ -869,6 +869,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   later version, or over older archives) is `ErrorKind::InvalidInput`, and a cursor
   of s3db 0.6.3 or older that can't be resumed is `ErrorKind::Conflict`.
 - A read through an expired `ReadSnapshot` is `ErrorKind::Conflict`.
+- `key_rotation::forget_key` refusing to drop the active key is
+  `ErrorKind::InvalidInput`. It is `ErrorKind::Conflict` while objects or queued
+  writes still need the key, and `forget_key` and `forget_key_unchecked` are too when
+  the config kept changing.
 
 ### New APIs
 

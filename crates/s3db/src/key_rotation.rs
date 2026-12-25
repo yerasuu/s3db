@@ -81,7 +81,7 @@ use crate::error::ErrorKind;
 use crate::fingerprint::{BucketFingerprint, KeyDigest};
 use crate::payload::{StoredObject, get_json_plain, put_json_plain, read_object};
 use crate::spool::Queued;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
@@ -841,6 +841,9 @@ pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec
 ///
 /// # Errors
 ///
+/// [`ErrorKind::InvalidInput`] for the active key, and
+/// [`ErrorKind::Conflict`] while something still needs the key.
+///
 /// Changing nothing: when writes are queued in the spool (deliver them with
 /// [`crate::SpooledBackend::recover_pending`]), when an object, or a write that the
 /// spool set aside, needs the key or can't be opened with any other ([`reencrypt`]
@@ -875,7 +878,8 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
                 path.display()
             ));
         }
-        bail!(
+        crate::error::fail!(
+            Conflict,
             "refusing to forget {key_id}: of {} objects, {} are still encrypted under it (run reencrypt) and {} \
              can't be read, or opened with any other key{}.{set_aside} forget_key_unchecked skips this check",
             report.checked,
@@ -907,7 +911,10 @@ pub async fn forget_key_unchecked(backend: &dyn Backend, ring: &KeyRing, key_id:
             Cas::Conflict => continue,
         }
     }
-    bail!("couldn't forget key {key_id} after several attempts (high contention)")
+    crate::error::fail!(
+        Conflict,
+        "couldn't forget key {key_id} after several attempts (high contention)"
+    )
 }
 
 /// `config`, once checked, without the retired key `key_id`. `None` if it isn't
@@ -915,7 +922,7 @@ pub async fn forget_key_unchecked(backend: &dyn Backend, ring: &KeyRing, key_id:
 fn without_key(ring: &KeyRing, mut config: EncryptionConfig, key_id: &str) -> Result<Option<EncryptionConfig>> {
     ring.ensure_current(&config)?;
     if key_id == config.active_key_id {
-        bail!("refusing to forget {key_id}: it's still the active key");
+        crate::error::fail!(InvalidInput, "refusing to forget {key_id}: it's still the active key");
     }
     let before = config.keys.len();
     config.keys.retain(|k| k.key_id != key_id || k.retired_at_ms.is_none());
