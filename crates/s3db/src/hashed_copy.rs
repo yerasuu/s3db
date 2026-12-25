@@ -481,7 +481,10 @@ async fn copy_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
     }
     let (there, etag) = backend.get_uncached(new_key).await?;
     if etag.is_none() {
-        bail!("{new_key} was refused as existing and is gone: writers have to be stopped during the copy");
+        crate::error::fail!(
+            Conflict,
+            "{new_key} was refused as existing and is gone: writers have to be stopped during the copy"
+        );
     }
     let there = cipher
         .open(new_key, &there)

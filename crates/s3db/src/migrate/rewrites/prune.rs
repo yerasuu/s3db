@@ -14,7 +14,7 @@ use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone};
 use crate::payload::{get_record_or_default, list_all_keys, put_json};
 use crate::record_format::RecordFormat;
 use crate::tombstones;
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 /// How often a sweep goes through the bucket for the deletes that hold back the
@@ -183,7 +183,8 @@ async fn delete_records(backend: &dyn Backend, cipher: &Cipher, prefix: &str, ke
     note_pruned(backend, cipher, prefix, newest).await?;
     let outcome = backend.delete_many(keys).await?;
     if outcome.confirmed < outcome.attempted {
-        bail!(
+        crate::error::fail!(
+            Unconfirmed,
             "the backend confirmed {} of {} deletes",
             outcome.confirmed,
             outcome.attempted

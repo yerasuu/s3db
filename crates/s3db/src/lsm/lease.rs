@@ -386,7 +386,8 @@ it can't be opened as the only writer; open it read-only to read it",
     /// and every later renewal fails too.
     ///
     /// That error is an [`ErrorKind::Conflict`](crate::ErrorKind::Conflict). Any
-    /// other leaves open whether the lease was extended; calling this again
+    /// other ([`ErrorKind::Unconfirmed`](crate::ErrorKind::Unconfirmed) when the
+    /// record kept changing) leaves open whether the lease was extended; calling this again
     /// settles it.
     pub async fn renew(&mut self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         if self.lost {
@@ -466,8 +467,9 @@ it can't be opened as the only writer; open it read-only to read it",
                 return Ok(());
             }
         }
-        // Not lost, so of no class that says so.
-        anyhow::bail!(
+        // Not lost, so not a `Conflict`: whether it was extended is what stays open.
+        crate::error::fail!(
+            Unconfirmed,
             "{}: the writer lease kept changing while it was being renewed, though nobody took it -- renew it again",
             self.root
         );

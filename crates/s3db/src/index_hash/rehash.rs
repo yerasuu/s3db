@@ -32,7 +32,7 @@ use super::{INDEX_HASH_KEY, IndexHasher, MAX_ATTEMPTS, Pending, Stored, current,
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::payload::put_json;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 impl IndexHasher {
     /// The secret a rehash is moving the indexes to, starting one if none is
@@ -65,7 +65,7 @@ impl IndexHasher {
                 return hasher(&pending.key, pending.generation);
             }
         }
-        bail!("couldn't begin a rehash: {INDEX_HASH_KEY} kept changing")
+        crate::error::fail!(Conflict, "couldn't begin a rehash: {INDEX_HASH_KEY} kept changing")
     }
 
     /// Whether a rehash was begun and neither completed nor abandoned.
@@ -99,7 +99,7 @@ impl IndexHasher {
                 return current(&stored);
             }
         }
-        bail!("couldn't complete the rehash: {INDEX_HASH_KEY} kept changing")
+        crate::error::fail!(Conflict, "couldn't complete the rehash: {INDEX_HASH_KEY} kept changing")
     }
 
     /// Gives up the rehash under way, if any: its secret is forgotten and the
@@ -119,7 +119,7 @@ impl IndexHasher {
                 return Ok(());
             }
         }
-        bail!("couldn't abandon the rehash: {INDEX_HASH_KEY} kept changing")
+        crate::error::fail!(Conflict, "couldn't abandon the rehash: {INDEX_HASH_KEY} kept changing")
     }
 }
 

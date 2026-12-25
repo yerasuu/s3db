@@ -3,9 +3,10 @@
 use crate::faulty::{Fault, Faulty, Op};
 use futures::FutureExt;
 use s3db::key_rotation::{forget_key, forget_key_unchecked, get_or_create_keyring, rotate};
-use s3db::{Backend, ErrorKind, SpooledBackend};
+use s3db::{Backend, ErrorKind, INDEX_HASH_KEY, IndexHasher, SpooledBackend, WriterLease};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[track_caller]
 fn assert_kind(error: &anyhow::Error, kind: ErrorKind) {
@@ -64,4 +65,65 @@ async fn a_key_that_cannot_be_forgotten_yet_is_a_conflict() {
     let error = forget_key_unchecked(backend.as_ref(), &ring, &old).await.unwrap_err();
     assert!(!backend.has_faults());
     assert_kind(&error, ErrorKind::Conflict);
+}
+
+#[tokio::test]
+async fn a_rehash_that_loses_every_write_is_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    IndexHasher::get_or_create(backend.as_ref(), &cipher).await.unwrap();
+
+    contend(&backend, INDEX_HASH_KEY, 5);
+    let error = IndexHasher::begin_rehash(backend.as_ref(), &cipher).await.unwrap_err();
+    assert_kind(&error, ErrorKind::Conflict);
+
+    IndexHasher::begin_rehash(backend.as_ref(), &cipher).await.unwrap();
+    contend(&backend, INDEX_HASH_KEY, 5);
+    let error = IndexHasher::complete_rehash(backend.as_ref(), &cipher)
+        .await
+        .unwrap_err();
+    assert_kind(&error, ErrorKind::Conflict);
+    contend(&backend, INDEX_HASH_KEY, 5);
+    let error = IndexHasher::abandon_rehash(backend.as_ref(), &cipher)
+        .await
+        .unwrap_err();
+    assert_kind(&error, ErrorKind::Conflict);
+    assert!(!backend.has_faults());
+}
+
+#[tokio::test]
+async fn a_secret_that_keeps_appearing_and_disappearing_is_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    for round in 0..5 {
+        let other = backend.sibling();
+        let appear = async move {
+            let _ = other.put_cas(INDEX_HASH_KEY, b"other".to_vec(), None).await.unwrap();
+        };
+        backend.next(Op::Put, INDEX_HASH_KEY, Fault::After(appear.boxed()));
+        // Read once at the start, then after the write it lost.
+        if round > 0 {
+            let other = backend.sibling();
+            let disappear = async move {
+                let _ = other.delete(INDEX_HASH_KEY).await.unwrap();
+            };
+            backend.next(Op::Get, INDEX_HASH_KEY, Fault::After(disappear.boxed()));
+        }
+    }
+    let error = IndexHasher::get_or_create(backend.as_ref(), &cipher).await.unwrap_err();
+    assert_kind(&error, ErrorKind::Conflict);
+}
+
+#[tokio::test]
+async fn a_renewal_that_loses_every_write_is_unconfirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let ttl = Duration::from_secs(60);
+    let mut lease = WriterLease::acquire(backend.as_ref(), &cipher, "events", "first", ttl)
+        .await
+        .unwrap();
+    contend(&backend, "events/WRITER-LEASE.json", 4);
+    let error = lease.renew(backend.as_ref(), &cipher).await.unwrap_err();
+    assert!(!backend.has_faults());
+    assert_kind(&error, ErrorKind::Unconfirmed);
 }

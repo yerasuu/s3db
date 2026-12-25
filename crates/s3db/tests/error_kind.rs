@@ -290,3 +290,21 @@ async fn an_expired_snapshot_is_a_conflict() {
     let error = snapshot.get::<u32>(&backend, &cipher, &NOTES, "a").await.unwrap_err();
     assert_kind(&error, ErrorKind::Conflict);
 }
+
+#[tokio::test]
+async fn an_etag_with_no_room_left_in_the_history_is_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = (backend(dir.path()), cipher());
+    assert_eq!(NOTES.put(&backend, &cipher, "a", &0u32, None).await.unwrap(), Cas::Ok);
+    let etag = backend.get("notes/a.json").await.unwrap().1.unwrap();
+    for number in 1..=100u32 {
+        let suffix = if number == 1 {
+            String::new()
+        } else {
+            format!(".{number}")
+        };
+        seal_at(&backend, &format!("notes/.history/a/{etag}{suffix}.json"), &number).await;
+    }
+    let error = NOTES.delete(&backend, &cipher, "a").await.unwrap_err();
+    assert_kind(&error, ErrorKind::Conflict);
+}

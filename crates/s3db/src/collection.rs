@@ -18,7 +18,7 @@ use crate::payload::{
 use crate::record_format::{RecordFormat, decode_readable, ensure_known};
 use crate::record_keys::{self, Found};
 use crate::tombstones::{self, Filed, Filings};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -1042,7 +1042,10 @@ impl Collection {
             }
             return Ok(version);
         }
-        bail!("{name}: its history already holds {MAX_VALUES_PER_ETAG} different values under etag {etag}")
+        crate::error::fail!(
+            Conflict,
+            "{name}: its history already holds {MAX_VALUES_PER_ETAG} different values under etag {etag}"
+        )
     }
 
     /// Stores `record` as the times of `version` unless it has some already: they
@@ -1079,7 +1082,8 @@ impl Collection {
             };
             tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
         }
-        bail!(
+        crate::error::fail!(
+            Conflict,
             "too many CAS conflicts on the time of version {version} of {name} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)"
         )
     }

@@ -873,6 +873,12 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   `ErrorKind::InvalidInput`. It is `ErrorKind::Conflict` while objects or queued
   writes still need the key, and `forget_key` and `forget_key_unchecked` are too when
   the config kept changing.
+- Giving up on a record that kept changing is `ErrorKind::Conflict`: the index
+  hash secret (`IndexHasher::get_or_create` and the rehash calls), the time of an
+  archived version, the shard layout of a `ShardedIndex` and a `copy_to_hashed`
+  racing a writer. So is an etag whose history can't take another value.
+  `WriterLease::renew` doing so while nobody took the lease is
+  `ErrorKind::Unconfirmed`, so that `Conflict` still means the lease is lost.
 
 ### New APIs
 

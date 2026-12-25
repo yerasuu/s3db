@@ -326,11 +326,11 @@ impl ShardedIndex {
     }
 
     fn epoch_kept_changing(&self) -> anyhow::Error {
-        anyhow!(
+        crate::error::ErrorKind::Conflict.tag(anyhow!(
             "{}/{}: the shard layout changed {MAX_EPOCH_CHANGES} times during one call",
             self.root,
             self.kind
-        )
+        ))
     }
 
     /// Create-only claim: `true` if `raw` was free and now points at

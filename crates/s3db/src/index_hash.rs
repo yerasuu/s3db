@@ -136,7 +136,10 @@ impl IndexHasher {
                 return current(&stored);
             }
         }
-        bail!("couldn't create {INDEX_HASH_KEY}: it kept appearing and disappearing")
+        crate::error::fail!(
+            Conflict,
+            "couldn't create {INDEX_HASH_KEY}: it kept appearing and disappearing"
+        )
     }
 
     /// The bucket's secret. Never creates one.
