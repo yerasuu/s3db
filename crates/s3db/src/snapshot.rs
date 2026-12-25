@@ -28,10 +28,11 @@
 //! from yanking a version out from under an in-flight [`ReadSnapshot`]. Past it,
 //! [`ReadSnapshot::get`] is an error.
 
-use crate::backend::Backend;
+use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{Collection, HistoryTimestamp};
+use crate::error::ErrorKind;
 use crate::payload::{
     delete_best_effort, delete_confirmed, get_json, get_json_uncached, list_all_keys, open_json, put_json,
 };
@@ -103,9 +104,16 @@ impl ReadSnapshot {
             timestamp_ms,
             max_duration_ms,
         };
-        // The id is random, so a `Conflict` is this same write, sent twice by a
-        // retry whose first answer was lost.
-        let _ = put_json(backend, &lease_key(&lease.snapshot_id), &lease, None, cipher).await?;
+        let key = lease_key(&lease.snapshot_id);
+        if put_json(backend, &key, &lease, None, cipher).await? != Cas::Ok {
+            // The id is random, so this is normally our own write, sent twice by a
+            // retry whose first answer was lost. Only the store can say: a
+            // snapshot without its lease protects nothing from a sweep.
+            let (stored, _) = get_json_uncached::<SnapshotLease>(backend, &key, cipher).await?;
+            if stored != lease {
+                return Err(ErrorKind::Conflict.tag(anyhow::anyhow!("the snapshot lease couldn't be written")));
+            }
+        }
         Ok(ReadSnapshot { lease })
     }
 

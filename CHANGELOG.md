@@ -424,6 +424,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 
 ### Transactions
 
+- `ReadSnapshot::open` checks that its lease is there when the store answers the
+  write with a conflict, and fails if it isn't, instead of returning a snapshot
+  that nothing protects from a sweep.
 - **Breaking:** `UpdateReport` has `state: UpdateState` (`NotApplied`, `Applied`,
   `Unfinished`) in place of `applied: bool`, and is `#[non_exhaustive]`; use
   `is_committed()` where `applied` was read. A `run_update` that committed and then
