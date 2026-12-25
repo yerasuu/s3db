@@ -906,6 +906,7 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   unfinished, are `ErrorKind::NotFound`. `set_expiry` with a deadline before 1970 is
   `ErrorKind::InvalidInput`, and an S3 upload the endpoint acknowledged but didn't
   store whole is `ErrorKind::Unconfirmed`.
+- A value whose `Serialize` fails is `ErrorKind::InvalidInput`.
 
 ### New APIs
 

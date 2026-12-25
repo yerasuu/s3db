@@ -308,3 +308,23 @@ async fn an_etag_with_no_room_left_in_the_history_is_a_conflict() {
     let error = NOTES.delete(&backend, &cipher, "a").await.unwrap_err();
     assert_kind(&error, ErrorKind::Conflict);
 }
+
+struct Unserializable;
+
+impl serde::Serialize for Unserializable {
+    fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("no form to take"))
+    }
+}
+
+#[tokio::test]
+async fn a_value_that_cannot_be_serialized_is_invalid_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = (backend(dir.path()), cipher());
+    let error = NOTES
+        .put(&backend, &cipher, "a", &Unserializable, None)
+        .await
+        .unwrap_err();
+    assert_kind(&error, ErrorKind::InvalidInput);
+    assert!(error.downcast_ref::<rmp_serde::encode::Error>().is_some(), "{error:?}");
+}

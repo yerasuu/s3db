@@ -215,7 +215,8 @@ pub async fn put_json<T: Serialize>(
 /// afterwards: serializing the same value again may give other bytes (a
 /// `HashMap` has no fixed order).
 pub(crate) fn encode<T: Serialize>(key: &str, value: &T) -> Result<Vec<u8>> {
-    let plain = rmp_serde::to_vec_named(value).with_context(|| format!("serializing {key}"))?;
+    let plain =
+        rmp_serde::to_vec_named(value).map_err(|e| ErrorKind::InvalidInput.context(e, format!("serializing {key}")))?;
     ensure_storable(key, &plain)?;
     Ok(plain)
 }
