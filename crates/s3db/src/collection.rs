@@ -7,7 +7,7 @@ use crate::backend::{Backend, Cas, delete_entry, is_permanent};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::error::ErrorKind;
+use crate::error::{ErrorKind, is_corrupt};
 use crate::history_times::{TimeRecord, TimesOrigin, dated_version};
 use crate::migrate::rewrites::{Deleted, Lineage, lineage};
 use crate::naming::{ensure_creatable, validate_path};
@@ -827,6 +827,8 @@ impl Collection {
         let written = match self.store_times(backend, cipher, (name, etag), &record, None).await {
             Ok(Cas::Ok) => Ok(()),
             Ok(Cas::Conflict) => self.redate_archive(backend, cipher, name, etag).await,
+            // There is one, damaged: it must not keep the entry from being replaced.
+            Err(e) if is_corrupt(&e) => self.redate_archive(backend, cipher, name, etag).await,
             Err(e) => Err(e),
         };
         self.dated(name, written)?;
@@ -1069,9 +1071,13 @@ impl Collection {
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
             let kept = self
                 .store_times(backend, cipher, (name, version), record, replaced.as_ref())
-                .await?;
-            if kept == Cas::Ok {
-                return Ok(());
+                .await;
+            match kept {
+                Ok(Cas::Ok) => return Ok(()),
+                Ok(Cas::Conflict) => {}
+                // One that the store has and can't give, read as such below.
+                Err(error) if is_corrupt(&error) => {}
+                Err(error) => return Err(error),
             }
             replaced = match self.stored_times(backend, cipher, name, version).await? {
                 StoredTimes::Found { times, .. } if times.first_seen_at_ms.is_none() || times == *record => {

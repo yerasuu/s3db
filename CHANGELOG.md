@@ -623,6 +623,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   another from `s3db-local-migrate`, or by the repair in the README. With the `local`
   engines, an entry that holds what was deleted now leaves such a delete in doubt
   (`GcReport::tombstones_in_doubt`), unless it was created or written over since.
+- `files` engine: an entry can be replaced and deleted again when the record of when its
+  version was archived, left by a write that didn't land, has a damaged version counter.
+  Every `put`, `update` and `delete` of it failed. The record is written again.
 - `RetryBackend` and the circuit breaker: an object that is stored and can't be read
   (`ErrorKind::Corrupt`) is no longer read five times over, which was enough to open the
   breaker and cut off every other read for 10 s.

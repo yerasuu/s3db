@@ -14,12 +14,13 @@ use s3db::metrics::NoopMetrics;
 use s3db::migrate::{migrate_entries, migrate_history, schema_state};
 use s3db::{
     Backend, Cas, Cipher, Collection, ErrorKind, GcConfig, IndexHasher, LocalBackend, LocalEngine, LocalParams,
-    PurgeState, ResilienceConfig, Rewrite, SecondaryIndex, Segment, build_resilient_backend, put_json,
+    PurgeState, ResilienceConfig, Rewrite, SecondaryIndex, Segment, build_resilient_backend,
+    put_json,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static NOTES: Collection = Collection::new("notes");
 static OTHERS: Collection = Collection::new("others");
@@ -581,4 +582,43 @@ async fn the_other_time_of_a_version_serves_when_the_usual_one_cannot_be_read() 
     damage(dir.path(), &short);
     let found = NOTES.version_timestamp(&backend, &cipher, "a", &version).await;
     assert_eq!(found.unwrap(), None);
+}
+
+/// A write that didn't land leaves the time of the version it was to replace. With that
+/// one damaged, the entry could never be written again.
+#[tokio::test]
+async fn an_entry_can_be_replaced_whatever_the_time_of_its_version_is_like() {
+    for is_deleted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = files(dir.path());
+        let cipher = cipher();
+        put(&backend, &cipher, &NOTES, "a", 1).await;
+        put(&backend, &cipher, &NOTES, "a", 2).await;
+        let (_, etag) = NOTES.get::<u32>(&backend, &cipher, "a").await.unwrap();
+        let version = etag.unwrap();
+        let time = format!("notes/.history/a/{version}.meta.json");
+        // Of any other version, moved to where that write would have left it.
+        assert_eq!(
+            backend.put_cas(&time, b"cut off".to_vec(), None).await.unwrap(),
+            Cas::Ok
+        );
+        damage(dir.path(), &time);
+
+        let before = now_ms();
+        if is_deleted {
+            NOTES.delete(&backend, &cipher, "a").await.unwrap();
+        } else {
+            put(&backend, &cipher, &NOTES, "a", 3).await;
+            assert_eq!(get(&backend, &cipher, "a").await, Some(3));
+        }
+        let archived = NOTES.get_version::<u32>(&backend, &cipher, "a", &version).await;
+        assert_eq!(archived.unwrap(), Some(2));
+        let archived_at = NOTES.version_timestamp(&backend, &cipher, "a", &version).await.unwrap();
+        assert!(archived_at.is_some_and(|at| at >= before), "{archived_at:?}");
+    }
+}
+
+fn now_ms() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    now.as_millis().try_into().unwrap()
 }

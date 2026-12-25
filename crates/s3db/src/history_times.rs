@@ -160,7 +160,12 @@ impl Collection {
     }
 
     /// Stores `times` over `replaced`, what is stored of that `version`, or
-    /// where there are none if that is `None` or an absent one.
+    /// where there are none if that is `None`.
+    ///
+    /// A `replaced` without an etag is one that the store has and can't give. No
+    /// conditional write can land on it, so it is deleted first, unless it can be read
+    /// by now. Whoever is at the same record has seen the version there as well, before
+    /// it is replaced, so whichever of the two times stays is not later than that.
     pub(crate) async fn store_times(
         &self,
         backend: &dyn Backend,
@@ -174,6 +179,14 @@ impl Collection {
         }) = replaced
         {
             return put_json(backend, key, times, Some(etag), cipher).await;
+        }
+        if let Some(TimeRecord { key, .. }) = replaced {
+            match backend.get_uncached(key).await {
+                Err(error) if is_corrupt(&error) => delete_confirmed(backend, key).await?,
+                Err(error) => return Err(error),
+                Ok((_, Some(_))) => return Ok(Cas::Conflict),
+                Ok((_, None)) => {}
+            }
         }
         let key = self.history_timestamp_key(name, version)?;
         match put_json(backend, &key, times, None, cipher).await {
