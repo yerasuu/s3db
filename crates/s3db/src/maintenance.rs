@@ -22,6 +22,7 @@
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::collection::Collection;
+use crate::error::is_corrupt;
 use crate::gc::{self, GcConfig, GcReport};
 use crate::ttl::{self, ExpiryConfig, ExpiryReport};
 use anyhow::Result;
@@ -59,17 +60,21 @@ impl MaintenanceScanner {
 
     /// Runs every recurring pass over every collection in `collections`, in
     /// order, returning one [`MaintenanceReport`] per collection (same
-    /// order). A single collection's pass failing (a real backend error, not
-    /// a business outcome) stops the whole call -- same all-or-nothing
-    /// simplicity [`gc::sweep`] itself has; a caller that wants
-    /// partial-failure tolerance across collections can call the individual
-    /// passes directly per collection instead. An entry that couldn't be expired
-    /// is not such a failure: it is in [`ExpiryReport::failures`].
+    /// order). An entry that couldn't be expired is not an error: it is in
+    /// [`ExpiryReport::failures`].
     ///
     /// Expiry runs before GC on purpose: a hard expiry leaves nothing for GC
     /// to do, but a *soft* one writes a tombstone, and running GC afterwards
     /// gives that tombstone's own purge retry a chance in the same sweep
     /// rather than one interval later.
+    ///
+    /// # Errors
+    ///
+    /// When the store fails: the passes that were left are not run. A damaged object
+    /// ([`ErrorKind::Corrupt`](crate::ErrorKind::Corrupt)) that fails the pass of one
+    /// collection doesn't stop the others, as every later run would meet it again: the
+    /// first such error is returned once they are done. To have the reports of the rest
+    /// then, call [`ttl::expire_due`] and [`gc::sweep`] for each collection instead.
     pub async fn run(
         &self,
         backend: &dyn Backend,
@@ -78,11 +83,18 @@ impl MaintenanceScanner {
     ) -> Result<Vec<MaintenanceReport>> {
         let now = SystemTime::now();
         let mut reports = Vec::with_capacity(collections.len());
+        let mut first_damaged = None;
         for collection in collections {
             let expiry = ttl::expire_due(backend, cipher, collection, now, &self.expiry_config).await?;
-            let gc = gc::sweep(backend, cipher, collection, &self.gc_config).await?;
-            reports.push(MaintenanceReport { gc, expiry });
+            match gc::sweep(backend, cipher, collection, &self.gc_config).await {
+                Ok(gc) => reports.push(MaintenanceReport { gc, expiry }),
+                Err(error) if is_corrupt(&error) => {
+                    tracing::warn!(target: "s3db::maintenance", collection = %collection.prefix, cause = %crate::redact::cause(error.as_ref()), "a damaged object failed the sweep of a collection, going on with the others");
+                    first_damaged.get_or_insert(error.context(format!("sweeping {}", collection.prefix)));
+                }
+                Err(error) => return Err(error),
+            }
         }
-        Ok(reports)
+        first_damaged.map_or(Ok(reports), Err)
     }
 }

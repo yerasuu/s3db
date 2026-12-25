@@ -629,6 +629,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - `reindex`, on every kind of index: a damaged entry, or a damaged object in its place in
   the index, no longer leaves out the entries listed after it. They are indexed, and the
   error of the first damaged one is returned at the end.
+- `MaintenanceScanner::run`: a damaged object in one collection, such as a tombstone, no
+  longer keeps the collections after it from being swept and expired. The first such error
+  is returned at the end.
 - `RetryBackend` and the circuit breaker: an object that is stored and can't be read
   (`ErrorKind::Corrupt`) is no longer read five times over, which was enough to open the
   breaker and cut off every other read for 10 s.

@@ -10,8 +10,10 @@ use s3db::compat::{
 };
 use s3db::gc::sweep;
 use s3db::key_rotation::{KeyRing, forget_key, get_or_create_keyring, reencrypt, rotate, scan_key_usage};
+use s3db::maintenance::MaintenanceScanner;
 use s3db::metrics::NoopMetrics;
 use s3db::migrate::{migrate_entries, migrate_history, schema_state};
+use s3db::ttl::set_expiry;
 use s3db::{
     Backend, Cas, Cipher, Collection, ErrorKind, GcConfig, IndexHasher, LocalBackend, LocalEngine, LocalParams,
     MultiIndex, PurgeState, ResilienceConfig, Rewrite, SecondaryIndex, Segment, ShardedIndex, build_resilient_backend,
@@ -627,6 +629,34 @@ async fn a_reindex_goes_on_past_it_and_is_an_error_at_the_end() {
     let _ = backend.delete("idx/value/1.json").await.unwrap();
     let report = unique.reindex(&backend, &cipher, &NOTES, pointer).await.unwrap();
     assert_eq!((report.entities, report.indexed), (3, 3));
+}
+
+#[tokio::test]
+async fn the_maintenance_of_the_other_collections_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let cipher = cipher();
+    for collection in [&NOTES, &OTHERS] {
+        for name in ["a", "b"] {
+            put(&backend, &cipher, collection, name, 1).await;
+        }
+        collection.delete(&backend, &cipher, "a").await.unwrap();
+        set_expiry(&backend, &cipher, collection, "b", UNIX_EPOCH)
+            .await
+            .unwrap();
+    }
+    damage(dir.path(), &keys(&backend, "notes/.deleted/").await[0]);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let scanner = MaintenanceScanner::new(GcConfig::default().with_tombstone_purge_age(Duration::ZERO));
+    let error = scanner.run(&backend, &cipher, &[&NOTES, &OTHERS]).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+    assert!(format!("{error:#}").contains("notes"), "{error:#}");
+    for collection in [&NOTES, &OTHERS] {
+        assert!(collection.list_names(&backend).await.unwrap().is_empty());
+    }
+    let left = OTHERS.list_tombstones(&backend, &cipher).await.unwrap();
+    assert!(left.iter().all(|(name, _)| name != "a"), "{left:?}");
 }
 
 /// A write that didn't land leaves the time of the version it was to replace. With that
