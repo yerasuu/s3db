@@ -159,9 +159,11 @@ pub struct GcReport {
     /// or older is any version. See [`GcConfig::unreadable_lease_max_age`].
     pub snapshot_leases_unreadable: usize,
     /// Those past that age, or past their own duration, which protect nothing any
-    /// more. They are never deleted, since a newer version of this crate or another
-    /// key may read them, so every sweep counts them again. To be rid of one, delete
-    /// its object under `.conf/snapshots/`: the full key is in the log at debug level.
+    /// more. A sweep never deletes them, since a newer version of this crate or another
+    /// key may read them, so every one counts them again.
+    /// [`crate::snapshot::forget_unreadable_leases`] does, once that can't matter. To
+    /// be rid of one that it leaves, delete its object under `.conf/snapshots/`: the
+    /// full key is in the log at debug level.
     pub snapshot_leases_unreadable_expired: usize,
 }
 

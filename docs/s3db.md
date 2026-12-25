@@ -342,6 +342,8 @@ salta esta pasada y la reintenta en la próxima corrida del GC. El
 lease se borra al cerrar el `ReadSnapshot` (o expira solo por
 `max_duration`, así un snapshot nunca-cerrado no bloquea el GC para
 siempre — el tope duro es no negociable, no configurable por caller).
+Un lease ilegible no lo borra ningún GC, aunque ya no proteja nada: lo hace
+`snapshot::forget_unreadable_leases`, solo cuando su duración ha terminado.
 Esto no vuelve el snapshot "de larga duración" — sigue siendo
 best-effort acotado — pero elimina la carrera silenciosa entre dos
 mecanismos que antes no se hablaban.

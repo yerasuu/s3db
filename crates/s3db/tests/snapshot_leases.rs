@@ -4,7 +4,7 @@
 
 use s3db::cipher::SALT_LEN;
 use s3db::gc::sweep;
-use s3db::snapshot::list_leases;
+use s3db::snapshot::{forget_unreadable_leases, list_leases};
 use s3db::{
     Backend, Cas, Cipher, Collection, ErrorKind, GcConfig, GcReport, LocalBackend, LocalEngine, LocalParams,
     ReadSnapshot, put_json,
@@ -346,4 +346,70 @@ async fn a_lease_without_its_version_counter_still_protects() {
     let listed = list_leases(&backend, &cipher).await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].snapshot_id, snapshot.snapshot_id());
+}
+
+fn gc(unreadable_lease_max_age: Duration) -> GcConfig {
+    GcConfig::default().with_unreadable_lease_max_age(unreadable_lease_max_age)
+}
+
+#[tokio::test]
+async fn only_unreadable_leases_that_nobody_honours_are_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = setup(dir.path());
+    let live = ReadSnapshot::open(&backend, &cipher, DAY).await.unwrap();
+    // Readable, and for a sweep to delete.
+    ReadSnapshot::open(&backend, &cipher, Duration::ZERO).await.unwrap();
+    let over = lease_key(Duration::from_secs(60), Duration::from_secs(1));
+    let no_counter = lease_key(Duration::from_secs(61), Duration::from_secs(1));
+    // Past the age below, which says nothing to a sweep that has the key.
+    let open = lease_key(Duration::from_secs(60), DAY);
+    for key in [&over, &no_counter, &open] {
+        damage(&backend, key).await;
+    }
+    std::fs::write(counter(dir.path(), &no_counter), b"garbage").unwrap();
+    let live = format!("{LEASES}{}.json", live.snapshot_id());
+    let mut kept = keys(&backend, LEASES).await;
+    kept.retain(|key| *key != over && *key != no_counter);
+    assert!(kept.len() == 3 && kept.contains(&live) && kept.contains(&open));
+
+    let config = gc(Duration::from_millis(1));
+    tick().await;
+    assert_eq!(forget_unreadable_leases(&backend, &cipher, &config).await.unwrap(), 2);
+    assert_eq!(keys(&backend, LEASES).await, kept);
+    assert_eq!(forget_unreadable_leases(&backend, &cipher, &config).await.unwrap(), 0);
+}
+
+/// Its key says nothing, so only the time since a sweep found it counts.
+#[tokio::test]
+async fn an_unreadable_lease_of_an_older_release_is_forgotten_after_the_configured_age() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = setup(dir.path());
+    damage(&backend, OLD_LEASE).await;
+    let forget = async |age| forget_unreadable_leases(&backend, &cipher, &gc(age)).await.unwrap();
+
+    assert_eq!(forget(Duration::ZERO).await, 0, "no sweep has seen it");
+    sweep(&backend, &cipher, &WIDGETS, &gc(DAY)).await.unwrap();
+    tick().await;
+    assert_eq!(forget(DAY).await, 0);
+    assert_eq!(forget(Duration::from_millis(1)).await, 1);
+    let report = sweep(&backend, &cipher, &WIDGETS, &gc(DAY)).await.unwrap();
+    assert_eq!(outcome(&report), (0, 0, 0));
+    assert!(keys(&backend, ".conf/").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_lease_of_a_newer_format_is_forgotten_only_if_its_key_says_it_is_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = setup(dir.path());
+    let over = lease_key(Duration::from_secs(60), Duration::from_secs(1));
+    for key in [OLD_LEASE, &over] {
+        let lease = serde_json::json!({ "format": 2, "snapshot_id": "x", "timestamp_ms": 1, "max_duration_ms": 1 });
+        assert_eq!(put_json(&backend, key, &lease, None, &cipher).await.unwrap(), Cas::Ok);
+    }
+    let config = gc(Duration::ZERO);
+    sweep(&backend, &cipher, &WIDGETS, &config).await.unwrap();
+    tick().await;
+
+    assert_eq!(forget_unreadable_leases(&backend, &cipher, &config).await.unwrap(), 1);
+    assert_eq!(keys(&backend, LEASES).await, [OLD_LEASE]);
 }

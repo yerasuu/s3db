@@ -3,7 +3,8 @@
 
 use crate::faulty::{Fault, Faulty, Op};
 use s3db::gc::sweep;
-use s3db::{Backend, Cipher, Collection, GcConfig, GcReport, PurgeState, ReadSnapshot};
+use s3db::snapshot::forget_unreadable_leases;
+use s3db::{Backend, Cipher, Collection, ErrorKind, GcConfig, GcReport, PurgeState, ReadSnapshot};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -232,4 +233,24 @@ async fn a_lease_the_store_does_not_return_fails_only_a_sweep_that_prunes_histor
     backend.next(Op::Get, &lease, Fault::Fail);
     let report = sweep_now(&backend, &cipher).await;
     assert_eq!(report.snapshot_leases_unreadable, 0);
+}
+
+#[tokio::test]
+async fn an_unreadable_lease_the_store_refuses_to_delete_is_an_error_and_the_next_one_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let leases = [1, 2].map(|n| format!(".conf/snapshots/{n}-1-0123456789abcdef0123456789abcdef.json"));
+    for lease in &leases {
+        let _ = backend.put_cas(lease, b"damaged".to_vec(), None).await.unwrap();
+    }
+    let forget = async || forget_unreadable_leases(backend.as_ref(), &cipher, &GcConfig::default()).await;
+
+    backend.next(Op::Delete, &leases[0], Fault::Fail);
+    assert_eq!(ErrorKind::of(&forget().await.unwrap_err()), ErrorKind::Unconfirmed);
+    let left = backend.list_prefix(".conf/snapshots/").await.unwrap();
+    assert_eq!(left.len(), 1);
+    // Not an answer about what is in the lease.
+    backend.next(Op::Get, &leases[0], Fault::Fail);
+    assert!(forget().await.is_err());
+    assert_eq!(forget().await.unwrap(), 1);
 }

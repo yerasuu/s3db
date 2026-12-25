@@ -33,6 +33,7 @@ use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{Collection, HistoryTimestamp};
 use crate::error::ErrorKind;
+use crate::gc::GcConfig;
 use crate::payload::{
     decode, delete_best_effort, delete_confirmed, get_json, get_json_uncached, list_all_keys, open_json, put_json,
 };
@@ -464,6 +465,66 @@ async fn record_first_seen(backend: &dyn Backend, cipher: &Cipher, lease: &str, 
     if let Err(error) = put_json(backend, &key, &record, None, cipher).await {
         tracing::warn!(target: "s3db::snapshot", key = %crate::redact::key(&key), cause = %crate::redact::cause(error.as_ref()), "couldn't record when an unreadable snapshot lease was first seen");
     }
+}
+
+/// Deletes the snapshot leases that can't be read and that no sweep honours any
+/// more, whatever keys it has, and returns how many. [`crate::gc::sweep`] never
+/// deletes those: it counts them, with a warning for each, in
+/// [`crate::GcReport::snapshot_leases_unreadable_expired`].
+///
+/// A lease that can be read is never deleted, nor one that its snapshot may still
+/// need. Of those that can't, it deletes:
+///
+/// - one whose key says when its snapshot was opened and for how long, once that is
+///   over;
+/// - one of v0.7.1 or older, whose key doesn't say, once it is
+///   [`GcConfig::unreadable_lease_max_age`] since a sweep first found it. Pass the
+///   configuration you sweep with. **Have every key of the bucket in `cipher`**: a
+///   lease that only lacks its key looks the same as a damaged one.
+///
+/// So what that count includes may stay: a lease opened for longer than
+/// `unreadable_lease_max_age`, until its own duration is over, and one of v0.7.1 or
+/// older that a newer version of this crate has written again.
+///
+/// # Errors
+///
+/// When the backend fails, or doesn't confirm a delete. The other leases are gone
+/// through anyway, and calling this again goes on with what is left.
+pub async fn forget_unreadable_leases(backend: &dyn Backend, cipher: &Cipher, config: &GcConfig) -> Result<usize> {
+    let max_age_ms = u64::try_from(config.unreadable_lease_max_age.as_millis()).unwrap_or(u64::MAX);
+    let lease_prefix = format!("{SNAPSHOT_PREFIX}/");
+    let first_seen = list_first_seen(backend).await?;
+    let now = now_ms();
+    let mut forgotten = 0;
+    let mut first_failure = None;
+    for key in list_all_keys(backend, &lease_prefix).await? {
+        let window = window_in_key(&key);
+        let is_over = match window {
+            // Not the configured age: a sweep that can read it goes by the duration.
+            Some((opened_ms, duration_ms)) => now.saturating_sub(opened_ms) > duration_ms,
+            None => first_seen_at(&first_seen, key.strip_prefix(&lease_prefix).unwrap_or(&key), now)
+                .is_some_and(|seen_at_ms| now.saturating_sub(seen_at_ms) >= max_age_ms),
+        };
+        if !is_over {
+            continue;
+        }
+        let outcome = match read_lease(backend, cipher, &key).await {
+            Ok(StoredLease::Gone | StoredLease::Readable(_)) => continue,
+            Ok(StoredLease::Unreadable(error)) if window.is_none() && ErrorKind::of(&error) == ErrorKind::Config => {
+                continue;
+            }
+            // A lease is written once, so it is still the one that was read.
+            Ok(StoredLease::Unreadable(_)) => delete_confirmed(backend, &key).await,
+            Err(error) => Err(error),
+        };
+        match outcome {
+            Ok(()) => forgotten += 1,
+            Err(error) => {
+                first_failure.get_or_insert(error);
+            }
+        }
+    }
+    first_failure.map_or(Ok(forgotten), Err)
 }
 
 /// Every currently-registered lease -- one past its own `max_duration_ms` is

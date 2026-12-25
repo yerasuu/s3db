@@ -518,7 +518,7 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   (`unreadable_lease_max_age_ms` in a config file, 24 hours by default), and prunes
   as usual afterwards. `GcReport::snapshot_leases_unreadable` and
   `snapshot_leases_unreadable_expired` count those leases, each also a warning in the
-  log. They are never deleted. If you open snapshots for longer than 24 hours, set it
+  log. No sweep deletes them. If you open snapshots for longer than 24 hours, set it
   to at least that long. A sweep still fails when the store doesn't answer.
 - A snapshot's id, and so its lease's key, is now `<opened, ms>-<duration, ms>-<random>`:
   if the lease can't be read, only the versions it could need are held back. One of
@@ -758,6 +758,12 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - `GcConfig`, `ExpiryConfig`, `ResilienceConfig`, `CircuitBreakerConfig`,
   `CacheConfig` and `LsmMaintenanceConfig` have a `with_<field>` setter for each
   field: `GcConfig::default().with_history_max_age(Some(age))`.
+- `snapshot::forget_unreadable_leases` deletes the snapshot leases that can't be read
+  and protect nothing any more, which every `gc::sweep` counts in
+  `GcReport::snapshot_leases_unreadable_expired` with a warning for each. It never
+  deletes one that can be read, or whose snapshot may still be open. Call it with
+  every key the bucket has: a lease of v0.7.1 or older that only lacks its key looks
+  like a damaged one.
 - `s3db::Entity`, the trait `#[derive(Entity)]` implements, for code generic over
   entities. `Entity::entity_key` is the `#[entity(key)]` field.
 - `SecondaryIndex::release_if_held_by`: releases a value only while it points at
