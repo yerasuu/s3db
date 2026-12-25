@@ -46,7 +46,8 @@
 //!    disk under the old key, where the next step doesn't see it.
 //! 4. [`reencrypt`], again if its report isn't complete. It also seals again the
 //!    writes that the spool of the backend it gets has set aside (see
-//!    [`crate::spool`]), so run it once from every machine that has a spool.
+//!    [`crate::spool`]), so run it once from every machine that has a spool. A
+//!    decorator of your own has to forward [`Backend::as_spool`] for that.
 //! 5. [`forget_key`]. Up to here, whoever holds the old key can still forge
 //!    objects that the ring accepts.
 //!
@@ -777,7 +778,8 @@ pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec
 /// **Have every process load the ring again first**, and flush LSM tables and
 /// spools: this can't see what another process is about to write with the old
 /// key, nor what is only on local disk, except the writes that the spool under
-/// `backend` set aside. See the module doc for the whole order.
+/// `backend` (see [`Backend::as_spool`]) set aside. See the module doc for the whole
+/// order.
 ///
 /// A no-op (`Ok(())`) if `key_id` is already gone or was never retired. Doesn't
 /// touch the in-memory `KeyRing`: [`KeyRing::forget_retired`] is separate, and

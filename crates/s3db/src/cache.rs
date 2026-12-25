@@ -763,10 +763,6 @@ impl CachedBackend {
         CachedBackend { inner, config, store }
     }
 
-    pub(crate) fn inner(&self) -> &dyn Backend {
-        self.inner.as_ref()
-    }
-
     async fn get_fresh(&self, key: &str) -> Option<(Vec<u8>, Option<String>)> {
         self.store.get_fresh(key).await
     }
@@ -819,6 +815,10 @@ impl Backend for CachedBackend {
     /// staler than the cache itself holds.
     fn as_range(&self) -> Option<&dyn crate::range::RangeBackend> {
         self.inner.as_range()
+    }
+
+    fn as_spool(&self) -> Option<&crate::spool::SpooledBackend> {
+        self.inner.as_spool()
     }
 
     /// Below first: refilling from a cache under this one that still held

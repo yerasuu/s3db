@@ -657,6 +657,31 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     fn as_range(&self) -> Option<&dyn crate::range::RangeBackend> {
         None
     }
+
+    /// The spool that writes through this backend go to, if there is one: the same
+    /// discovery mechanism as [`Self::as_atomic`].
+    ///
+    /// [`crate::key_rotation`] needs it, because a spool keeps sealed writes on local
+    /// disk, where nothing in the bucket tells of them. **A decorator must forward
+    /// this**, whatever else it does:
+    ///
+    /// ```ignore
+    /// fn as_spool(&self) -> Option<&SpooledBackend> {
+    ///     self.inner.as_spool()
+    /// }
+    /// ```
+    ///
+    /// The provided body is the right one for a driver. In a decorator it hides the
+    /// spool under it without a warning: `reencrypt` leaves its files under the old
+    /// key and `forget_key` drops that key while they need it. One that changes the
+    /// keys or the bodies on their way down has to forward it too. The files hold
+    /// what the spool was given, so `forget_key` may then refuse over one that it
+    /// can't open, instead of losing it.
+    ///
+    /// Not for reading or writing: that would skip the layers above the spool.
+    fn as_spool(&self) -> Option<&crate::spool::SpooledBackend> {
+        None
+    }
 }
 
 /// Builds the right [`Backend`] for `cfg` — the single place that turns

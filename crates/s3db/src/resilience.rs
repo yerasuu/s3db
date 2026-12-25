@@ -240,18 +240,6 @@ pub fn build_resilient_backend(
     }
 }
 
-/// The layer right under `layer`, if that is one of this module's.
-pub(crate) fn inner_of(layer: &dyn std::any::Any) -> Option<&dyn Backend> {
-    let inner = if let Some(metered) = layer.downcast_ref::<MeteredBackend>() {
-        &metered.inner
-    } else if let Some(retry) = layer.downcast_ref::<RetryBackend>() {
-        &retry.inner
-    } else {
-        &layer.downcast_ref::<ThrottledBackend>()?.inner
-    };
-    Some(inner.as_ref())
-}
-
 /// Passes a download on to its consumer's writer, noting whether that writer
 /// is what failed it.
 #[cfg(feature = "streaming")]
@@ -345,6 +333,10 @@ impl Backend for MeteredBackend {
 
     fn as_range(&self) -> Option<&dyn crate::range::RangeBackend> {
         self.inner.as_range()
+    }
+
+    fn as_spool(&self) -> Option<&crate::spool::SpooledBackend> {
+        self.inner.as_spool()
     }
 
     fn evict(&self, key: &str) {
@@ -710,6 +702,10 @@ impl Backend for RetryBackend {
 
     fn as_range(&self) -> Option<&dyn crate::range::RangeBackend> {
         self.inner.as_range()
+    }
+
+    fn as_spool(&self) -> Option<&crate::spool::SpooledBackend> {
+        self.inner.as_spool()
     }
 
     fn evict(&self, key: &str) {
@@ -1091,6 +1087,10 @@ impl Backend for ThrottledBackend {
 
     fn as_range(&self) -> Option<&dyn crate::range::RangeBackend> {
         self.inner.as_range()
+    }
+
+    fn as_spool(&self) -> Option<&crate::spool::SpooledBackend> {
+        self.inner.as_spool()
     }
 
     fn evict(&self, key: &str) {

@@ -176,10 +176,10 @@ impl ReencryptReport {
 ///
 /// **The writes that a spool set aside** are sealed again too, each in its file,
 /// after the bucket: those of the spool under `backend`, so pass the one that
-/// [`crate::build_resilient_backend`] returned. A decorator of your own around it,
-/// or a bare driver, hides them. Those on other machines, or in another directory,
-/// take a run from there. `max_object_bytes` applies to the size of the file, a
-/// third more than its value.
+/// [`crate::build_resilient_backend`] returned. A bare driver hides them, and so does
+/// a decorator of your own that doesn't forward [`Backend::as_spool`]. Those on other
+/// machines, or in another directory, take a run from there. `max_object_bytes`
+/// applies to the size of the file, a third more than its value.
 ///
 /// **What else isn't in the bucket isn't covered**: the rows in the local log of an
 /// [`crate::lsm::Table`], and writes waiting in a spool. Flush every table and

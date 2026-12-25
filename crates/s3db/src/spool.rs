@@ -28,7 +28,8 @@
 //! them; a sealed body only opens under that same key ([`crate::Cipher::open`]).
 //! After a key rotation, [`crate::key_rotation::reencrypt`] seals the body again
 //! under the new data key, and [`crate::key_rotation::forget_key`] refuses while a
-//! file still needs the old one; both only see the spool of the backend they get.
+//! file still needs the old one. Both only see the spool that the backend they get
+//! answers with ([`Backend::as_spool`]).
 //! Store its value under another key, or call `put_cas` with it again if the server
 //! takes the key by now, and then delete the file.
 //!
@@ -167,7 +168,7 @@ use tokio::sync::{Notify, OnceCell};
 
 mod rejected;
 
-pub(crate) use rejected::{Rejected, RejectedFile, spool_of};
+pub(crate) use rejected::{Rejected, RejectedFile};
 
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_writes");
 const DB_EXTENSION: &str = "redb";
@@ -824,6 +825,10 @@ impl Backend for SpooledBackend {
 
     fn as_range(&self) -> Option<&dyn crate::range::RangeBackend> {
         self.inner.as_range()
+    }
+
+    fn as_spool(&self) -> Option<&SpooledBackend> {
+        Some(self)
     }
 
     fn evict(&self, key: &str) {

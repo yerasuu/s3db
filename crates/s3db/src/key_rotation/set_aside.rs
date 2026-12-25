@@ -5,12 +5,12 @@
 use super::{KeyRing, KeyUsageReport, ReencryptReport, SkipReason, stored};
 use crate::backend::Backend;
 use crate::cipher::Cipher;
-use crate::spool::{Rejected, RejectedFile, spool_of};
+use crate::spool::{Rejected, RejectedFile};
 use anyhow::Result;
 use std::path::PathBuf;
 
 async fn files(backend: &dyn Backend) -> Result<Vec<(PathBuf, u64)>> {
-    match spool_of(backend) {
+    match backend.as_spool() {
         Some(spool) => spool.rejected_files().await,
         None => Ok(Vec::new()),
     }

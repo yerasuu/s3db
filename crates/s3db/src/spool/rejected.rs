@@ -2,7 +2,6 @@
 //! in a JSON file of its own, waiting for a person. See the notes of [`super`].
 
 use super::{SpooledBackend, WriteSpool};
-use crate::backend::Backend;
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -176,23 +175,5 @@ impl SpooledBackend {
         }
         files.sort();
         Ok(files)
-    }
-}
-
-/// The spool that writes through `backend` go to, under any of this crate's own
-/// layers. A decorator from outside this crate can't be seen through.
-pub(crate) fn spool_of(backend: &dyn Backend) -> Option<&SpooledBackend> {
-    let mut layer = backend;
-    loop {
-        let any = layer.as_any();
-        if let Some(spooled) = any.downcast_ref::<SpooledBackend>() {
-            return Some(spooled);
-        }
-        layer = crate::resilience::inner_of(any)
-            .or_else(|| any.downcast_ref::<crate::cache::CachedBackend>().map(|b| b.inner()))
-            .or_else(|| {
-                any.downcast_ref::<crate::request_cache::RequestCache>()
-                    .map(|b| b.inner())
-            })?;
     }
 }
