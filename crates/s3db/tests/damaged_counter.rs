@@ -784,34 +784,3 @@ async fn an_upgrade_through_the_whole_stack_goes_on_past_it() {
     left.sort();
     assert_eq!(left, damaged);
 }
-
-/// Word for word what the README tells to run.
-#[cfg(unix)]
-#[tokio::test]
-async fn the_repair_that_the_readme_gives_works() {
-    let readme = include_str!("../README.md");
-    let start = readme.find("`printf %s").unwrap() + 1;
-    let command = readme[start..].split('`').next().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let backend = files(dir.path());
-    let cipher = cipher();
-    put(&backend, &cipher, &NOTES, "a", 1).await;
-    put(&backend, &cipher, &NOTES, "a", 2).await;
-    let (_, stale) = NOTES.get::<u32>(&backend, &cipher, "a").await.unwrap();
-    let stale = stale.unwrap();
-    damage(dir.path(), "notes/a.json");
-    // The command goes by whole seconds, and stopping every process takes longer.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-
-    let command = command.replace("<key>", &dir.path().join("notes/a.json").to_string_lossy());
-    let run = std::process::Command::new("sh").arg("-c").arg(command).status();
-    assert!(run.unwrap().success());
-    assert_eq!(get(&backend, &cipher, "a").await, Some(2));
-    let (_, etag) = NOTES.get::<u32>(&backend, &cipher, "a").await.unwrap();
-    assert!(etag.unwrap().parse::<u64>().unwrap() > stale.parse().unwrap());
-    let put_stale = NOTES.put(&backend, &cipher, "a", &9, Some(&stale)).await;
-    assert_eq!(put_stale.unwrap(), Cas::Conflict);
-    put(&backend, &cipher, &NOTES, "a", 3).await;
-    assert_eq!(get(&backend, &cipher, "a").await, Some(3));
-    assert_eq!(NOTES.list_versions(&backend, "a").await.unwrap().len(), 2);
-}

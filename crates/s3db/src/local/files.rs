@@ -58,6 +58,8 @@
 //! which every writer looks at before making a directory: see
 //! [`FilesBackend::reserve`] and [`FilesBackend::create_parents`].
 
+mod repair;
+
 use super::{DB_FILENAME, UNNUMBERED_PREFIX, clock_version, next_version, redb_backend, version_at};
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, clash, displaced, is_refused, permanent, refused};
 use crate::bootstrap::ENCRYPTION_META_KEY;
@@ -70,6 +72,8 @@ use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use tokio::fs::{self, File, OpenOptions};
+
+pub use repair::{CounterFailure, CounterReport};
 
 const REV_SUFFIX: &str = ".s3dbrev";
 const LOCK_SUFFIX: &str = ".s3dblock";

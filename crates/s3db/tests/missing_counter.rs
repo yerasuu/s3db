@@ -262,12 +262,12 @@ async fn rewriting_it_does_not_settle_the_delete_it_is_owed() {
 /// makes it another version than the one deleted.
 #[tokio::test]
 async fn numbering_it_again_does_not_settle_the_delete_it_is_owed() {
-    for is_moved in [false, true] {
+    for how in ["by hand", "repaired", "moved"] {
         let dir = tempfile::tempdir().unwrap();
         let (mut backend, cipher) = (files(dir.path()), cipher());
         put(&backend, &cipher, 1).await;
         owe_delete(dir.path(), &backend, &cipher).await;
-        if is_moved {
+        if how == "moved" {
             let migrated = Command::new(env!("CARGO_BIN_EXE_s3db-local-migrate"))
                 .arg(dir.path())
                 .output()
@@ -275,6 +275,8 @@ async fn numbering_it_again_does_not_settle_the_delete_it_is_owed() {
             assert!(migrated.status.success(), "{migrated:?}");
             let root = dir.path().to_string_lossy().into_owned();
             backend = LocalBackend::new(&LocalParams::new(root, LocalEngine::Redb));
+        } else if how == "repaired" {
+            assert_eq!(backend.repair_counters().await.unwrap().missing, [ENTRY]);
         } else {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros();
             std::fs::write(dir.path().join(format!("{ENTRY}.s3dbrev")), now.to_string()).unwrap();

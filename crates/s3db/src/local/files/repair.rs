@@ -1,0 +1,201 @@
+//! Numbers again the objects whose version counter is damaged or lost. Only when asked:
+//! nothing in the bucket tells whether damage is one bad file or a disk that is failing.
+
+use super::{
+    DB_FILENAME, FILE_TIME_STEP, FLOOR_KEY, FilesBackend, MAX_LOST_VERSION, REV_SUFFIX, clock_version, holds_object,
+    is_reserved, read_rev, relative_key, visit_files, with_suffix, write_atomic,
+};
+use crate::error::is_corrupt;
+use anyhow::{Context, Result};
+use std::collections::BTreeSet;
+use std::ops::ControlFlow;
+use std::path::Path;
+
+/// The version counters of a `files` bucket that need repair, or got it: see
+/// [`FilesBackend::repair_counters`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CounterReport {
+    /// Keys whose counter isn't a number, sorted. A delete that was cut off can have left
+    /// one without its object, which keeps that key from being created.
+    pub damaged: Vec<String>,
+    /// Keys of the objects without a counter, sorted. They work without it, and the next
+    /// write gives them one.
+    pub missing: Vec<String>,
+    /// Whether the record of the highest version deleted in the bucket was damaged, or
+    /// below a version that is ahead of the clock. One that isn't there is no fault: a
+    /// bucket where nothing was deleted has none.
+    pub floor: bool,
+    /// Keys whose counter couldn't be checked or written, sorted.
+    pub failures: Vec<CounterFailure>,
+}
+
+impl CounterReport {
+    /// Whether there was nothing to repair, and nothing that couldn't be checked.
+    pub fn is_clean(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A key that [`FilesBackend::repair_counters`] couldn't deal with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CounterFailure {
+    pub key: String,
+    /// The error with its causes, as text.
+    pub error: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Check,
+    Repair,
+}
+
+enum Fault {
+    Damaged,
+    Missing,
+}
+
+/// What one pass over the files finds, without a lock.
+#[derive(Default)]
+struct Found {
+    /// Keys whose counter looked damaged or missing. A write under way looks like that too.
+    suspects: BTreeSet<String>,
+    /// The highest version that a counter or the name of an archived version has.
+    highest: u64,
+}
+
+impl FilesBackend {
+    /// What [`Self::repair_counters`] would repair. Changes no object and no counter.
+    pub async fn check_counters(&self) -> Result<CounterReport> {
+        self.go_over_counters(Mode::Check).await
+    }
+
+    /// Gives a new version to every object whose counter (`<key>.s3dbrev`) is damaged or
+    /// missing, and makes the bucket's own record of versions again if that is damaged.
+    /// The objects aren't changed, and nothing is deleted.
+    ///
+    /// Safe while others use the bucket on the same machine: each counter is looked at
+    /// again and written under the lock that every read and write of its key takes.
+    ///
+    /// The new version is above every one that the clock, the times of the files, the other
+    /// counters and the archived versions tell of, so whoever still holds an etag from
+    /// before gets a [`crate::Cas::Conflict`]. What none of those shows can't be ruled out:
+    /// versions given while the clock was ahead, if it was set back since and nothing of
+    /// them is left.
+    ///
+    /// The value under a damaged counter is the last one that was written, which the writer
+    /// may not have been told if it died right then. A delete of the object that wasn't
+    /// confirmed stays in doubt, see [`crate::GcReport::tombstones_in_doubt`].
+    ///
+    /// Goes through the whole bucket and on past a key that fails, which is then in
+    /// [`CounterReport::failures`]. An error means that no object got a number.
+    pub async fn repair_counters(&self) -> Result<CounterReport> {
+        self.go_over_counters(Mode::Repair).await
+    }
+
+    async fn go_over_counters(&self, mode: Mode) -> Result<CounterReport> {
+        self.check_directory().await?;
+        let root = self.root.clone();
+        let Found { suspects, highest } = tokio::task::spawn_blocking(move || find(&root))
+            .await
+            .context("version counter scan panicked")??;
+        let mut report = CounterReport {
+            // Releases up to 0.7.1 didn't record the versions ahead of the clock.
+            floor: self
+                .recorded_floor()
+                .await?
+                .is_none_or(|floor| floor < highest && highest > clock_version()),
+            ..Default::default()
+        };
+        if mode == Mode::Repair && (report.floor || !suspects.is_empty()) {
+            // Before any number is given, since each starts above this. Versions ahead of the
+            // clock go up one by one, so the lost one is a bit above what is left of them.
+            let step = u64::try_from(FILE_TIME_STEP.as_micros()).unwrap_or(0);
+            self.raise_floor(highest.saturating_add(step)).await?;
+        }
+        for key in suspects {
+            match self.go_over_counter(&key, mode).await {
+                Ok(Some(Fault::Damaged)) => report.damaged.push(key),
+                Ok(Some(Fault::Missing)) => report.missing.push(key),
+                Ok(None) => {}
+                Err(e) => report.failures.push(CounterFailure {
+                    key,
+                    error: format!("{e:#}"),
+                }),
+            }
+        }
+        Ok(report)
+    }
+
+    /// `None` if there is nothing wrong with `key`, now that no write of it is under way.
+    async fn go_over_counter(&self, key: &str, mode: Mode) -> Result<Option<Fault>> {
+        let Some(lock_file) = self.lock_existing(key, mode == Mode::Repair).await? else {
+            return Ok(None);
+        };
+        let rev_path = self.rev_path(key);
+        let fault = match read_rev(&rev_path).await {
+            Ok(Some(_)) => return Ok(None),
+            Ok(None) if !holds_object(&self.data_path(key)).await? => return Ok(None),
+            Ok(None) => Fault::Missing,
+            Err(e) if is_corrupt(&e) => Fault::Damaged,
+            Err(e) => return Err(e),
+        };
+        if mode == Mode::Repair {
+            let version = self.version_after(key, None).await?;
+            write_atomic(&rev_path, version.to_string().as_bytes()).await?;
+        }
+        drop(lock_file);
+        Ok(Some(fault))
+    }
+}
+
+fn find(root: &Path) -> Result<Found> {
+    let mut found = Found::default();
+    let _ = visit_files(root, |path| {
+        // No key has a name that isn't UTF-8.
+        if path.to_str().is_some() {
+            look_at(&relative_key(path, root), path, &mut found);
+        }
+        ControlFlow::Continue(())
+    })?;
+    Ok(found)
+}
+
+fn look_at(key: &str, path: &Path, found: &mut Found) {
+    let has_counter = with_suffix(path, REV_SUFFIX).exists();
+    // With a counter of its own it is an object that an older version stored under such a
+    // name, and a number would take the place of its contents.
+    if let Some(counted) = key.strip_suffix(REV_SUFFIX).filter(|_| !has_counter) {
+        let version = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|counter| counter.trim().parse().ok());
+        match version {
+            Some(version) => found.saw(version),
+            // Not an object's: `floor` in the report tells of it.
+            None if counted == FLOOR_KEY => {}
+            None => {
+                found.suspects.insert(counted.to_string());
+            }
+        }
+        return;
+    }
+    if !has_counter && key != DB_FILENAME && !key.rsplit('/').next().is_some_and(is_reserved) {
+        found.suspects.insert(key.to_string());
+    }
+    // `<collection>/.history/<name>/<etag>.json`, the version it was stored under.
+    let archived = key.rsplit_once('/').filter(|(dir, _)| dir.contains("/.history/"));
+    let version = archived.and_then(|(_, file)| file.strip_suffix(".json")?.parse().ok());
+    if let Some(version) = version {
+        found.saw(version);
+    }
+}
+
+impl Found {
+    fn saw(&mut self, version: u64) {
+        if version <= MAX_LOST_VERSION {
+            self.highest = self.highest.max(version);
+        }
+    }
+}

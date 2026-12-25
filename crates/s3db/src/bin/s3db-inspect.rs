@@ -5,10 +5,10 @@
 //! equivalent of opening a `psql` shell. A caller migrating off a relational
 //! database gives that up on the day of the cutover; this gives it back.
 //!
-//! Read-only apart from `rm`, `rebind`, `migrate-bootstrap` and `compat apply`.
-//! The first three need `--yes` or `--apply`: `rm` deletes an object, `rebind`
-//! writes one back re-sealed and `migrate-bootstrap` rewrites
-//! `.conf/encryption.json`. `compat apply` runs the steps of
+//! Read-only apart from `rm`, `rebind`, `migrate-bootstrap`, `repair-counters`
+//! and `compat apply`. The first four need `--yes` or `--apply`: `rm` deletes an
+//! object, `rebind` writes one back re-sealed, `migrate-bootstrap` rewrites
+//! `.conf/encryption.json` and `repair-counters` writes version counters. `compat apply` runs the steps of
 //! [`s3db::compat::apply`], and deletes only with `--delete`.
 //!
 //! The commands that decrypt open single-key buckets and `key_rotation` ones,
@@ -29,7 +29,9 @@ mod msgpack;
 mod shared;
 
 use anyhow::{Context, Result, anyhow, bail};
-use s3db::{Backend, BackendConfig, Cipher, CipherAlgorithm, Collection, EncryptionMode, build_backend};
+use s3db::{
+    Backend, BackendConfig, Cipher, CipherAlgorithm, Collection, EncryptionMode, ErrorKind, LocalBackend, build_backend,
+};
 use shared::printable;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -55,6 +57,11 @@ commands:
                           rewrap a bucket bootstrapped before the data key was
                           wrapped: same key, no object re-encrypted. Prints the
                           current config (keep a copy) unless --apply is given
+  repair-counters [--apply]
+                          only with the `files` engine: list the objects whose
+                          version counter (<key>.s3dbrev) is damaged or missing,
+                          and with --apply give them a new version. Changes no
+                          object, and the application can be running
   compat check [--quick] [--collections p,q] [--collection <spec>]...
                [--spool <dir>]
                           which releases wrote what is in the bucket and what it
@@ -193,6 +200,7 @@ async fn run() -> Result<()> {
         "rm" => rm(&backend, operands).await,
         "rebind" => rebind(&backend, encryption, operands).await,
         "migrate-bootstrap" => migrate_bootstrap(&backend, operands).await,
+        "repair-counters" => repair_counters(&backend, operands).await,
         "compat" => compat::run(&backend, encryption, operands).await,
         "--help" | "-h" | "help" => {
             println!("{USAGE}");
@@ -229,7 +237,14 @@ async fn local_backend(dir: &str) -> Result<Arc<dyn Backend>> {
     #[allow(deprecated)]
     let files = open(s3db::LocalEngine::Files)?;
     let has_database = std::path::Path::new(dir).join("s3db.redb").is_file();
-    if has_database && files.get(s3db::bootstrap::ENCRYPTION_META_KEY).await.is_err() {
+    // A damaged counter is an error of the `files` engine too, but about its own data.
+    let is_refused = |error: &anyhow::Error| ErrorKind::of(error) != ErrorKind::Corrupt;
+    if has_database
+        && files
+            .get(s3db::bootstrap::ENCRYPTION_META_KEY)
+            .await
+            .is_err_and(|error| is_refused(&error))
+    {
         return open(s3db::LocalEngine::Redb);
     }
     Ok(files)
@@ -610,6 +625,53 @@ async fn migrate_bootstrap(backend: &Arc<dyn Backend>, operands: &[String]) -> R
             );
         }
         other => println!("{other:?}"),
+    }
+    Ok(())
+}
+
+/// Lists the version counters that need repair, and with `--apply` repairs them: see
+/// [`s3db::FilesBackend::repair_counters`].
+async fn repair_counters(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
+    let apply = match operands {
+        [] => false,
+        [flag] if flag == "--apply" => true,
+        _ => bail!("repair-counters only takes --apply\n{USAGE}"),
+    };
+    let local = backend
+        .as_any()
+        .downcast_ref::<LocalBackend>()
+        .context("only a `local` bucket has version counters")?;
+    let report = if apply {
+        local.repair_counters().await?
+    } else {
+        local.check_counters().await?
+    };
+    for key in &report.damaged {
+        println!("DAMAGED {}", printable(key));
+    }
+    for key in &report.missing {
+        println!("MISSING {}", printable(key));
+    }
+    if report.floor {
+        println!("FLOOR the bucket's record of the highest version deleted");
+    }
+    for failure in &report.failures {
+        println!("FAIL {}: {}", printable(&failure.key), printable(&failure.error));
+    }
+    let found = report.damaged.len() + report.missing.len() + usize::from(report.floor);
+    if apply {
+        println!("{found} counter(s) repaired, {} failed", report.failures.len());
+    } else {
+        println!(
+            "{found} counter(s) to repair, {} couldn't be checked",
+            report.failures.len()
+        );
+        if found > 0 {
+            println!("(dry run -- re-run with --apply)");
+        }
+    }
+    if !report.failures.is_empty() {
+        std::process::exit(1);
     }
     Ok(())
 }

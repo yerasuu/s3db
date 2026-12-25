@@ -31,7 +31,7 @@ use anyhow::{Context, Result};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub use files::FilesBackend;
+pub use files::{CounterFailure, CounterReport, FilesBackend};
 pub use redb_backend::RedbBackend;
 
 /// The `redb` engine's database, directly under the bucket directory.
@@ -101,6 +101,27 @@ impl LocalBackend {
         match cfg.engine {
             LocalEngine::Files => LocalBackend::Files(FilesBackend::new(cfg)),
             LocalEngine::Redb => LocalBackend::Redb(RedbBackend::new(cfg)),
+        }
+    }
+
+    /// [`FilesBackend::check_counters`]. An error with the `redb` engine, which has no such
+    /// files.
+    pub async fn check_counters(&self) -> Result<CounterReport> {
+        self.files()?.check_counters().await
+    }
+
+    /// [`FilesBackend::repair_counters`]. An error with the `redb` engine, which has no such
+    /// files.
+    pub async fn repair_counters(&self) -> Result<CounterReport> {
+        self.files()?.repair_counters().await
+    }
+
+    fn files(&self) -> Result<&FilesBackend> {
+        match self {
+            LocalBackend::Files(b) => Ok(b),
+            LocalBackend::Redb(_) => {
+                crate::error::fail!(InvalidInput, "engine = \"redb\" has no version counters to repair")
+            }
         }
     }
 

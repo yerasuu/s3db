@@ -773,7 +773,7 @@ fn triage(issue: Issue) -> (Severity, Option<Step>, &'static str) {
             None,
             "not opened by this cipher, or not what the key says: check the passphrase and key ring, \
              then look at each with `s3db-inspect get`. If that says `invalid version counter`, \
-             the `.s3dbrev` file next to the object is damaged: the README says how to write it again",
+             the `.s3dbrev` file next to the object is damaged: `LocalBackend::repair_counters` gives it a new one",
         ),
         Issue::UnfinishedTransactions => (
             Blocker,

@@ -569,7 +569,7 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   ignored and the versions it protects could be pruned. Reading any object with a
   damaged counter is now an `ErrorKind::Corrupt`.
 - `files` engine: one object whose version counter (`.s3dbrev`) is damaged no longer
-  stops the passes that go over many. The README says how to repair it.
+  stops the passes that go over many. `LocalBackend::repair_counters` repairs it.
   - `key_rotation::reencrypt` and `scan_key_usage` failed. They go on and have it in
     `unreadable`, so the report isn't complete and `forget_key` refuses.
   - `compat::check` failed, and with it `compat::apply`. A record like that is now an
@@ -620,7 +620,7 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   run then stopped at the first of those. Both now name them all.
 - `gc::sweep` and `Collection::retry_pending_purge` no longer record a delete still owed
   as done, with the entry left there, because the entry lost its version number and got
-  another from `s3db-local-migrate`, or by the repair in the README. With the `local`
+  another from `s3db-local-migrate`, or written by hand. With the `local`
   engines, an entry that holds what was deleted now leaves such a delete in doubt
   (`GcReport::tombstones_in_doubt`), unless it was created or written over since.
 - `files` engine: an entry can be replaced and deleted again when the record of when its
@@ -955,6 +955,13 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 
 ### New APIs
 
+- `LocalBackend::repair_counters` (and `FilesBackend`'s), `files` engine: gives a new
+  version, one that no etag from before has, to every object whose version counter
+  (`.s3dbrev`) is damaged or missing, and repairs `.s3db-etag-floor.s3dbrev`. It changes
+  no object, can run while others use the bucket, and never runs by itself. The
+  `CounterReport` it returns says what was repaired and which keys failed;
+  `check_counters` returns the same without changing anything. In the shell,
+  `s3db-inspect --local <dir> repair-counters`, with `--apply` to repair.
 - `Table::read_log(&config)` returns the rows in a table's local log without opening
   the table or changing the log. It is how to get back what a writer acknowledged and
   can't publish any more because another one opened the table. The `LogContents` it

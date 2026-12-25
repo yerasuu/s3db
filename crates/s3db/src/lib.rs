@@ -138,5 +138,5 @@ pub use entity::Entity;
 /// this macro and the trait.
 pub use s3db_macros::Entity;
 
-pub use local::{FilesBackend, LocalBackend, RedbBackend};
+pub use local::{CounterFailure, CounterReport, FilesBackend, LocalBackend, RedbBackend};
 pub use s3::S3Backend;
