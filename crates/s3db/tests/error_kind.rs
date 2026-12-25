@@ -7,7 +7,7 @@ use s3db::bootstrap::{get_or_create_cipher, open_cipher};
 use s3db::migrate::{migrate_entries, migrate_history};
 use s3db::{
     Backend, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy, ErrorKind, LocalBackend, LocalEngine,
-    LocalParams, Rewrite, WriterLease, get_json, put_json,
+    LocalParams, ReadSnapshot, Rewrite, WriterLease, get_json, put_json,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -276,5 +276,17 @@ async fn a_cursor_too_old_to_resume_is_a_conflict() {
     let error = migrate_entries::<u32, u32, _>(&backend, &cipher, &NOTES, 1, "v1", keep)
         .await
         .unwrap_err();
+    assert_kind(&error, ErrorKind::Conflict);
+}
+
+#[tokio::test]
+async fn an_expired_snapshot_is_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = (backend(dir.path()), cipher());
+    let snapshot = ReadSnapshot::open(&backend, &cipher, Duration::from_millis(1))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let error = snapshot.get::<u32>(&backend, &cipher, &NOTES, "a").await.unwrap_err();
     assert_kind(&error, ErrorKind::Conflict);
 }

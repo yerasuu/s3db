@@ -868,6 +868,7 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   `migrate_history` refusing to run out of order (before `migrate_entries`, after a
   later version, or over older archives) is `ErrorKind::InvalidInput`, and a cursor
   of s3db 0.6.3 or older that can't be resumed is `ErrorKind::Conflict`.
+- A read through an expired `ReadSnapshot` is `ErrorKind::Conflict`.
 
 ### New APIs
 

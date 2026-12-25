@@ -49,8 +49,9 @@ pub enum ErrorKind {
     /// an absent key (`None`, a default) don't fail with this.
     NotFound,
     /// Someone else holds, changed or already started what this call needed: a
-    /// lease held or lost, a run already in progress, an id already taken, or a
-    /// value that kept changing until the call gave up. Reading the state again
+    /// lease held or lost, a read snapshot that expired, a run already in
+    /// progress, an id already taken, a key still in use, or a value that kept
+    /// changing until the call gave up. Reading the state again
     /// and retrying may succeed.
     Conflict,
     /// The store turned the request down and will turn it down again

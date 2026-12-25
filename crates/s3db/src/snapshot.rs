@@ -39,7 +39,7 @@ use crate::payload::{
     list_all_keys, open_json, put_json,
 };
 use crate::record_format::{RecordFormat, ensure_known};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -139,7 +139,8 @@ impl ReadSnapshot {
     /// A sweep prunes by the same clock and the same [`is_live`].
     fn ensure_live(&self) -> Result<()> {
         if !is_live(&self.lease, now_ms()) {
-            bail!(
+            crate::error::fail!(
+                Conflict,
                 "snapshot {} has expired: it was opened for {} ms, and versions it needs may be gone since",
                 self.lease.snapshot_id,
                 self.lease.max_duration_ms
@@ -182,9 +183,10 @@ impl ReadSnapshot {
     /// timestamp of any version of `name`: skipping it could give the wrong value, and
     /// that newer version reads it.
     ///
-    /// Also once the snapshot's `max_duration` is over, even if that happens
-    /// during this call: the version wanted may have been pruned, and a newer
-    /// value would come back in its place. Open another snapshot, for longer.
+    /// [`crate::ErrorKind::Conflict`] once the snapshot's `max_duration` is over,
+    /// even if that happens during this call: the version wanted may have been
+    /// pruned, and a newer value would come back in its place. Open another
+    /// snapshot, for longer.
     pub async fn get<T: Serialize + DeserializeOwned + Default>(
         &self,
         backend: &dyn Backend,
