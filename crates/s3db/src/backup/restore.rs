@@ -13,7 +13,7 @@ use crate::clock::now_ms;
 use crate::collection::Collection;
 #[cfg(test)]
 use crate::collection::Tombstone;
-use crate::payload::{delete_confirmed, delete_unchanged, get_json, get_json_uncached, put_json};
+use crate::payload::{delete_confirmed, delete_unchanged, get_json, get_record, put_json};
 use crate::record_format::RecordFormat;
 use crate::ttl;
 use anyhow::{Context, Result};
@@ -216,8 +216,9 @@ async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_i
 /// [`OnExisting::Overwrite`] wasn't asked for. Any later error leaves the restore
 /// unfinished: call this again.
 ///
-/// [`crate::ErrorKind::Config`] if a newer version of this crate wrote the record of
-/// when a version was archived: restore with that version.
+/// [`crate::ErrorKind::Config`] if a newer version of this crate wrote the backup's
+/// manifest, one of its records or the record of a restore left unfinished here:
+/// restore with that version.
 pub async fn restore_collection(
     source: Source<'_>,
     destination: Destination<'_>,
@@ -251,10 +252,9 @@ pub async fn restore_collection(
     let progress_key = restore_progress_key(collection);
     // Uncached: resuming from a cursor another process has since advanced, or
     // deleted, would write its page again over what was stored meanwhile.
-    let (existing, existing_etag) =
-        get_json_uncached::<RestoreProgress>(dest_backend, &progress_key, dest_cipher).await?;
+    let existing = get_record::<RestoreProgress>(dest_backend, &progress_key, dest_cipher).await?;
     let mut progress_etag;
-    let mut progress = if existing_etag.is_some() {
+    let mut progress = if let Some((existing, existing_etag)) = existing {
         if existing.backup_id != backup_id {
             crate::error::fail!(
                 Conflict,
@@ -263,7 +263,7 @@ pub async fn restore_collection(
                 existing.backup_id
             );
         }
-        progress_etag = existing_etag;
+        progress_etag = Some(existing_etag);
         if manifest.includes_times && existing.times_restored.is_none() {
             // Begun by a version that left these behind, with no way to know now
             // which entries had some: go through them all again.
@@ -429,8 +429,9 @@ pub async fn abandon_restore(
     collection: &Collection,
 ) -> Result<RestoreProgress> {
     let key = restore_progress_key(collection);
-    let (abandoned, etag) = get_json_uncached::<RestoreProgress>(dest_backend, &key, dest_cipher).await?;
-    let etag = etag.with_context(|| format!("abandon_restore: {} has no unfinished restore", collection.prefix))?;
+    let (abandoned, etag) = get_record::<RestoreProgress>(dest_backend, &key, dest_cipher)
+        .await?
+        .with_context(|| format!("abandon_restore: {} has no unfinished restore", collection.prefix))?;
     // A checked plain delete will do where there is no conditional one, because a
     // newer cursor is all it can take, never an entry. Checkpoints are conditional
     // writes, so the restore it was of fails at its next one, as if abandoned a moment

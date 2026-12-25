@@ -67,7 +67,7 @@ use crate::index::Segment;
 use crate::naming::{validate_path, validate_segment};
 #[cfg(doc)]
 use crate::payload::get_json;
-use crate::payload::{get_json_uncached, list_all_keys};
+use crate::payload::{get_record, list_all_keys};
 use crate::record_format::RecordFormat;
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -201,8 +201,7 @@ async fn find_backup(
     let older = verbatim_prefix(backup_id, collection_prefix)?;
     let older = (older != current).then_some(older);
     for prefix in [current].into_iter().chain(older) {
-        let (manifest, etag) = get_json_uncached::<BackupManifest>(backend, &manifest_key(&prefix), cipher).await?;
-        if etag.is_some() {
+        if let Some((manifest, _)) = get_record::<BackupManifest>(backend, &manifest_key(&prefix), cipher).await? {
             return Ok(Some((manifest, prefix)));
         }
     }

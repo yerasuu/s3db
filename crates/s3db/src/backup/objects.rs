@@ -7,7 +7,7 @@ use crate::clock::now_ms;
 use crate::collection::{Archived, Collection, CreatedAt, StoredTimes, Tombstone};
 use crate::history_times::TimeRecord;
 use crate::naming::validate_path;
-use crate::payload::{get_json_uncached, put_json};
+use crate::payload::{get_record, put_json};
 use crate::tombstones::{self, Filed};
 use crate::ttl::{self, ExpiryAt};
 use anyhow::{Context, Result, anyhow};
@@ -284,7 +284,7 @@ pub(super) async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, key: &str, name:
 }
 
 /// [`read_object`] for one that isn't the caller's data.
-pub(super) async fn read_record<T: DeserializeOwned + Default>(ctx: &RestoreCtx<'_>, key: &str) -> Result<T> {
+pub(super) async fn read_record<T: DeserializeOwned>(ctx: &RestoreCtx<'_>, key: &str) -> Result<T> {
     backed_up::<T>(ctx, key).await?.with_context(|| {
         format!(
             "{key}: listed as part of backup {} but vanished before it could be read",
@@ -294,9 +294,9 @@ pub(super) async fn read_record<T: DeserializeOwned + Default>(ctx: &RestoreCtx<
 }
 
 /// The record at `key` of the backup, `None` if it has none.
-async fn backed_up<T: DeserializeOwned + Default>(ctx: &RestoreCtx<'_>, key: &str) -> Result<Option<T>> {
-    let (record, etag) = get_json_uncached::<T>(ctx.backup_backend, key, ctx.backup_cipher).await?;
-    Ok(etag.map(|_| record))
+async fn backed_up<T: DeserializeOwned>(ctx: &RestoreCtx<'_>, key: &str) -> Result<Option<T>> {
+    let found = get_record::<T>(ctx.backup_backend, key, ctx.backup_cipher).await?;
+    Ok(found.map(|(record, _)| record))
 }
 
 async fn backed_up_creation(ctx: &RestoreCtx<'_>, name: &str) -> Result<Option<CreatedAt>> {

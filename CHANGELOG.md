@@ -397,7 +397,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   early.
 - If a newer version wrote that record, `restore_collection` refuses the backup before
   writing anything, with `ErrorKind::Config` instead of `ErrorKind::Corrupt`: restore
-  with that version.
+  with that version. The same goes for the backup's manifest, also in `restore_blobs`,
+  its tombstones, creation times and deadlines, and for the record of an unfinished
+  restore, also in `abandon_restore`.
 
 ### Backends
 

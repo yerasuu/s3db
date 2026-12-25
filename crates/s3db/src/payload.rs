@@ -7,6 +7,7 @@
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::error::ErrorKind;
+use crate::record_format::ensure_known;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -49,6 +50,29 @@ pub(crate) async fn get_json_uncached<T: DeserializeOwned + Default>(
     cipher: &Cipher,
 ) -> Result<(T, Option<String>)> {
     open_json(key, backend.get_uncached(key).await?, cipher)
+}
+
+/// [`get_json_uncached`] for one of this crate's own records, `None` if there is none.
+///
+/// # Errors
+///
+/// [`ErrorKind::Config`] for one a later version wrote. Decoding alone would report it
+/// as damaged, and a value of the caller's can't be asked: its `format` means whatever
+/// they want.
+pub(crate) async fn get_record<T: DeserializeOwned>(
+    backend: &dyn Backend,
+    key: &str,
+    cipher: &Cipher,
+) -> Result<Option<(T, String)>> {
+    let (sealed, Some(etag)) = backend.get_uncached(key).await? else {
+        return Ok(None);
+    };
+    let plain = cipher
+        .open(key, &sealed)
+        .with_context(|| format!("couldn't open {key}"))
+        .map_err(|e| ErrorKind::Corrupt.tag(e))?;
+    ensure_known(key, &plain)?;
+    Ok(Some((decode(key, &plain)?, etag)))
 }
 
 /// The second half of [`get_json`], for a caller that may not need the value it

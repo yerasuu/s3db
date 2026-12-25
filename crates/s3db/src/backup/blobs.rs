@@ -9,7 +9,7 @@ use crate::blob::Blob;
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::index::Segment;
-use crate::payload::{get_json_uncached, put_json};
+use crate::payload::{get_record, put_json};
 use anyhow::{Context, Result};
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -132,10 +132,10 @@ pub async fn restore_blobs(
     let view = backup_view_of(blobs, backup_id)?;
     // Uncached, here and for each blob: `delete_backup` frees an id, so what is
     // cached under it may belong to a backup that is gone.
-    let (manifest, etag) =
-        get_json_uncached::<BackupManifest>(source.backend.as_ref(), &manifest_key(view.prefix()), source.cipher)
-            .await?;
-    etag.with_context(|| format!("no backup {backup_id} found for blobs {}", blobs.prefix()))?;
+    let (manifest, _) =
+        get_record::<BackupManifest>(source.backend.as_ref(), &manifest_key(view.prefix()), source.cipher)
+            .await?
+            .with_context(|| format!("no backup {backup_id} found for blobs {}", blobs.prefix()))?;
 
     let mut names = view.list_names(source.backend.as_ref()).await?;
     if names.len() != manifest.entity_count {

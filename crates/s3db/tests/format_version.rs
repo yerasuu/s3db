@@ -3,17 +3,22 @@
 //! exactly as it is, never taken for a damaged or missing record.
 #![allow(deprecated)] // both local engines are exercised
 
+use s3db::backup::{
+    BackupOptions, BlobSource, Destination, RestoreOptions, Source, abandon_restore, backup_blobs, backup_collection,
+    restore_blobs, restore_collection,
+};
 use s3db::cipher::SALT_LEN;
 use s3db::migrate::{baseline, schema_state};
 use s3db::snapshot::list_leases;
 use s3db::ttl::{clear_expiry, expiry_of, set_expiry};
 use s3db::txn::recover_stale;
 use s3db::{
-    Backend, Blob, Cas, Cipher, Collection, GcConfig, LocalBackend, LocalEngine, LocalParams, PurgeState, WriterLease,
-    get_json, put_json, recover_stale_updates,
+    Backend, Blob, Cas, Cipher, Collection, ErrorKind, GcConfig, LocalBackend, LocalEngine, LocalParams, PurgeState,
+    WriterLease, get_json, list_all_keys, put_json, recover_stale_updates,
 };
 use serde_json::{Value, json};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const USERS: Collection = Collection::new("users");
@@ -314,4 +319,135 @@ async fn a_newer_blob_manifest_is_not_deleted_as_damaged() {
 
         assert_eq!(backend.get(BLOB_MANIFEST).await.unwrap(), before, "{engine:?}");
     }
+}
+
+/// Raises the format of the record at `key` and leaves the rest as it is.
+async fn make_newer(backend: &LocalBackend, cipher: &Cipher, key: &str) {
+    let record = newer(stored(backend, cipher, key).await);
+    let (_, etag) = backend.get(key).await.unwrap();
+    let later = put_json(backend, key, &record, etag.as_deref(), cipher).await;
+    assert_eq!(later.unwrap(), Cas::Ok);
+}
+
+fn assert_config<T: std::fmt::Debug>(result: anyhow::Result<T>, what: &str) {
+    let error = result.expect_err(what);
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{what}: {error:#}");
+    assert!(
+        format!("{error:#}").contains("newer version of s3db"),
+        "{what}: {error:#}"
+    );
+}
+
+/// The backup is good and a later version restores it, so it isn't called damaged.
+#[tokio::test]
+async fn a_backup_with_a_newer_record_is_refused_as_such_before_anything_is_written() {
+    let backup_of = |record: &str| format!(".conf/backups/daily/users{record}");
+    for record in [
+        ".manifest.json",
+        "/.deleted/gone.json",
+        "/.created/kept.json",
+        "/.created/gone.json",
+        "/.expiry-at/kept.json",
+        "/.expiry-at/gone.json",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (live, cipher) = setup(&dir.path().join("live"), LocalEngine::Redb);
+        for name in ["gone", "kept"] {
+            assert_eq!(USERS.put(&live, &cipher, name, &1u32, None).await.unwrap(), Cas::Ok);
+            let in_a_day = SystemTime::now() + Duration::from_secs(86_400);
+            set_expiry(&live, &cipher, &USERS, name, in_a_day).await.unwrap();
+        }
+        USERS.delete(&live, &cipher, "gone").await.unwrap();
+        let _ = backup_collection(
+            Source::new(&live, &cipher),
+            Destination::new(&live, &cipher),
+            &USERS,
+            "daily",
+            BackupOptions::default(),
+        )
+        .await
+        .unwrap();
+        make_newer(&live, &cipher, &backup_of(record)).await;
+
+        let (fresh, _) = setup(&dir.path().join("fresh"), LocalEngine::Redb);
+        let restored = restore_collection(
+            Source::new(&live, &cipher),
+            Destination::new(&fresh, &cipher),
+            &USERS,
+            "daily",
+            RestoreOptions::default(),
+        )
+        .await;
+
+        assert_config(restored, record);
+        let written = list_all_keys(&fresh, "").await.unwrap();
+        assert_eq!(written, Vec::<String>::new(), "{record}");
+    }
+}
+
+#[tokio::test]
+async fn a_newer_unfinished_restore_is_refused_and_left() {
+    const PROGRESS: &str = "users/.restore.json";
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = setup(dir.path(), LocalEngine::Redb);
+    let _ = backup_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &USERS,
+        "daily",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+    let progress = json!({
+        "backup_id": "daily",
+        "started_at_ms": 1,
+        "phase": "Entities",
+        "last_name": null,
+        "last_key": null,
+        "entities_restored": 0,
+        "tombstones_restored": 0,
+    });
+    let before = store(&backend, &cipher, PROGRESS, newer(progress)).await;
+
+    let restored = restore_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &USERS,
+        "daily",
+        RestoreOptions::default(),
+    )
+    .await;
+    assert_config(restored, "restore_collection");
+    assert_config(abandon_restore(&backend, &cipher, &USERS).await, "abandon_restore");
+
+    assert_eq!(backend.get(PROGRESS).await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_newer_backup_of_blobs_is_refused_as_such() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = setup(dir.path(), LocalEngine::Redb);
+    assert_eq!(FILES.put(&backend, &cipher, "a", b"body", None).await.unwrap(), Cas::Ok);
+    let (backend, cipher) = (Arc::new(backend), Arc::new(cipher));
+    let shared: Arc<dyn Backend> = backend.clone();
+    let source = BlobSource::new(&shared, &cipher);
+    let _ = backup_blobs(source, Destination::new(backend.as_ref(), &cipher), &FILES, "daily")
+        .await
+        .unwrap();
+    let mut manifests = list_all_keys(backend.as_ref(), ".conf/backups/").await.unwrap();
+    manifests.retain(|key| key.ends_with(".manifest.json"));
+    let [manifest] = manifests.try_into().unwrap();
+    make_newer(&backend, &cipher, &manifest).await;
+
+    let restored = restore_blobs(
+        source,
+        Destination::new(backend.as_ref(), &cipher),
+        &FILES,
+        "daily",
+        RestoreOptions::default(),
+    )
+    .await;
+
+    assert_config(restored, "restore_blobs");
 }
