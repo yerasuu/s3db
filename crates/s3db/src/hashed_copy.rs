@@ -141,6 +141,9 @@ impl SecondaryIndex {
     ///   index has at least as many entries that hold the same, so an index
     ///   made again only in part keeps them. That says that none is missing by
     ///   count, not which values they are of: resolve some more first.
+    /// - An entry of a rehash that begins while this runs is never deleted, also
+    ///   when the rehash is completed meanwhile. It is left for another run, in
+    ///   [`UnhashedClearReport::unconfirmed`].
     ///
     /// An old entry written again meanwhile, by a writer that hasn't left the
     /// old layout, is compared again or kept, never deleted unseen. A backend

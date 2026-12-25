@@ -959,6 +959,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   is also valid base64 (a UUID, for one) may be of a typed key that was copied as a
   text: it stays, in `skipped`, unless the hashed index has it as both. An index that
   mixes texts and typed keys gets there with two copies, one from each segment.
+  The entries of a rehash that begins while it runs are never deleted, completed
+  or not: they count as `unconfirmed`. Those of a secret the bucket has no record
+  of, as after putting back an older `.conf/index-hash.json`, are `skipped`.
 - `IndexHasher::begin_rehash`, `complete_rehash`, `abandon_rehash` and
   `rehash_pending` replace the secret, for after a data key leaked: the indexes
   are made again under the new one in a directory of their own (`.h1-2/`) while

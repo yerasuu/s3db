@@ -6,7 +6,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::collection::MAX_UPDATE_ATTEMPTS;
 use crate::index::Segment;
-use crate::index_hash::IndexHasher;
+use crate::index_hash::{IndexHasher, generation_of};
 use crate::payload::{StoredObject, delete_unchanged, read_object};
 use crate::sharded_index::{ShardedIndex, open_claim};
 use anyhow::Result;
@@ -26,8 +26,8 @@ pub struct UnhashedClearReport {
     pub checked: u64,
     /// Deletes the backend confirmed.
     pub deleted: u64,
-    /// Deletes it didn't, and entries left because they changed meanwhile: those
-    /// keys may still be there. Run it again.
+    /// Deletes it didn't, and entries left because they changed meanwhile or are
+    /// of a rehash begun meanwhile: those keys may still be there. Run it again.
     pub unconfirmed: u64,
     /// Keys of entries the hashed index doesn't have.
     pub missing: Vec<String>,
@@ -36,7 +36,9 @@ pub struct UnhashedClearReport {
     pub conflicts: Vec<String>,
     /// Keys that aren't entries of this index as described, or don't open, and
     /// those whose name is that of two values, one of them typed, unless the
-    /// hashed index has both.
+    /// hashed index has both. Also the entries of a hash secret newer than any
+    /// the bucket knows of, as when an older copy of [`crate::INDEX_HASH_KEY`]
+    /// was put back.
     pub skipped: Vec<String>,
 }
 
@@ -176,6 +178,8 @@ pub(crate) struct Clear<'a> {
     kind: &'a str,
     segment: &'a Segment,
     hasher: &'a IndexHasher,
+    /// The newest secret there was when this began, see [`IndexHasher::settled`].
+    newest: u32,
     from: &'a Segment,
     layout: Layout<'a>,
     backend: &'a dyn Backend,
@@ -216,19 +220,13 @@ impl<'a> Clear<'a> {
         }
         // With a secret that was replaced, or one not in use yet, the entries the
         // application reads are the ones this would delete.
-        hasher.ensure_current(backend, cipher).await?;
-        if IndexHasher::rehash_pending(backend, cipher).await? {
-            crate::error::fail!(
-                Conflict,
-                "clear_unhashed: a rehash is under way, and this would delete what it has made so far: complete or \
-                 abandon it first"
-            );
-        }
+        let newest = hasher.settled(backend, cipher).await?;
         Ok(Clear {
             root,
             kind,
             segment,
             hasher,
+            newest,
             from,
             layout,
             backend,
@@ -369,6 +367,7 @@ impl<'a> Clear<'a> {
         // What `report` lists of the entries that aren't hashed: the ones of
         // other secrets don't need the epoch record of these.
         let mut left_by_others = 0;
+        let mut newest = self.newest;
         let mut after: Option<String> = None;
         loop {
             let page = self.backend.list_page(&all, after.as_deref(), PAGE_KEYS).await?;
@@ -377,10 +376,23 @@ impl<'a> Clear<'a> {
                     continue;
                 };
                 report.checked += 1;
-                if let Some((directory, name)) = split_secret(name) {
-                    let secret = earlier.entry(directory.to_string()).or_default();
+                if let Some((directory, generation, name)) = split_secret(name) {
                     let before = report.left();
-                    self.note_earlier(&key, name, secret, report).await?;
+                    if generation <= self.newest {
+                        let secret = earlier.entry(directory.to_string()).or_default();
+                        self.note_earlier(&key, name, secret, report).await?;
+                    } else {
+                        // Of a rehash begun since the check, which may be the
+                        // one in use by now.
+                        if generation > newest {
+                            newest = IndexHasher::newest_generation(self.backend, self.cipher).await?;
+                        }
+                        if generation > newest {
+                            report.skipped.push(key);
+                        } else {
+                            report.unconfirmed += 1;
+                        }
+                    }
                     left_by_others += report.left() - before;
                 } else if self.layout.is_epoch(name) {
                     epoch = Some(key);
@@ -611,13 +623,9 @@ enum Twin {
     Gone,
 }
 
-/// Splits `name` into the directory of a hash secret and what follows it.
-fn split_secret(name: &str) -> Option<(&str, &str)> {
+/// Splits `name` into the directory of a hash secret, with its generation, and
+/// what follows it.
+fn split_secret(name: &str) -> Option<(&str, u32, &str)> {
     let (directory, rest) = name.split_once('/')?;
-    let generation = directory.strip_prefix(".h1")?;
-    let is_secret = generation.is_empty()
-        || generation
-            .strip_prefix('-')
-            .is_some_and(|number| number.parse::<u32>().is_ok());
-    is_secret.then_some((directory, rest))
+    Some((directory, generation_of(directory)?, rest))
 }

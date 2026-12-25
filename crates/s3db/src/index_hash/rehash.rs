@@ -51,8 +51,7 @@ impl IndexHasher {
                 return hasher(&pending.key, pending.generation);
             }
             let generation = stored
-                .issued
-                .max(stored.generation)
+                .newest()
                 .checked_add(1)
                 .context("this bucket has used up its index hash generations")?;
             stored.issued = generation;

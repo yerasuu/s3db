@@ -77,6 +77,12 @@ struct Stored {
     pending: Option<Pending>,
 }
 
+impl Stored {
+    fn newest(&self) -> u32 {
+        self.issued.max(self.generation)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Pending {
     generation: u32,
@@ -140,15 +146,7 @@ impl IndexHasher {
     /// When the bucket has none, when `cipher` doesn't encrypt, and when what
     /// is stored doesn't open with it or isn't a secret.
     pub async fn open(backend: &dyn Backend, cipher: &Cipher) -> Result<Self> {
-        ensure_encrypted(cipher)?;
-        let (stored, _etag) = read(backend, cipher).await?.with_context(|| {
-            format!(
-                "{INDEX_HASH_KEY} does not exist. Either no index of this bucket was ever hashed (create the \
-                 secret with IndexHasher::get_or_create) or it was deleted, in which case it has to be restored: \
-                 a new one would find none of the entries hashed with it."
-            )
-        })?;
-        current(&stored)
+        current(&open_stored(backend, cipher).await?)
     }
 
     /// Which of the bucket's secrets this is: `1` for the first, one more after
@@ -166,7 +164,11 @@ impl IndexHasher {
     ///
     /// Also when the stored secret can't be read.
     pub async fn ensure_current(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
-        let stored = Self::open(backend, cipher).await?;
+        self.check_current(&open_stored(backend, cipher).await?)
+    }
+
+    fn check_current(&self, stored: &Stored) -> Result<()> {
+        let stored = current(stored)?;
         // The generation alone would take another bucket's secret for this one.
         if stored.generation != self.generation || stored.segment("", "", b"") != self.segment("", "", b"") {
             bail!(
@@ -177,6 +179,30 @@ impl IndexHasher {
             );
         }
         Ok(())
+    }
+
+    /// The newest generation given out, once this is seen to be the current one
+    /// with no rehash under way. Those up to it that aren't this one are never
+    /// used again, since a rehash always takes a higher one: whoever deletes
+    /// their entries needs no second look, whatever begins or ends meanwhile.
+    ///
+    /// All from one read: between two, a rehash could begin and be completed.
+    pub(crate) async fn settled(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<u32> {
+        let stored = open_stored(backend, cipher).await?;
+        self.check_current(&stored)?;
+        if stored.pending.is_some() {
+            crate::error::fail!(
+                Conflict,
+                "a rehash is under way, and clearing an index now would delete what it has made so far: complete or \
+                 abandon it first"
+            );
+        }
+        Ok(stored.newest())
+    }
+
+    /// The newest generation given out by now.
+    pub(crate) async fn newest_generation(backend: &dyn Backend, cipher: &Cipher) -> Result<u32> {
+        Ok(open_stored(backend, cipher).await?.newest())
     }
 
     /// The directory, under an index's own prefix, that holds the entries made
@@ -217,6 +243,18 @@ fn ensure_encrypted(cipher: &Cipher) -> Result<()> {
     Ok(())
 }
 
+async fn open_stored(backend: &dyn Backend, cipher: &Cipher) -> Result<Stored> {
+    ensure_encrypted(cipher)?;
+    let (stored, _etag) = read(backend, cipher).await?.with_context(|| {
+        format!(
+            "{INDEX_HASH_KEY} does not exist. Either no index of this bucket was ever hashed (create the secret with \
+             IndexHasher::get_or_create) or it was deleted, in which case it has to be restored: a new one would find \
+             none of the entries hashed with it."
+        )
+    })?;
+    Ok(stored)
+}
+
 fn random_secret() -> Result<Secret> {
     let mut key = Zeroizing::new(vec![0u8; KEY_LEN]);
     getrandom::fill(&mut key).context("couldn't generate an index hash secret (system RNG)")?;
@@ -246,4 +284,14 @@ fn hasher(key: &Secret, generation: u32) -> Result<IndexHasher> {
         mac: Arc::new(mac),
         generation,
     })
+}
+
+/// The generation whose entries [`IndexHasher::directory`] puts in `directory`,
+/// `None` for any other name.
+pub(crate) fn generation_of(directory: &str) -> Option<u32> {
+    let number = directory.strip_prefix(".h1")?;
+    if number.is_empty() {
+        return Some(FIRST_GENERATION);
+    }
+    number.strip_prefix('-')?.parse().ok()
 }

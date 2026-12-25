@@ -234,7 +234,8 @@ sure that every writer has left the old layout.
 After a rehash, the old entries don't say their value. They are deleted when the new index has at least as many that
 hold the same, and otherwise all of those are listed in `missing`; `from` doesn't matter for them. Equal counts don't
 prove that the values are the same ones, so resolve several first, and clear before the writers are back if you can: a
-release since then keeps the old entries that hold the same.
+release since then keeps the old entries that hold the same. `clear_unhashed` refuses to start while a rehash is under
+way, and leaves alone the entries of one that begins, or even ends, while it runs.
 
 A `ShardedIndex` is made again with `reindex` instead, then `clear_unhashed`. The old names stay in the provider's logs
 and in the old versions of a versioned bucket.
