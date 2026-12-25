@@ -28,7 +28,9 @@
 //! value could be claimed a second time. So use [`IndexHasher::get_or_create`]
 //! only to set a bucket up and [`IndexHasher::open`] on every later start, which
 //! fails when there is none. Whoever hosts the bucket can still put back an
-//! older copy of the secret after a rehash, as with any other object.
+//! older copy of the secret after a rehash, as with any other object. The entries
+//! made since then can't be found with it, but they stay, and the next rehash
+//! doesn't mix with them.
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, EncryptionMode, KEY_LEN};

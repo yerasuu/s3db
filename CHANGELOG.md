@@ -1158,6 +1158,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   are made again under the new one in a directory of their own (`.h1-2/`) while
   the old entries go on answering, and `clear_unhashed` deletes those at the
   end. `IndexHasher::ensure_current` tells a hasher that was replaced.
+  `begin_rehash` lists the bucket once, so as not to share a directory with the
+  entries of a secret that was lost by putting back an older
+  `.conf/index-hash.json`.
 
 ### Compatibility with older releases
 

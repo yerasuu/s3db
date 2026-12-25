@@ -28,11 +28,17 @@
 //! Completing before every index was made again is what must not happen: its
 //! lookups miss until it is.
 
-use super::{INDEX_HASH_KEY, IndexHasher, MAX_ATTEMPTS, Pending, Stored, current, hasher, random_secret, read};
+use super::{
+    INDEX_HASH_KEY, IndexHasher, MAX_ATTEMPTS, Pending, Stored, current, generation_of, hasher, random_secret, read,
+};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::payload::put_json;
 use anyhow::{Context, Result};
+use std::collections::HashSet;
+
+/// Keys listed at a time.
+const PAGE_KEYS: usize = 1000;
 
 impl IndexHasher {
     /// The secret a rehash is moving the indexes to, starting one if none is
@@ -40,6 +46,11 @@ impl IndexHasher {
     ///
     /// [`Self::open`] goes on returning the current secret until
     /// [`Self::complete_rehash`].
+    ///
+    /// Starting one lists the whole bucket, for a generation that no index has
+    /// entries of. The record alone doesn't tell: if an older copy of it was put
+    /// back, it doesn't know the secrets there were since, and theirs would mix
+    /// with the new ones.
     ///
     /// # Errors
     ///
@@ -50,9 +61,12 @@ impl IndexHasher {
             if let Some(pending) = &stored.pending {
                 return hasher(&pending.key, pending.generation);
             }
-            let generation = stored
-                .newest()
-                .checked_add(1)
+            // After reading the record, whose etag then vouches that nobody has
+            // begun a rehash since: its entries wouldn't be in this listing.
+            let in_use = generations_in_use(backend).await?;
+            let generation = (stored.newest()..=u32::MAX)
+                .skip(1)
+                .find(|generation| !in_use.contains(generation))
                 .context("this bucket has used up its index hash generations")?;
             stored.issued = generation;
             stored.pending = Some(Pending {
@@ -120,6 +134,23 @@ impl IndexHasher {
             }
         }
         crate::error::fail!(Conflict, "couldn't abandon the rehash: {INDEX_HASH_KEY} kept changing")
+    }
+}
+
+/// The generations with something in their directory, in any index. A forged
+/// name counts, which only makes a rehash skip that number.
+async fn generations_in_use(backend: &dyn Backend) -> Result<HashSet<u32>> {
+    let mut in_use = HashSet::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = backend.list_page("", after.as_deref(), PAGE_KEYS).await?;
+        for (key, _size) in &page.entries {
+            in_use.extend(key.split('/').filter_map(generation_of));
+        }
+        match page.next_after {
+            Some(next) => after = Some(next),
+            None => return Ok(in_use),
+        }
     }
 }
 

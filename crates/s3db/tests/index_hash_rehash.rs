@@ -213,6 +213,64 @@ async fn a_hasher_of_another_bucket_is_not_current_in_this_one() {
     assert!(foreign.ensure_current(&b, &c).await.is_err());
 }
 
+async fn put_back(backend: &dyn Backend, secret: Vec<u8>) {
+    let etag = backend.get(INDEX_HASH_KEY).await.unwrap().1;
+    let outcome = backend.put_cas(INDEX_HASH_KEY, secret, etag.as_deref()).await.unwrap();
+    assert_eq!(outcome, Cas::Ok);
+}
+
+/// The record put back doesn't know of the generations given out since, and the
+/// entries of a lost secret would pass for those of the next one: they would
+/// vouch for old entries that nobody made again.
+#[tokio::test]
+async fn a_rehash_after_an_older_secret_was_put_back_shares_no_directory_with_the_lost_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = local(dir.path());
+    let c = cipher();
+    let first = IndexHasher::get_or_create(&b, &c).await.unwrap();
+    let older = b.get(INDEX_HASH_KEY).await.unwrap().0;
+    let lost = IndexHasher::begin_rehash(&b, &c).await.unwrap();
+    for hasher in [&first, &lost] {
+        for (slug, work) in [("dune", "w1"), ("ubik", "w3")] {
+            assert!(slugs(hasher).claim_once(&b, &c, slug, &work).await.unwrap());
+        }
+    }
+    IndexHasher::complete_rehash(&b, &c).await.unwrap();
+    let of_lost = list_all_keys(&b, "works.index/slug/.h1-2/").await.unwrap();
+    put_back(&b, older).await;
+
+    let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
+    assert_eq!(next.generation(), 3);
+    assert!(slugs(&next).claim_once(&b, &c, "dune", &"w1").await.unwrap());
+    IndexHasher::complete_rehash(&b, &c).await.unwrap();
+    let report = slugs(&next).clear_unhashed(&b, &c, Segment::Raw, "dune").await.unwrap();
+    assert!(!report.is_complete(), "{report:?}");
+    // Both secrets still have `ubik`, which the new one doesn't.
+    for hasher in [&first, &lost] {
+        let found = slugs(hasher).resolve::<String>(&b, &c, "ubik").await.unwrap();
+        assert_eq!(found.0.as_deref(), Some("w3"), "{report:?}");
+    }
+    assert!(of_lost.iter().any(|key| report.missing.contains(key)), "{report:?}");
+}
+
+/// Anybody who can write to the bucket can make a directory of any generation,
+/// which must not use them up.
+#[tokio::test]
+async fn a_forged_generation_does_not_keep_a_rehash_from_beginning() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = local(dir.path());
+    let c = cipher();
+    IndexHasher::get_or_create(&b, &c).await.unwrap();
+    for forged in ["4294967295", "2", "4", "99999999999", "x"] {
+        let key = format!("works.index/slug/.h1-{forged}/forged.json");
+        assert_eq!(b.put_cas(&key, b"forged".to_vec(), None).await.unwrap(), Cas::Ok);
+    }
+    for expected in [3, 5] {
+        assert_eq!(IndexHasher::begin_rehash(&b, &c).await.unwrap().generation(), expected);
+        IndexHasher::abandon_rehash(&b, &c).await.unwrap();
+    }
+}
+
 /// What a leaked data key calls for: the new secret is under the new key only,
 /// so whoever kept the old key can't read it.
 #[tokio::test]
