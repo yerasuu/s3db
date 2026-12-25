@@ -6,8 +6,9 @@ mod forged_log;
 use anyhow::Result;
 use s3db::lsm::tick;
 use s3db::{
-    Backend, Cas, Cipher, ColumnDef, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, LsmMaintenanceConfig,
-    Schema, SecondaryLsmIndex, Table, TableConfig, Value, ValueKind, WriterAccess, get_json, put_json,
+    Backend, Cas, Cipher, ColumnDef, DeleteOutcome, ErrorKind, LocalBackend, LocalEngine, LocalParams,
+    LsmMaintenanceConfig, Schema, SecondaryLsmIndex, Table, TableConfig, Value, ValueKind, WriterAccess, get_json,
+    put_json,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -245,7 +246,8 @@ async fn damage_no_interrupted_write_explains_is_refused_and_the_log_left_alone(
         std::fs::write(wal_path(dir.path()), &raw).unwrap();
 
         let opened = Table::open(config(bucket(dir.path()), dir.path()), WriterAccess::SingleProcess).await;
-        assert!(opened.is_err(), "{name}: opened without an acknowledged row");
+        let error = opened.err().expect("opened without an acknowledged row");
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{name}: {error:#}");
         assert_eq!(std::fs::read(wal_path(dir.path())).unwrap(), raw, "{name}");
     }
 }
@@ -265,7 +267,8 @@ async fn an_unencrypted_log_opened_with_a_key_is_refused_and_left_alone() {
         let raw = std::fs::read(wal_path(dir.path())).unwrap();
 
         let opened = Table::open(config(bucket(dir.path()), dir.path()), WriterAccess::SingleProcess).await;
-        assert!(opened.is_err(), "{name}: opened without an acknowledged row");
+        let error = opened.err().expect("opened without an acknowledged row");
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{name}: {error:#}");
         assert_eq!(std::fs::read(wal_path(dir.path())).unwrap(), raw, "{name}");
     }
 }

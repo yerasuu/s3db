@@ -628,14 +628,12 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
                 break;
             }
             Err(error) => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "WAL {} has a frame this table's key can't open -- a log from another table, \
-                         a different encryption key, or tampering. Refusing to replay past it rather \
-                         than silently dropping acknowledged writes.",
-                        path.display()
-                    )
-                });
+                return Err(crate::error::ErrorKind::Corrupt.tag(error.context(format!(
+                    "WAL {} has a frame this table's key can't open -- a log from another table, a different \
+                     encryption key, or tampering. Refusing to replay past it rather than silently dropping \
+                     acknowledged writes.",
+                    path.display()
+                ))));
             }
         };
         pos += frame.consumed;
