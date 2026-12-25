@@ -10,6 +10,7 @@ use crate::key_rotation::{ReencryptReport, SkipReason, reseal_older_formats};
 use crate::multi_index::MultiIndex;
 use crate::tombstones::{Moved, move_shared};
 use anyhow::{Context, Result};
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// One thing [`apply`] does. Each is an operation this crate already has, run
@@ -33,7 +34,8 @@ pub enum Step {
     MoveTombstones,
     /// Writes again, in the current format, each object sealed in one this
     /// release only reads. Afterwards the releases that wrote them can't open
-    /// them.
+    /// them. So too the writes that the spool under the backend set aside (see
+    /// [`crate::spool`]), each in its file.
     ResealOlderFormats,
     /// Deletes the records under `.conf/wal/`. Needs
     /// [`ApplyOptions::allow_delete`].
@@ -215,6 +217,7 @@ pub enum StepOutcome {
 #[non_exhaustive]
 pub struct Unmigrated {
     pub step: Step,
+    /// Of an object, or the path of a file with a write that the spool set aside.
     pub key: String,
     pub reason: String,
 }
@@ -366,7 +369,7 @@ async fn run_rewriting(
         },
         Step::ResealOlderFormats => match reseal_older_formats(backend, cipher, options.max_object_bytes).await {
             Ok(resealed) => {
-                let changed = resealed.rewritten;
+                let changed = resealed.rewritten + resealed.set_aside_rewritten;
                 unmigrated.extend(left_by_reseal(resealed));
                 StepOutcome::Done { changed }
             }
@@ -511,7 +514,10 @@ async fn hash_indexes(
 }
 
 fn left_by_reseal(resealed: ReencryptReport) -> impl Iterator<Item = Unmigrated> {
-    let skipped = resealed.skipped.into_iter().map(|(key, reason)| {
+    let file = |path: PathBuf| path.display().to_string();
+    let files_skipped = resealed.set_aside_skipped.into_iter();
+    let files_skipped = files_skipped.map(move |(path, reason)| (file(path), reason));
+    let skipped = resealed.skipped.into_iter().chain(files_skipped).map(|(key, reason)| {
         let reason = match reason {
             SkipReason::InTransaction => "part of an unfinished transaction",
             SkipReason::PendingDelete => "its delete isn't confirmed: run the settle-deletes step on its collection",
@@ -527,6 +533,7 @@ fn left_by_reseal(resealed: ReencryptReport) -> impl Iterator<Item = Unmigrated>
     let unreadable = resealed
         .unreadable
         .into_iter()
+        .chain(resealed.set_aside_unreadable.into_iter().map(file))
         .map(|key| (key, "the cipher doesn't open it"));
     skipped.chain(unreadable).map(|(key, reason)| Unmigrated {
         step: Step::ResealOlderFormats,

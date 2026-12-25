@@ -8,6 +8,7 @@ use crate::backend::Backend;
 use crate::cipher::{Cipher, SealedFormat, SealedLayout, SealedWith};
 use crate::collection::{Collection, PurgeState, Tombstone};
 use crate::history_times::dated_version;
+use crate::key_rotation::set_aside::in_older_formats;
 use crate::migrate::{BASELINE_NAME, SchemaState};
 use crate::record_format::{decode_readable, ensure_known};
 use crate::snapshot;
@@ -104,7 +105,9 @@ pub enum Issue {
     PendingDeletes,
     /// Tombstones at the key that, up to v0.7.1, all the deletes of a name shared.
     SharedTombstones,
-    /// Objects sealed in a format this release reads and no longer writes.
+    /// Objects sealed in a format this release reads and no longer writes, and
+    /// writes that the spool under the backend set aside in one (see
+    /// [`crate::spool`]). The examples of the latter are the paths of their files.
     OlderSealedFormats,
     /// Leftovers of the `wal` module, removed in v0.8.0.
     WriteAheadRecords,
@@ -248,7 +251,7 @@ impl CheckReport {
 ///
 /// # Errors
 ///
-/// Only if the backend fails. A record that can't be opened or decoded is a
+/// Only if the backend fails, or a file its spool set aside can't be read. A record that can't be opened or decoded is a
 /// finding.
 pub async fn check(backend: &dyn Backend, cipher: Option<&Cipher>, options: &CheckOptions<'_>) -> Result<CheckReport> {
     let mut scan = scan(backend, cipher, options.sealed_formats).await?;
@@ -277,6 +280,11 @@ async fn scan(backend: &dyn Backend, cipher: Option<&Cipher>, sealed_formats: bo
             scan.sealed_format(backend, &key, size).await?;
         }
         scan.record(backend, cipher, &key).await?;
+    }
+    if sealed_formats {
+        for path in in_older_formats(backend).await? {
+            scan.find(Issue::OlderSealedFormats, "", &path.display().to_string());
+        }
     }
     Ok(scan)
 }

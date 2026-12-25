@@ -19,8 +19,8 @@ use s3db::index::Segment;
 use s3db::migrate::{abandon_migration, baseline, migrate_entries, schema_state};
 use s3db::{
     Backend, BackendConfig, Blob, Cipher, CipherAlgorithm, Collection, CompressionStrategy, EncryptionMode,
-    ExpiryConfig, LocalEngine, LocalParams, MultiIndex, ReadSnapshot, Rewrite, SecondaryIndex, Singleton, Table,
-    TableConfig, WriterAccess, build_backend,
+    ExpiryConfig, LocalEngine, LocalParams, MultiIndex, ReadSnapshot, Rewrite, SecondaryIndex, Singleton,
+    SpooledBackend, Table, TableConfig, WriterAccess, build_backend,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -474,6 +474,61 @@ async fn apply_brings_a_v0_7_1_bucket_up_to_date() {
         again.outcome(Step::ResealOlderFormats),
         Some(&StepOutcome::Done { changed: 0 })
     );
+}
+
+/// It may hold the only copy of a value and wait for long, so it needs the current
+/// protection as much as what is in the bucket.
+#[tokio::test]
+async fn writes_set_aside_are_checked_and_sealed_again() {
+    let (bucket, cipher) = open("v0.7.1/redb-aes", AES).await;
+    abandon_migration(bucket.db.as_ref(), &cipher, &ITEMS, 2).await.unwrap();
+    let key = "users/ana.json";
+    let old = bucket.db.get(key).await.unwrap().0;
+    let value = cipher.open(key, &old).unwrap();
+    let current = cipher.seal("b", b"v", CompressionStrategy::None).unwrap();
+    let spool = bucket.dir.path().join("spool");
+    let rejected = spool.join("rejected");
+    std::fs::create_dir_all(&rejected).unwrap();
+    let base64 = &base64::engine::general_purpose::STANDARD;
+    let set_aside = |file: &str, key: &str, body: &[u8]| {
+        let body = base64::Engine::encode(base64, body);
+        let write = serde_json::json!({ "key": key, "expected_etag": null, "body": body });
+        let path = rejected.join(file);
+        std::fs::write(&path, write.to_string()).unwrap();
+        path
+    };
+    let older = set_aside("0a.json", key, &old);
+    let newer = set_aside("0b.json", "b", &current);
+    let newer_before = std::fs::read(&newer).unwrap();
+    let db = SpooledBackend::new(bucket.db.clone(), &spool);
+
+    let count = async |db: &dyn Backend| {
+        let report = check(db, Some(&cipher), &CheckOptions::default()).await.unwrap();
+        report
+            .of(Issue::OlderSealedFormats)
+            .map(|finding| finding.count)
+            .sum::<u64>()
+    };
+    assert_eq!(count(&db).await, count(bucket.db.as_ref()).await + 1);
+
+    let options = ApplyOptions::default()
+        .with_transaction_max_age(Duration::ZERO)
+        .with_collections([&USERS, &ITEMS, &SESSIONS]);
+    let name = older.display().to_string();
+    let too_small = apply(&db, &cipher, &options.clone().with_max_object_bytes(10)).await;
+    assert!(too_small.unwrap().unmigrated.iter().any(|left| left.key == name));
+    let report = apply(&db, &cipher, &options).await.unwrap();
+    assert!(
+        report.unmigrated.iter().all(|left| left.key.contains("s-claimed")),
+        "{report:?}"
+    );
+
+    assert_eq!(count(&db).await, count(bucket.db.as_ref()).await);
+    let write: serde_json::Value = serde_json::from_slice(&std::fs::read(&older).unwrap()).unwrap();
+    let resealed = base64::Engine::decode(base64, write["body"].as_str().unwrap()).unwrap();
+    assert_ne!(resealed, old);
+    assert_eq!(cipher.open(key, &resealed).unwrap(), value);
+    assert_eq!(std::fs::read(&newer).unwrap(), newer_before);
 }
 
 async fn tombstone_keys(db: &dyn Backend) -> Vec<String> {

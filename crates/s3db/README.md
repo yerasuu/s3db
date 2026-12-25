@@ -372,7 +372,7 @@ formats that are still read but weaker than the current ones, and leftovers noth
    | `RecoverUpdates` | Finishes or rolls back each `run_update`, also under the lock names of v0.7.x | `recover_stale_updates` |
    | `SettleDeletes` | Finishes the deletes that weren't confirmed, on the collections you give | `gc::sweep` |
    | `MoveTombstones` | Gives a key of its own to each tombstone at the one all the deletes of a name shared up to v0.7.1. Optional: they are read, swept and restored from where they are | |
-   | `ResealOlderFormats` | Seals again what v0.7.1 and older wrote with AES-256-GCM, and the streams of v0.6.3 and older | the sweep of `key_rotation::reencrypt` |
+   | `ResealOlderFormats` | Seals again what v0.7.1 and older wrote with AES-256-GCM, and the streams of v0.6.3 and older. Also the writes set aside by the spool of the backend you pass (`s3db-inspect` opens none) | the sweep of `key_rotation::reencrypt` |
    | `RemoveWalRecords` | Deletes `.conf/wal/`. Needs `allow_delete` | |
    | `HashIndexes` | Not an upgrade, and only when asked: copies the indexes you give to names made with a keyed hash. Deletes nothing | `copy_to_hashed` |
 

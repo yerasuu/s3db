@@ -2,7 +2,8 @@
 //! where going over the bucket doesn't find them, but each may be the only copy of
 //! its value and stays under the key it was sealed with until a person deals with it.
 
-use super::{KeyRing, KeyUsageReport, ReencryptReport, SkipReason, stored};
+use super::reencrypt::Target;
+use super::{KeyUsageReport, ReencryptReport, SkipReason, stored};
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::spool::{Rejected, RejectedFile};
@@ -49,10 +50,23 @@ pub(super) async fn usage(
     Ok(())
 }
 
-/// Seals again under the active key the files that a retired one sealed.
+/// The files with a write in a format this release reads but no longer writes.
+pub(crate) async fn in_older_formats(backend: &dyn Backend) -> Result<Vec<PathBuf>> {
+    let mut older = Vec::new();
+    for (path, _size) in files(backend).await? {
+        if let Rejected::File(file) = RejectedFile::read(&path).await?
+            && !stored::in_current_format(file.key(), file.body())
+        {
+            older.push(path);
+        }
+    }
+    Ok(older)
+}
+
+/// Seals again, under the key `cipher` seals with, the files that don't meet `target`.
 pub(super) async fn reencrypt(
     backend: &dyn Backend,
-    ring: &KeyRing,
+    target: Target<'_>,
     cipher: &Cipher,
     max_bytes: u64,
     report: &mut ReencryptReport,
@@ -64,13 +78,15 @@ pub(super) async fn reencrypt(
         }
         let file = match RejectedFile::read(&path).await? {
             Rejected::Gone => continue,
+            // Nothing says that it is in an older format, as with such an object.
+            Rejected::Damaged if matches!(target, Target::CurrentFormat) => continue,
             Rejected::Damaged => {
                 report.set_aside_unreadable.push(path);
                 continue;
             }
             Rejected::File(file) => file,
         };
-        if stored::opens(ring.active_only(), file.key(), file.body()).await {
+        if target.met_by(file.key(), file.body()).await {
             continue;
         }
         if !stored::opens(cipher, file.key(), file.body()).await {

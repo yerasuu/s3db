@@ -222,7 +222,7 @@ pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: 
     kept?;
     report.queued = queued.writes;
     report.queued_files = queued.files;
-    set_aside::reencrypt(backend, ring, &cipher, max_object_bytes, &mut report).await?;
+    set_aside::reencrypt(backend, target, &cipher, max_object_bytes, &mut report).await?;
     Ok(report)
 }
 
@@ -230,7 +230,8 @@ pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: 
 /// writes (see [`crate::cipher::SealedFormat::is_current`]), whichever key
 /// sealed them: each is written again in the current one, under the key
 /// `cipher` seals with. Everything said there about live traffic, resuming,
-/// pending deletes and what is skipped holds here too.
+/// pending deletes, the writes that a spool set aside and what is skipped holds
+/// here too, but queued writes aren't counted.
 ///
 /// Objects in a current format are only read, and those that `cipher` can't
 /// open aren't reported unless they are in an older format.
@@ -248,14 +249,15 @@ pub(crate) async fn reseal_older_formats(
     let target = Target::CurrentFormat;
     let report = reencrypt_all(backend, target, cipher, &held, objects, max_object_bytes, &mut rewrites).await;
     let kept = rewrites.keep_deletes_owed(backend, cipher).await;
-    let report = report?;
+    let mut report = report?;
     kept?;
+    set_aside::reencrypt(backend, target, cipher, max_object_bytes, &mut report).await?;
     Ok(report)
 }
 
 /// What a sweep leaves every object as.
 #[derive(Clone, Copy)]
-enum Target<'a> {
+pub(super) enum Target<'a> {
     /// Sealed under this key alone.
     ActiveKey(&'a Cipher),
     /// In a format this release writes.
@@ -271,7 +273,7 @@ impl Target<'_> {
         }
     }
 
-    async fn met_by(self, key: &str, object: &[u8]) -> bool {
+    pub(super) async fn met_by(self, key: &str, object: &[u8]) -> bool {
         match self {
             Target::ActiveKey(active) => stored::opens(active, key, object).await,
             Target::CurrentFormat => stored::in_current_format(key, object),

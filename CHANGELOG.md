@@ -864,7 +864,8 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
     `Issue::SharedTombstones`.
   - `ResealOlderFormats` is new: it seals again, in the current format, what v0.7.1 and older wrote with
     AES-256-GCM and the streams of v0.6.3 and older. Until now they only got the current protection when
-    something happened to write them again.
+    something happened to write them again. It includes the writes that the spool of the backend you pass set
+    aside, which `check` reports by the path of their file; `s3db-inspect` opens no spool, so there it doesn't.
   - `HashIndexes` is a choice, not an upgrade (every release stored indexes the same way): it runs
     `copy_to_hashed` on the indexes given in `ApplyOptions::hashed_indexes`, and never deletes the old entries.
   - `compat::config::upgrade_tree` and `upgrade_section` rename the configuration keys that changed, on the parsed

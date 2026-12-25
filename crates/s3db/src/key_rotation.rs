@@ -90,7 +90,7 @@ use zeroize::Zeroizing;
 mod queue;
 mod reencrypt;
 mod rewrites;
-mod set_aside;
+pub(crate) mod set_aside;
 pub(crate) mod stored;
 
 pub(crate) use reencrypt::reseal_older_formats;
