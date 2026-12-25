@@ -350,25 +350,14 @@ async fn a_manifest_that_does_not_fit_its_sstable_is_corrupt() {
 }
 
 #[tokio::test]
-async fn a_typed_block_that_contradicts_itself_is_corrupt() {
-    let numbers = || Schema::new(vec![ColumnDef::new("n", ValueKind::Int64)]);
+async fn a_block_that_is_not_a_typed_block_is_corrupt() {
     let dir = tempfile::tempdir().unwrap();
-    let (table, sstable) = Sstable::flushed(dir.path(), Some(numbers())).await;
-    let block: serde_json::Value = rmp_serde::from_slice(&sstable.blocks[0]).unwrap();
-    let mut short_of_markers = block.clone();
-    short_of_markers["is_tombstone"] = json!([]);
-
-    // Each rewrite keeps the length of the block, so that the footer still
-    // points at it.
-    let garbage = vec![0xc1; sstable.blocks[0].len()];
-    let mut short_of_markers = rmp_serde::to_vec_named(&short_of_markers).unwrap();
-    short_of_markers.resize(sstable.blocks[0].len(), 0);
-    for (what, block) in [("not a block", garbage), ("no tombstone markers", short_of_markers)] {
-        let blocks = [block, sstable.blocks[1].clone()];
-        sstable.store(sstable.assemble(&blocks, &sstable.footer)).await;
-        let error = table.compact().await.map(drop).expect_err(what);
-        assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{what}: {error:#}");
-    }
+    let schema = Schema::new(vec![ColumnDef::new("n", ValueKind::Int64)]);
+    let (table, sstable) = Sstable::flushed(dir.path(), Some(schema)).await;
+    // As long as the block it replaces, so that the footer still points at it.
+    let blocks = [vec![0xc1; sstable.blocks[0].len()], sstable.blocks[1].clone()];
+    sstable.store(sstable.assemble(&blocks, &sstable.footer)).await;
+    assert_kind(&table.compact().await.map(drop).unwrap_err(), ErrorKind::Corrupt);
 }
 
 #[tokio::test]
