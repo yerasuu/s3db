@@ -1186,7 +1186,10 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   key at `.conf/index-hash.json` (`INDEX_HASH_KEY`); `IndexHasher::open` reads
   it and never creates one. An unencrypted bucket can't have one. A passphrase
   change leaves it alone and `reencrypt` moves it to the new key after a
-  rotation.
+  rotation. If the secret is missing and the bucket has hashed entries,
+  `get_or_create` fails with `ErrorKind::NotFound` and creates nothing: a new
+  secret would find none of them, and a unique value could be claimed twice. To
+  know that, it lists the bucket once before creating it.
 - `SecondaryIndex::copy_to_hashed` and `MultiIndex::copy_to_hashed` copy the
   entries of an existing index to their hashed names, and `clear_unhashed` (also
   on `ShardedIndex`) deletes the old entries afterwards. Both are safe to run

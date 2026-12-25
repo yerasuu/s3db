@@ -4,7 +4,8 @@
 use s3db::bootstrap::{change_passphrase, get_or_create_cipher, open_cipher};
 use s3db::key_rotation::{forget_key, get_or_create_keyring, reencrypt, rotate, scan_key_usage};
 use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, INDEX_HASH_KEY, IndexHasher, LocalBackend, LocalEngine, LocalParams,
+    Backend, Cas, Cipher, CipherAlgorithm, ErrorKind, INDEX_HASH_KEY, IndexHasher, LocalBackend, LocalEngine,
+    LocalParams, SecondaryIndex, Segment, list_all_keys,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -50,6 +51,56 @@ async fn opening_never_creates_a_secret() {
     let error = IndexHasher::open(&b, &cipher()).await.unwrap_err();
     assert!(format!("{error:#}").contains(INDEX_HASH_KEY), "{error:#}");
     assert_eq!(stored(&b).await.1, None);
+}
+
+/// A new secret would find none of the entries there are, and each unique value
+/// could be claimed a second time.
+#[tokio::test]
+async fn a_lost_secret_is_not_replaced_while_there_are_entries_made_with_one() {
+    let c = cipher();
+    for rehashed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let b = local(dir.path());
+        let emails =
+            |hasher: &IndexHasher| SecondaryIndex::new("users.index", "email", Segment::Hashed(hasher.clone()));
+        let mut hasher = IndexHasher::get_or_create(&b, &c).await.unwrap();
+        if rehashed {
+            // Its entries are the only ones, in `.h1-2/`.
+            let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
+            hasher = IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
+        }
+        assert!(emails(&hasher).claim_once(&b, &c, "ana", &1u32).await.unwrap());
+        let secret = stored(&b).await.0;
+        assert_eq!(b.delete(INDEX_HASH_KEY).await.unwrap().confirmed, 1);
+
+        let error = IndexHasher::get_or_create(&b, &c).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::NotFound, "{error:#}");
+        assert!(format!("{error:#}").contains(INDEX_HASH_KEY), "{error:#}");
+        assert_eq!(stored(&b).await.1, None);
+
+        // Put back, the entries answer again.
+        assert_eq!(b.put_cas(INDEX_HASH_KEY, secret, None).await.unwrap(), Cas::Ok);
+        let back = IndexHasher::get_or_create(&b, &c).await.unwrap();
+        assert!(!emails(&back).claim_once(&b, &c, "ana", &2u32).await.unwrap());
+
+        // With no copy of it, once its entries are gone there is nothing to lose.
+        for key in list_all_keys(&b, "").await.unwrap() {
+            assert_eq!(b.delete(&key).await.unwrap().confirmed, 1);
+        }
+        let new = IndexHasher::get_or_create(&b, &c).await.unwrap();
+        assert_eq!(new.generation(), 1);
+    }
+}
+
+/// An index that isn't hashed yet doesn't keep a bucket from getting its secret.
+#[tokio::test]
+async fn entries_in_the_clear_do_not_need_a_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = local(dir.path());
+    let c = cipher();
+    let emails = SecondaryIndex::new("users.index", "email", Segment::Raw);
+    assert!(emails.claim_once(&b, &c, "ana", &1u32).await.unwrap());
+    IndexHasher::get_or_create(&b, &c).await.unwrap();
 }
 
 #[tokio::test]

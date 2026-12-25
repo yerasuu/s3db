@@ -32,12 +32,17 @@
 //!
 //! Without the secret no hashed entry can be found again, and one created in its
 //! place finds none of them: every lookup would miss with no error, and a unique
-//! value could be claimed a second time. So use [`IndexHasher::get_or_create`]
-//! only to set a bucket up and [`IndexHasher::open`] on every later start, which
-//! fails when there is none. Whoever hosts the bucket can still put back an
-//! older copy of the secret after a rehash, as with any other object. The entries
-//! made since then can't be found with it, but they stay, and the next rehash
-//! doesn't mix with them.
+//! value could be claimed a second time. So both calls fail when it is missing
+//! and hashed entries are left: put its last copy back. If there is none, those
+//! entries are lost: with the writers stopped, delete everything in the `.h1/` and
+//! `.h1-<generation>/` directories of every index, make a secret with
+//! [`IndexHasher::get_or_create`], and fill the indexes with `reindex`.
+//!
+//! Use `get_or_create` only to set a bucket up, and [`IndexHasher::open`] on every
+//! later start: it never creates one, not even when no entry is left. Whoever
+//! hosts the bucket can still put back an older copy of the secret after a rehash,
+//! as with any other object. The entries made since then can't be found with it,
+//! but they stay, and the next rehash doesn't mix with them.
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, EncryptionMode, KEY_LEN};
@@ -50,6 +55,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -127,17 +133,31 @@ impl fmt::Debug for IndexHasher {
 impl IndexHasher {
     /// The bucket's secret, created if it has none. Only for setting a bucket
     /// up: afterwards use [`Self::open`], which can't replace a secret that
-    /// went missing with one that finds nothing.
+    /// went missing.
+    ///
+    /// Creating it lists the whole bucket, to see that no index has entries of a
+    /// secret that was lost.
     ///
     /// # Errors
     ///
-    /// When `cipher` doesn't encrypt, since the secret would be stored in the
-    /// clear, and when what is stored doesn't open with it or isn't a secret.
+    /// [`crate::ErrorKind::NotFound`], with nothing created, when the bucket has no
+    /// secret but has hashed entries: see [Deleting it](self#deleting-it). Also when
+    /// `cipher` doesn't encrypt, since the secret would be stored in the clear, and
+    /// when what is stored doesn't open with it or isn't a secret.
     pub async fn get_or_create(backend: &dyn Backend, cipher: &Cipher) -> Result<Self> {
         ensure_encrypted(cipher)?;
         for _ in 0..MAX_ATTEMPTS {
             if let Some((stored, _etag)) = read(backend, cipher).await? {
                 return current(&stored);
+            }
+            let in_use = rehash::generations_in_use(backend).await?;
+            if !in_use.is_empty() {
+                // Another instance may have created the secret since it was read,
+                // and these be the first entries made with it.
+                if let Some((stored, _etag)) = read(backend, cipher).await? {
+                    return current(&stored);
+                }
+                return Err(lost(&in_use));
             }
             let stored = Stored {
                 format: RecordFormat::CURRENT,
@@ -276,6 +296,17 @@ async fn open_stored(backend: &dyn Backend, cipher: &Cipher) -> Result<Stored> {
         ))
     })?;
     Ok(stored)
+}
+
+fn lost(in_use: &HashSet<u32>) -> anyhow::Error {
+    let mut generations: Vec<u32> = in_use.iter().copied().collect();
+    generations.sort_unstable();
+    ErrorKind::NotFound.tag(anyhow::anyhow!(
+        "{INDEX_HASH_KEY} does not exist, but this bucket has index entries hashed with a secret (generations \
+         {generations:?}). A new one would find none of them, and their values could be claimed again: put the last copy \
+         of {INDEX_HASH_KEY} back. If there is none, delete what is in the `.h1/` and `.h1-<generation>/` directories of \
+         every index, create the secret then, and make the indexes again with reindex"
+    ))
 }
 
 fn random_secret() -> Result<Secret> {

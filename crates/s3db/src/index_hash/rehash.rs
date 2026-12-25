@@ -202,8 +202,9 @@ impl IndexHasher {
 }
 
 /// The generations with something in their directory, in any index. A forged
-/// name counts, which only makes a rehash skip that number.
-async fn generations_in_use(backend: &dyn Backend) -> Result<HashSet<u32>> {
+/// name counts: it makes a rehash skip that number, and keeps a bucket without a
+/// secret from getting one until it is deleted.
+pub(super) async fn generations_in_use(backend: &dyn Backend) -> Result<HashSet<u32>> {
     let mut in_use = HashSet::new();
     let mut after: Option<String> = None;
     loop {

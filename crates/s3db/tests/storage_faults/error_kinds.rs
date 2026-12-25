@@ -4,8 +4,8 @@ use crate::faulty::{Fault, Faulty, Op};
 use futures::FutureExt;
 use s3db::key_rotation::{forget_key, forget_key_unchecked, get_or_create_keyring, rotate};
 use s3db::{
-    Backend, ErrorKind, INDEX_HASH_KEY, IndexHasher, SpooledBackend, UpdateOp, UpdateState, WriterLease, put_json,
-    recover_stale_updates, run_update,
+    Backend, ErrorKind, INDEX_HASH_KEY, IndexHasher, SecondaryIndex, Segment, SpooledBackend, UpdateOp, UpdateState,
+    WriterLease, put_json, recover_stale_updates, run_update,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -117,6 +117,28 @@ async fn a_secret_that_keeps_appearing_and_disappearing_is_a_conflict() {
     }
     let error = IndexHasher::get_or_create(backend.as_ref(), &cipher).await.unwrap_err();
     assert_kind(&error, ErrorKind::Conflict);
+}
+
+/// Two instances set a bucket up at once: the entries that one finds are of the
+/// secret the other has just created, not of a lost one.
+#[tokio::test]
+async fn a_secret_created_and_used_meanwhile_is_not_taken_for_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let (other, key) = (backend.sibling(), cipher.clone());
+    let set_up = async move {
+        let hasher = IndexHasher::get_or_create(other.as_ref(), &key).await.unwrap();
+        let emails = SecondaryIndex::new("users.index", "email", Segment::Hashed(hasher));
+        assert!(emails.claim_once(other.as_ref(), &key, "ana", &1u32).await.unwrap());
+    };
+    // After the secret was seen to be missing, and before its entries are looked for.
+    backend.next(Op::List, "", Fault::After(set_up.boxed()));
+
+    let hasher = IndexHasher::get_or_create(backend.as_ref(), &cipher).await.unwrap();
+    assert!(!backend.has_faults());
+    let emails = SecondaryIndex::new("users.index", "email", Segment::Hashed(hasher));
+    let found = emails.resolve::<u32>(backend.as_ref(), &cipher, "ana").await.unwrap();
+    assert_eq!(found.0, Some(1));
 }
 
 #[tokio::test]

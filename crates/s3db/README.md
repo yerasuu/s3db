@@ -190,9 +190,12 @@ What it does not hide:
   rotate it and then replace the secret, as below.
 
 A hashed index has no `resolve_range`. A passphrase change doesn't touch the secret, and after a key rotation
-`reencrypt` writes it again under the new key. A backup doesn't include it, as it doesn't include indexes. Deleting it
-loses every hashed index, which then has to be made again with `reindex`: `IndexHasher::open` fails rather than
-create another.
+`reencrypt` writes it again under the new key. A backup doesn't include it, as it doesn't include indexes. Without it
+no hashed entry can be found, so keep a copy of that object, and a new one after each rehash or key
+rotation. If it goes missing, both `IndexHasher::open` and `get_or_create` fail rather than use another one over the
+entries there are: put the copy back.
+With no copy every hashed index is lost: stop the writers, delete everything under the `.h1/` and `.h1-<n>/` directories
+of every index, call `get_or_create`, and make the indexes again with `reindex`.
 
 An index that already has entries moves in two steps, with its writers stopped: `copy_to_hashed`, on the hashed
 `SecondaryIndex` or `MultiIndex`, copies every entry to its hashed name, and once the application reads the hashed
