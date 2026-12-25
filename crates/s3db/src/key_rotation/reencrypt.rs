@@ -618,8 +618,8 @@ impl Held {
         if self.expiry_claims.iter().any(claimed) {
             return Some(SkipReason::ExpiryClaimed);
         }
-        // Its holder takes a lease that changed for one it lost. One of a later
-        // format counts as held: nothing here can tell that it isn't.
+        // A holder of v0.7.x takes a lease that changed for one it lost. One of a
+        // later format counts as held: nothing here can tell that it isn't.
         let lease_in_use = key.ends_with(WRITER_LEASE_NAME)
             && cipher.open(key, sealed).is_ok_and(|plain| {
                 decode_readable::<LeaseRecord>(key, &plain)

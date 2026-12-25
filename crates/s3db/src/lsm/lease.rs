@@ -80,14 +80,18 @@
 //! - the `SingleProcess` handle there is, which takes it for having been replaced
 //!   and stops at its next flush.
 
-use crate::backend::Backend;
+use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::payload::{get_json, get_json_uncached};
+use crate::payload::{get_json_uncached, open_json};
 use crate::record_format::RecordFormat;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+
+/// How often a write of the lease starts over because the record was only sealed
+/// again, which happens once for each time the key is rotated.
+const MAX_STORE_ATTEMPTS: usize = 4;
 
 fn lease_key(root: &str) -> String {
     format!("{root}/WRITER-LEASE.json")
@@ -116,22 +120,29 @@ pub struct LeaseRecord {
     pub renewed_at_ms: u64,
     pub ttl_ms: u64,
     /// Which acquisition of the lease this is: the time of it in milliseconds, or
-    /// one more than the last one that the lease or the table remembers if that
-    /// isn't later. Survives the release.
+    /// one more than the last one the lease or the table remembers if that isn't
+    /// later. Survives the release.
     #[serde(default)]
     pub generation: u64,
     /// The last [`Self::generation`] whose holder opened the table to write. Rows
     /// logged under an earlier one are older than whatever that holder wrote.
     #[serde(default)]
     pub last_opened: u64,
+    /// Drawn for each acquisition, and in every record its holder writes. It is
+    /// how that one knows its own record once [`crate::key_rotation::reencrypt`]
+    /// has sealed it again, which changes its bytes and its etag. Two processes may
+    /// share all the rest. All zeros in a record of v0.7.x.
+    #[serde(default)]
+    acquisition_id: [u8; 16],
 }
 
 impl LeaseRecord {
-    /// What a lease leaves behind when it is given up.
-    fn released(generation: u64, last_opened: u64) -> Self {
+    /// What this lease leaves behind when it is given up.
+    fn released(&self) -> Self {
         LeaseRecord {
-            generation,
-            last_opened,
+            generation: self.generation,
+            last_opened: self.last_opened,
+            acquisition_id: self.acquisition_id,
             ..LeaseRecord::default()
         }
     }
@@ -153,22 +164,31 @@ fn seal(cipher: &Cipher, key: &str, record: &LeaseRecord) -> Result<Vec<u8>> {
     cipher.seal(key, &plain, CompressionStrategy::None)
 }
 
-/// Stores `sealed` if the lease is still what `expected_etag` says, returning
-/// the etag it got -- `None` if someone else's record is there instead.
+fn new_acquisition_id() -> Result<[u8; 16]> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).context("generating a lease id")?;
+    Ok(id)
+}
+
+/// Stores `record` if the lease is still what `expected_etag` says, and returns
+/// the object there afterwards. Whose it is, the caller has to look at.
 ///
 /// [`Backend::put_cas`] doesn't return the etag, so it takes a second request,
 /// and by then another process may have taken the lease over (its clock only
 /// has to run ahead by the TTL). Adopting that etag would let this holder renew
-/// over the new one, both believing they own the table. Hence the comparison,
-/// of the sealed bytes because their nonce makes every write distinct: two
-/// processes may well be using the same `holder_id`.
+/// over the new one, both believing they own the table.
 ///
-/// That comparison decides whatever `put_cas` answered: a driver that retried a
+/// What is there decides, whatever `put_cas` answered: a driver that retried a
 /// write whose response got lost finds its own record there, a conflict.
-async fn store(backend: &dyn Backend, key: &str, sealed: &[u8], expected_etag: Option<&str>) -> Result<Option<String>> {
-    let _ = backend.put_cas(key, sealed.to_vec(), expected_etag).await?;
-    let (stored, etag) = backend.get(key).await?;
-    Ok(etag.filter(|_| stored == sealed))
+async fn store(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    key: &str,
+    record: &LeaseRecord,
+    expected_etag: Option<&str>,
+) -> Result<(Vec<u8>, Option<String>)> {
+    let _ = backend.put_cas(key, seal(cipher, key, record)?, expected_etag).await?;
+    backend.get_uncached(key).await
 }
 
 /// What keeps a second writer off a [`Table`](super::Table): what
@@ -218,14 +238,12 @@ pub struct WriterLease {
     ttl: Duration,
     /// Kept to write it again on every renewal, which replaces the whole record.
     acquired_at_ms: u64,
-    /// The etag of the record as this holder last wrote it. Every renewal CASes
+    /// The etag of the record as this holder last found it. Every renewal CASes
     /// against it, so a holder whose lease was taken over discovers it on the
-    /// next renewal instead of writing on regardless.
-    etag: Option<String>,
-    /// What a renewal that failed or was cancelled may have stored after all,
-    /// under an etag nobody read. The next one has to find out: against `etag`
-    /// it would take this holder's own record for someone else's.
-    unconfirmed: Option<Vec<u8>>,
+    /// next renewal instead of writing on regardless. It may be out of date with
+    /// the lease still held: a renewal that failed or was cancelled may have been
+    /// stored after all, and the record may have been sealed again.
+    etag: String,
     /// Local clock reading of the last successful renewal — what
     /// [`Self::looks_valid`] answers from, since asking the bucket on every
     /// write is exactly the cost a local WAL exists to avoid.
@@ -233,9 +251,10 @@ pub struct WriterLease {
     /// Set once a renewal found someone else's record. Final: whatever this
     /// holder stores after that would be over theirs.
     lost: bool,
-    /// See [`LeaseRecord`], for this and the next.
+    /// See [`LeaseRecord`], for this and the next two.
     generation: u64,
     last_opened: u64,
+    acquisition_id: [u8; 16],
 }
 
 impl WriterLease {
@@ -282,8 +301,9 @@ an LSM table supports one writer; open it read-only to read it",
             ttl_ms: ttl.as_millis() as u64,
             generation: existing.next_generation(now),
             last_opened: existing.last_opened,
+            acquisition_id: new_acquisition_id()?,
         };
-        Self::take(backend, cipher, root, record, ttl, etag.as_deref()).await
+        Self::take(backend, cipher, root, record, ttl, (existing, etag)).await
     }
 
     /// Takes a generation for [`WriterAccess::SingleProcess`], or refuses if
@@ -308,41 +328,54 @@ it can't be opened as the only writer; open it read-only to read it",
                 existing.ttl_ms
             );
         }
-        let record = LeaseRecord::released(existing.next_generation(now), existing.last_opened);
-        Self::take(backend, cipher, root, record, Duration::ZERO, etag.as_deref()).await
+        let record = LeaseRecord {
+            generation: existing.next_generation(now),
+            last_opened: existing.last_opened,
+            acquisition_id: new_acquisition_id()?,
+            ..LeaseRecord::default()
+        };
+        Self::take(backend, cipher, root, record, Duration::ZERO, (existing, etag)).await
     }
 
-    /// Stores `record` in place of the one read as `expected_etag`: if another
-    /// process acquired in between, this loses rather than overwriting a lease
-    /// that just went live.
+    /// Stores `record` in place of `existing`: if another process acquired in
+    /// between, this loses rather than overwriting a lease that just went live.
     async fn take(
         backend: &dyn Backend,
         cipher: &Cipher,
         root: &str,
         record: LeaseRecord,
         ttl: Duration,
-        expected_etag: Option<&str>,
+        (existing, mut expected_etag): (LeaseRecord, Option<String>),
     ) -> Result<Self> {
         let key = lease_key(root);
-        let sealed = seal(cipher, &key, &record)?;
-        let Some(etag) = store(backend, &key, &sealed, expected_etag).await? else {
-            crate::error::fail!(
-                Conflict,
-                "{root}: lost the race to acquire the writer lease, another process got it first"
-            );
-        };
-        Ok(WriterLease {
-            root: root.to_string(),
-            holder_id: record.holder_id,
-            ttl,
-            acquired_at_ms: record.acquired_at_ms,
-            etag: Some(etag),
-            unconfirmed: None,
-            renewed_at_ms: record.renewed_at_ms,
-            lost: false,
-            generation: record.generation,
-            last_opened: record.last_opened,
-        })
+        for _ in 0..MAX_STORE_ATTEMPTS {
+            let object = store(backend, cipher, &key, &record, expected_etag.as_deref()).await?;
+            let (stored, etag) = open_json::<LeaseRecord>(&key, object, cipher)?;
+            if let Some(etag) = etag.clone().filter(|_| stored.acquisition_id == record.acquisition_id) {
+                return Ok(WriterLease {
+                    root: root.to_string(),
+                    holder_id: record.holder_id,
+                    ttl,
+                    acquired_at_ms: record.acquired_at_ms,
+                    etag,
+                    renewed_at_ms: record.renewed_at_ms,
+                    lost: false,
+                    generation: record.generation,
+                    last_opened: record.last_opened,
+                    acquisition_id: record.acquisition_id,
+                });
+            }
+            // The one this was going to replace, only sealed again. Anyone who took
+            // it has another id, and a holder that came back renewed it later.
+            if stored != existing {
+                break;
+            }
+            expected_etag = etag;
+        }
+        crate::error::fail!(
+            Conflict,
+            "{root}: lost the race to acquire the writer lease, another process got it first"
+        );
     }
 
     /// Extends the lease. Errors if it was taken over — at which point the
@@ -390,53 +423,52 @@ it can't be opened as the only writer; open it read-only to read it",
         self.write_record(backend, cipher, self.renewed_at_ms).await
     }
 
-    /// Replaces this holder's own record.
-    async fn write_record(&mut self, backend: &dyn Backend, cipher: &Cipher, renewed_at_ms: u64) -> Result<()> {
-        let key = lease_key(&self.root);
-        self.settle_unconfirmed(backend, &key).await?;
-        let record = LeaseRecord {
+    /// What this holder stores, as of its last renewal.
+    fn record(&self) -> LeaseRecord {
+        LeaseRecord {
             format: RecordFormat::CURRENT,
             holder_id: self.holder_id.clone(),
             acquired_at_ms: self.acquired_at_ms,
-            renewed_at_ms,
+            renewed_at_ms: self.renewed_at_ms,
             ttl_ms: self.ttl.as_millis() as u64,
             generation: self.generation,
             last_opened: self.last_opened,
-        };
-        let sealed = seal(cipher, &key, &record)?;
-        // Before the request, so it is kept if this future is dropped too.
-        self.unconfirmed = Some(sealed.clone());
-        let Some(etag) = store(backend, &key, &sealed, self.etag.as_deref()).await? else {
-            // Before asking who has it, which can fail.
-            self.lost = true;
-            let (current, _etag) = get_json::<LeaseRecord>(backend, &key, cipher).await?;
-            crate::error::fail!(
-                Conflict,
-                "{}: writer lease lost to {:?} -- stop writing this table",
-                self.root,
-                current.holder_id
-            );
-        };
-        self.etag = Some(etag);
-        self.unconfirmed = None;
-        Ok(())
+            acquisition_id: self.acquisition_id,
+        }
     }
 
-    /// Adopts the etag of [`Self::unconfirmed`] if that is what's stored. If it
-    /// isn't, the write either never landed or was replaced by another holder,
-    /// and renewing against the etag from before it tells which.
-    async fn settle_unconfirmed(&mut self, backend: &dyn Backend, key: &str) -> Result<()> {
-        let Some(sealed) = &self.unconfirmed else {
-            return Ok(());
+    /// Replaces this holder's own record.
+    async fn write_record(&mut self, backend: &dyn Backend, cipher: &Cipher, renewed_at_ms: u64) -> Result<()> {
+        let key = lease_key(&self.root);
+        let record = LeaseRecord {
+            renewed_at_ms,
+            ..self.record()
         };
-        // A cache may still hold the record from before that write.
-        backend.evict(key);
-        let (stored, etag) = backend.get(key).await?;
-        if etag.is_some() && stored == *sealed {
+        for _ in 0..MAX_STORE_ATTEMPTS {
+            let object = store(backend, cipher, &key, &record, Some(&self.etag)).await?;
+            // Set until the record there turns out to be this holder's: one that
+            // can't be read isn't.
+            self.lost = true;
+            let (stored, etag) = open_json::<LeaseRecord>(&key, object, cipher)?;
+            let Some(etag) = etag.filter(|_| stored.acquisition_id == self.acquisition_id) else {
+                crate::error::fail!(
+                    Conflict,
+                    "{}: writer lease lost to {:?} -- stop writing this table",
+                    self.root,
+                    stored.holder_id
+                );
+            };
+            self.lost = false;
             self.etag = etag;
+            if stored == record {
+                return Ok(());
+            }
         }
-        self.unconfirmed = None;
-        Ok(())
+        // Not lost, so of no class that says so.
+        anyhow::bail!(
+            "{}: the writer lease kept changing while it was being renewed, though nobody took it -- renew it again",
+            self.root
+        );
     }
 
     /// Gives the lease up, so another writer doesn't have to wait out the TTL.
@@ -453,23 +485,30 @@ it can't be opened as the only writer; open it read-only to read it",
         }
     }
 
-    /// Recognises its own record by etag, not by holder: a restarted process has
-    /// the id of the one it replaced, and freeing its lease would hand the table
-    /// to a third one while it writes.
+    /// Recognises its own record by the id it drew, not by holder: a restarted
+    /// process has the id of the one it replaced, and freeing its lease would hand
+    /// the table to a third one while it writes.
     ///
-    /// Conditional on that etag, so a conflict is someone else's lease. Written
-    /// over and not deleted: see [`LeaseRecord`].
+    /// Written over and not deleted: see [`LeaseRecord`].
     async fn try_release(&mut self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         let key = lease_key(&self.root);
-        self.settle_unconfirmed(backend, &key).await?;
-        let Some(etag) = self.etag.as_deref() else {
-            return Ok(());
-        };
-        let released = LeaseRecord::released(self.generation, self.last_opened);
-        let _ = backend
-            .put_cas(&key, seal(cipher, &key, &released)?, Some(etag))
-            .await?;
-        Ok(())
+        let released = self.record().released();
+        for _ in 0..MAX_STORE_ATTEMPTS {
+            let sealed = seal(cipher, &key, &released)?;
+            if backend.put_cas(&key, sealed, Some(&self.etag)).await? == Cas::Ok {
+                return Ok(());
+            }
+            let (stored, etag) = get_json_uncached::<LeaseRecord>(backend, &key, cipher).await?;
+            match etag {
+                Some(etag) if stored.acquisition_id == self.acquisition_id && stored != released => self.etag = etag,
+                // Someone else's, or released by a request reported as a conflict.
+                _ => return Ok(()),
+            }
+        }
+        anyhow::bail!(
+            "{}: the writer lease kept changing while it was being released",
+            self.root
+        )
     }
 
     /// Whether this holder still believes the lease is good, from the local
@@ -505,9 +544,7 @@ it can't be opened as the only writer; open it read-only to read it",
     pub async fn current(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<Option<LeaseRecord>> {
         // Asked about a lease other processes replace, which no cache hears of.
         let (record, etag) = get_json_uncached::<LeaseRecord>(backend, &lease_key(root), cipher).await?;
-        Ok(etag
-            .filter(|_| record != LeaseRecord::released(record.generation, record.last_opened))
-            .map(|_| record))
+        Ok(etag.filter(|_| record != record.released()).map(|_| record))
     }
 }
 

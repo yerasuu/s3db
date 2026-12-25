@@ -727,6 +727,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   `LeaseRecord::generation` is now the time of the acquisition in milliseconds, or
   one more than the last if that isn't later. Tables of v0.7.x go on from there.
   Better not delete it at all: an expired lease is taken over anyway.
+- `Table::open`, `WriterLease::acquire` and the renewal of an expired lease no longer
+  fail with a `Conflict`, or give the lease up for lost, when all that changed it
+  meanwhile was `key_rotation::reencrypt` sealing it again. The stored lease has a
+  new field for it, a random id per acquisition, which v0.7.x ignores.
 
 ### New APIs
 

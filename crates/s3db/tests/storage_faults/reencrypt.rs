@@ -4,9 +4,10 @@
 use crate::faulty::{Fault, Faulty, Op, Unconditional};
 use s3db::gc::sweep;
 use s3db::key_rotation::{KeyRing, ReencryptReport, SkipReason, get_or_create_keyring, reencrypt, rotate};
+use s3db::lsm::WriterLease;
 use s3db::{
-    Backend, Cas, Cipher, Collection, ErrorKind, GcConfig, LocalEngine, LocalParams, PurgeState, RedbBackend,
-    Tombstone, get_json, list_all_keys, put_json,
+    Backend, Cas, Cipher, Collection, ErrorKind, GcConfig, LocalEngine, LocalParams, PurgeState, RedbBackend, Table,
+    TableConfig, Tombstone, WriterAccess, get_json, list_all_keys, put_json,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -473,4 +474,101 @@ async fn a_sweep_without_the_new_key_leaves_the_delete_pending() {
     assert_eq!(value(&backend, &ring, &PLAIN, "a").await, Some(1));
     sweep_now(&backend, &ring.cipher().unwrap(), &PLAIN).await;
     assert_eq!(value(&backend, &ring, &PLAIN, "a").await, None);
+}
+
+const LEASE: &str = "t/WRITER-LEASE.json";
+const TTL: Duration = Duration::from_secs(600);
+
+fn table_config(backend: &Arc<Faulty>, ring: &KeyRing, dir: &Path) -> TableConfig {
+    TableConfig::new(backend.clone(), ring.cipher().unwrap(), "t", dir.join("t.wal"))
+}
+
+/// A table whose lease nobody holds, stored under a key that has been rotated.
+async fn closed_table(dir: &Path) -> (Arc<Faulty>, KeyRing) {
+    let (backend, _) = Faulty::new(&dir.join("bucket"));
+    let mut ring = get_or_create_keyring(backend.as_ref(), "p1", &HashMap::new())
+        .await
+        .unwrap();
+    let table = Table::open(table_config(&backend, &ring, dir), WriterAccess::SingleProcess).await;
+    table.unwrap().put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
+    rotate(backend.as_ref(), &mut ring, "p2").await.unwrap();
+    (backend, ring)
+}
+
+/// Another process rewrites the bucket, the lease included, right before the
+/// next write of the lease.
+fn reencrypt_before_the_next_lease_write(backend: &Arc<Faulty>, ring: &Arc<KeyRing>) {
+    let (other, ring) = (backend.sibling(), ring.clone());
+    let rewrite = async move { assert!(run(&other, &ring).await.unwrap().rewritten > 0) };
+    backend.next(Op::Put, LEASE, Fault::After(Box::pin(rewrite)));
+}
+
+#[tokio::test]
+async fn a_table_opens_while_its_lease_is_rewritten() {
+    for leased in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, ring) = closed_table(dir.path()).await;
+        let ring = Arc::new(ring);
+        let cipher = ring.cipher().unwrap();
+        reencrypt_before_the_next_lease_write(&backend, &ring);
+
+        let access = match leased {
+            true => WriterAccess::Leased(
+                WriterLease::acquire(backend.as_ref(), &cipher, "t", "a", TTL)
+                    .await
+                    .unwrap(),
+            ),
+            false => WriterAccess::SingleProcess,
+        };
+        let table = Table::open(table_config(&backend, &ring, dir.path()), access)
+            .await
+            .unwrap_or_else(|e| panic!("leased: {leased}: {e:#}"));
+        assert!(!backend.has_faults());
+        table.flush().await.unwrap().unwrap();
+        table.renew_lease().await.unwrap();
+        assert_eq!(table.get(b"k").await.unwrap(), Some(b"v".to_vec()));
+    }
+}
+
+/// It expired, so `reencrypt` didn't take it for one in use; but nobody took it.
+#[tokio::test]
+async fn a_late_renewal_finds_its_lease_rewritten_and_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, mut ring) = closed_table(dir.path()).await;
+    let b = backend.as_ref();
+    let mut lease = WriterLease::acquire(b, &ring.cipher().unwrap(), "t", "a", Duration::ZERO)
+        .await
+        .unwrap();
+    rotate(b, &mut ring, "p3").await.unwrap();
+    let ring = Arc::new(ring);
+    reencrypt_before_the_next_lease_write(&backend, &ring);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let cipher = ring.cipher().unwrap();
+    lease.renew(b, &cipher).await.unwrap();
+    assert!(!backend.has_faults());
+    let current = WriterLease::current(b, &cipher, "t").await.unwrap().unwrap();
+    assert_eq!(current.holder_id, "a");
+    lease.release(b, &cipher).await;
+    assert_eq!(WriterLease::current(b, &cipher, "t").await.unwrap(), None);
+}
+
+/// The rewrite is no cover for someone who took the lease as well.
+#[tokio::test]
+async fn a_lease_taken_after_it_was_rewritten_is_not_acquired() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, ring) = closed_table(dir.path()).await;
+    let ring = Arc::new(ring);
+    let cipher = ring.cipher().unwrap();
+    let (other, other_ring, other_cipher) = (backend.sibling(), ring.clone(), cipher.clone());
+    let overtake = async move {
+        run(&other, &other_ring).await.unwrap();
+        // With the same id, as a process configured alike.
+        let taken = WriterLease::acquire(other.as_ref(), &other_cipher, "t", "a", TTL).await;
+        taken.unwrap();
+    };
+    backend.next(Op::Put, LEASE, Fault::After(Box::pin(overtake)));
+
+    let refused = WriterLease::acquire(backend.as_ref(), &cipher, "t", "a", TTL).await;
+    assert_eq!(ErrorKind::of(&refused.unwrap_err()), ErrorKind::Conflict);
 }
