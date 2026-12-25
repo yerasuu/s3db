@@ -1,12 +1,14 @@
 //! `s3db-inspect compat`: [`s3db::compat`] from a shell.
 
+use super::Encryption;
 use super::shared::printable;
 use anyhow::{Context, Result, bail};
+use s3db::cipher::SealedWith;
 use s3db::compat::{
     ApplyOptions, ApplyReport, CheckOptions, CheckReport, HashedIndex, Step, StepOutcome, apply, check, config,
 };
 use s3db::index::Segment;
-use s3db::{Backend, Cipher, CipherAlgorithm, Collection, IndexHasher, MultiIndex, SecondaryIndex};
+use s3db::{Backend, Cipher, CipherAlgorithm, Collection, EncryptionMode, IndexHasher, MultiIndex, SecondaryIndex};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,12 +40,12 @@ struct Args {
     steps: Option<Vec<Step>>,
     collections: Vec<Collection>,
     indexes: Vec<IndexSpec>,
-    algorithm: CipherAlgorithm,
+    algorithm: Option<CipherAlgorithm>,
     max_age: Option<Duration>,
     max_object_bytes: Option<u64>,
 }
 
-pub async fn run(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
+pub async fn run(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[String]) -> Result<()> {
     let (command, flags) = operands.split_first().context("compat needs check, apply or config")?;
     let command = match command.as_str() {
         "check" => Command::Check,
@@ -52,12 +54,12 @@ pub async fn run(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> 
     };
     // Before the key is derived, so that a mistake costs nothing.
     let args = parse(command, flags)?;
-    let has_passphrase = std::env::var_os("S3DB_PASSPHRASE").is_some();
+    let has_key = encryption == Encryption::Disabled || std::env::var_os("S3DB_PASSPHRASE").is_some();
     match command {
         // It also works without the key, on what needs none.
         Command::Check => {
-            let cipher = match has_passphrase {
-                true => Some(super::cipher_for(backend).await?),
+            let cipher = match has_key {
+                true => Some(super::cipher_for(backend, encryption).await?),
                 false => None,
             };
             let options = CheckOptions::default()
@@ -68,11 +70,50 @@ pub async fn run(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> 
             Ok(())
         }
         Command::Apply => {
-            if !has_passphrase {
+            if !has_key {
                 bail!("S3DB_PASSPHRASE is not set: compat apply needs the bucket's key");
             }
-            let cipher = super::cipher_with(backend, args.algorithm).await?;
+            let cipher = super::cipher_with(backend, encryption, args.algorithm.unwrap_or_default()).await?;
+            if let Some(algorithm) = args.algorithm
+                && cipher.mode() != (EncryptionMode::Enabled { algorithm })
+            {
+                bail!(
+                    "--algorithm can't be chosen for this bucket: one with key rotation is always sealed with \
+                     x_cha_cha20_poly1305, and an unencrypted one with nothing"
+                );
+            }
+            if cipher.mode() == EncryptionMode::Disabled {
+                ensure_nothing_encrypted(backend.as_ref()).await?;
+            }
             apply_steps(backend.as_ref(), &cipher, args).await
+        }
+    }
+}
+
+/// An encrypted bucket that lost its config looks like an unencrypted one, and
+/// the steps would leave records in the clear in it.
+async fn ensure_nothing_encrypted(backend: &dyn Backend) -> Result<()> {
+    /// Enough of an object to tell its format.
+    const HEAD_LEN: u64 = 64;
+    let mut after: Option<String> = None;
+    loop {
+        let page = backend.list_page("", after.as_deref(), super::PAGE).await?;
+        for (key, size) in &page.entries {
+            // An SSTable is sealed by parts, so its first bytes aren't a format.
+            if *size == 0 || key.ends_with(".sst") || super::is_local_leftover(key) {
+                continue;
+            }
+            let head = backend.get_range(key, 0, HEAD_LEN.min(*size)).await?;
+            if Cipher::sealed_format(&head).is_some_and(|format| format.sealed_with != SealedWith::Nothing) {
+                bail!(
+                    "{key} is encrypted, so this isn't an unencrypted bucket: if it lost its {}, restore that first",
+                    s3db::bootstrap::ENCRYPTION_META_KEY
+                );
+            }
+        }
+        match page.next_after {
+            Some(next) => after = Some(next),
+            None => return Ok(()),
         }
     }
 }
@@ -104,8 +145,9 @@ fn parse(command: Command, flags: &[String]) -> Result<Args> {
             (Command::Apply, "--algorithm") => {
                 let name = value()?;
                 // The names a config file has for them.
-                args.algorithm = serde_json::from_value(serde_json::Value::String(name.to_string()))
+                let algorithm = serde_json::from_value(serde_json::Value::String(name.to_string()))
                     .with_context(|| format!("unknown algorithm {name:?}: x_cha_cha20_poly1305 or aes256_gcm"))?;
+                args.algorithm = Some(algorithm);
             }
             (Command::Apply, "--max-age-secs") => {
                 let seconds = value()?.parse().context("--max-age-secs takes a number of seconds")?;
@@ -223,6 +265,9 @@ async fn apply_steps(backend: &dyn Backend, cipher: &Cipher, args: Args) -> Resu
     }
     if !hashes_indexes && !args.indexes.is_empty() {
         bail!("--index is for the hash-indexes step, which only runs when --steps names it");
+    }
+    if hashes_indexes && cipher.mode() == EncryptionMode::Disabled {
+        bail!("the hash-indexes step needs an encrypted bucket: in this one its secret would be stored in the clear");
     }
 
     let mut report = apply(backend, cipher, &options).await?;

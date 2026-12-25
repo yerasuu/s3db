@@ -49,7 +49,16 @@ struct Output {
 }
 
 fn run(root: &std::path::Path, passphrase: Option<&str>, args: &[&str]) -> Output {
+    run_with(root, passphrase, None, args)
+}
+
+/// `retired` is what `S3DB_RETIRED_PASSPHRASES` holds.
+fn run_with(root: &std::path::Path, passphrase: Option<&str>, retired: Option<&str>, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_s3db-inspect"));
+    match retired {
+        Some(value) => command.env("S3DB_RETIRED_PASSPHRASES", value),
+        None => command.env_remove("S3DB_RETIRED_PASSPHRASES"),
+    };
     command.arg("--local").arg(root).args(args);
     match passphrase {
         Some(value) => command.env("S3DB_PASSPHRASE", value),
@@ -880,4 +889,172 @@ async fn compat_takes_names_that_hold_a_comma() {
         hashed.stdout,
         hashed.stderr
     );
+}
+
+const NEXT_PASSPHRASE: &str = "the passphrase after rotating";
+
+#[tokio::test]
+async fn a_bucket_with_key_rotation_is_opened_with_its_retired_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = backend(dir.path());
+    let mut ring = s3db::key_rotation::get_or_create_keyring(&backend, PASSPHRASE, &Default::default())
+        .await
+        .unwrap();
+    let retired_id = ring.active_key_id().to_string();
+    let before = ring.cipher().unwrap();
+    for name in ["w0", "gone"] {
+        let _ = WIDGETS
+            .put(&backend, &before, name, &Widget { count: 5 }, None)
+            .await
+            .unwrap();
+    }
+    let (sealed, _) = backend.get("widgets/w0.json").await.unwrap();
+    let _ = backend.put_cas("moved.json", sealed, None).await.unwrap();
+    s3db::key_rotation::rotate(&backend, &mut ring, NEXT_PASSPHRASE)
+        .await
+        .unwrap();
+    let after = ring.cipher().unwrap();
+    let _ = WIDGETS
+        .put(&backend, &after, "w1", &Widget { count: 6 }, None)
+        .await
+        .unwrap();
+    let config = backend.get(".conf/encryption.json").await.unwrap().0;
+
+    let retired = serde_json::json!({ &retired_id: PASSPHRASE }).to_string();
+    let inspect = |args: &[&str]| run_with(dir.path(), Some(NEXT_PASSPHRASE), Some(&retired), args);
+
+    let missing = run(dir.path(), Some(NEXT_PASSPHRASE), &["get", "widgets/w1.json"]);
+    assert!(!missing.success);
+    assert!(missing.stderr.contains(&retired_id), "{}", missing.stderr);
+    assert!(
+        missing.stderr.contains("S3DB_RETIRED_PASSPHRASES"),
+        "{}",
+        missing.stderr
+    );
+    // The value holds passphrases, so an error can't quote it.
+    let malformed = run_with(
+        dir.path(),
+        Some(NEXT_PASSPHRASE),
+        Some("\"a secret\""),
+        &["get", "widgets/w1.json"],
+    );
+    assert!(
+        !malformed.success && !malformed.stderr.contains("a secret"),
+        "{}",
+        malformed.stderr
+    );
+
+    for (key, count) in [("widgets/w0.json", 5), ("widgets/w1.json", 6)] {
+        let get = inspect(&["get", key]);
+        assert!(get.stdout.contains(&format!("\"count\": {count}")), "{}", get.stderr);
+    }
+    let rebound = inspect(&["rebind", "moved.json", "--from", "widgets/w0.json", "--apply"]);
+    assert!(rebound.success, "{}", rebound.stderr);
+    let (moved, _) = backend.get("moved.json").await.unwrap();
+    assert!(ring.active_only().open("moved.json", &moved).is_ok());
+    let verify = inspect(&["verify", ""]);
+    assert!(verify.success, "{}{}", verify.stdout, verify.stderr);
+
+    let checked = inspect(&["compat", "check"]);
+    assert!(checked.success, "{}{}", checked.stdout, checked.stderr);
+    let applied = inspect(&["compat", "apply", "--collections", "widgets"]);
+    assert!(applied.success, "{}{}", applied.stdout, applied.stderr);
+    let aes = inspect(&["compat", "apply", "--algorithm", "aes256_gcm"]);
+    assert!(!aes.success && aes.stderr.contains("--algorithm"), "{}", aes.stderr);
+    assert_eq!(backend.get(".conf/encryption.json").await.unwrap().0, config);
+}
+
+#[tokio::test]
+async fn an_unencrypted_bucket_is_only_opened_when_said_to_be_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = backend(dir.path());
+    let plain = s3db::Cipher::disabled();
+    let _ = WIDGETS
+        .put(&backend, &plain, "w0", &Widget { count: 5 }, None)
+        .await
+        .unwrap();
+
+    let unsaid = run(dir.path(), Some(PASSPHRASE), &["get", "widgets/w0.json"]);
+    assert!(!unsaid.success);
+    assert!(unsaid.stderr.contains("--unencrypted"), "{}", unsaid.stderr);
+
+    let get = run(dir.path(), None, &["--unencrypted", "get", "widgets/w0.json"]);
+    assert!(get.stdout.contains("\"count\": 5"), "{}{}", get.stdout, get.stderr);
+    let verify = run(dir.path(), None, &["--unencrypted", "verify", ""]);
+    assert!(verify.success, "{}{}", verify.stdout, verify.stderr);
+    let checked = run(dir.path(), None, &["--unencrypted", "compat", "check"]);
+    assert!(checked.success, "{}{}", checked.stdout, checked.stderr);
+    assert!(!checked.stdout.contains("records weren't opened"), "{}", checked.stdout);
+    let applied = run(
+        dir.path(),
+        None,
+        &["--unencrypted", "compat", "apply", "--collections", "widgets"],
+    );
+    assert!(applied.success, "{}{}", applied.stdout, applied.stderr);
+    // The secret would be stored in the clear.
+    let hashed = run(
+        dir.path(),
+        None,
+        &[
+            "--unencrypted",
+            "compat",
+            "apply",
+            "--steps",
+            "hash-indexes",
+            "--index",
+            "secondary:idx/email,from=raw",
+        ],
+    );
+    assert!(
+        !hashed.success && hashed.stderr.contains("encrypted bucket"),
+        "{}",
+        hashed.stderr
+    );
+    assert_eq!(backend.get(".conf/index-hash.json").await.unwrap().1, None);
+    assert_eq!(backend.get(".conf/encryption.json").await.unwrap().1, None);
+}
+
+async fn contents(backend: &LocalBackend) -> Vec<(String, Vec<u8>)> {
+    let mut contents = Vec::new();
+    for (key, _) in backend.list_prefix("").await.unwrap() {
+        let (object, _) = backend.get(&key).await.unwrap();
+        contents.push((key, object));
+    }
+    contents.sort();
+    contents
+}
+
+/// Taken for an unencrypted one, it would be written to in the clear.
+#[tokio::test]
+async fn an_encrypted_bucket_is_not_opened_as_unencrypted() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    for command in [
+        &["get", "widgets/w0.json"][..],
+        &["compat", "apply"],
+        &["compat", "check"],
+    ] {
+        let out = run(dir.path(), None, &[&["--unencrypted"], command].concat());
+        assert!(!out.success, "{command:?}: {}", out.stdout);
+        assert!(out.stderr.contains("encryption enabled"), "{}", out.stderr);
+    }
+
+    // Nor does one that lost its config get anything written in the clear.
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compat/v0.7.1/files-xchacha");
+    copy_dir(&fixture, dir.path());
+    let backend = backend(dir.path());
+    let _ = backend.delete(".conf/encryption.json").await.unwrap();
+    let before = contents(&backend).await;
+    let args = [
+        "--unencrypted",
+        "compat",
+        "apply",
+        "--max-age-secs",
+        "0",
+        "--collections",
+    ];
+    let out = run(dir.path(), None, &[&args[..], &["users,items"]].concat());
+    assert!(!out.success && out.stderr.contains("is encrypted"), "{}", out.stderr);
+    assert_eq!(contents(&backend).await, before, "{}{}", out.stdout, out.stderr);
 }

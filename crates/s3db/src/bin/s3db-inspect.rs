@@ -11,17 +11,16 @@
 //! `.conf/encryption.json`. `compat apply` runs the steps of
 //! [`s3db::compat::apply`], and deletes only with `--delete`.
 //!
-//! The commands that decrypt (`rebind` among them) work only on a single-key
-//! bucket with encryption enabled: not on a `key_rotation` keyring one, nor on
-//! one written with encryption disabled. In particular it opens the
-//! bucket's cipher with [`s3db::bootstrap::open_cipher_with_algorithm`], never
-//! `get_or_create_cipher`: a mistyped path must fail, not become a freshly
-//! initialized empty bucket whose encryption config was written by a command
-//! that was only meant to look at it.
+//! The commands that decrypt open single-key buckets and `key_rotation` ones,
+//! told apart by their `.conf/encryption.json`. A bucket without that object is
+//! refused unless `--unencrypted` says that it never had one: a mistyped path
+//! must fail, not become a freshly initialized empty bucket whose encryption
+//! config was written by a command that was only meant to look at it, and a
+//! bucket that lost its config must not be written to in the clear.
 //!
-//! The passphrase, which `rebind` and `migrate-bootstrap` need too, comes from
-//! `S3DB_PASSPHRASE` and never from an argument: an
-//! argument lands in shell history and in every `ps` listing on the machine.
+//! The passphrases, which `rebind` and `migrate-bootstrap` need too, come from
+//! `S3DB_PASSPHRASE` and `S3DB_RETIRED_PASSPHRASES` and never from an argument:
+//! an argument lands in shell history and in every `ps` listing on the machine.
 
 #[path = "shared/compat.rs"]
 mod compat;
@@ -30,12 +29,13 @@ mod msgpack;
 mod shared;
 
 use anyhow::{Context, Result, anyhow, bail};
-use s3db::{Backend, BackendConfig, Cipher, CipherAlgorithm, Collection, build_backend};
+use s3db::{Backend, BackendConfig, Cipher, CipherAlgorithm, Collection, EncryptionMode, build_backend};
 use shared::printable;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 const USAGE: &str = "\
-usage: s3db-inspect [--local <dir> | --config <file.json>] <command> [args]
+usage: s3db-inspect (--local <dir> | --config <file.json>) [--unencrypted] <command> [args]
 
 commands:
   ls <prefix> [limit]     list keys and sizes under a prefix
@@ -102,10 +102,28 @@ indexes, for hash-indexes:
 backend:
   --local <dir>           a `local` driver directory, of either engine
   --config <file.json>    a serialized BackendConfig ({\"driver\": \"s3\", ...})
+  --unencrypted           the bucket was written with encryption disabled. Refused
+                          if it has a .conf/encryption.json. Nothing in such a
+                          bucket shows whether an object was altered, so `verify`
+                          only tells that each can be read
 
 environment:
-  S3DB_PASSPHRASE         required for `get`/`names`/`schema`/`verify`
+  S3DB_PASSPHRASE         the bucket's passphrase, for every command that opens
+                          objects: get, schema, verify, rebind, migrate-bootstrap
+                          and compat apply. In a bucket with key rotation, that of
+                          the active key
+  S3DB_RETIRED_PASSPHRASES
+                          with key rotation, those of the retired keys the bucket
+                          still lists: {\"<key id>\": \"<passphrase>\", ...}
 ";
+
+/// Whether the bucket is encrypted, as the caller says: without its config, one
+/// that isn't looks like one that lost it.
+#[derive(Clone, Copy, PartialEq)]
+enum Encryption {
+    Enabled,
+    Disabled,
+}
 
 /// Keys per page while listing or verifying.
 const PAGE: usize = 500;
@@ -139,6 +157,10 @@ async fn run() -> Result<()> {
         return compat::convert_config(path);
     }
     let (backend, rest) = parse_backend(&args).await?;
+    let (encryption, rest) = match rest.split_first() {
+        Some((flag, rest)) if flag == "--unencrypted" => (Encryption::Disabled, rest),
+        _ => (Encryption::Enabled, rest),
+    };
     let Some((command, operands)) = rest.split_first() else {
         bail!("{USAGE}");
     };
@@ -146,14 +168,14 @@ async fn run() -> Result<()> {
     match command.as_str() {
         "ls" => ls(&backend, operands).await,
         "count" => count(&backend, operands).await,
-        "get" => get(&backend, operands).await,
+        "get" => get(&backend, encryption, operands).await,
         "names" => names(&backend, operands).await,
-        "schema" => schema(&backend, operands).await,
-        "verify" => verify(&backend, operands).await,
+        "schema" => schema(&backend, encryption, operands).await,
+        "verify" => verify(&backend, encryption, operands).await,
         "rm" => rm(&backend, operands).await,
-        "rebind" => rebind(&backend, operands).await,
+        "rebind" => rebind(&backend, encryption, operands).await,
         "migrate-bootstrap" => migrate_bootstrap(&backend, operands).await,
-        "compat" => compat::run(&backend, operands).await,
+        "compat" => compat::run(&backend, encryption, operands).await,
         "--help" | "-h" | "help" => {
             println!("{USAGE}");
             Ok(())
@@ -198,15 +220,51 @@ async fn local_backend(dir: &str) -> Result<Arc<dyn Backend>> {
 /// Opens the bucket's cipher. Separate from [`parse_backend`] because half
 /// these commands never need it, and a listing shouldn't fail for want of a
 /// passphrase.
-async fn cipher_for(backend: &Arc<dyn Backend>) -> Result<Cipher> {
-    cipher_with(backend, CipherAlgorithm::default()).await
+async fn cipher_for(backend: &Arc<dyn Backend>, encryption: Encryption) -> Result<Cipher> {
+    cipher_with(backend, encryption, CipherAlgorithm::default()).await
 }
 
-/// [`cipher_for`], sealing what it writes with `algorithm`.
-async fn cipher_with(backend: &Arc<dyn Backend>, algorithm: CipherAlgorithm) -> Result<Cipher> {
+/// [`cipher_for`], sealing what it writes with `algorithm` where the bucket
+/// allows a choice: one with key rotation doesn't, and [`Cipher::mode`] tells.
+async fn cipher_with(backend: &Arc<dyn Backend>, encryption: Encryption, algorithm: CipherAlgorithm) -> Result<Cipher> {
+    if encryption == Encryption::Disabled {
+        // With this mode it creates nothing, and refuses a bucket with a config.
+        return s3db::bootstrap::get_or_create_cipher_for(backend.as_ref(), EncryptionMode::Disabled, "").await;
+    }
     let passphrase = std::env::var("S3DB_PASSPHRASE")
         .context("S3DB_PASSPHRASE is not set (it is read from the environment, never from an argument)")?;
+    let (config, etag) = backend.get(s3db::bootstrap::ENCRYPTION_META_KEY).await?;
+    if etag.is_none() {
+        bail!(
+            "this bucket has no {}: it was never bootstrapped, the path is wrong, or it was deleted. Only if it was written with \
+             encryption disabled, give --unencrypted before the command",
+            s3db::bootstrap::ENCRYPTION_META_KEY
+        );
+    }
+    let has_key_rotation =
+        serde_json::from_slice::<serde_json::Value>(&config).is_ok_and(|config| config.get("keys").is_some());
+    if has_key_rotation {
+        return keyring_cipher(backend, &passphrase).await;
+    }
     s3db::bootstrap::open_cipher_with_algorithm(backend.as_ref(), algorithm, &passphrase).await
+}
+
+/// The cipher of a bucket with key rotation, whose config was just read. Hence
+/// `get_or_create_keyring` finds it, and if it went in between it refuses to make
+/// another over the objects.
+async fn keyring_cipher(backend: &Arc<dyn Backend>, passphrase: &str) -> Result<Cipher> {
+    const RETIRED: &str = "S3DB_RETIRED_PASSPHRASES";
+    let retired: HashMap<String, String> = match std::env::var(RETIRED) {
+        // The error would quote what is there, which is a passphrase.
+        Ok(json) => serde_json::from_str(&json)
+            .map_err(|_| anyhow!("{RETIRED} isn't a JSON object of passphrases by key id"))?,
+        Err(std::env::VarError::NotPresent) => HashMap::new(),
+        Err(std::env::VarError::NotUnicode(_)) => bail!("{RETIRED} isn't valid UTF-8"),
+    };
+    let ring = s3db::key_rotation::get_or_create_keyring(backend.as_ref(), passphrase, &retired)
+        .await
+        .with_context(|| format!("opening a bucket with key rotation (retired passphrases come from {RETIRED})"))?;
+    ring.cipher()
 }
 
 fn operand<'a>(operands: &'a [String], index: usize, what: &str) -> Result<&'a str> {
@@ -256,7 +314,7 @@ async fn count(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
     Ok(())
 }
 
-async fn get(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
+async fn get(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[String]) -> Result<()> {
     let key = operand(operands, 0, "<key>")?;
     let (sealed, etag) = backend.get(key).await?;
     if etag.is_none() {
@@ -283,7 +341,7 @@ async fn get(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
         );
     }
 
-    let cipher = cipher_for(backend).await?;
+    let cipher = cipher_for(backend, encryption).await?;
     let plain = cipher.open(key, &sealed).with_context(|| format!("decrypting {key}"))?;
     match msgpack::from_slice::<serde_json::Value>(&plain) {
         Ok(value) => println!("{}", printable_lines(&serde_json::to_string_pretty(&value)?)),
@@ -320,9 +378,9 @@ async fn names(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
     Ok(())
 }
 
-async fn schema(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
+async fn schema(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[String]) -> Result<()> {
     let prefix = operand(operands, 0, "<collection>")?;
-    let cipher = cipher_for(backend).await?;
+    let cipher = cipher_for(backend, encryption).await?;
     let collection = Collection::new_owned(prefix.trim_end_matches('/').to_string());
     let state = s3db::migrate::schema_state(backend.as_ref(), &cipher, &collection).await?;
     println!("version: {}", state.version);
@@ -342,9 +400,9 @@ async fn schema(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
     Ok(())
 }
 
-async fn verify(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
+async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[String]) -> Result<()> {
     let prefix = operand(operands, 0, "<prefix>")?;
-    let cipher = cipher_for(backend).await?;
+    let cipher = cipher_for(backend, encryption).await?;
 
     let mut checked = 0u64;
     let mut failed = 0u64;
@@ -559,7 +617,7 @@ fn algorithm_of(sealed: &[u8]) -> CipherAlgorithm {
 ///
 /// Dry run unless `--apply`: it reports whether the object opens under the
 /// old key, which is also the check that the old key was guessed right.
-async fn rebind(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
+async fn rebind(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[String]) -> Result<()> {
     let key = operand(operands, 0, "<key>")?;
     let from = operands
         .iter()
@@ -571,7 +629,7 @@ async fn rebind(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
 
     let (sealed, etag) = backend.get(key).await?;
     let etag = etag.with_context(|| format!("{key} doesn't exist"))?;
-    let cipher = cipher_with(backend, algorithm_of(&sealed)).await?;
+    let cipher = cipher_with(backend, encryption, algorithm_of(&sealed)).await?;
     if cipher.open(key, &sealed).is_ok() {
         println!("{key}: already sealed under its own key, nothing to do");
         return Ok(());

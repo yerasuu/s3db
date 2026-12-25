@@ -852,6 +852,12 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 
 ### Encryption
 
+- `s3db-inspect` opens buckets with key rotation: `S3DB_PASSPHRASE` is that of
+  the active key, and `S3DB_RETIRED_PASSPHRASES` holds those of the retired ones
+  as JSON (`{"<key id>": "<passphrase>"}`). It opens one written with encryption
+  disabled if `--unencrypted` goes before the command, and refuses that flag in a
+  bucket with a `.conf/encryption.json`. `compat apply` also refuses it if it
+  finds an encrypted object.
 - `s3db-inspect rebind` writes an object back with the algorithm it was sealed
   with. It always used XChaCha20-Poly1305, also in a bucket that uses AES-256-GCM.
 - `get_or_create_cipher*` and `get_or_create_keyring*`: of several instances
