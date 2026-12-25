@@ -95,20 +95,22 @@ async fn a_rehash_that_loses_every_write_is_a_conflict() {
 async fn a_secret_that_keeps_appearing_and_disappearing_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
-    for round in 0..5 {
-        let other = backend.sibling();
+    // A secret that opens: one that didn't would be damage, not contention.
+    IndexHasher::get_or_create(backend.as_ref(), &cipher).await.unwrap();
+    let secret = backend.get(INDEX_HASH_KEY).await.unwrap().0;
+    let _ = backend.delete(INDEX_HASH_KEY).await.unwrap();
+    for _ in 0..5 {
+        let (other, secret) = (backend.sibling(), secret.clone());
         let appear = async move {
-            let _ = other.put_cas(INDEX_HASH_KEY, b"other".to_vec(), None).await.unwrap();
+            let _ = other.put_cas(INDEX_HASH_KEY, secret, None).await.unwrap();
         };
         backend.next(Op::Put, INDEX_HASH_KEY, Fault::After(appear.boxed()));
-        // Read once at the start, then after the write it lost.
-        if round > 0 {
-            let other = backend.sibling();
-            let disappear = async move {
-                let _ = other.delete(INDEX_HASH_KEY).await.unwrap();
-            };
-            backend.next(Op::Get, INDEX_HASH_KEY, Fault::After(disappear.boxed()));
-        }
+        // Every read, the first one too, finds it gone again.
+        let other = backend.sibling();
+        let disappear = async move {
+            let _ = other.delete(INDEX_HASH_KEY).await.unwrap();
+        };
+        backend.next(Op::Get, INDEX_HASH_KEY, Fault::After(disappear.boxed()));
     }
     let error = IndexHasher::get_or_create(backend.as_ref(), &cipher).await.unwrap_err();
     assert_kind(&error, ErrorKind::Conflict);

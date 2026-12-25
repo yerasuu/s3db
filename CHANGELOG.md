@@ -886,6 +886,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   `get_range` that overflows. Index hashing on an unencrypted bucket and a
   `TableLocation` naming no registered backend are `ErrorKind::Config`, and
   `bulk_load_with_etags` into a table that has rows is `ErrorKind::Conflict`.
+- The index hash secret: missing is `ErrorKind::NotFound`, one of the wrong
+  shape `ErrorKind::Corrupt`, and a handle a rehash has left behind
+  `ErrorKind::Conflict`.
 
 ### New APIs
 

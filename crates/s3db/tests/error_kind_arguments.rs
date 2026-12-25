@@ -3,9 +3,9 @@
 use s3db::config::{LocalEngine, LocalParams, S3Params};
 use s3db::lsm::TableLocation;
 use s3db::{
-    Backend, BackendRegistry, Cas, Cipher, CipherAlgorithm, Collection, ErrorKind, IndexHasher, LocalBackend,
-    PointerPut, RedbBackend, RowPut, S3Backend, SecondaryIndex, Segment, ShardedIndex, Table, TableConfig,
-    WriterAccess, WriterLease, put_json, put_with_index,
+    Backend, BackendRegistry, Cas, Cipher, CipherAlgorithm, Collection, ErrorKind, INDEX_HASH_KEY, IndexHasher,
+    LocalBackend, PointerPut, RecordFormat, RedbBackend, RowPut, S3Backend, SecondaryIndex, Segment, ShardedIndex,
+    Table, TableConfig, WriterAccess, WriterLease, put_json, put_with_index,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -140,4 +140,31 @@ async fn a_bulk_load_into_a_table_with_rows_is_a_conflict() {
     backend.bulk_load_with_etags(rows.clone(), 1).await.unwrap();
     let error = backend.bulk_load_with_etags(rows, 1).await.unwrap_err();
     assert_kind(&error, ErrorKind::Conflict);
+}
+
+#[tokio::test]
+async fn an_index_hash_secret_that_is_missing_stale_or_broken_is_told_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = (files(dir.path()), cipher());
+    let error = IndexHasher::open(&backend, &cipher).await.unwrap_err();
+    assert_kind(&error, ErrorKind::NotFound);
+    let error = IndexHasher::begin_rehash(&backend, &cipher).await.unwrap_err();
+    assert_kind(&error, ErrorKind::NotFound);
+
+    let first = IndexHasher::get_or_create(&backend, &cipher).await.unwrap();
+    IndexHasher::begin_rehash(&backend, &cipher).await.unwrap();
+    IndexHasher::complete_rehash(&backend, &cipher).await.unwrap();
+    let error = first.ensure_current(&backend, &cipher).await.unwrap_err();
+    assert_kind(&error, ErrorKind::Conflict);
+
+    for (length, generation) in [(3, 1), (32, 0)] {
+        let secret = serde_json::json!({
+            "format": RecordFormat::CURRENT, "generation": generation, "key": vec![1u8; length], "issued": 1,
+        });
+        let etag = backend.get(INDEX_HASH_KEY).await.unwrap().1;
+        let written = put_json(&backend, INDEX_HASH_KEY, &secret, etag.as_deref(), &cipher).await;
+        assert_eq!(written.unwrap(), Cas::Ok);
+        let error = IndexHasher::open(&backend, &cipher).await.unwrap_err();
+        assert_kind(&error, ErrorKind::Corrupt);
+    }
 }

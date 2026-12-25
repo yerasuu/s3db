@@ -125,7 +125,9 @@ impl IndexHasher {
 
 async fn existing(backend: &dyn Backend, cipher: &Cipher) -> Result<(Stored, String)> {
     super::ensure_encrypted(cipher)?;
-    read(backend, cipher)
-        .await?
-        .with_context(|| format!("{INDEX_HASH_KEY} does not exist: this bucket has no index hash secret to replace"))
+    read(backend, cipher).await?.ok_or_else(|| {
+        crate::error::ErrorKind::NotFound.tag(anyhow::anyhow!(
+            "{INDEX_HASH_KEY} does not exist: this bucket has no index hash secret to replace"
+        ))
+    })
 }

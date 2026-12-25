@@ -32,9 +32,10 @@
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, EncryptionMode, KEY_LEN};
+use crate::error::ErrorKind;
 use crate::payload::{get_record_or_default, put_json};
 use crate::record_format::RecordFormat;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, KeyInit, Mac};
@@ -174,7 +175,8 @@ impl IndexHasher {
         let stored = current(stored)?;
         // The generation alone would take another bucket's secret for this one.
         if stored.generation != self.generation || stored.segment("", "", b"") != self.segment("", "", b"") {
-            bail!(
+            crate::error::fail!(
+                Conflict,
                 "this IndexHasher is of generation {}, and {INDEX_HASH_KEY} now holds generation {} (a rehash \
                  replaced it, or this one is of a rehash not completed yet): open it again",
                 self.generation,
@@ -249,12 +251,12 @@ fn ensure_encrypted(cipher: &Cipher) -> Result<()> {
 
 async fn open_stored(backend: &dyn Backend, cipher: &Cipher) -> Result<Stored> {
     ensure_encrypted(cipher)?;
-    let (stored, _etag) = read(backend, cipher).await?.with_context(|| {
-        format!(
+    let (stored, _etag) = read(backend, cipher).await?.ok_or_else(|| {
+        ErrorKind::NotFound.tag(anyhow::anyhow!(
             "{INDEX_HASH_KEY} does not exist. Either no index of this bucket was ever hashed (create the secret with \
              IndexHasher::get_or_create) or it was deleted, in which case it has to be restored: a new one would find \
              none of the entries hashed with it."
-        )
+        ))
     })?;
     Ok(stored)
 }
@@ -277,12 +279,15 @@ fn current(stored: &Stored) -> Result<IndexHasher> {
 
 fn hasher(key: &Secret, generation: u32) -> Result<IndexHasher> {
     if key.len() != KEY_LEN {
-        bail!("{INDEX_HASH_KEY}: the secret has the wrong length");
+        crate::error::fail!(Corrupt, "{INDEX_HASH_KEY}: the secret has the wrong length");
     }
     let mac = Hmac::<Sha256>::new_from_slice(key)
-        .map_err(|_| anyhow::anyhow!("{INDEX_HASH_KEY}: the secret can't key a hash"))?;
+        .map_err(|_| ErrorKind::Corrupt.tag(anyhow::anyhow!("{INDEX_HASH_KEY}: the secret can't key a hash")))?;
     if generation < FIRST_GENERATION {
-        bail!("{INDEX_HASH_KEY}: generation {generation} is not one this crate writes");
+        crate::error::fail!(
+            Corrupt,
+            "{INDEX_HASH_KEY}: generation {generation} is not one this crate writes"
+        );
     }
     Ok(IndexHasher {
         mac: Arc::new(mac),
