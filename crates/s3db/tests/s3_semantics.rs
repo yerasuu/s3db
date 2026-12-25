@@ -763,6 +763,15 @@ async fn a_transaction_with_a_key_the_server_rejects_is_undone() {
             assert!(!fake.keys().contains(&"data/good".to_string()), "{code}");
 
             assert_eq!(sweep(&*s3).await, 1, "{code}");
+            // Its own record, kept for the second look `recover_stale` documents.
+            let left = fake.keys();
+            assert!(left.len() == 1 && left[0].starts_with(".conf/txn/"), "{code} {left:?}");
+            let (record, _) = get_json::<serde_json::Value>(&*s3, &left[0], &cipher()).await.unwrap();
+            assert_eq!(
+                (&record["status"], &record["ended"]),
+                (&"Aborting".into(), &true.into())
+            );
+
             assert_eq!(sweep(&*s3).await, 0, "{code}");
             assert_eq!(fake.keys(), Vec::<String>::new(), "{code}");
         }

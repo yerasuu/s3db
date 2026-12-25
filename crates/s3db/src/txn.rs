@@ -678,6 +678,8 @@ async fn give_up_unhashed(backend: &dyn Backend, record_key: &str, record: &TxnR
 ///
 /// The record of what it rolled back stays until a call at least `max_age`
 /// later, which looks at its keys again without counting the transaction again.
+/// So right after a call that returned `Ok(1)` there is still an object under
+/// `.conf/txn/`, with a `max_age` of zero too: it takes a second call to remove it.
 /// Nothing tells a dead process from a stalled one, and a stalled `run` can
 /// still create one key, however late, before it finds out or dies. So unless
 /// the `run` returned, an object with the batch's keys and no values then stays
