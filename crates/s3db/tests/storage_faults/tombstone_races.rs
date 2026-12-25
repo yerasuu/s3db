@@ -2,6 +2,10 @@
 
 use crate::faulty::{Fault, Faulty, Op, Unconditional};
 use futures::future::BoxFuture;
+use s3db::backup::{
+    BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
+};
+use s3db::compat::{ApplyOptions, Step, StepOutcome, apply};
 use s3db::gc::sweep;
 use s3db::{Backend, Cas, Cipher, Collection, GcConfig, GcReport, get_json, put_json};
 use serde_json::Value;
@@ -127,4 +131,182 @@ async fn a_sweep_between_the_ages_of_two_deletes_that_died_keeps_the_newer() {
     assert_eq!(keys(b).await.len(), 1);
     USERS.restore::<u32>(b, &cipher, "a").await.unwrap();
     assert_eq!(value(b, &cipher).await, Some(2));
+}
+
+const SHARED: &str = "users/.deleted/a.json";
+
+/// Creates and deletes 1, with its tombstone as v0.7.1 stored it.
+async fn deleted_by_v0_7_1(backend: &dyn Backend, cipher: &Cipher) {
+    write(backend, cipher, 1).await;
+    USERS.delete(backend, cipher, "a").await.unwrap();
+    let key = keys(backend).await.remove(0);
+    let mut old = record(backend, cipher, &key).await;
+    for new in ["format", "name", "seen", "read_at_ms"] {
+        old.as_object_mut().unwrap().remove(new);
+    }
+    assert_eq!(put_json(backend, SHARED, &old, None, cipher).await.unwrap(), Cas::Ok);
+    let _ = backend.delete(&key).await.unwrap();
+}
+
+async fn move_tombstones(backend: &dyn Backend, cipher: &Cipher) {
+    let options = ApplyOptions::default().with_steps([Step::MoveTombstones]);
+    let report = apply(backend, cipher, &options).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+}
+
+/// Undoes or forgets the delete, or restores a backup over it.
+async fn undo(how: &str, backend: &dyn Backend, cipher: &Cipher) {
+    match how {
+        "restore" => USERS.restore::<u32>(backend, cipher, "a").await.unwrap(),
+        "forget" => assert!(USERS.forget_tombstone(backend, cipher, "a").await.unwrap()),
+        _ => bring_back(backend, cipher).await,
+    }
+}
+
+async fn back_up(backend: &dyn Backend, cipher: &Cipher) {
+    let (from, to) = (Source::new(backend, cipher), Destination::new(backend, cipher));
+    backup_collection(from, to, &USERS, "one", BackupOptions::default())
+        .await
+        .unwrap();
+    // The delete is to be later than the backup.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+}
+
+async fn bring_back(backend: &dyn Backend, cipher: &Cipher) {
+    let (from, to) = (Source::new(backend, cipher), Destination::new(backend, cipher));
+    let options = RestoreOptions::default().on_existing(OnExisting::Overwrite);
+    restore_collection(from, to, &USERS, "one", options).await.unwrap();
+}
+
+const UNDOING: [&str; 3] = ["restore", "forget", "backup"];
+
+/// Leaves a delete of v0.7.1 of an entry that a backup has.
+async fn backed_up_and_deleted(backend: &dyn Backend, cipher: &Cipher) {
+    write(backend, cipher, 1).await;
+    back_up(backend, cipher).await;
+    let (_, etag) = backend.get(ENTRY).await.unwrap();
+    assert_eq!(backend.delete_cas(ENTRY, &etag.unwrap()).await.unwrap(), Cas::Ok);
+    deleted_by_v0_7_1(backend, cipher).await;
+}
+
+/// The move has read the tombstone and not stored its copy yet.
+#[tokio::test]
+async fn a_delete_undone_while_its_tombstone_is_moved_leaves_none() {
+    for how in UNDOING {
+        for conditional in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher) = Faulty::new(dir.path());
+            backed_up_and_deleted(backend.as_ref(), &cipher).await;
+            let (other, other_cipher) = (backend.sibling(), cipher.clone());
+            let meanwhile = async move { undo(how, other.as_ref(), &other_cipher).await };
+            backend.next(Op::Put, OWN, Fault::After(Box::pin(meanwhile)));
+            if conditional {
+                move_tombstones(backend.as_ref(), &cipher).await;
+            } else {
+                move_tombstones(&Unconditional(backend.clone()), &cipher).await;
+            }
+            assert!(!backend.has_faults());
+            assert_eq!(
+                keys(backend.as_ref()).await,
+                Vec::<String>::new(),
+                "{how}, {conditional}"
+            );
+        }
+    }
+}
+
+/// The other way round: all of the move happens once the tombstones were read. Not
+/// with a backup, whose restore keeps a move from starting.
+#[tokio::test]
+async fn a_tombstone_moved_while_its_delete_is_undone_goes_too() {
+    for how in ["restore", "forget"] {
+        for conditional in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher) = Faulty::new(dir.path());
+            backed_up_and_deleted(backend.as_ref(), &cipher).await;
+            let (other, other_cipher) = (backend.sibling(), cipher.clone());
+            let meanwhile = async move { move_tombstones(other.as_ref(), &other_cipher).await };
+            // Where each has read the tombstones and has yet to remove them.
+            let (op, key) = match how {
+                "forget" if conditional => (Op::DeleteCas, SHARED),
+                "forget" => (Op::Get, SHARED),
+                _ => (Op::Put, ENTRY),
+            };
+            if how == "forget" && !conditional {
+                // Its first read of the tombstone is the one that finds it.
+                backend.next(Op::Get, SHARED, Fault::After(Box::pin(async {})));
+            }
+            backend.next(op, key, Fault::After(Box::pin(meanwhile)));
+            if conditional {
+                undo(how, backend.as_ref(), &cipher).await;
+            } else {
+                undo(how, &Unconditional(backend.clone()), &cipher).await;
+            }
+            assert!(!backend.has_faults());
+            assert_eq!(
+                keys(backend.as_ref()).await,
+                Vec::<String>::new(),
+                "{how}, {conditional}"
+            );
+        }
+    }
+}
+
+/// Neither may take the copy for a leftover because the other one finished.
+#[tokio::test]
+async fn two_moves_at_once_keep_the_tombstone() {
+    for once_copied in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        deleted_by_v0_7_1(backend.as_ref(), &cipher).await;
+        let (other, other_cipher) = (backend.sibling(), cipher.clone());
+        let whole_move = async move { move_tombstones(other.as_ref(), &other_cipher).await };
+        if once_copied {
+            let faulty = backend.clone();
+            let then = async move { faulty.next(Op::Get, SHARED, Fault::After(Box::pin(whole_move))) };
+            backend.next(Op::Put, OWN, Fault::After(Box::pin(then)));
+        } else {
+            backend.next(Op::Put, OWN, Fault::After(Box::pin(whole_move)));
+        }
+        move_tombstones(backend.as_ref(), &cipher).await;
+        assert!(!backend.has_faults());
+
+        let b = backend.as_ref();
+        assert_eq!(keys(b).await.len(), 1, "{once_copied}");
+        USERS.restore::<u32>(b, &cipher, "a").await.unwrap();
+        assert_eq!(value(b, &cipher).await, Some(1));
+        assert!(keys(b).await.is_empty());
+    }
+}
+
+/// The copy says the delete is done, and moving on must not make it owed again.
+#[tokio::test]
+async fn an_interrupted_move_is_finished_with_the_copy_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let b = backend.as_ref();
+    deleted_by_v0_7_1(b, &cipher).await;
+    let settled = record(b, &cipher, SHARED).await;
+    let mut owed = settled.clone();
+    owed["purge_state"] = Value::from("Pending");
+    let (_, etag) = b.get(SHARED).await.unwrap();
+    let stored = put_json(b, SHARED, &owed, etag.as_deref(), &cipher).await.unwrap();
+    assert_eq!(stored, Cas::Ok);
+    backend.next(Op::DeleteCas, SHARED, Fault::Fail);
+    let options = ApplyOptions::default().with_steps([Step::MoveTombstones]);
+    let failed = apply(b, &cipher, &options).await.unwrap();
+    assert!(matches!(
+        failed.outcome(Step::MoveTombstones),
+        Some(StepOutcome::Failed { .. })
+    ));
+    let copy = keys(b).await.remove(0);
+    let mut done = record(b, &cipher, &copy).await;
+    done["purge_state"] = Value::from("Purged");
+    let (_, etag) = b.get(&copy).await.unwrap();
+    let stored = put_json(b, &copy, &done, etag.as_deref(), &cipher).await.unwrap();
+    assert_eq!(stored, Cas::Ok);
+
+    move_tombstones(b, &cipher).await;
+    assert_eq!(keys(b).await, [copy.as_str()]);
+    assert_eq!(record(b, &cipher, &copy).await["purge_state"], "Purged");
 }

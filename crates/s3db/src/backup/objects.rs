@@ -62,8 +62,11 @@ pub(super) async fn restore_one_entity(ctx: &RestoreCtx<'_>, name: &str) -> Resu
     let undone = later_tombstones(ctx, name).await?;
     write_over(ctx.dest_backend, &dest_key, &resealed, current_etag).await?;
     for filed in undone {
-        filed
-            .remove(ctx.dest_backend, ctx.dest_cipher)
+        let removed = async {
+            filed.remove(ctx.dest_backend, ctx.dest_cipher).await?;
+            filed.remove_copy(ctx.dest_backend, ctx.dest_cipher).await
+        };
+        removed
             .await
             .with_context(|| format!("removing {}, whose entry was restored", filed.key))?;
     }

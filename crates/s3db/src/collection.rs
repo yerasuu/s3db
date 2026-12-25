@@ -1491,11 +1491,18 @@ impl Collection {
         // Only the tombstones read above: the entry may have been deleted again
         // since, and that delete can only be undone through its own. The last one
         // goes last, or stopping here would leave the way back to an older value.
-        for filed in filings.others().chain([last]) {
-            filed.remove(backend, cipher).await.with_context(|| {
-                format!("{name} was restored, but its tombstone is still there; restoring it again removes that")
-            })?;
-        }
+        let removed = async {
+            for filed in filings.others().chain([last]) {
+                filed.remove(backend, cipher).await?;
+            }
+            for filed in filings.iter() {
+                filed.remove_copy(backend, cipher).await?;
+            }
+            anyhow::Ok(())
+        };
+        removed.await.with_context(|| {
+            format!("{name} was restored, but its tombstone is still there; restoring it again removes that")
+        })?;
         Ok(())
     }
 
@@ -1756,6 +1763,12 @@ impl Collection {
                 .remove(backend, cipher)
                 .await
                 .with_context(|| format!("removing the tombstone of {name}"))?;
+        }
+        for filed in filings.iter() {
+            filed
+                .remove_copy(backend, cipher)
+                .await
+                .with_context(|| format!("removing the copy of the tombstone of {name}"))?;
         }
         Ok(true)
     }

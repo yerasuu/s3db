@@ -680,6 +680,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   its tombstone, by when each delete last found its value there. If the clocks of the two
   machines disagree by more than the time between those moments, it may still be the
   other one; both values stay in the history.
+- `compat::apply` moving the tombstone of a name while `Collection::restore`,
+  `forget_tombstone` or a backup restore removes it no longer leaves a copy, which called
+  the entry deleted. Those calls take one more read for a tombstone of v0.7.1 or older.
 - Requests: `delete` lists the tombstones of the name where it read one, and sends one
   more request if there were any. `restore`, `forget_tombstone` and
   `retry_pending_purge` need one read and one listing more. So does each archived version that a sweep prunes, and

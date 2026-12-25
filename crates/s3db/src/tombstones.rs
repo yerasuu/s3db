@@ -37,13 +37,13 @@
 //! else that is stored tells.
 
 use crate::backend::{Backend, Cas, is_permanent, is_refused};
-use crate::cipher::Cipher;
+use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone};
 use crate::error::is_corrupt;
 use crate::migrate::digest;
 use crate::naming::validate_path;
-use crate::payload::{delete_confirmed, list_all_keys, put_json};
+use crate::payload::{delete_confirmed, delete_unchanged, encode, list_all_keys, put_json};
 use crate::record_format::decode_readable;
 use anyhow::{Context, Result, anyhow};
 use std::cmp::Reverse;
@@ -172,6 +172,23 @@ impl Filed {
             return remove_shared(backend, cipher, self).await;
         }
         delete_confirmed(backend, &self.key).await
+    }
+
+    /// Deletes the copy that [`move_shared`] may have made of this one. For whoever
+    /// has undone or forgotten the delete, and only once [`Self::remove`] is done: it
+    /// looks at this one again after storing the copy, so one of the two sees the other.
+    pub(crate) async fn remove_copy(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
+        let (Some((prefix, Place::Shared { name })), Ok(record)) = (parse_key(&self.key), &self.record) else {
+            return Ok(());
+        };
+        let key = copy_key(prefix, name, record);
+        let is_copy = read(backend, cipher, &key)
+            .await?
+            .is_some_and(|copy| copy.record.is_ok_and(|copy| copy.restore_etag == record.restore_etag));
+        if is_copy {
+            delete_confirmed(backend, &key).await?;
+        }
+        Ok(())
     }
 }
 
@@ -559,6 +576,15 @@ async fn file_at(
     )
 }
 
+/// Where [`move_shared`] puts `record`, always the same key.
+fn copy_key(prefix: &str, name: &str, record: &Tombstone) -> String {
+    let order = Order {
+        at: 0,
+        unique: record.deleted_at_ms,
+    };
+    own_key(&Collection::new_owned(prefix.to_string()), name, order)
+}
+
 /// How [`move_shared`] ended.
 pub(crate) enum Moved {
     Done,
@@ -572,6 +598,11 @@ pub(crate) enum Moved {
 ///
 /// The copy goes first and always to the same key, so a run that dies in between
 /// is finished by the next one.
+///
+/// A restore may remove the tombstone between the read here and the copy, which
+/// would then call a live entry deleted. So the tombstone is looked at again before
+/// it is deleted: if it is gone, so has to be the copy. Unless another run moved it,
+/// and for that no run deletes it without having written the copy itself.
 pub(crate) async fn move_shared(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Moved> {
     let Some((prefix, Place::Shared { name })) = parse_key(key) else {
         return Ok(Moved::Left("not where a tombstone is stored"));
@@ -582,25 +613,24 @@ pub(crate) async fn move_shared(backend: &dyn Backend, cipher: &Cipher, key: &st
     let Ok(record) = &shared.record else {
         return Ok(Moved::Left("it can't be read, or it is not a tombstone"));
     };
-    let collection = Collection::new_owned(prefix.to_string());
-    let order = Order {
-        at: 0,
-        unique: record.deleted_at_ms,
-    };
     let own = Tombstone {
         name: name.to_string(),
         ..record.clone()
     };
-    let own_key = own_key(&collection, name, order);
-    if put_json(backend, &own_key, &own, None, cipher).await? == Cas::Conflict {
-        let is_copy = match read(backend, cipher, &own_key).await? {
-            // A sweep or a restore got to the copy first.
-            None => true,
-            Some(copy) => copy.record.is_ok_and(|copy| copy.restore_etag == own.restore_etag),
-        };
-        if !is_copy {
-            return Ok(Moved::Left("another tombstone of the same moment has its place"));
+    let own_key = copy_key(prefix, name, record);
+    let sealed = cipher.seal(&own_key, &encode(&own_key, &own)?, CompressionStrategy::None)?;
+    if backend.put_cas(&own_key, sealed.clone(), None).await? == Cas::Ok {
+        if backend.get_uncached(key).await?.1.is_none() {
+            let (copy, etag) = backend.get_uncached(&own_key).await?;
+            // No two sealed objects are the same: another run's isn't taken for this one.
+            if let Some(etag) = etag.filter(|_| copy == sealed) {
+                // Changed since, it is another run's by now.
+                let _ = delete_unchanged(backend, &own_key, &etag).await?;
+            }
+            return Ok(Moved::Vanished);
         }
+    } else if let Some(reason) = take_over_copy(backend, cipher, &own_key, &own).await? {
+        return Ok(Moved::Left(reason));
     }
     shared.remove(backend, cipher).await?;
     if backend.get_uncached(key).await?.1.is_some() {
@@ -609,4 +639,32 @@ pub(crate) async fn move_shared(backend: &dyn Backend, cipher: &Cipher, key: &st
         ));
     }
     Ok(Moved::Done)
+}
+
+/// Writes the copy at `key` again as it is, so that a run that stored it and is still
+/// going doesn't take it for its own. Returns why not, if it can't.
+async fn take_over_copy(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    key: &str,
+    own: &Tombstone,
+) -> Result<Option<&'static str>> {
+    for _ in 0..MAX_UPDATE_ATTEMPTS {
+        // A sweep or a restore got to the copy first.
+        let Some(copy) = read(backend, cipher, key).await? else {
+            return Ok(None);
+        };
+        let Some(record) = copy
+            .record
+            .as_ref()
+            .ok()
+            .filter(|copy| copy.restore_etag == own.restore_etag)
+        else {
+            return Ok(Some("another tombstone of the same moment has its place"));
+        };
+        if put_json(backend, key, record, copy.etag(), cipher).await? == Cas::Ok {
+            return Ok(None);
+        }
+    }
+    Ok(Some("its copy kept changing: run this again"))
 }
