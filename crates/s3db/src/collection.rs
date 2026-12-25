@@ -67,7 +67,8 @@ pub struct Tombstone {
     pub(crate) read_at_ms: u64,
     /// The call removing this record, which is the only one to say that it did. Only on
     /// a store without [`Backend::delete_cas`], whose delete doesn't tell. It counts as
-    /// any other until it is gone, since that call may have died.
+    /// any other until it is gone, since that call may have died. Or the run of
+    /// [`crate::compat`] moving it, starting with `move-`: see [`crate::tombstones`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) removed_by: Option<String>,
     /// A copy that [`crate::compat`] has yet to check against the tombstone it is of.
@@ -1861,6 +1862,11 @@ impl Collection {
     /// which is no tombstone or a `Pending` one, or if somebody else removed it
     /// meanwhile.
     ///
+    /// Of several calls for one record only one gets `true`. Except, with a store that has
+    /// [`Backend::delete_cas`], for a record of v0.7.1 or older that
+    /// [`crate::compat::Step::MoveTombstones`] is moving: two may, if the second one runs
+    /// in full between two requests of the first.
+    ///
     /// On a store without [`Backend::delete_cas`] (R2, MinIO) that takes one more write,
     /// and it is also `false` if an earlier call had begun to remove the record and
     /// failed or died before it was gone. This one has removed it then.
@@ -1876,20 +1882,20 @@ impl Collection {
             return Ok(false);
         };
         // Each delete has its own, so none of these can be of one made since.
-        let mut was_removed = false;
-        for filed in filings.others().chain([last]) {
-            was_removed = filed
-                .remove(backend, cipher)
-                .await
-                .with_context(|| format!("removing the tombstone of {name}"))?;
-        }
-        for filed in filings.iter() {
-            was_removed |= filed
-                .remove_copy(backend, cipher)
-                .await
-                .with_context(|| format!("removing the copy of the tombstone of {name}"))?;
-        }
-        Ok(was_removed)
+        let was_removed = async {
+            // A provisional copy goes with the one it is of, or with the next sweep.
+            for filed in filings.others().filter(|filed| !filed.is_provisional()) {
+                filed.remove(backend, cipher).await?;
+            }
+            let was_removed = last.forget(backend, cipher).await?;
+            for filed in filings.others() {
+                filed.remove_copy(backend, cipher).await?;
+            }
+            anyhow::Ok(was_removed)
+        };
+        was_removed
+            .await
+            .with_context(|| format!("removing the tombstone of {name}"))
     }
 
     /// Removes one archived version of `name` for good, and the record of when

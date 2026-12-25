@@ -66,7 +66,8 @@ pub(super) async fn restore_one_entity(ctx: &RestoreCtx<'_>, name: &str) -> Resu
     for filed in undone {
         let removed = async {
             filed.remove(ctx.dest_backend, ctx.dest_cipher).await?;
-            filed.remove_copy(ctx.dest_backend, ctx.dest_cipher).await
+            filed.remove_copy(ctx.dest_backend, ctx.dest_cipher).await?;
+            anyhow::Ok(())
         };
         removed
             .await

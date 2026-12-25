@@ -1,0 +1,103 @@
+//! Several calls forgetting a tombstone of v0.7.1 while it is being moved: for a while
+//! there are two of the same delete, and still only one call may say that it forgot it.
+
+use crate::faulty::{Fault, Faulty, Op, Unconditional};
+use crate::tombstone_races::{OWN, SHARED, USERS, deleted_by_v0_7_1, dies, keys, move_tombstones};
+use futures::future::BoxFuture;
+use s3db::{Backend, Cipher};
+use std::sync::Arc;
+use tokio::sync::oneshot;
+
+fn store(backend: Arc<Faulty>, conditional: bool) -> Arc<dyn Backend> {
+    if conditional {
+        backend
+    } else {
+        Arc::new(Unconditional(backend))
+    }
+}
+
+async fn forget(backend: Arc<Faulty>, cipher: &Cipher, conditional: bool) -> bool {
+    let backend = store(backend, conditional);
+    USERS.forget_tombstone(backend.as_ref(), cipher, "a").await.unwrap()
+}
+
+/// All of a call by another process, and what it answers.
+fn other_call(
+    backend: &Arc<Faulty>,
+    cipher: &Arc<Cipher>,
+    conditional: bool,
+) -> (BoxFuture<'static, ()>, oneshot::Receiver<bool>) {
+    let (other, cipher) = (backend.sibling(), cipher.clone());
+    let (tell, told) = oneshot::channel();
+    let call = async move { tell.send(forget(other, &cipher, conditional).await).unwrap() };
+    (Box::pin(call), told)
+}
+
+/// A move by another process that is stopped for good at `last`, if any.
+async fn move_until(last: Option<Op>, backend: Arc<Faulty>, cipher: Arc<Cipher>, conditional: bool) {
+    let store = store(backend.clone(), conditional);
+    let Some(last) = last else {
+        return move_tombstones(store.as_ref(), &cipher).await;
+    };
+    let (stop, died) = dies();
+    backend.next(last, SHARED, stop);
+    tokio::select! {
+        () = move_tombstones(store.as_ref(), &cipher) => panic!("it was meant to die"),
+        _ = died => {}
+    }
+}
+
+/// One call has read the tombstone and is removing it when it is moved, and has yet to
+/// look for the copy, or to remove it, when all of another call happens.
+#[tokio::test]
+async fn only_one_of_two_calls_forgets_a_tombstone_that_is_being_moved() {
+    // The request that the move dies at, and the one that the second call precedes.
+    let conditional = [
+        (Some(Op::DeleteCas), Op::DeleteCas),
+        (None, Op::Get),
+        (None, Op::DeleteCas),
+    ];
+    let plain = [Some(Op::Put), Some(Op::Delete), None]
+        .into_iter()
+        .flat_map(|last| [Op::Get, Op::Put].map(|then| (false, last, then)));
+    let cases = conditional.map(|(last, then)| (true, last, then));
+    for (conditional, last, then) in cases.into_iter().chain(plain) {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        deleted_by_v0_7_1(backend.as_ref(), &cipher).await;
+        let (whole_call, told) = other_call(&backend, &cipher, conditional);
+        let (faulty, other, other_cipher) = (backend.clone(), backend.sibling(), cipher.clone());
+        let meanwhile = async move {
+            move_until(last, other, other_cipher, conditional).await;
+            faulty.next(then, OWN, Fault::After(whole_call));
+        };
+        let removal = if conditional { Op::DeleteCas } else { Op::Put };
+        backend.next(removal, SHARED, Fault::After(Box::pin(meanwhile)));
+
+        let ours = forget(backend.clone(), &cipher, conditional).await;
+        assert!(!backend.has_faults(), "{conditional}, {last:?}, {then:?}");
+        let theirs = told.await.unwrap();
+        assert_ne!(ours, theirs, "{conditional}, {last:?}, {then:?}");
+        assert!(keys(backend.as_ref()).await.is_empty());
+        assert!(!forget(backend.clone(), &cipher, conditional).await);
+    }
+}
+
+/// The tombstone says that a call is removing it, and that one is about to answer.
+#[tokio::test]
+async fn a_move_gives_no_second_chance_to_a_tombstone_being_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    deleted_by_v0_7_1(backend.as_ref(), &cipher).await;
+    let (whole_call, told) = other_call(&backend, &cipher, false);
+    let (other, other_cipher) = (backend.sibling(), cipher.clone());
+    let meanwhile = async move {
+        move_until(None, other, other_cipher, false).await;
+        whole_call.await;
+    };
+    backend.next(Op::Delete, SHARED, Fault::After(Box::pin(meanwhile)));
+    assert!(forget(backend.clone(), &cipher, false).await);
+    assert!(!backend.has_faults());
+    assert!(!told.await.unwrap());
+    assert!(keys(backend.as_ref()).await.is_empty());
+}

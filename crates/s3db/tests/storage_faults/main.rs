@@ -24,6 +24,7 @@ mod rewrite_records;
 mod sharded_index;
 mod snapshots;
 mod spool_replay;
+mod tombstone_forgets;
 mod tombstone_marks;
 mod tombstone_races;
 mod tombstones;

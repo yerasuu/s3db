@@ -47,6 +47,21 @@
 //! back once it has seen that the delete wasn't undone meanwhile. If it dies in between,
 //! the copy counts for nothing: the next run finishes it if the tombstone it is of is
 //! still there, and a sweep removes it if not.
+//!
+//! # Who forgot a tombstone that is being moved
+//!
+//! For a while there are two of one delete, and of several calls to forget it one may
+//! find only the first and another only the second. So once there is a copy that isn't
+//! provisional, whoever removes that one is who forgot the delete, and until then whoever
+//! removes the tombstone it is of. [`Filed::forget`] looks for the copy right before
+//! removing the tombstone, and again after.
+//!
+//! Without conditional deletes no copy can begin to count between those two looks.
+//! [`move_shared`] writes in the tombstone that it is moving it, in the place of who
+//! removes it, before the copy counts. That changes it for a call that is removing it,
+//! and of one that is being removed no copy is made. With conditional deletes, which spare
+//! that write, one can: if yet another call then forgets that copy before the second look,
+//! both say that it was them.
 
 use crate::backend::{Backend, Cas, is_permanent, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
@@ -204,30 +219,67 @@ impl Filed {
     /// A shared key may be another delete's by now, if a release up to v0.7.1 still
     /// writes to the bucket: that one stays, and it is `false` too.
     pub(crate) async fn remove(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<bool> {
-        let mut etag = self.etag.clone();
+        self.remove_as(backend, cipher, &random_claimant()?).await
+    }
+
+    async fn remove_as(&self, backend: &dyn Backend, cipher: &Cipher, us: &str) -> Result<bool> {
+        let mut changed = None;
         for _ in 0..MAX_UPDATE_ATTEMPTS {
-            let Some(expected) = etag else {
-                // The store has it and can't tell its version, so no delete that is
-                // conditional on one can ever land.
-                delete_confirmed(backend, &self.key).await?;
-                return Ok(true);
-            };
-            match backend.delete_cas(&self.key, &expected).await {
-                Ok(Cas::Ok) => return Ok(true),
-                Ok(Cas::Conflict) => {}
-                Err(error) if is_permanent(&error) => return self.remove_claimed(backend, cipher).await,
-                Err(error) => return Err(error),
+            let filed = changed.as_ref().unwrap_or(self);
+            if let Attempt::Gone { by_us } = filed.try_remove(backend, cipher, us).await? {
+                return Ok(by_us);
             }
-            // A sweep may only have settled it, or `reencrypt` sealed it again.
-            let Some(current) = read(backend, cipher, &self.key).await? else {
+            let Some(current) = self.read_again(backend, cipher).await? else {
                 return Ok(false);
             };
-            if self.is_shared && !self.is_same_delete(&current) {
-                return Ok(false);
-            }
-            etag = current.etag;
+            changed = Some(current);
         }
         crate::error::fail!(Conflict, "{}: it kept changing while it was being removed", self.key)
+    }
+
+    /// Deletes this one, the last of its name, and the copy that [`move_shared`] may have
+    /// made of it. `true` if it was this call that forgot the delete, and not another
+    /// that found only one of the two: see the module doc.
+    pub(crate) async fn forget(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<bool> {
+        let Some(copy_key) = self.copy_key() else {
+            return self.remove(backend, cipher).await;
+        };
+        let us = random_claimant()?;
+        let mut changed = None;
+        for _ in 0..MAX_UPDATE_ATTEMPTS {
+            let filed = changed.as_ref().unwrap_or(self);
+            // After the tombstone was read, and before it is removed as it was then.
+            let copy = read(backend, cipher, &copy_key).await?;
+            if let Some(copy) = copy.filter(|copy| self.is_copied_by(copy)) {
+                if !copy.is_provisional() {
+                    self.remove(backend, cipher).await?;
+                    return Ok(self.remove_copy(backend, cipher).await? == Some(true));
+                }
+                // So that whoever stored it can't confirm it any more.
+                if copy.remove_abandoned(backend, cipher).await? == Cas::Conflict {
+                    continue;
+                }
+            }
+            let by_us = match filed.try_remove(backend, cipher, &us).await? {
+                Attempt::Gone { by_us } => by_us,
+                Attempt::Changed => match self.read_again(backend, cipher).await? {
+                    Some(current) => {
+                        changed = Some(current);
+                        continue;
+                    }
+                    None => false,
+                },
+            };
+            return Ok(self.remove_copy(backend, cipher).await?.unwrap_or(by_us));
+        }
+        crate::error::fail!(Conflict, "{}: it kept changing while it was being removed", self.key)
+    }
+
+    /// What is at its key by now. `None` if that isn't the tombstone of the same delete.
+    async fn read_again(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<Option<Filed>> {
+        // A sweep may only have settled it, or `reencrypt` sealed it again.
+        let current = read(backend, cipher, &self.key).await?;
+        Ok(current.filter(|current| !self.is_shared || self.is_same_delete(current)))
     }
 
     fn is_same_delete(&self, current: &Filed) -> bool {
@@ -235,84 +287,111 @@ impl Filed {
             if ours.deleted_at_ms == theirs.deleted_at_ms)
     }
 
-    /// [`Self::remove`] where the store has no conditional delete: see the module doc.
-    async fn remove_claimed(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<bool> {
-        let us = random_claimant()?;
-        let mut changed = None;
-        for _ in 0..MAX_UPDATE_ATTEMPTS {
-            let filed = changed.as_ref().unwrap_or(self);
-            let claimant = match (&filed.record, filed.etag()) {
-                (Ok(record), Some(etag)) => match &record.removed_by {
-                    Some(claimant) => Some(claimant),
-                    None => match claim(backend, cipher, &self.key, (record, etag), &us).await? {
-                        Cas::Ok => {
-                            delete_confirmed(backend, &self.key).await?;
-                            return Ok(true);
-                        }
-                        Cas::Conflict => None,
-                    },
-                },
-                // There is no writing in it without losing what it holds, which a later
-                // release or another key may read if this call dies.
-                _ => Some(&us),
-            };
-            if let Some(claimant) = claimant {
-                // A shared key may hold a later delete by now. What could come after this
-                // look is only one by an older release, which aren't to run any more.
-                if !self.is_shared || backend.get_uncached(&self.key).await?.1.as_deref() == filed.etag() {
-                    delete_confirmed(backend, &self.key).await?;
-                    return Ok(*claimant == us);
-                }
-            }
-            let Some(current) = read(backend, cipher, &self.key).await? else {
-                return Ok(false);
-            };
-            if self.is_shared && !self.is_same_delete(&current) {
-                return Ok(false);
-            }
-            changed = Some(current);
-        }
-        crate::error::fail!(Conflict, "{}: it kept changing while it was being removed", self.key)
-    }
-
-    /// Deletes this provisional copy unless it has changed since it was read: the run
-    /// that stored it may have confirmed it, and then it is the only tombstone left.
-    /// Only once the one it is of is gone, so that no run gives it that key again.
-    pub(crate) async fn remove_abandoned(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
-        let (Ok(record), Some(etag)) = (&self.record, self.etag()) else {
-            return Ok(());
+    /// Deletes it if it is still as it was read, `us` being the call that does.
+    async fn try_remove(&self, backend: &dyn Backend, cipher: &Cipher, us: &str) -> Result<Attempt> {
+        let Some(etag) = self.etag() else {
+            // The store has it and can't tell its version, so no delete that is
+            // conditional on one can ever land.
+            delete_confirmed(backend, &self.key).await?;
+            return Ok(Attempt::Gone { by_us: true });
         };
         match backend.delete_cas(&self.key, etag).await {
-            Ok(Cas::Ok | Cas::Conflict) => Ok(()),
-            Err(error) if is_permanent(&error) => {
-                match claim(backend, cipher, &self.key, (record, etag), &random_claimant()?).await? {
-                    Cas::Ok => delete_confirmed(backend, &self.key).await,
-                    Cas::Conflict => Ok(()),
-                }
-            }
+            Ok(Cas::Ok) => Ok(Attempt::Gone { by_us: true }),
+            Ok(Cas::Conflict) => Ok(Attempt::Changed),
+            Err(error) if is_permanent(&error) => self.try_remove_claimed(backend, cipher, etag, us).await,
             Err(error) => Err(error),
+        }
+    }
+
+    /// [`Self::try_remove`] where the store has no conditional delete: see the module doc.
+    async fn try_remove_claimed(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        etag: &str,
+        us: &str,
+    ) -> Result<Attempt> {
+        let claimant = match &self.record {
+            Ok(record) => match record.removed_by.as_deref() {
+                // That a move began doesn't mean that anybody is removing it.
+                Some(claimant) if claimant == us || !is_move(claimant) => claimant,
+                _ => {
+                    if claim(backend, cipher, &self.key, (record, etag), us).await? == Cas::Conflict {
+                        return Ok(Attempt::Changed);
+                    }
+                    delete_confirmed(backend, &self.key).await?;
+                    return Ok(Attempt::Gone { by_us: true });
+                }
+            },
+            // There is no writing in it without losing what it holds, which a later
+            // release or another key may read if this call dies.
+            Err(_) => us,
+        };
+        // A shared key may hold a later delete by now. What could come after this
+        // look is only one by an older release, which aren't to run any more.
+        if self.is_shared && backend.get_uncached(&self.key).await?.1.as_deref() != Some(etag) {
+            return Ok(Attempt::Changed);
+        }
+        delete_confirmed(backend, &self.key).await?;
+        Ok(Attempt::Gone { by_us: claimant == us })
+    }
+
+    /// Deletes this provisional copy unless it has changed since it was read, which is
+    /// [`Cas::Conflict`]: the run that stored it may have confirmed it, and then it may be
+    /// the only tombstone left.
+    pub(crate) async fn remove_abandoned(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<Cas> {
+        let (Ok(record), Some(etag)) = (&self.record, self.etag()) else {
+            return Ok(Cas::Conflict);
+        };
+        match backend.delete_cas(&self.key, etag).await {
+            Err(error) if is_permanent(&error) => {
+                let claimed = claim(backend, cipher, &self.key, (record, etag), &random_claimant()?).await?;
+                if claimed == Cas::Ok {
+                    delete_confirmed(backend, &self.key).await?;
+                }
+                Ok(claimed)
+            }
+            outcome => outcome,
         }
     }
 
     /// Deletes the copy that [`move_shared`] may have made of this one. For whoever
     /// has undone or forgotten the delete, and only once [`Self::remove`] is done: it
     /// looks at this one again after storing the copy, so one of the two sees the other.
-    /// `true` as there, but not for a provisional one, which was never the tombstone of
-    /// anything.
-    pub(crate) async fn remove_copy(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<bool> {
-        let (Some((prefix, Place::Shared { name })), Ok(record)) = (parse_key(&self.key), &self.record) else {
-            return Ok(false);
+    /// What that says, but `None` if there was no copy or a provisional one, which was
+    /// never the tombstone of anything.
+    pub(crate) async fn remove_copy(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<Option<bool>> {
+        let Some(copy_key) = self.copy_key() else {
+            return Ok(None);
         };
-        let copy = read(backend, cipher, &copy_key(prefix, name, record)).await?;
-        let is_copy = |copy: &Filed| {
-            let copy = copy.record.as_ref();
-            copy.is_ok_and(|copy| copy.restore_etag == record.restore_etag)
+        let copy = read(backend, cipher, &copy_key).await?;
+        let Some(copy) = copy.filter(|copy| self.is_copied_by(copy)) else {
+            return Ok(None);
         };
-        match copy.filter(is_copy) {
-            Some(copy) => Ok(copy.remove(backend, cipher).await? && !copy.is_provisional()),
-            None => Ok(false),
+        let was_removed = copy.remove(backend, cipher).await?;
+        Ok((!copy.is_provisional()).then_some(was_removed))
+    }
+
+    /// Where [`move_shared`] puts the copy of this one. `None` if it can't have any.
+    fn copy_key(&self) -> Option<String> {
+        match (parse_key(&self.key)?, &self.record) {
+            ((prefix, Place::Shared { name }), Ok(record)) => Some(copy_key(prefix, name, record)),
+            _ => None,
         }
     }
+
+    /// Whether `copy`, found at [`Self::copy_key`], is of this one.
+    fn is_copied_by(&self, copy: &Filed) -> bool {
+        matches!((&self.record, &copy.record), (Ok(ours), Ok(theirs)) if ours.restore_etag == theirs.restore_etag)
+    }
+}
+
+/// How one attempt to remove a tombstone ended.
+enum Attempt {
+    /// `by_us` is `false` if another call had begun to.
+    Gone { by_us: bool },
+    /// It wasn't any more as it had been read.
+    Changed,
 }
 
 /// Writes in the tombstone at `key`, read as `record` with `etag`, that `us` is removing it.
@@ -332,6 +411,13 @@ async fn claim(
 
 fn random_claimant() -> Result<String> {
     Ok(format!("{:016x}", random_u64()?))
+}
+
+/// What the claimant of a tombstone starts with if it is a move and not a removal.
+const MOVE: &str = "move-";
+
+fn is_move(claimant: &str) -> bool {
+    claimant.starts_with(MOVE)
 }
 
 fn random_u64() -> Result<u64> {
@@ -778,26 +864,46 @@ pub(crate) async fn move_shared(backend: &dyn Backend, cipher: &Cipher, key: &st
     let Some((prefix, Place::Shared { name })) = parse_key(key) else {
         return Ok(Moved::Left("not where a tombstone is stored"));
     };
+    let mark = format!("{MOVE}{}", random_claimant()?);
+    let mark = (deletes == Deletes::Plain).then_some(mark.as_str());
     for _ in 0..MAX_UPDATE_ATTEMPTS {
-        let Some(shared) = read(backend, cipher, key).await? else {
+        let Some(mut shared) = read(backend, cipher, key).await? else {
             return Ok(Moved::Vanished);
         };
         let Ok(record) = &shared.record else {
             return Ok(Moved::Left("it can't be read, or it is not a tombstone"));
         };
+        let own_key = copy_key(prefix, name, record);
+        if record.removed_by.as_deref().is_some_and(|claimant| !is_move(claimant)) {
+            let copy = read(backend, cipher, &own_key).await?;
+            if !copy.is_some_and(|copy| shared.is_copied_by(&copy) && !copy.is_provisional()) {
+                // Whoever was removing it died, or is about to say that it did. If it had a
+                // copy, somebody else could say so too.
+                shared.remove(backend, cipher).await?;
+                shared.remove_copy(backend, cipher).await?;
+                return Ok(Moved::Vanished);
+            }
+        }
         let own = Tombstone {
             name: name.to_string(),
             removed_by: None,
             ..record.clone()
         };
-        let own_key = copy_key(prefix, name, record);
-        match copy_shared(backend, cipher, &shared, (&own_key, &own), deletes).await? {
+        match copy_shared(backend, cipher, &shared, (&own_key, &own), mark).await? {
             Copied::Done => {}
             Copied::Undone => return Ok(Moved::Vanished),
             Copied::Changed => continue,
             Copied::Blocked(reason) => return Ok(Moved::Left(reason)),
         }
-        shared.remove(backend, cipher).await?;
+        if let Some(mark) = mark {
+            // With the mark it has by now, it needn't be claimed again.
+            if let Some(marked) = shared.read_again(backend, cipher).await? {
+                shared = marked;
+            }
+            shared.remove_as(backend, cipher, mark).await?;
+        } else {
+            shared.remove(backend, cipher).await?;
+        }
         if backend.get_uncached(key).await?.1.is_some() {
             return Ok(Moved::Left(
                 "it changed meanwhile: stop every process of an older release and run this again",
@@ -826,14 +932,14 @@ async fn copy_shared(
     cipher: &Cipher,
     shared: &Filed,
     (own_key, own): (&str, &Tombstone),
-    deletes: Deletes,
+    mark: Option<&str>,
 ) -> Result<Copied> {
     let provisional = Tombstone {
         is_provisional: true,
         ..own.clone()
     };
     let seal = |record: &Tombstone| cipher.seal(own_key, &encode(own_key, record)?, CompressionStrategy::None);
-    let mut is_provisional = deletes == Deletes::Plain;
+    let mut is_provisional = mark.is_some();
     let mut sealed = seal(if is_provisional { &provisional } else { own })?;
     if backend.put_cas(own_key, sealed.clone(), None).await? == Cas::Conflict {
         // A sweep or a restore may have got to the copy first.
@@ -858,7 +964,17 @@ async fn copy_shared(
         }
     }
 
-    let looked_at = backend.get_uncached(&shared.key).await?.1;
+    let is_marked = match (mark, &shared.record, shared.etag()) {
+        // It lands only on the tombstone as it was read, so it is a look at it too.
+        (Some(mark), Ok(record), Some(etag)) if is_provisional => {
+            Some(claim(backend, cipher, &shared.key, (record, etag), mark).await? == Cas::Ok)
+        }
+        _ => None,
+    };
+    let looked_at = match is_marked {
+        Some(true) => shared.etag.clone(),
+        _ => backend.get_uncached(&shared.key).await?.1,
+    };
     if looked_at.is_some() && !is_provisional {
         return Ok(Copied::Done);
     }
@@ -872,7 +988,7 @@ async fn copy_shared(
         }
         return Ok(Copied::Undone);
     }
-    let Some(etag) = ours.filter(|_| looked_at.as_deref() == shared.etag()) else {
+    let Some(etag) = ours.filter(|_| is_marked.unwrap_or(looked_at.as_deref() == shared.etag())) else {
         return Ok(Copied::Changed);
     };
     // Whoever undoes the delete from here on removes the tombstone and then looks for
