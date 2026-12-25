@@ -62,7 +62,8 @@
 //!
 //! - rows left unflushed in an earlier one's log are refused when it opens the
 //!   table again, whether the other one flushed or not: they would replace newer
-//!   ones. Flush before releasing.
+//!   ones. Flush before releasing. [`Table::read_log`](super::Table::read_log)
+//!   returns them.
 //! - an earlier one that is still running, unaware, can't publish on top of a
 //!   flush of the later one. That much is a fence, since the manifest is written
 //!   by CAS; only a flush that lands before the later one's first is not caught.
@@ -212,7 +213,8 @@ pub enum WriterAccess {
     /// [`Table::renew_lease`](super::Table::renew_lease), which fails with an
     /// [`ErrorKind::Conflict`](crate::ErrorKind::Conflict) and publishes nothing;
     /// it refuses every write from then on. Rows it acknowledged since its last
-    /// flush stay in its log, which no longer opens.
+    /// flush stay in its log, which no longer opens:
+    /// [`Table::read_log`](super::Table::read_log) returns them.
     SingleProcess,
 }
 

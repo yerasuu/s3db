@@ -76,6 +76,7 @@
 use super::LsmKey;
 use super::manifest::Generation;
 use super::memtable::MemValue;
+use super::table::LogContents;
 use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
@@ -340,6 +341,42 @@ async fn fold_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Op
         len: combined.len() as u64,
         dropped_bytes,
     }))
+}
+
+/// Both files of the log at `path`, as [`heal_rotating_wal`] and [`Wal::recover`]
+/// would leave them, without writing to either.
+///
+/// Under the [`WalLock`], or a flush could move rows from one file to the other
+/// between the two reads.
+pub(super) async fn read_log(path: &Path, cipher: &Cipher, aad: &str) -> Result<LogContents> {
+    let rotating = rotating_path(path);
+    // Before locking, which would create the directories of a mistyped path.
+    // An error and not an empty log: it would pass for having nothing to recover.
+    let mut found = false;
+    for file in [path, &rotating] {
+        found |= fs::try_exists(file)
+            .await
+            .with_context(|| format!("looking for WAL {}", file.display()))?;
+    }
+    crate::error::check!(NotFound, found, "there is no WAL at {}", path.display());
+    let _lock = WalLock::acquire(path).await?;
+
+    let mut contents = LogContents {
+        rows: BTreeMap::new(),
+        unreadable_bytes: 0,
+    };
+    // Oldest first, so that newer rows replace them.
+    for file in [&rotating, path] {
+        let bytes = match fs::read(file).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("reading WAL {}", file.display())),
+        };
+        let decoded = decode_log(file, &bytes, cipher, aad)?;
+        contents.rows.extend(decoded.rows);
+        contents.unreadable_bytes += (bytes.len() - decoded.intact_len) as u64;
+    }
+    Ok(contents)
 }
 
 /// Ceiling on one frame's sealed length, so a corrupt or hostile length

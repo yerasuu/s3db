@@ -43,7 +43,9 @@
 //!    it. Until then it can't read what is written under the new key, and
 //!    whatever it writes still needs the old one.
 //! 3. Flush every LSM table and let every spool drain: both hold data on local
-//!    disk under the old key, where the next step doesn't see it.
+//!    disk under the old key, where the next step doesn't see it. A log that no
+//!    longer opens can't be flushed: get its rows with
+//!    [`crate::lsm::Table::read_log`] before the last step.
 //! 4. [`reencrypt`], again if its report isn't complete. It also seals again the
 //!    writes that the spool of the backend it gets has set aside (see
 //!    [`crate::spool`]), so run it once from every machine that has a spool. A
@@ -820,7 +822,9 @@ pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec
 /// **Have every process load the ring again first**, and flush LSM tables and
 /// spools: this can't see what another process is about to write with the old
 /// key, nor what is only on local disk, except in the spool under `backend` (see
-/// [`Backend::as_spool`]). See the module doc for the whole order.
+/// [`Backend::as_spool`]). A log that [`crate::lsm::Table::open`] refuses is lost
+/// with the key too, unless [`crate::lsm::Table::read_log`] has read it. See the
+/// module doc for the whole order.
 ///
 /// Of that spool it checks the writes set aside and the queue, whatever key the
 /// queued ones need, once the writes and sweeps in progress through `backend` have

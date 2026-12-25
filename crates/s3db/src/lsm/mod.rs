@@ -61,7 +61,7 @@ pub use maintenance::{LsmMaintenanceConfig, LsmMaintenanceReport, tick};
 pub use memtable::MemValue;
 pub use query::Predicate;
 pub use secondary_index::SecondaryLsmIndex;
-pub use table::{FlushedSSTable, Table, TableConfig};
+pub use table::{FlushedSSTable, LogContents, Table, TableConfig};
 pub use typed_block::ColumnStats;
 pub use value::{ColumnDef, Schema, Value, ValueKind};
 

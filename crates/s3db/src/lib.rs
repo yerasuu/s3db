@@ -106,7 +106,7 @@ pub use index::{IndexKey, SecondaryIndex, Segment};
 pub use index_hash::{INDEX_HASH_KEY, IndexHasher};
 pub use key_rotation::{KeyRing, KeyUsageReport, ReencryptReport, SkipReason};
 pub use lsm::{
-    BackendRegistry, ColumnDef, ColumnStats, CompactionReport, DEFAULT_BACKEND_ID, FlushedSSTable, LsmKey,
+    BackendRegistry, ColumnDef, ColumnStats, CompactionReport, DEFAULT_BACKEND_ID, FlushedSSTable, LogContents, LsmKey,
     LsmMaintenanceConfig, LsmMaintenanceReport, MemValue, Predicate, Schema, SecondaryLsmIndex, Table, TableConfig,
     TableLocation, Value, ValueKind, WriterAccess, WriterLease, compact, should_compact,
 };

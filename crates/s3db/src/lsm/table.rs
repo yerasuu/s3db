@@ -121,6 +121,22 @@ pub struct FlushedSSTable {
     pub footer_len: u64,
 }
 
+/// What [`Table::read_log`] found.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct LogContents {
+    /// The last write of each key in the log. A [`MemValue::Tombstone`] is a
+    /// delete, for [`Table::delete`]. A [`MemValue::Put`] holds the bytes that
+    /// [`Table::put`] takes, also in a table with a schema.
+    pub rows: BTreeMap<LsmKey, MemValue>,
+    /// How much of the end of the log isn't a whole record. Zero means that none
+    /// was cut short. A crash during a write leaves some, and nobody was told that
+    /// write had landed; if there was no crash, the file lost acknowledged rows.
+    /// Doesn't count what [`Table::open`] already found damaged in the rows a flush
+    /// had set aside: that file is kept as `<wal_path>.damaged-<n>`.
+    pub unreadable_bytes: u64,
+}
+
 struct State {
     /// `None` in a read-only table: there is nothing to log, and creating a
     /// WAL file in a reader would be the first step towards it accidentally
@@ -231,11 +247,12 @@ impl Table {
     /// Also fails, giving up none of them, if the log holds rows from before a
     /// flush that isn't its own: another writer has published since, or the log
     /// was restored from a copy. They would replace newer rows, and nothing says
-    /// which ones, so what to do with them is the caller's decision; with the log
-    /// moved away the table opens without them. The same goes for a manifest older
-    /// than the one the log follows, rows or not: someone put it back, and going
-    /// on from it would drop what was flushed since. Telling takes reading the
-    /// manifest, so opening needs the bucket to be reachable.
+    /// which ones, so what to do with them is the caller's decision:
+    /// [`Self::read_log`] returns them, and with the log moved away the table opens
+    /// without them. The same goes for a manifest older than the one the log
+    /// follows, rows or not: someone put it back, and going on from it would drop
+    /// what was flushed since. Telling takes reading the manifest, so opening needs
+    /// the bucket to be reachable.
     ///
     /// A write to the stored lease records that the table was opened, and rows
     /// logged by an earlier writer are refused too once another one has opened it
@@ -316,6 +333,41 @@ impl Table {
             flushes: AtomicU64::new(manifest.generation.flushes),
             writer,
         })
+    }
+
+    /// Reads the rows in the log at [`TableConfig::wal_path`] without opening the
+    /// table: how to get back what a writer acknowledged and could no longer
+    /// publish, because another one opened the table and [`Self::open`] refuses
+    /// the log. Doesn't change the log, and makes no request to the bucket; only
+    /// the `<wal_path>.lock` file is created if it isn't there.
+    ///
+    /// Nothing tells which rows are newer, these or the table's: someone may have
+    /// written the same keys since. A flush whose reply got lost may also have
+    /// published some of these. So compare each with [`Self::get`] before writing it
+    /// again with [`Self::put`] or [`Self::delete`] in the table opened by its
+    /// current writer.
+    ///
+    /// Nothing here or in the bucket's maintenance removes a refused log. Once its
+    /// rows are flushed elsewhere, delete `wal_path`, and `<wal_path>.rotating` if
+    /// there is one: a flush that failed leaves it, with rows that this returns too.
+    ///
+    /// The log is sealed under the bucket's key, so read it before
+    /// [`crate::key_rotation::forget_key`] drops the one it was written with.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorKind::NotFound`](crate::ErrorKind::NotFound) if there is no log.
+    /// - [`ErrorKind::Conflict`](crate::ErrorKind::Conflict) while a handle has it
+    ///   open, a replaced one included: drop that one first.
+    /// - [`ErrorKind::Corrupt`](crate::ErrorKind::Corrupt), returning no row, if it
+    ///   is damaged before its end, or is from another [`TableConfig::root`] or key.
+    ///
+    /// A damaged end is not an error, see [`LogContents::unreadable_bytes`]. A log
+    /// cut exactly between two records can't be told from a whole one.
+    pub async fn read_log(config: &TableConfig) -> Result<LogContents> {
+        super::wal::read_log(&config.wal_path, &config.cipher, &super::wal::wal_aad(&config.root))
+            .await
+            .with_context(|| format!("{}: reading the log {}", config.root, config.wal_path.display()))
     }
 
     /// Opens the table for reading only: no WAL is created or replayed, the
@@ -457,8 +509,8 @@ impl Table {
     /// Gives up this table's writer lease so the next writer doesn't have to
     /// wait out its TTL. Writes are refused afterwards — the handle keeps its
     /// data, it just no longer holds the right to publish it. Flush first: once
-    /// another holder opens the table, rows still in this one's log can't be
-    /// recovered by opening it again.
+    /// another holder opens the table, only [`Self::read_log`] gets at the rows
+    /// still in this one's log.
     ///
     /// Waits for a flush under way: one that landed after the next writer opened
     /// the table would put older rows on top of its own.
@@ -1103,7 +1155,7 @@ fn ensure_current(log: &RecoveredWal, published: &Generation, lease: &WriterLeas
             log.rows.is_empty() || by_an_earlier_writer,
             "it holds {} row(s) written before a flush that didn't come from it (the table is at flush {}): another \
              writer has published since, or this is an old copy of the log. Replaying it would put them over newer \
-             rows. Move the file away to open the table without them",
+             rows. Table::read_log returns them; move the file away to open the table without them",
             log.rows.len(),
             published.flushes
         );
@@ -1114,8 +1166,8 @@ fn ensure_current(log: &RecoveredWal, published: &Generation, lease: &WriterLeas
         anyhow::ensure!(
             lease.last_opened() <= last_writer,
             "it holds {} row(s) written under writer generation {last_writer}, and another writer has had the table \
-             since, under {}. Replaying it would put them over that one's rows. Move the file away to open the table \
-             without them",
+             since, under {}. Replaying it would put them over that one's rows. Table::read_log returns them; \
+             move the file away to open the table without them",
             log.rows.len(),
             lease.last_opened()
         );

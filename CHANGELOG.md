@@ -97,6 +97,7 @@
     `ErrorKind::Conflict` and publishes nothing, and the handle refuses writes from
     then on. Rows it acknowledged since its last flush stay in its log.
   - That log is refused at `Table::open`, even if the later writer never flushed.
+    `Table::read_log` returns its rows.
     Flush before moving a table to another host or `wal_path`.
   - Opening writes `{root}/WRITER-LEASE.json` twice, and each flush reads it once.
     `renew_lease`, which did nothing on such a table, reads it too.
@@ -860,6 +861,14 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 
 ### New APIs
 
+- `Table::read_log(&config)` returns the rows in a table's local log without opening
+  the table or changing the log. It is how to get back what a writer acknowledged and
+  can't publish any more because another one opened the table. The `LogContents` it
+  returns has the last write of each key, deletes included, and in `unreadable_bytes`
+  how much of the end of the log is not a whole record. A log damaged before its end,
+  or from another table or key, is an `ErrorKind::Corrupt`. Compare the rows with the
+  table's before writing them again: nothing tells which are newer. Read the log
+  before `forget_key` drops the key it was written under.
 - `S3Params::allow_unconditional_delete` and `R2Params::allow_unconditional_delete`
   (`allow_unconditional_delete = true` in a config file, or
   `with_allow_unconditional_delete`), off by default, let entries and blobs be deleted
