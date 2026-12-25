@@ -90,6 +90,8 @@ collections:
                           <prefix>[,suffix=<suffix>][,hash-buckets=<n>]
                           e.g. repos,suffix=/.conf/config.json or
                           users,hash-buckets=256
+                          In both, a comma that is part of a name is written \\,
+                          and a backslash \\\\ (quote them for the shell)
 
 indexes, for hash-indexes:
   --index <index>         secondary:<root>/<kind>,from=<raw|base64> or

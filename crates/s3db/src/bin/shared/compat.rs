@@ -90,8 +90,8 @@ fn parse(command: Command, flags: &[String]) -> Result<Args> {
         match (command, flag.as_str()) {
             (Command::Check, "--quick") => args.quick = true,
             (_, "--collections") => {
-                for prefix in value()?.split(',') {
-                    args.collections.push(collection(prefix)?);
+                for prefix in split_commas(value()?) {
+                    args.collections.push(collection(&prefix)?);
                 }
             }
             (_, "--collection") => args.collections.push(described_collection(value()?)?),
@@ -129,10 +129,31 @@ fn collection(prefix: &str) -> Result<Collection> {
     Ok(Collection::new_owned(prefix.to_string()))
 }
 
+/// The parts of `list`, where a comma that belongs to a name is written `\,` and
+/// a backslash before a comma `\\`. Any other backslash stands for itself.
+fn split_commas(list: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut chars = list.chars().peekable();
+    while let Some(char) = chars.next() {
+        if char == ',' {
+            parts.push(String::new());
+            continue;
+        }
+        let escaped = match char {
+            '\\' => chars.next_if(|next| matches!(next, ',' | '\\')),
+            _ => None,
+        };
+        if let Some(part) = parts.last_mut() {
+            part.push(escaped.unwrap_or(char));
+        }
+    }
+    parts
+}
+
 /// `<prefix>[,suffix=<suffix>][,hash-buckets=<n>]`.
 fn described_collection(spec: &str) -> Result<Collection> {
-    let mut parts = spec.split(',');
-    let mut collection = collection(parts.next().unwrap_or_default())?;
+    let mut parts = split_commas(spec).into_iter();
+    let mut collection = collection(&parts.next().unwrap_or_default())?;
     for part in parts {
         match part.split_once('=') {
             Some(("suffix", suffix)) if !suffix.is_empty() => {
@@ -157,7 +178,7 @@ fn described_collection(spec: &str) -> Result<Collection> {
 /// `secondary:<root>/<kind>,from=raw|base64`, or `multi:` for a `MultiIndex`.
 fn index(spec: &str) -> Result<IndexSpec> {
     let wrong = || format!("--index {spec:?} isn't secondary|multi:<root>/<kind>,from=raw|base64");
-    let (name, from) = spec.split_once(",from=").with_context(wrong)?;
+    let (name, from) = spec.rsplit_once(",from=").with_context(wrong)?;
     let from = match from {
         "raw" => Segment::Raw,
         "base64" => Segment::Base64,

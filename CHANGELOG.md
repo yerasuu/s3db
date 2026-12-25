@@ -830,7 +830,8 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
     names of the fields, can't be found. If the entries are meant to differ, `migrate::baseline` settles it.
   - `s3db-inspect compat check`, `compat apply` and `compat config` do the same from a shell. `--collection`
     describes a collection with another suffix or with hash buckets, `--index` the indexes of `hash-indexes`, and
-    `--algorithm` and `--max-object-bytes` set what `apply` seals with and how large an object it reseals. An
+    `--algorithm` and `--max-object-bytes` set what `apply` seals with and how large an object it reseals. A comma
+    that is part of the name of a collection is written `\,`. An
     argument they don't take is an error. `.conf/index-hash.json` is only created once nothing blocks
     `hash-indexes`, and what is missing is said as the flag that gives it.
 - `s3db-crypto`: `Cipher::sealed_format` names the format a sealed object is in from its first bytes, without a

@@ -346,7 +346,8 @@ formats that are still read but weaker than the current ones, and leftovers noth
    that was killed or failed is resumed by running it again. What a step had to leave is in
    `ApplyReport::unmigrated`, each with its reason. Nothing is deleted without `allow_delete`.
    In the shell, `--collections p,q` names collections with entries at `<prefix>/<name>.json`, and
-   `--collection <prefix>[,suffix=<suffix>][,hash-buckets=<n>]` one with another layout. `HashIndexes` takes
+   `--collection <prefix>[,suffix=<suffix>][,hash-buckets=<n>]` one with another layout. A comma that is part of
+   their names is written `\,`. `HashIndexes` takes
    `--index secondary:<root>/<kind>,from=<raw|base64>` (or `multi:`). `--algorithm` must name what the application
    seals with (`x_cha_cha20_poly1305`, the default, or `aes256_gcm`): it is what `apply` writes.
 5. Config files: `compat::config::upgrade_tree` renames the duration keys v0.8.0 named after their unit, on the

@@ -805,3 +805,79 @@ async fn rebind_keeps_the_algorithm_of_the_object() {
         }
     }
 }
+
+#[tokio::test]
+async fn compat_takes_names_that_hold_a_comma() {
+    #[derive(serde::Serialize)]
+    struct Renamed {
+        total: u32,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compat/v0.6.3/redb-aes");
+    copy_dir(&fixture, dir.path());
+    {
+        let backend = LocalBackend::new(&LocalParams::new(
+            dir.path().to_string_lossy().to_string(),
+            LocalEngine::Redb,
+        ));
+        let cipher = s3db::bootstrap::open_cipher(&backend, FIXTURE_PASSPHRASE)
+            .await
+            .unwrap();
+        for collection in [Collection::new("a,b"), Collection::new_with_suffix("c,d", ",v1.bin")] {
+            let renamed = collection.key("a").unwrap();
+            let _ = s3db::put_json(&backend, &renamed, &Renamed { total: 0 }, None, &cipher)
+                .await
+                .unwrap();
+            let current = collection.key("b").unwrap();
+            let _ = s3db::put_json(&backend, &current, &Widget { count: 1 }, None, &cipher)
+                .await
+                .unwrap();
+        }
+    }
+
+    let checked = run(
+        dir.path(),
+        Some(FIXTURE_PASSPHRASE),
+        &[
+            "compat",
+            "check",
+            "--collections",
+            r"widgets,a\,b",
+            "--collection",
+            r"c\,d,suffix=\,v1.bin",
+        ],
+    );
+    let text = &checked.stdout;
+    assert!(checked.success, "{text}{}", checked.stderr);
+    for prefix in ["a,b", "c,d"] {
+        assert!(
+            text.contains(&format!("MixedEntryFields in {prefix}")),
+            "{prefix}: {text}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    let backend = backend(dir.path());
+    let cipher = s3db::bootstrap::open_cipher(&backend, PASSPHRASE).await.unwrap();
+    let old = s3db::SecondaryIndex::new("idx,from=x", "e,mail", s3db::Segment::Base64);
+    assert!(old.claim_once(&backend, &cipher, "ana@x.org", &"ana").await.unwrap());
+    let hashed = run(
+        dir.path(),
+        Some(PASSPHRASE),
+        &[
+            "compat",
+            "apply",
+            "--steps",
+            "hash-indexes",
+            "--index",
+            "secondary:idx,from=x/e,mail,from=base64",
+        ],
+    );
+    assert!(
+        hashed.stdout.contains("hash-indexes           done, 1 changed"),
+        "{}{}",
+        hashed.stdout,
+        hashed.stderr
+    );
+}
