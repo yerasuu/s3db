@@ -223,6 +223,8 @@ impl MultiIndex {
     /// An entry that is damaged, or whose place in this index is, is no error and
     /// doesn't stop the others: it is in [`ReindexReport::unreadable`], and the report
     /// is not [complete](ReindexReport::is_complete).
+    ///
+    /// As [`crate::SecondaryIndex::reindex`] for the hasher of a hashed one.
     pub async fn reindex<T, P, I>(
         &self,
         backend: &dyn Backend,
@@ -235,6 +237,7 @@ impl MultiIndex {
         P: Serialize,
         I: IntoIterator<Item = (String, String, P)>,
     {
+        self.segment.ensure_in_use(backend, cipher).await?;
         let mut report = ReindexReport::default();
         let mut entities = Entities::new(backend, cipher, collection);
         while let Some((name, entity)) = entities.next::<T>().await? {
@@ -250,6 +253,8 @@ impl MultiIndex {
                 }
             }
         }
+        // Out of use meanwhile, nothing that was written since is ever found.
+        self.segment.ensure_in_use(backend, cipher).await?;
         Ok(entities.finish(report))
     }
 

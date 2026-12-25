@@ -152,8 +152,8 @@ async fn an_index_hash_secret_that_is_missing_stale_or_broken_is_told_apart() {
     assert_kind(&error, ErrorKind::NotFound);
 
     let first = IndexHasher::get_or_create(&backend, &cipher).await.unwrap();
-    IndexHasher::begin_rehash(&backend, &cipher).await.unwrap();
-    IndexHasher::complete_rehash(&backend, &cipher).await.unwrap();
+    let next = IndexHasher::begin_rehash(&backend, &cipher).await.unwrap();
+    IndexHasher::complete_rehash(&backend, &cipher, &next).await.unwrap();
     let error = first.ensure_current(&backend, &cipher).await.unwrap_err();
     assert_kind(&error, ErrorKind::Conflict);
 

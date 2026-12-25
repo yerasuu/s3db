@@ -90,11 +90,15 @@ impl Bucket {
                 nicks(&current).complete_rebalance(b, &c).await.unwrap();
             }
             Event::Abandon => IndexHasher::abandon_rehash(b, &c).await.unwrap(),
-            Event::Complete => drop(IndexHasher::complete_rehash(b, &c).await.unwrap()),
+            Event::Complete => {
+                // Begun already, so this is only how to get to its secret.
+                let next = IndexHasher::begin_rehash(b, &c).await.unwrap();
+                IndexHasher::complete_rehash(b, &c, &next).await.unwrap();
+            }
             Event::RehashAll => {
                 let next = IndexHasher::begin_rehash(b, &c).await.unwrap();
                 assert!(index.rehash(b, &next).await.unwrap().is_complete());
-                IndexHasher::complete_rehash(b, &c).await.unwrap();
+                IndexHasher::complete_rehash(b, &c, &next).await.unwrap();
             }
         }
     }
@@ -274,7 +278,7 @@ async fn a_rehash_moves_every_entry_by_itself() {
             }
             index.assert_has_all(&b, &old, "still").await;
         }
-        let next = IndexHasher::complete_rehash(&b, &c).await.unwrap();
+        let next = IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
         for index in INDEXES {
             index.assert_has_all(&b, &next, "moved").await;
             let report = index.clear(&b, &next).await.unwrap();
@@ -335,7 +339,7 @@ async fn entries_without_their_value_are_reported_and_kept() {
     for index in INDEXES {
         index.claim(&b, &next, "eve", 2).await;
     }
-    let next = IndexHasher::complete_rehash(&b, &c).await.unwrap();
+    let next = IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
     for index in INDEXES {
         let bob_and_ana = index.entries(&b, ".h1").await;
         // Run twice: what the first deletes must not make up for `bob`.
@@ -451,7 +455,7 @@ async fn only_the_secret_of_the_rehash_under_way_is_moved_to() {
     refused(&abandoned).await;
     let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
     refused(&abandoned).await;
-    IndexHasher::complete_rehash(&b, &c).await.unwrap();
+    IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
     refused(&next).await;
 
     for segment in [Segment::Raw, Segment::Base64] {
@@ -509,7 +513,7 @@ async fn moves_whatever_happens(index: Index, event: Event, can_delete_cas: bool
                 // once the secret changes, or listed with it.
                 let moved = result.unwrap().checked == 6;
                 assert_eq!(index.find(&b, &next, "late").await.is_some(), moved, "{at}");
-                let next = IndexHasher::complete_rehash(&b, &c).await.unwrap();
+                let next = IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
                 for _ in 0..2 {
                     let report = index.clear(&b, &next).await.unwrap();
                     assert_eq!(report.is_complete(), moved, "{at}: {report:?}");
@@ -534,7 +538,7 @@ async fn moves_whatever_happens(index: Index, event: Event, can_delete_cas: bool
                 assert_told(index, result, &at);
                 let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
                 assert!(index.rehash(&b, &next).await.unwrap().is_complete(), "{at}");
-                let next = IndexHasher::complete_rehash(&b, &c).await.unwrap();
+                let next = IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
                 assert!(index.clear(&b, &next).await.unwrap().is_complete(), "{at}");
                 index.assert_has_all(&b, &next, &at).await;
             }
@@ -608,7 +612,7 @@ async fn a_rebalance_begun_while_a_sharded_index_is_cleared_loses_nothing() {
             if !has_values {
                 assert_eq!(drop_values(&b, &c, &Index::Nicks.prefix(".h1")).await, 6);
             }
-            let next = IndexHasher::complete_rehash(&b, &c).await.unwrap();
+            let next = IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
 
             b.after(calls, event, Index::Nicks);
             let result = Index::Nicks.clear(&b, &next).await;
@@ -646,7 +650,7 @@ async fn a_whole_rehash_between_two_listing_pages_is_not_cleared() {
                 index.claim_all(&b, &first).await;
                 let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
                 assert!(index.rehash(&b, &next).await.unwrap().is_complete());
-                let current = IndexHasher::complete_rehash(&b, &c).await.unwrap();
+                let current = IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
 
                 b.after(calls, Event::RehashAll, index);
                 let result = index.clear(&b, &current).await;

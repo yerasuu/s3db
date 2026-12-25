@@ -144,7 +144,7 @@ async fn a_rehash_moves_the_indexes_to_a_new_secret_and_directory() {
     assert_answers(&b, &c, &old).await;
     assert_answers(&b, &c, &next).await;
 
-    let done = IndexHasher::complete_rehash(&b, &c).await.unwrap();
+    let done = IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
     assert_eq!(done.generation(), 2);
     assert_eq!(slugs(&done).key("dune").unwrap(), key);
     assert!(!IndexHasher::rehash_pending(&b, &c).await.unwrap());
@@ -154,7 +154,7 @@ async fn a_rehash_moves_the_indexes_to_a_new_secret_and_directory() {
     let error = old.ensure_current(&b, &c).await.unwrap_err();
     assert!(format!("{error:#}").contains("generation 1"), "{error:#}");
     // A completion whose answer was lost is asked again.
-    let repeated = IndexHasher::complete_rehash(&b, &c).await.unwrap();
+    let repeated = IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
     assert_eq!(slugs(&repeated).key("dune").unwrap(), key);
     assert_answers(&b, &c, &opened).await;
 }
@@ -176,7 +176,7 @@ async fn an_abandoned_rehash_leaves_the_secret_and_its_generation_is_not_reused(
     assert!(!IndexHasher::rehash_pending(&b, &c).await.unwrap());
     old.ensure_current(&b, &c).await.unwrap();
     assert_answers(&b, &c, &old).await;
-    assert_eq!(IndexHasher::complete_rehash(&b, &c).await.unwrap().generation(), 1);
+    assert!(IndexHasher::complete_rehash(&b, &c, &abandoned).await.is_err());
 
     // Its entries are still in `.h1-2/`: another secret there would mix with them.
     let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
@@ -191,8 +191,11 @@ async fn a_rehash_needs_a_secret_to_replace() {
     let b = local(dir.path());
     let c = cipher();
 
+    let elsewhere = tempfile::tempdir().unwrap();
+    let foreign = IndexHasher::get_or_create(&local(elsewhere.path()), &c).await.unwrap();
+
     assert!(IndexHasher::begin_rehash(&b, &c).await.is_err());
-    assert!(IndexHasher::complete_rehash(&b, &c).await.is_err());
+    assert!(IndexHasher::complete_rehash(&b, &c, &foreign).await.is_err());
     assert!(IndexHasher::abandon_rehash(&b, &c).await.is_err());
     assert!(IndexHasher::rehash_pending(&b, &c).await.is_err());
     assert!(IndexHasher::begin_rehash(&b, &Cipher::disabled()).await.is_err());
@@ -235,14 +238,14 @@ async fn a_rehash_after_an_older_secret_was_put_back_shares_no_directory_with_th
             assert!(slugs(hasher).claim_once(&b, &c, slug, &work).await.unwrap());
         }
     }
-    IndexHasher::complete_rehash(&b, &c).await.unwrap();
+    IndexHasher::complete_rehash(&b, &c, &lost).await.unwrap();
     let of_lost = list_all_keys(&b, "works.index/slug/.h1-2/").await.unwrap();
     put_back(&b, older).await;
 
     let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
     assert_eq!(next.generation(), 3);
     assert!(slugs(&next).claim_once(&b, &c, "dune", &"w1").await.unwrap());
-    IndexHasher::complete_rehash(&b, &c).await.unwrap();
+    IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
     let report = slugs(&next).clear_unhashed(&b, &c, Segment::Raw, "dune").await.unwrap();
     assert!(!report.is_complete(), "{report:?}");
     // Both secrets still have `ubik`, which the new one doesn't.
@@ -294,7 +297,7 @@ async fn after_a_key_rotation_the_new_secret_is_out_of_reach_of_the_old_key() {
 
     let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
     index_all(&b, &c, &next).await;
-    let done = IndexHasher::complete_rehash(&b, &c).await.unwrap();
+    let done = IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
     assert_answers(&b, &c, &done).await;
 
     let (sealed, _) = b.get_uncached(INDEX_HASH_KEY).await.unwrap();

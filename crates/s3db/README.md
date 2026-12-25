@@ -252,18 +252,18 @@ A new secret moves the entries by itself, those that no collection can give back
 ```rust
 let next = IndexHasher::begin_rehash(&backend, &cipher).await?;
 // The same for every hashed index: nothing in the bucket says which there are.
-let by_email = SecondaryIndex::new("users.index", "email", Segment::Hashed(next));
+let by_email = SecondaryIndex::new("users.index", "email", Segment::Hashed(next.clone()));
 let report = by_email.rehash(&backend, &cipher).await?;
 // Once every index was moved and each report `is_complete()`:
-let hasher = IndexHasher::complete_rehash(&backend, &cipher).await?;
+let hasher = IndexHasher::complete_rehash(&backend, &cipher, &next).await?;
 // The entries of the old secret:
 let report = by_email.clear_unhashed(&backend, &cipher, Segment::Raw, "ana@example.org").await?;
 ```
 
 Until `complete_rehash` the old entries go on answering and nothing has changed for readers, so an interrupted rehash is
-simply run again. What can't be moved is listed and stays where it is: `without_value` has to be claimed again, with
-`reindex` or your own claims, in the index of the new secret before completing. The `index_hash::rehash` module docs
-have all the steps.
+simply run again. `complete_rehash` takes the hasher so as never to complete a rehash that somebody else began. What
+can't be moved is listed and stays where it is: `without_value` has to be claimed again, with `reindex` or your own
+claims, in the index of the new secret before completing. The `index_hash::rehash` module docs have all the steps.
 
 To move from the names in the clear, a `ShardedIndex` is made again with `reindex` instead, then `clear_unhashed`. The
 old names stay in the provider's logs and in the old versions of a versioned bucket.

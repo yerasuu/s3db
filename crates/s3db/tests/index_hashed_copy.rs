@@ -575,7 +575,7 @@ async fn copying_and_clearing_refuse_an_index_they_would_damage() {
             .await
             .unwrap()
     );
-    IndexHasher::complete_rehash(&b, &c).await.unwrap();
+    IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
     assert!(
         new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.is_err(),
         "its entries are the old ones now"
@@ -781,9 +781,9 @@ async fn a_rehash_that_left_entries_behind_is_not_cleared() {
     }
     old_nicks.begin_rebalance(&b, &c).await.unwrap();
     old_nicks.complete_rebalance(&b, &c).await.unwrap();
-    IndexHasher::begin_rehash(&b, &c).await.unwrap();
+    let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
     assert_eq!(drop_values(&b, &c, "users.index/").await, 12);
-    let second = Segment::Hashed(IndexHasher::complete_rehash(&b, &c).await.unwrap());
+    let second = Segment::Hashed(IndexHasher::complete_rehash(&b, &c, &next).await.unwrap());
     let (new, new_roles, new_nicks) = (emails(second.clone()), roles(second.clone()), nicks(second));
     let before = list_all_keys(&b, "").await.unwrap();
     for refused in [
@@ -924,14 +924,15 @@ async fn an_unconfirmed_delete_of_an_earlier_secret_is_done_by_the_next_run() {
     let b = bucket(dir.path());
     let c = cipher();
     let old = nicks(Segment::Hashed(hasher(&b).await));
-    let new = nicks(Segment::Hashed(IndexHasher::begin_rehash(&b, &c).await.unwrap()));
+    let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
+    let new = nicks(Segment::Hashed(next.clone()));
     for (value, id) in [("ana", 1u32), ("ana2", 1), ("joe", 2)] {
         assert!(old.claim_once(&b, &c, value, &id).await.unwrap());
         assert!(new.claim_once(&b, &c, value, &id).await.unwrap());
     }
     old.begin_rebalance(&b, &c).await.unwrap();
     old.complete_rebalance(&b, &c).await.unwrap();
-    IndexHasher::complete_rehash(&b, &c).await.unwrap();
+    IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
     let epoch = "users.index/nick/.h1/.shard-epoch.json";
     let mut entries = list_all_keys(&b, "users.index/nick/.h1/").await.unwrap();
     entries.retain(|key| key != epoch);
@@ -955,7 +956,8 @@ async fn a_clear_stopped_by_a_read_error_loses_nothing_and_is_finished_by_the_ne
         let c = cipher();
         let first = nicks(Segment::Hashed(hasher(&b).await));
         let old = nicks(Segment::Raw);
-        let new = nicks(Segment::Hashed(IndexHasher::begin_rehash(&b, &c).await.unwrap()));
+        let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
+        let new = nicks(Segment::Hashed(next.clone()));
         let values = ["ana", "joe", "eve"];
         for value in values {
             for index in [&first, &old, &new] {
@@ -965,7 +967,7 @@ async fn a_clear_stopped_by_a_read_error_loses_nothing_and_is_finished_by_the_ne
         // Not in the new one, so both of these stay.
         assert!(old.claim_once(&b, &c, "bob", &2u32).await.unwrap());
         assert!(first.claim_once(&b, &c, "bob", &2u32).await.unwrap());
-        IndexHasher::complete_rehash(&b, &c).await.unwrap();
+        IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
         let before = list_all_keys(&b, "users.index/").await.unwrap().len();
 
         b.reads_left.store(reads, Ordering::SeqCst);
@@ -1079,12 +1081,13 @@ async fn an_entry_of_an_earlier_secret_written_again_while_it_is_cleared_is_kept
         let (b, other) = (bucket(dir.path()), bucket(elsewhere.path()));
         let c = cipher();
         let old = emails(Segment::Hashed(hasher(&b).await));
-        let new = emails(Segment::Hashed(IndexHasher::begin_rehash(&b, &c).await.unwrap()));
+        let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
+        let new = emails(Segment::Hashed(next.clone()));
         for (value, id) in [("ana", 1u32), ("joe", 2)] {
             assert!(old.claim_once(&b, &c, value, &id).await.unwrap());
             assert!(new.claim_once(&b, &c, value, &id).await.unwrap());
         }
-        IndexHasher::complete_rehash(&b, &c).await.unwrap();
+        IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
         assert!(old.claim_once(&other, &c, "ana", &7u32).await.unwrap());
         if !has_value {
             assert_eq!(drop_values(&b, &c, "users.index/email/.h1/").await, 2);
@@ -1140,8 +1143,10 @@ async fn a_claim_made_behind_the_listing_keeps_the_epoch_of_a_sharded_index() {
         let mut listed = claims(list_all_keys(&b, directory).await.unwrap());
         listed.sort();
         let new = if rehashed {
-            IndexHasher::begin_rehash(&b, &c).await.unwrap();
-            nicks(Segment::Hashed(IndexHasher::complete_rehash(&b, &c).await.unwrap()))
+            let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
+            nicks(Segment::Hashed(
+                IndexHasher::complete_rehash(&b, &c, &next).await.unwrap(),
+            ))
         } else {
             nicks(first)
         };

@@ -536,6 +536,7 @@ impl ShardedIndex {
         P: Serialize + DeserializeOwned + Default + PartialEq,
         I: IntoIterator<Item = (String, P)>,
     {
+        self.segment.ensure_in_use(backend, cipher).await?;
         let mut report = ReindexReport::default();
         let mut entities = Entities::new(backend, cipher, collection);
         while let Some((name, entity)) = entities.next::<T>().await? {
@@ -555,6 +556,8 @@ impl ShardedIndex {
                 }
             }
         }
+        // Out of use meanwhile, nothing that was written since is ever found.
+        self.segment.ensure_in_use(backend, cipher).await?;
         Ok(entities.finish(report))
     }
 

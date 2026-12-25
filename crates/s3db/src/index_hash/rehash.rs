@@ -20,7 +20,7 @@
 //!    a build of v0.8.0 from before they had it, can't be moved and is listed there:
 //!    claim it in the index of the next secret, with its `reindex` or your own
 //!    claims for one that no collection can give back.
-//! 5. [`IndexHasher::complete_rehash`] makes it the bucket's secret.
+//! 5. [`IndexHasher::complete_rehash`], with that hasher, makes it the bucket's secret.
 //!    [`IndexHasher::open`] returns it from then on: restart the application,
 //!    or hand it the new hasher, and let the writers back in.
 //! 6. `clear_unhashed` on each index deletes the entries of the old secret that the
@@ -40,6 +40,7 @@ use super::{
 };
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
+use crate::error::ErrorKind;
 use crate::payload::put_json;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
@@ -93,19 +94,44 @@ impl IndexHasher {
     /// both from one read.
     pub(crate) async fn replaced_by_this(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<Self> {
         let stored = open_stored(backend, cipher).await?;
-        let is_this = match &stored.pending {
-            Some(pending) => self.is_same(&hasher(&pending.key, pending.generation)?),
-            None => false,
-        };
-        if !is_this {
-            crate::error::fail!(
-                Conflict,
-                "this IndexHasher, of generation {}, isn't the one of a rehash under way: use the one that \
-                 IndexHasher::begin_rehash returns, before that rehash is completed or abandoned",
-                self.generation
-            );
+        if !self.is_pending(&stored)? {
+            return Err(self.not_under_way());
         }
         current(&stored)
+    }
+
+    fn is_pending(&self, stored: &Stored) -> Result<bool> {
+        Ok(match &stored.pending {
+            Some(pending) => self.is_same(&hasher(&pending.key, pending.generation)?),
+            None => false,
+        })
+    }
+
+    fn not_under_way(&self) -> anyhow::Error {
+        ErrorKind::Conflict.tag(anyhow::anyhow!(
+            "this IndexHasher, of generation {}, isn't the one of a rehash under way: use the one that \
+             IndexHasher::begin_rehash returns, before that rehash is completed or abandoned",
+            self.generation
+        ))
+    }
+
+    /// Refuses to go on unless an index is read with this secret, or is going to be
+    /// once the rehash under way is completed. No lookup would ever find what is
+    /// written under any other.
+    pub(crate) async fn ensure_in_use(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
+        let stored = open_stored(backend, cipher).await?;
+        let now = current(&stored)?;
+        if !self.is_same(&now) && !self.is_pending(&stored)? {
+            crate::error::fail!(
+                Conflict,
+                "this IndexHasher is of generation {}, and {INDEX_HASH_KEY} now holds generation {}: a rehash \
+                 replaced it, or the one it was of was abandoned. Nothing finds the entries made with it: open it \
+                 again",
+                self.generation,
+                now.generation
+            );
+        }
+        Ok(())
     }
 
     /// Whether a rehash was begun and neither completed nor abandoned.
@@ -117,22 +143,34 @@ impl IndexHasher {
         Ok(existing(backend, cipher).await?.0.pending.is_some())
     }
 
-    /// Makes the secret of the rehash under way the bucket's, and forgets the
-    /// one before it. Returns the bucket's secret, also when no rehash was
-    /// pending: a completion whose answer was lost is simply asked again.
+    /// Makes `next`, the secret that [`Self::begin_rehash`] returned, the bucket's,
+    /// and forgets the one before it. Returns the bucket's secret. When it is `next`
+    /// already this does nothing, so a completion whose answer was lost is simply
+    /// asked again.
+    ///
+    /// It takes `next` because the rehash under way may be another: if yours was
+    /// abandoned and somebody else began one, their indexes haven't been moved yet.
     ///
     /// **Every hashed index has to have been moved first**, with its `rehash`.
     /// Nothing here can check that, and one that wasn't finds nothing afterwards.
     ///
     /// # Errors
     ///
-    /// As [`Self::open`].
-    pub async fn complete_rehash(backend: &dyn Backend, cipher: &Cipher) -> Result<Self> {
+    /// [`crate::ErrorKind::Conflict`], with nothing changed, when `next` is neither
+    /// the secret of the rehash under way nor the bucket's. And as [`Self::open`].
+    pub async fn complete_rehash(backend: &dyn Backend, cipher: &Cipher, next: &IndexHasher) -> Result<Self> {
         for _ in 0..MAX_ATTEMPTS {
             let (mut stored, etag) = existing(backend, cipher).await?;
+            let now = current(&stored)?;
+            if next.is_same(&now) {
+                return Ok(now);
+            }
             let Some(pending) = stored.pending.take() else {
-                return current(&stored);
+                return Err(next.not_under_way());
             };
+            if !next.is_same(&hasher(&pending.key, pending.generation)?) {
+                return Err(next.not_under_way());
+            }
             stored.generation = pending.generation;
             stored.key = pending.key;
             if put_json(backend, INDEX_HASH_KEY, &stored, Some(&etag), cipher).await? == Cas::Ok {
@@ -183,7 +221,7 @@ async fn generations_in_use(backend: &dyn Backend) -> Result<HashSet<u32>> {
 async fn existing(backend: &dyn Backend, cipher: &Cipher) -> Result<(Stored, String)> {
     super::ensure_encrypted(cipher)?;
     read(backend, cipher).await?.ok_or_else(|| {
-        crate::error::ErrorKind::NotFound.tag(anyhow::anyhow!(
+        ErrorKind::NotFound.tag(anyhow::anyhow!(
             "{INDEX_HASH_KEY} does not exist: this bucket has no index hash secret to replace"
         ))
     })

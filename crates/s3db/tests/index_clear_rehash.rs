@@ -49,9 +49,11 @@ impl Racing {
         } else {
             VALUES.len()
         };
-        claim_all(&self.inner, &Segment::Hashed(next), &VALUES[..made]).await;
+        claim_all(&self.inner, &Segment::Hashed(next.clone()), &VALUES[..made]).await;
         if self.rehash == Rehash::Completed {
-            IndexHasher::complete_rehash(&self.inner, &cipher()).await.unwrap();
+            IndexHasher::complete_rehash(&self.inner, &cipher(), &next)
+                .await
+                .unwrap();
         }
     }
 }
@@ -283,8 +285,8 @@ async fn entries_of_a_secret_the_bucket_never_issued_are_reported_and_kept() {
     claim_all(&b, &Segment::Hashed(first.clone()), &VALUES).await;
     let older = b.get(INDEX_HASH_KEY).await.unwrap().0;
     let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
-    claim_all(&b, &Segment::Hashed(next), &VALUES).await;
-    IndexHasher::complete_rehash(&b, &c).await.unwrap();
+    claim_all(&b, &Segment::Hashed(next.clone()), &VALUES).await;
+    IndexHasher::complete_rehash(&b, &c, &next).await.unwrap();
     let etag = b.get(INDEX_HASH_KEY).await.unwrap().1;
     assert_eq!(
         b.put_cas(INDEX_HASH_KEY, older, etag.as_deref()).await.unwrap(),

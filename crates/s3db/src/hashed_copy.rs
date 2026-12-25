@@ -97,6 +97,10 @@ impl SecondaryIndex {
     /// When this index isn't hashed or `from` is, and when the bucket can't be
     /// read or written. What was copied before an error stays copied.
     ///
+    /// [`crate::ErrorKind::Conflict`] when its [`IndexHasher`] is neither the
+    /// bucket's nor the one of the rehash under way: before anything is copied, or
+    /// at the end if that changed meanwhile.
+    ///
     /// Before anything is copied, when `known` has no entry that opens under the
     /// name `from` gives it, which is also how an index with no entries, or
     /// cleared already, ends.
@@ -284,6 +288,7 @@ impl<'a> HashedCopy<'a> {
     }
 
     async fn run(&self, backend: &dyn Backend, cipher: &Cipher, known: &[u8]) -> Result<HashedCopyReport> {
+        self.hasher.ensure_in_use(backend, cipher).await?;
         let old = self.from.directory(self.root, self.kind);
         let new = Segment::Hashed(self.hasher.clone()).directory(self.root, self.kind);
         self.require_known(backend, cipher, &old, known).await?;
@@ -320,9 +325,12 @@ impl<'a> HashedCopy<'a> {
             }
             match page.next_after {
                 Some(next) => after = Some(next),
-                None => return Ok(report),
+                None => break,
             }
         }
+        // Out of use meanwhile, nothing that was copied since is ever found.
+        self.hasher.ensure_in_use(backend, cipher).await?;
+        Ok(report)
     }
 
     /// Fails unless `known` has an entry under the name `from` gives it.

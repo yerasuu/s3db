@@ -80,9 +80,9 @@ async fn a_rehash_that_loses_every_write_is_a_conflict() {
     let error = IndexHasher::begin_rehash(backend.as_ref(), &cipher).await.unwrap_err();
     assert_kind(&error, ErrorKind::Conflict);
 
-    IndexHasher::begin_rehash(backend.as_ref(), &cipher).await.unwrap();
+    let next = IndexHasher::begin_rehash(backend.as_ref(), &cipher).await.unwrap();
     contend(&backend, INDEX_HASH_KEY, 5);
-    let error = IndexHasher::complete_rehash(backend.as_ref(), &cipher)
+    let error = IndexHasher::complete_rehash(backend.as_ref(), &cipher, &next)
         .await
         .unwrap_err();
     assert_kind(&error, ErrorKind::Conflict);

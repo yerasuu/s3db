@@ -159,6 +159,14 @@ impl Segment {
         }
     }
 
+    /// [`IndexHasher::ensure_in_use`], for a hashed one.
+    pub(crate) async fn ensure_in_use(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
+        match self {
+            Segment::Hashed(hasher) => hasher.ensure_in_use(backend, cipher).await,
+            Segment::Raw | Segment::Base64 => Ok(()),
+        }
+    }
+
     /// The plaintext of the entry of `raw` that holds `stored`, the caller's value
     /// as [`encode`] gives it.
     pub(crate) fn entry(&self, raw: &[u8], stored: Vec<u8>) -> Result<Vec<u8>> {
@@ -470,6 +478,10 @@ impl SecondaryIndex {
     /// An entry that is damaged, or whose place in this index is, is no error and
     /// doesn't stop the others: it is in [`ReindexReport::unreadable`], and the report
     /// is not [complete](ReindexReport::is_complete).
+    ///
+    /// [`crate::ErrorKind::Conflict`] when this index is hashed and its
+    /// [`IndexHasher`] is neither the bucket's nor the one of the rehash under way:
+    /// before anything is written, or at the end if that changed meanwhile.
     pub async fn reindex<T, P, I>(
         &self,
         backend: &dyn Backend,
@@ -482,6 +494,7 @@ impl SecondaryIndex {
         P: Serialize + DeserializeOwned + Default + PartialEq,
         I: IntoIterator<Item = (String, P)>,
     {
+        self.segment.ensure_in_use(backend, cipher).await?;
         let mut report = ReindexReport::default();
         let mut entities = Entities::new(backend, cipher, collection);
         while let Some((name, entity)) = entities.next::<T>().await? {
@@ -497,6 +510,8 @@ impl SecondaryIndex {
                 }
             }
         }
+        // Out of use meanwhile, nothing that was written since is ever found.
+        self.segment.ensure_in_use(backend, cipher).await?;
         Ok(entities.finish(report))
     }
 
