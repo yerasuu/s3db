@@ -35,6 +35,13 @@
 //! their order may be either. The one that found its version there later counts then:
 //! [`Tombstone::read_at_ms`]. That goes by the clocks of the two machines, and nothing
 //! else that is stored tells.
+//!
+//! # On a store without conditional deletes
+//!
+//! Its delete doesn't say whether there was anything to delete. So whoever removes a
+//! tombstone first writes in it that they do, [`Tombstone::removed_by`], and of several
+//! only one can. The rest delete it all the same, since that one may have died, and say
+//! that it wasn't them.
 
 use crate::backend::{Backend, Cas, is_permanent, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
@@ -178,8 +185,8 @@ impl Filed {
     }
 
     /// Deletes it. `false` if it was gone already: of several calls for one tombstone,
-    /// only one gets `true`. On a store without conditional deletes, all those that are
-    /// at it at the same time may.
+    /// only one gets `true`. On a store without conditional deletes, none does if the
+    /// first of them failed or died halfway, and all may if it can't be read.
     ///
     /// A shared key may be another delete's by now, if a release up to v0.7.1 still
     /// writes to the bucket: that one stays, and it is `false` too.
@@ -195,27 +202,62 @@ impl Filed {
             match backend.delete_cas(&self.key, &expected).await {
                 Ok(Cas::Ok) => return Ok(true),
                 Ok(Cas::Conflict) => {}
-                // For a shared key, checked here instead of by the store. What could
-                // come in between is only a delete by an older release, which aren't
-                // to run any more.
-                Err(error) if is_permanent(&error) => {
-                    if !self.is_shared || backend.get_uncached(&self.key).await?.1.as_ref() == Some(&expected) {
-                        delete_confirmed(backend, &self.key).await?;
-                        return Ok(true);
-                    }
-                }
+                Err(error) if is_permanent(&error) => return self.remove_claimed(backend, cipher).await,
                 Err(error) => return Err(error),
             }
             // A sweep may only have settled it, or `reencrypt` sealed it again.
             let Some(current) = read(backend, cipher, &self.key).await? else {
                 return Ok(false);
             };
-            let is_same = matches!((&self.record, &current.record), (Ok(ours), Ok(theirs))
-                if ours.deleted_at_ms == theirs.deleted_at_ms);
-            if self.is_shared && !is_same {
+            if self.is_shared && !self.is_same_delete(&current) {
                 return Ok(false);
             }
             etag = current.etag;
+        }
+        crate::error::fail!(Conflict, "{}: it kept changing while it was being removed", self.key)
+    }
+
+    fn is_same_delete(&self, current: &Filed) -> bool {
+        matches!((&self.record, &current.record), (Ok(ours), Ok(theirs))
+            if ours.deleted_at_ms == theirs.deleted_at_ms)
+    }
+
+    /// [`Self::remove`] where the store has no conditional delete: see the module doc.
+    async fn remove_claimed(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<bool> {
+        let us = random_claimant()?;
+        let mut changed = None;
+        for _ in 0..MAX_UPDATE_ATTEMPTS {
+            let filed = changed.as_ref().unwrap_or(self);
+            let claimant = match (&filed.record, filed.etag()) {
+                (Ok(record), Some(etag)) => match &record.removed_by {
+                    Some(claimant) => Some(claimant),
+                    None => match claim(backend, cipher, &self.key, (record, etag), &us).await? {
+                        Cas::Ok => {
+                            delete_confirmed(backend, &self.key).await?;
+                            return Ok(true);
+                        }
+                        Cas::Conflict => None,
+                    },
+                },
+                // There is no writing in it without losing what it holds, which a later
+                // release or another key may read if this call dies.
+                _ => Some(&us),
+            };
+            if let Some(claimant) = claimant {
+                // A shared key may hold a later delete by now. What could come after this
+                // look is only one by an older release, which aren't to run any more.
+                if !self.is_shared || backend.get_uncached(&self.key).await?.1.as_deref() == filed.etag() {
+                    delete_confirmed(backend, &self.key).await?;
+                    return Ok(*claimant == us);
+                }
+            }
+            let Some(current) = read(backend, cipher, &self.key).await? else {
+                return Ok(false);
+            };
+            if self.is_shared && !self.is_same_delete(&current) {
+                return Ok(false);
+            }
+            changed = Some(current);
         }
         crate::error::fail!(Conflict, "{}: it kept changing while it was being removed", self.key)
     }
@@ -238,6 +280,31 @@ impl Filed {
             None => Ok(false),
         }
     }
+}
+
+/// Writes in the tombstone at `key`, read as `record` with `etag`, that `us` is removing it.
+async fn claim(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    key: &str,
+    (record, etag): (&Tombstone, &str),
+    us: &str,
+) -> Result<Cas> {
+    let claimed = Tombstone {
+        removed_by: Some(us.to_string()),
+        ..record.clone()
+    };
+    put_json(backend, key, &claimed, Some(etag), cipher).await
+}
+
+fn random_claimant() -> Result<String> {
+    Ok(format!("{:016x}", random_u64()?))
+}
+
+fn random_u64() -> Result<u64> {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).map_err(|e| anyhow!("generating the key of a tombstone, or who removes it: {e}"))?;
+    Ok(u64::from_le_bytes(random))
 }
 
 /// The tombstone at `key`, `None` if there is none. An error is the backend's:
@@ -585,12 +652,12 @@ async fn file_at(
     validate_path(name, "entity name")?;
     let tombstone = Tombstone {
         name: name.to_string(),
+        // That is about the one it was taken from.
+        removed_by: None,
         ..tombstone
     };
     for _ in 0..MAX_UPDATE_ATTEMPTS {
-        let mut unique = [0u8; 8];
-        getrandom::fill(&mut unique).map_err(|e| anyhow!("generating the key of a tombstone: {e}"))?;
-        let unique = u64::from_le_bytes(unique);
+        let unique = random_u64()?;
         let key = own_key(collection, name, Order { at, unique });
         // A conflict is the same number twice, or this very write sent twice by a
         // client: then there are two for one delete, which say the same.
@@ -643,6 +710,7 @@ pub(crate) async fn move_shared(backend: &dyn Backend, cipher: &Cipher, key: &st
     };
     let own = Tombstone {
         name: name.to_string(),
+        removed_by: None,
         ..record.clone()
     };
     let own_key = copy_key(prefix, name, record);

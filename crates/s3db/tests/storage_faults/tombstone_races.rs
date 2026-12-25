@@ -13,31 +13,31 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-const USERS: Collection = Collection::new("users");
-const ENTRY: &str = "users/a.json";
-const OWN: &str = "users/.deleted/.by-hash/*";
-const HOUR: Duration = Duration::from_secs(3600);
+pub const USERS: Collection = Collection::new("users");
+pub const ENTRY: &str = "users/a.json";
+pub const OWN: &str = "users/.deleted/.by-hash/*";
+pub const HOUR: Duration = Duration::from_secs(3600);
 
-async fn write(backend: &dyn Backend, cipher: &Cipher, value: u32) {
+pub async fn write(backend: &dyn Backend, cipher: &Cipher, value: u32) {
     let (_, etag) = USERS.get::<u32>(backend, cipher, "a").await.unwrap();
     let cas = USERS.put(backend, cipher, "a", &value, etag.as_deref()).await.unwrap();
     assert_eq!(cas, Cas::Ok);
 }
 
-async fn value(backend: &dyn Backend, cipher: &Cipher) -> Option<u32> {
+pub async fn value(backend: &dyn Backend, cipher: &Cipher) -> Option<u32> {
     USERS.get(backend, cipher, "a").await.unwrap().0
 }
 
-async fn keys(backend: &dyn Backend) -> Vec<String> {
+pub async fn keys(backend: &dyn Backend) -> Vec<String> {
     let listed = backend.list_prefix("users/.deleted/").await.unwrap();
     listed.into_iter().map(|(key, _)| key).collect()
 }
 
-async fn record(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Value {
+pub async fn record(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Value {
     get_json::<Value>(backend, key, cipher).await.unwrap().0
 }
 
-async fn sweep_with(backend: &dyn Backend, cipher: &Cipher, retry_age: Duration, purge_age: Duration) -> GcReport {
+pub async fn sweep_with(backend: &dyn Backend, cipher: &Cipher, retry_age: Duration, purge_age: Duration) -> GcReport {
     tokio::time::sleep(Duration::from_millis(5)).await;
     let config = GcConfig::default()
         .with_tombstone_retry_age(retry_age)
@@ -46,7 +46,7 @@ async fn sweep_with(backend: &dyn Backend, cipher: &Cipher, retry_age: Duration,
 }
 
 /// A fault that tells it was reached and never goes on.
-fn dies() -> (Fault, oneshot::Receiver<()>) {
+pub fn dies() -> (Fault, oneshot::Receiver<()>) {
     let (reached, waiting) = oneshot::channel();
     let stop: BoxFuture<'static, ()> = Box::pin(async move {
         reached.send(()).unwrap();
@@ -133,10 +133,10 @@ async fn a_sweep_between_the_ages_of_two_deletes_that_died_keeps_the_newer() {
     assert_eq!(value(b, &cipher).await, Some(2));
 }
 
-const SHARED: &str = "users/.deleted/a.json";
+pub const SHARED: &str = "users/.deleted/a.json";
 
 /// Creates and deletes 1, with its tombstone as v0.7.1 stored it.
-async fn deleted_by_v0_7_1(backend: &dyn Backend, cipher: &Cipher) {
+pub async fn deleted_by_v0_7_1(backend: &dyn Backend, cipher: &Cipher) {
     write(backend, cipher, 1).await;
     USERS.delete(backend, cipher, "a").await.unwrap();
     let key = keys(backend).await.remove(0);
@@ -148,14 +148,14 @@ async fn deleted_by_v0_7_1(backend: &dyn Backend, cipher: &Cipher) {
     let _ = backend.delete(&key).await.unwrap();
 }
 
-async fn move_tombstones(backend: &dyn Backend, cipher: &Cipher) {
+pub async fn move_tombstones(backend: &dyn Backend, cipher: &Cipher) {
     let options = ApplyOptions::default().with_steps([Step::MoveTombstones]);
     let report = apply(backend, cipher, &options).await.unwrap();
     assert!(report.is_complete(), "{report:?}");
 }
 
 /// Undoes or forgets the delete, or restores a backup over it.
-async fn undo(how: &str, backend: &dyn Backend, cipher: &Cipher) {
+pub async fn undo(how: &str, backend: &dyn Backend, cipher: &Cipher) {
     match how {
         "restore" => USERS.restore::<u32>(backend, cipher, "a").await.unwrap(),
         "forget" => assert!(USERS.forget_tombstone(backend, cipher, "a").await.unwrap()),
@@ -163,7 +163,7 @@ async fn undo(how: &str, backend: &dyn Backend, cipher: &Cipher) {
     }
 }
 
-async fn back_up(backend: &dyn Backend, cipher: &Cipher) {
+pub async fn back_up(backend: &dyn Backend, cipher: &Cipher) {
     let (from, to) = (Source::new(backend, cipher), Destination::new(backend, cipher));
     backup_collection(from, to, &USERS, "one", BackupOptions::default())
         .await
@@ -178,10 +178,10 @@ async fn bring_back(backend: &dyn Backend, cipher: &Cipher) {
     restore_collection(from, to, &USERS, "one", options).await.unwrap();
 }
 
-const UNDOING: [&str; 3] = ["restore", "forget", "backup"];
+pub const UNDOING: [&str; 3] = ["restore", "forget", "backup"];
 
 /// Leaves a delete of v0.7.1 of an entry that a backup has.
-async fn backed_up_and_deleted(backend: &dyn Backend, cipher: &Cipher) {
+pub async fn backed_up_and_deleted(backend: &dyn Backend, cipher: &Cipher) {
     write(backend, cipher, 1).await;
     back_up(backend, cipher).await;
     let (_, etag) = backend.get(ENTRY).await.unwrap();
@@ -229,13 +229,10 @@ async fn a_tombstone_moved_while_its_delete_is_undone_goes_too() {
             // Where each has read the tombstones and has yet to remove them.
             let (op, key) = match how {
                 "forget" if conditional => (Op::DeleteCas, SHARED),
-                "forget" => (Op::Get, SHARED),
+                // Where it says that it is the one removing it.
+                "forget" => (Op::Put, SHARED),
                 _ => (Op::Put, ENTRY),
             };
-            if how == "forget" && !conditional {
-                // Its first read of the tombstone is the one that finds it.
-                backend.next(Op::Get, SHARED, Fault::After(Box::pin(async {})));
-            }
             backend.next(op, key, Fault::After(Box::pin(meanwhile)));
             if conditional {
                 undo(how, backend.as_ref(), &cipher).await;

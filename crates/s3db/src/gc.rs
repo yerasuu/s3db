@@ -124,9 +124,7 @@ pub struct GcReport {
     /// finished at the same time doesn't count here, nor in
     /// [`Self::tombstones_purged_now`].
     pub tombstones_retried: usize,
-    /// Those of them it finished. Of several sweeps at once, one counts each, except
-    /// that on a store without [`Backend::delete_cas`] every one may that was removing
-    /// the tombstone of a delete that a later one took the place of.
+    /// Those of them it finished. Of several sweeps at once, one counts each.
     pub tombstones_purged_now: usize,
     /// Those retried that no retry will finish, because nothing tells whether the
     /// entry now there is the deleted one, encrypted again or migrated since, or
@@ -143,8 +141,8 @@ pub struct GcReport {
     pub tombstones_in_doubt: usize,
     /// Names whose tombstone this sweep removed for being past
     /// [`GcConfig::tombstone_purge_age`]. One that somebody else removed at the same
-    /// time doesn't count, except on a store without [`Backend::delete_cas`] (R2, MinIO),
-    /// where every sweep that was at it may count it.
+    /// time doesn't count. Nor, on a store without [`Backend::delete_cas`] (R2, MinIO),
+    /// one that an earlier call had begun to remove and failed or died before it was gone.
     pub tombstones_forgotten: usize,
     /// Tombstone records this sweep removed because a later delete of the same name had
     /// taken their place and left them behind. That name still has the one of the last.

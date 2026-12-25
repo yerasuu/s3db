@@ -77,6 +77,8 @@ async fn write_tombstone(
     let tombstone = Tombstone {
         name: String::new(),
         seen: 0,
+        // Whoever is removing it there isn't doing so here.
+        removed_by: None,
         ..tombstone
     };
     let usual = format!("{}/.deleted/{name}.json", view.prefix);

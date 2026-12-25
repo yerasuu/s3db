@@ -65,6 +65,11 @@ pub struct Tombstone {
     /// the time is taken before the read. 0 in a tombstone up to v0.7.1.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) read_at_ms: u64,
+    /// The call removing this record, which is the only one to say that it did. Only on
+    /// a store without [`Backend::delete_cas`], whose delete doesn't tell. It counts as
+    /// any other until it is gone, since that call may have died.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) removed_by: Option<String>,
 }
 
 impl Tombstone {
@@ -1848,8 +1853,11 @@ impl Collection {
     ///
     /// `true` if this call removed the record. `false` if there was nothing to remove,
     /// which is no tombstone or a `Pending` one, or if somebody else removed it
-    /// meanwhile. On a store without [`Backend::delete_cas`] (R2, MinIO), two calls at
-    /// the same time may both answer `true`.
+    /// meanwhile.
+    ///
+    /// On a store without [`Backend::delete_cas`] (R2, MinIO) that takes one more write,
+    /// and it is also `false` if an earlier call had begun to remove the record and
+    /// failed or died before it was gone. This one has removed it then.
     ///
     /// # Errors
     ///

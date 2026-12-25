@@ -798,7 +798,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   it in `GcReport::tombstones_retried` and `tombstones_purged_now`. All of them did.
 - Of several sweeps, or several `Collection::forget_tombstone`, at one tombstone at the
   same time, only the one that removes it counts it or answers `true`. On a store without
-  conditional deletes (R2, MinIO) more than one still may.
+  conditional deletes (R2, MinIO) the tombstone says who is removing it, which takes one
+  more write for each one removed. If that call fails or dies halfway, whoever comes next
+  removes the tombstone, and doesn't count it or answer `true` for it.
 - Old tombstones are removed on stores without conditional deletes too (R2, MinIO), by
   `gc::sweep` and `Collection::forget_tombstone`. Every delete of a name wrote the same
   key there, so none could be removed safely, and each stayed for good with a warning in
