@@ -153,11 +153,8 @@ pub async fn put_with_index<T: Serialize, P: Serialize>(
     let row_sealed = cipher.seal(&row_key, &encode(&row_key, row.value)?, CompressionStrategy::None)?;
 
     let index_key = pointer.index.key(pointer.raw)?;
-    let index_sealed = cipher.seal(
-        &index_key,
-        &encode(&index_key, pointer.pointer)?,
-        CompressionStrategy::None,
-    )?;
+    let place = (index_key.as_str(), pointer.raw.as_bytes());
+    let index_sealed = pointer.index.seal(cipher, place, pointer.pointer)?;
 
     // Outside the batch: an archive of a value that ends up not being replaced
     // does no harm, and it may already exist.

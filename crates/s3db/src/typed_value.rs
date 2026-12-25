@@ -6,7 +6,8 @@
 //! one and binary in the other), and JSON has no NaN. Such a value goes along in
 //! MessagePack as well.
 
-use crate::payload::MAX_DEPTH;
+use crate::index_hash::HashedEntry;
+use crate::payload::{MAX_DEPTH, encode};
 use crate::txn::sealed_hash;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,19 @@ pub(crate) fn split<T: Serialize>(value: &T) -> Result<(Value, Option<Packed>)> 
         Ok(_) | Err(_) => None,
     };
     Ok((json, packed))
+}
+
+/// [`split`] for the entry of a hashed index, whose value `indexed` always takes
+/// the packed form: JSON has no place for it.
+pub(crate) fn split_entry<T: Serialize>(key: &str, indexed: &[u8], value: &T) -> Result<(Value, Option<Packed>)> {
+    let json = serde_json::to_value(value)?;
+    // As in `split`, for a type that only JSON takes.
+    let stored = encode(key, value).or_else(|_| encode(key, &json))?;
+    let packed = Packed {
+        json_hash: sealed_hash(&rmp_serde::to_vec_named(&json)?),
+        bytes: HashedEntry::seal_form(indexed, &stored)?,
+    };
+    Ok((json, Some(packed)))
 }
 
 /// The plaintext to seal, the same that [`crate::put_json`] would have sealed

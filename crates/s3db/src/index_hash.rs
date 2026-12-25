@@ -11,7 +11,7 @@
 //! ## What that protects, and what it doesn't
 //!
 //! Whoever can list the bucket without the data key no longer reads the indexed
-//! values, nor their lengths. Still visible: which entries of one index have the
+//! values, nor their exact lengths. Still visible: which entries of one index have the
 //! same value, how many values an index has and how many members each value of a
 //! [`crate::MultiIndex`] has (enough to recognise the values of a field that has
 //! few, such as a state), member and entry names, and when each entry was
@@ -20,6 +20,13 @@
 //!
 //! Whoever holds the data key can read the secret. After a data key leaked,
 //! rotating it is not enough: [`rehash`] replaces the secret.
+//!
+//! The value is also inside the sealed entry, so that a [`rehash`] can name it
+//! again, which whoever holds the data key can read. An entry's size shows of it
+//! only how many blocks of [`VALUE_BLOCK`] bytes it takes: one, for a value of up
+//! to that many. An entry made otherwise than through the index, as with
+//! [`crate::put_json`] at its [`key`](crate::SecondaryIndex::key), doesn't have
+//! its value: it answers like any other, and a rehash can't move it.
 //!
 //! ## Deleting it
 //!
@@ -47,7 +54,11 @@ use std::fmt;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
+mod entry;
 pub mod rehash;
+
+pub(crate) use entry::MARK;
+pub use entry::{HashedEntry, VALUE_BLOCK};
 
 /// Where a bucket's index hash secret is kept.
 pub const INDEX_HASH_KEY: &str = ".conf/index-hash.json";
@@ -175,8 +186,7 @@ impl IndexHasher {
 
     fn check_current(&self, stored: &Stored) -> Result<()> {
         let stored = current(stored)?;
-        // The generation alone would take another bucket's secret for this one.
-        if stored.generation != self.generation || stored.segment("", "", b"") != self.segment("", "", b"") {
+        if !self.is_same(&stored) {
             crate::error::fail!(
                 Conflict,
                 "this IndexHasher is of generation {}, and {INDEX_HASH_KEY} now holds generation {} (a rehash \
@@ -186,6 +196,11 @@ impl IndexHasher {
             );
         }
         Ok(())
+    }
+
+    /// The generation alone would take another bucket's secret for this one.
+    fn is_same(&self, other: &Self) -> bool {
+        other.generation == self.generation && other.segment("", "", b"") == self.segment("", "", b"")
     }
 
     /// The newest generation given out, once this is seen to be the current one

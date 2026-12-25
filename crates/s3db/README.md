@@ -179,8 +179,10 @@ What it does not hide:
   to recognise the values of a field that has few of them, such as a state or a role;
 - member names and entry names, and when each entry was written, which ties a hash to the entry written with it;
 - the hash of a value to whoever can make the application index one of their choice and watch the bucket;
-- anything to whoever holds the data key, since the secret is sealed under it. After a data key leaked, rotate it and
-  then replace the secret: `IndexHasher::begin_rehash`, make the indexes again with the hasher it returns,
+- roughly how long a value is: the entry holds it, padded to a multiple of 256 bytes, so the size shows how many of
+  those blocks it takes;
+- anything to whoever holds the data key, since the secret and the values are sealed under it. After a data key leaked,
+  rotate it and then replace the secret: `IndexHasher::begin_rehash`, make the indexes again with the hasher it returns,
   `complete_rehash`, `clear_unhashed` (the `index_hash::rehash` module docs have the steps).
 
 A hashed index has no `resolve_range`. A passphrase change doesn't touch the secret, and after a key rotation
@@ -220,9 +222,9 @@ If a lookup misses, don't clear: the old index is intact, and what the copy made
 
 `clear_unhashed` deletes nothing unless the hashed index has the known value, and then only the entries whose value it
 has with the same stored for it. The others are left and listed in the report: `missing` (never copied, or released
-since), `conflicts` (it has the value with something else) and `skipped` (not entries of this index, or they don't
-open, or their name doesn't say which value it is). Don't run the copy again for a value released since, which would bring it back. Once you know that none is
-needed, pass the lists to `Backend::delete_many`.
+since), `conflicts` (it has the value with something else) and `skipped` (not entries of this index, or they don't open,
+or their name doesn't say which value it is). Don't run the copy again for a value released since, which would bring it
+back. Once you know that none is needed, pass the lists to `Backend::delete_many`.
 
 Under `Segment::Raw`, a name that is also valid base64, as every UUID and most hexadecimal digests are, can be a text
 or a typed key. In a `SecondaryIndex` it is deleted only if the hashed index has both, as after the two copies above,
@@ -233,20 +235,28 @@ An old entry that a writer changes while it is being cleared is compared again a
 conditional deletes (R2, MinIO) that leaves a gap of one request between the last look and the delete, so there make
 sure that every writer has left the old layout.
 
-After a rehash, the old entries don't say their value. They are deleted when the new index has at least as many that
-hold the same, and otherwise all of those are listed in `missing`; `from` doesn't matter for them. Equal counts don't
-prove that the values are the same ones, so resolve several first, and clear before the writers are back if you can: a
-release since then keeps the old entries that hold the same. `clear_unhashed` refuses to start while a rehash is under
-way, and leaves alone the entries of one that begins, or even ends, while it runs.
+After a rehash, each old entry is compared with the new one by the value it holds; `from` doesn't matter for them. Those
+without their value (see below) are deleted when the new index has at least as many entries that hold the same, and
+otherwise all of those are listed in `missing`. Equal counts don't prove that the values are the same ones, so resolve
+several first. Clear before the writers are back if you can: what they release or change is reported from then on.
+`clear_unhashed` refuses to start while a rehash is under way, and leaves alone the entries of one that begins, or even
+ends, while it runs.
+
+A hashed entry holds its value inside the sealed object, which `index_hash::HashedEntry::parse` tells apart from what
+was stored for it. Entries of a 0.8.0 build from before that don't have it, nor do those written with `put_json` or
+`TxnOp::create` at the index's `key`: use `claim_op`, `add_op` or `put_op` of the index in a transaction instead. They
+resolve like any other. `reindex`, `copy_to_hashed` or writing them again through the index gives them their value, and
+`compat::check` with `sealed_formats` reports them as `Issue::HashedWithoutValue`.
 
 A `ShardedIndex` is made again with `reindex` instead, then `clear_unhashed`. The old names stay in the provider's logs
 and in the old versions of a versioned bucket.
 
-Sizes are close to exact. Entries, index values and blob parts are not compressed: a sealed object is the length of its
-MessagePack form plus 41 bytes. LSM blocks may be compressed, and an SSTable shows how many blocks it has and how long
-each is; row keys and values are sealed. Each sealed object also says in the clear which algorithm sealed it and
-whether it was compressed. `.conf/encryption.json` is not encrypted: salts, wrapped keys and, for a keyring, key ids and
-when each was retired. The provider also sees every request, so it knows which objects are read and written, and when.
+Sizes are close to exact, but for hashed index entries. Entries, index values and blob parts are not compressed: a
+sealed object is the length of its MessagePack form plus 41 bytes. LSM blocks may be compressed, and an SSTable shows
+how many blocks it has and how long each is; row keys and values are sealed. Each sealed object also says in the clear
+which algorithm sealed it and whether it was compressed. `.conf/encryption.json` is not encrypted: salts, wrapped keys
+and, for a keyring, key ids and when each was retired. The provider also sees every request, so it knows which objects
+are read and written, and when.
 
 Put nothing secret in a name, a prefix, a member, or an index value that isn't hashed.
 

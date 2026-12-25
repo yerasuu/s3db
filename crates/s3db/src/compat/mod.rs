@@ -52,6 +52,7 @@
 //! | Tombstones at `<prefix>/.deleted/<name>.json`, one key for every delete of the name | v0.1.0 to v0.7.1 | Read, as older than any at a key of its own; [`Step::MoveTombstones`] moves them |
 //! | Creation times, deadlines and their marks, writer leases | as introduced | Read |
 //! | An entry claimed by an expiry sweep that stopped | v0.4.0 on | Read; the next `expire_due` frees it |
+//! | Index entries under `.h1/` without their value | builds of v0.8.0 from before its release | Read. A rehash reports them instead of moving them ([`Issue::HashedWithoutValue`]); `reindex`, or writing one again through its index, gives it the value |
 //! | Backups, manifest without `kind`; the layout of v0.6.3 for prefixes with `/` | v0.1.0 to v0.7.1 | Restored as before |
 //! | Backups with tombstones under `.deleted/.by-hash/`, or creation times and deadlines at `<name>/.time`, for names whose usual key the store refuses | v0.8.0 on | Restored. Older releases fail to restore them |
 //! | LSM tables: `MANIFEST.json` without `generation`, SSTables with an unmarked bloom filter | v0.3.0 to v0.6.3 | Read; a compaction rewrites them |
@@ -100,7 +101,7 @@
 //! | History kept by `put` and `update` | Read by every release; older ones just don't add to it |
 //! | Times given to archived versions that had none | **Misread** by a `gc::sweep` of v0.7.x, which prunes those versions at once |
 //! | A migration's cursor, its records under `.rewrites/` and those of `reencrypt` under `.conf/reencrypted/` | v0.7.1 drops the cursor's new fields: **don't resume** a migration with it. Its sweeps ignore the records and can lose a pending delete |
-//! | Index entries under `.h1/` | Not found by older releases, which look for the entries of the old layout: keep those until nothing older reads the index |
+//! | Index entries under `.h1/`, each with the value it is of | Not found by older releases, which look for the entries of the old layout: keep those until nothing older reads the index |
 //! | Snapshot leases, named after their time and duration | Read by every release, which goes by what they hold. `.conf/snapshots-unreadable/` is ignored and can be deleted |
 //! | Tombstones, each under `<prefix>/.deleted/.by-hash/` | **Not found** by older releases: `restore` has nothing to restore, and a `gc::sweep` fails on one that is due |
 //! | `SecondaryLsmIndex` entries whose secondary key contains a `0x00` | **Not read** by any older release: a `scan` with one in its range fails ("not a composite secondary-index key"). `lookup` of other keys, writes, flushes and compactions work, and keep them. Delete them with this release first |

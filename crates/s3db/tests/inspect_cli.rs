@@ -122,6 +122,33 @@ async fn local_reads_a_redb_directory() {
     assert!(get.stdout.contains("\"count\": 1"), "{}{}", get.stdout, get.stderr);
 }
 
+/// The name of a hashed index entry doesn't say its value, so it is told apart from
+/// what was stored.
+#[tokio::test]
+async fn an_entry_of_a_hashed_index_shows_what_was_stored_and_its_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = backend(dir.path());
+    let cipher = s3db::bootstrap::get_or_create_cipher(&backend, PASSPHRASE)
+        .await
+        .unwrap();
+    let hasher = s3db::IndexHasher::get_or_create(&backend, &cipher).await.unwrap();
+    let emails = s3db::SecondaryIndex::new("widgets.index", "email", s3db::Segment::Hashed(hasher));
+    let widget = Widget { count: 7 };
+    assert!(
+        emails
+            .claim_once(&backend, &cipher, "ana@example.org\u{1b}[2J", &widget)
+            .await
+            .unwrap()
+    );
+    let key = emails.key("ana@example.org\u{1b}[2J").unwrap();
+
+    let get = run(dir.path(), Some(PASSPHRASE), &["get", &key]);
+    assert!(get.success, "{}", get.stderr);
+    assert!(get.stdout.contains("\"count\": 7"), "{}", get.stdout);
+    assert!(get.stderr.contains("ana@example.org"), "{}", get.stderr);
+    assert!(!get.stderr.contains('\u{1b}'), "{}", get.stderr);
+}
+
 /// The encryption config is unencrypted plain JSON on purpose — the one object
 /// meant to be read by hand during an incident, which is what this tool is for.
 #[tokio::test]

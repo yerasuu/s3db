@@ -17,8 +17,10 @@
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
+use crate::collection::MAX_UPDATE_ATTEMPTS;
+use crate::error::ErrorKind;
 use crate::index::{IndexKey, SecondaryIndex, Segment};
-use crate::index_hash::IndexHasher;
+use crate::index_hash::{HashedEntry, IndexHasher};
 use crate::multi_index::MultiIndex;
 use crate::payload::{StoredObject, read_object};
 use anyhow::Result;
@@ -38,7 +40,8 @@ const PAGE_KEYS: usize = 1000;
 pub struct HashedCopyReport {
     /// Entries of the old layout looked at.
     pub checked: u64,
-    /// Entries this run wrote under their hash. The rest of [`Self::checked`]
+    /// Entries this run wrote under their hash, one that was there without its
+    /// value included (see [`crate::index_hash`]). The rest of [`Self::checked`]
     /// already had their copy, or are in one of the lists below.
     pub copied: u64,
     /// Keys of old entries whose hashed name holds something else: the value
@@ -136,9 +139,10 @@ impl SecondaryIndex {
     ///   [`Backend::delete_many`] takes them once this index was seen to have them.
     ///   The same goes for [`Segment::Base64`] when some entry has a name that
     ///   isn't base64. If all of them are, it can't tell a text from a typed key.
-    /// - An entry of an earlier secret, after a rehash or an abandoned one, doesn't
-    ///   say its value (and `from` doesn't matter for it). It is deleted when this
-    ///   index has at least as many entries that hold the same, so an index
+    /// - An entry of an earlier secret, after a rehash or an abandoned one, is
+    ///   compared by the value it holds (`from` doesn't matter for it), and deleted
+    ///   when that resolves here to the same. One without its value is deleted when
+    ///   this index has at least as many entries that hold the same, so an index
     ///   made again only in part keeps them. That says that none is missing by
     ///   count, not which values they are of: resolve some more first.
     /// - An entry of a rehash that begins while this runs is never deleted, also
@@ -305,7 +309,7 @@ impl<'a> HashedCopy<'a> {
                     continue;
                 };
                 let new_key = format!("{new}{}{rest}", self.hasher.segment(self.root, self.kind, &value));
-                match copy_entry(backend, cipher, key, &new_key).await? {
+                match copy_entry(backend, cipher, key, &new_key, &value).await? {
                     Copied::Written => report.copied += 1,
                     Copied::AlreadyThere => {}
                     Copied::Conflict => report.conflicts.push(key.clone()),
@@ -467,8 +471,15 @@ async fn opens(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<bool
     Ok(matches!(stored, StoredObject::Found { sealed, .. } if cipher.open(key, &sealed).is_ok()))
 }
 
-/// Seals what `old_key` holds for `new_key`, unless something is there.
-async fn copy_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_key: &str) -> Result<Copied> {
+/// Seals what `old_key` holds for `new_key`, the hashed name of `value`, unless
+/// something is there.
+async fn copy_entry(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    old_key: &str,
+    new_key: &str,
+    value: &[u8],
+) -> Result<Copied> {
     let sealed = match read_object(backend, old_key).await? {
         // Released since the listing: nothing to copy.
         StoredObject::Gone => return Ok(Copied::AlreadyThere),
@@ -481,23 +492,40 @@ async fn copy_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
     let Ok(plain) = cipher.open(old_key, &sealed) else {
         return Ok(Copied::Unreadable);
     };
-    let copy = cipher.seal(new_key, &plain, CompressionStrategy::None)?;
-    if backend.put_cas(new_key, copy, None).await? == Cas::Ok {
-        return Ok(Copied::Written);
+    write_entry(backend, cipher, new_key, value, &plain).await
+}
+
+/// Makes `key`, the hashed name of `value`, hold `stored`, unless it holds
+/// something else. One that holds it without the value gets that.
+async fn write_entry(backend: &dyn Backend, cipher: &Cipher, key: &str, value: &[u8], stored: &[u8]) -> Result<Copied> {
+    let plain = HashedEntry::seal_form(value, stored)?;
+    let mut expected = None;
+    for _ in 0..MAX_UPDATE_ATTEMPTS {
+        let sealed = cipher.seal(key, &plain, CompressionStrategy::None)?;
+        if backend.put_cas(key, sealed, expected.as_deref()).await? == Cas::Ok {
+            return Ok(Copied::Written);
+        }
+        let (there, etag) = backend.get_uncached(key).await?;
+        if etag.is_none() {
+            crate::error::fail!(
+                Conflict,
+                "{key} was refused as existing and is gone: writers have to be stopped during the copy"
+            );
+        }
+        let there = cipher
+            .open(key, &there)
+            .map_err(|e| ErrorKind::Corrupt.context(e, format!("couldn't open {key}")))?;
+        let there = HashedEntry::parse(&there)?;
+        if there.stored != stored {
+            return Ok(Copied::Conflict);
+        }
+        if there.indexed.is_some() {
+            return Ok(Copied::AlreadyThere);
+        }
+        expected = etag;
     }
-    let (there, etag) = backend.get_uncached(new_key).await?;
-    if etag.is_none() {
-        crate::error::fail!(
-            Conflict,
-            "{new_key} was refused as existing and is gone: writers have to be stopped during the copy"
-        );
-    }
-    let there = cipher
-        .open(new_key, &there)
-        .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, format!("couldn't open {new_key}")))?;
-    Ok(if there == plain {
-        Copied::AlreadyThere
-    } else {
-        Copied::Conflict
-    })
+    crate::error::fail!(
+        Conflict,
+        "{key} kept changing: writers have to be stopped during the copy"
+    )
 }

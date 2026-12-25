@@ -376,14 +376,25 @@ async fn get(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[Str
 
     let cipher = cipher_for(backend, encryption).await?;
     let plain = cipher.open(key, &sealed).with_context(|| format!("decrypting {key}"))?;
-    match msgpack::from_slice::<serde_json::Value>(&plain) {
+    // An entry of a hashed index, whose value its name doesn't show.
+    let (indexed, plain) = match s3db::index_hash::HashedEntry::parse(&plain) {
+        Ok(entry) => (entry.indexed, entry.stored),
+        Err(_) => (None, plain.as_slice()),
+    };
+    if let Some(indexed) = indexed {
+        eprintln!(
+            "note: {key} is the index entry of {}",
+            printable(&String::from_utf8_lossy(indexed))
+        );
+    }
+    match msgpack::from_slice::<serde_json::Value>(plain) {
         Ok(value) => println!("{}", printable_lines(&serde_json::to_string_pretty(&value)?)),
         // Not every MessagePack value maps onto JSON (a `bytes` field is the
         // common one). Say so and dump what's there rather than pretending the
         // object is unreadable.
         Err(e) => {
             eprintln!("note: {key} decrypted but is not JSON-representable ({e}); showing raw MessagePack");
-            println!("{}", hex_dump(&plain));
+            println!("{}", hex_dump(plain));
         }
     }
     Ok(())

@@ -106,6 +106,10 @@ pub(crate) const ABORTED_PREFIX: &str = ".conf/txn-aborted/";
 /// [`TxnOp::create`] also keeps what JSON can't express of the original, so the
 /// key ends up holding exactly what [`crate::Collection::put`] would have
 /// written. Changing `value` afterwards gives that up: the new JSON is written.
+/// The entry of an index has its own constructors,
+/// [`SecondaryIndex::claim_op`](crate::SecondaryIndex::claim_op) and
+/// [`MultiIndex::add_op`](crate::MultiIndex::add_op): one built here at its key
+/// can't be moved by a [`rehash`](crate::index_hash::rehash).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TxnOp {
     pub key: String,
@@ -119,6 +123,12 @@ pub struct TxnOp {
 impl TxnOp {
     pub fn create<T: Serialize>(key: String, value: &T) -> Result<Self> {
         let (value, packed) = typed_value::split(value)?;
+        Ok(TxnOp { key, value, packed })
+    }
+
+    /// The entry of the value `indexed` in a hashed index.
+    pub(crate) fn create_entry<T: Serialize>(key: String, indexed: &[u8], value: &T) -> Result<Self> {
+        let (value, packed) = typed_value::split_entry(&key, indexed, value)?;
         Ok(TxnOp { key, value, packed })
     }
 }

@@ -1117,13 +1117,26 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   start makes one more request. A rebalance already in flight there stays so, with
   every entry reachable.
 - `Segment::Hashed(IndexHasher)` names index entries by a keyed hash of their
-  value (HMAC-SHA256), so that a listing of the bucket no longer shows the
-  indexed values or their lengths. It works on `SecondaryIndex`, `MultiIndex`
-  and `ShardedIndex`, whose shards then come from the hash too, and with
-  `#[entity(index(segment = "hashed"))]`, whose methods take the hasher after
-  the cipher. The entries live in `<root>/<kind>/.h1/`. The default stays `Raw`.
-  Still visible: equal values within one index, how many values and members
-  there are, member and entry names. `resolve_range` refuses a hashed index.
+  value (HMAC-SHA256), so that a listing of the bucket no longer shows the indexed
+  values, nor their lengths but in blocks of 256 bytes. It works on
+  `SecondaryIndex`, `MultiIndex` and `ShardedIndex`, whose shards then come from
+  the hash too, and with `#[entity(index(segment = "hashed"))]`, whose methods
+  take the hasher after the cipher. The entries live in `<root>/<kind>/.h1/`. The
+  default stays `Raw`. Still visible: equal values within one index, how many
+  values and members there are, member and entry names. `resolve_range` refuses a
+  hashed index.
+- Each hashed entry holds the value it is of, sealed with what was stored for it,
+  so that a new hash secret can name it again. `index_hash::HashedEntry::parse`
+  reads the two apart from an opened entry; `get_json` at the entry's key goes on
+  giving what was stored. The value has the limit of an object of its own and
+  takes nothing from the payload's. Entries without it, from a build of this
+  version before it or written directly at the index's `key`, answer like any
+  other, and `reindex`, `copy_to_hashed` or writing them again through the index
+  adds it. `compat::check` with `sealed_formats` reports them
+  (`Issue::HashedWithoutValue`).
+- `SecondaryIndex::claim_op` and `put_op`, and `MultiIndex::add_op` and `put_op`,
+  make the operation of a transaction that writes an entry of the index, with its
+  value if it is hashed. `#[derive(Entity)]` uses them.
 - `IndexHasher::get_or_create` makes the bucket's secret, sealed under the data
   key at `.conf/index-hash.json` (`INDEX_HASH_KEY`); `IndexHasher::open` reads
   it and never creates one. An unencrypted bucket can't have one. A passphrase
@@ -1134,25 +1147,27 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   on `ShardedIndex`) deletes the old entries afterwards. Both are safe to run
   again after an interruption. The copy takes a value the index is known to have,
   and is refused with nothing written unless its entry is found under the name the
-  segment given makes: with the wrong segment, or a mistyped root or kind, it would
-  end without any error and find none of the values. Copying from `Segment::Raw` is
-  also refused when every entry has a name that `Segment::Base64` could have given.
+  segment given makes: with the wrong segment, or a mistyped root or kind, it
+  would end without any error and find none of the values. Copying from
+  `Segment::Raw` is also refused when every entry has a name that
+  `Segment::Base64` could have given.
 - `clear_unhashed` takes the segment the old entries were made with and a known
   value too. It fails with `InvalidInput`, with nothing deleted, unless the hashed
   index has that value, and then deletes only the entries the hashed index has
   with the same stored for them. The rest stay, listed in its
   `UnhashedClearReport` as `missing`, `conflicts` or `skipped`. The entries of a
-  replaced secret, which don't say their value, are deleted only when the new
-  index has as many that hold the same. An old entry written again while this runs
-  isn't deleted with what it holds now, except on a store without conditional
-  deletes (R2, MinIO) if that happens right before its delete. It makes one delete
-  request per entry. In a `SecondaryIndex` under `Segment::Raw`, an entry whose name
-  is also valid base64 (a UUID, for one) may be of a typed key that was copied as a
-  text: it stays, in `skipped`, unless the hashed index has it as both. An index that
-  mixes texts and typed keys gets there with two copies, one from each segment.
-  The entries of a rehash that begins while it runs are never deleted, completed
-  or not: they count as `unconfirmed`. Those of a secret the bucket has no record
-  of, as after putting back an older `.conf/index-hash.json`, are `skipped`.
+  replaced secret are compared by the value they hold, and those without it are
+  deleted only when the new index has as many that hold the same. An old entry
+  written again while this runs isn't deleted with what it holds now, except on a
+  store without conditional deletes (R2, MinIO) if that happens right before its
+  delete. It makes one delete request per entry. In a `SecondaryIndex` under
+  `Segment::Raw`, an entry whose name is also valid base64 (a UUID, for one) may
+  be of a typed key that was copied as a text: it stays, in `skipped`, unless the
+  hashed index has it as both. An index that mixes texts and typed keys gets there
+  with two copies, one from each segment. The entries of a rehash that begins
+  while it runs are never deleted, completed or not: they count as `unconfirmed`.
+  Those of a secret the bucket has no record of, as after putting back an older
+  `.conf/index-hash.json`, are `skipped`.
 - `IndexHasher::begin_rehash`, `complete_rehash`, `abandon_rehash` and
   `rehash_pending` replace the secret, for after a data key leaked: the indexes
   are made again under the new one in a directory of their own (`.h1-2/`) while

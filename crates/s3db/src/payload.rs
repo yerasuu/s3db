@@ -7,6 +7,7 @@
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::error::{ErrorKind, is_corrupt};
+use crate::index_hash::HashedEntry;
 use crate::record_format::{ensure_known, is_newer_record};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -181,6 +182,11 @@ pub(crate) fn open_json<T: DeserializeOwned + Default>(
 
 /// Reads back what [`encode`] made of a value.
 pub(crate) fn decode<T: DeserializeOwned>(key: &str, plain: &[u8]) -> Result<T> {
+    // Nothing else starts as an index entry with its value does, so whoever has
+    // only its key reads it like any other object.
+    let plain = HashedEntry::parse(plain)
+        .with_context(|| format!("{key} is invalid"))?
+        .stored;
     ensure_shallow(key, plain).map_err(|e| ErrorKind::Corrupt.tag(e))?;
     crate::msgpack::from_slice(plain)
         .with_context(|| format!("{key} is invalid"))
@@ -234,6 +240,9 @@ pub(crate) fn encode<T: Serialize>(key: &str, value: &T) -> Result<Vec<u8>> {
 
 /// The limits of [`encode`], for a caller that serialized the value itself.
 pub(crate) fn ensure_storable(key: &str, plain: &[u8]) -> Result<()> {
+    // The value of an index entry has a limit of its own, so that indexing it by
+    // its hash never makes what is stored too large.
+    let plain = HashedEntry::parse(plain)?.stored;
     if plain.len() > MAX_OBJECT_BYTES {
         crate::error::fail!(
             InvalidInput,

@@ -6,7 +6,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::collection::MAX_UPDATE_ATTEMPTS;
 use crate::index::Segment;
-use crate::index_hash::{IndexHasher, generation_of};
+use crate::index_hash::{HashedEntry, IndexHasher, generation_of};
 use crate::payload::{StoredObject, delete_unchanged, read_object};
 use crate::sharded_index::{ShardedIndex, open_claim};
 use anyhow::Result;
@@ -29,7 +29,9 @@ pub struct UnhashedClearReport {
     /// Deletes it didn't, and entries left because they changed meanwhile or are
     /// of a rehash begun meanwhile: those keys may still be there. Run it again.
     pub unconfirmed: u64,
-    /// Keys of entries the hashed index doesn't have.
+    /// Keys of entries the hashed index doesn't have. Of an earlier secret, also all
+    /// those that hold the same as one that doesn't say its value and may be missing.
+    /// [`crate::index_hash::HashedEntry`] has the value of those that say it.
     pub missing: Vec<String>,
     /// Keys of entries whose value the hashed index has with something else
     /// stored for it.
@@ -94,7 +96,7 @@ const EPOCH: &str = ".shard-epoch.json";
 impl Layout<'_> {
     /// The encoded value in `name`, what follows an index's directory in a key,
     /// and what tells apart the entries of one value.
-    fn split(self, name: &str) -> Option<(&str, &str)> {
+    pub(super) fn split(self, name: &str) -> Option<(&str, &str)> {
         match self {
             Layout::Flat(shape) => shape.split(name),
             Layout::Sharded(..) => {
@@ -105,37 +107,56 @@ impl Layout<'_> {
         }
     }
 
-    fn is_epoch(self, name: &str) -> bool {
+    /// Whether `key` is where a lookup gets to for the hashed entry named `hash`.
+    pub(super) fn reaches(self, hash: &str, key: &str) -> bool {
+        match self {
+            Layout::Flat(_) => true,
+            Layout::Sharded(index, bits) => index.key_named(hash, hash, bits) == key,
+        }
+    }
+
+    pub(super) fn is_epoch(self, name: &str) -> bool {
         matches!(self, Layout::Sharded(..)) && name == EPOCH
     }
 
-    async fn read(self, backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Held> {
+    pub(super) async fn read(self, backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Held> {
         let (sealed, etag) = match read_object(backend, key).await? {
             StoredObject::Gone => return Ok(Held::Nothing),
             StoredObject::Found { sealed, etag } => (sealed, etag),
             StoredObject::Damaged => return Ok(Held::Unreadable),
         };
         let opened = match self {
-            Layout::Flat(_) => cipher.open(key, &sealed).map(Some),
-            Layout::Sharded(..) => open_claim(cipher, key, &sealed),
+            Layout::Flat(_) => open_flat(cipher, key, &sealed).map(Some),
+            Layout::Sharded(..) => {
+                open_claim(cipher, key, &sealed).map(|claim| claim.map(|claim| (claim.indexed, claim.value)))
+            }
         };
         Ok(match opened {
-            Ok(Some(plain)) => Held::Entry { plain, etag },
+            Ok(Some((indexed, stored))) => Held::Entry { indexed, stored, etag },
             Ok(None) => Held::Reservation { etag },
             Err(_) => Held::Unreadable,
         })
     }
 }
 
+fn open_flat(cipher: &Cipher, key: &str, sealed: &[u8]) -> Result<(Option<Vec<u8>>, Vec<u8>)> {
+    let plain = cipher.open(key, sealed)?;
+    let entry = HashedEntry::parse(&plain)?;
+    Ok((entry.indexed.map(<[u8]>::to_vec), entry.stored.to_vec()))
+}
+
 /// What a key holds.
-enum Held {
+pub(super) enum Held {
     Nothing,
     /// Left by a rebalance, for nobody.
     Reservation {
         etag: String,
     },
     Entry {
-        plain: Vec<u8>,
+        /// The value it is of, if it says so. Only a hashed one does.
+        indexed: Option<Vec<u8>>,
+        /// What the caller stored, serialized.
+        stored: Vec<u8>,
         etag: String,
     },
     Unreadable,
@@ -149,26 +170,44 @@ struct Earlier {
     epoch: Option<String>,
     /// Entries kept or not confirmed as deleted.
     left: bool,
-    /// How many more entries it has of each kind than the hashed index.
+    /// How many more entries it has of each kind than the hashed index. Only for
+    /// the kinds with some entry that doesn't say its value: the others can be
+    /// looked for, without counting.
     excess: HashMap<Fingerprint, i64>,
+}
+
+impl Earlier {
+    /// Counts the entries that have to be compared by their number.
+    fn count(&mut self) {
+        for entry in self.entries.iter().filter(|entry| entry.hashed_key.is_none()) {
+            self.excess.insert(entry.print, 0);
+        }
+        for entry in &self.entries {
+            if let Some(excess) = self.excess.get_mut(&entry.print) {
+                *excess += 1;
+            }
+        }
+    }
 }
 
 struct EarlierEntry {
     key: String,
     etag: String,
     print: Fingerprint,
+    /// Where the hashed index has it, if the entry says its value.
+    hashed_key: Option<String>,
 }
 
 type Fingerprint = [u8; 32];
 
-/// Tells entries apart by all that can be compared between two secrets: what
+/// Tells entries apart by all that two secrets have in common without the value: what
 /// they hold and, in a [`crate::MultiIndex`], the member.
-fn fingerprint(rest: &str, plain: &[u8]) -> Fingerprint {
+fn fingerprint(rest: &str, stored: &[u8]) -> Fingerprint {
     let mut hash = Sha256::new();
     // With its length, so that no member can pass for the start of a payload.
     hash.update((rest.len() as u64).to_be_bytes());
     hash.update(rest.as_bytes());
-    hash.update(plain);
+    hash.update(stored);
     hash.finalize().into()
 }
 
@@ -240,7 +279,10 @@ impl<'a> Clear<'a> {
         let names = self.names().await?;
         let mut earlier = self.clear_plain(names, &mut report).await?;
         if !earlier.is_empty() {
-            self.compare_with_current(&mut earlier).await?;
+            earlier.values_mut().for_each(Earlier::count);
+            if earlier.values().any(|secret| !secret.excess.is_empty()) {
+                self.compare_with_current(&mut earlier).await?;
+            }
             for (directory, secret) in earlier {
                 self.clear_earlier(&directory, secret, &mut report).await?;
             }
@@ -479,26 +521,32 @@ impl<'a> Clear<'a> {
             return Ok(Twin::Unknown);
         };
         let (old, etag) = match self.read(key).await? {
-            Held::Entry { plain, etag } => (plain, etag),
+            Held::Entry { stored, etag, .. } => (stored, etag),
             Held::Reservation { etag } => return Ok(Twin::Same { etag }),
             Held::Nothing => return Ok(Twin::Gone),
             Held::Unreadable => return Ok(Twin::Unknown),
         };
-        let twin = match self.read(&self.hashed_key(&value, rest)).await? {
-            Held::Entry { plain, .. } if plain == old => Twin::Same { etag },
-            Held::Entry { .. } | Held::Unreadable => Twin::Different,
-            Held::Nothing | Held::Reservation { .. } => Twin::Missing,
-        };
+        let twin = self.hashed_twin(&value, rest, &old, etag).await?;
         // A copy hashes the name as `from` reads it, so the twin of an entry it
         // read wrong is there and holds the same, and no lookup finds it.
         if matches!(twin, Twin::Same { .. })
             && names == Names::Mixed
             && let Some(other) = indexed_value(&other_segment(self.from), encoded)
-            && !matches!(self.read(&self.hashed_key(&other, rest)).await?, Held::Entry { plain, .. } if plain == old)
+            && !matches!(self.read(&self.hashed_key(&other, rest)).await?, Held::Entry { stored, .. } if stored == old)
         {
             return Ok(Twin::Unknown);
         }
         Ok(twin)
+    }
+
+    /// How the hashed index has the entry of `value` that ends in `rest` and holds
+    /// `stored`, read with `etag`.
+    async fn hashed_twin(&self, value: &[u8], rest: &str, stored: &[u8], etag: String) -> Result<Twin> {
+        Ok(match self.read(&self.hashed_key(value, rest)).await? {
+            Held::Entry { stored: held, .. } if held == stored => Twin::Same { etag },
+            Held::Entry { .. } | Held::Unreadable => Twin::Different,
+            Held::Nothing | Held::Reservation { .. } => Twin::Missing,
+        })
     }
 
     async fn note_earlier(
@@ -518,13 +566,12 @@ impl<'a> Clear<'a> {
             return Ok(());
         };
         match self.read(key).await? {
-            Held::Entry { plain, etag } => {
-                let print = fingerprint(rest, &plain);
-                *secret.excess.entry(print).or_default() += 1;
+            Held::Entry { indexed, stored, etag } => {
                 secret.entries.push(EarlierEntry {
                     key: key.to_string(),
                     etag,
-                    print,
+                    print: fingerprint(rest, &stored),
+                    hashed_key: indexed.map(|value| self.hashed_key(&value, rest)),
                 });
             }
             Held::Reservation { etag } => {
@@ -550,15 +597,13 @@ impl<'a> Clear<'a> {
                     continue;
                 };
                 // One that a lookup wouldn't reach vouches for nothing.
-                if let Layout::Sharded(index, bits) = self.layout
-                    && index.key_named(hash, hash, bits) != *key
-                {
+                if !self.layout.reaches(hash, key) {
                     continue;
                 }
-                let Held::Entry { plain, .. } = self.read(key).await? else {
+                let Held::Entry { stored, .. } = self.read(key).await? else {
                     continue;
                 };
-                let print = fingerprint(rest, &plain);
+                let print = fingerprint(rest, &stored);
                 for secret in earlier.values_mut() {
                     if let Some(excess) = secret.excess.get_mut(&print) {
                         *excess -= 1;
@@ -572,17 +617,30 @@ impl<'a> Clear<'a> {
         }
     }
 
-    /// Deletes the entries of an earlier secret that the hashed index has as
-    /// many of. Of equal ones it can't tell which is missing, so it keeps them
-    /// all: deleting the surplus would make the next run find nothing wrong.
+    /// Deletes the entries of an earlier secret that the hashed index has too: the
+    /// same, if they say their value, or else as many of. Of equal ones that don't
+    /// say it, it can't tell which is missing, so it keeps them all, those that do
+    /// included: with some of them deleted the next run would find nothing wrong.
     async fn clear_earlier(&self, directory: &str, secret: Earlier, report: &mut UnhashedClearReport) -> Result<()> {
         let mut left = secret.left;
-        for EarlierEntry { key, etag, print } in secret.entries {
-            if secret.excess.get(&print).is_some_and(|excess| *excess <= 0) {
-                left |= !self.delete_or_count(&key, &etag, report).await;
-            } else {
-                report.missing.push(key);
-                left = true;
+        for entry in secret.entries {
+            let is_missing = secret.excess.get(&entry.print).is_some_and(|excess| *excess > 0);
+            let held = match &entry.hashed_key {
+                Some(hashed_key) if !is_missing => self.print_at(hashed_key).await?,
+                _ => (!is_missing).then_some(entry.print),
+            };
+            match held {
+                Some(print) if print == entry.print => {
+                    left |= !self.delete_or_count(&entry.key, &entry.etag, report).await;
+                }
+                Some(_) => {
+                    report.conflicts.push(entry.key);
+                    left = true;
+                }
+                None => {
+                    report.missing.push(entry.key);
+                    left = true;
+                }
             }
         }
         if let Some(epoch) = secret.epoch {
@@ -594,6 +652,19 @@ impl<'a> Clear<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The fingerprint of the entry at `key`, a name of the hashed index. `None` if
+    /// nobody has it, and that of nothing if it can't be read.
+    async fn print_at(&self, key: &str) -> Result<Option<Fingerprint>> {
+        let directory = self.segment.directory(self.root, self.kind);
+        let name = key.strip_prefix(&directory).unwrap_or_default();
+        let rest = self.layout.split(name).map_or("", |(_hash, rest)| rest);
+        Ok(match self.read(key).await? {
+            Held::Entry { stored, .. } => Some(fingerprint(rest, &stored)),
+            Held::Nothing | Held::Reservation { .. } => None,
+            Held::Unreadable => Some(fingerprint("", b"")),
+        })
     }
 
     /// Whether `key` was deleted. One of an earlier secret that has changed since

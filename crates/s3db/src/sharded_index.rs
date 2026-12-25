@@ -65,6 +65,7 @@ use crate::error::is_corrupt;
 use crate::hashed_copy::UnhashedClearReport;
 use crate::hashed_copy::clear::{Clear, Layout};
 use crate::index::Segment;
+use crate::index_hash::{HashedEntry, MARK};
 use crate::metrics::{MetricsRecorder, escape_label_value};
 use crate::payload::{
     decode, delete_confirmed, encode, get_cached_record, get_record_or_default, list_all_keys, put_json,
@@ -354,10 +355,15 @@ impl ShardedIndex {
         raw: &str,
         value: &T,
     ) -> Result<bool> {
-        let plain = encode(raw, value)?;
+        self.claim_encoded(backend, cipher, raw, &encode(raw, value)?).await
+    }
+
+    /// [`Self::claim_once`] with the caller's value already serialized.
+    async fn claim_encoded(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str, value: &[u8]) -> Result<bool> {
+        let plain = self.segment.entry(raw.as_bytes(), value.to_vec())?;
         let mut epoch = self.current_epoch(backend, cipher, Read::Uncached).await?;
         let mut own = OwnWrites {
-            plain: &plain,
+            value,
             hashes: Vec::new(),
             taken: false,
         };
@@ -485,18 +491,28 @@ impl ShardedIndex {
         raw: &str,
         read: Read,
     ) -> Result<(Option<T>, Option<String>)> {
+        let Some(Entry { key, etag, claim, .. }) = self.find_current(backend, cipher, raw, read).await? else {
+            return Ok((None, None));
+        };
+        Ok((Some(decode(&key, &claim?.value)?), Some(etag)))
+    }
+
+    /// The entry `raw` points at, in the layout that the epoch record confirms.
+    async fn find_current(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        raw: &str,
+        read: Read,
+    ) -> Result<Option<Entry>> {
         let mut epoch = self.current_epoch(backend, cipher, read).await?;
         for _ in 0..MAX_EPOCH_CHANGES {
             let found = self.find(backend, cipher, raw, epoch, read).await?;
             let now = self.fetch_epoch(backend, cipher, read).await?;
-            if now.prefix_bits != epoch.prefix_bits {
-                epoch = now;
-                continue;
+            if now.prefix_bits == epoch.prefix_bits {
+                return Ok(found);
             }
-            let Some(Entry { key, etag, claim, .. }) = found else {
-                return Ok((None, None));
-            };
-            return Ok((Some(decode(&key, &claim?.value)?), Some(etag)));
+            epoch = now;
         }
         Err(self.epoch_kept_changing())
     }
@@ -567,14 +583,53 @@ impl ShardedIndex {
     where
         T: Serialize + DeserializeOwned + Default + PartialEq,
     {
+        let held = self
+            .claim_or_compare(backend, cipher, raw, &encode(raw, value)?, |key, held| {
+                Ok(decode::<T>(key, held)? == *value)
+            })
+            .await?;
+        Ok(held != Held::ByAnother)
+    }
+
+    /// Claims `raw` for `value`, serialized, unless it is claimed already, and then
+    /// tells with `is_same` whether for that. One that is and doesn't have the
+    /// indexed value next to it gets it, as in [`crate::SecondaryIndex::reindex`].
+    pub(crate) async fn claim_or_compare(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        raw: &str,
+        value: &[u8],
+        is_same: impl Fn(&str, &[u8]) -> Result<bool>,
+    ) -> Result<Held> {
         for _ in 0..MAX_UPDATE_ATTEMPTS {
-            if self.claim_once(backend, cipher, raw, value).await? {
-                return Ok(true);
+            if self.claim_encoded(backend, cipher, raw, value).await? {
+                return Ok(Held::Now);
             }
-            let (held, _) = self.resolve_through::<T>(backend, cipher, raw, Read::Uncached).await?;
             // `None`: released since the claim was refused.
-            if let Some(held) = held {
-                return Ok(held == *value);
+            let Some(Entry { key, etag, claim, .. }) = self.find_current(backend, cipher, raw, Read::Uncached).await?
+            else {
+                continue;
+            };
+            let claim = claim?;
+            if !is_same(&key, &claim.value)? {
+                return Ok(Held::ByAnother);
+            }
+            if claim.indexed.is_some() || !matches!(self.segment, Segment::Hashed(_)) {
+                return Ok(Held::Before);
+            }
+            let named = Claim {
+                indexed: Some(raw.as_bytes().to_vec()),
+                ..claim
+            };
+            // To whoever is moving or releasing it this is one more write of the same
+            // claim: they look again.
+            if backend
+                .put_cas(&key, seal_claim(cipher, &key, &named)?, Some(&etag))
+                .await?
+                == Cas::Ok
+            {
+                return Ok(Held::Now);
             }
         }
         crate::error::fail!(
@@ -885,13 +940,14 @@ impl ShardedIndex {
 
 /// First byte of what a rebalance leaves on a new key while an entry is on its
 /// way there. MessagePack never uses it, so no claim's own value starts with it.
-const IN_TRANSIT: u8 = 0xc1;
+/// What comes next tells it from an entry with its value, see [`HashedEntry`].
+const IN_TRANSIT: u8 = MARK;
 /// Follows [`IN_TRANSIT`] in a reservation. Then come random bytes: with
 /// encryption off, on a store whose etag is a hash of the content, two
 /// reservations could be taken for one another without them.
 const RESERVATION: u8 = 0;
 /// Follows [`IN_TRANSIT`] in a copy whose old key may still be there. Then come
-/// the [`sealed_hash`] of the write it was made from and the claim's value.
+/// the [`sealed_hash`] of the write it was made from and the claim as it was.
 const COPY: u8 = 1;
 const HASH_LEN: usize = 32;
 
@@ -902,11 +958,34 @@ enum Stored {
     Claim(Claim),
 }
 
-struct Claim {
+pub(crate) struct Claim {
+    /// What it is a claim of, if it says so: see [`HashedEntry`].
+    pub(crate) indexed: Option<Vec<u8>>,
     /// The caller's value, serialized.
-    value: Vec<u8>,
+    pub(crate) value: Vec<u8>,
     /// The [`sealed_hash`] of the write a [`COPY`] was made from.
     origin: Option<String>,
+}
+
+impl Claim {
+    /// The claim that `plain` is, apart from what a [`COPY`] says of its origin.
+    fn parse(key: &str, plain: &[u8], origin: Option<String>) -> Result<Self> {
+        let entry = HashedEntry::parse(plain).with_context(|| format!("{key} is invalid"))?;
+        Ok(Claim {
+            indexed: entry.indexed.map(<[u8]>::to_vec),
+            value: entry.stored.to_vec(),
+            origin,
+        })
+    }
+}
+
+/// What [`ShardedIndex::claim_or_compare`] found or did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// Written by this call.
+    Now,
+    Before,
+    ByAnother,
 }
 
 /// The entry a segment points at.
@@ -922,32 +1001,24 @@ fn open_entry(cipher: &Cipher, key: &str, sealed: &[u8]) -> Result<Stored> {
     let plain = cipher
         .open(key, sealed)
         .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, format!("couldn't open {key}")))?;
-    let Some(in_transit) = plain.strip_prefix(&[IN_TRANSIT]) else {
-        return Ok(Stored::Claim(Claim {
-            value: plain,
-            origin: None,
-        }));
-    };
-    match in_transit.split_first() {
-        Some((&RESERVATION, _)) => Ok(Stored::Reserved),
-        Some((&COPY, copy)) => {
-            let (origin, value) = copy
+    match plain.as_slice() {
+        [IN_TRANSIT, RESERVATION, ..] => Ok(Stored::Reserved),
+        [IN_TRANSIT, COPY, copy @ ..] => {
+            let (origin, plain) = copy
                 .split_at_checked(HASH_LEN)
                 .ok_or_else(|| crate::error::ErrorKind::Corrupt.tag(anyhow!("{key} is invalid")))?;
-            Ok(Stored::Claim(Claim {
-                value: value.to_vec(),
-                origin: Some(String::from_utf8_lossy(origin).into_owned()),
-            }))
+            let origin = String::from_utf8_lossy(origin).into_owned();
+            Ok(Stored::Claim(Claim::parse(key, plain, Some(origin))?))
         }
-        _ => crate::error::fail!(Corrupt, "{key} is invalid"),
+        plain => Ok(Stored::Claim(Claim::parse(key, plain, None)?)),
     }
 }
 
-/// The value claimed at `key`, serialized, `None` for a reservation.
-pub(crate) fn open_claim(cipher: &Cipher, key: &str, sealed: &[u8]) -> Result<Option<Vec<u8>>> {
+/// The claim at `key`, `None` for a reservation.
+pub(crate) fn open_claim(cipher: &Cipher, key: &str, sealed: &[u8]) -> Result<Option<Claim>> {
     Ok(match open_entry(cipher, key, sealed)? {
         Stored::Reserved => None,
-        Stored::Claim(claim) => Some(claim.value),
+        Stored::Claim(claim) => Some(claim),
     })
 }
 
@@ -959,6 +1030,7 @@ fn open_lenient(cipher: &Cipher, key: &str, sealed: Vec<u8>) -> Option<Claim> {
         Ok(Stored::Reserved) => None,
         Ok(Stored::Claim(claim)) => Some(claim),
         Err(_) => Some(Claim {
+            indexed: None,
             value: sealed,
             origin: None,
         }),
@@ -972,8 +1044,16 @@ fn seal_reservation(cipher: &Cipher, key: &str) -> Result<Vec<u8>> {
     cipher.seal(key, &plain, CompressionStrategy::None)
 }
 
-fn seal_copy(cipher: &Cipher, key: &str, origin: &str, value: &[u8]) -> Result<Vec<u8>> {
-    let plain = [&[IN_TRANSIT, COPY], origin.as_bytes(), value].concat();
+/// Seals `claim` for `key`: as a [`COPY`] while it has an origin.
+fn seal_claim(cipher: &Cipher, key: &str, claim: &Claim) -> Result<Vec<u8>> {
+    let mut plain = match &claim.origin {
+        Some(origin) => [&[IN_TRANSIT, COPY], origin.as_bytes()].concat(),
+        None => Vec::new(),
+    };
+    match &claim.indexed {
+        Some(indexed) => plain.extend(HashedEntry::seal_form(indexed, &claim.value)?),
+        None => plain.extend(&claim.value),
+    }
     cipher.seal(key, &plain, CompressionStrategy::None)
 }
 
@@ -985,7 +1065,8 @@ async fn read_uncached(backend: &dyn Backend, key: &str) -> Result<Option<(Vec<u
 
 /// What one claim wrote to layouts that turned out to be abandoned.
 struct OwnWrites<'a> {
-    plain: &'a [u8],
+    /// The caller's value, serialized.
+    value: &'a [u8],
     hashes: Vec<String>,
     /// A rebalance took one of them before it could be withdrawn. It either
     /// moved it, and the entry in the current layout is this claim's, or
@@ -998,7 +1079,7 @@ struct OwnWrites<'a> {
 impl OwnWrites<'_> {
     fn include(&self, claim: &Claim) -> bool {
         claim.origin.as_ref().is_some_and(|origin| self.hashes.contains(origin))
-            || self.taken && claim.value == self.plain
+            || self.taken && claim.value == self.value
     }
 }
 
@@ -1108,7 +1189,11 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
     // A copy that is still one here is of a withdrawn write, and its claimant
     // may not have looked for it yet: it stays recognizable for good.
     let is_original = claim.origin.is_none();
-    let origin = claim.origin.unwrap_or_else(|| sealed_hash(&sealed));
+    let origin = claim.origin.clone().unwrap_or_else(|| sealed_hash(&sealed));
+    let mut claim = Claim {
+        origin: Some(origin.clone()),
+        ..claim
+    };
 
     // Whether it lands or not: another run's reservation serves just as well.
     let _ = backend
@@ -1128,7 +1213,7 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
                 let _ = backend.delete_cas(new_key, &new_etag).await?;
                 return Ok(true);
             }
-            let copy = seal_copy(cipher, new_key, &origin, &claim.value)?;
+            let copy = seal_claim(cipher, new_key, &claim)?;
             if backend.put_cas(new_key, copy.clone(), Some(&new_etag)).await? == Cas::Conflict {
                 return Ok(true);
             }
@@ -1149,7 +1234,8 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
         && let Some((stored, etag)) = read_uncached(backend, new_key).await?
         && stored == copy
     {
-        let plain = cipher.seal(new_key, &claim.value, CompressionStrategy::None)?;
+        claim.origin = None;
+        let plain = seal_claim(cipher, new_key, &claim)?;
         // A `Conflict` is a release or a newer claim, which stand.
         let _ = backend.put_cas(new_key, plain, Some(&etag)).await?;
     }

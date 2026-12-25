@@ -43,12 +43,14 @@
 
 use crate::backend::{Backend, Cas};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
-use crate::cipher::Cipher;
+use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::Collection;
 use crate::index::Segment;
 use crate::naming::validate_path;
-use crate::payload::{SweepReport, delete_confirmed, get_json, put_json, sweep_prefix};
+use crate::payload::{SweepReport, delete_confirmed, encode, get_json, sweep_prefix};
 use crate::reindex::{Entities, ReindexReport};
+use crate::txn::TxnOp;
+use crate::txn_update::UpdateOp;
 use anyhow::{Context, Result};
 use futures::stream::{StreamExt, TryStreamExt};
 use serde::Serialize;
@@ -139,9 +141,11 @@ impl MultiIndex {
         payload: &T,
     ) -> Result<()> {
         let key = self.entry_key(raw, member)?;
+        let plain = self.segment.entry(raw.as_bytes(), encode(&key, payload)?)?;
         let mut expected: Option<String> = None;
         for attempt in 0..MAX_ADD_ATTEMPTS {
-            let cas = put_json(backend, &key, payload, expected.as_deref(), cipher).await?;
+            let sealed = cipher.seal(&key, &plain, CompressionStrategy::None)?;
+            let cas = backend.put_cas(&key, sealed, expected.as_deref()).await?;
             if cas == Cas::Ok {
                 return Ok(());
             }
@@ -163,6 +167,39 @@ impl MultiIndex {
     /// answer and there's no payload worth denormalizing.
     pub async fn add_member(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str, member: &str) -> Result<()> {
         self.add(backend, cipher, raw, member, &()).await
+    }
+
+    /// Builds, but doesn't send, the write of a new membership for a
+    /// [`crate::txn::run`] batch, which fails if `member` already has `raw`.
+    ///
+    /// # Errors
+    ///
+    /// When `raw` or `member` aren't names this index takes, and when `payload`
+    /// can't be serialized.
+    pub fn add_op<T: Serialize>(&self, raw: &str, member: &str, payload: &T) -> Result<TxnOp> {
+        let key = self.entry_key(raw, member)?;
+        match self.segment {
+            Segment::Raw | Segment::Base64 => TxnOp::create(key, payload),
+            Segment::Hashed(_) => TxnOp::create_entry(key, raw.as_bytes(), payload),
+        }
+    }
+
+    /// The write of a membership for a [`crate::run_update`] batch, over the one
+    /// that `expected_etag` was read from, or a new one if `None`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::add_op`].
+    pub fn put_op<T: Serialize>(
+        &self,
+        raw: &str,
+        member: &str,
+        payload: &T,
+        expected_etag: Option<&str>,
+    ) -> Result<UpdateOp> {
+        let key = self.entry_key(raw, member)?;
+        let indexed = matches!(self.segment, Segment::Hashed(_)).then_some(raw.as_bytes());
+        UpdateOp::of_entry(key, indexed, payload, expected_etag)
     }
 
     /// Adds every membership the entries of `collection` have, for an index that was

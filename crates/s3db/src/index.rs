@@ -13,13 +13,16 @@
 //! [`crate::local::RedbBackend`] gives.
 
 use crate::backend::{Backend, Cas, is_permanent};
-use crate::cipher::Cipher;
+use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
-use crate::index_hash::IndexHasher;
+use crate::error::ErrorKind;
+use crate::index_hash::{HashedEntry, IndexHasher};
 use crate::naming::validate_segment;
-use crate::payload::{decode, delete_confirmed, get_json, get_json_uncached, put_json};
+use crate::payload::{decode, delete_confirmed, encode, get_json, get_json_uncached};
 use crate::range::as_range;
 use crate::reindex::{Entities, ReindexReport};
+use crate::txn::TxnOp;
+use crate::txn_update::UpdateOp;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -156,6 +159,15 @@ impl Segment {
         }
     }
 
+    /// The plaintext of the entry of `raw` that holds `stored`, the caller's value
+    /// as [`encode`] gives it.
+    pub(crate) fn entry(&self, raw: &[u8], stored: Vec<u8>) -> Result<Vec<u8>> {
+        match self {
+            Segment::Raw | Segment::Base64 => Ok(stored),
+            Segment::Hashed(_) => HashedEntry::seal_form(raw, &stored),
+        }
+    }
+
     /// What the entry of `value` is called in an index that isn't hashed. `None`
     /// if this segment can't name it.
     pub(crate) fn plain_name(&self, value: &[u8]) -> Option<String> {
@@ -177,9 +189,8 @@ impl Segment {
                 use base64::Engine;
                 let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .decode(encoded)
-                    .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, "invalid base64 segment"))?;
-                String::from_utf8(bytes)
-                    .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, "segment bytes aren't valid utf8"))
+                    .map_err(|e| ErrorKind::Corrupt.context(e, "invalid base64 segment"))?;
+                String::from_utf8(bytes).map_err(|e| ErrorKind::Corrupt.context(e, "segment bytes aren't valid utf8"))
             }
             Segment::Hashed(_) => crate::error::fail!(
                 InvalidInput,
@@ -187,6 +198,11 @@ impl Segment {
             ),
         }
     }
+}
+
+/// Whether `plain` is a hashed entry that doesn't say which value it is of.
+pub(crate) fn lacks_value(segment: &Segment, plain: &[u8]) -> Result<bool> {
+    Ok(matches!(segment, Segment::Hashed(_)) && HashedEntry::parse(plain)?.indexed.is_none())
 }
 
 fn base64_segment(raw: &[u8]) -> String {
@@ -235,9 +251,7 @@ impl SecondaryIndex {
         let encoded = key
             .strip_prefix(&self.segment.directory(self.root, self.kind))
             .and_then(|s| s.strip_suffix(".json"))
-            .ok_or_else(|| {
-                crate::error::ErrorKind::Corrupt.tag(anyhow::anyhow!("{key}: not a valid key for this index"))
-            })?;
+            .ok_or_else(|| ErrorKind::Corrupt.tag(anyhow::anyhow!("{key}: not a valid key for this index")))?;
         self.segment.decode(encoded)
     }
 
@@ -254,7 +268,52 @@ impl SecondaryIndex {
         value: &T,
         expected_etag: Option<&str>,
     ) -> Result<Cas> {
-        put_json(backend, &self.key(raw)?, value, expected_etag, cipher).await
+        self.put(backend, cipher, (&self.key(raw)?, raw.as_bytes()), value, expected_etag)
+            .await
+    }
+
+    /// Writes the entry of the value `raw`, which is at `key`.
+    async fn put<T: Serialize>(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        (key, raw): (&str, &[u8]),
+        value: &T,
+        expected_etag: Option<&str>,
+    ) -> Result<Cas> {
+        let sealed = self.seal(cipher, (key, raw), value)?;
+        backend.put_cas(key, sealed, expected_etag).await
+    }
+
+    pub(crate) fn seal<T: Serialize>(&self, cipher: &Cipher, (key, raw): (&str, &[u8]), value: &T) -> Result<Vec<u8>> {
+        let plain = self.segment.entry(raw, encode(key, value)?)?;
+        cipher.seal(key, &plain, CompressionStrategy::None)
+    }
+
+    /// Builds, but doesn't send, a create-only claim of `raw` for a
+    /// [`crate::txn::run`] batch: [`Self::claim_once`] as one of its writes.
+    ///
+    /// # Errors
+    ///
+    /// When `raw` isn't a value this index takes, and when `value` can't be
+    /// serialized.
+    pub fn claim_op<T: Serialize>(&self, raw: &str, value: &T) -> Result<TxnOp> {
+        let key = self.key(raw)?;
+        match self.segment {
+            Segment::Raw | Segment::Base64 => TxnOp::create(key, value),
+            Segment::Hashed(_) => TxnOp::create_entry(key, raw.as_bytes(), value),
+        }
+    }
+
+    /// [`Self::put_raw`] as one of the writes of a [`crate::run_update`] batch.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::claim_op`].
+    pub fn put_op<T: Serialize>(&self, raw: &str, value: &T, expected_etag: Option<&str>) -> Result<UpdateOp> {
+        let key = self.key(raw)?;
+        let indexed = matches!(self.segment, Segment::Hashed(_)).then_some(raw.as_bytes());
+        UpdateOp::of_entry(key, indexed, value, expected_etag)
     }
 
     pub async fn resolve<T: DeserializeOwned + Default>(
@@ -277,10 +336,7 @@ impl SecondaryIndex {
         raw: &str,
         value: &T,
     ) -> Result<bool> {
-        match put_json(backend, &self.key(raw)?, value, None, cipher).await? {
-            Cas::Ok => Ok(true),
-            Cas::Conflict => Ok(false),
-        }
+        Ok(self.put_raw(backend, cipher, raw, value, None).await? == Cas::Ok)
     }
 
     /// Fire-and-forget claim: errors are swallowed. For reverse-lookup
@@ -309,7 +365,7 @@ impl SecondaryIndex {
         Fut: std::future::Future<Output = Result<bool>>,
     {
         let key = self.key(raw)?;
-        match put_json(backend, &key, value, None, cipher).await? {
+        match self.put_raw(backend, cipher, raw, value, None).await? {
             Cas::Ok => Ok(true),
             Cas::Conflict => {
                 let (existing, etag) = get_json::<T>(backend, &key, cipher).await?;
@@ -319,7 +375,7 @@ impl SecondaryIndex {
                 if is_genuine(existing).await? {
                     return Ok(false);
                 }
-                match put_json(backend, &key, value, etag.as_deref(), cipher).await? {
+                match self.put_raw(backend, cipher, raw, value, etag.as_deref()).await? {
                     Cas::Ok => Ok(true),
                     Cas::Conflict => Ok(false),
                 }
@@ -397,8 +453,9 @@ impl SecondaryIndex {
     /// Only adds. What is already claimed stays as it is: with an equal pointer it
     /// counts as done, so an interrupted run is simply run again, and with another
     /// it goes to [`ReindexReport::conflicts`], for the caller to settle
-    /// ([`Self::put_raw`] replaces a pointer). Of two entries with the same value,
-    /// the one listed first gets it.
+    /// ([`Self::put_raw`] replaces a pointer). An equal one of a hashed index that
+    /// doesn't have its value is written again with it. Of two entries with the
+    /// same value, the one listed first gets it.
     ///
     /// Nothing else may write to the collection meanwhile: a value that an entry
     /// gives up between being read and being claimed here stays claimed.
@@ -454,10 +511,26 @@ impl SecondaryIndex {
             if self.claim_once(backend, cipher, raw, value).await? {
                 return Ok(true);
             }
-            let (held, etag) = get_json_uncached::<T>(backend, &key, cipher).await?;
+            let (sealed, etag) = backend.get_uncached(&key).await?;
             // `None`: released since the claim was refused.
-            if etag.is_some() {
-                return Ok(held == *value);
+            let Some(etag) = etag else { continue };
+            let plain = cipher
+                .open(&key, &sealed)
+                .map_err(|e| ErrorKind::Corrupt.context(e, format!("couldn't open {key}")))?;
+            if decode::<T>(&key, &plain)? != *value {
+                return Ok(false);
+            }
+            if !lacks_value(&self.segment, &plain)? {
+                return Ok(true);
+            }
+            // The rest stays byte for byte, as whoever wrote it left it.
+            let with_value = cipher.seal(
+                &key,
+                &self.segment.entry(raw.as_bytes(), plain)?,
+                CompressionStrategy::None,
+            )?;
+            if backend.put_cas(&key, with_value, Some(&etag)).await? == Cas::Ok {
+                return Ok(true);
             }
         }
         crate::error::fail!(
@@ -496,10 +569,8 @@ impl SecondaryIndex {
         if raw.key_bytes().is_empty() {
             crate::error::fail!(InvalidInput, "invalid index key: must not be empty");
         }
-        match put_json(backend, &self.key_typed(raw), value, None, cipher).await? {
-            Cas::Ok => Ok(true),
-            Cas::Conflict => Ok(false),
-        }
+        let place = (self.key_typed(raw), raw.key_bytes());
+        Ok(self.put(backend, cipher, (&place.0, &place.1), value, None).await? == Cas::Ok)
     }
 
     /// [`Self::resolve`], for an [`IndexKey`] `raw`.
@@ -538,10 +609,7 @@ impl SecondaryIndex {
         pointer: &P,
         value: &V,
     ) -> Result<bool> {
-        match put_json(backend, &self.key(raw)?, &(pointer, value), None, cipher).await? {
-            Cas::Ok => Ok(true),
-            Cas::Conflict => Ok(false),
-        }
+        self.claim_once(backend, cipher, raw, &(pointer, value)).await
     }
 
     /// Reads the denormalized value straight from the pointer entry a
@@ -586,7 +654,7 @@ impl SecondaryIndex {
             );
         }
         let range = as_range(backend).ok_or_else(|| {
-            crate::error::ErrorKind::InvalidInput.tag(anyhow::anyhow!(
+            ErrorKind::InvalidInput.tag(anyhow::anyhow!(
                 "this backend has no native range capability (see docs/s3db-local-mode.md)"
             ))
         })?;
@@ -626,9 +694,7 @@ impl SecondaryIndex {
             if raw.as_str() < start_raw || raw.starts_with('.') {
                 continue;
             }
-            let plain = cipher
-                .open(&key, &sealed)
-                .map_err(|e| crate::error::ErrorKind::Corrupt.tag(e))?;
+            let plain = cipher.open(&key, &sealed).map_err(|e| ErrorKind::Corrupt.tag(e))?;
             out.push((raw, decode::<T>(&key, &plain)?));
         }
         // Key order is not raw order, again because of the suffix.

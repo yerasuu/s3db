@@ -1,7 +1,10 @@
 //! An index that already has entries becomes a hashed one in two steps, each of
 //! which can be interrupted and run again.
 
+mod hashed_entries;
+
 use anyhow::{Result, bail};
+use hashed_entries::drop_values;
 use s3db::{
     Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, ErrorKind, IndexHasher, IndexKey, LocalBackend,
     LocalEngine, LocalParams, MultiIndex, SecondaryIndex, Segment, ShardedIndex, list_all_keys,
@@ -761,8 +764,8 @@ async fn memberships_without_their_hashed_twin_are_kept() {
     assert_eq!(old.members(&b, &c, "guest").await.unwrap(), ["joe"]);
 }
 
-/// A hash doesn't say its value, so entries of the old secret are told to be
-/// missing by what they hold.
+/// Entries of the old secret without their value are told to be missing by what
+/// they hold.
 #[tokio::test]
 async fn a_rehash_that_left_entries_behind_is_not_cleared() {
     let dir = tempfile::tempdir().unwrap();
@@ -779,6 +782,7 @@ async fn a_rehash_that_left_entries_behind_is_not_cleared() {
     old_nicks.begin_rebalance(&b, &c).await.unwrap();
     old_nicks.complete_rebalance(&b, &c).await.unwrap();
     IndexHasher::begin_rehash(&b, &c).await.unwrap();
+    assert_eq!(drop_values(&b, &c, "users.index/").await, 12);
     let second = Segment::Hashed(IndexHasher::complete_rehash(&b, &c).await.unwrap());
     let (new, new_roles, new_nicks) = (emails(second.clone()), roles(second.clone()), nicks(second));
     let before = list_all_keys(&b, "").await.unwrap();
@@ -1065,33 +1069,45 @@ async fn each_old_entry_is_compared_right_before_its_delete_where_that_has_no_co
     assert_eq!(old.resolve::<u32>(&b, &c, "joe").await.unwrap().0, Some(7));
 }
 
-/// Its value isn't known, so there is no telling whether the new index has it.
+/// The next run compares it again: by its value, or without one, not knowing
+/// whether the new index has it.
 #[tokio::test]
 async fn an_entry_of_an_earlier_secret_written_again_while_it_is_cleared_is_kept() {
-    let dir = tempfile::tempdir().unwrap();
-    let elsewhere = tempfile::tempdir().unwrap();
-    let (b, other) = (bucket(dir.path()), bucket(elsewhere.path()));
-    let c = cipher();
-    let old = emails(Segment::Hashed(hasher(&b).await));
-    let new = emails(Segment::Hashed(IndexHasher::begin_rehash(&b, &c).await.unwrap()));
-    for (value, id) in [("ana", 1u32), ("joe", 2)] {
-        assert!(old.claim_once(&b, &c, value, &id).await.unwrap());
-        assert!(new.claim_once(&b, &c, value, &id).await.unwrap());
-    }
-    IndexHasher::complete_rehash(&b, &c).await.unwrap();
-    assert!(old.claim_once(&other, &c, "ana", &7u32).await.unwrap());
-    let key = old.key("ana").unwrap();
-    *b.late_write.lock().unwrap() = Some(LateWrite {
-        before_deleting: key.clone(),
-        key: key.clone(),
-        body: other.get(&key).await.unwrap().0,
-    });
+    for has_value in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (b, other) = (bucket(dir.path()), bucket(elsewhere.path()));
+        let c = cipher();
+        let old = emails(Segment::Hashed(hasher(&b).await));
+        let new = emails(Segment::Hashed(IndexHasher::begin_rehash(&b, &c).await.unwrap()));
+        for (value, id) in [("ana", 1u32), ("joe", 2)] {
+            assert!(old.claim_once(&b, &c, value, &id).await.unwrap());
+            assert!(new.claim_once(&b, &c, value, &id).await.unwrap());
+        }
+        IndexHasher::complete_rehash(&b, &c).await.unwrap();
+        assert!(old.claim_once(&other, &c, "ana", &7u32).await.unwrap());
+        if !has_value {
+            assert_eq!(drop_values(&b, &c, "users.index/email/.h1/").await, 2);
+            assert_eq!(drop_values(&other, &c, "users.index/").await, 1);
+        }
+        let key = old.key("ana").unwrap();
+        *b.late_write.lock().unwrap() = Some(LateWrite {
+            before_deleting: key.clone(),
+            key: key.clone(),
+            body: other.get(&key).await.unwrap().0,
+        });
 
-    let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
-    assert_eq!((report.deleted, report.unconfirmed), (1, 1), "{report:?}");
-    assert_eq!(old.resolve::<u32>(&b, &c, "ana").await.unwrap().0, Some(7));
-    let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
-    assert_eq!(report.missing, [key]);
+        let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+        assert_eq!((report.deleted, report.unconfirmed), (1, 1), "{report:?}");
+        assert_eq!(old.resolve::<u32>(&b, &c, "ana").await.unwrap().0, Some(7));
+        let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+        let (listed, other) = if has_value {
+            (report.conflicts, report.missing)
+        } else {
+            (report.missing, report.conflicts)
+        };
+        assert_eq!((listed, other), (vec![key], vec![]));
+    }
 }
 
 /// Without its epoch record, a claim made in the old layout can't be found.

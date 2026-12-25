@@ -158,7 +158,9 @@ fn random_txn_id() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// One write inside a [`run_update`] batch.
+/// One write inside a [`run_update`] batch. For the entry of an index, use
+/// [`SecondaryIndex::put_op`](crate::SecondaryIndex::put_op) or
+/// [`MultiIndex::put_op`](crate::MultiIndex::put_op).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateOp {
     pub key: String,
@@ -199,6 +201,25 @@ impl UpdateOp {
             key,
             value,
             expected_etag: Some(expected_etag.to_string()),
+            packed,
+        })
+    }
+
+    /// The entry of an index, and of the value `indexed` if that is hashed.
+    pub(crate) fn of_entry<T: Serialize>(
+        key: String,
+        indexed: Option<&[u8]>,
+        value: &T,
+        expected_etag: Option<&str>,
+    ) -> Result<Self> {
+        let (value, packed) = match indexed {
+            Some(indexed) => typed_value::split_entry(&key, indexed, value)?,
+            None => typed_value::split(value)?,
+        };
+        Ok(UpdateOp {
+            key,
+            value,
+            expected_etag: expected_etag.map(str::to_string),
             packed,
         })
     }

@@ -461,7 +461,7 @@ fn expand_indexes(input: &DeriveInput, collection_prefix: &str, fields: &[IndexF
 
             fn #claim_op(&self #hasher_param) -> #result<#option<::s3db::txn::TxnOp>> {
                 match #own_value {
-                    #some(raw) => #ok(#some(::s3db::txn::TxnOp::create(#this_index.key(raw)?, &#own_pointer)?)),
+                    #some(raw) => #ok(#some(#this_index.claim_op(raw, &#own_pointer)?)),
                     #none => #ok(#none),
                 }
             }

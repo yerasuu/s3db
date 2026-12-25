@@ -12,6 +12,7 @@ use crate::key_rotation::{queue, set_aside};
 use crate::migrate::{BASELINE_NAME, SchemaState};
 use crate::payload::{StoredObject, damaged_body, read_object};
 use crate::record_format::{decode_readable, ensure_known};
+use crate::sharded_index::open_claim;
 use crate::snapshot;
 use crate::spool::Queued;
 use crate::tombstones::{Place, parse_key};
@@ -130,6 +131,12 @@ pub enum Issue {
     /// Archived versions without the record of when they were archived, which
     /// no `gc::sweep` up to v0.7.1 ever pruned.
     UndatedHistory,
+    /// Entries of hashed indexes that don't have their value: written by a build of
+    /// v0.8.0 from before they did, or directly at their key. They answer like any
+    /// other, but [`rehash`](crate::index_hash::rehash) can only report them.
+    /// Reading each entry finds them, so not without
+    /// [`CheckOptions::sealed_formats`].
+    HashedWithoutValue,
 }
 
 /// What an [`Issue`] asks for.
@@ -167,9 +174,10 @@ pub struct Finding {
 #[non_exhaustive]
 pub struct CheckOptions<'a> {
     /// Read the start of every object to tell the format it is sealed in: one
-    /// small ranged request each. Without it, [`Issue::OlderSealedFormats`] and
-    /// [`Issue::UnseenSpoolFiles`] are never found and [`Family::SealedObjects`] and [`Family::Streams`] stay
-    /// empty.
+    /// small ranged request each. With a cipher, hashed index entries are read whole
+    /// too. Without it, [`Issue::OlderSealedFormats`], [`Issue::UnseenSpoolFiles`] and
+    /// [`Issue::HashedWithoutValue`] are never found and [`Family::SealedObjects`] and
+    /// [`Family::Streams`] stay empty.
     pub sealed_formats: bool,
     /// Collections to look for [`Issue::MixedEntryFields`] in, which takes the
     /// cipher and reads up to 201 entries of each. Those that v0.6.3 or older
@@ -286,6 +294,7 @@ pub(super) async fn check_records(backend: &dyn Backend, cipher: &Cipher) -> Res
 async fn scan(backend: &dyn Backend, cipher: Option<&Cipher>, sealed_formats: bool) -> Result<Scan> {
     let mut scan = Scan::default();
     scan.detection.records_read = cipher.is_some();
+    scan.reads_entries = sealed_formats;
     // Before listing: what is delivered from then on isn't in the list.
     let queued = match sealed_formats {
         true => queue::in_older_formats(backend).await?,
@@ -343,6 +352,8 @@ struct History {
 
 #[derive(Default)]
 struct Scan {
+    /// Whether to read what isn't a record of this crate, which never blocks.
+    reads_entries: bool,
     detection: Detection,
     /// One for each issue and scope.
     findings: Vec<Finding>,
@@ -484,6 +495,24 @@ impl Scan {
         Ok(())
     }
 
+    /// Whether the hashed index entry at `key` has its value next to it, without
+    /// which a rehash can't move it.
+    async fn hashed_entry(&mut self, backend: &dyn Backend, cipher: &Cipher, key: &str, size: u64) -> Result<()> {
+        // What a sharded index keeps of its own there.
+        if key.ends_with("/.shard-epoch.json") {
+            return Ok(());
+        }
+        let Some(sealed) = self.stored_record(backend, key, size).await? else {
+            return Ok(());
+        };
+        match open_claim(cipher, key, &sealed) {
+            Ok(Some(claim)) if claim.indexed.is_none() => self.find(Issue::HashedWithoutValue, "", key),
+            Ok(_) => {}
+            Err(_) => self.find_unreadable(key),
+        }
+        Ok(())
+    }
+
     async fn record(&mut self, backend: &dyn Backend, cipher: Option<&Cipher>, key: &str, size: u64) -> Result<()> {
         let Some(kind) = Kind::of(key) else {
             return Ok(());
@@ -533,6 +562,9 @@ impl Scan {
                     "named by a keyed hash",
                     key,
                 );
+                if let Some(cipher) = cipher.filter(|_| self.reads_entries) {
+                    self.hashed_entry(backend, cipher, key, size).await?;
+                }
                 return Ok(());
             }
             Kind::RewriteRecord => {
@@ -883,6 +915,13 @@ fn triage(issue: Issue) -> (Severity, Option<Step>, &'static str) {
             None,
             "the next gc::sweep of this release gives them a time, and prunes them a history_max_age \
              later. Stop the sweeps of older releases first: they would prune them at once",
+        ),
+        Issue::HashedWithoutValue => (
+            Info,
+            None,
+            "nothing to do unless the index hash secret is replaced: a rehash reports them, for you to \
+             claim again. The reindex of their index gives them their value, and so does writing them \
+             again through it",
         ),
     }
 }
