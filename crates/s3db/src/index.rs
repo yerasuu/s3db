@@ -197,8 +197,11 @@ impl Segment {
                 use base64::Engine;
                 let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .decode(encoded)
+                    .map_err(crate::redact::base64)
                     .map_err(|e| ErrorKind::Corrupt.context(e, "invalid base64 segment"))?;
-                String::from_utf8(bytes).map_err(|e| ErrorKind::Corrupt.context(e, "segment bytes aren't valid utf8"))
+                // Without `utf8_error` the error holds the bytes, which its `Debug` prints.
+                String::from_utf8(bytes)
+                    .map_err(|e| ErrorKind::Corrupt.context(e.utf8_error(), "segment bytes aren't valid utf8"))
             }
             Segment::Hashed(_) => crate::error::fail!(
                 InvalidInput,

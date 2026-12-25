@@ -202,6 +202,7 @@ async fn read_config(backend: &dyn Backend) -> Result<(EncryptionConfig, Option<
         );
     }
     let config: EncryptionConfig = serde_json::from_value(stored)
+        .map_err(crate::decode_error::json)
         .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, format!("{ENCRYPTION_CONFIG_KEY} is invalid")))?;
     ensure_known_format(config.format, ENCRYPTION_CONFIG_KEY)?;
     Ok((config, etag))
@@ -383,6 +384,7 @@ fn wrapping_cipher(passphrase: &str, material: &KeyMaterial) -> Result<Cipher> {
     }
     let salt_bytes = BASE64
         .decode(&material.salt)
+        .map_err(crate::redact::base64)
         .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, ".conf/encryption.json: invalid salt (not base64)"))?;
     let salt: [u8; SALT_LEN] = salt_bytes.try_into().map_err(|bytes: Vec<u8>| {
         crate::error::ErrorKind::Corrupt.tag(anyhow::anyhow!(
@@ -395,9 +397,12 @@ fn wrapping_cipher(passphrase: &str, material: &KeyMaterial) -> Result<Cipher> {
 
 /// Unwraps one key's data key and checks it against that key's verifier.
 fn unwrap_and_verify(wrapper: &Cipher, material: &KeyMaterial) -> Result<(Cipher, KeyDigest)> {
-    let wrapped = BASE64.decode(&material.wrapped_key).map_err(|e| {
-        crate::error::ErrorKind::Corrupt.context(e, ".conf/encryption.json: invalid wrapped key (not base64)")
-    })?;
+    let wrapped = BASE64
+        .decode(&material.wrapped_key)
+        .map_err(crate::redact::base64)
+        .map_err(|e| {
+            crate::error::ErrorKind::Corrupt.context(e, ".conf/encryption.json: invalid wrapped key (not base64)")
+        })?;
     // `Zeroizing` immediately, not after the length check: `wrapper.open`
     // hands back a plain `Vec<u8>` holding the real data key, and dropping a
     // `Vec` only frees its allocation, never wipes it -- an unwiped copy of
@@ -422,9 +427,12 @@ fn unwrap_and_verify(wrapper: &Cipher, material: &KeyMaterial) -> Result<(Cipher
     data_key.copy_from_slice(&key_bytes);
     let cipher = Cipher::from_key(&data_key, CipherAlgorithm::default());
 
-    let verifier = BASE64.decode(&material.verifier).map_err(|e| {
-        crate::error::ErrorKind::Corrupt.context(e, ".conf/encryption.json: invalid verifier (not base64)")
-    })?;
+    let verifier = BASE64
+        .decode(&material.verifier)
+        .map_err(crate::redact::base64)
+        .map_err(|e| {
+            crate::error::ErrorKind::Corrupt.context(e, ".conf/encryption.json: invalid verifier (not base64)")
+        })?;
     cipher.open(VERIFIER_AAD, &verifier).map_err(|e| {
         let message = format!(
             "key {}'s unwrapped data key doesn't open its own verifier",

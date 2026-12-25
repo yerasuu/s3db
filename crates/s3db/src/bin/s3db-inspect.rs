@@ -24,6 +24,8 @@
 
 #[path = "shared/compat.rs"]
 mod compat;
+#[path = "../decode_error.rs"]
+mod decode_error;
 #[path = "../msgpack.rs"]
 mod msgpack;
 mod shared;
@@ -220,10 +222,22 @@ async fn parse_backend(args: &[String]) -> Result<(Arc<dyn Backend>, &[String])>
         Some(("--config", tail)) => {
             let (path, rest) = tail.split_first().context("--config needs a file")?;
             let text = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
-            let config: BackendConfig = serde_json::from_str(&text).with_context(|| format!("parsing {path}"))?;
+            let config: BackendConfig = serde_json::from_str(&text)
+                .map_err(without_credential)
+                .with_context(|| format!("parsing {path}"))?;
             Ok((build_backend(&config)?, rest))
         }
         _ => bail!("{USAGE}"),
+    }
+}
+
+/// `error` without the value it quotes, which may be a credential. The name of a
+/// key or a driver isn't one, and is what the user has to correct.
+fn without_credential(error: serde_json::Error) -> serde_json::Error {
+    if error.to_string().starts_with("invalid ") {
+        decode_error::json(error)
+    } else {
+        error
     }
 }
 

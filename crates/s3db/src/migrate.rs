@@ -260,8 +260,9 @@ impl Stored {
         let page_cursor = stored
             .get("in_progress")
             .is_some_and(|cursor| cursor.is_object() && cursor.get("pending").is_none());
-        let state =
-            serde_json::from_value(stored).map_err(|e| ErrorKind::Corrupt.context(e, format!("{key} is invalid")))?;
+        let state = serde_json::from_value(stored)
+            .map_err(crate::decode_error::json)
+            .map_err(|e| ErrorKind::Corrupt.context(e, format!("{key} is invalid")))?;
         Ok(Stored {
             state,
             etag,

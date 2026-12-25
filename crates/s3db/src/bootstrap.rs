@@ -482,7 +482,7 @@ pub async fn migrate_unwrapped_meta(
         );
     }
 
-    let salt_bytes = BASE64.decode(&meta.salt).map_err(|e| {
+    let salt_bytes = BASE64.decode(&meta.salt).map_err(crate::redact::base64).map_err(|e| {
         crate::error::ErrorKind::Corrupt.context(e, format!("{ENCRYPTION_META_KEY}: invalid salt (not base64)"))
     })?;
     let salt: [u8; SALT_LEN] = salt_bytes.try_into().map_err(|bytes: Vec<u8>| {
@@ -494,9 +494,12 @@ pub async fn migrate_unwrapped_meta(
 
     let legacy_key = Cipher::legacy_key_v0(passphrase, &salt)?;
     let data_cipher = Cipher::from_key(&legacy_key, algorithm);
-    let verifier = BASE64.decode(&meta.verifier).map_err(|e| {
-        crate::error::ErrorKind::Corrupt.context(e, format!("{ENCRYPTION_META_KEY}: invalid verifier (not base64)"))
-    })?;
+    let verifier = BASE64
+        .decode(&meta.verifier)
+        .map_err(crate::redact::base64)
+        .map_err(|e| {
+            crate::error::ErrorKind::Corrupt.context(e, format!("{ENCRYPTION_META_KEY}: invalid verifier (not base64)"))
+        })?;
     data_cipher
         .open(VERIFIER_AAD, &verifier)
         .context(
@@ -579,9 +582,12 @@ fn open_identified(
     let data_key = unwrap_data_key(passphrase, meta)?;
     let cipher = Cipher::from_key(&data_key, algorithm);
 
-    let verifier = BASE64.decode(&meta.verifier).map_err(|e| {
-        crate::error::ErrorKind::Corrupt.context(e, ".conf/encryption.json: invalid verifier (not base64)")
-    })?;
+    let verifier = BASE64
+        .decode(&meta.verifier)
+        .map_err(crate::redact::base64)
+        .map_err(|e| {
+            crate::error::ErrorKind::Corrupt.context(e, ".conf/encryption.json: invalid verifier (not base64)")
+        })?;
     cipher.open(VERIFIER_AAD, &verifier).map_err(|e| {
         crate::error::ErrorKind::Corrupt.context(
             e,
@@ -615,6 +621,7 @@ fn unwrap_data_key(passphrase: &str, meta: &EncryptionMeta) -> Result<Zeroizing<
     }
     let salt_bytes = BASE64
         .decode(&meta.salt)
+        .map_err(crate::redact::base64)
         .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, ".conf/encryption.json: invalid salt (not base64)"))?;
     let salt: [u8; SALT_LEN] = salt_bytes.try_into().map_err(|bytes: Vec<u8>| {
         crate::error::ErrorKind::Corrupt.tag(anyhow::anyhow!(
@@ -629,9 +636,12 @@ fn unwrap_data_key(passphrase: &str, meta: &EncryptionMeta) -> Result<Zeroizing<
     // covers the rest.
     verify(&wrapper, &meta.canonical()?, &meta.mac, ENCRYPTION_META_KEY)?;
 
-    let wrapped = BASE64.decode(&meta.wrapped_key).map_err(|e| {
-        crate::error::ErrorKind::Corrupt.context(e, ".conf/encryption.json: invalid wrapped key (not base64)")
-    })?;
+    let wrapped = BASE64
+        .decode(&meta.wrapped_key)
+        .map_err(crate::redact::base64)
+        .map_err(|e| {
+            crate::error::ErrorKind::Corrupt.context(e, ".conf/encryption.json: invalid wrapped key (not base64)")
+        })?;
     // `Zeroizing` immediately, not after the length check: `open` hands back a
     // plain `Vec<u8>` holding the real data key, and dropping that frees it
     // without wiping it.

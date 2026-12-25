@@ -86,7 +86,11 @@ fn split_key(composite: &[u8]) -> Result<(LsmKey, LsmKey)> {
         ));
     }
     split_escaped(composite).ok_or_else(|| {
-        crate::error::ErrorKind::Corrupt.tag(anyhow::anyhow!("{composite:?}: not a composite secondary-index key"))
+        // Not quoted: it holds the indexed value, which is sealed in the bucket.
+        crate::error::ErrorKind::Corrupt.tag(anyhow::anyhow!(
+            "a stored key of {} bytes isn't a composite secondary-index key",
+            composite.len()
+        ))
     })
 }
 

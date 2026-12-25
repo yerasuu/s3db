@@ -24,6 +24,17 @@ pub(crate) fn key(key: &str) -> String {
     }
 }
 
+/// `error` without the character it is about, which is part of what was decoded.
+pub(crate) fn base64(error: base64::DecodeError) -> anyhow::Error {
+    use base64::DecodeError;
+    match error {
+        DecodeError::InvalidByte(offset, _) | DecodeError::InvalidLastSymbol { offset, .. } => {
+            anyhow::anyhow!("invalid symbol at offset {offset}")
+        }
+        DecodeError::InvalidLength(_) | DecodeError::InvalidPadding => error.into(),
+    }
+}
+
 /// What of `error` is safe above debug level: the kind of the I/O failure under
 /// it, if there is one. Any message in the chain may quote a key, so the whole
 /// of it only goes out at debug level, which a user turns on knowingly.

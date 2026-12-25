@@ -211,7 +211,7 @@ pub(crate) fn verify(cipher: &Cipher, canonical: &[u8], mac: &str, config_key: &
              produce one -- refusing to trust it either way."
         );
     }
-    let sealed = BASE64.decode(mac).map_err(|e| {
+    let sealed = BASE64.decode(mac).map_err(crate::redact::base64).map_err(|e| {
         crate::error::ErrorKind::Corrupt.context(e, format!("{config_key}: authentication tag isn't base64"))
     })?;
     let aad = mac_aad(canonical);

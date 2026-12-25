@@ -14,7 +14,7 @@ use serde::de::{DeserializeOwned, Error as _};
 const DEFAULT_MAX_DEPTH: usize = 1024;
 
 /// `rmp_serde::from_slice`, except that `bytes` has to hold one value and
-/// nothing else.
+/// nothing else, and an error doesn't quote it.
 pub(crate) fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     from_slice_up_to(DEFAULT_MAX_DEPTH, bytes)
 }
@@ -25,7 +25,7 @@ pub(crate) fn from_slice_up_to<T: DeserializeOwned>(max_depth: usize, bytes: &[u
     // Not `from_read_ref`: that one doesn't tell how far it read.
     let mut decoder = Deserializer::new(&mut rest);
     decoder.set_max_depth(max_depth);
-    let value = T::deserialize(&mut decoder)?;
+    let value = T::deserialize(&mut decoder).map_err(|e| crate::decode_error::msgpack(e, bytes))?;
     drop(decoder);
     if !rest.is_empty() {
         return Err(Error::custom(format_args!(

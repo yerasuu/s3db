@@ -277,6 +277,7 @@ pub(crate) async fn get_json_plain<T: DeserializeOwned + Default>(
         return Ok((T::default(), None));
     }
     let value = serde_json::from_slice(&bytes)
+        .map_err(crate::decode_error::json)
         .with_context(|| format!("{key} is invalid"))
         .map_err(|e| ErrorKind::Corrupt.tag(e))?;
     Ok((value, etag))

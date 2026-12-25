@@ -429,6 +429,19 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   already there are the same as in the backup, and doesn't write those again.
   After `abandon_restore`, restoring another backup needs `Overwrite`.
 
+- Errors and logs no longer quote the stored value that couldn't be decoded, nor a
+  field name found in it (`invalid type: string "…", expected struct User`,
+  now `invalid type: string`). Decrypted data could end up in your logs that way: look
+  through the ones you keep. They still give the object's key, the kind of problem
+  and, for `.conf/encryption.json`, the line and column.
+  - The text of an error raised by your own `Deserialize` is replaced too, because it
+    may quote the value. A `missing field` keeps the field's name unless that text
+    is somewhere in the stored value.
+  - `ErrorKind` and downcasting to `rmp_serde::decode::Error` or `serde_json::Error`
+    work as before.
+  - `SecondaryLsmIndex` no longer quotes a stored key it can't read, which holds the
+    indexed value, and `s3db-inspect --config` a credential of the wrong type.
+
 ### Backups
 
 - `restore_collection` no longer reports a finished restore as failed when only the
