@@ -188,6 +188,28 @@ async fn migrate_prints_names_escaped() {
     assert!(out.stderr.contains("\\u{202e}"), "{:?}", out.stderr);
 }
 
+/// It said that all was well, and the migration then stopped at the first of them.
+#[tokio::test]
+async fn both_runs_name_every_key_that_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = files_backend(dir.path());
+    for key in ["a", "nested/b", "nested/c"] {
+        let _ = files.put_cas(key, b"one".to_vec(), None).await.unwrap();
+    }
+    for key in ["a", "nested/c"] {
+        std::fs::write(dir.path().join(format!("{key}.s3dbrev")), b"garbage").unwrap();
+    }
+    for args in [&["--dry-run"][..], &[]] {
+        let out = run(dir.path(), args);
+        assert!(!out.success, "{args:?}: {}", out.stdout);
+        for key in ["reading a:", "reading nested/c:", "2 of 3 key(s)"] {
+            assert!(out.stderr.contains(key), "{args:?}: {key}: {}", out.stderr);
+        }
+        assert!(!out.stderr.contains("nested/b"), "{args:?}: {}", out.stderr);
+        assert!(!dir.path().join("s3db.redb").exists());
+    }
+}
+
 /// Neither is known any more, and the clock may have been set back since.
 #[tokio::test]
 async fn migrate_goes_on_above_the_versions_that_were_lost() {

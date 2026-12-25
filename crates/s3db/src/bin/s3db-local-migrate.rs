@@ -19,7 +19,8 @@
 //! identical," not just "the write transaction committed." Old per-key
 //! files are left untouched; this tool only ever adds `s3db.redb`, never
 //! deletes anything, so a failed or aborted run leaves the bucket exactly
-//! as it found it.
+//! as it found it. With `--dry-run` it reads all that a real run would, and names
+//! every key that can't be read, but writes nothing.
 //!
 //! **Stop every writer first**, and keep them stopped until they have been
 //! switched to `engine = "redb"`. A write made while this runs can be missing
@@ -74,6 +75,34 @@ async fn migrate(root: &str, dry_run: bool) -> Result<()> {
         return Ok(());
     }
 
+    // All of them before giving up: each has to be repaired or removed by hand.
+    let mut entries = Vec::with_capacity(if dry_run { 0 } else { keys.len() });
+    let mut unreadable = 0;
+    for (key, _size) in &keys {
+        match files.get(key).await.with_context(|| format!("reading {key}")) {
+            // Only counted by a dry run, which so takes no more memory than one object.
+            Ok(_) if dry_run => {}
+            Ok((body, etag)) => {
+                // An object that has no counter (lost, or a crash came before it) has an
+                // etag that isn't a number, and `redb` can only go on from one: it gives
+                // a new one.
+                let etag = etag.filter(|etag| etag.parse::<u64>().is_ok());
+                entries.push((key.clone(), body, etag));
+            }
+            Err(error) => {
+                unreadable += 1;
+                eprintln!("{}", printable(&format!("{error:#}")));
+            }
+        }
+    }
+    if unreadable > 0 {
+        bail!(
+            "{unreadable} of {} key(s) can't be read, nothing was migrated",
+            keys.len()
+        );
+    }
+    let etag_floor = files.etag_floor().await.context("reading the etag floor")?;
+
     if dry_run {
         println!(
             "dry run: would migrate {} key(s) into {root}/s3db.redb, nothing written",
@@ -81,16 +110,6 @@ async fn migrate(root: &str, dry_run: bool) -> Result<()> {
         );
         return Ok(());
     }
-
-    let mut entries = Vec::with_capacity(keys.len());
-    for (key, _size) in &keys {
-        let (body, etag) = files.get(key).await.with_context(|| format!("reading {key}"))?;
-        // An object that has no counter (lost, or a crash came before it) has an etag
-        // that isn't a number, and `redb` can only go on from one: it gives a new one.
-        let etag = etag.filter(|etag| etag.parse::<u64>().is_ok());
-        entries.push((key.clone(), body, etag));
-    }
-    let etag_floor = files.etag_floor().await.context("reading the etag floor")?;
 
     let redb = RedbBackend::new(&LocalParams::new(root.to_string(), LocalEngine::Redb));
     let migrated = redb

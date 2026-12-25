@@ -615,6 +615,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   as when it was copied without them, is refused like any other instead of opening as an
   empty bucket. It is told by the lock files or, without those either, by
   `.conf/encryption.json`.
+- `s3db-local-migrate --dry-run` reads every object and fails if one can't be read, as
+  with a damaged version counter. It said how many keys it would migrate, and the real
+  run then stopped at the first of those. Both now name them all.
 - `RetryBackend` and the circuit breaker: an object that is stored and can't be read
   (`ErrorKind::Corrupt`) is no longer read five times over, which was enough to open the
   breaker and cut off every other read for 10 s.

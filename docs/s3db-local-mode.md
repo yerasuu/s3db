@@ -149,7 +149,8 @@ incompatible con un único `.redb` — no es cambio aditivo.
 
 > *Today:* the tool is `s3db-local-migrate <bucket-directory> [--dry-run]`.
 > It bulk-loads into a fresh `s3db.redb`, reads every key back to verify it,
-> and leaves the old files in place. `engine` still defaults to `files`,
+> and leaves the old files in place. A dry run reads every key too, and fails
+> naming those that can't be read. `engine` still defaults to `files`,
 > which is deprecated.
 
 ## Cifrado: mismo diseño que el documento LSM, aplica igual acá
