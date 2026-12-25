@@ -858,13 +858,12 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   `forget_tombstone` or a backup restore removes it no longer leaves a copy, which called
   the entry deleted. Those calls take one more read for a tombstone of v0.7.1 or older.
   Nor does it if the move dies halfway: the copy counts for nothing until it has been
-  checked, and the next `gc::sweep` removes one left behind. Moving a tombstone takes two
-  writes, and three on a store without conditional deletes (R2, MinIO).
+  checked, and the next `gc::sweep` removes one left behind. Moving a tombstone takes three
+  writes.
 - Of several `Collection::forget_tombstone` at a tombstone that `compat::apply` is moving,
   only one answers `true`. Two could, each for one of the two objects there are meanwhile.
-  It takes two more reads for a tombstone of v0.7.1 or older. With conditional deletes two
-  still can, if the second call runs in full between two requests of the first just as the
-  tombstone is moved. Without them, one that a call had begun to remove when it died is
+  It takes two more reads for a tombstone of v0.7.1 or older. On a store without
+  conditional deletes (R2, MinIO), one that a call had begun to remove when it died is
   removed by `compat::apply`, not moved.
 - `Collection::list_tombstones` says in its error the name of the deleted entry whose
   tombstone can't be read, and not only its key, which has a hash of it. When there is

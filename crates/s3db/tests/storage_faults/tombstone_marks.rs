@@ -229,19 +229,12 @@ async fn a_sweep_that_fails_to_remove_an_abandoned_copy_is_repeated() {
 }
 
 /// The requests of a move once it has stored its copy, in order.
-fn steps(conditional: bool) -> &'static [&'static str] {
-    if conditional {
-        &["look", "confirm", "delete"]
-    } else {
-        &["mark", "confirm", "delete"]
-    }
-}
+const STEPS: [&str; 3] = ["mark", "confirm", "delete"];
 
 /// Applies `fault` to that request of the next move, or to the one that stores its copy.
 fn next_step(backend: &Arc<Faulty>, conditional: bool, step: &str, fault: Fault) {
     let (op, key) = match step {
         "copy" => return backend.next(Op::Put, OWN, fault),
-        "look" => (Op::Get, SHARED),
         "mark" => (Op::Put, SHARED),
         "confirm" => (Op::Put, OWN),
         _ if conditional => (Op::DeleteCas, SHARED),
@@ -256,7 +249,7 @@ fn next_step(backend: &Arc<Faulty>, conditional: bool, step: &str, fault: Fault)
 #[tokio::test]
 async fn a_move_that_dies_anywhere_leaves_the_delete_as_it_was() {
     for conditional in [true, false] {
-        for at in steps(conditional) {
+        for at in STEPS {
             for next in ["move", "restore", "forget", "sweep"] {
                 let case = format!("{conditional}, {at}, {next}");
                 let dir = tempfile::tempdir().unwrap();
@@ -301,7 +294,7 @@ async fn a_move_that_dies_anywhere_leaves_the_delete_as_it_was() {
 #[tokio::test]
 async fn two_moves_at_once_keep_the_tombstone_at_every_step() {
     for conditional in [true, false] {
-        for at in ["copy"].iter().chain(steps(conditional)) {
+        for at in ["copy"].into_iter().chain(STEPS) {
             let dir = tempfile::tempdir().unwrap();
             let (backend, cipher) = Faulty::new(dir.path());
             deleted(backend.as_ref(), &cipher, true).await;
@@ -446,7 +439,7 @@ async fn the_marks_cost_no_more_writes_than_these() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
     let store = Counting::new(backend.sibling());
-    assert_eq!(writes_of_each(store, &cipher, &backend).await, [0, 0, 2]);
+    assert_eq!(writes_of_each(store, &cipher, &backend).await, [0, 0, 3]);
     assert_eq!(value(backend.as_ref(), &cipher).await, None);
     assert!(backend.get(ENTRY).await.unwrap().1.is_none());
 }

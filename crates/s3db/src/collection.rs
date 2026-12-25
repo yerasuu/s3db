@@ -65,10 +65,10 @@ pub struct Tombstone {
     /// the time is taken before the read. 0 in a tombstone up to v0.7.1.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) read_at_ms: u64,
-    /// The call removing this record, which is the only one to say that it did. Only on
+    /// The call removing this record, which is the only one to say that it did, on
     /// a store without [`Backend::delete_cas`], whose delete doesn't tell. It counts as
-    /// any other until it is gone, since that call may have died. Or the run of
-    /// [`crate::compat`] moving it, starting with `move-`: see [`crate::tombstones`].
+    /// any other until it is gone, since that call may have died. Or, on any store, the
+    /// run of [`crate::compat`] moving it, starting with `move-`: see [`crate::tombstones`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) removed_by: Option<String>,
     /// A copy that [`crate::compat`] has yet to check against the tombstone it is of.
@@ -1866,10 +1866,8 @@ impl Collection {
     /// which is no tombstone or a `Pending` one, or if somebody else removed it
     /// meanwhile.
     ///
-    /// Of several calls for one record only one gets `true`. Except, with a store that has
-    /// [`Backend::delete_cas`], for a record of v0.7.1 or older that
-    /// [`crate::compat::Step::MoveTombstones`] is moving: two may, if the second one runs
-    /// in full between two requests of the first.
+    /// Of several calls for one record only one gets `true`, also while
+    /// [`crate::compat::Step::MoveTombstones`] is moving it.
     ///
     /// On a store without [`Backend::delete_cas`] (R2, MinIO) that takes one more write,
     /// and it is also `false` if an earlier call had begun to remove the record and

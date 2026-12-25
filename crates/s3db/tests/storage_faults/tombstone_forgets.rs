@@ -52,16 +52,12 @@ async fn move_until(last: Option<Op>, backend: Arc<Faulty>, cipher: Arc<Cipher>,
 #[tokio::test]
 async fn only_one_of_two_calls_forgets_a_tombstone_that_is_being_moved() {
     // The request that the move dies at, and the one that the second call precedes.
-    let conditional = [
-        (Some(Op::DeleteCas), Op::DeleteCas),
-        (None, Op::Get),
-        (None, Op::DeleteCas),
-    ];
-    let plain = [Some(Op::Put), Some(Op::Delete), None]
-        .into_iter()
-        .flat_map(|last| [Op::Get, Op::Put].map(|then| (false, last, then)));
-    let cases = conditional.map(|(last, then)| (true, last, then));
-    for (conditional, last, then) in cases.into_iter().chain(plain) {
+    let moves = |delete| [Some(delete), Some(Op::Put), None];
+    let conditional = moves(Op::DeleteCas).map(|last| [(last, Op::Get), (last, Op::DeleteCas)]);
+    let plain = moves(Op::Delete).map(|last| [(last, Op::Get), (last, Op::Put)]);
+    let conditional = conditional.into_iter().flatten().map(|case| (true, case));
+    let plain = plain.into_iter().flatten().map(|case| (false, case));
+    for (conditional, (last, then)) in conditional.chain(plain) {
         let dir = tempfile::tempdir().unwrap();
         let (backend, cipher) = Faulty::new(dir.path());
         deleted_by_v0_7_1(backend.as_ref(), &cipher).await;
