@@ -13,7 +13,8 @@
 //! `delete_cas` of each [`S3Backend`] finds out: it writes a small object under
 //! `.conf/s3-delete-probe/`, sends a `DELETE` with a wrong `If-Match` for it,
 //! and removes it. If the endpoint doesn't refuse that, every `delete_cas`
-//! fails with a permanent error and deletes nothing. The credentials need
+//! fails with a permanent error and deletes nothing, except those of entries and
+//! blobs under [`S3Params::allow_unconditional_delete`]. The credentials need
 //! write and delete access to that prefix, and a process that dies halfway
 //! leaves the object behind, which is safe to delete.
 //!
@@ -133,6 +134,8 @@ pub struct S3Backend {
     spool_owner: String,
     /// Whether `DELETE` honours `If-Match` here, once a probe has told.
     conditional_delete: OnceLock<bool>,
+    /// [`S3Params::allow_unconditional_delete`].
+    allow_unconditional_delete: bool,
 }
 
 /// Written out rather than derived: the client's own `Debug` is pages of SDK
@@ -146,6 +149,7 @@ impl std::fmt::Debug for S3Backend {
             .field("request_checksum_calculation", &config.request_checksum_calculation())
             .field("response_checksum_validation", &config.response_checksum_validation())
             .field("conditional_delete", &self.conditional_delete)
+            .field("allow_unconditional_delete", &self.allow_unconditional_delete)
             .finish_non_exhaustive()
     }
 }
@@ -162,6 +166,7 @@ impl S3Backend {
             cfg.path_style,
             cfg.allow_insecure_http,
         )
+        .map(|backend| backend.allowing_unconditional_delete(cfg.allow_unconditional_delete))
     }
 
     /// R2's own S3-compatible endpoint is derived from the account id
@@ -198,6 +203,12 @@ impl S3Backend {
             true,
             false,
         )
+        .map(|backend| backend.allowing_unconditional_delete(cfg.allow_unconditional_delete))
+    }
+
+    fn allowing_unconditional_delete(mut self, allow: bool) -> Self {
+        self.allow_unconditional_delete = allow;
+        self
     }
 
     /// Names the store behind this backend, the same from one run to the next,
@@ -296,6 +307,7 @@ impl S3Backend {
             bucket: bucket.to_string(),
             spool_owner: spool_owner(endpoint_url, bucket),
             conditional_delete: OnceLock::new(),
+            allow_unconditional_delete: false,
         })
     }
 
@@ -313,10 +325,18 @@ impl S3Backend {
         let key = format!("{DELETE_PROBE_PREFIX}/{:032x}", u128::from_be_bytes(id));
         let supported = self.probe_conditional_delete(&key).await?;
         if self.conditional_delete.set(supported).is_ok() && !supported {
-            tracing::warn!(
-                target: "s3db::s3",
-                "this S3 endpoint has no conditional delete, so every delete_cas will fail"
-            );
+            if self.allow_unconditional_delete {
+                tracing::warn!(
+                    target: "s3db::s3",
+                    "this S3 endpoint has no conditional delete, so a write that lands while its entry or blob is \
+                     being deleted can be lost (allow_unconditional_delete is set)"
+                );
+            } else {
+                tracing::warn!(
+                    target: "s3db::s3",
+                    "this S3 endpoint has no conditional delete, so every delete_cas will fail"
+                );
+            }
         }
         Ok(supported)
     }
@@ -356,6 +376,24 @@ impl S3Backend {
         // Best-effort, and logged by `delete` itself if it fails.
         let _ = self.delete(key).await?;
         supported
+    }
+
+    /// Whether `key` is still the version `expected_etag` names. A `HEAD`, because
+    /// downloading the body would only leave more time for a write to land before the
+    /// delete that follows.
+    async fn is_still(&self, key: &str, expected_etag: &str) -> Result<bool> {
+        let req = self.client.head_object().bucket(&self.bucket).key(key);
+        match req.send().await {
+            Ok(head) => Ok(head.e_tag() == Some(expected_etag)),
+            Err(err) if is_not_found(&err) => Ok(false),
+            Err(err) => {
+                let permanent = status_is_permanent(&err);
+                tag_if(
+                    permanent,
+                    Err(err).with_context(|| format!("couldn't check {key} in S3 before deleting it")),
+                )
+            }
+        }
     }
 
     /// Overrides for a conditional request sending `body_len` bytes: one
@@ -576,19 +614,28 @@ impl Backend for S3Backend {
     /// `Conflict` like a mismatched etag: the version the caller meant to
     /// delete is not there either way.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
-        if !self.has_conditional_delete().await? {
+        let if_match = if self.has_conditional_delete().await? {
+            Some(expected_etag.to_string())
+        } else if self.allow_unconditional_delete && crate::backend::is_deleting_entry() {
+            if !self.is_still(key, expected_etag).await? {
+                return Ok(Cas::Conflict);
+            }
+            None
+        } else {
             return Err(crate::backend::permanent(anyhow::anyhow!(
                 "{key}: this S3 endpoint has no conditional delete (it doesn't honour If-Match on DELETE), \
                  so nothing was deleted"
             )));
-        }
+        };
         let req = self
             .client
             .delete_object()
             .bucket(&self.bucket)
             .key(key)
-            .if_match(expected_etag)
+            .set_if_match(if_match)
             .customize()
+            // A plain one too: sent again after a lost reply, it would delete whatever
+            // was written since without another look.
             .config_override(Self::conditional_call(0));
         match req.send().await {
             Ok(_) => Ok(Cas::Ok),

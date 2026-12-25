@@ -3,7 +3,7 @@
 //! repo configs, server settings, ...) turned out to need, previously
 //! hand-written once per entity.
 
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, delete_entry};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
@@ -323,7 +323,7 @@ async fn purge_generation(
     let deleted = Deleted::of(filed, tombstone);
     let key = &collection.key(name)?;
     if let Some(deleted) = deleted
-        && backend.delete_cas(key, deleted.etag).await? == Cas::Ok
+        && delete_entry(backend, key, deleted.etag).await? == Cas::Ok
     {
         return Ok(Retried::Settled);
     }
@@ -353,7 +353,7 @@ async fn purge_generation(
         }
     }
     // On a conflict it is somebody else's by now, or gone: the next retry looks.
-    Ok(match backend.delete_cas(key, &current).await? {
+    Ok(match delete_entry(backend, key, &current).await? {
         Cas::Ok => Retried::Settled,
         Cas::Conflict => Retried::Owed,
     })
@@ -1154,7 +1154,8 @@ impl Collection {
     /// or when the tombstone can't be written: nothing was deleted then. Also
     /// when other writers keep winning the race, or when the backend refuses
     /// the delete in a way no retry fixes -- a backend without
-    /// [`Backend::delete_cas`] among them.
+    /// [`Backend::delete_cas`] among them, unless
+    /// [`crate::S3Params::allow_unconditional_delete`] is set.
     ///
     /// Also when the delete isn't confirmed. The entry may or may not still be
     /// there, and its tombstone stays `Pending`: the delete is owed, and a
@@ -1292,7 +1293,7 @@ impl Collection {
             return Ok(SoftPurge::Raced);
         }
 
-        let deleted = backend.delete_cas(&key, etag).await;
+        let deleted = delete_entry(backend, &key, etag).await;
         // The entry was there after its tombstone was stored, so this delete is
         // later than all of those listed. Whether or not it landed, `restore` is
         // to undo this one, and with no other left there is one object per name.

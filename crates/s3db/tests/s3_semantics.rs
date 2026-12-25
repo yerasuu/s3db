@@ -4,13 +4,16 @@
 
 use base64::Engine;
 use s3db::key_rotation::{forget_key, get_or_create_keyring, reencrypt, rotate};
+use s3db::ttl::{expire_due, set_expiry};
 use s3db::txn::{self, TxnOp};
 use s3db::{
-    Backend, BackendConfig, Cas, Cipher, CipherAlgorithm, CircuitBreakerConfig, CompressionStrategy, InMemoryMetrics,
-    NoopMetrics, RecoveryReport, ResilienceConfig, ResilientBackend, RetryBackend, S3Params, UpdateOp, build_backend,
-    build_resilient_backend, get_json, put_json, recover_stale_updates, run_update,
+    Backend, BackendConfig, Blob, Cas, Cipher, CipherAlgorithm, CircuitBreakerConfig, Collection, CompressionStrategy,
+    ExpiryConfig, InMemoryMetrics, NoopMetrics, PurgeState, RecoveryReport, ResilienceConfig, ResilientBackend,
+    RetryBackend, Segment, ShardedIndex, UpdateOp, build_backend, build_resilient_backend, get_json, put_json,
+    recover_stale_updates, run_update,
 };
 use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -67,8 +70,19 @@ struct Response {
     body: Vec<u8>,
 }
 
+/// What goes wrong with a request, given as `METHOD key`.
+enum Mishap {
+    /// Another writer stores this first.
+    Write(Vec<u8>),
+    /// It is carried out and answered with a `500`.
+    LoseReply,
+}
+
 struct Fake {
+    addr: SocketAddr,
     endpoint: Endpoint,
+    /// The next one of each request, once.
+    mishaps: Mutex<Vec<(String, Mishap)>>,
     /// Key to body and version, the version being its etag.
     objects: Mutex<BTreeMap<String, (Vec<u8>, usize)>>,
     writes: AtomicUsize,
@@ -78,10 +92,17 @@ struct Fake {
 
 impl Fake {
     async fn start(endpoint: Endpoint) -> (Arc<Fake>, Arc<dyn Backend>) {
+        Self::start_with(endpoint, "").await
+    }
+
+    /// `settings` is what a config file adds to the connection's own keys.
+    async fn start_with(endpoint: Endpoint, settings: &str) -> (Arc<Fake>, Arc<dyn Backend>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let fake = Arc::new(Fake {
+            addr,
             endpoint,
+            mishaps: Mutex::default(),
             objects: Mutex::default(),
             writes: AtomicUsize::new(1),
             seen: Mutex::default(),
@@ -92,16 +113,28 @@ impl Fake {
                 tokio::spawn(Arc::clone(&accepting).serve(socket));
             }
         });
-        let backend = build_backend(&BackendConfig::S3({
-            let mut built = S3Params::new("b", "AKIDEXAMPLE", "secret".to_string().into());
-            built.region = None;
-            built.endpoint_url = Some(format!("http://{addr}"));
-            built.path_style = true;
-            built.allow_insecure_http = true;
-            built
-        }))
-        .unwrap();
+        let backend = fake.connect(settings);
         (fake, backend)
+    }
+
+    fn connect(&self, settings: &str) -> Arc<dyn Backend> {
+        let addr = self.addr;
+        let config: BackendConfig = toml::from_str(&format!(
+            "driver = 's3'\nbucket = 'b'\naccess_key_id = 'AKIDEXAMPLE'\nsecret_access_key = 'secret'\n\
+             endpoint_url = 'http://{addr}'\npath_style = true\nallow_insecure_http = true\n{settings}"
+        ))
+        .unwrap();
+        build_backend(&config).unwrap()
+    }
+
+    fn next(&self, request: &str, mishap: Mishap) {
+        self.mishaps.lock().unwrap().push((request.to_string(), mishap));
+    }
+
+    fn take_mishap(&self, request: &str) -> Option<Mishap> {
+        let mut mishaps = self.mishaps.lock().unwrap();
+        let hit = mishaps.iter().position(|(on, _)| on == request)?;
+        Some(mishaps.remove(hit).1)
     }
 
     /// Stores `body` as another writer would, and returns its etag.
@@ -133,7 +166,17 @@ impl Fake {
                 .lock()
                 .unwrap()
                 .push(format!("{} {}", request.method, request.key));
-            let response = self.answer(&request);
+            let mishap = self.take_mishap(&format!("{} {}", request.method, request.key));
+            if let Some(Mishap::Write(body)) = &mishap {
+                self.store(&request.key, body);
+            }
+            let mut response = self.answer(&request);
+            if matches!(mishap, Some(Mishap::LoseReply)) {
+                response = error(500, "InternalError");
+            }
+            if request.method == "HEAD" {
+                response.body.clear();
+            }
             let mut out = format!("HTTP/1.1 {} X\r\n", response.status);
             if let Some(etag) = response.etag {
                 out.push_str(&format!("ETag: {etag}\r\n"));
@@ -187,7 +230,7 @@ impl Fake {
             "DELETE" if self.endpoint == Endpoint::RefusesConditionalDelete && if_match.is_some() => {
                 error(501, "NotImplemented")
             }
-            "GET" => match stored {
+            "GET" | "HEAD" => match stored {
                 Some((body, version)) => Response {
                     status: 200,
                     etag: Some(etag(version)),
@@ -305,7 +348,7 @@ async fn read_request(socket: &mut TcpStream) -> Option<Request> {
     let query = query
         .split('&')
         .filter_map(|pair| pair.split_once('='))
-        .map(|(name, value)| (name.to_string(), value.replace("%2F", "/")))
+        .map(|(name, value)| (name.to_string(), value.replace("%2F", "/").replace("%25", "%")))
         .collect();
     let key = path.strip_prefix("/b/").unwrap_or_default().to_string();
     let headers: BTreeMap<String, String> = lines
@@ -906,7 +949,7 @@ async fn a_batch_delete_sends_what_xml_cannot_carry_on_its_own() {
 async fn an_upload_over_five_gibibytes_is_refused_before_it_is_sent() {
     // Nothing listens there: an attempt to send it fails without the message.
     let s3 = build_backend(&BackendConfig::S3({
-        let mut built = S3Params::new("b", "AKIDEXAMPLE", "secret".to_string().into());
+        let mut built = s3db::S3Params::new("b", "AKIDEXAMPLE", "secret".to_string().into());
         built.region = None;
         built.endpoint_url = Some("http://127.0.0.1:1".to_string());
         built.path_style = true;
@@ -1198,4 +1241,166 @@ async fn a_rejected_write_that_can_not_be_set_aside_stays_queued() {
         assert_eq!((report.still_pending, report.set_aside), (1, 0));
     }
     assert!(queued.exists());
+}
+
+const PLAIN_DELETES: &str = "allow_unconditional_delete = true";
+static USERS: Collection = Collection::new("users");
+const ENTRY: &str = "users/a.json";
+
+fn test_cipher() -> Cipher {
+    Cipher::from_key(&[7; 32], CipherAlgorithm::default())
+}
+
+/// `endpoint` with `users/a` holding 1.
+async fn one_user(endpoint: Endpoint, settings: &str) -> (Arc<Fake>, RetryBackend, Cipher) {
+    let (fake, s3) = Fake::start_with(endpoint, settings).await;
+    let (s3, cipher) = (retrying(s3), test_cipher());
+    assert_eq!(USERS.put(&s3, &cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
+    (fake, s3, cipher)
+}
+
+async fn user(s3: &dyn Backend, cipher: &Cipher) -> Option<u32> {
+    USERS.get::<u32>(s3, cipher, "a").await.unwrap().0
+}
+
+#[tokio::test]
+async fn an_entry_is_deleted_without_conditional_deletes_only_if_allowed() {
+    for endpoint in [Endpoint::DeletesAnyway, Endpoint::RefusesConditionalDelete] {
+        for settings in ["", "allow_unconditional_delete = false"] {
+            let (fake, s3, cipher) = one_user(endpoint, settings).await;
+            let err = USERS.delete(&s3, &cipher, "a").await.unwrap_err();
+            assert!(format!("{err:#}").contains("no conditional delete"), "{err:#}");
+            assert!(!USERS.retry_pending_purge(&s3, &cipher, "a").await.unwrap());
+            assert_eq!(user(&s3, &cipher).await, Some(1));
+            assert_eq!(fake.count(&format!("DELETE {ENTRY}")), 0);
+            assert_eq!(fake.count("HEAD"), 0);
+        }
+
+        let (fake, s3, cipher) = one_user(endpoint, PLAIN_DELETES).await;
+        let state = USERS.delete(&s3, &cipher, "a").await.unwrap();
+        assert_eq!(state, PurgeState::Purged);
+        assert_eq!(user(&s3, &cipher).await, None);
+        assert_eq!(fake.count(&format!("DELETE {ENTRY}")), 1);
+        USERS.restore::<u32>(&s3, &cipher, "a").await.unwrap();
+        assert_eq!(user(&s3, &cipher).await, Some(1));
+        let _ = USERS.delete_without_archive(&s3, &cipher, "a").await.unwrap();
+        assert_eq!(user(&s3, &cipher).await, None);
+    }
+}
+
+/// The condition closes the window that the setting accepts, so it is used
+/// wherever there is one.
+#[tokio::test]
+async fn allowing_plain_deletes_changes_nothing_where_the_etag_is_checked() {
+    let (fake, s3, cipher) = one_user(Endpoint::Aws, PLAIN_DELETES).await;
+    let newer = cipher.seal(ENTRY, b"2", CompressionStrategy::None).unwrap();
+    fake.next(&format!("DELETE {ENTRY}"), Mishap::Write(newer));
+    let _ = USERS.delete(&s3, &cipher, "a").await.unwrap();
+    assert_eq!(fake.count("HEAD"), 0);
+    assert_eq!(fake.count(&format!("DELETE {ENTRY}")), 2, "the first was refused");
+    let versions = USERS.list_versions(&s3, "a").await.unwrap();
+    assert_eq!(versions.len(), 2, "both values were archived: {versions:?}");
+}
+
+/// Only a write between the last look and the delete is lost. One before it is
+/// archived and deleted in turn, as with a conditional delete.
+#[tokio::test]
+async fn a_plain_delete_looks_at_the_entry_again_first() {
+    for (lands_before, archived) in [("HEAD", 2), ("DELETE", 1)] {
+        let (fake, s3, cipher) = one_user(Endpoint::DeletesAnyway, PLAIN_DELETES).await;
+        let newer = cipher.seal(ENTRY, b"2", CompressionStrategy::None).unwrap();
+        fake.next(&format!("{lands_before} {ENTRY}"), Mishap::Write(newer));
+        let _ = USERS.delete(&s3, &cipher, "a").await.unwrap();
+        assert_eq!(user(&s3, &cipher).await, None);
+        assert_eq!(fake.count(&format!("DELETE {ENTRY}")), 1, "{lands_before}");
+        let versions = USERS.list_versions(&s3, "a").await.unwrap();
+        assert_eq!(versions.len(), archived, "{lands_before}: {versions:?}");
+    }
+}
+
+/// Sent again blindly, it would delete what was created in the meantime.
+#[tokio::test]
+async fn a_plain_delete_without_a_reply_is_not_repeated_without_looking() {
+    let (fake, s3, cipher) = one_user(Endpoint::DeletesAnyway, PLAIN_DELETES).await;
+    fake.next(&format!("DELETE {ENTRY}"), Mishap::LoseReply);
+    let _ = USERS.delete(&s3, &cipher, "a").await.unwrap();
+    assert_eq!(user(&s3, &cipher).await, None);
+    assert_eq!(fake.count(&format!("DELETE {ENTRY}")), 1);
+    assert_eq!(fake.count(&format!("HEAD {ENTRY}")), 2);
+}
+
+/// Through the whole stack, as an application has it.
+#[tokio::test]
+async fn blobs_and_expired_entries_are_deleted_plainly_if_allowed() {
+    const FILES: Blob = Blob::new("files");
+    for soft in [true, false] {
+        for allowed in [true, false] {
+            let settings = if allowed { PLAIN_DELETES } else { "" };
+            let (_fake, s3) = Fake::start_with(Endpoint::DeletesAnyway, settings).await;
+            let dir = tempfile::tempdir().unwrap();
+            let (shared, cipher) = (spooling(s3, dir.path()).backend, Arc::new(test_cipher()));
+            let stack = shared.as_ref();
+            assert_eq!(USERS.put(stack, &cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
+            assert_eq!(FILES.put(stack, &cipher, "f", b"body", None).await.unwrap(), Cas::Ok);
+            let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+            set_expiry(stack, &cipher, &USERS, "a", past).await.unwrap();
+
+            let config = ExpiryConfig::default().with_soft(soft);
+            let report = expire_due(stack, &cipher, &USERS, SystemTime::now(), &config)
+                .await
+                .unwrap();
+            let deleted = FILES.delete(stack, &cipher, "f").await;
+
+            assert_eq!(
+                (report.expired, report.failures.len()),
+                if allowed { (1, 0) } else { (0, 1) }
+            );
+            assert_eq!(user(stack, &cipher).await.is_none(), allowed);
+            assert_eq!(deleted.is_ok(), allowed, "{deleted:?}");
+            assert_eq!(FILES.get(&shared, &cipher, "f").await.unwrap().0.is_none(), allowed);
+        }
+    }
+}
+
+/// The setting is about losing a write to what is being deleted. These would lose
+/// something else.
+#[tokio::test]
+async fn allowing_plain_deletes_does_not_reach_other_conditional_deletes() {
+    let (fake, s3) = Fake::start_with(Endpoint::DeletesAnyway, PLAIN_DELETES).await;
+    let current = fake.store("k", b"v");
+    assert!(s3.delete_cas("k", &current).await.is_err());
+    assert_eq!(fake.count("DELETE k"), 0);
+
+    let cipher = test_cipher();
+    let index = ShardedIndex::new("idx", "name", Segment::Raw);
+    // Enough of them for some to change shard.
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    for name in names {
+        assert!(index.claim_once(s3.as_ref(), &cipher, name, &1u32).await.unwrap());
+    }
+    index.begin_rebalance(s3.as_ref(), &cipher).await.unwrap();
+    let err = index.complete_rebalance(s3.as_ref(), &cipher).await.unwrap_err();
+    assert!(format!("{err:#}").contains("no conditional delete"), "{err:#}");
+    for name in names {
+        let (held, _) = index.resolve::<u32>(s3.as_ref(), &cipher, name).await.unwrap();
+        assert_eq!(held, Some(1), "{name}");
+    }
+}
+
+/// The way out for an application that has been without the setting.
+#[tokio::test]
+async fn a_delete_that_failed_is_finished_once_plain_ones_are_allowed() {
+    let (fake, s3, cipher) = one_user(Endpoint::DeletesAnyway, "").await;
+    assert!(USERS.delete(&s3, &cipher, "a").await.is_err());
+
+    let allowing = fake.connect(PLAIN_DELETES);
+    assert!(
+        USERS
+            .retry_pending_purge(allowing.as_ref(), &cipher, "a")
+            .await
+            .unwrap()
+    );
+    assert_eq!(user(&s3, &cipher).await, None);
+    USERS.restore::<u32>(&s3, &cipher, "a").await.unwrap();
+    assert_eq!(user(&s3, &cipher).await, Some(1));
 }

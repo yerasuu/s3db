@@ -174,6 +174,8 @@ tokio::task_local! {
     static RETRIED_ABOVE: ();
     /// Set while a key is read by [`before_creating`].
     static BEFORE_CREATING: ();
+    /// Set while [`delete_entry`] is calling into the driver.
+    static DELETING_ENTRY: ();
     /// The keys given to [`before_committing`] while it reads one of them, or
     /// writes the record that commits them.
     static COMMITTING: Arc<[String]>;
@@ -213,6 +215,24 @@ pub(crate) async fn before_creating<F: Future>(read: F) -> F::Output {
 /// Whether the read being run comes from [`before_creating`].
 pub(crate) fn is_before_creating() -> bool {
     BEFORE_CREATING.try_with(|()| ()).is_ok()
+}
+
+/// [`Backend::delete_cas`] of an object a caller asked to delete, or that expired: an
+/// entry or the manifest of a blob. Only these are what
+/// [`crate::S3Params::allow_unconditional_delete`] is about. The rest of this crate's
+/// conditional deletes either have a way of their own around a store without them, which
+/// loses less, or guard something worse to lose than a write, such as an index claim
+/// staying unique, and keep getting the error.
+///
+/// Not a method of [`Backend`], as in [`before_creating`]. If a decorator from outside
+/// this crate runs the call in another task, the driver doesn't see this and refuses.
+pub(crate) async fn delete_entry(backend: &dyn Backend, key: &str, expected_etag: &str) -> Result<Cas> {
+    DELETING_ENTRY.scope((), backend.delete_cas(key, expected_etag)).await
+}
+
+/// Whether the delete being run comes from [`delete_entry`].
+pub(crate) fn is_deleting_entry() -> bool {
+    DELETING_ENTRY.try_with(|()| ()).is_ok()
 }
 
 /// Runs `read`, the read of a key about to be created by a batch that isn't
@@ -427,7 +447,9 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// lock/transaction as [`Self::put_cas`]. `s3`/`r2` send `DeleteObject`
     /// with `If-Match`, after checking once that the endpoint honours it: on
     /// one that doesn't, which R2 isn't documented to, this is the same
-    /// permanent error as the provided body.
+    /// permanent error as the provided body. That also holds for a direct call
+    /// with [`crate::S3Params::allow_unconditional_delete`] set, which only
+    /// changes how this crate deletes entries and blobs.
     ///
     /// # Errors
     ///

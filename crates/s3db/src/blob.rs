@@ -42,7 +42,7 @@
 //! `put_stream`/`get_stream` are for; this is for the wide middle ground
 //! between one object and a file.
 
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, delete_entry};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, UPDATE_BASE_BACKOFF};
@@ -485,7 +485,9 @@ impl Blob {
     /// # Errors
     ///
     /// When the manifest's removal isn't confirmed. No part was deleted then,
-    /// and calling this again picks up from there.
+    /// and calling this again picks up from there. On a backend without
+    /// [`Backend::delete_cas`] that is always, unless
+    /// [`crate::S3Params::allow_unconditional_delete`] is set.
     pub async fn delete(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<SweepReport> {
         let manifest_key = self.manifest_key(name)?;
         // Of every manifest this call found and that is no longer there. A
@@ -510,7 +512,7 @@ impl Blob {
                     None
                 }
             };
-            match backend.delete_cas(&manifest_key, &etag).await {
+            match delete_entry(backend, &manifest_key, &etag).await {
                 Ok(Cas::Ok) => {
                     retired.extend(generation);
                     return self.sweep_retired(backend, name, retired).await;

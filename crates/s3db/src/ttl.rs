@@ -42,7 +42,7 @@
 //! **Deadlines are stored in whole milliseconds.** One in between is rounded up,
 //! so an entry never expires before the time it was given.
 
-use crate::backend::{Backend, Cas, is_permanent};
+use crate::backend::{Backend, Cas, delete_entry, is_permanent};
 use crate::cipher::Cipher;
 use crate::clock;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, SoftPurge, UPDATE_BASE_BACKOFF};
@@ -684,6 +684,10 @@ async fn drop_cleared(backend: &dyn Backend, reverse_key: &str, etag: &str) {
 /// that same deadline, already past, can leave an entry that has a deadline and
 /// doesn't expire; setting it again schedules it.
 ///
+/// There too, the entries themselves can only be deleted if
+/// [`crate::S3Params::allow_unconditional_delete`] is set; without it they are in
+/// [`ExpiryReport::failures`].
+///
 /// There too, the deadline of a due name that holds no entry is removed as
 /// [`clear_expiry`] does it, and at the same cost: a [`set_expiry`] of that name
 /// that lands between two of its requests is lost although it returned `Ok`.
@@ -910,7 +914,7 @@ impl Purge<'_> {
                         .purge_soft(backend, cipher, self.name, &sealed, &etag)
                         .await?
                 }
-                Some(etag) => match backend.delete_cas(self.entry_key, &etag).await {
+                Some(etag) => match delete_entry(backend, self.entry_key, &etag).await {
                     Ok(Cas::Ok) => SoftPurge::Confirmed(PurgeState::Purged),
                     Ok(Cas::Conflict) => SoftPurge::Raced,
                     Err(e) => SoftPurge::Unconfirmed(e),

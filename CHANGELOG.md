@@ -668,6 +668,19 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 
 ### New APIs
 
+- `S3Params::allow_unconditional_delete` and `R2Params::allow_unconditional_delete`
+  (`allow_unconditional_delete = true` in a config file, or
+  `with_allow_unconditional_delete`), off by default, let entries and blobs be deleted
+  on an endpoint that ignores `If-Match` on `DELETE` (R2, MinIO), which has been an
+  error since v0.7.0. The object is looked at again and then deleted with a plain
+  request. **A write that lands between those two requests is lost without an error**,
+  and can't be restored: don't set it if others may write to a name while it is being
+  deleted or expires.
+  - It covers `Collection::delete`, `delete_without_archive`, `retry_pending_purge`,
+    `Blob::delete`, `expire_due`, and `gc::sweep` when it finishes a delete, including
+    those that failed before it was set. `ShardedIndex::complete_rebalance` and direct
+    calls to `Backend::delete_cas` still fail there.
+  - Where the endpoint honours the condition, the conditional delete is still used.
 - The REST browser answers 400, 404, 409 or 503 when the class of a failure
   (`ErrorKind`) says so, instead of 500 for every one. The body stays a fixed
   text that names nothing stored.

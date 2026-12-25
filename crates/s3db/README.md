@@ -47,11 +47,13 @@ the default encryption.
 
 | `driver` | Params |
 |---|---|
-| `s3` | `S3Params { bucket, region, endpoint_url, access_key_id, secret_access_key, path_style, allow_insecure_http }` |
-| `r2` | `R2Params { bucket, account_id, access_key_id, secret_access_key }` |
+| `s3` | `S3Params { bucket, region, endpoint_url, access_key_id, secret_access_key, path_style, allow_insecure_http, allow_unconditional_delete }` |
+| `r2` | `R2Params { bucket, account_id, access_key_id, secret_access_key, allow_unconditional_delete }` |
 | `local` | `LocalParams { bucket, engine }` — a filesystem directory, `engine = "redb"` (single file, real ACID CAS, shareable between processes) or `"files"`, deprecated but still the default when omitted |
 
 `s3` and `r2` check once per backend, on the first `Backend::delete_cas`, that the endpoint honours `If-Match` on `DELETE`. They write, and then remove, one small object under `.conf/s3-delete-probe/`, so the credentials need access to that prefix. Where the endpoint doesn't, `delete_cas` returns an error instead of deleting unconditionally, and so does what depends on it: `Collection::delete`, `Blob::delete`, `ShardedIndex::complete_rebalance` and `expire_due`. Transaction rollback works there, with a small window: see [Transactions](#transactions). Cloudflare doesn't list that condition as supported on R2, so expect it there.
+
+To delete entries and blobs on such an endpoint, set `allow_unconditional_delete = true` next to the other keys of the driver, or use `with_allow_unconditional_delete(true)` in code. It is off by default because of what it costs: the object is looked at again and then deleted with a plain request, and **a write that lands between those two requests is lost**. Whoever made it was told it succeeded, nothing reports the loss, and `Collection::restore` can't bring that value back. Set it only if nobody writes to a name while it is being deleted or expires, or if you can afford to lose that write. It also lets `gc::sweep` finish deletes that failed before it was set. `ShardedIndex::complete_rebalance` and direct calls to `Backend::delete_cas` still fail, and where the endpoint does honour the condition nothing changes.
 
 Each engine refuses a directory holding the other's data, so switching needs `s3db-local-migrate`. Stop every writer before running it, or writes made meanwhile can be left behind. With `engine = "redb"` several processes, and several backends in one process, can have the directory open and write to it; write transactions take turns. A process running v0.6.3 or older has it to itself: whichever comes second, it or this version, gets an error. That also holds between processes of this version where the filesystem has no byte-range locks or the directory isn't writable. Reads through a cache can miss another process's writes for its TTL.
 
