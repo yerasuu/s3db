@@ -227,8 +227,8 @@ back. Once you know that none is needed, pass the lists to `Backend::delete_many
 
 Under `Segment::Raw`, a name that is also valid base64, as every UUID and most hexadecimal digests are, can be a text
 or a typed key. In a `SecondaryIndex` it is deleted only if the hashed index has both, as after the two copies above,
-and is `skipped` otherwise. If the index never had typed keys, check that the hashed one resolves those values and
-delete them with `Backend::delete_many`.
+and is `skipped` otherwise. If nothing was ever claimed in the index with `claim_once_typed`, say so by calling
+`clear_unhashed_untyped` instead, which deletes those too once the hashed index has them.
 
 An old entry that a writer changes while it is being cleared is compared again and not lost. On a store without
 conditional deletes (R2, MinIO) that leaves a gap of one request between the last look and the delete, so there make

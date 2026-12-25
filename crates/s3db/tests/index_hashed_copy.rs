@@ -1256,3 +1256,74 @@ async fn an_index_that_mixes_text_and_typed_keys_is_cleared_after_both_copies() 
     assert_eq!(new.resolve_typed::<u32>(&b, &c, &ID).await.unwrap().0, Some(1));
     assert_eq!(new.resolve_typed::<u32>(&b, &c, BYTES).await.unwrap().0, Some(1));
 }
+
+/// These names are also valid base64, so only the caller knows that none is of a
+/// typed key.
+#[tokio::test]
+async fn identifiers_that_decode_are_cleared_when_there_were_no_typed_keys() {
+    let ids = [
+        "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+        "7c9e6679742540de944be07fc1f90ae7",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "user",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let old = emails(Segment::Raw);
+    for (n, id) in ids.iter().enumerate() {
+        assert!(old.claim_once(&b, &c, id, &n).await.unwrap());
+    }
+    let new = emails(Segment::Hashed(hasher(&b).await));
+    assert!(
+        new.copy_to_hashed(&b, &c, Segment::Raw, ids[0])
+            .await
+            .unwrap()
+            .is_complete()
+    );
+    // Changed, and claimed, in the old index only.
+    for (id, n) in [("abcd", 7usize), ("wxyz", 8)] {
+        assert!(old.claim_once(&b, &c, id, &n).await.unwrap());
+    }
+    assert!(new.claim_once(&b, &c, "abcd", &0usize).await.unwrap());
+
+    let report = new.clear_unhashed(&b, &c, Segment::Raw, ids[0]).await.unwrap();
+    assert_eq!((report.deleted, report.skipped.len()), (0, ids.len()), "{report:?}");
+
+    let error = new.clear_unhashed_untyped(&b, &c, "never claimed").await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput);
+    let error = old.clear_unhashed_untyped(&b, &c, ids[0]).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput);
+
+    let report = new.clear_unhashed_untyped(&b, &c, ids[0]).await.unwrap();
+    assert_eq!(
+        (report.deleted, report.unconfirmed),
+        (ids.len() as u64, 0),
+        "{report:?}"
+    );
+    assert_eq!(report.conflicts, [old.key("abcd").unwrap()]);
+    assert_eq!(report.missing, [old.key("wxyz").unwrap()]);
+    assert!(report.skipped.is_empty(), "{report:?}");
+    for (n, id) in ids.iter().enumerate() {
+        assert_eq!(new.resolve::<usize>(&b, &c, id).await.unwrap().0, Some(n));
+    }
+}
+
+/// Said wrongly, it still deletes nothing that the hashed index doesn't have under
+/// the same name: a typed key that was copied as one has no entry as a text.
+#[tokio::test]
+async fn typed_keys_copied_as_such_are_kept_when_they_are_said_not_to_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let old = emails(Segment::Raw);
+    assert!(old.claim_once(&b, &c, "ana@example.org", &1u32).await.unwrap());
+    assert!(old.claim_once_typed(&b, &c, &7u64, &2u32).await.unwrap());
+    let new = emails(Segment::Hashed(hasher(&b).await));
+    assert!(new.claim_once(&b, &c, "ana@example.org", &1u32).await.unwrap());
+    assert!(new.claim_once_typed(&b, &c, &7u64, &2u32).await.unwrap());
+
+    let report = new.clear_unhashed_untyped(&b, &c, "ana@example.org").await.unwrap();
+    assert_eq!((report.deleted, report.missing.len()), (1, 1), "{report:?}");
+    assert_eq!(old.resolve_typed::<u32>(&b, &c, &7u64).await.unwrap().0, Some(2));
+}

@@ -221,6 +221,8 @@ pub(crate) struct Clear<'a> {
     newest: u32,
     from: &'a Segment,
     layout: Layout<'a>,
+    /// Whether the index can have had typed keys next to text.
+    may_be_typed: bool,
     backend: &'a dyn Backend,
     cipher: &'a Cipher,
 }
@@ -267,10 +269,18 @@ impl<'a> Clear<'a> {
             hasher,
             newest,
             from,
+            // Only a `SecondaryIndex` takes them.
+            may_be_typed: matches!(layout, Layout::Flat(Shape::Pointers)),
             layout,
             backend,
             cipher,
         })
+    }
+
+    /// On the caller's word that the index never had any.
+    pub(super) fn without_typed_keys(mut self) -> Self {
+        self.may_be_typed = false;
+        self
     }
 
     pub(crate) async fn run(&self, known: &[u8]) -> Result<UnhashedClearReport> {
@@ -331,11 +341,10 @@ impl<'a> Clear<'a> {
     }
 
     /// Whether the index can hold text and typed keys side by side. Always when
-    /// it is said to be raw, since nothing stored tells the two apart; when it is
+    /// it is said to be raw and not without them, since nothing stored tells the two apart; when it is
     /// said to be base64, if an entry has a name that isn't.
     async fn names(&self) -> Result<Names> {
-        // Only a `SecondaryIndex` takes typed keys.
-        if !matches!(self.layout, Layout::Flat(Shape::Pointers)) {
+        if !self.may_be_typed {
             return Ok(Names::Certain);
         }
         if matches!(self.from, Segment::Raw) {

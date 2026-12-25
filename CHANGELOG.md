@@ -1164,7 +1164,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   `Segment::Raw`, an entry whose name is also valid base64 (a UUID, for one) may
   be of a typed key that was copied as a text: it stays, in `skipped`, unless the
   hashed index has it as both. An index that mixes texts and typed keys gets there
-  with two copies, one from each segment. The entries of a rehash that begins
+  with two copies, one from each segment. One that never had typed keys is cleared
+  with `SecondaryIndex::clear_unhashed_untyped`, which takes the caller's word for
+  it and deletes those entries like the rest. The entries of a rehash that begins
   while it runs are never deleted, completed or not: they count as `unconfirmed`.
   Those of a secret the bucket has no record of, as after putting back an older
   `.conf/index-hash.json`, are `skipped`.

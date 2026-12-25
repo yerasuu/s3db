@@ -141,8 +141,8 @@ impl SecondaryIndex {
     ///   deleted only when this index has both, which takes the two copies that
     ///   [`Self::copy_to_hashed`] describes, and is otherwise in
     ///   [`UnhashedClearReport::skipped`]. That includes every UUID and
-    ///   the usual hexadecimal digests: if the index never had a typed key,
-    ///   [`Backend::delete_many`] takes them once this index was seen to have them.
+    ///   the usual hexadecimal digests: if the index never had a typed key, use
+    ///   [`Self::clear_unhashed_untyped`], which deletes them.
     ///   The same goes for [`Segment::Base64`] when some entry has a name that
     ///   isn't base64. If all of them are, it can't tell a text from a typed key.
     /// - An entry of an earlier secret, after a rehash or an abandoned one, is
@@ -182,6 +182,32 @@ impl SecondaryIndex {
         let index = (self.root, self.kind, &self.segment);
         let clear = Clear::new(backend, cipher, index, &from, Layout::Flat(Shape::Pointers)).await?;
         clear.run(&known.key_bytes()).await
+    }
+
+    /// [`Self::clear_unhashed`] from [`Segment::Raw`], for an index that never had a
+    /// typed key: nothing was ever claimed in it with [`Self::claim_once_typed`]. That
+    /// is for the caller to know, since nothing stored tells.
+    ///
+    /// It then deletes the entries whose name is also valid base64 like any other, as
+    /// those of UUIDs and hexadecimal digests, which [`Self::clear_unhashed`] leaves in
+    /// [`UnhashedClearReport::skipped`]. Everything else is as there: only what this
+    /// index has with the same stored for it is deleted.
+    ///
+    /// If it did have typed keys and they were copied as if they were text, their old
+    /// entries are deleted and [`Self::resolve_typed`] no longer finds them anywhere.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::clear_unhashed`].
+    pub async fn clear_unhashed_untyped(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        known: &str,
+    ) -> Result<UnhashedClearReport> {
+        let index = (self.root, self.kind, &self.segment);
+        let clear = Clear::new(backend, cipher, index, &Segment::Raw, Layout::Flat(Shape::Pointers)).await?;
+        clear.without_typed_keys().run(known.as_bytes()).await
     }
 }
 
