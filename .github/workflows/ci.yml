@@ -31,3 +31,10 @@ jobs:
         run: |
           cargo test --locked --workspace
           cargo test --locked --workspace --all-features
+
+  # Licences, advisories and sources of the dependencies, as `deny.toml` says.
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
