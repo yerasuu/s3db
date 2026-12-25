@@ -377,7 +377,11 @@ pub async fn change_passphrase(backend: &dyn Backend, current_passphrase: &str, 
     // landed and was reported as a conflict.
     for attempt in 0..=MAX_BOOTSTRAP_RETRIES {
         let (meta, etag) = read_meta(backend).await?;
-        let etag = etag.context("change_passphrase called before this bucket's encryption was bootstrapped")?;
+        let etag = etag.ok_or_else(|| {
+            ErrorKind::Config.tag(anyhow::anyhow!(
+                "change_passphrase called before this bucket's encryption was bootstrapped"
+            ))
+        })?;
         if meta.salt == new_salt {
             // Our own write, reported as a conflict because its response was
             // lost and the driver's retry found the etag already changed.
@@ -461,8 +465,10 @@ pub async fn migrate_unwrapped_meta(
     algorithm: CipherAlgorithm,
 ) -> Result<MigrationOutcome> {
     let (meta, etag) = read_meta(backend).await?;
-    let etag = etag.with_context(|| {
-        format!("this bucket has no {ENCRYPTION_META_KEY}: there is nothing to migrate (is the path right?)")
+    let etag = etag.ok_or_else(|| {
+        ErrorKind::Config.tag(anyhow::anyhow!(
+            "this bucket has no {ENCRYPTION_META_KEY}: there is nothing to migrate (is the path right?)"
+        ))
     })?;
     if !meta.wrapped_key.is_empty() {
         return Ok(MigrationOutcome::AlreadyWrapped);
@@ -476,21 +482,21 @@ pub async fn migrate_unwrapped_meta(
         );
     }
 
-    let salt_bytes = BASE64
-        .decode(&meta.salt)
-        .with_context(|| format!("{ENCRYPTION_META_KEY}: invalid salt (not base64)"))?;
+    let salt_bytes = BASE64.decode(&meta.salt).map_err(|e| {
+        crate::error::ErrorKind::Corrupt.context(e, format!("{ENCRYPTION_META_KEY}: invalid salt (not base64)"))
+    })?;
     let salt: [u8; SALT_LEN] = salt_bytes.try_into().map_err(|bytes: Vec<u8>| {
-        anyhow::anyhow!(
+        crate::error::ErrorKind::Corrupt.tag(anyhow::anyhow!(
             "{ENCRYPTION_META_KEY}: salt has invalid length ({} bytes, expected {SALT_LEN})",
             bytes.len()
-        )
+        ))
     })?;
 
     let legacy_key = Cipher::legacy_key_v0(passphrase, &salt)?;
     let data_cipher = Cipher::from_key(&legacy_key, algorithm);
-    let verifier = BASE64
-        .decode(&meta.verifier)
-        .with_context(|| format!("{ENCRYPTION_META_KEY}: invalid verifier (not base64)"))?;
+    let verifier = BASE64.decode(&meta.verifier).map_err(|e| {
+        crate::error::ErrorKind::Corrupt.context(e, format!("{ENCRYPTION_META_KEY}: invalid verifier (not base64)"))
+    })?;
     data_cipher
         .open(VERIFIER_AAD, &verifier)
         .context(
@@ -573,12 +579,15 @@ fn open_identified(
     let data_key = unwrap_data_key(passphrase, meta)?;
     let cipher = Cipher::from_key(&data_key, algorithm);
 
-    let verifier = BASE64
-        .decode(&meta.verifier)
-        .context(".conf/encryption.json: invalid verifier (not base64)")?;
-    cipher
-        .open(VERIFIER_AAD, &verifier)
-        .context(".conf/encryption.json: the unwrapped data key doesn't open this bucket's verifier")?;
+    let verifier = BASE64.decode(&meta.verifier).map_err(|e| {
+        crate::error::ErrorKind::Corrupt.context(e, ".conf/encryption.json: invalid verifier (not base64)")
+    })?;
+    cipher.open(VERIFIER_AAD, &verifier).map_err(|e| {
+        crate::error::ErrorKind::Corrupt.context(
+            e,
+            ".conf/encryption.json: the unwrapped data key doesn't open this bucket's verifier",
+        )
+    })?;
     let fingerprint = BucketFingerprint::new(meta.bucket_id.as_deref(), &KeyDigest::of(&data_key));
     Ok((cipher, fingerprint))
 }
@@ -606,12 +615,12 @@ fn unwrap_data_key(passphrase: &str, meta: &EncryptionMeta) -> Result<Zeroizing<
     }
     let salt_bytes = BASE64
         .decode(&meta.salt)
-        .context(".conf/encryption.json: invalid salt (not base64)")?;
+        .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, ".conf/encryption.json: invalid salt (not base64)"))?;
     let salt: [u8; SALT_LEN] = salt_bytes.try_into().map_err(|bytes: Vec<u8>| {
-        anyhow::anyhow!(
+        crate::error::ErrorKind::Corrupt.tag(anyhow::anyhow!(
             ".conf/encryption.json: salt has invalid length ({} bytes, expected {SALT_LEN})",
             bytes.len()
-        )
+        ))
     })?;
     let wrapper = Cipher::derive(passphrase, &salt)?;
 
@@ -620,9 +629,9 @@ fn unwrap_data_key(passphrase: &str, meta: &EncryptionMeta) -> Result<Zeroizing<
     // covers the rest.
     verify(&wrapper, &meta.canonical()?, &meta.mac, ENCRYPTION_META_KEY)?;
 
-    let wrapped = BASE64
-        .decode(&meta.wrapped_key)
-        .context(".conf/encryption.json: invalid wrapped key (not base64)")?;
+    let wrapped = BASE64.decode(&meta.wrapped_key).map_err(|e| {
+        crate::error::ErrorKind::Corrupt.context(e, ".conf/encryption.json: invalid wrapped key (not base64)")
+    })?;
     // `Zeroizing` immediately, not after the length check: `open` hands back a
     // plain `Vec<u8>` holding the real data key, and dropping that frees it
     // without wiping it.

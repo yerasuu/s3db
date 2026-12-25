@@ -899,6 +899,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   be is `ErrorKind::Corrupt`, and a log that another writer has published over is
   `ErrorKind::Conflict`. Typed writes of bytes that are no row, and typed calls
   without a schema, are `ErrorKind::InvalidInput`.
+- Encryption config: a damaged one is `ErrorKind::Corrupt`. `change_passphrase`,
+  `rotate` and `migrate_unwrapped_meta` on a bucket never bootstrapped, and a
+  retired key with no passphrase supplied, are `ErrorKind::Config`.
 
 ### New APIs
 

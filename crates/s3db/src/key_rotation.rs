@@ -200,8 +200,8 @@ async fn read_config(backend: &dyn Backend) -> Result<(EncryptionConfig, Option<
              key_rotation"
         );
     }
-    let config: EncryptionConfig =
-        serde_json::from_value(stored).with_context(|| format!("{ENCRYPTION_CONFIG_KEY} is invalid"))?;
+    let config: EncryptionConfig = serde_json::from_value(stored)
+        .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, format!("{ENCRYPTION_CONFIG_KEY} is invalid")))?;
     ensure_known_format(config.format, ENCRYPTION_CONFIG_KEY)?;
     Ok((config, etag))
 }
@@ -382,21 +382,21 @@ fn wrapping_cipher(passphrase: &str, material: &KeyMaterial) -> Result<Cipher> {
     }
     let salt_bytes = BASE64
         .decode(&material.salt)
-        .context(".conf/encryption.json: invalid salt (not base64)")?;
+        .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, ".conf/encryption.json: invalid salt (not base64)"))?;
     let salt: [u8; SALT_LEN] = salt_bytes.try_into().map_err(|bytes: Vec<u8>| {
-        anyhow::anyhow!(
+        crate::error::ErrorKind::Corrupt.tag(anyhow::anyhow!(
             ".conf/encryption.json: salt has invalid length ({} bytes, expected {SALT_LEN})",
             bytes.len()
-        )
+        ))
     })?;
     Cipher::derive(passphrase, &salt)
 }
 
 /// Unwraps one key's data key and checks it against that key's verifier.
 fn unwrap_and_verify(wrapper: &Cipher, material: &KeyMaterial) -> Result<(Cipher, KeyDigest)> {
-    let wrapped = BASE64
-        .decode(&material.wrapped_key)
-        .context(".conf/encryption.json: invalid wrapped key (not base64)")?;
+    let wrapped = BASE64.decode(&material.wrapped_key).map_err(|e| {
+        crate::error::ErrorKind::Corrupt.context(e, ".conf/encryption.json: invalid wrapped key (not base64)")
+    })?;
     // `Zeroizing` immediately, not after the length check: `wrapper.open`
     // hands back a plain `Vec<u8>` holding the real data key, and dropping a
     // `Vec` only frees its allocation, never wipes it -- an unwiped copy of
@@ -421,14 +421,15 @@ fn unwrap_and_verify(wrapper: &Cipher, material: &KeyMaterial) -> Result<(Cipher
     data_key.copy_from_slice(&key_bytes);
     let cipher = Cipher::from_key(&data_key, CipherAlgorithm::default());
 
-    let verifier = BASE64
-        .decode(&material.verifier)
-        .context(".conf/encryption.json: invalid verifier (not base64)")?;
-    cipher.open(VERIFIER_AAD, &verifier).with_context(|| {
-        format!(
+    let verifier = BASE64.decode(&material.verifier).map_err(|e| {
+        crate::error::ErrorKind::Corrupt.context(e, ".conf/encryption.json: invalid verifier (not base64)")
+    })?;
+    cipher.open(VERIFIER_AAD, &verifier).map_err(|e| {
+        let message = format!(
             "key {}'s unwrapped data key doesn't open its own verifier",
             material.key_id
-        )
+        );
+        ErrorKind::Corrupt.context(e, message)
     })?;
     Ok((cipher, KeyDigest::of(&data_key)))
 }
@@ -555,7 +556,11 @@ async fn load_keyring(
             .keys
             .iter()
             .find(|k| k.key_id == config.active_key_id)
-            .context(".conf/encryption.json: active_key_id doesn't match any key in `keys`")?;
+            .ok_or_else(|| {
+                ErrorKind::Corrupt.tag(anyhow::anyhow!(
+                    ".conf/encryption.json: active_key_id doesn't match any key in `keys`"
+                ))
+            })?;
         let active_wrapper = wrapping_cipher(passphrase, active_material)?;
         verify(
             &active_wrapper,
@@ -570,11 +575,11 @@ async fn load_keyring(
             if material.key_id == config.active_key_id {
                 continue;
             }
-            let retired_passphrase = retired_passphrases.get(&material.key_id).with_context(|| {
-                format!(
+            let retired_passphrase = retired_passphrases.get(&material.key_id).ok_or_else(|| {
+                ErrorKind::Config.tag(anyhow::anyhow!(
                     "bucket has retired key {} with no matching passphrase supplied",
                     material.key_id
-                )
+                ))
             })?;
             let wrapper = wrapping_cipher(retired_passphrase, material)?;
             let (cipher, _) = unwrap_and_verify(&wrapper, material)?;
@@ -612,7 +617,11 @@ pub async fn rotate(backend: &dyn Backend, ring: &mut KeyRing, new_passphrase: &
     // landed and was reported as a conflict.
     for attempt in 0..=MAX_BOOTSTRAP_RETRIES {
         let (mut config, etag) = read_config(backend).await?;
-        let etag = etag.context("rotate called before this bucket's encryption was ever bootstrapped")?;
+        let etag = etag.ok_or_else(|| {
+            ErrorKind::Config.tag(anyhow::anyhow!(
+                "rotate called before this bucket's encryption was ever bootstrapped"
+            ))
+        })?;
         let fingerprint = BucketFingerprint::new(config.bucket_id.as_deref(), &new_key);
         if config.active_key_id == material.key_id {
             // Our own write, reported as a conflict because its response was
