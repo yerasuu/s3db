@@ -1,7 +1,7 @@
 //! The `rejected` directory of a spool: writes that the store can never hold, each
 //! in a JSON file of its own, waiting for a person. See the notes of [`super`].
 
-use super::{SpooledBackend, WriteSpool};
+use super::{MIN_ORPHAN_AGE, SpooledBackend, WriteSpool};
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 /// Directory under the spool's root for the writes the store can never hold.
 const REJECTED_DIR: &str = "rejected";
 const EXTENSION: &str = "json";
+/// Around the random part of the name a file has until it is whole. Of this crate
+/// alone, so that nothing a person or their editor left there is taken for one.
+const UNFINISHED: (&str, &str) = (".s3db-rejected-", ".tmp");
 
 /// A [`super::PendingWrite`] as it is set aside, for a person to read.
 #[derive(Serialize, Deserialize)]
@@ -95,8 +98,16 @@ fn store(path: &Path, write: &RejectedWrite, still_wanted: impl FnOnce() -> Resu
     let dir = path.parent().context("a rejected write with no directory")?;
     let json = serde_json::to_vec(write).context("serializing a rejected write")?;
     // Created readable by its owner only, like the spool files.
-    let mut file =
-        tempfile::NamedTempFile::new_in(dir).with_context(|| format!("creating a file in {}", dir.display()))?;
+    let mut file = tempfile::Builder::new()
+        .prefix(UNFINISHED.0)
+        .suffix(UNFINISHED.1)
+        .tempfile_in(dir)
+        .with_context(|| format!("creating a file in {}", dir.display()))?;
+    // Until it has its name, for `remove_unfinished`. Where the file system has no
+    // locks that one can't take it either, and leaves the file.
+    if let Err(e) = file.as_file().try_lock() {
+        tracing::debug!(target: "s3db::spool", path = %file.path().display(), error = %e, "couldn't lock an unfinished file");
+    }
     file.write_all(&json)
         .and_then(|()| file.as_file().sync_all())
         .with_context(|| format!("writing {}", file.path().display()))?;
@@ -108,6 +119,54 @@ fn store(path: &Path, write: &RejectedWrite, still_wanted: impl FnOnce() -> Resu
     // The name has to survive a power cut too.
     sync_dir(dir)?;
     Ok(true)
+}
+
+/// Deletes from `dir` what a process that died inside [`store`] left there. That is
+/// never the only copy: until the file has its name, the intent is still queued or the
+/// file it was to replace is still there.
+fn remove_unfinished(dir: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if !is_unfinished(&path) {
+            continue;
+        }
+        if let Err(e) = remove_if_abandoned(&entry)
+            && e.kind() != ErrorKind::NotFound
+        {
+            tracing::warn!(target: "s3db::spool", path = %path.display(), error = %e, "couldn't remove an unfinished file");
+        }
+    }
+    Ok(())
+}
+
+fn is_unfinished(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    name.starts_with(UNFINISHED.0) && name.ends_with(UNFINISHED.1)
+}
+
+fn remove_if_abandoned(entry: &std::fs::DirEntry) -> std::io::Result<()> {
+    let metadata = entry.metadata()?;
+    // A younger one may belong to a writer that hasn't locked it yet.
+    let old_enough = metadata.modified()?.elapsed().is_ok_and(|age| age >= MIN_ORPHAN_AGE);
+    if !metadata.is_file() || !old_enough {
+        return Ok(());
+    }
+    let path = entry.path();
+    let file = std::fs::File::options().write(true).open(&path)?;
+    match file.try_lock() {
+        // Removed with the lock held, so no other sweep is at it.
+        Ok(()) => std::fs::remove_file(&path)?,
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+    }
+    tracing::info!(target: "s3db::spool", path = %path.display(), "removed a file that a process left unfinished");
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -149,6 +208,18 @@ impl WriteSpool {
 }
 
 impl SpooledBackend {
+    /// Deletes the files that processes which died while setting a write aside, or while
+    /// sealing one again, left half written: nothing reads them, and they may hold a
+    /// value under a key that is due to go. A failure is only logged, since no write
+    /// depends on this.
+    pub(crate) async fn remove_unfinished_files(&self) {
+        let dir = self.spool.root.join(REJECTED_DIR);
+        let removed = tokio::task::spawn_blocking(move || remove_unfinished(&dir)).await;
+        if let Err(e) = removed.map_err(std::io::Error::other).flatten() {
+            tracing::warn!(target: "s3db::spool", error = %e, "couldn't look for unfinished files");
+        }
+    }
+
     /// The files with the writes set aside for this backend's store, each with its
     /// length, in the order of their names. As with the spool's own files, one that
     /// names no store counts as this one's, and another store's is left out: it is

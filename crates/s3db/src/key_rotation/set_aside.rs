@@ -71,6 +71,9 @@ pub(super) async fn reencrypt(
     max_bytes: u64,
     report: &mut ReencryptReport,
 ) -> Result<()> {
+    if let Some(spool) = backend.as_spool() {
+        spool.remove_unfinished_files().await;
+    }
     for (path, size) in files(backend).await? {
         if size > max_bytes {
             report.set_aside_skipped.push((path, SkipReason::TooLarge));

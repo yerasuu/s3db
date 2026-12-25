@@ -329,3 +329,81 @@ async fn a_spool_file_that_cannot_be_read_counts_for_every_prefix() {
             .is_unused()
     );
 }
+
+fn write_of(cipher: &Cipher, value: &[u8]) -> String {
+    let body = cipher.seal(KEY, value, CompressionStrategy::None).unwrap();
+    let body = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body);
+    serde_json::json!({ "key": KEY, "expected_etag": null, "body": body }).to_string()
+}
+
+/// The name of a file that `reencrypt` has half written in `rejected`, as a process
+/// that died there would leave it.
+async fn unfinished_name(backend: &Arc<SpooledBackend>, ring: &Arc<KeyRing>, rejected: &Path, old: &Cipher) -> PathBuf {
+    let write = write_of(old, &vec![7; 8 << 20]);
+    let file = rejected.join("0a.json");
+    for _ in 0..50 {
+        std::fs::write(&file, &write).unwrap();
+        let (backend, ring) = (backend.clone(), ring.clone());
+        let run = tokio::spawn(async move { reencrypt(backend.as_ref(), &ring, NO_LIMIT).await.unwrap() });
+        while !run.is_finished() {
+            let mut paths = std::fs::read_dir(rejected).unwrap().map(|entry| entry.unwrap().path());
+            if let Some(found) = paths.find(|path| *path != file) {
+                assert_eq!(run.await.unwrap().set_aside_rewritten, 1);
+                return found;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+    panic!("no unfinished file was seen");
+}
+
+/// Nobody reads it, and it may hold a value under a key that is due to go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_left_half_written_is_removed_unless_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, _, old_cipher) = rotated(dir.path()).await;
+    let root = dir.path().join("spool");
+    let rejected = root.join("rejected");
+    std::fs::create_dir_all(&rejected).unwrap();
+    let (backend, ring) = (Arc::new(SpooledBackend::new(store, &root)), Arc::new(ring));
+    let unfinished = unfinished_name(&backend, &ring, &rejected, &old_cipher).await;
+    assert!(!unfinished.exists());
+
+    let write = write_of(&old_cipher, b"v");
+    let half = &write[..write.len() / 2];
+    // Of a person or a program of theirs, by their names.
+    let theirs = [".tmpAb12Cd", "draft.tmp", ".0a.json.swp"].map(|name| rejected.join(name));
+    for path in &theirs {
+        std::fs::write(path, half).unwrap();
+        age(path);
+    }
+    for by_sweep in [true, false] {
+        let clean = async || {
+            if by_sweep {
+                assert_eq!(backend.recover_pending().await.unwrap().still_pending, 0);
+            } else {
+                assert!(
+                    reencrypt(backend.as_ref(), &ring, NO_LIMIT)
+                        .await
+                        .unwrap()
+                        .is_complete()
+                );
+            }
+        };
+        std::fs::write(&unfinished, half).unwrap();
+        clean().await;
+        assert!(unfinished.exists(), "its writer may not have locked it yet");
+
+        age(&unfinished);
+        let writer = std::fs::File::open(&unfinished).unwrap();
+        writer.lock().unwrap();
+        clean().await;
+        assert!(unfinished.exists(), "its writer is still at it");
+
+        drop(writer);
+        clean().await;
+        assert!(!unfinished.exists());
+        assert!(theirs.iter().all(|path| path.exists()));
+    }
+    assert!(rejected.join("0a.json").exists());
+}

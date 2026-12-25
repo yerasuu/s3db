@@ -426,6 +426,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   and `KeyUsageReport::{set_aside_under_this_key, set_aside_unreadable}`, which
   `is_complete` and `is_unused` take into account. A file that no key opens makes
   `forget_key` refuse, as such an object does: move it elsewhere if it doesn't matter.
+  A process that dies while writing one leaves a `.s3db-rejected-*.tmp` next to them,
+  a copy that nothing needs: `recover_pending` and `reencrypt` delete it once it is a
+  minute old and no process has it open.
 - New `Backend::as_spool`, through which a key rotation finds that spool under the
   layers around it. **If you wrap the stack in a `Backend` of your own, forward it**
   (`self.inner.as_spool()`). The provided body returns `None`, right for a driver;

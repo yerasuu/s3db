@@ -23,7 +23,8 @@
 //! by a process that died before it had the answer, is set aside: a sweep moves it
 //! to a file of its own in the `rejected` directory of the spool, logs that file as
 //! a warning and counts it in [`RecoveryReport::set_aside`]. No sweep looks at that
-//! file again and nothing deletes it. It is JSON, with the `key`, the `expected_etag`
+//! file again and nothing deletes it; sweeps only delete there a
+//! `.s3db-rejected-*.tmp` that a process which died left half written. It is JSON, with the `key`, the `expected_etag`
 //! (`null` for a creation) and the `body` in base64, exactly as `put_cas` was given
 //! them; a sealed body only opens under that same key ([`crate::Cipher::open`]).
 //! After a key rotation, [`crate::key_rotation::reencrypt`] seals the body again
@@ -650,6 +651,7 @@ impl SpooledBackend {
             let adopted = self.adopt(&path, modified, &mut report).await;
             report.contain(&path, adopted);
         }
+        self.remove_unfinished_files().await;
         Ok(report)
     }
 
