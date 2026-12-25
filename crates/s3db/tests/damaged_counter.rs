@@ -15,9 +15,9 @@ use s3db::metrics::NoopMetrics;
 use s3db::migrate::{migrate_entries, migrate_history, schema_state};
 use s3db::ttl::set_expiry;
 use s3db::{
-    Backend, Cas, Cipher, Collection, CompressionStrategy, ErrorKind, GcConfig, IndexHasher, LocalBackend, LocalEngine,
-    LocalParams, MultiIndex, PurgeState, ResilienceConfig, Rewrite, SecondaryIndex, Segment, ShardedIndex,
-    UnreadableObject, Update, build_resilient_backend, put_json,
+    Backend, Blob, Cas, Cipher, Collection, CompressionStrategy, ErrorKind, GcConfig, IndexHasher, LocalBackend,
+    LocalEngine, LocalParams, MIN_ORPHAN_PART_AGE, MultiIndex, PurgeState, ResilienceConfig, Rewrite, SecondaryIndex,
+    Segment, ShardedIndex, UnreadableObject, Update, build_resilient_backend, put_json,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1019,4 +1019,41 @@ async fn an_upgrade_through_the_whole_stack_goes_on_past_it() {
     let mut left: Vec<_> = applied.unmigrated.iter().map(|left| left.key.clone()).collect();
     left.sort();
     assert_eq!(left, damaged);
+}
+
+/// Nor does the sweep stop at a blob whose manifest the engine can't give: one with a
+/// damaged counter, or whose name has room for its parts and not for its manifest.
+#[tokio::test]
+async fn an_orphan_sweep_reports_manifests_that_cannot_be_read_and_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = (files(dir.path()), cipher());
+    let blobs = Blob::new("docs");
+    assert_eq!(blobs.put(&backend, &cipher, "a", b"a", None).await.unwrap(), Cas::Ok);
+    let too_long = "n".repeat(250);
+    for name in ["a", &too_long, "z"] {
+        let orphan = format!("docs/.parts/{name}/0000000000001-deadbeef/0000");
+        assert_eq!(
+            backend.put_cas(&orphan, b"orphan".to_vec(), None).await.unwrap(),
+            Cas::Ok
+        );
+    }
+    let was = damage(dir.path(), "docs/a.json");
+    let sweep = || blobs.sweep_all_orphan_parts(&backend, &cipher, MIN_ORPHAN_PART_AGE);
+
+    let report = sweep().await.unwrap();
+
+    assert_eq!(report.confirmed, 1, "{report:?}");
+    assert!(!report.is_complete());
+    let long_manifest = format!("docs/{too_long}.json");
+    assert_eq!(unreadable_keys(&report.unreadable), ["docs/a.json", &long_manifest]);
+    let kinds: Vec<_> = report.unreadable.iter().map(|left| left.kind).collect();
+    assert_eq!(kinds, [ErrorKind::Corrupt, ErrorKind::Refused]);
+    assert!(keys(&backend, "docs/.parts/z/").await.is_empty());
+    assert_eq!(keys(&backend, "docs/.parts/a/").await.len(), 2);
+
+    std::fs::write(counter(dir.path(), "docs/a.json"), was).unwrap();
+    let report = sweep().await.unwrap();
+    assert_eq!(report.confirmed, 1, "{report:?}");
+    assert_eq!(unreadable_keys(&report.unreadable), [&long_manifest]);
+    assert_eq!(keys(&backend, "docs/.parts/a/").await.len(), 1);
 }

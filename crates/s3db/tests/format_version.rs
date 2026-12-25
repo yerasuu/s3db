@@ -353,9 +353,17 @@ async fn a_blob_with_a_newer_manifest_is_refused_and_left() {
     let put = FILES.put(&backend, &cipher, "a", b"other", etag.as_deref()).await;
     assert_config(put, "put");
     let swept = FILES
-        .sweep_all_orphan_parts(&backend, &cipher, s3db::MIN_ORPHAN_PART_AGE)
+        .sweep_orphan_parts(&backend, &cipher, "a", s3db::MIN_ORPHAN_PART_AGE)
         .await;
-    assert_config(swept, "sweep_all_orphan_parts");
+    assert_config(swept, "sweep_orphan_parts");
+    let swept = FILES
+        .sweep_all_orphan_parts(&backend, &cipher, s3db::MIN_ORPHAN_PART_AGE)
+        .await
+        .unwrap();
+    assert!(!swept.is_complete());
+    assert_eq!(swept.unreadable.len(), 1, "{swept:?}");
+    assert_eq!(swept.unreadable[0].key, BLOB_MANIFEST);
+    assert_eq!(swept.unreadable[0].kind, ErrorKind::Config);
 
     assert_eq!(list_all_keys(&backend, "files/").await.unwrap(), before);
     assert_eq!(backend.get(BLOB_MANIFEST).await.unwrap().1, etag);

@@ -46,9 +46,11 @@ use crate::backend::{Backend, Cas, delete_entry, is_clash, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, UPDATE_BASE_BACKOFF};
+use crate::error::{ErrorKind, UnreadableObject, is_corrupt};
 use crate::naming::{ensure_creatable, validate_path, validate_segment};
 use crate::payload::{
-    MAX_OBJECT_BYTES, SweepReport, get_cached_record, get_record_or_default, list_all_keys, put_json, sweep_matching,
+    MAX_OBJECT_BYTES, SweepReport, get_cached_record, get_record_or_default, list_all_keys, open_record, put_json,
+    sweep_matching,
 };
 use crate::record_format::{RecordFormat, decode_readable};
 use crate::record_keys::stored_as;
@@ -195,6 +197,24 @@ impl Blob {
         let key = self.manifest_key(name)?;
         let stored = get_record_or_default(backend, &key, cipher).await?;
         Self::with_own_generation(&key, stored)
+    }
+
+    /// The manifest at `key` as it is stored now, the default if there is none, for a
+    /// caller that goes on without one it can't read: that error is the inner one.
+    ///
+    /// # Errors
+    ///
+    /// If the store failed to give it.
+    async fn manifest_if_readable(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Result<BlobManifest>> {
+        let stored = match backend.get_uncached(key).await {
+            Ok(stored) => stored,
+            // No other attempt gets a different answer, so failing here would keep every
+            // later sweep from the blobs after this one.
+            Err(error) if is_corrupt(&error) || is_refused(&error) => return Ok(Err(error)),
+            Err(error) => return Err(error),
+        };
+        let manifest = open_record(key, stored, cipher).and_then(|stored| Self::with_own_generation(key, stored));
+        Ok(manifest.map(|(manifest, _etag)| manifest))
     }
 
     /// `stored`, read from `key`, unless its generation reaches out of its blob's parts.
@@ -613,10 +633,7 @@ impl Blob {
         for generation in generations {
             let prefix = format!("{parts_prefix}/{generation}/");
             let is_part = |key: &str| key.strip_prefix(&prefix).is_some_and(|index| !index.contains('/'));
-            let swept = sweep_matching(backend, &prefix, is_part).await?;
-            report.attempted += swept.attempted;
-            report.confirmed += swept.confirmed;
-            report.remaining += swept.remaining;
+            report.add(sweep_matching(backend, &prefix, is_part).await?);
         }
         Ok(report)
     }
@@ -662,6 +679,9 @@ impl Blob {
     /// manifest points at yet is exactly what an *in-flight* write looks
     /// like from the outside, and deleting those out from under it would
     /// turn a concurrent writer's success into a blob with missing parts.
+    ///
+    /// Also an error if the blob's manifest can't be read, since only it says which parts
+    /// are in use.
     pub async fn sweep_orphan_parts(
         &self,
         backend: &dyn Backend,
@@ -673,12 +693,23 @@ impl Blob {
         // Uncached: next to an older manifest, the parts of the blob stored now
         // look like orphans. Empty if there is no blob, which no generation is.
         let live = self.stored_manifest(backend, cipher, name).await?.0.generation;
+        self.sweep_all_but(backend, name, &live, min_age_ms).await
+    }
+
+    /// Sweeps the generations of `name` that are old enough, except `live`.
+    async fn sweep_all_but(
+        &self,
+        backend: &dyn Backend,
+        name: &str,
+        live: &str,
+        min_age_ms: u64,
+    ) -> Result<SweepReport> {
         let now = now_ms();
         let orphans = self
             .generations(backend, name)
             .await?
             .into_iter()
-            .filter(|generation| *generation != live)
+            .filter(|generation| generation != live)
             // A generation id this version didn't write (`None`) is left
             // alone: without an age there's no way to tell it from an
             // in-flight write, and the cost of keeping it is storage, while
@@ -695,6 +726,21 @@ impl Blob {
     /// actually needs: hundreds of thousands of blobs, where enumerating
     /// names first would be its own expensive scan before the real one
     /// starts.
+    ///
+    /// A blob whose manifest can't be read keeps all its parts, since only the manifest
+    /// says which are in use. So does what is stored where parts go, but under a name no
+    /// blob can have. Neither is an error nor stops the rest of the sweep: they are in
+    /// [`SweepReport::unreadable`], under the key of the manifest or that of the stray
+    /// object, and the report is not [complete](SweepReport::is_complete).
+    /// One of kind [`ErrorKind::Config`] is of a newer version of this crate: leave it
+    /// alone and sweep with that version. A manifest sealed under another key looks like a
+    /// damaged one. If it isn't that, [`Self::delete`] gives the blob up, and a later sweep
+    /// removes its parts.
+    ///
+    /// # Errors
+    ///
+    /// When `min_age` is below [`MIN_ORPHAN_PART_AGE`], or the store fails to list, give
+    /// or delete something.
     pub async fn sweep_all_orphan_parts(
         &self,
         backend: &dyn Backend,
@@ -702,27 +748,49 @@ impl Blob {
         min_age: Duration,
     ) -> Result<SweepReport> {
         // Also checked here: with nothing to sweep it would pass unnoticed.
-        Self::orphan_age_ms(min_age)?;
+        let min_age_ms = Self::orphan_age_ms(min_age)?;
         let parts_root = format!("{}/.parts/", self.prefix);
-        let names: BTreeSet<String> = list_all_keys(backend, &parts_root)
-            .await?
-            .into_iter()
-            .filter_map(|key| {
-                // From the right: the name itself may have several components.
-                let (part, _index) = key.strip_prefix(&parts_root)?.rsplit_once('/')?;
-                let (name, _generation) = part.rsplit_once('/')?;
-                Some(name.to_string())
-            })
-            .collect();
-
+        let mut names = BTreeSet::new();
         let mut report = SweepReport::default();
-        for name in names {
-            let swept = self.sweep_orphan_parts(backend, cipher, &name, min_age).await?;
-            report.attempted += swept.attempted;
-            report.confirmed += swept.confirmed;
-            report.remaining += swept.remaining;
+        for key in list_all_keys(backend, &parts_root).await? {
+            // From the right: the name itself may have several components.
+            let name = key
+                .strip_prefix(&parts_root)
+                .and_then(|rest| rest.rsplit_once('/'))
+                .and_then(|(part, _index)| part.rsplit_once('/'))
+                .map(|(name, _generation)| name);
+            let Some(name) = name else { continue };
+            if names.contains(name) {
+                continue;
+            }
+            match validate_path(name, "blob name") {
+                Ok(()) => {
+                    names.insert(name.to_string());
+                }
+                Err(error) => {
+                    // Its own class would blame the caller, who gave no name.
+                    let error = ErrorKind::Corrupt.context(error, format!("{key} can't be a part of any blob"));
+                    self.leave_unreadable(name, key.clone(), &error, &mut report);
+                }
+            }
         }
+
+        for name in names {
+            let manifest_key = self.manifest_key(&name)?;
+            // Uncached, as in `sweep_orphan_parts`.
+            match Self::manifest_if_readable(backend, cipher, &manifest_key).await? {
+                Ok(live) => report.add(self.sweep_all_but(backend, &name, &live.generation, min_age_ms).await?),
+                Err(error) => self.leave_unreadable(&name, manifest_key, &error, &mut report),
+            }
+        }
+        report.unreadable.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(report)
+    }
+
+    /// Adds what is at `key` to the report of an orphan sweep, and says so in the log.
+    fn leave_unreadable(&self, name: &str, key: String, error: &anyhow::Error, report: &mut SweepReport) {
+        tracing::warn!(target: "s3db::blob", prefix = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't tell which parts of a blob are in use, they are kept");
+        report.unreadable.push(UnreadableObject::new(key, error));
     }
 }
 

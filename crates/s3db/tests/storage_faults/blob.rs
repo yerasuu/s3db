@@ -171,6 +171,82 @@ async fn the_orphan_sweep_reaches_nested_names_and_spares_live_ones() {
     }
 }
 
+#[tokio::test]
+async fn the_orphan_sweep_reports_a_bad_blob_and_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    put(&backend, &cipher, "z").await;
+    let kept = [orphan(&backend, "a").await, orphan(&backend, "b").await];
+    let damaged = backend.put_cas(MANIFEST, b"damaged".to_vec(), None).await;
+    assert_eq!(damaged.unwrap(), Cas::Ok);
+    let mut escaping = BlobManifest::default();
+    escaping.generation = "c/d".to_string();
+    let cas = put_json(backend.as_ref(), "docs/b.json", &escaping, None, &cipher).await;
+    assert_eq!(cas.unwrap(), Cas::Ok);
+    // No blob can have the name that either is under.
+    let strays = ["docs/.parts/.x/0000000000001-deadbeef/0000", "docs/.parts/y//g/0000"];
+    for key in strays {
+        assert_eq!(backend.put_cas(key, b"stray".to_vec(), None).await.unwrap(), Cas::Ok);
+    }
+    let swept = [orphan(&backend, "c").await, orphan(&backend, "z").await];
+
+    let docs = DOCS;
+    let sweep = || docs.sweep_all_orphan_parts(backend.as_ref(), &cipher, MIN_ORPHAN_PART_AGE);
+    let report = sweep().await.unwrap();
+
+    assert_eq!((report.confirmed, report.remaining), (2, 0), "{report:?}");
+    assert!(!report.is_complete());
+    let left: Vec<_> = report.unreadable.iter().map(|left| left.key.as_str()).collect();
+    assert_eq!(left, [strays[0], strays[1], MANIFEST, "docs/b.json"]);
+    for left in &report.unreadable {
+        assert_eq!(left.kind, ErrorKind::Corrupt, "{left:?}");
+        assert!(left.error.contains(&left.key), "{left:?}");
+    }
+    for key in swept {
+        assert_eq!(backend.get(&key).await.unwrap().1, None, "{key}");
+    }
+    for key in kept.iter().map(String::as_str).chain(strays) {
+        assert!(backend.get(key).await.unwrap().1.is_some(), "{key}");
+    }
+    assert_eq!(read(&backend, &cipher, "z").await.as_deref(), Some(&b"z"[..]));
+
+    // Without the damaged manifests nothing names those parts, and the strays gone the
+    // sweep has nothing to report.
+    for name in ["a", "b"] {
+        let _ = DOCS.delete(backend.as_ref(), &cipher, name).await.unwrap();
+    }
+    for key in strays {
+        assert_eq!(backend.delete(key).await.unwrap().confirmed, 1);
+    }
+    let report = sweep().await.unwrap();
+    assert!(report.is_complete() && report.confirmed == 2, "{report:?}");
+}
+
+/// Nothing tells what a manifest says that the store didn't give, so it isn't one that
+/// can't be read.
+#[tokio::test]
+async fn the_orphan_sweep_fails_when_the_store_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let key = orphan(&backend, "a").await;
+    let docs = DOCS;
+    let sweep = || docs.sweep_all_orphan_parts(backend.as_ref(), &cipher, MIN_ORPHAN_PART_AGE);
+
+    for (op, at) in [
+        (Op::Get, MANIFEST),
+        (Op::List, "docs/.parts/"),
+        (Op::List, "docs/.parts/a/"),
+    ] {
+        backend.next(op, at, Fault::Fail);
+        assert!(sweep().await.is_err(), "{op:?} {at}");
+        assert!(!backend.has_faults(), "{op:?} {at}");
+        assert!(backend.get(&key).await.unwrap().1.is_some(), "{op:?} {at}");
+    }
+
+    let report = sweep().await.unwrap();
+    assert!(report.is_complete() && report.confirmed == 1, "{report:?}");
+}
+
 /// Without encryption anyone who can write to the bucket can store any
 /// manifest, and one must not be able to take the reader down.
 #[tokio::test]

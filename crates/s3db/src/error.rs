@@ -162,7 +162,9 @@ impl std::error::Error for Tagged {
 pub struct UnreadableObject {
     pub key: String,
     /// [`ErrorKind::Corrupt`], or [`ErrorKind::Config`] for a record that a newer version
-    /// of this crate wrote: nothing is wrong with that one, so don't delete it.
+    /// of this crate wrote: nothing is wrong with that one, so don't delete it. In a
+    /// [`crate::SweepReport`] also [`ErrorKind::Refused`], for a blob whose manifest has a
+    /// key that the store can't hold.
     pub kind: ErrorKind,
     /// The error with its causes, as text. Like the key it may quote names and indexed
     /// values, so it is not for a log that isn't to have them.

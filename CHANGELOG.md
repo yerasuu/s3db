@@ -25,6 +25,15 @@
   `MaintenanceReport` where you only had `?`**: it is `false` if anything couldn't be
   read or finished. `ExpiryReport` has one too. The store failing is still an error.
   `GcReport` is no longer `Copy`.
+- `Blob::sweep_all_orphan_parts` returns `Ok` when it finds a blob whose manifest can't
+  be read, or an object among the parts under a name no blob can have. It used to stop
+  there with an error, in every sweep, so the blobs after it were never swept. It now
+  goes on and has them in the new `SweepReport::unreadable`, with `ErrorKind::Config`
+  for a manifest written by a newer version of this crate and `ErrorKind::Refused` for
+  one whose key the store can't hold; no part of those blobs is deleted. **Check
+  `SweepReport::is_complete` where you only had `?`**: it is also `false` with any of
+  them. The store failing is still an error, and so is a manifest that can't be read in
+  `Blob::sweep_orphan_parts`, which sweeps one blob. `SweepReport` is no longer `Copy`.
 - `compat::apply`: a damaged tombstone no longer makes `Step::SettleDeletes`
   `StepOutcome::Failed`. The step is `Done` with its count, and the tombstone is in
   `ApplyReport::unmigrated`, so the report still isn't complete.

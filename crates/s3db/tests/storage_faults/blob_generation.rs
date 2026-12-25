@@ -96,7 +96,14 @@ async fn a_manifest_naming_the_parts_of_another_blob_is_corrupt() {
         let sweep = DOCS.sweep_orphan_parts(backend.as_ref(), &cipher, "a", MIN_ORPHAN_PART_AGE);
         assert_corrupt(sweep.await, &generation);
         let sweep = DOCS.sweep_all_orphan_parts(backend.as_ref(), &cipher, MIN_ORPHAN_PART_AGE);
-        assert_corrupt(sweep.await, &generation);
+        let swept = sweep.await.unwrap();
+        let left: Vec<_> = swept
+            .unreadable
+            .iter()
+            .map(|left| (left.key.as_str(), left.kind))
+            .collect();
+        assert_eq!(left, [("docs/a.json", ErrorKind::Corrupt)], "{generation}");
+        assert_eq!(swept.attempted, 0, "{generation}: {swept:?}");
         let source = BlobSource::new(&backend, &cipher);
         let backup = backup_blobs(source, Destination::new(backend.as_ref(), &cipher), &DOCS, "one");
         assert_corrupt(backup.await, &generation);

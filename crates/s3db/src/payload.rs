@@ -6,7 +6,7 @@
 
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::error::{ErrorKind, is_corrupt};
+use crate::error::{ErrorKind, UnreadableObject, is_corrupt};
 use crate::index_hash::HashedEntry;
 use crate::record_format::{ensure_known, is_newer_record};
 use anyhow::{Context, Result, bail};
@@ -362,10 +362,11 @@ pub async fn list_all_keys(backend: &dyn Backend, prefix: &str) -> Result<Vec<St
         .collect())
 }
 
-/// What one [`delete_prefix`] sweep did.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What one sweep did: [`delete_prefix`], or one of [`crate::Blob`] or
+/// [`crate::MultiIndex`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
-#[must_use = "deletes that weren't confirmed are only reported here"]
+#[must_use = "what the sweep couldn't read or delete is only reported here"]
 pub struct SweepReport {
     /// Keys handed to [`Backend::delete_many`] across every pass. A key
     /// that needed two passes is counted twice — this measures work done,
@@ -376,12 +377,32 @@ pub struct SweepReport {
     /// Keys still under the prefix when the sweep stopped. Non-zero means
     /// the sweep is unfinished, not that it failed: call it again.
     pub remaining: usize,
+    /// What [`crate::Blob::sweep_all_orphan_parts`] couldn't go by, each once and sorted
+    /// by key: it deleted no part of those blobs. Every such sweep has them again until
+    /// they are repaired or deleted. Always empty in the reports of other calls.
+    pub unreadable: Vec<UnreadableObject>,
 }
 
 impl SweepReport {
-    /// `true` when nothing is left under the prefix.
+    /// `true` when nothing that was to go is left, and the sweep could read all it went
+    /// by.
     pub fn is_complete(&self) -> bool {
-        self.remaining == 0
+        self.remaining == 0 && self.unreadable.is_empty()
+    }
+
+    /// Adds what another sweep did to this one.
+    pub(crate) fn add(&mut self, other: SweepReport) {
+        // Field by field, so that a new one can't be left out of a total.
+        let SweepReport {
+            attempted,
+            confirmed,
+            remaining,
+            unreadable,
+        } = other;
+        self.attempted += attempted;
+        self.confirmed += confirmed;
+        self.remaining += remaining;
+        self.unreadable.extend(unreadable);
     }
 }
 

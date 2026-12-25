@@ -237,6 +237,43 @@ async fn a_history_time_that_cannot_be_read_is_a_warning() {
     }
 }
 
+/// The parts of its blob are kept forever, and a caller may not look at the report.
+#[tokio::test]
+async fn a_blob_that_an_orphan_sweep_cannot_judge_is_a_warning() {
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let backend = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().into_owned(),
+        LocalEngine::Redb,
+    ));
+    let cipher = Cipher::from_key(&[7; 32], s3db::CipherAlgorithm::default());
+    let (manifest, stray) = ("people/alice.json", "people/.parts/.alice/g/0000");
+    for key in [manifest, "people/.parts/alice/0000000000001-deadbeef/0000", stray] {
+        assert_eq!(backend.put_cas(key, b"damaged".to_vec(), None).await.unwrap(), Cas::Ok);
+    }
+
+    let report = s3db::Blob::new("people")
+        .sweep_all_orphan_parts(&backend, &cipher, s3db::MIN_ORPHAN_PART_AGE)
+        .await
+        .unwrap();
+
+    assert_eq!(report.unreadable.len(), 2, "{report:?}");
+    let events = capture.0.lock().unwrap();
+    let warnings: Vec<_> = events.iter().filter(|(level, _)| *level == Level::WARN).collect();
+    let reported = |(_, line): &&&(Level, String)| line.contains("couldn't tell which parts of a blob are in use");
+    assert_eq!(warnings.iter().filter(reported).count(), 2, "{warnings:?}");
+    assert!(!warnings.iter().any(|(_, line)| line.contains("alice")), "{warnings:?}");
+    for key in [manifest, stray] {
+        assert!(
+            events
+                .iter()
+                .any(|(level, line)| *level == Level::DEBUG && line.contains(key)),
+            "{events:?}"
+        );
+    }
+}
+
 /// Whoever is to remove one needs its key, which the debug log has.
 #[tokio::test]
 async fn a_snapshot_lease_that_cannot_be_read_is_a_warning() {
