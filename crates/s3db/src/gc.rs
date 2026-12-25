@@ -250,7 +250,7 @@ pub async fn sweep(
                         }
                         continue;
                     }
-                    StoredTimes::Damaged(error) => {
+                    StoredTimes::Damaged { error, .. } => {
                         report.history_times_unreadable += 1;
                         warn_unreadable_time(collection, &name, &error);
                         continue;
@@ -316,7 +316,7 @@ pub async fn sweep(
                         }
                     }
                     Ok(StoredTimes::Found { .. } | StoredTimes::Missing) => Ok(()),
-                    Ok(StoredTimes::Damaged(error)) => {
+                    Ok(StoredTimes::Damaged { error, .. }) => {
                         report.history_times_unreadable += 1;
                         warn_unreadable_time(collection, &name, &error);
                         Ok(())

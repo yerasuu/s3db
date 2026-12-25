@@ -682,7 +682,7 @@ async fn ensure_no_older_archives(
                 StoredTimes::Found { .. } | StoredTimes::Missing => None,
                 // Not refused for yet: another archive may be known to be too old,
                 // which says more than this.
-                StoredTimes::Damaged(error) | StoredTimes::NewerFormat(error) => {
+                StoredTimes::Damaged { error, .. } | StoredTimes::NewerFormat(error) => {
                     unreadable.get_or_insert((name.clone(), error));
                     continue;
                 }

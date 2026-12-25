@@ -156,7 +156,7 @@ pub(super) async fn check_history_time(ctx: &RestoreCtx<'_>, key: &str) -> Resul
         etag,
     };
     match StoredTimes::open(record, ctx.backup_cipher) {
-        StoredTimes::Found { .. } | StoredTimes::Damaged(_) => Ok(()),
+        StoredTimes::Found { .. } | StoredTimes::Damaged { .. } => Ok(()),
         StoredTimes::Missing => Err(anyhow!(vanished(ctx, key))),
         StoredTimes::NewerFormat(error) => Err(error),
     }

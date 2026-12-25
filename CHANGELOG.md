@@ -674,7 +674,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   version's own key. Everywhere else it stays at `<version>.meta.json`, and what is
   stored doesn't change. Looking for the time of a version that has none costs one more
   read. Versions already left without a time are dated by the next sweep. Older
-  releases don't read the new key: to them such a version has no time.
+  releases don't read the new key: to them such a version has no time. If a version
+  has a record at both keys, as after moving a bucket, the usual one counts unless it
+  is damaged and the other can be read.
 - A backup no longer fails because its longer keys leave no room for those records.
 
 - `gc::sweep` with `history_max_age` set no longer stops with an error at a record of

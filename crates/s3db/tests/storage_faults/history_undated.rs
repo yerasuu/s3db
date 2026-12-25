@@ -29,7 +29,7 @@ pub(crate) fn time_key(version: &str) -> String {
 }
 
 /// Record times are in milliseconds: this puts the next one strictly later.
-async fn tick() {
+pub(crate) async fn tick() {
     tokio::time::sleep(Duration::from_millis(5)).await;
 }
 
@@ -37,11 +37,11 @@ async fn live_etag(backend: &dyn Backend) -> Option<String> {
     backend.get(ENTRY).await.unwrap().1
 }
 
-async fn exists(backend: &dyn Backend, key: &str) -> bool {
+pub(crate) async fn exists(backend: &dyn Backend, key: &str) -> bool {
     backend.get(key).await.unwrap().1.is_some()
 }
 
-async fn put(backend: &dyn Backend, cipher: &Cipher, value: u32) -> Result<Cas> {
+pub(crate) async fn put(backend: &dyn Backend, cipher: &Cipher, value: u32) -> Result<Cas> {
     let etag = live_etag(backend).await;
     WIDGETS.put(backend, cipher, "a", &value, etag.as_deref()).await
 }
@@ -70,7 +70,7 @@ pub(crate) async fn time_of(backend: &dyn Backend, cipher: &Cipher, version: &st
     WIDGETS.version_timestamp(backend, cipher, "a", version).await.unwrap()
 }
 
-async fn seen(snapshot: &ReadSnapshot, backend: &dyn Backend, cipher: &Cipher) -> Option<u32> {
+pub(crate) async fn seen(snapshot: &ReadSnapshot, backend: &dyn Backend, cipher: &Cipher) -> Option<u32> {
     snapshot.get(backend, cipher, &WIDGETS, "a").await.unwrap()
 }
 
@@ -558,7 +558,7 @@ async fn a_version_dated_by_a_sweep_and_restored_while_it_is_forgotten_gets_its_
     assert_eq!(time_of(&backend, &cipher, &version).await, archived_at);
 }
 
-async fn overwrite(backend: &dyn Backend, key: &str, body: Vec<u8>) {
+pub(crate) async fn overwrite(backend: &dyn Backend, key: &str, body: Vec<u8>) {
     let etag = backend.get(key).await.unwrap().1;
     assert!(etag.is_some(), "{key} is missing");
     assert_eq!(backend.put_cas(key, body, etag.as_deref()).await.unwrap(), Cas::Ok);

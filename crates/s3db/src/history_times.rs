@@ -7,11 +7,11 @@
 //! (on the `files` engine it depends on where the bucket is), so the short key is
 //! for when the usual one is refused. And since a bucket can be moved to where
 //! either fits, a time not found at one is looked for at the other. With both there,
-//! the usual one counts.
+//! the usual one counts, unless it is damaged and the other isn't.
 
 use crate::backend::{Backend, Cas, is_permanent, is_refused};
 use crate::cipher::Cipher;
-use crate::collection::{Collection, HistoryTimestamp};
+use crate::collection::{Collection, HistoryTimestamp, StoredTimes};
 use crate::naming::validate_segment;
 use crate::payload::{delete_confirmed, put_json};
 use anyhow::Result;
@@ -101,8 +101,38 @@ impl Collection {
         Ok(TimeRecord { key, sealed, etag })
     }
 
-    /// Stores `times` over `replaced`, what [`Self::find_times`] found of that
-    /// `version`, or where there are none if that is `None` or an absent one.
+    /// `found`, or what is at the short key if `found` is damaged and that one says
+    /// more. One of a later format does: it dates the version, for the release that
+    /// reads it.
+    pub(crate) async fn readable_times(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        (name, version): (&str, &str),
+        found: StoredTimes,
+    ) -> Result<StoredTimes> {
+        let StoredTimes::Damaged { record, .. } = &found else {
+            return Ok(found);
+        };
+        let key = self.short_timestamp_key(name, version)?;
+        if record.key == key {
+            return Ok(found);
+        }
+        // Uncached whatever `found` came from: this is rare, and a cache may be what
+        // damaged it.
+        let (sealed, etag) = match backend.get_uncached(&key).await {
+            Err(error) if is_refused(&error) => return Ok(found),
+            read => read?,
+        };
+        let short = StoredTimes::open(TimeRecord { key, sealed, etag }, cipher);
+        Ok(match short {
+            StoredTimes::Found { .. } | StoredTimes::NewerFormat(_) => short,
+            StoredTimes::Missing | StoredTimes::Damaged { .. } => found,
+        })
+    }
+
+    /// Stores `times` over `replaced`, what is stored of that `version`, or
+    /// where there are none if that is `None` or an absent one.
     pub(crate) async fn store_times(
         &self,
         backend: &dyn Backend,

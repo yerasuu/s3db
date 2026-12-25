@@ -148,7 +148,10 @@ pub(crate) enum StoredTimes {
         record: TimeRecord,
     },
     /// Damaged or sealed under another key, which can't be told apart.
-    Damaged(anyhow::Error),
+    Damaged {
+        error: anyhow::Error,
+        record: TimeRecord,
+    },
     /// Written by a later version of this crate, which can read it.
     NewerFormat(anyhow::Error),
 }
@@ -168,7 +171,10 @@ impl StoredTimes {
         }
         match open_json::<HistoryTimestamp>(key, (sealed.clone(), etag.clone()), cipher) {
             Ok((times, _)) => StoredTimes::Found { times, record },
-            Err(error) => StoredTimes::Damaged(ErrorKind::Corrupt.tag(error)),
+            Err(error) => StoredTimes::Damaged {
+                error: ErrorKind::Corrupt.tag(error),
+                record,
+            },
         }
     }
 }
@@ -870,13 +876,13 @@ impl Collection {
         cipher: &Cipher,
         name: &str,
         version: &str,
-    ) -> Result<(Option<HistoryTimestamp>, TimeRecord)> {
-        let record = self.find_times(backend, name, version).await?;
-        let stored = match cipher.open(&record.key, &record.sealed) {
-            Ok(plain) => decode_readable(&record.key, &plain)?,
-            Err(_) => None,
-        };
-        Ok((stored, record))
+    ) -> Result<(Option<HistoryTimestamp>, Option<TimeRecord>)> {
+        match self.stored_times(backend, cipher, name, version).await? {
+            StoredTimes::Found { times, record } => Ok((Some(times), Some(record))),
+            StoredTimes::Missing => Ok((None, None)),
+            StoredTimes::Damaged { record, .. } => Ok((None, Some(record))),
+            StoredTimes::NewerFormat(error) => Err(error),
+        }
     }
 
     /// Moves the time recorded for the `etag` version up to now if it still is
@@ -912,7 +918,7 @@ impl Collection {
                 return Ok(());
             }
             let stored = self
-                .store_times(backend, cipher, (name, etag), &record, Some(&replaced))
+                .store_times(backend, cipher, (name, etag), &record, replaced.as_ref())
                 .await?;
             if stored == Cas::Ok {
                 return Ok(());
@@ -972,7 +978,7 @@ impl Collection {
             // the older value still there this can't be the time of the live one.
             let recorded = self.recorded_times(backend, cipher, name, etag).await;
             let (times, times_record) = self.dated(name, recorded)?.unzip();
-            let times = times.flatten();
+            let (times, times_record) = (times.flatten(), times_record.flatten());
             let (sealed, archive_etag) = backend.get_uncached(&key).await?;
             if archive_etag.is_some() {
                 let older = cipher.open(&key, &sealed).with_context(|| {
@@ -1059,10 +1065,10 @@ impl Collection {
             }
             let (stored, found) = self.recorded_times(backend, cipher, name, version).await?;
             let gives_way = stored.is_some_and(|stored| stored.first_seen_at_ms.is_some() && stored != *record);
-            if found.etag.is_some() && !gives_way {
+            if found.is_some() && !gives_way {
                 return Ok(());
             }
-            replaced = Some(found);
+            replaced = found;
             tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
         }
         bail!(
@@ -1087,11 +1093,11 @@ impl Collection {
         name: &str,
         etag: &str,
     ) -> Result<Option<u64>> {
-        let record = self.find_times_cached(backend, name, etag).await?;
-        Ok(match StoredTimes::open(record, cipher) {
+        let found = StoredTimes::open(self.find_times_cached(backend, name, etag).await?, cipher);
+        Ok(match self.readable_times(backend, cipher, (name, etag), found).await? {
             StoredTimes::Found { times, .. } => times.first_seen_at_ms.is_none().then_some(times.archived_at_ms),
             StoredTimes::Missing => None,
-            StoredTimes::Damaged(error) | StoredTimes::NewerFormat(error) => {
+            StoredTimes::Damaged { error, .. } | StoredTimes::NewerFormat(error) => {
                 self.warn_undated(name, &error);
                 None
             }
@@ -1120,7 +1126,7 @@ impl Collection {
         match self.stored_times(backend, cipher, name, etag).await? {
             StoredTimes::Found { times, .. } => Ok(Some(times)),
             StoredTimes::Missing => Ok(None),
-            StoredTimes::Damaged(error) => {
+            StoredTimes::Damaged { error, .. } => {
                 self.warn_undated(name, &error);
                 Ok(None)
             }
@@ -1141,7 +1147,8 @@ impl Collection {
         name: &str,
         etag: &str,
     ) -> Result<StoredTimes> {
-        Ok(StoredTimes::open(self.find_times(backend, name, etag).await?, cipher))
+        let found = StoredTimes::open(self.find_times(backend, name, etag).await?, cipher);
+        self.readable_times(backend, cipher, (name, etag), found).await
     }
 
     /// Soft-delete: archives whatever value currently lives at `name` (so
