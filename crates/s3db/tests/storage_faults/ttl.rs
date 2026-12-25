@@ -912,6 +912,117 @@ async fn a_deadline_set_again_is_met_without_conditional_deletes() {
     }
 }
 
+/// A store without conditional deletes that is allowed to delete entries, as with
+/// `S3Params::allow_unconditional_delete`.
+#[derive(Debug)]
+struct DeletesEntriesOnly(NoConditionalDelete);
+
+#[async_trait::async_trait]
+impl Backend for DeletesEntriesOnly {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, key: &str) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+        self.0.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> anyhow::Result<Cas> {
+        self.0.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
+        self.0.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
+        self.0.delete_many(keys).await
+    }
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> anyhow::Result<Cas> {
+        if key == ENTRY {
+            return self.0.0.delete_cas(key, expected_etag).await;
+        }
+        self.0.delete_cas(key, expected_etag).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        self.0.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> anyhow::Result<Vec<u8>> {
+        self.0.get_range(key, offset, len).await
+    }
+}
+
+fn store(backend: Arc<Faulty>, conditional: bool) -> Arc<dyn Backend> {
+    if conditional {
+        backend
+    } else {
+        Arc::new(DeletesEntriesOnly(NoConditionalDelete(backend)))
+    }
+}
+
+/// All of a sweep by another process, and what it reports.
+fn other_sweep(
+    backend: &Arc<Faulty>,
+    cipher: &Arc<Cipher>,
+    conditional: bool,
+    config: ExpiryConfig,
+) -> (Fault, tokio::sync::oneshot::Receiver<ExpiryReport>) {
+    let (other, cipher) = (store(backend.sibling(), conditional), Arc::clone(cipher));
+    let (tell, told) = tokio::sync::oneshot::channel();
+    let whole_sweep = async move {
+        let report = expire_due(other.as_ref(), &cipher, &SESSIONS, at(2_000), &config).await;
+        tell.send(report.unwrap()).unwrap();
+    };
+    (Fault::After(Box::pin(whole_sweep)), told)
+}
+
+/// One has deleted the entry when the other takes its claim over and finishes. Both
+/// counted it.
+#[tokio::test]
+async fn an_entry_that_two_sweeps_expire_at_once_counts_once() {
+    for config in [hard(), soft()] {
+        for conditional in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher) = due_entry(dir.path()).await;
+            let (whole_sweep, told) = other_sweep(&backend, &cipher, conditional, config);
+            // How the claim ends, which without conditional deletes is its second write.
+            let ends = if conditional { Op::DeleteCas } else { Op::Put };
+            if !conditional {
+                backend.next(ends, DEADLINE, Fault::After(Box::pin(async {})));
+            }
+            backend.next(ends, DEADLINE, whole_sweep);
+
+            let store = store(Arc::clone(&backend), conditional);
+            let ours = expire_due(store.as_ref(), &cipher, &SESSIONS, at(2_000), &config)
+                .await
+                .unwrap();
+            assert!(!backend.has_faults(), "{conditional}");
+            let theirs = told.await.unwrap();
+            for report in [&ours, &theirs] {
+                assert!(report.failures.is_empty(), "{conditional} {report:?}");
+            }
+            assert_eq!(ours.expired + theirs.expired, 1, "{conditional} {ours:?} {theirs:?}");
+            assert_eq!(ours.stale_markers + theirs.stale_markers, 0, "{conditional}");
+            assert_eq!(value(&backend, &cipher, "a").await, None);
+        }
+    }
+}
+
+/// Both counted it.
+#[tokio::test]
+async fn a_stale_marker_that_two_sweeps_drop_at_once_counts_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = due_entry(dir.path()).await;
+    let marker = due_marker(&backend).await;
+    // Which leaves the marker of the earlier deadline behind.
+    let refusing = NoConditionalDelete(Arc::clone(&backend));
+    set_expiry(&refusing, &cipher, &SESSIONS, "a", at(9_000)).await.unwrap();
+    let (whole_sweep, told) = other_sweep(&backend, &cipher, true, hard());
+    backend.next(Op::DeleteCas, &marker, whole_sweep);
+
+    let ours = sweep(&backend, &cipher, &hard()).await.unwrap();
+    assert!(!backend.has_faults());
+    let theirs = told.await.unwrap();
+    assert_eq!((ours.stale_markers, theirs.stale_markers), (0, 1));
+    assert_eq!(value(&backend, &cipher, "a").await, Some(1));
+}
+
 /// It was counted as an entry that the sweep had removed.
 #[tokio::test]
 async fn a_due_name_whose_entry_is_already_gone_did_not_expire() {

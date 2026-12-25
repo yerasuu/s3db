@@ -49,7 +49,7 @@ use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, SoftPurge, 
 use crate::error::is_corrupt;
 use crate::naming::validate_path;
 use crate::ordinal;
-use crate::payload::{delete_best_effort, get_record_or_default, open_record};
+use crate::payload::{delete_confirmed, get_record_or_default, open_record};
 use crate::record_format::{RecordFormat, decode_readable};
 use crate::record_keys::{self, Found, Layout, Read, RecordKey, Whose, needs_hashed};
 use anyhow::{Context, Result};
@@ -168,11 +168,17 @@ impl Default for ExpiryConfig {
 #[must_use = "entries that couldn't be expired are only reported in `failures`"]
 pub struct ExpiryReport {
     /// Entries removed, also when it was a sweep that didn't finish that deleted one
-    /// and this one that cleared its markers.
+    /// and this one that cleared its markers. Of several sweeps at once, one counts
+    /// each. None does if somebody gave the name another deadline, or cancelled the one
+    /// it had, right after the entry was deleted and before the sweep was done with it.
     pub expired: u64,
     /// Due markers dropped without removing anything: the entry had been
     /// re-scheduled to a later deadline, was already gone when a sweep first came to
     /// it, or was written after an unfinished sweep began deleting the one before it.
+    ///
+    /// Of several sweeps at once, only the one that drops a marker counts it, which may
+    /// be that of an entry another has just expired. On a store without
+    /// [`Backend::delete_cas`] (R2, MinIO) more than one may count the same.
     pub stale_markers: u64,
     /// Due entries a soft expiry left in place because they can't be decrypted,
     /// so no copy could be kept. Every sweep counts them again and expires them
@@ -435,6 +441,9 @@ impl<'a> DueMarkerSeen<'a> {
     /// What makes that safe is the look at the deadline afterwards. Whoever sets
     /// this one again stores it before renewing the marker, so either the renewal
     /// comes after the delete, or the deadline is seen here and the marker put back.
+    ///
+    /// `Stale` only if it was this call that dropped it, so that of several sweeps one
+    /// counts it. A plain delete doesn't tell, and two may say so.
     async fn drop_stale(
         &self,
         backend: &dyn Backend,
@@ -443,24 +452,30 @@ impl<'a> DueMarkerSeen<'a> {
         deadline: u64,
     ) -> Result<DueMarker> {
         let Some(etag) = &self.etag else {
-            return Ok(DueMarker::Stale);
+            return Ok(DueMarker::Kept);
         };
         match backend.delete_cas(&self.at.key, etag).await {
+            Ok(Cas::Ok) => return Ok(DueMarker::Stale),
             Err(e) if is_permanent(&e) => {}
-            _ => return Ok(DueMarker::Stale),
+            // Were it still there, the next sweep would find it.
+            Ok(Cas::Conflict) | Err(_) => return Ok(DueMarker::Kept),
         }
         match backend.get_uncached(&self.at.key).await {
             Ok((_, current)) if current.as_ref() == Some(etag) => {}
-            _ => return Ok(DueMarker::Stale),
+            _ => return Ok(DueMarker::Kept),
         }
-        delete_best_effort(backend, &self.at.key).await;
+        let dropped = delete_confirmed(backend, &self.at.key).await;
         let in_force = match get_record_or_default::<ReverseMarker>(backend, reverse_key, cipher).await {
             Ok((current, etag)) => etag.is_some() && needs_due_marker(&current, deadline),
             // A marker too many is only stale; one too few is an entry that never expires.
             Err(_) => true,
         };
         if !in_force {
-            return Ok(DueMarker::Stale);
+            return Ok(if dropped.is_ok() {
+                DueMarker::Stale
+            } else {
+                DueMarker::Kept
+            });
         }
         renew_due(backend, cipher, &self.at)
             .await
@@ -827,7 +842,8 @@ pub async fn expire_due(
 enum DueMarker {
     Expired,
     Stale,
-    /// Another sweep or a renewal got in between; the next sweep decides.
+    /// Nothing for this sweep to count: another one or a renewal got in between, or the
+    /// marker couldn't be dropped. If it is still there, the next sweep decides.
     Kept,
     /// Left in place with its deadline and unclaimed.
     Unarchivable,
@@ -1011,7 +1027,13 @@ impl Purge<'_> {
             };
             match outcome {
                 SoftPurge::Confirmed(_) => {
-                    self.drop_markers(&claim_etag).await?;
+                    // Another sweep may have taken the claim over meanwhile and found the
+                    // entry gone. Only one of the two can end it, on every store, so that
+                    // is the one that counts the entry.
+                    if self.end_claim(&claim_etag).await? == Cas::Conflict {
+                        return Ok(DueMarker::Kept);
+                    }
+                    self.drop_due_marker().await?;
                     return Ok(DueMarker::Expired);
                 }
                 SoftPurge::Unconfirmed(e) if is_permanent(&e) => refused = Some(e),
@@ -1073,20 +1095,29 @@ impl Purge<'_> {
     /// `Kept` if the reverse marker is no longer the one `claim_etag` names, or the
     /// deadline has been set again since. The due marker goes last, and only with
     /// the claim: it is the only way a sweep finds a claim that is still there.
+    async fn drop_markers(&self, claim_etag: &str) -> Result<DueMarker> {
+        if self.end_claim(claim_etag).await? == Cas::Conflict {
+            return Ok(DueMarker::Kept);
+        }
+        self.drop_due_marker().await
+    }
+
+    /// Removes the reverse marker that `claim_etag` names. Of several sweeps with the
+    /// same claim, or one taken over from another, only one gets [`Cas::Ok`].
     ///
     /// Without conditional deletes the claim is ended as [`clear_expiry`] cancels a
     /// deadline. Left there, every later sweep would take it over and fail again.
-    async fn drop_markers(&self, claim_etag: &str) -> Result<DueMarker> {
-        let (backend, cipher) = (self.backend, self.cipher);
-        let dropped = match backend.delete_cas(&self.reverse.key, claim_etag).await {
-            Err(e) if is_permanent(&e) => put_cleared(backend, cipher, &self.reverse, claim_etag).await?,
-            outcome => outcome?,
-        };
-        if dropped == Cas::Conflict {
-            return Ok(DueMarker::Kept);
+    async fn end_claim(&self, claim_etag: &str) -> Result<Cas> {
+        match self.backend.delete_cas(&self.reverse.key, claim_etag).await {
+            Err(e) if is_permanent(&e) => put_cleared(self.backend, self.cipher, &self.reverse, claim_etag).await,
+            outcome => outcome,
         }
+    }
+
+    /// Only after [`Self::end_claim`].
+    async fn drop_due_marker(&self) -> Result<DueMarker> {
         self.due_marker
-            .drop_stale(backend, cipher, &self.reverse.key, self.deadline)
+            .drop_stale(self.backend, self.cipher, &self.reverse.key, self.deadline)
             .await
     }
 }

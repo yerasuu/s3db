@@ -533,9 +533,11 @@ async fn expire_due_does_not_destroy_a_renewal_that_races_the_sweep() {
         .await
         .unwrap();
 
+    // The renewal has dropped the marker of the old deadline itself, so there is none
+    // for the sweep to count.
     assert_eq!(
         (report.expired, report.stale_markers),
-        (0, 1),
+        (0, 0),
         "the sweep must back off once its claim loses the race: {report:?}"
     );
     assert!(

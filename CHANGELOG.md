@@ -814,6 +814,12 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   conditional deletes (R2, MinIO) the tombstone says who is removing it, which takes one
   more write for each one removed. If that call fails or dies halfway, whoever comes next
   removes the tombstone, and doesn't count it or answer `true` for it.
+- Of several `expire_due` at the same time, only one counts an entry in
+  `ExpiryReport::expired`, on every store. All of them could. None does if the name is
+  given another deadline, or its deadline is cancelled, just as the sweep finishes. Of a
+  due marker dropped by one of them, the others no longer count it in `stale_markers`,
+  nor does a sweep that failed to drop it. On a store without conditional deletes (R2,
+  MinIO) more than one still may.
 - Old tombstones are removed on stores without conditional deletes too (R2, MinIO), by
   `gc::sweep` and `Collection::forget_tombstone`. Every delete of a name wrote the same
   key there, so none could be removed safely, and each stayed for good with a warning in
