@@ -31,18 +31,20 @@ impl Queued {
 }
 
 impl SpooledBackend {
-    /// The writes that a [`Self::recover_pending`] would find, replaying none.
-    pub(crate) async fn queued(&self) -> Result<Queued> {
+    /// The writes that a [`Self::recover_pending`] would find to keys that start with
+    /// `prefix`, replaying none. Those that can't be read are included, as they don't
+    /// say what their key is.
+    pub(crate) async fn queued(&self, prefix: &str) -> Result<Queued> {
         let mut queued = Queued::default();
         if let Some((path, db)) = self.spool.own.get() {
-            let outcome = self.left_in_own(db).await;
+            let outcome = self.left_in_own(db, prefix).await;
             queued.add(path, outcome);
         }
         for (path, modified) in self.spool.orphan_candidates(&mut queued.not_seen).await? {
             match open_if_unlocked(path.clone()).await {
                 Ok(None) => queued.not_seen += 1,
                 Ok(Some(db)) => {
-                    let outcome = left_in_orphan(db).await;
+                    let outcome = left_in_orphan(db, prefix).await;
                     restore_modified(&path, modified).await;
                     queued.add(&path, outcome);
                 }
@@ -59,10 +61,13 @@ impl SpooledBackend {
 
     /// Waits for the calls that have an intent here to end: every write in progress
     /// has one, so a backend in use would otherwise hardly ever be without any.
-    async fn left_in_own(&self, db: &Arc<Database>) -> Result<usize> {
+    async fn left_in_own(&self, db: &Arc<Database>, prefix: &str) -> Result<usize> {
         let scan = pending_in(Arc::clone(db)).await?;
         let mut left = scan.undecodable;
-        for (op_id, _) in scan.pending {
+        for (op_id, pending) in scan.pending {
+            if !pending.key.starts_with(prefix) {
+                continue;
+            }
             let _claim = self.spool.claim_waiting(&op_id).await;
             if pending_one(Arc::clone(db), op_id).await?.is_some() {
                 left += 1;
@@ -72,9 +77,10 @@ impl SpooledBackend {
     }
 }
 
-async fn left_in_orphan(db: Arc<Database>) -> Result<usize> {
+async fn left_in_orphan(db: Arc<Database>, prefix: &str) -> Result<usize> {
     let scan = pending_in(Arc::clone(&db)).await;
     super::close(db).await?;
     let scan = scan?;
-    Ok(scan.pending.len() + scan.undecodable)
+    let pending = scan.pending.iter().filter(|(_, write)| write.key.starts_with(prefix));
+    Ok(pending.count() + scan.undecodable)
 }

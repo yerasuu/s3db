@@ -1,7 +1,7 @@
 //! [`reencrypt`]: what makes a retired key one that nothing needs any more.
 
 use super::rewrites::Rewrites;
-use super::{ENCRYPTION_CONFIG_KEY, KeyRing, set_aside, stored, stream_start};
+use super::{ENCRYPTION_CONFIG_KEY, KeyRing, queue, set_aside, stored, stream_start};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
@@ -102,16 +102,24 @@ pub struct ReencryptReport {
     /// Such files that no key in the ring opens, or that aren't in the form the
     /// spool gives them. Left as they are.
     pub set_aside_unreadable: Vec<PathBuf>,
+    /// Writes that were queued in the spool when this began, whatever key sealed them.
+    /// They are left there, and may land under a retired key later: deliver them with
+    /// [`crate::SpooledBackend::recover_pending`] and run this again. A spool file that
+    /// can't be read counts as one.
+    pub queued: usize,
+    /// The spool files that hold them.
+    pub queued_files: Vec<PathBuf>,
 }
 
 impl ReencryptReport {
     /// `true` when every object in the bucket is under the active key, and so is
-    /// every write that this backend's spool set aside.
+    /// every write that this backend's spool set aside, with none left in its queue.
     pub fn is_complete(&self) -> bool {
         self.skipped.is_empty()
             && self.unreadable.is_empty()
             && self.set_aside_skipped.is_empty()
             && self.set_aside_unreadable.is_empty()
+            && self.queued == 0
     }
 }
 
@@ -182,10 +190,13 @@ impl ReencryptReport {
 /// applies to the size of the file, a third more than its value.
 ///
 /// **What else isn't in the bucket isn't covered**: the rows in the local log of an
-/// [`crate::lsm::Table`], and writes waiting in a spool. Flush every table and
-/// let the spools drain before forgetting a key.
+/// [`crate::lsm::Table`], and writes waiting in a spool. Those of the spool under
+/// `backend` are only counted, once the writes in progress through it have ended.
+/// Flush every table and let the spools drain before forgetting a key.
 pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: u64) -> Result<ReencryptReport> {
     let cipher = ring.cipher()?;
+    // Before listing: one delivered from then on isn't in the list.
+    let queued = queue::look(backend, "").await?;
     let listed_at_ms = now_ms();
     let objects = backend.list_prefix("").await?;
     let mut rewrites = Rewrites::default();
@@ -209,6 +220,8 @@ pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: 
     let kept = rewrites.keep_deletes_owed(backend, &cipher).await;
     let mut report = report?;
     kept?;
+    report.queued = queued.writes;
+    report.queued_files = queued.files;
     set_aside::reencrypt(backend, ring, &cipher, max_object_bytes, &mut report).await?;
     Ok(report)
 }

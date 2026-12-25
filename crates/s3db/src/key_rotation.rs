@@ -78,6 +78,7 @@ use crate::encryption_conf::{
 use crate::error::ErrorKind;
 use crate::fingerprint::{BucketFingerprint, KeyDigest};
 use crate::payload::{get_json_plain, put_json_plain};
+use crate::spool::Queued;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -86,6 +87,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use zeroize::Zeroizing;
 
+mod queue;
 mod reencrypt;
 mod rewrites;
 mod set_aside;
@@ -671,6 +673,12 @@ pub struct KeyUsageReport {
     /// spool gives them. The latter are here whatever prefix was scanned, as they
     /// don't say what their key is.
     pub set_aside_unreadable: Vec<PathBuf>,
+    /// Writes queued in the spool when the scan began, whatever key sealed them: they
+    /// may land at any time, and [`forget_key`] refuses over any of them. A spool file
+    /// that can't be read counts as one, whatever prefix was scanned.
+    pub queued: usize,
+    /// The spool files that hold them.
+    pub queued_files: Vec<PathBuf>,
 }
 
 impl KeyUsageReport {
@@ -681,6 +689,7 @@ impl KeyUsageReport {
             && self.unreadable.is_empty()
             && self.set_aside_under_this_key.is_empty()
             && self.set_aside_unreadable.is_empty()
+            && self.queued == 0
     }
 }
 
@@ -692,9 +701,10 @@ impl KeyUsageReport {
 /// crate is sealed: entries and all the records around them, indexes, blobs,
 /// backups, [`Cipher::seal_stream`] objects and LSM SSTables, whose blocks and
 /// footer are checked one by one. `.conf/encryption.json` isn't encrypted and
-/// isn't counted. The writes that a spool set aside are checked too if it is the
-/// one under `backend`, as for [`reencrypt`]. No other data outside the bucket is
-/// seen: the local log of an [`crate::lsm::Table`] and writes waiting in a spool.
+/// isn't counted. The writes that a spool set aside are checked too, and the queued
+/// ones counted, if it is the one under `backend`, as for [`reencrypt`]. It waits for
+/// the writes in progress through `backend` to end. No other data outside the bucket is
+/// seen: the local log of an [`crate::lsm::Table`] and the spools of other backends.
 ///
 /// Genuinely expensive: unlike a metadata lookup, there is no stored
 /// marker of which key sealed a given object (AEAD ciphertext carries no
@@ -713,14 +723,28 @@ pub async fn scan_key_usage(
     if !ring.retired.iter().any(|(id, _)| id == key_id) {
         crate::error::fail!(NotFound, "{key_id} isn't a retired key this KeyRing knows about");
     }
-    usage(backend, ring, key_id, prefix).await
+    let queued = queue::look(backend, prefix).await?;
+    usage(backend, ring, key_id, prefix, queued).await
 }
 
 /// [`scan_key_usage`], also for a key this ring no longer holds. What needs it
 /// can't be told from what is damaged then, and is counted as unreadable.
-async fn usage(backend: &dyn Backend, ring: &KeyRing, key_id: &str, prefix: &str) -> Result<KeyUsageReport> {
+///
+/// `queued` was looked at before, because a sweep moves those writes to where this
+/// looks: the other way round, one in between would be in neither place.
+async fn usage(
+    backend: &dyn Backend,
+    ring: &KeyRing,
+    key_id: &str,
+    prefix: &str,
+    queued: Queued,
+) -> Result<KeyUsageReport> {
     let (others, own) = ring.split_off(key_id)?;
-    let mut report = KeyUsageReport::default();
+    let mut report = KeyUsageReport {
+        queued: queued.writes,
+        queued_files: queued.files,
+        ..KeyUsageReport::default()
+    };
     for (key, size) in backend.list_prefix(prefix).await? {
         if key == ENCRYPTION_CONFIG_KEY {
             continue;
@@ -803,9 +827,10 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
     if etag.is_none() || without_key(ring, config, key_id)?.is_none() {
         return Ok(());
     }
-    // Before the bucket and the writes set aside, which is where a sweep moves them.
-    ensure_nothing_queued(backend, key_id).await?;
-    let report = usage(backend, ring, key_id, "").await?;
+    let queued = queue::look(backend, "").await?;
+    // Before going over the bucket, which may take long.
+    queue::ensure_empty(&queued, key_id)?;
+    let report = usage(backend, ring, key_id, "", queued).await?;
     if !report.is_unused() {
         let example = report.unreadable.first();
         let mut set_aside = String::new();
@@ -834,29 +859,6 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
         );
     }
     forget_key_unchecked(backend, ring, key_id).await
-}
-
-/// Refuses while the spool under `backend` owes the store a write, which may be
-/// sealed under `key_id` and isn't in the bucket for [`usage`] to find.
-async fn ensure_nothing_queued(backend: &dyn Backend, key_id: &str) -> Result<()> {
-    let Some(spool) = backend.as_spool() else {
-        return Ok(());
-    };
-    let queued = spool.queued().await?;
-    if let Some(path) = queued.files.first() {
-        bail!(
-            "refusing to forget {key_id}: at least {} writes are still queued in its spool, in {} files ({}, for \
-             one). Deliver them with SpooledBackend::recover_pending, then run reencrypt; a file that can't be \
-             read has to be moved elsewhere. forget_key_unchecked skips this check",
-            queued.writes,
-            queued.files.len(),
-            path.display()
-        );
-    }
-    if queued.not_seen > 0 {
-        tracing::warn!(target: "s3db::key_rotation", key_id, files = queued.not_seen, "spool files in use or just modified weren't checked for queued writes");
-    }
-    Ok(())
 }
 
 /// [`forget_key`] without looking at a single object or file. **Whatever still

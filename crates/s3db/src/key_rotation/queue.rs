@@ -1,0 +1,33 @@
+//! The writes still queued in a spool (see [`crate::spool`]). They aren't in the bucket
+//! yet, so going over it doesn't find them, but they may be sealed under any key.
+
+use crate::backend::Backend;
+use crate::spool::Queued;
+use anyhow::{Result, bail};
+
+/// What the spool under `backend` owes the store at keys that start with `prefix`.
+pub(super) async fn look(backend: &dyn Backend, prefix: &str) -> Result<Queued> {
+    let Some(spool) = backend.as_spool() else {
+        return Ok(Queued::default());
+    };
+    let queued = spool.queued(prefix).await?;
+    if queued.not_seen > 0 {
+        tracing::warn!(target: "s3db::key_rotation", files = queued.not_seen, "spool files in use or just modified weren't checked for queued writes");
+    }
+    Ok(queued)
+}
+
+/// Refuses to forget `key_id` over any write, which may be sealed under it.
+pub(super) fn ensure_empty(queued: &Queued, key_id: &str) -> Result<()> {
+    if let Some(path) = queued.files.first() {
+        bail!(
+            "refusing to forget {key_id}: at least {} writes are still queued in its spool, in {} files ({}, for \
+             one). Deliver them with SpooledBackend::recover_pending, then run reencrypt; a file that can't be \
+             read has to be moved elsewhere. forget_key_unchecked skips this check",
+            queued.writes,
+            queued.files.len(),
+            path.display()
+        );
+    }
+    Ok(())
+}

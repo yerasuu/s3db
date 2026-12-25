@@ -276,3 +276,56 @@ async fn a_spool_file_in_use_elsewhere_does_not_block_forgetting() {
         .await
         .unwrap();
 }
+
+/// What `forget_key` would refuse over is not reported as fine beforehand, nor is a
+/// bucket finished while a write under the old key may still land in it.
+#[tokio::test]
+async fn queued_writes_count_as_needing_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, old, old_cipher) = rotated(dir.path()).await;
+    let root = dir.path().join("spool");
+    let file = abandon_a_write(&store, &root, sealed(&old_cipher)).await;
+    age(&file);
+    let backend = SpooledBackend::new(store.clone(), &root);
+
+    assert!(!scan_key_usage(&backend, &ring, &old, "").await.unwrap().is_unused());
+    assert!(
+        !scan_key_usage(&backend, &ring, &old, "notes/")
+            .await
+            .unwrap()
+            .is_unused()
+    );
+    assert!(
+        scan_key_usage(&backend, &ring, &old, "users/")
+            .await
+            .unwrap()
+            .is_unused()
+    );
+    assert!(!reencrypt(&backend, &ring, NO_LIMIT).await.unwrap().is_complete());
+    assert_eq!(store.get(KEY).await.unwrap().1, None, "looking delivers nothing");
+
+    assert_eq!(backend.recover_pending().await.unwrap().resolved, 1);
+    let report = reencrypt(&backend, &ring, NO_LIMIT).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    let usage = scan_key_usage(&backend, &ring, &old, "").await.unwrap();
+    assert!(usage.is_unused(), "{usage:?}");
+}
+
+/// It doesn't say which keys it holds, so it is reported whatever was scanned.
+#[tokio::test]
+async fn a_spool_file_that_cannot_be_read_counts_for_every_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, old, _) = rotated(dir.path()).await;
+    let root = dir.path().join("spool");
+    std::fs::create_dir(&root).unwrap();
+    let damaged = root.join("damaged.redb");
+    std::fs::write(&damaged, b"not a database").unwrap();
+    age(&damaged);
+    let backend = SpooledBackend::new(store, &root);
+    assert!(
+        !scan_key_usage(&backend, &ring, &old, "users/")
+            .await
+            .unwrap()
+            .is_unused()
+    );
+}

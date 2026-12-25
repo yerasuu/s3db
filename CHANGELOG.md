@@ -436,6 +436,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   `SpooledBackend::recover_pending` first. Files that another backend has open or that
   changed in the last minute can't be checked: the log warns of them.
   `forget_key_unchecked` still checks nothing.
+- `scan_key_usage` and `reencrypt` count those queued writes too, in the new fields
+  `KeyUsageReport::{queued, queued_files}` and `ReencryptReport::{queued, queued_files}`.
+  `is_unused` and `is_complete` are `false` while there are any: `is_unused` could be
+  `true` for a key that `forget_key` then refused to forget.
 - A sweep that adopted a spool file and couldn't deliver all of it made the file
   look new, so sweeps in the following minute left it out. They now count and
   retry it.
