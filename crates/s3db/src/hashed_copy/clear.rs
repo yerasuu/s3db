@@ -1,7 +1,7 @@
 //! `clear_unhashed`: deleting what an index holds outside its hashed names, one
 //! entry at a time and only what the hashed index is seen to have too.
 
-use super::{HashedCopy, PAGE_KEYS, Shape, indexed_value};
+use super::{HashedCopy, PAGE_KEYS, Shape, indexed_value, other_segment};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::collection::MAX_UPDATE_ATTEMPTS;
@@ -34,7 +34,9 @@ pub struct UnhashedClearReport {
     /// Keys of entries whose value the hashed index has with something else
     /// stored for it.
     pub conflicts: Vec<String>,
-    /// Keys that aren't entries of this index as described, or don't open.
+    /// Keys that aren't entries of this index as described, or don't open, and
+    /// those whose name is that of two values, one of them typed, unless the
+    /// hashed index has both.
     pub skipped: Vec<String>,
 }
 
@@ -180,6 +182,16 @@ pub(crate) struct Clear<'a> {
     cipher: &'a Cipher,
 }
 
+/// Whether the name of an old entry says which value it is of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Names {
+    /// It is of the one `from` gives it to.
+    Certain,
+    /// Typed keys are base64 in an index of [`Segment::Raw`] too, so a name that
+    /// decodes can be the text or the encoded bytes.
+    Mixed,
+}
+
 impl<'a> Clear<'a> {
     /// Fails unless `segment` is the bucket's current hashed one.
     pub(crate) async fn new(
@@ -227,7 +239,8 @@ impl<'a> Clear<'a> {
     pub(crate) async fn run(&self, known: &[u8]) -> Result<UnhashedClearReport> {
         self.require_known(known).await?;
         let mut report = UnhashedClearReport::default();
-        let mut earlier = self.clear_plain(&mut report).await?;
+        let names = self.names().await?;
+        let mut earlier = self.clear_plain(names, &mut report).await?;
         if !earlier.is_empty() {
             self.compare_with_current(&mut earlier).await?;
             for (directory, secret) in earlier {
@@ -263,7 +276,7 @@ impl<'a> Clear<'a> {
             shape,
         };
         let old = from.directory(root, kind);
-        let other = copy.other_segment();
+        let other = other_segment(from);
         if !copy.has_entry(self.backend, self.cipher, &old, from, known).await?
             && copy.has_entry(self.backend, self.cipher, &old, &other, known).await?
         {
@@ -275,6 +288,39 @@ impl<'a> Clear<'a> {
             );
         }
         Ok(())
+    }
+
+    /// Whether the index can hold text and typed keys side by side. Always when
+    /// it is said to be raw, since nothing stored tells the two apart; when it is
+    /// said to be base64, if an entry has a name that isn't.
+    async fn names(&self) -> Result<Names> {
+        // Only a `SecondaryIndex` takes typed keys.
+        if !matches!(self.layout, Layout::Flat(Shape::Pointers)) {
+            return Ok(Names::Certain);
+        }
+        if matches!(self.from, Segment::Raw) {
+            return Ok(Names::Mixed);
+        }
+        let old = self.from.directory(self.root, self.kind);
+        let mut after: Option<String> = None;
+        loop {
+            let page = self.backend.list_page(&old, after.as_deref(), PAGE_KEYS).await?;
+            for (key, _size) in &page.entries {
+                let is_text = key
+                    .strip_prefix(&old)
+                    .filter(|name| !name.starts_with('.'))
+                    .and_then(|name| self.layout.split(name))
+                    .is_some_and(|(encoded, _)| indexed_value(self.from, encoded).is_none());
+                // It has to open: anybody who can write to the bucket can add a name.
+                if is_text && matches!(self.read(key).await?, Held::Entry { .. }) {
+                    return Ok(Names::Mixed);
+                }
+            }
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => return Ok(Names::Certain),
+            }
+        }
     }
 
     /// Whether the hashed index has an entry of `value`.
@@ -315,7 +361,7 @@ impl<'a> Clear<'a> {
     /// Deletes the entries that aren't hashed and have their hashed twin, each
     /// right after looking.
     /// Returns those of other secrets, which say nothing of their value.
-    async fn clear_plain(&self, report: &mut UnhashedClearReport) -> Result<BTreeMap<String, Earlier>> {
+    async fn clear_plain(&self, names: Names, report: &mut UnhashedClearReport) -> Result<BTreeMap<String, Earlier>> {
         let all = format!("{}/{}/", self.root, self.kind);
         let keep = self.segment.directory(self.root, self.kind);
         let mut earlier = BTreeMap::<String, Earlier>::new();
@@ -339,7 +385,7 @@ impl<'a> Clear<'a> {
                 } else if self.layout.is_epoch(name) {
                     epoch = Some(key);
                 } else {
-                    self.clear_entry(&key, name, report).await?;
+                    self.clear_entry(&key, name, names, report).await?;
                 }
             }
             match page.next_after {
@@ -360,9 +406,9 @@ impl<'a> Clear<'a> {
     /// Deletes `key` if the hashed index has the same, or reports it. Compares
     /// again what was written since it was read: a claim or a release made in
     /// the old layout is not in the hashed one.
-    async fn clear_entry(&self, key: &str, name: &str, report: &mut UnhashedClearReport) -> Result<()> {
+    async fn clear_entry(&self, key: &str, name: &str, names: Names, report: &mut UnhashedClearReport) -> Result<()> {
         for _ in 0..MAX_UPDATE_ATTEMPTS {
-            let etag = match self.twin(key, name).await? {
+            let etag = match self.twin(key, name, names).await? {
                 Twin::Same { etag } => etag,
                 Twin::Gone => return Ok(()),
                 Twin::Missing => {
@@ -410,14 +456,14 @@ impl<'a> Clear<'a> {
         Ok(())
     }
 
-    async fn twin(&self, key: &str, name: &str) -> Result<Twin> {
+    async fn twin(&self, key: &str, name: &str, names: Names) -> Result<Twin> {
         let entry = self
             .layout
             .split(name)
             // No value starts with a `.`.
             .filter(|_| !name.starts_with('.'))
-            .and_then(|(encoded, rest)| Some((indexed_value(self.from, encoded)?, rest)));
-        let Some((value, rest)) = entry else {
+            .and_then(|(encoded, rest)| Some((encoded, indexed_value(self.from, encoded)?, rest)));
+        let Some((encoded, value, rest)) = entry else {
             return Ok(Twin::Unknown);
         };
         let (old, etag) = match self.read(key).await? {
@@ -426,11 +472,21 @@ impl<'a> Clear<'a> {
             Held::Nothing => return Ok(Twin::Gone),
             Held::Unreadable => return Ok(Twin::Unknown),
         };
-        Ok(match self.read(&self.hashed_key(&value, rest)).await? {
+        let twin = match self.read(&self.hashed_key(&value, rest)).await? {
             Held::Entry { plain, .. } if plain == old => Twin::Same { etag },
             Held::Entry { .. } | Held::Unreadable => Twin::Different,
             Held::Nothing | Held::Reservation { .. } => Twin::Missing,
-        })
+        };
+        // A copy hashes the name as `from` reads it, so the twin of an entry it
+        // read wrong is there and holds the same, and no lookup finds it.
+        if matches!(twin, Twin::Same { .. })
+            && names == Names::Mixed
+            && let Some(other) = indexed_value(&other_segment(self.from), encoded)
+            && !matches!(self.read(&self.hashed_key(&other, rest)).await?, Held::Entry { plain, .. } if plain == old)
+        {
+            return Ok(Twin::Unknown);
+        }
+        Ok(twin)
     }
 
     async fn note_earlier(
@@ -549,7 +605,7 @@ enum Twin {
     },
     Missing,
     Different,
-    /// The old key says nothing that could be looked for.
+    /// The old key says nothing that could be looked for, or not for sure what.
     Unknown,
     /// Deleted since the listing.
     Gone,

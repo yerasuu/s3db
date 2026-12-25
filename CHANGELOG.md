@@ -942,7 +942,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   index has as many that hold the same. An old entry written again while this runs
   isn't deleted with what it holds now, except on a store without conditional
   deletes (R2, MinIO) if that happens right before its delete. It makes one delete
-  request per entry.
+  request per entry. In a `SecondaryIndex` under `Segment::Raw`, an entry whose name
+  is also valid base64 (a UUID, for one) may be of a typed key that was copied as a
+  text: it stays, in `skipped`, unless the hashed index has it as both. An index that
+  mixes texts and typed keys gets there with two copies, one from each segment.
 - `IndexHasher::begin_rehash`, `complete_rehash`, `abandon_rehash` and
   `rehash_pending` replace the secret, for after a data key leaked: the indexes
   are made again under the new one in a directory of their own (`.h1-2/`) while

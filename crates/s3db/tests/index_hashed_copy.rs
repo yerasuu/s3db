@@ -1148,3 +1148,90 @@ async fn a_claim_made_behind_the_listing_keeps_the_epoch_of_a_sharded_index() {
         );
     }
 }
+
+const MAIL: &str = "ana@example.org";
+/// Also the base64 of three bytes.
+const ROLE: &str = "user";
+const ID: u64 = 7;
+const BYTES: &[u8] = &[200; 9];
+
+/// Texts and typed keys side by side. Returns their keys, in that order.
+async fn claim_mixed(b: &Bucket, old: &SecondaryIndex) -> [String; 4] {
+    for text in [MAIL, ROLE] {
+        assert!(old.claim_once(b, &cipher(), text, &1u32).await.unwrap());
+    }
+    assert!(old.claim_once_typed(b, &cipher(), &ID, &1u32).await.unwrap());
+    assert!(old.claim_once_typed(b, &cipher(), BYTES, &1u32).await.unwrap());
+    [
+        old.key(MAIL).unwrap(),
+        old.key(ROLE).unwrap(),
+        old.key_typed(&ID),
+        old.key_typed(BYTES),
+    ]
+}
+
+/// The copy hashed the names of the typed keys as if they were texts: it is
+/// complete, holds the same, and no lookup finds them.
+#[tokio::test]
+async fn typed_keys_copied_as_text_are_not_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let old = emails(Segment::Raw);
+    let new = emails(Segment::Hashed(hasher(&b).await));
+    let [_mail, role, id, bytes] = claim_mixed(&b, &old).await;
+    let copied = new.copy_to_hashed(&b, &c, Segment::Raw, MAIL).await.unwrap();
+    assert!(copied.is_complete(), "{copied:?}");
+    assert_eq!(new.resolve_typed::<u32>(&b, &c, &ID).await.unwrap().0, None);
+
+    let report = new.clear_unhashed(&b, &c, Segment::Raw, MAIL).await.unwrap();
+    assert_eq!(old.resolve_typed::<u32>(&b, &c, &ID).await.unwrap().0, Some(1));
+    assert_eq!(old.resolve_typed::<u32>(&b, &c, BYTES).await.unwrap().0, Some(1));
+    // Nor the text that could be one of them.
+    let mut skipped = report.skipped;
+    skipped.sort();
+    let mut expected = [role, id, bytes];
+    expected.sort();
+    assert_eq!((report.deleted, skipped), (1, expected.to_vec()));
+}
+
+/// The other way round, given away by the text that isn't base64.
+#[tokio::test]
+async fn text_copied_as_typed_keys_is_not_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let old = emails(Segment::Raw);
+    let new = emails(Segment::Hashed(hasher(&b).await));
+    let mut expected = claim_mixed(&b, &old).await;
+    let copied = new.copy_to_hashed(&b, &c, Segment::Base64, &ID).await.unwrap();
+    assert_eq!(copied.skipped, [expected[0].clone()]);
+    assert_eq!(new.resolve::<u32>(&b, &c, ROLE).await.unwrap().0, None);
+
+    let report = new.clear_unhashed(&b, &c, Segment::Base64, &ID).await.unwrap();
+    assert_eq!(old.resolve::<u32>(&b, &c, ROLE).await.unwrap().0, Some(1));
+    let mut skipped = report.skipped;
+    skipped.sort();
+    expected.sort();
+    assert_eq!((report.deleted, skipped), (0, expected.to_vec()));
+}
+
+#[tokio::test]
+async fn an_index_that_mixes_text_and_typed_keys_is_cleared_after_both_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let old = emails(Segment::Raw);
+    let new = emails(Segment::Hashed(hasher(&b).await));
+    let _ = claim_mixed(&b, &old).await;
+    let _ = new.copy_to_hashed(&b, &c, Segment::Raw, MAIL).await.unwrap();
+    let _ = new.copy_to_hashed(&b, &c, Segment::Base64, &ID).await.unwrap();
+
+    let report = new.clear_unhashed(&b, &c, Segment::Raw, MAIL).await.unwrap();
+    assert!(report.is_complete() && report.deleted == 4, "{report:?}");
+    for text in [MAIL, ROLE] {
+        assert_eq!(new.resolve::<u32>(&b, &c, text).await.unwrap().0, Some(1), "{text}");
+    }
+    assert_eq!(new.resolve_typed::<u32>(&b, &c, &ID).await.unwrap().0, Some(1));
+    assert_eq!(new.resolve_typed::<u32>(&b, &c, BYTES).await.unwrap().0, Some(1));
+}

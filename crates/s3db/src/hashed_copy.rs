@@ -79,9 +79,13 @@ impl SecondaryIndex {
     /// the entries made as its own was, and for no others.
     ///
     /// Entries made with `claim_once_typed` are base64 whatever the segment
-    /// was: for an index that only has those, pass [`Segment::Base64`]. One
-    /// under [`Segment::Raw`] that mixes them with `&str` values can't be told
-    /// apart and is not for this, whatever `known` is.
+    /// was: for an index that only has those, pass [`Segment::Base64`]. In one
+    /// under [`Segment::Raw`] that mixes them with `&str` values the two can't
+    /// be told apart, so it takes two copies: from [`Segment::Raw`] with a text
+    /// as `known`, and from [`Segment::Base64`] with a typed key, whose report
+    /// has the texts that don't decode as `skipped`. Either one alone misses
+    /// values that the report doesn't tell of. Each entry whose name decodes
+    /// also gets a hashed one that nothing looks for.
     ///
     /// # Errors
     ///
@@ -123,6 +127,15 @@ impl SecondaryIndex {
     ///   value resolves here to the same. One released or claimed again since
     ///   the application uses this index is kept and reported: don't copy again
     ///   to make up for it, that would bring back what was released.
+    /// - Under [`Segment::Raw`], a name that is also valid base64 may be a text or
+    ///   the key of a `claim_once_typed`, copied wrong as if it were a text. It is
+    ///   deleted only when this index has both, which takes the two copies that
+    ///   [`Self::copy_to_hashed`] describes, and is otherwise in
+    ///   [`UnhashedClearReport::skipped`]. That includes every UUID and
+    ///   the usual hexadecimal digests: if the index never had a typed key,
+    ///   [`Backend::delete_many`] takes them once this index was seen to have them.
+    ///   The same goes for [`Segment::Base64`] when some entry has a name that
+    ///   isn't base64. If all of them are, it can't tell a text from a typed key.
     /// - An entry of an earlier secret, after a rehash or an abandoned one, doesn't
     ///   say its value (and `from` doesn't matter for it). It is deleted when this
     ///   index has at least as many entries that hold the same, so an index
@@ -302,7 +315,7 @@ impl<'a> HashedCopy<'a> {
         if self.has_entry(backend, cipher, old, self.from, known).await? {
             return Ok(());
         }
-        let other = self.other_segment();
+        let other = other_segment(self.from);
         // The value itself stays out of the message, which may be logged: it is
         // what a hashed index hides.
         let (root, kind, from) = (self.root, self.kind, self.from);
@@ -320,14 +333,6 @@ impl<'a> HashedCopy<'a> {
              or a MultiIndex, and that the value is in it, written as the application passes it. An index with no \
              entries, or cleared already, has nothing to copy"
         );
-    }
-
-    /// The one `from` can be mistaken for.
-    fn other_segment(&self) -> Segment {
-        match self.from {
-            Segment::Raw => Segment::Base64,
-            _ => Segment::Raw,
-        }
     }
 
     /// Whether `value` has an entry in `old` under the name `segment` gives it.
@@ -403,6 +408,14 @@ impl<'a> HashedCopy<'a> {
             );
         }
         Ok(())
+    }
+}
+
+/// The one `from` can be mistaken for.
+fn other_segment(from: &Segment) -> Segment {
+    match from {
+        Segment::Raw => Segment::Base64,
+        _ => Segment::Raw,
     }
 }
 
