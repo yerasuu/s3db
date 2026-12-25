@@ -863,6 +863,11 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 
 - A value nested too deeply is `ErrorKind::InvalidInput` when it is written and
   `ErrorKind::Corrupt` when a stored one is read, instead of `ErrorKind::Other`.
+- Migrations: a `.schema.json` that opens but has the wrong shape, and an entry
+  that can't be opened or decoded as `Old`, are `ErrorKind::Corrupt`.
+  `migrate_history` refusing to run out of order (before `migrate_entries`, after a
+  later version, or over older archives) is `ErrorKind::InvalidInput`, and a cursor
+  of s3db 0.6.3 or older that can't be resumed is `ErrorKind::Conflict`.
 
 ### New APIs
 

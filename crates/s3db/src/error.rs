@@ -79,6 +79,11 @@ impl ErrorKind {
         let mut layer = err;
         let mut permanent = None;
         loop {
+            // Looked for first: a `Tagged` below it hides nothing above itself,
+            // so one that is found is the outer of the two.
+            if let Some(classified) = layer.downcast_ref::<Classified>() {
+                return classified.kind;
+            }
             if let Some(tagged) = layer.downcast_ref::<Tagged>() {
                 return tagged.kind;
             }
@@ -104,6 +109,28 @@ impl ErrorKind {
     #[must_use]
     pub fn tag(self, err: anyhow::Error) -> anyhow::Error {
         anyhow::Error::new(Tagged { error: err, kind: self })
+    }
+
+    /// [`Self::tag`] as a layer of context. For an error from a decoder or the
+    /// like, whose own type a caller may downcast to: a tag would hide it.
+    pub(crate) fn context(self, err: impl Into<anyhow::Error>, message: impl Into<String>) -> anyhow::Error {
+        err.into().context(Classified {
+            kind: self,
+            message: message.into(),
+        })
+    }
+}
+
+/// A message of context that also says the [`ErrorKind`].
+#[derive(Debug)]
+struct Classified {
+    kind: ErrorKind,
+    message: String,
+}
+
+impl std::fmt::Display for Classified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
     }
 }
 

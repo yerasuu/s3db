@@ -4,9 +4,10 @@
 use s3db::backend::{is_permanent, permanent};
 use s3db::backup::delete_backup;
 use s3db::bootstrap::{get_or_create_cipher, open_cipher};
+use s3db::migrate::{migrate_entries, migrate_history};
 use s3db::{
     Backend, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy, ErrorKind, LocalBackend, LocalEngine,
-    LocalParams, WriterLease, get_json,
+    LocalParams, Rewrite, WriterLease, get_json, put_json,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -145,6 +146,20 @@ async fn a_bucket_opened_the_wrong_way_is_a_configuration_error() {
     assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "wrong passphrase: {error:#}");
 }
 
+/// Stores `value` at `key` sealed as this crate seals, whatever its shape.
+async fn seal_at<T: serde::Serialize>(backend: &LocalBackend, key: &str, value: &T) {
+    let etag = backend.get(key).await.unwrap().1;
+    let written = put_json(backend, key, value, etag.as_deref(), &cipher()).await;
+    assert_eq!(written.unwrap(), Cas::Ok);
+}
+
+/// Stores bytes at `key` that no cipher sealed.
+async fn damage(backend: &LocalBackend, key: &str) {
+    let etag = backend.get(key).await.unwrap().1;
+    let written = backend.put_cas(key, b"damaged".to_vec(), etag.as_deref()).await;
+    assert_eq!(written.unwrap(), Cas::Ok);
+}
+
 #[track_caller]
 fn assert_kind(error: &anyhow::Error, kind: ErrorKind) {
     assert_eq!(ErrorKind::of(error), kind, "{error:#}");
@@ -173,4 +188,93 @@ async fn a_value_nested_too_deep_is_refused_on_write_and_corrupt_on_read() {
     assert_eq!(written.unwrap(), Cas::Ok);
     let error = NOTES.get::<Value>(&backend, &cipher(), "deep").await.unwrap_err();
     assert_kind(&error, ErrorKind::Corrupt);
+}
+
+fn keep(value: u32) -> anyhow::Result<Rewrite<u32>> {
+    Ok(Rewrite::Write(value))
+}
+
+#[tokio::test]
+async fn a_schema_state_of_the_wrong_shape_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = (backend(dir.path()), cipher());
+    seal_at(&backend, "notes/.schema.json", &"not a state").await;
+    let error = migrate_entries::<u32, u32, _>(&backend, &cipher, &NOTES, 1, "v1", keep)
+        .await
+        .unwrap_err();
+    assert_kind(&error, ErrorKind::Corrupt);
+    assert!(error.downcast_ref::<serde_json::Error>().is_some(), "{error:?}");
+}
+
+#[tokio::test]
+async fn an_entry_a_migration_cannot_read_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = (backend(dir.path()), cipher());
+    seal_at(&backend, "notes/a.json", &"text").await;
+    let error = migrate_entries::<u32, u32, _>(&backend, &cipher, &NOTES, 1, "v1", keep)
+        .await
+        .unwrap_err();
+    assert_kind(&error, ErrorKind::Corrupt);
+    assert!(error.downcast_ref::<rmp_serde::decode::Error>().is_some(), "{error:?}");
+
+    damage(&backend, "notes/a.json").await;
+    let error = migrate_entries::<u32, u32, _>(&backend, &cipher, &NOTES, 1, "v1", keep)
+        .await
+        .unwrap_err();
+    assert_kind(&error, ErrorKind::Corrupt);
+}
+
+#[tokio::test]
+async fn a_history_migration_out_of_order_is_invalid_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = (backend(dir.path()), cipher());
+    let history =
+        async |version| migrate_history::<u32, u32, _>(&backend, &cipher, &NOTES, version, "history", keep).await;
+    let error = history(1).await.unwrap_err();
+    assert_kind(&error, ErrorKind::InvalidInput);
+
+    // An archive from before a migration whose history was never rewritten.
+    assert_eq!(NOTES.put(&backend, &cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
+    let etag = backend.get("notes/a.json").await.unwrap().1;
+    let written = NOTES.put(&backend, &cipher, "a", &2u32, etag.as_deref()).await;
+    assert_eq!(written.unwrap(), Cas::Ok);
+    for version in [1, 2] {
+        let report = migrate_entries::<u32, u32, _>(&backend, &cipher, &NOTES, version, "v", keep).await;
+        assert!(report.unwrap().is_clean());
+    }
+    let error = history(2).await.unwrap_err();
+    assert_kind(&error, ErrorKind::InvalidInput);
+
+    assert!(history(1).await.unwrap().is_clean());
+}
+
+#[tokio::test]
+async fn a_history_migration_behind_one_already_done_is_invalid_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = (backend(dir.path()), cipher());
+    let report = migrate_entries::<u32, u32, _>(&backend, &cipher, &NOTES, 2, "v2", keep).await;
+    assert!(report.unwrap().is_clean());
+    let report = migrate_history::<u32, u32, _>(&backend, &cipher, &NOTES, 2, "v2", keep).await;
+    assert!(report.unwrap().is_clean());
+    let error = migrate_history::<u32, u32, _>(&backend, &cipher, &NOTES, 1, "v1", keep)
+        .await
+        .unwrap_err();
+    assert_kind(&error, ErrorKind::InvalidInput);
+}
+
+#[tokio::test]
+async fn a_cursor_too_old_to_resume_is_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = (backend(dir.path()), cipher());
+    seal_at(&backend, "notes/a.json", &1u32).await;
+    // As 0.6.3 stored it: no `pending`.
+    let state = serde_json::json!({
+        "version": 0, "applied": [],
+        "in_progress": {"version": 1, "name": "v1", "started_at_ms": 1, "last_name": null, "entries_rewritten": 0},
+    });
+    seal_at(&backend, "notes/.schema.json", &state).await;
+    let error = migrate_entries::<u32, u32, _>(&backend, &cipher, &NOTES, 1, "v1", keep)
+        .await
+        .unwrap_err();
+    assert_kind(&error, ErrorKind::Conflict);
 }

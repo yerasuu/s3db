@@ -72,10 +72,11 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
 use crate::clock::now_ms;
 use crate::collection::{Collection, StoredTimes};
+use crate::error::ErrorKind;
 use crate::payload::{encode, get_cached_record, put_json};
 use crate::record_format::RecordFormat;
 use crate::tombstones::{self, Filed};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -259,7 +260,8 @@ impl Stored {
         let page_cursor = stored
             .get("in_progress")
             .is_some_and(|cursor| cursor.is_object() && cursor.get("pending").is_none());
-        let state = serde_json::from_value(stored).with_context(|| format!("{key} is invalid"))?;
+        let state =
+            serde_json::from_value(stored).map_err(|e| ErrorKind::Corrupt.context(e, format!("{key} is invalid")))?;
         Ok(Stored {
             state,
             etag,
@@ -281,7 +283,8 @@ impl Stored {
         let Some(next) = left.first() else {
             return Ok(());
         };
-        bail!(
+        crate::error::fail!(
+            Conflict,
             "{}: the unfinished migration for version {} ({}) was started by s3db 0.6.3 or older, which doesn't record \
              each rewrite: entries from {next:?} on may be migrated already, and resuming would transform them again. \
              Nothing was changed. Finish it with the version that started it, after checking those entries, because \
@@ -611,7 +614,8 @@ where
         ..
     } = stored;
     if let Some(later) = state.history_applied.iter().find(|done| done.version > version) {
-        bail!(
+        crate::error::fail!(
+            InvalidInput,
             "migrate_history: {key} already had its history rewritten for version {} ({}), which is past version \
              {version}",
             later.version,
@@ -621,7 +625,8 @@ where
     // Until then the live entries are still in the old shape, and so is
     // everything they'd be archived as after this pass.
     if state.version < version {
-        bail!(
+        crate::error::fail!(
+            InvalidInput,
             "migrate_history: {key} is at version {}, run migrate_entries for version {version} to the end first",
             state.version
         );
@@ -688,7 +693,8 @@ async fn ensure_no_older_archives(
                 }
             };
             if archived_at_ms.is_none_or(|at| at <= skipped.applied_at_ms) {
-                bail!(
+                crate::error::fail!(
+                    InvalidInput,
                     "migrate_history: {} has archived versions of {name:?} from before version {} ({}), whose history \
                      pass never ran, so they are not in the shape version {version} starts from. Run migrate_history \
                      for version {} first",
@@ -964,7 +970,7 @@ where
         };
         let stored = cipher
             .open(&entry_key, &sealed)
-            .with_context(|| format!("couldn't open {entry_key}"))?;
+            .map_err(|e| ErrorKind::Corrupt.context(e, format!("couldn't open {entry_key}")))?;
         // Before anything else, on every read: a conflict doesn't prove that
         // somebody else wrote. When a write's reply is lost, its retry meets
         // what it stored, and the layer that retried may not manage to tell.
@@ -987,7 +993,8 @@ where
         if attempts == 0 && !pending.new_digests.is_empty() && pending.old_etag != etag {
             tracing::warn!(target: "s3db::migrate", collection = %collection.prefix, name = %crate::redact::name(name), "the entry an interrupted migration stopped at was written since, taking it for one in the old shape");
         }
-        let old = crate::msgpack::from_slice(&stored).with_context(|| format!("{entry_key} is invalid"))?;
+        let old = crate::msgpack::from_slice(&stored)
+            .map_err(|e| ErrorKind::Corrupt.context(e, format!("{entry_key} is invalid")))?;
         let new = match transform(old).with_context(|| format!("migrating {entry_key}"))? {
             Rewrite::Write(new) => encode(&entry_key, &new)?,
             Rewrite::Keep => return Ok(EntryOutcome::Unchanged),
