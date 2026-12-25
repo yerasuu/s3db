@@ -32,13 +32,13 @@ pub enum Step {
     /// removed for certain. Each is stored at its new key and then deleted at the
     /// old one. Afterwards the releases that wrote them can't restore those entries.
     ///
-    /// Cut off between the two, just as the entry is being restored, it can leave a
-    /// tombstone of an entry that is there. That one only shows in
-    /// [`Collection::list_tombstones`]: [`Collection::forget_tombstone`] removes it, or
-    /// [`crate::gc::sweep`] once it is old enough. Not on a store without
-    /// [`Backend::delete_cas`] (R2, MinIO): there the new one counts for nothing until
-    /// the old one was looked at again, and what is left of it goes with the next sweep.
-    /// That and removing the old one take two more writes each.
+    /// The new one counts for nothing until the old one was looked at again, since the
+    /// entry may have been restored meanwhile. Cut off before that, what is left of it goes
+    /// with the next [`crate::gc::sweep`] or is finished by running this again. It takes two
+    /// writes for each one moved, and three on a store without [`Backend::delete_cas`]
+    /// (R2, MinIO).
+    ///
+    /// One that a call had begun to remove there when it died is removed, not moved.
     MoveTombstones,
     /// Writes again, in the current format, each object sealed in one this
     /// release only reads. Afterwards the releases that wrote them can't open

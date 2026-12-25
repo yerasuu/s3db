@@ -8,7 +8,7 @@ use s3db::{Backend, Cipher};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-fn store(backend: Arc<Faulty>, conditional: bool) -> Arc<dyn Backend> {
+pub fn store(backend: Arc<Faulty>, conditional: bool) -> Arc<dyn Backend> {
     if conditional {
         backend
     } else {

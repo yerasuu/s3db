@@ -43,10 +43,12 @@
 //! only one can. The rest delete it all the same, since that one may have died, and say
 //! that it wasn't them.
 //!
-//! [`move_shared`] stores its copy as [`Tombstone::is_provisional`] there, and takes that
-//! back once it has seen that the delete wasn't undone meanwhile. If it dies in between,
-//! the copy counts for nothing: the next run finishes it if the tombstone it is of is
-//! still there, and a sweep removes it if not.
+//! # While a tombstone is moved
+//!
+//! [`move_shared`] stores its copy as [`Tombstone::is_provisional`], and takes that back
+//! once it has seen that the delete wasn't undone meanwhile. If it dies in between, the
+//! copy counts for nothing: the next run finishes it if the tombstone it is of is still
+//! there, and a sweep removes it if not.
 //!
 //! # Who forgot a tombstone that is being moved
 //!
@@ -853,13 +855,11 @@ impl Deletes {
 /// is finished by the next one.
 ///
 /// A restore may remove the tombstone between the read here and the copy, which
-/// would then call a live entry deleted. So the tombstone is looked at again before
-/// it is deleted: if it is gone, so has to be the copy. Unless another run moved it,
-/// and for that no run deletes it without having written the copy itself.
+/// would then call a live entry deleted. So the copy is provisional until the tombstone
+/// has been looked at again, and goes if that is gone.
 ///
-/// With [`Deletes::Plain`] the copy is provisional until that second look, which takes
-/// one more write. With [`Deletes::Conditional`] it isn't, so dying before the look can
-/// leave a copy of a delete that was undone.
+/// That is two writes, and one more with [`Deletes::Plain`], to mark the tombstone: see
+/// the module doc.
 pub(crate) async fn move_shared(backend: &dyn Backend, cipher: &Cipher, key: &str, deletes: Deletes) -> Result<Moved> {
     let Some((prefix, Place::Shared { name })) = parse_key(key) else {
         return Ok(Moved::Left("not where a tombstone is stored"));
@@ -939,45 +939,37 @@ async fn copy_shared(
         ..own.clone()
     };
     let seal = |record: &Tombstone| cipher.seal(own_key, &encode(own_key, record)?, CompressionStrategy::None);
-    let mut is_provisional = mark.is_some();
-    let mut sealed = seal(if is_provisional { &provisional } else { own })?;
+    let mut sealed = seal(&provisional)?;
     if backend.put_cas(own_key, sealed.clone(), None).await? == Cas::Conflict {
         // A sweep or a restore may have got to the copy first.
         let Some(copy) = read(backend, cipher, own_key).await? else {
             return Ok(Copied::Changed);
         };
-        is_provisional = copy.is_provisional();
-        // Written again even as it is, so that a run that stored it and is still going
-        // doesn't take it for its own.
-        sealed = match &copy.record {
-            // It doesn't count yet, also where the store has conditional deletes by now,
-            // and what it is of may have been settled since.
-            Ok(_) if is_provisional => seal(&provisional)?,
-            Ok(record) if record.restore_etag == own.restore_etag => seal(record)?,
+        match &copy.record {
+            Ok(_) if copy.is_provisional() => {}
+            Ok(record) if record.restore_etag == own.restore_etag => return Ok(Copied::Done),
             _ => return Ok(Copied::Blocked("another tombstone of the same moment has its place")),
-        };
+        }
+        // Written again, so that a run that stored it and is still going doesn't take it
+        // for its own, and because what it is of may have been settled since.
+        sealed = seal(&provisional)?;
         if backend.put_cas(own_key, sealed.clone(), copy.etag()).await? == Cas::Conflict {
             return Ok(Copied::Changed);
-        }
-        if !is_provisional {
-            return Ok(Copied::Done);
         }
     }
 
     let is_marked = match (mark, &shared.record, shared.etag()) {
         // It lands only on the tombstone as it was read, so it is a look at it too.
-        (Some(mark), Ok(record), Some(etag)) if is_provisional => {
-            Some(claim(backend, cipher, &shared.key, (record, etag), mark).await? == Cas::Ok)
+        (Some(mark), Ok(record), Some(etag)) => {
+            claim(backend, cipher, &shared.key, (record, etag), mark).await? == Cas::Ok
         }
-        _ => None,
+        _ => false,
     };
-    let looked_at = match is_marked {
-        Some(true) => shared.etag.clone(),
-        _ => backend.get_uncached(&shared.key).await?.1,
+    let looked_at = if is_marked {
+        shared.etag.clone()
+    } else {
+        backend.get_uncached(&shared.key).await?.1
     };
-    if looked_at.is_some() && !is_provisional {
-        return Ok(Copied::Done);
-    }
     let (stored, etag) = backend.get_uncached(own_key).await?;
     // No two sealed objects are the same: another run's isn't taken for this one.
     let ours = etag.filter(|_| stored == sealed);
@@ -988,7 +980,8 @@ async fn copy_shared(
         }
         return Ok(Copied::Undone);
     }
-    let Some(etag) = ours.filter(|_| is_marked.unwrap_or(looked_at.as_deref() == shared.etag())) else {
+    let is_as_read = is_marked || (mark.is_none() && looked_at.as_deref() == shared.etag());
+    let Some(etag) = ours.filter(|_| is_as_read) else {
         return Ok(Copied::Changed);
     };
     // Whoever undoes the delete from here on removes the tombstone and then looks for

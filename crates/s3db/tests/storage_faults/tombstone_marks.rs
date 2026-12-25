@@ -1,7 +1,8 @@
-//! What a tombstone says of itself where the store has no conditional delete: who is
-//! removing it, and that it is a copy nobody has checked yet.
+//! What a tombstone says of itself: where the store has no conditional delete, who is
+//! removing it, and on any store, that it is a copy nobody has checked yet.
 
 use crate::faulty::{Fault, Faulty, Op, Unconditional};
+use crate::tombstone_forgets::store;
 use crate::tombstone_races::{
     ENTRY, HOUR, OWN, SHARED, UNDOING, USERS, back_up, backed_up_and_deleted, deleted_by_v0_7_1, dies, keys,
     move_tombstones, record, sweep_with, undo, value, write,
@@ -27,9 +28,8 @@ async fn deleted(backend: &dyn Backend, cipher: &Cipher, of_v0_7_1: bool) -> Str
 }
 
 async fn forget(backend: &Arc<Faulty>, cipher: &Cipher) -> anyhow::Result<bool> {
-    USERS
-        .forget_tombstone(&Unconditional(backend.clone()), cipher, "a")
-        .await
+    let store = store(backend.clone(), false);
+    USERS.forget_tombstone(store.as_ref(), cipher, "a").await
 }
 
 /// Runs `call` until the fault that [`dies`] made is reached.
@@ -145,8 +145,12 @@ async fn a_removal_whose_replies_are_lost_can_be_repeated() {
     }
 }
 
-/// Stops a move on such a store once its copy is stored and the delete undone.
-async fn move_that_dies(root: &Path, how: &'static str, owed: bool) -> (Arc<Faulty>, Arc<Cipher>) {
+/// Stops a move once its copy is stored and the delete undone.
+async fn move_that_dies(
+    root: &Path,
+    how: &'static str,
+    (conditional, owed): (bool, bool),
+) -> (Arc<Faulty>, Arc<Cipher>) {
     let (backend, cipher) = Faulty::new(root);
     let b = backend.as_ref();
     backed_up_and_deleted(b, &cipher).await;
@@ -164,51 +168,57 @@ async fn move_that_dies(root: &Path, how: &'static str, owed: bool) -> (Arc<Faul
         faulty.next(Op::Get, SHARED, stop);
     };
     backend.next(Op::Put, OWN, Fault::After(Box::pin(meanwhile)));
-    let store = Unconditional(backend.clone());
-    until_it_dies(move_tombstones(&store, &cipher), died).await;
+    let store = store(backend.clone(), conditional);
+    until_it_dies(move_tombstones(store.as_ref(), &cipher), died).await;
     assert_eq!(keys(b).await.len(), 1);
     (backend, cipher)
 }
 
 #[tokio::test]
 async fn an_undone_delete_is_not_listed_when_the_move_of_its_tombstone_dies() {
-    for how in UNDOING {
-        let dir = tempfile::tempdir().unwrap();
-        let (backend, cipher) = move_that_dies(dir.path(), how, false).await;
-        let store = Unconditional(backend.clone());
-        assert_eq!(USERS.list_tombstones(&store, &cipher).await.unwrap(), [], "{how}");
-        assert!(USERS.restore::<u32>(&store, &cipher, "a").await.is_err());
-        assert!(!forget(&backend, &cipher).await.unwrap());
+    for conditional in [true, false] {
+        for how in UNDOING {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher) = move_that_dies(dir.path(), how, (conditional, false)).await;
+            let store = store(backend, conditional);
+            let store = store.as_ref();
+            let listed = USERS.list_tombstones(store, &cipher).await.unwrap();
+            assert_eq!(listed, [], "{conditional}, {how}");
+            assert!(USERS.restore::<u32>(store, &cipher, "a").await.is_err());
+            assert!(!USERS.forget_tombstone(store, &cipher, "a").await.unwrap());
 
-        let report = sweep_with(&store, &cipher, HOUR, HOUR).await;
-        assert!(report.is_complete(), "{report:?}");
-        assert!(keys(&store).await.is_empty());
-        let is_back = how != "forget";
-        assert_eq!(value(&store, &cipher).await, is_back.then_some(1));
+            let report = sweep_with(store, &cipher, HOUR, HOUR).await;
+            assert!(report.is_complete(), "{report:?}");
+            assert!(keys(store).await.is_empty());
+            let is_back = how != "forget";
+            assert_eq!(value(store, &cipher).await, is_back.then_some(1));
+        }
     }
 }
 
 /// The copy says that the delete is owed, and it no longer is.
 #[tokio::test]
 async fn nothing_deletes_a_restored_entry_for_the_copy_of_a_move_that_died() {
-    let dir = tempfile::tempdir().unwrap();
-    let (backend, cipher) = move_that_dies(dir.path(), "restore", true).await;
-    let b = backend.as_ref();
-    let report = check(b, Some(&cipher), &CheckOptions::default()).await.unwrap();
-    assert_eq!(report.of(Issue::PendingDeletes).count(), 0, "{report:?}");
-    let _ = USERS.retry_pending_purge(b, &cipher, "a").await.unwrap();
-    assert_eq!(USERS.list_tombstones(b, &cipher).await.unwrap(), []);
-    let report = sweep_with(b, &cipher, Duration::ZERO, HOUR).await;
-    assert_eq!(report.tombstones_retried, 0);
-    assert!(keys(b).await.is_empty());
-    assert_eq!(value(b, &cipher).await, Some(1));
+    for conditional in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = move_that_dies(dir.path(), "restore", (conditional, true)).await;
+        let b = backend.as_ref();
+        let report = check(b, Some(&cipher), &CheckOptions::default()).await.unwrap();
+        assert_eq!(report.of(Issue::PendingDeletes).count(), 0, "{report:?}");
+        let _ = USERS.retry_pending_purge(b, &cipher, "a").await.unwrap();
+        assert_eq!(USERS.list_tombstones(b, &cipher).await.unwrap(), []);
+        let report = sweep_with(b, &cipher, Duration::ZERO, HOUR).await;
+        assert_eq!(report.tombstones_retried, 0);
+        assert!(keys(b).await.is_empty());
+        assert_eq!(value(b, &cipher).await, Some(1));
+    }
 }
 
 /// Of the sweep itself, between saying that it removes the copy and doing it.
 #[tokio::test]
 async fn a_sweep_that_fails_to_remove_an_abandoned_copy_is_repeated() {
     let dir = tempfile::tempdir().unwrap();
-    let (backend, cipher) = move_that_dies(dir.path(), "restore", false).await;
+    let (backend, cipher) = move_that_dies(dir.path(), "restore", (false, false)).await;
     let store = Unconditional(backend.clone());
     backend.next(Op::Delete, OWN, Fault::Fail);
     let report = sweep_with(&store, &cipher, HOUR, HOUR).await;
@@ -218,113 +228,114 @@ async fn a_sweep_that_fails_to_remove_an_abandoned_copy_is_repeated() {
     assert!(keys(&store).await.is_empty());
 }
 
-/// Every request of a move that it can die at, with nobody else around.
+/// The requests of a move once it has stored its copy, in order.
+fn steps(conditional: bool) -> &'static [&'static str] {
+    if conditional {
+        &["look", "confirm", "delete"]
+    } else {
+        &["mark", "confirm", "delete"]
+    }
+}
+
+/// Applies `fault` to that request of the next move, or to the one that stores its copy.
+fn next_step(backend: &Arc<Faulty>, conditional: bool, step: &str, fault: Fault) {
+    let (op, key) = match step {
+        "copy" => return backend.next(Op::Put, OWN, fault),
+        "look" => (Op::Get, SHARED),
+        "mark" => (Op::Put, SHARED),
+        "confirm" => (Op::Put, OWN),
+        _ if conditional => (Op::DeleteCas, SHARED),
+        _ => (Op::Delete, SHARED),
+    };
+    let faulty = backend.clone();
+    let arm = async move { faulty.next(op, key, fault) };
+    backend.next(Op::Put, OWN, Fault::After(Box::pin(arm)));
+}
+
+/// With nobody else around.
 #[tokio::test]
 async fn a_move_that_dies_anywhere_leaves_the_delete_as_it_was() {
-    let steps = ["look", "confirm", "claim", "delete"];
-    for at in steps {
-        for next in ["move", "restore", "forget", "sweep"] {
-            let dir = tempfile::tempdir().unwrap();
-            let (backend, cipher) = Faulty::new(dir.path());
-            let b = backend.as_ref();
-            deleted(b, &cipher, true).await;
-            let (stop, died) = dies();
-            let faulty = backend.clone();
-            match at {
-                "claim" => backend.next(Op::Put, SHARED, stop),
-                "delete" => backend.next(Op::Delete, SHARED, stop),
-                _ => {
-                    let op = if at == "look" {
-                        (Op::Get, SHARED)
-                    } else {
-                        (Op::Put, OWN)
-                    };
-                    let arm = async move { faulty.next(op.0, op.1, stop) };
-                    backend.next(Op::Put, OWN, Fault::After(Box::pin(arm)));
-                }
-            }
-            let store = Unconditional(backend.clone());
-            until_it_dies(move_tombstones(&store, &cipher), died).await;
-            assert_eq!(keys(b).await.len(), 2, "{at}");
-            assert_eq!(USERS.list_tombstones(b, &cipher).await.unwrap().len(), 1, "{at}");
+    for conditional in [true, false] {
+        for at in steps(conditional) {
+            for next in ["move", "restore", "forget", "sweep"] {
+                let case = format!("{conditional}, {at}, {next}");
+                let dir = tempfile::tempdir().unwrap();
+                let (backend, cipher) = Faulty::new(dir.path());
+                let b = backend.as_ref();
+                deleted(b, &cipher, true).await;
+                let (stop, died) = dies();
+                next_step(&backend, conditional, at, stop);
+                let store = store(backend.clone(), conditional);
+                let store = store.as_ref();
+                until_it_dies(move_tombstones(store, &cipher), died).await;
+                assert_eq!(keys(b).await.len(), 2, "{case}");
+                assert_eq!(USERS.list_tombstones(b, &cipher).await.unwrap().len(), 1, "{case}");
 
-            match next {
-                "move" => move_tombstones(&store, &cipher).await,
-                // Both are of this delete, and only one of them is to go for that.
-                "sweep" => assert!(sweep_with(&store, &cipher, HOUR, HOUR).await.is_complete()),
-                "forget" => assert!(forget(&backend, &cipher).await.unwrap(), "{at}"),
-                _ => {}
-            }
-            if next == "forget" {
-                assert!(USERS.restore::<u32>(&store, &cipher, "a").await.is_err());
-            } else {
-                if next == "move" {
-                    let moved = keys(b).await;
-                    assert!(moved.len() == 1 && moved[0] != SHARED, "{at}: {moved:?}");
-                    let record = record(b, &cipher, &moved[0]).await;
-                    for mark in ["is_provisional", "removed_by"] {
-                        assert!(record.get(mark).is_none(), "{at}: {record}");
-                    }
+                match next {
+                    "move" => move_tombstones(store, &cipher).await,
+                    // Both are of this delete, and only one of them is to go for that.
+                    "sweep" => assert!(sweep_with(store, &cipher, HOUR, HOUR).await.is_complete()),
+                    "forget" => assert!(USERS.forget_tombstone(store, &cipher, "a").await.unwrap(), "{case}"),
+                    _ => {}
                 }
-                USERS.restore::<u32>(&store, &cipher, "a").await.unwrap();
-                assert_eq!(value(b, &cipher).await, Some(1));
+                if next == "forget" {
+                    assert!(USERS.restore::<u32>(store, &cipher, "a").await.is_err());
+                } else {
+                    if next == "move" {
+                        let moved = keys(b).await;
+                        assert!(moved.len() == 1 && moved[0] != SHARED, "{case}: {moved:?}");
+                        let record = record(b, &cipher, &moved[0]).await;
+                        for mark in ["is_provisional", "removed_by"] {
+                            assert!(record.get(mark).is_none(), "{case}: {record}");
+                        }
+                    }
+                    USERS.restore::<u32>(store, &cipher, "a").await.unwrap();
+                    assert_eq!(value(b, &cipher).await, Some(1));
+                }
+                assert_eq!(keys(b).await, Vec::<String>::new(), "{case}");
             }
-            assert_eq!(keys(b).await, Vec::<String>::new(), "{at}, {next}");
         }
     }
 }
 
 #[tokio::test]
-async fn two_moves_at_once_keep_the_tombstone_without_conditional_deletes() {
-    for at in ["copy", "look", "confirm", "claim", "delete"] {
-        let dir = tempfile::tempdir().unwrap();
-        let (backend, cipher) = Faulty::new(dir.path());
-        deleted(backend.as_ref(), &cipher, true).await;
-        let (other, other_cipher) = (Unconditional(backend.sibling()), cipher.clone());
-        let whole_move = async move { move_tombstones(&other, &other_cipher).await };
-        let fault = Fault::After(Box::pin(whole_move));
-        let faulty = backend.clone();
-        match at {
-            "copy" => backend.next(Op::Put, OWN, fault),
-            "claim" => backend.next(Op::Put, SHARED, fault),
-            "delete" => backend.next(Op::Delete, SHARED, fault),
-            _ => {
-                let op = if at == "look" {
-                    (Op::Get, SHARED)
-                } else {
-                    (Op::Put, OWN)
-                };
-                let arm = async move { faulty.next(op.0, op.1, fault) };
-                backend.next(Op::Put, OWN, Fault::After(Box::pin(arm)));
-            }
+async fn two_moves_at_once_keep_the_tombstone_at_every_step() {
+    for conditional in [true, false] {
+        for at in ["copy"].iter().chain(steps(conditional)) {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher) = Faulty::new(dir.path());
+            deleted(backend.as_ref(), &cipher, true).await;
+            let (other, other_cipher) = (store(backend.sibling(), conditional), cipher.clone());
+            let whole_move = async move { move_tombstones(other.as_ref(), &other_cipher).await };
+            next_step(&backend, conditional, at, Fault::After(Box::pin(whole_move)));
+            let store = store(backend.clone(), conditional);
+            let store = store.as_ref();
+            move_tombstones(store, &cipher).await;
+            assert!(!backend.has_faults());
+            assert_eq!(keys(store).await.len(), 1, "{conditional}, {at}");
+            assert_eq!(USERS.list_tombstones(store, &cipher).await.unwrap().len(), 1);
+            USERS.restore::<u32>(store, &cipher, "a").await.unwrap();
+            assert_eq!(value(store, &cipher).await, Some(1));
+            assert!(keys(store).await.is_empty());
         }
-        let store = Unconditional(backend.clone());
-        move_tombstones(&store, &cipher).await;
-        assert!(!backend.has_faults());
-        assert_eq!(keys(&store).await.len(), 1, "{at}");
-        assert_eq!(USERS.list_tombstones(&store, &cipher).await.unwrap().len(), 1, "{at}");
-        USERS.restore::<u32>(&store, &cipher, "a").await.unwrap();
-        assert_eq!(value(&store, &cipher).await, Some(1));
-        assert!(keys(&store).await.is_empty());
     }
 }
 
 /// All of a restore or a forget, right before the copy is confirmed.
 #[tokio::test]
 async fn a_delete_undone_before_its_copy_is_confirmed_leaves_none() {
-    for how in ["restore", "forget"] {
-        let dir = tempfile::tempdir().unwrap();
-        let (backend, cipher) = Faulty::new(dir.path());
-        deleted(backend.as_ref(), &cipher, true).await;
-        let (faulty, other, other_cipher) = (backend.clone(), backend.sibling(), cipher.clone());
-        let arm = async move {
-            let whole_call = async move { undo(how, &Unconditional(other), &other_cipher).await };
-            faulty.next(Op::Put, OWN, Fault::After(Box::pin(whole_call)));
-        };
-        backend.next(Op::Put, OWN, Fault::After(Box::pin(arm)));
-        move_tombstones(&Unconditional(backend.clone()), &cipher).await;
-        assert!(!backend.has_faults());
-        assert!(keys(backend.as_ref()).await.is_empty(), "{how}");
+    for conditional in [true, false] {
+        for how in ["restore", "forget"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher) = Faulty::new(dir.path());
+            deleted(backend.as_ref(), &cipher, true).await;
+            let (other, other_cipher) = (store(backend.sibling(), conditional), cipher.clone());
+            let whole_call = async move { undo(how, other.as_ref(), &other_cipher).await };
+            next_step(&backend, conditional, "confirm", Fault::After(Box::pin(whole_call)));
+            move_tombstones(store(backend.clone(), conditional).as_ref(), &cipher).await;
+            assert!(!backend.has_faults());
+            assert!(keys(backend.as_ref()).await.is_empty(), "{conditional}, {how}");
+        }
     }
 }
 
@@ -426,7 +437,7 @@ async fn writes_of_each(store: Counting, cipher: &Cipher, inner: &Faulty) -> [us
 }
 
 #[tokio::test]
-async fn only_a_store_without_conditional_deletes_pays_for_the_marks() {
+async fn the_marks_cost_no_more_writes_than_these() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
     let store = Counting::new(Arc::new(Unconditional(backend.clone())));
@@ -435,7 +446,7 @@ async fn only_a_store_without_conditional_deletes_pays_for_the_marks() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
     let store = Counting::new(backend.sibling());
-    assert_eq!(writes_of_each(store, &cipher, &backend).await, [0, 0, 1]);
+    assert_eq!(writes_of_each(store, &cipher, &backend).await, [0, 0, 2]);
     assert_eq!(value(backend.as_ref(), &cipher).await, None);
     assert!(backend.get(ENTRY).await.unwrap().1.is_none());
 }

@@ -844,9 +844,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
 - `compat::apply` moving the tombstone of a name while `Collection::restore`,
   `forget_tombstone` or a backup restore removes it no longer leaves a copy, which called
   the entry deleted. Those calls take one more read for a tombstone of v0.7.1 or older.
-  Nor does it on a store without conditional deletes (R2, MinIO) if the move dies halfway:
-  the copy counts for nothing until it has been checked, and the next `gc::sweep` removes
-  one left behind. Moving a tombstone there takes three writes, and one elsewhere.
+  Nor does it if the move dies halfway: the copy counts for nothing until it has been
+  checked, and the next `gc::sweep` removes one left behind. Moving a tombstone takes two
+  writes, and three on a store without conditional deletes (R2, MinIO).
 - Of several `Collection::forget_tombstone` at a tombstone that `compat::apply` is moving,
   only one answers `true`. Two could, each for one of the two objects there are meanwhile.
   It takes two more reads for a tombstone of v0.7.1 or older. With conditional deletes two
