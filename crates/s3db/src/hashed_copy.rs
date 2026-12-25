@@ -21,7 +21,7 @@ use crate::index::{IndexKey, SecondaryIndex, Segment};
 use crate::index_hash::IndexHasher;
 use crate::multi_index::MultiIndex;
 use crate::payload::{StoredObject, read_object};
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 pub(crate) mod clear;
 
@@ -494,7 +494,7 @@ async fn copy_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
     }
     let there = cipher
         .open(new_key, &there)
-        .with_context(|| format!("couldn't open {new_key}"))?;
+        .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, format!("couldn't open {new_key}")))?;
     Ok(if there == plain {
         Copied::AlreadyThere
     } else {

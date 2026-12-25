@@ -24,6 +24,7 @@
 use super::LsmKey;
 use super::memtable::MemValue;
 use super::value::{ColumnDef, Schema, Value, ValueKind};
+use crate::error::ErrorKind;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -255,11 +256,14 @@ const BLOCK_EXTRA_DEPTH: usize = 2;
 
 /// The row `bytes` hold, checked against `schema`. [`super::Table::put`] runs
 /// it too: a row [`encode`] can't take would fail every flush from then on.
-pub(crate) fn decode_row(schema: &Schema, key: &[u8], bytes: &[u8]) -> Result<Vec<Value>> {
-    crate::msgpack::from_slice(bytes)
-        .map_err(anyhow::Error::from)
-        .and_then(|row: Vec<Value>| schema.validate(&row).map(|()| row))
-        .with_context(|| format!("row at key {key:?} isn't valid for a typed table"))
+///
+/// `undecodable` is the class of bytes that aren't a row at all: the caller's in
+/// a write, stored data in a read.
+pub(crate) fn decode_row(schema: &Schema, key: &[u8], bytes: &[u8], undecodable: ErrorKind) -> Result<Vec<Value>> {
+    let invalid = || format!("row at key {key:?} isn't valid for a typed table");
+    let row: Vec<Value> = crate::msgpack::from_slice(bytes).map_err(|e| undecodable.context(e, invalid()))?;
+    schema.validate(&row).with_context(invalid)?;
+    Ok(row)
 }
 
 /// The bytes of `row`, once it is known to match `schema` and that
@@ -270,7 +274,7 @@ pub(crate) fn encode_row(schema: &Schema, key: &[u8], row: &[Value]) -> Result<V
     let bytes = rmp_serde::to_vec_named(row).context("serializing a typed row never fails")?;
     let can_nest = |column: &ColumnDef| matches!(column.kind, ValueKind::Array | ValueKind::Json);
     if schema.columns.iter().any(can_nest) {
-        decode_row(schema, key, &bytes)?;
+        decode_row(schema, key, &bytes, ErrorKind::InvalidInput)?;
     }
     Ok(bytes)
 }
@@ -301,7 +305,7 @@ pub(crate) fn encode(schema: &Schema, rows: &[(LsmKey, MemValue)]) -> Result<(Ve
                 }
             }
             MemValue::Put(bytes) => {
-                let row = decode_row(schema, key, bytes)?;
+                let row = decode_row(schema, key, bytes, ErrorKind::Corrupt)?;
                 is_tombstone.push(false);
                 for (column, value) in columns.iter_mut().zip(row) {
                     column.push(Some(value));
@@ -333,8 +337,8 @@ pub(crate) fn encode(schema: &Schema, rows: &[(LsmKey, MemValue)]) -> Result<(Ve
 pub(crate) fn decode(schema: &Schema, plain: &[u8]) -> Result<Vec<(LsmKey, MemValue)>> {
     // With the default limit, one row nested as deep as `decode_row` allows
     // would make its whole block unreadable.
-    let block: TypedBlock =
-        crate::msgpack::from_slice_up_to(MAX_ROW_DEPTH + BLOCK_EXTRA_DEPTH, plain).context("decoding typed block")?;
+    let block: TypedBlock = crate::msgpack::from_slice_up_to(MAX_ROW_DEPTH + BLOCK_EXTRA_DEPTH, plain)
+        .map_err(|e| ErrorKind::Corrupt.context(e, "decoding typed block"))?;
     let row_count = block.keys.len();
     bail_unless_consistent(&block, schema, row_count)?;
 
@@ -347,9 +351,11 @@ pub(crate) fn decode(schema: &Schema, plain: &[u8]) -> Result<Vec<(LsmKey, MemVa
         }
         let mut row = Vec::with_capacity(schema.columns.len());
         for column in &block.columns {
-            let value = column
-                .get_live(row_idx)
-                .with_context(|| format!("row {row_idx} at key {key:?}: live row missing a column value"))?;
+            let value = column.get_live(row_idx).ok_or_else(|| {
+                ErrorKind::Corrupt.tag(anyhow::anyhow!(
+                    "row {row_idx} at key {key:?}: live row missing a column value"
+                ))
+            })?;
             row.push(value);
         }
         let bytes = rmp_serde::to_vec_named(&row).context("serializing a decoded typed row never fails")?;

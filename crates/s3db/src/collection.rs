@@ -360,9 +360,10 @@ async fn purge_generation(
     }
     // Settling it unread would lose the delete if this is the rewritten entry
     // and this process hasn't loaded the new key yet.
-    let is_rewrite = cipher
-        .is_reseal_of_version(key, &sealed, deleted.etag)
-        .with_context(|| format!("{key} can't be opened to tell whether it is the entry that was deleted"))?;
+    let is_rewrite = cipher.is_reseal_of_version(key, &sealed, deleted.etag).map_err(|e| {
+        let message = format!("{key} can't be opened to tell whether it is the entry that was deleted");
+        ErrorKind::Corrupt.context(e, message)
+    })?;
     if !is_rewrite {
         // The records are read after the entry, and stored before it is rewritten:
         // a rewrite seen above is there.
@@ -598,11 +599,12 @@ impl Collection {
         }
         // As bytes, not through the caller's type: that is the new value's, and
         // the old one may not have its shape.
-        let plaintext = cipher.open(&key, &sealed).with_context(|| {
-            format!(
+        let plaintext = cipher.open(&key, &sealed).map_err(|e| {
+            let message = format!(
                 "{name} can't be decrypted, so no copy of it can be archived and it was not overwritten; \
                  a collection without_history overwrites it"
-            )
+            );
+            ErrorKind::Corrupt.context(e, message)
         })?;
         self.archive_version(backend, cipher, name, etag, &plaintext)
             .await
@@ -982,8 +984,11 @@ impl Collection {
             let (times, times_record) = (times.flatten(), times_record.flatten());
             let (sealed, archive_etag) = backend.get_uncached(&key).await?;
             if archive_etag.is_some() {
-                let older = cipher.open(&key, &sealed).with_context(|| {
-                    format!("{key} already holds an archived version that can't be opened; it was not written over")
+                let older = cipher.open(&key, &sealed).map_err(|e| {
+                    let message = format!(
+                        "{key} already holds an archived version that can't be opened; it was not written over"
+                    );
+                    ErrorKind::Corrupt.context(e, message)
                 })?;
                 if older == plain {
                     return Ok(()); // a concurrent call got here first
@@ -1442,11 +1447,12 @@ impl Collection {
         sealed: &[u8],
         etag: &str,
     ) -> Result<()> {
-        let plaintext = cipher.open(&self.key(name)?, sealed).with_context(|| {
-            format!(
+        let plaintext = cipher.open(&self.key(name)?, sealed).map_err(|e| {
+            let message = format!(
                 "{name} can't be decrypted, so no copy of it can be kept and it was not deleted; \
                  delete_without_archive removes it for good"
-            )
+            );
+            ErrorKind::Corrupt.context(e, message)
         })?;
         self.archive_version(backend, cipher, name, etag, &plaintext)
             .await
@@ -1483,13 +1489,15 @@ impl Collection {
         let (last, replaced) = filings
             .current()
             .and_then(|(last, tombstone)| Some((last, Deleted::of(last, tombstone)?)))
-            .context("nothing to restore: no archived version for this name")?;
+            .ok_or_else(|| {
+                ErrorKind::NotFound.tag(anyhow::anyhow!("nothing to restore: no archived version for this name"))
+            })?;
         let history_key = self.history_key(name, replaced.etag)?;
         let (sealed, archived) = backend.get_uncached(&history_key).await?;
-        archived.context("archived version vanished mid-restore")?;
+        archived.ok_or_else(|| ErrorKind::NotFound.tag(anyhow::anyhow!("archived version vanished mid-restore")))?;
         let deleted = cipher
             .open(&history_key, &sealed)
-            .with_context(|| format!("couldn't open {history_key}"))?;
+            .map_err(|e| ErrorKind::Corrupt.context(e, format!("couldn't open {history_key}")))?;
         decode::<T>(&history_key, &deleted)?;
         self.write_restored(backend, cipher, name, &deleted, replaced).await?;
         // Only the tombstones read above: the entry may have been deleted again

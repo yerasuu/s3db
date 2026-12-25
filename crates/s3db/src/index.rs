@@ -177,8 +177,9 @@ impl Segment {
                 use base64::Engine;
                 let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .decode(encoded)
-                    .context("invalid base64 segment")?;
-                String::from_utf8(bytes).context("segment bytes aren't valid utf8")
+                    .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, "invalid base64 segment"))?;
+                String::from_utf8(bytes)
+                    .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, "segment bytes aren't valid utf8"))
             }
             Segment::Hashed(_) => crate::error::fail!(
                 InvalidInput,
@@ -234,7 +235,9 @@ impl SecondaryIndex {
         let encoded = key
             .strip_prefix(&self.segment.directory(self.root, self.kind))
             .and_then(|s| s.strip_suffix(".json"))
-            .with_context(|| format!("{key}: not a valid key for this index"))?;
+            .ok_or_else(|| {
+                crate::error::ErrorKind::Corrupt.tag(anyhow::anyhow!("{key}: not a valid key for this index"))
+            })?;
         self.segment.decode(encoded)
     }
 
@@ -616,7 +619,9 @@ impl SecondaryIndex {
             if raw.as_str() < start_raw || raw.starts_with('.') {
                 continue;
             }
-            let plain = cipher.open(&key, &sealed)?;
+            let plain = cipher
+                .open(&key, &sealed)
+                .map_err(|e| crate::error::ErrorKind::Corrupt.tag(e))?;
             out.push((raw, decode::<T>(&key, &plain)?));
         }
         // Key order is not raw order, again because of the suffix.

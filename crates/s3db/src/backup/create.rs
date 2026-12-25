@@ -32,7 +32,7 @@ async fn copy_object(
     }
     let plain = src_cipher
         .open(key, &sealed)
-        .with_context(|| format!("couldn't open {key}"))?;
+        .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, format!("couldn't open {key}")))?;
     let resealed = dest_cipher.seal(dest_key, &plain, CompressionStrategy::None)?;
     write_over(dest_backend, dest_key, &resealed, None).await?;
     Ok(true)

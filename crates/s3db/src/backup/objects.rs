@@ -5,6 +5,7 @@ use crate::backend::Backend;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{Archived, Collection, CreatedAt, StoredTimes, Tombstone};
+use crate::error::ErrorKind;
 use crate::history_times::TimeRecord;
 use crate::naming::validate_path;
 use crate::payload::get_record;
@@ -108,15 +109,16 @@ pub(super) async fn read_object(ctx: &RestoreCtx<'_>, key: &str) -> Result<Vec<u
     // backup itself is corrupt or was modified since, and silently
     // skipping it would restore an incomplete collection with no signal
     // that anything was wrong.
-    backup_etag.with_context(|| {
-        format!(
+    if backup_etag.is_none() {
+        crate::error::fail!(
+            Corrupt,
             "{key}: listed as part of backup {} but vanished before it could be read",
             ctx.backup_id
-        )
-    })?;
+        );
+    }
     ctx.backup_cipher
         .open(key, &sealed)
-        .with_context(|| format!("couldn't open {key}"))
+        .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, format!("couldn't open {key}")))
 }
 
 /// Puts one archived version into the collection's history, next to whatever is
@@ -133,7 +135,7 @@ async fn restore_version(ctx: &RestoreCtx<'_>, name: &str, version: &str) -> Res
         plain: ctx
             .backup_cipher
             .open(&key, &sealed)
-            .with_context(|| format!("couldn't open {key}"))?,
+            .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, format!("couldn't open {key}")))?,
         // A damaged one is none. The next sweep dates the version when it finds it,
         // so it is pruned later than it would have been, never sooner.
         times: ctx
@@ -155,7 +157,7 @@ pub(super) async fn check_history_time(ctx: &RestoreCtx<'_>, key: &str) -> Resul
     let record = TimeRecord::of(key.to_string(), ctx.backup_backend.get_uncached(key).await)?;
     match StoredTimes::open(record, ctx.backup_cipher) {
         StoredTimes::Found { .. } | StoredTimes::Damaged { .. } => Ok(()),
-        StoredTimes::Missing => Err(anyhow!(vanished(ctx, key))),
+        StoredTimes::Missing => Err(vanished(ctx, key)),
         StoredTimes::NewerFormat(error) => Err(error),
     }
 }
@@ -165,8 +167,8 @@ async fn is_free(ctx: &RestoreCtx<'_>, key: &str) -> Result<bool> {
     Ok(ctx.dest_backend.get_uncached(key).await?.1.is_none())
 }
 
-fn vanished(ctx: &RestoreCtx<'_>, key: &str) -> String {
-    format!("{key}: vanished from backup {}", ctx.backup_id)
+fn vanished(ctx: &RestoreCtx<'_>, key: &str) -> anyhow::Error {
+    ErrorKind::Corrupt.tag(anyhow!("{key}: vanished from backup {}", ctx.backup_id))
 }
 
 /// Brings back the creation time at `key` if `name` has no entry. If it has one,
@@ -176,9 +178,7 @@ async fn restore_creation_of_absent(ctx: &RestoreCtx<'_>, key: &str, name: &str)
     if !is_free(ctx, &ctx.collection.key(name)?).await? {
         return Ok(());
     }
-    let creation = backed_up_creation(ctx, name)
-        .await?
-        .with_context(|| vanished(ctx, key))?;
+    let creation = backed_up_creation(ctx, name).await?.ok_or_else(|| vanished(ctx, key))?;
     // A `Conflict` is a time the destination has already.
     let _ = ctx
         .collection
@@ -196,7 +196,7 @@ async fn restore_expiry_of_absent(ctx: &RestoreCtx<'_>, key: &str, name: &str) -
     {
         return Ok(());
     }
-    let expires_at_ms = backed_up_expiry(ctx, name).await?.with_context(|| vanished(ctx, key))?;
+    let expires_at_ms = backed_up_expiry(ctx, name).await?.ok_or_else(|| vanished(ctx, key))?;
     if expires_at_ms > now_ms() {
         ttl::set_expiry_ms(ctx.dest_backend, ctx.dest_cipher, ctx.collection, name, expires_at_ms).await?;
     }
@@ -217,7 +217,7 @@ pub(super) async fn restore_one_key(ctx: &RestoreCtx<'_>, key: &str, progress: &
         if !object.is_timestamp {
             restore_version(ctx, object.name, object.version)
                 .await?
-                .with_context(|| vanished(ctx, key))?;
+                .ok_or_else(|| vanished(ctx, key))?;
         }
         progress.history_restored = progress.history_restored.saturating_add(1);
     } else if let Some(name) = recorded_name(key, &ctx.backup_view.created_prefix()) {
@@ -285,11 +285,11 @@ pub(super) async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, key: &str, name:
 
 /// [`read_object`] for one that isn't the caller's data.
 pub(super) async fn read_record<T: DeserializeOwned>(ctx: &RestoreCtx<'_>, key: &str) -> Result<T> {
-    backed_up::<T>(ctx, key).await?.with_context(|| {
-        format!(
+    backed_up::<T>(ctx, key).await?.ok_or_else(|| {
+        ErrorKind::Corrupt.tag(anyhow!(
             "{key}: listed as part of backup {} but vanished before it could be read",
             ctx.backup_id
-        )
+        ))
     })
 }
 

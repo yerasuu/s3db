@@ -393,7 +393,10 @@ impl Blob {
             if found.is_none() {
                 return Ok(false);
             }
-            match rest.strip_prefix(cipher.open(&key, &sealed)?.as_slice()) {
+            let plain = cipher
+                .open(&key, &sealed)
+                .map_err(|e| crate::error::ErrorKind::Corrupt.tag(e))?;
+            match rest.strip_prefix(plain.as_slice()) {
                 Some(left) => rest = left,
                 None => return Ok(false),
             }
@@ -431,7 +434,9 @@ impl Blob {
                     if found.is_none() {
                         crate::error::fail!(Corrupt, "{key}: blob part is missing");
                     }
-                    let plain = cipher.open(&key, &sealed)?;
+                    let plain = cipher
+                        .open(&key, &sealed)
+                        .map_err(|e| crate::error::ErrorKind::Corrupt.tag(e))?;
                     Ok::<(u32, Vec<u8>), anyhow::Error>((index, plain))
                 });
                 next += 1;

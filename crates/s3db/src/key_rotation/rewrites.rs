@@ -7,7 +7,7 @@ use crate::collection::{Collection, Tombstone};
 use crate::payload::{StoredObject, read_object};
 use crate::tombstones;
 use crate::txn::sealed_hash;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::collections::HashMap;
 
 struct Rewrite {
@@ -110,7 +110,7 @@ impl Rewrites {
             }
             let plain = cipher
                 .open(&rewrite.key, &entry)
-                .with_context(|| format!("couldn't open {}", rewrite.key))?;
+                .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, format!("couldn't open {}", rewrite.key)))?;
             let archive_key = owner.history_key(name, old_etag)?;
             // Without its archive nothing proves whose the entry is, and the nonce is
             // left to tell.

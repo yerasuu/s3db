@@ -675,7 +675,7 @@ async fn set_aside(
         // Left by another sweep, or by one that couldn't release the lock.
         let (stored, _) = get_record_or_default::<Option<AbortedOp>>(backend, &key, cipher).await?;
         if encode(&key, &stored)? != encode(&key, &aborted)? {
-            bail!("{key} doesn't hold the write it is named after");
+            crate::error::fail!(Corrupt, "{key} doesn't hold the write it is named after");
         }
     }
     tracing::warn!(

@@ -296,7 +296,9 @@ async fn has_contents_of(
     sealed: &[u8],
     version: &str,
 ) -> Result<bool> {
-    let live = cipher.open(&collection.key(name)?, sealed)?;
+    let live = cipher
+        .open(&collection.key(name)?, sealed)
+        .map_err(|e| crate::error::ErrorKind::Corrupt.tag(e))?;
     let archive_key = collection.history_key(name, version)?;
     let (archive, _) = backend.get_uncached(&archive_key).await?;
     Ok(cipher

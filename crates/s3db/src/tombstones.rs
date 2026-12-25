@@ -45,7 +45,7 @@ use crate::migrate::digest;
 use crate::naming::validate_path;
 use crate::payload::{delete_confirmed, delete_unchanged, encode, list_all_keys, put_json};
 use crate::record_format::decode_readable;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -248,7 +248,7 @@ pub(crate) async fn read(backend: &dyn Backend, cipher: &Cipher, key: &str) -> R
     };
     let (record, is_newer) = match cipher
         .open(key, &sealed)
-        .with_context(|| format!("couldn't open {key}"))
+        .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, format!("couldn't open {key}")))
     {
         Err(error) => (Err(error), false),
         Ok(plain) => match decode_readable::<Tombstone>(key, &plain) {

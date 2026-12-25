@@ -317,7 +317,7 @@ impl MultiIndex {
         }
         cipher
             .open(&key, &sealed)
-            .with_context(|| format!("couldn't open {key}"))?;
+            .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, format!("couldn't open {key}")))?;
         Ok(true)
     }
 

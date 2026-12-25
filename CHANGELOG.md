@@ -889,6 +889,12 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - The index hash secret: missing is `ErrorKind::NotFound`, one of the wrong
   shape `ErrorKind::Corrupt`, and a handle a rehash has left behind
   `ErrorKind::Conflict`.
+- Stored data that doesn't open or make sense is `ErrorKind::Corrupt` also where
+  it was `ErrorKind::Other`: entries and archives a write, delete or restore has to
+  read, tombstones, index entries, blob parts, what a backup lists, and rows of a
+  typed table. `Collection::restore` with nothing to restore is
+  `ErrorKind::NotFound`, and typed reads of a table without a schema, or a row that
+  isn't one, are `ErrorKind::InvalidInput`.
 
 ### New APIs
 

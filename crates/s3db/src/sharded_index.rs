@@ -739,7 +739,10 @@ impl ShardedIndex {
                     let segment_encoded = old_key
                         .strip_prefix(&prefix)
                         .and_then(|s| s.strip_suffix(".json"))
-                        .with_context(|| format!("{old_key}: doesn't match this index's own key shape"))?;
+                        .ok_or_else(|| {
+                            crate::error::ErrorKind::Corrupt
+                                .tag(anyhow!("{old_key}: doesn't match this index's own key shape"))
+                        })?;
                     let new_key = self.key_for_listed(segment_encoded, epoch.prefix_bits)?;
                     if new_key == old_key {
                         continue; // this entry's shard didn't actually change
@@ -890,7 +893,7 @@ struct Entry {
 fn open_entry(cipher: &Cipher, key: &str, sealed: &[u8]) -> Result<Stored> {
     let plain = cipher
         .open(key, sealed)
-        .with_context(|| format!("couldn't open {key}"))?;
+        .map_err(|e| crate::error::ErrorKind::Corrupt.context(e, format!("couldn't open {key}")))?;
     let Some(in_transit) = plain.strip_prefix(&[IN_TRANSIT]) else {
         return Ok(Stored::Claim(Claim {
             value: plain,
@@ -902,7 +905,7 @@ fn open_entry(cipher: &Cipher, key: &str, sealed: &[u8]) -> Result<Stored> {
         Some((&COPY, copy)) => {
             let (origin, value) = copy
                 .split_at_checked(HASH_LEN)
-                .with_context(|| format!("{key} is invalid"))?;
+                .ok_or_else(|| crate::error::ErrorKind::Corrupt.tag(anyhow!("{key} is invalid")))?;
             Ok(Stored::Claim(Claim {
                 value: value.to_vec(),
                 origin: Some(String::from_utf8_lossy(origin).into_owned()),

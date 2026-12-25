@@ -2,7 +2,7 @@
 //! sweeps that go over a whole bucket knowing nothing but its keys.
 
 use crate::cipher::{Cipher, SealedFormat};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::ops::Range;
 
 /// The length that comes before each block of an SSTable.
@@ -104,7 +104,9 @@ pub(super) async fn reseal(cipher: &Cipher, key: &str, object: &[u8], etag: Opti
             None => cipher.reseal(key, object),
         };
     }
-    let units = sstable_units(key, object).with_context(|| format!("{key}: not in a format this crate writes"))?;
+    let units = sstable_units(key, object).ok_or_else(|| {
+        crate::error::ErrorKind::Corrupt.tag(anyhow::anyhow!("{key}: not in a format this crate writes"))
+    })?;
     // Written over the original so that every offset and length stays true:
     // the block index in the footer and the manifest both record them, and
     // resealing never changes a length.
