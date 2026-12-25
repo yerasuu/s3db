@@ -34,4 +34,4 @@ assert_eq!(cipher.open("users/ann", &sealed)?, b"hello");
 
 ## License
 
-AGPL-3.0-or-later. See `LICENSE`.
+MPL-2.0. See `LICENSE`.

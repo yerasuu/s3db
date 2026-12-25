@@ -1,7 +1,7 @@
 # s3db
 
 [![CI](https://github.com/yerasuu/s3db/actions/workflows/ci.yml/badge.svg)](https://github.com/yerasuu/s3db/actions/workflows/ci.yml)
-[![License: AGPL v3+](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue)](LICENSE)
+[![License: MPL 2.0](https://img.shields.io/badge/license-MPL--2.0-blue)](LICENSE)
 
 A typed, encrypted database that lives in object storage (Amazon S3, Cloudflare R2) or in a local directory,
 with compare-and-swap consistency. It is a Rust library: there is no daemon, no coordination service and no extra
@@ -55,4 +55,5 @@ differ from the code, the module documentation is right.
 
 ## License
 
-[AGPL-3.0-or-later](LICENSE).
+[MPL-2.0](LICENSE): a program that uses these crates may be closed source; changes to
+their own files stay open. Versions up to 0.7.1 were published under AGPL-3.0-or-later.

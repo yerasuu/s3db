@@ -3,8 +3,8 @@
 [graph]
 all-features = true
 
-# Permissive licences only: the crates are published under AGPL, and these are
-# the ones that can be shipped inside it. A new one is a decision, not a fix.
+# Permissive licences only: the crates are published under the MPL so that
+# closed programs can use them, and no dependency may take that away. A new one is a decision, not a fix.
 [licenses]
 allow = [
     "Apache-2.0",
@@ -18,7 +18,7 @@ allow = [
 ]
 # The workspace's own licence, allowed for these three and no dependency.
 exceptions = [
-    { crate = "s3db", allow = ["AGPL-3.0-or-later"] },
-    { crate = "s3db-crypto", allow = ["AGPL-3.0-or-later"] },
-    { crate = "s3db-macros", allow = ["AGPL-3.0-or-later"] },
+    { crate = "s3db", allow = ["MPL-2.0"] },
+    { crate = "s3db-crypto", allow = ["MPL-2.0"] },
+    { crate = "s3db-macros", allow = ["MPL-2.0"] },
 ]

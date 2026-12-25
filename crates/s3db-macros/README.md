@@ -19,4 +19,4 @@ struct User {
 
 ## License
 
-AGPL-3.0-or-later. See `LICENSE`.
+MPL-2.0. See `LICENSE`.

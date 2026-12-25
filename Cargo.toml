@@ -16,7 +16,7 @@ edition = "2024"
 # Raising this is a breaking change for anyone building from source, so it
 # moves deliberately and all at once -- never one crate at a time.
 rust-version = "1.97"
-license = "AGPL-3.0-or-later"
+license = "MPL-2.0"
 repository = "https://github.com/yerasuu/s3db"
 
 # A published crate can't depend on a bare path, so each carries the version

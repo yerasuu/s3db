@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Licence
+
+- The three crates are now under MPL-2.0 instead of AGPL-3.0-or-later. A program that
+  uses them may be closed source; if you change their files and distribute the result,
+  those files stay under the MPL. Versions up to 0.7.1 stay under the AGPL.
+
 ### Breaking changes
 
 - `reindex`, on every kind of index, returns `Ok` when it finds damaged objects, no

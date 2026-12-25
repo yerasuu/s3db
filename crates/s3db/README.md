@@ -492,4 +492,4 @@ can still read.
 
 ## License
 
-AGPL-3.0-or-later.
+MPL-2.0.
