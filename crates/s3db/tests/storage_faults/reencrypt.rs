@@ -5,8 +5,8 @@ use crate::faulty::{Fault, Faulty, Op, Unconditional};
 use s3db::gc::sweep;
 use s3db::key_rotation::{KeyRing, ReencryptReport, SkipReason, get_or_create_keyring, reencrypt, rotate};
 use s3db::{
-    Backend, Cas, Cipher, Collection, GcConfig, LocalEngine, LocalParams, PurgeState, RedbBackend, Tombstone, get_json,
-    put_json,
+    Backend, Cas, Cipher, Collection, ErrorKind, GcConfig, LocalEngine, LocalParams, PurgeState, RedbBackend,
+    Tombstone, get_json, list_all_keys, put_json,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -128,6 +128,49 @@ async fn a_delete_of_a_rewritten_entry_stays_owed_without_conditional_deletes() 
     assert_eq!(value(&backend, &ring, &PLAIN, "a").await, Some(1));
     let owed = tombstone(&backend, &ring, &PLAIN).await;
     assert_eq!(owed.purge_state, PurgeState::Pending);
+}
+
+/// The delete moves to the rewritten entry, and the time of what it deleted with it.
+#[tokio::test]
+async fn an_unreadable_time_of_what_was_deleted_stops_the_run_only_if_it_is_newer() {
+    for newer in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, ring) = rotated(dir.path(), &PLAIN, &["a", "b"]).await;
+        delete_before_rewriting(&backend, &ring, &PLAIN, "a", "a", Fault::Fail);
+        // Once the scan is past the history, or it would leave the object out as one
+        // that no key opens.
+        let (other, cipher) = (backend.sibling(), ring.cipher().unwrap());
+        let spoil = async move {
+            let mut times = list_all_keys(other.as_ref(), "plain/.history/a/").await.unwrap();
+            times.retain(|key| key.ends_with(".meta.json"));
+            let [time] = times.try_into().unwrap();
+            let (_, etag) = other.get(&time).await.unwrap();
+            let spoiled = if newer {
+                let record = serde_json::json!({ "format": 2, "archived_at_ms": 1 });
+                put_json(other.as_ref(), &time, &record, etag.as_deref(), &cipher).await
+            } else {
+                other.put_cas(&time, b"damaged".to_vec(), etag.as_deref()).await
+            };
+            assert_eq!(spoiled.unwrap(), Cas::Ok);
+        };
+        backend.next(Op::Put, "plain/b.json", Fault::After(Box::pin(spoil)));
+
+        let report = run(&backend, &ring).await;
+        assert!(!backend.has_faults());
+
+        if newer {
+            let error = report.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{error:#}");
+        } else {
+            report.unwrap();
+            sweep_now(&backend, ring.active_only(), &PLAIN).await;
+            assert_eq!(value(&backend, &ring, &PLAIN, "a").await, None);
+            let restored = PLAIN.restore::<u32>(backend.as_ref(), ring.active_only(), "a").await;
+            restored.unwrap();
+            assert_eq!(value(&backend, &ring, &PLAIN, "a").await, Some(1));
+        }
+        assert_eq!(value(&backend, &ring, &PLAIN, "b").await, Some(1));
+    }
 }
 
 /// The next run can't do it: it finds the entry already rewritten.
