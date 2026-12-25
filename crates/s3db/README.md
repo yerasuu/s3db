@@ -182,8 +182,7 @@ What it does not hide:
 - roughly how long a value is: the entry holds it, padded to a multiple of 256 bytes, so the size shows how many of
   those blocks it takes;
 - anything to whoever holds the data key, since the secret and the values are sealed under it. After a data key leaked,
-  rotate it and then replace the secret: `IndexHasher::begin_rehash`, make the indexes again with the hasher it returns,
-  `complete_rehash`, `clear_unhashed` (the `index_hash::rehash` module docs have the steps).
+  rotate it and then replace the secret, as below.
 
 A hashed index has no `resolve_range`. A passphrase change doesn't touch the secret, and after a key rotation
 `reencrypt` writes it again under the new key. A backup doesn't include it, as it doesn't include indexes. Deleting it
@@ -248,8 +247,26 @@ was stored for it. Entries of a 0.8.0 build from before that don't have it, nor 
 resolve like any other. `reindex`, `copy_to_hashed` or writing them again through the index gives them their value, and
 `compat::check` with `sealed_formats` reports them as `Issue::HashedWithoutValue`.
 
-A `ShardedIndex` is made again with `reindex` instead, then `clear_unhashed`. The old names stay in the provider's logs
-and in the old versions of a versioned bucket.
+A new secret moves the entries by itself, those that no collection can give back included. With the writers stopped:
+
+```rust
+let next = IndexHasher::begin_rehash(&backend, &cipher).await?;
+// The same for every hashed index: nothing in the bucket says which there are.
+let by_email = SecondaryIndex::new("users.index", "email", Segment::Hashed(next));
+let report = by_email.rehash(&backend, &cipher).await?;
+// Once every index was moved and each report `is_complete()`:
+let hasher = IndexHasher::complete_rehash(&backend, &cipher).await?;
+// The entries of the old secret:
+let report = by_email.clear_unhashed(&backend, &cipher, Segment::Raw, "ana@example.org").await?;
+```
+
+Until `complete_rehash` the old entries go on answering and nothing has changed for readers, so an interrupted rehash is
+simply run again. What can't be moved is listed and stays where it is: `without_value` has to be claimed again, with
+`reindex` or your own claims, in the index of the new secret before completing. The `index_hash::rehash` module docs
+have all the steps.
+
+To move from the names in the clear, a `ShardedIndex` is made again with `reindex` instead, then `clear_unhashed`. The
+old names stay in the provider's logs and in the old versions of a versioned bucket.
 
 Sizes are close to exact, but for hashed index entries. Entries, index values and blob parts are not compressed: a
 sealed object is the length of its MessagePack form plus 41 bytes. LSM blocks may be compressed, and an SSTable shows

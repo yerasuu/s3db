@@ -1169,13 +1169,18 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   Those of a secret the bucket has no record of, as after putting back an older
   `.conf/index-hash.json`, are `skipped`.
 - `IndexHasher::begin_rehash`, `complete_rehash`, `abandon_rehash` and
-  `rehash_pending` replace the secret, for after a data key leaked: the indexes
-  are made again under the new one in a directory of their own (`.h1-2/`) while
-  the old entries go on answering, and `clear_unhashed` deletes those at the
-  end. `IndexHasher::ensure_current` tells a hasher that was replaced.
-  `begin_rehash` lists the bucket once, so as not to share a directory with the
-  entries of a secret that was lost by putting back an older
-  `.conf/index-hash.json`.
+  `rehash_pending` replace the secret, for after a data key leaked. `rehash`, on
+  `SecondaryIndex`, `MultiIndex` and `ShardedIndex`, moves the entries: it names
+  each again under the new secret from the value it holds, in a directory of their
+  own (`.h1-2/`), while the old ones go on answering, and `clear_unhashed` deletes
+  those at the end. The application has nothing to claim again, but for the
+  entries without their value, which the `RehashReport` lists in `without_value`
+  and leaves where they are. A `rehash` with a hasher that isn't the one of the
+  rehash under way fails with `ErrorKind::Conflict`, and so does that of a
+  `ShardedIndex` that is being rebalanced. `IndexHasher::ensure_current` tells a
+  hasher that was replaced. `begin_rehash` lists the bucket once, so as not to
+  share a directory with the entries of a secret that was lost by putting back an
+  older `.conf/index-hash.json`.
 
 ### Compatibility with older releases
 

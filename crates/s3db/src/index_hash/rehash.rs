@@ -2,34 +2,41 @@
 //! stop being able to recognise values: after a data key leaked, since the
 //! secret is sealed under that key.
 //!
-//! A hash can't be turned back into its value, so the entries of the old secret
-//! can't be moved: the indexes are made again under the new one, from whatever
-//! the application has the values in, while the old entries go on answering.
+//! Each entry of a hashed index holds the value it is of, so it can be named again
+//! under the new secret, while the old one goes on answering.
 //!
 //! 1. If the data key leaked, first rotate it, [`crate::key_rotation::reencrypt`]
 //!    and [`crate::key_rotation::forget_key`]: the new secret is sealed under
 //!    the key that is active when it is made.
 //! 2. Stop the writers of the hashed indexes.
-//! 3. [`IndexHasher::begin_rehash`] gives the next secret. With it, make every
-//!    hashed index again: `reindex` of [`crate::SecondaryIndex`],
-//!    [`crate::MultiIndex`] and [`crate::ShardedIndex`] (`reindex_<field>` with
-//!    `#[derive(Entity)]`), or your own claims for an index no collection can
-//!    give back. They go to a directory of their own (`.h1-2/` for the second
-//!    secret), next to the entries in use.
-//! 4. [`IndexHasher::complete_rehash`] makes it the bucket's secret.
+//! 3. [`IndexHasher::begin_rehash`] gives the next secret. With it, call `rehash`
+//!    on every hashed index: [`crate::SecondaryIndex::rehash`],
+//!    [`crate::MultiIndex::rehash`] and [`crate::ShardedIndex::rehash`] (on
+//!    `<field>_index(&next)` with `#[derive(Entity)]`). The entries go to a
+//!    directory of their own (`.h1-2/` for the second secret), next to the ones in
+//!    use. Nothing in the bucket says which indexes there are: that is for the
+//!    application to know.
+//! 4. Look at each [`crate::RehashReport`]. An entry without its value, as those of
+//!    a build of v0.8.0 from before they had it, can't be moved and is listed there:
+//!    claim it in the index of the next secret, with its `reindex` or your own
+//!    claims for one that no collection can give back.
+//! 5. [`IndexHasher::complete_rehash`] makes it the bucket's secret.
 //!    [`IndexHasher::open`] returns it from then on: restart the application,
 //!    or hand it the new hasher, and let the writers back in.
-//! 5. `clear_unhashed` on each index deletes the entries of the old secret,
-//!    except those that hold something the new one has fewer entries of. Best
-//!    done before the writers are back, since what they release counts too.
+//! 6. `clear_unhashed` on each index deletes the entries of the old secret that the
+//!    new one has too. Best done before the writers are back, since what they release
+//!    or change is reported instead.
 //!
-//! Interrupted before step 4, nothing has changed for readers: do steps 3 and 4
-//! again, which only add what is missing, or [`IndexHasher::abandon_rehash`].
-//! Completing before every index was made again is what must not happen: its
-//! lookups miss until it is.
+//! Interrupted before step 5, nothing has changed for readers: do steps 3 to 5
+//! again, which only add what is missing. If writers have run since, begin from
+//! nothing instead with [`IndexHasher::abandon_rehash`]: what they released would
+//! stay claimed. Completing before every index was moved is what must not happen:
+//! its lookups miss from then on. The entries are still there, and `clear_unhashed`
+//! lists them as missing instead of deleting them.
 
 use super::{
-    INDEX_HASH_KEY, IndexHasher, MAX_ATTEMPTS, Pending, Stored, current, generation_of, hasher, random_secret, read,
+    INDEX_HASH_KEY, IndexHasher, MAX_ATTEMPTS, Pending, Stored, current, generation_of, hasher, open_stored,
+    random_secret, read,
 };
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
@@ -82,6 +89,25 @@ impl IndexHasher {
         crate::error::fail!(Conflict, "couldn't begin a rehash: {INDEX_HASH_KEY} kept changing")
     }
 
+    /// The bucket's secret, once this is seen to be the one of the rehash under way,
+    /// both from one read.
+    pub(crate) async fn replaced_by_this(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<Self> {
+        let stored = open_stored(backend, cipher).await?;
+        let is_this = match &stored.pending {
+            Some(pending) => self.is_same(&hasher(&pending.key, pending.generation)?),
+            None => false,
+        };
+        if !is_this {
+            crate::error::fail!(
+                Conflict,
+                "this IndexHasher, of generation {}, isn't the one of a rehash under way: use the one that \
+                 IndexHasher::begin_rehash returns, before that rehash is completed or abandoned",
+                self.generation
+            );
+        }
+        current(&stored)
+    }
+
     /// Whether a rehash was begun and neither completed nor abandoned.
     ///
     /// # Errors
@@ -95,8 +121,8 @@ impl IndexHasher {
     /// one before it. Returns the bucket's secret, also when no rehash was
     /// pending: a completion whose answer was lost is simply asked again.
     ///
-    /// **Every hashed index has to have been made again first.** Nothing here
-    /// can check that, and one that wasn't finds nothing afterwards.
+    /// **Every hashed index has to have been moved first**, with its `rehash`.
+    /// Nothing here can check that, and one that wasn't finds nothing afterwards.
     ///
     /// # Errors
     ///

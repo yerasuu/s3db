@@ -62,8 +62,9 @@ use crate::backend::{Backend, Cas, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
 use crate::error::is_corrupt;
-use crate::hashed_copy::UnhashedClearReport;
 use crate::hashed_copy::clear::{Clear, Layout};
+use crate::hashed_copy::rehash::{Rehash, To, hasher_of};
+use crate::hashed_copy::{RehashReport, UnhashedClearReport};
 use crate::index::Segment;
 use crate::index_hash::{HashedEntry, MARK};
 use crate::metrics::{MetricsRecorder, escape_label_value};
@@ -683,6 +684,41 @@ impl ShardedIndex {
             epoch = now;
         }
         Err(self.epoch_kept_changing())
+    }
+
+    /// Claims in this index all that it has under the bucket's secret, for the one
+    /// of the rehash under way: [`crate::SecondaryIndex::rehash`], which says how to
+    /// run it and what it reports.
+    ///
+    /// The new layout starts unsharded. To have it sharded before it is in use,
+    /// rebalance this index first, or again after.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::SecondaryIndex::rehash`], and [`crate::ErrorKind::Conflict`]
+    /// when the layout in use is being rebalanced, or was while this ran: a claim
+    /// could have moved past the listing. Complete that and run this again.
+    pub async fn rehash(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<RehashReport> {
+        let next = hasher_of(&self.segment, &self.root, &self.kind)?;
+        let rehash = Rehash::new(backend, cipher, (&self.root, &self.kind), next).await?;
+        let old = ShardedIndex::new(self.root.as_str(), self.kind.as_str(), rehash.current());
+        let (epoch, etag) = old.stored_epoch(backend, cipher, Read::Uncached).await?;
+        if epoch.prev_prefix_bits.is_none() {
+            let report = rehash
+                .run(Layout::Sharded(&old, epoch.prefix_bits), To::Sharded(self))
+                .await?;
+            let (now, now_etag) = old.read_epoch(backend, cipher, Read::Uncached).await?;
+            // By what it says too: `reencrypt` changes the etag and moves nothing.
+            if now_etag == etag || now == epoch {
+                return Ok(report);
+            }
+        }
+        crate::error::fail!(
+            Conflict,
+            "rehash: {}/{} is being rebalanced, or was meanwhile: complete that and run this again",
+            self.root,
+            self.kind
+        )
     }
 
     /// Deletes the claims this index holds outside its hashed layout, each only

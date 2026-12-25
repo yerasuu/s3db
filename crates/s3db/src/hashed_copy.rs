@@ -26,9 +26,11 @@ use crate::payload::{StoredObject, read_object};
 use anyhow::Result;
 
 pub(crate) mod clear;
+pub(crate) mod rehash;
 
 pub use clear::UnhashedClearReport;
 use clear::{Clear, Layout};
+pub use rehash::RehashReport;
 
 /// Keys listed at a time.
 const PAGE_KEYS: usize = 1000;
