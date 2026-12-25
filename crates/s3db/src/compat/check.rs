@@ -66,9 +66,9 @@ pub enum Issue {
     /// Records in a format of a later release than this one.
     NewerRecords,
     /// Records the given cipher doesn't open, or that aren't what their key
-    /// says. Also those that the store has and can't give, or not with a version: in
-    /// the `files` engine, if the `.s3dbrev` of the record is damaged or missing. What
-    /// such a one holds is reported as well, if it can be told.
+    /// says. Also those that the store has and can't give, as the `files` engine if the
+    /// `.s3dbrev` of the record is damaged. What such a one holds is reported as well,
+    /// if it can be told.
     UnreadableRecords,
     /// A [`crate::txn::run`] that didn't finish, written by v0.7.0 or later.
     UnfinishedTransactions,
@@ -400,18 +400,13 @@ impl Scan {
         }
     }
 
-    /// What is stored at `key`, `None` if it is gone. One whose version can't be told
+    /// What is stored at `key`, `None` if it is gone. One that the store can't give
     /// is a finding, and is looked into all the same: an unfinished operation blocks
     /// [`apply`](super::apply) whatever is wrong with its record.
     async fn stored_record(&mut self, backend: &dyn Backend, key: &str, size: u64) -> Result<Option<Vec<u8>>> {
         match read_object(backend, key).await? {
             StoredObject::Gone => Ok(None),
-            StoredObject::Found { sealed, etag } => {
-                if etag.is_none() {
-                    self.find_unreadable(key);
-                }
-                Ok(Some(sealed))
-            }
+            StoredObject::Found { sealed, .. } => Ok(Some(sealed)),
             StoredObject::Damaged => {
                 self.find_unreadable(key);
                 damaged_body(backend, key, size).await
@@ -769,9 +764,8 @@ fn triage(issue: Issue) -> (Severity, Option<Step>, &'static str) {
             Action,
             None,
             "not opened by this cipher, or not what the key says: check the passphrase and key ring, \
-             then look at each with `s3db-inspect get`. If that says `invalid version counter`, or that \
-             there is no such key, the `.s3dbrev` file next to the object is damaged or missing: the README \
-             says how to write it again",
+             then look at each with `s3db-inspect get`. If that says `invalid version counter`, \
+             the `.s3dbrev` file next to the object is damaged: the README says how to write it again",
         ),
         Issue::UnfinishedTransactions => (
             Blocker,

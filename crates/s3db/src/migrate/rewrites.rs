@@ -32,6 +32,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, EncryptionMode};
 use crate::clock::now_ms;
 use crate::collection::{Collection, Tombstone};
+use crate::local::is_unnumbered;
 use crate::payload::{StoredObject, get_record_or_default, list_all_keys, put_json, read_object};
 use crate::record_format::{RecordFormat, decode_readable};
 use crate::tombstones::Filed;
@@ -188,13 +189,13 @@ pub(crate) enum Lineage {
     Unknown,
 }
 
-/// What `sealed`, stored at `name` and not under the etag of `deleted`, is to it.
+/// What `sealed`, stored at `name` under an `etag` other than that of `deleted`, is to it.
 pub(crate) async fn lineage(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,
     name: &str,
-    sealed: &[u8],
+    (sealed, etag): (&[u8], &str),
     deleted: Deleted<'_>,
 ) -> Result<Lineage> {
     let replaced = deleted.etag;
@@ -228,8 +229,15 @@ pub(crate) async fn lineage(
         return Ok(Lineage::Rewritten);
     }
 
+    // An object of the `files` engine without its version number, or made of one, may
+    // be the version deleted.
+    let lost_number = is_unnumbered(etag)
+        || rewrites.iter().any(|rewrite| {
+            is_unnumbered(&rewrite.old_etag) && made_of(&rewrites, &rewrite.old_etag).contains(current.as_str())
+        });
     // After the records: one that was deleted while they were read shows here.
-    let mut is_unknown = prune::was_pruned(backend, cipher, &rewrites_prefix(collection), deleted.live_at_ms).await?
+    let mut is_unknown = lost_number
+        || prune::was_pruned(backend, cipher, &rewrites_prefix(collection), deleted.live_at_ms).await?
         || prune::was_pruned(backend, cipher, REENCRYPTED_PREFIX, deleted.live_at_ms).await?;
     if !is_unknown && deleted.is_from_older_release && cipher.mode() != EncryptionMode::Disabled {
         // A migration since then changed the contents, and nothing says what they

@@ -435,7 +435,7 @@ fn may_be_base64(name: &str) -> bool {
 /// Whether `key` holds something sealed for it with the key of `cipher`.
 async fn opens(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<bool> {
     let stored = read_object(backend, key).await?;
-    Ok(matches!(stored, StoredObject::Found { sealed, etag: Some(_) } if cipher.open(key, &sealed).is_ok()))
+    Ok(matches!(stored, StoredObject::Found { sealed, .. } if cipher.open(key, &sealed).is_ok()))
 }
 
 /// Seals what `old_key` holds for `new_key`, unless something is there.
@@ -443,9 +443,9 @@ async fn copy_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
     let sealed = match read_object(backend, old_key).await? {
         // Released since the listing: nothing to copy.
         StoredObject::Gone => return Ok(Copied::AlreadyThere),
-        StoredObject::Found { sealed, etag: Some(_) } => sealed,
+        StoredObject::Found { sealed, .. } => sealed,
         // Nobody finds it there now, so it isn't for this to say who has the value.
-        StoredObject::Found { etag: None, .. } | StoredObject::Damaged => return Ok(Copied::Unreadable),
+        StoredObject::Damaged => return Ok(Copied::Unreadable),
     };
     // Sealed for its key by a holder of the data key, or it says nothing
     // about who has the value: a name alone can be written by anybody.

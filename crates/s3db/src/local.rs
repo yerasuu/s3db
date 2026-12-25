@@ -37,6 +37,17 @@ pub use redb_backend::RedbBackend;
 /// The `redb` engine's database, directly under the bucket directory.
 const DB_FILENAME: &str = "s3db.redb";
 
+/// Starts the etag of an object of the `files` engine that has no version counter. No
+/// version number does.
+const UNNUMBERED_PREFIX: &str = "unnumbered-";
+
+/// Whether `etag` is of an object whose version number is lost, or was never stored.
+/// What names a version of that object by its number can't be told to mean this one or
+/// another.
+pub(crate) fn is_unnumbered(etag: &str) -> bool {
+    etag.starts_with(UNNUMBERED_PREFIX)
+}
+
 /// The version a write stamps, for either engine: above `previous` and never
 /// below the clock, in microseconds. `previous` is the key's own version, or
 /// for a key being created the bucket's floor, the highest version any delete

@@ -119,10 +119,7 @@ pub(crate) enum StoredObject {
     Gone,
     Found {
         sealed: Vec<u8>,
-        /// `None` if the `files` engine has the object without its version counter,
-        /// lost or never written. Most reads take such a one for absent, and nothing
-        /// can replace it on condition that it hasn't changed.
-        etag: Option<String>,
+        etag: String,
     },
     /// The store has it and can't give it, as the `files` engine if the version
     /// counter is damaged. [`damaged_body`] may still tell what it holds.
@@ -137,9 +134,8 @@ pub(crate) enum StoredObject {
 /// When the store doesn't answer: the object may well be readable then.
 pub(crate) async fn read_object(backend: &dyn Backend, key: &str) -> Result<StoredObject> {
     match backend.get_uncached(key).await {
-        // No sealed object is empty, nor is any other this crate stores.
-        Ok((sealed, None)) if sealed.is_empty() => Ok(StoredObject::Gone),
-        Ok((sealed, etag)) => Ok(StoredObject::Found { sealed, etag }),
+        Ok((_, None)) => Ok(StoredObject::Gone),
+        Ok((sealed, Some(etag))) => Ok(StoredObject::Found { sealed, etag }),
         Err(error) if is_corrupt(&error) => {
             tracing::warn!(target: "s3db::payload", key = %crate::redact::key(key), cause = %crate::redact::cause(error.as_ref()), "the store has an object and can't give it");
             Ok(StoredObject::Damaged)

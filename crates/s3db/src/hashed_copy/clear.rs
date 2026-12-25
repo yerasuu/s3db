@@ -90,8 +90,8 @@ impl Layout<'_> {
     async fn read(self, backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Held> {
         let sealed = match read_object(backend, key).await? {
             StoredObject::Gone => return Ok(Held::Nothing),
-            StoredObject::Found { sealed, etag: Some(_) } => sealed,
-            StoredObject::Found { etag: None, .. } | StoredObject::Damaged => return Ok(Held::Unreadable),
+            StoredObject::Found { sealed, .. } => sealed,
+            StoredObject::Damaged => return Ok(Held::Unreadable),
         };
         let opened = match self {
             Layout::Flat(_) => cipher.open(key, &sealed).map(Some),

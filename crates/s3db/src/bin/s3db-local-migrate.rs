@@ -85,6 +85,9 @@ async fn migrate(root: &str, dry_run: bool) -> Result<()> {
     let mut entries = Vec::with_capacity(keys.len());
     for (key, _size) in &keys {
         let (body, etag) = files.get(key).await.with_context(|| format!("reading {key}"))?;
+        // An object that has no counter (lost, or a crash came before it) has an etag
+        // that isn't a number, and `redb` can only go on from one: it gives a new one.
+        let etag = etag.filter(|etag| etag.parse::<u64>().is_ok());
         entries.push((key.clone(), body, etag));
     }
     let etag_floor = files.etag_floor().await.context("reading the etag floor")?;
@@ -100,8 +103,6 @@ async fn migrate(root: &str, dry_run: bool) -> Result<()> {
             .get(key)
             .await
             .with_context(|| format!("reading back {key} from the migrated redb file"))?;
-        // A body whose counter never landed (a crash inside its first write)
-        // has no etag to keep, only to be given.
         let etag_kept = etag.is_some() && (original_etag.is_none() || &etag == original_etag);
         if !etag_kept || &migrated_body != original_body {
             bail!(

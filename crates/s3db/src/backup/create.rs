@@ -26,9 +26,7 @@ async fn copy_object(
     dest_key: &str,
 ) -> Result<bool> {
     let (sealed, etag) = src_backend.get_uncached(key).await?;
-    // Not by the etag alone: the `files` engine gives none for an object that lost its
-    // version counter, and a backup without it would pass for a whole one.
-    if etag.is_none() && sealed.is_empty() {
+    if etag.is_none() {
         return Ok(false);
     }
     let plain = src_cipher

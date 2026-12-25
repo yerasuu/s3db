@@ -337,9 +337,7 @@ async fn read_lease(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result
         Err(error) if ErrorKind::of(&error) == ErrorKind::Corrupt => return Ok(StoredLease::Unreadable(error)),
         Err(error) => return Err(error.context(format!("reading the snapshot lease {key}"))),
     };
-    // Not by the etag alone: that engine gives none if the counter is lost, and the
-    // lease is there all the same.
-    if etag.is_none() && sealed.is_empty() {
+    if etag.is_none() {
         return Ok(StoredLease::Gone);
     }
     let lease = cipher

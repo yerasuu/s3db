@@ -365,7 +365,7 @@ async fn purge_generation(
     if !is_rewrite {
         // The records are read after the entry, and stored before it is rewritten:
         // a rewrite seen above is there.
-        match lineage(backend, cipher, collection, name, &sealed, deleted).await? {
+        match lineage(backend, cipher, collection, name, (&sealed, &current), deleted).await? {
             Lineage::Rewritten => {}
             Lineage::Another => return Ok(Retried::Settled),
             Lineage::Unknown => return Ok(Retried::InDoubt),
@@ -1523,13 +1523,13 @@ impl Collection {
             // left it, but so may `reencrypt`, which makes the tombstone name it.
             // And so is what a migration made of it, or several of either, which
             // the next sweep would delete.
-            if live_etag.as_deref().is_some_and(|live| live != deleted_etag)
-                && !cipher.open(&key, &sealed).is_ok_and(|live| live == deleted)
+            if let Some(live) = live_etag.as_deref().filter(|live| *live != deleted_etag)
+                && !cipher.open(&key, &sealed).is_ok_and(|value| value == deleted)
                 && !cipher
                     .is_reseal_of_version(&key, &sealed, deleted_etag)
                     .unwrap_or(false)
             {
-                match lineage(backend, cipher, self, name, &sealed, replaced).await? {
+                match lineage(backend, cipher, self, name, (&sealed, live), replaced).await? {
                     Lineage::Rewritten => {}
                     Lineage::Another => crate::error::fail!(
                         Conflict,

@@ -38,6 +38,13 @@
 //! counter left behind per deleted key, because an older version reads such a
 //! leftover as "this key exists" and would refuse to create it ever again.
 //!
+//! An object can also be there without a counter: a process died between creating the
+//! one and the other, or the counter was lost, or not copied along with the directory.
+//! Its etag is then made from its body (see [`unnumbered_etag`]). With none it would
+//! read as absent, and be created over, left out of a backup or taken for deleted. The
+//! next write gives it a counter. After a crash that makes it what any store has when
+//! the answer to a create is lost: an object that whoever was creating it may not know of.
+//!
 //! Sharing one tree between objects and bookkeeping means not every string can
 //! be a key here: one that names a sidecar or a temporary file, or that spells
 //! another key's path differently (`a//b`), is refused when it would create an
@@ -51,7 +58,7 @@
 //! which every writer looks at before making a directory: see
 //! [`FilesBackend::reserve`] and [`FilesBackend::create_parents`].
 
-use super::{DB_FILENAME, next_version, redb_backend};
+use super::{DB_FILENAME, UNNUMBERED_PREFIX, next_version, redb_backend};
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, clash, displaced, is_refused, permanent, refused};
 use crate::config::LocalParams;
 use anyhow::{Context, Result};
@@ -305,9 +312,8 @@ impl FilesBackend {
 
     async fn is_locked_by_transaction(&self, key: &str) -> Result<bool> {
         let lock = crate::txn_update::lock_key(key)?;
-        // Without a counter it is what a crash left of one, held by nobody.
         match exists(&self.data_path(&lock)).await {
-            Ok(found) => Ok(found && exists(&self.rev_path(&lock)).await?),
+            Ok(found) => Ok(found),
             // A name too long for a lock, so `key` can't have one.
             Err(error) if is_refused(&error) => Ok(false),
             Err(error) => Err(error),
@@ -406,6 +412,17 @@ impl FilesBackend {
                 }
             }
             Err(e) => Err(path_error(e, &lock_path, "opening")),
+        }
+    }
+
+    /// The [`unnumbered_etag`] of what is stored at `key`, `None` if nothing is. For a
+    /// key known to have no counter, with its lock held.
+    async fn stored_unnumbered_etag(&self, key: &str) -> Result<Option<String>> {
+        let path = self.data_path(key);
+        match fs::read(&path).await {
+            Ok(body) => Ok(Some(unnumbered_etag(&body))),
+            Err(e) if is_absent(&e) || e.kind() == std::io::ErrorKind::IsADirectory => Ok(None),
+            Err(e) => Err(path_error(e, &path, "reading")),
         }
     }
 
@@ -621,6 +638,12 @@ async fn read_rev(path: &Path) -> Result<Option<u64>> {
     }
 }
 
+/// The etag of an object that has no version counter. Made from the body, so that it
+/// stays the same until somebody writes there and is never that of another value.
+fn unnumbered_etag(body: &[u8]) -> String {
+    format!("{UNNUMBERED_PREFIX}{}", crate::migrate::digest(body))
+}
+
 async fn remove_if_present(path: &Path) -> Result<()> {
     match fs::remove_file(path).await {
         Ok(()) => Ok(()),
@@ -808,9 +831,12 @@ impl Backend for FilesBackend {
             }
             Err(e) => return Err(e).with_context(|| format!("reading {}", data_path.display())),
         };
-        let etag = read_rev(&self.rev_path(key)).await?.map(|n| n.to_string());
+        let etag = match read_rev(&self.rev_path(key)).await? {
+            Some(version) => version.to_string(),
+            None => unnumbered_etag(&bytes),
+        };
         drop(lock_file);
-        Ok((bytes, etag))
+        Ok((bytes, Some(etag)))
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
@@ -870,10 +896,9 @@ impl Backend for FilesBackend {
         let counter = read_rev(&rev_path).await?;
         // A delete that died halfway leaves a counter with no body. `get`
         // reports that key as missing, so it has to be possible to create it.
-        let current_etag = if exists(&self.data_path(key)).await? {
-            counter.map(|n| n.to_string())
-        } else {
-            None
+        let current_etag = match counter {
+            Some(version) => exists(&self.data_path(key)).await?.then(|| version.to_string()),
+            None => self.stored_unnumbered_etag(key).await?,
         };
         if expected_etag != current_etag.as_deref() {
             return Ok(Cas::Conflict);
@@ -940,7 +965,14 @@ impl Backend for FilesBackend {
             return Ok(Cas::Conflict);
         };
         let Some(current) = read_rev(&self.rev_path(key)).await? else {
-            return Ok(Cas::Conflict);
+            if self.stored_unnumbered_etag(key).await?.as_deref() != Some(expected_etag) {
+                return Ok(Cas::Conflict);
+            }
+            // No version to record in the floor: the clock is all that keeps the next
+            // one above those this key had, as in `record_deleted_version`.
+            self.remove_files(key).await?;
+            drop(lock_file);
+            return Ok(Cas::Ok);
         };
         if current.to_string() != expected_etag {
             return Ok(Cas::Conflict);

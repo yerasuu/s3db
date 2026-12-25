@@ -6,6 +6,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone, UPDATE_BASE_BACKOFF};
+use crate::local::is_unnumbered;
 use crate::lsm::LeaseRecord;
 use crate::migrate::rewrites::prune::prune_reencrypted;
 use crate::migrate::rewrites::{OwedDelete, REWRITES_PER_OBJECT, all_made_of, store_reencrypted};
@@ -64,7 +65,9 @@ pub enum SkipReason {
     /// [`crate::txn::recover_stale`] and [`crate::recover_stale_updates`].
     InTransaction,
     /// A deleted entry whose delete never landed, and which is still found by
-    /// its etag. Run [`crate::gc::sweep`] on its collection.
+    /// its etag. Run [`crate::gc::sweep`] on its collection. Also an entry of the
+    /// `files` engine without its `.s3dbrev`, if a delete of that name is owed: see
+    /// [`crate::GcReport::tombstones_in_doubt`].
     PendingDelete,
     /// An LSM writer lease in use. Its holder writes it again when it renews
     /// it, under the active key if it has the current [`KeyRing`].
@@ -92,9 +95,8 @@ pub struct ReencryptReport {
     pub skipped: Vec<(String, SkipReason)>,
     /// Objects no key in the ring opens: damaged, never sealed by this crate,
     /// or sealed with an AAD other than their own key. Also those that the store has
-    /// and can't give, whatever key they need, and those still under a retired key
-    /// that have no version to replace: in the `files` engine, with the `.s3dbrev` of
-    /// the object damaged or missing. Left as they are.
+    /// and can't give, whatever key they need, as the `files` engine if the `.s3dbrev`
+    /// of the object is damaged. Left as they are.
     pub unreadable: Vec<String>,
     /// Files with a write that the spool set aside (see [`crate::spool`]), sealed
     /// again under the active key. Not in the other counts, which are of objects.
@@ -408,9 +410,6 @@ impl Run<'_> {
         if !stored::opens(self.cipher, key, &sealed).await {
             return Ok(Some(Look::Settled(Outcome::Unreadable)));
         }
-        let Some(etag) = etag else {
-            return Ok(Some(Look::Settled(Outcome::Unreadable)));
-        };
         if let Some(reason) = self.held.reason(self.cipher, key, &sealed, &etag) {
             return Ok(Some(Look::Settled(Outcome::Skipped(reason))));
         }
@@ -628,7 +627,11 @@ impl Held {
         // since retired too: once more, and nothing would lead back to that.
         if self.pending_deletes.iter().any(|pending| {
             pending.may_be_for(key)
-                && (pending.etag == etag || cipher.is_reseal_of_version(key, sealed, &pending.etag).unwrap_or(false))
+                // Without its number it may be that version, and once rewritten nothing
+                // but the record of this would say so.
+                && (pending.etag == etag
+                    || is_unnumbered(etag)
+                    || cipher.is_reseal_of_version(key, sealed, &pending.etag).unwrap_or(false))
         }) {
             return Some(SkipReason::PendingDelete);
         }

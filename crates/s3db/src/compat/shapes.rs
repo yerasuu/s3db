@@ -18,7 +18,7 @@ const ENTRIES_WITHOUT_CURSOR: usize = 200;
 pub(super) struct FirstEntries {
     /// Their fields aren't those of the last one read.
     pub(super) unlike_the_last: Vec<String>,
-    /// The store has them and can't give them, or not their version.
+    /// The store has them and can't give them.
     pub(super) damaged: Vec<String>,
 }
 
@@ -51,12 +51,7 @@ pub(super) async fn first_entries(
                 found.damaged.push(key);
                 continue;
             }
-            StoredObject::Found { sealed, etag } => {
-                if etag.is_none() {
-                    found.damaged.push(key.clone());
-                }
-                sealed
-            }
+            StoredObject::Found { sealed, .. } => sealed,
         };
         // One that can't be opened is for `reencrypt` to report. One that isn't a
         // struct has no fields to compare.

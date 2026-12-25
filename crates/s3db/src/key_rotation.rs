@@ -776,7 +776,6 @@ async fn usage_of_stored(backend: &dyn Backend, ring: &KeyRing, key_id: &str, pr
             Some(start) => start,
             None => match read_object(backend, &key).await? {
                 StoredObject::Gone => continue, // vanished between listing and reading
-                // Also without a version: it needs its key all the same.
                 StoredObject::Found { sealed, .. } => sealed,
                 StoredObject::Damaged => {
                     report.checked += 1;

@@ -578,10 +578,23 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   - A damaged tombstone no longer stops `migrate_entries`, nor a damaged archive time
     `migrate_history` if it isn't needed, nor the restore of a backup that has it. A
     damaged entry or archived version still does, and nothing is recorded as done.
-- `files` engine: an object that lost its version counter no longer passes for deleted
-  in `reencrypt` and `scan_key_usage`, after which `forget_key` could drop the key it
-  needs. Nor does `backup_collection` leave it out of a backup that said it was whole.
-  `compat::check` reports it if it is a record.
+- `files` engine: an object that lost its version counter (`.s3dbrev`), or whose
+  creation was cut off before writing it, is no longer taken for one that isn't there.
+  `Backend::get` gives it an etag, `unnumbered-` and a hash of its content, and it can
+  be replaced and deleted under that; the next write gives it a number again. Creating
+  over it is now a `Cas::Conflict`, where its value was lost. Before:
+  - `forget_key` could drop the key it needed, and `backup_collection` left it out of a
+    backup that said it was whole, creation times included.
+  - `Collection::delete` answered `Purged` and left the entry there, and `gc::sweep`
+    recorded a delete still owed for it as done. That delete is now left in doubt
+    (`GcReport::tombstones_in_doubt`), also after a migration, and `reencrypt` skips
+    the entry as `SkipReason::PendingDelete`: nothing tells whether it was for this
+    version.
+  - `Collection::restore` didn't find a tombstone like that.
+  - An object of 0 bytes read as absent. It is now an `ErrorKind::Corrupt`.
+  - The lock of a `run_update` didn't hold its key, whose place could be taken by a
+    directory. One left by a crash now stays until `recover_stale_updates`, as on any
+    other store.
 - `RetryBackend` and the circuit breaker: an object that is stored and can't be read
   (`ErrorKind::Corrupt`) is no longer read five times over, which was enough to open the
   breaker and cut off every other read for 10 s.

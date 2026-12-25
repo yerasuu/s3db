@@ -89,6 +89,23 @@ async fn migrate_keeps_etags_and_never_reissues_a_deleted_one() {
     assert!(recreated > AHEAD, "{recreated}");
 }
 
+/// It has a version, but not one that `redb` could go on from.
+#[tokio::test]
+async fn migrate_numbers_an_object_that_lost_its_counter() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = files_backend(dir.path());
+    let _ = files.put_cas("a", b"one".to_vec(), None).await.unwrap();
+    std::fs::remove_file(dir.path().join("a.s3dbrev")).unwrap();
+    let _ = files.put_cas("b", b"two".to_vec(), None).await.unwrap();
+
+    let out = run(dir.path(), &[]);
+
+    assert!(out.success, "{}", out.stdout);
+    let (body, etag) = redb_backend(dir.path()).get("a").await.unwrap();
+    assert_eq!(body, b"one");
+    etag.unwrap().parse::<u64>().unwrap();
+}
+
 #[tokio::test]
 async fn dry_run_reports_the_count_but_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();

@@ -133,17 +133,19 @@ async fn a_rotation_reports_it_and_never_forgets_its_key() {
 
 /// It read as absent, so its key was let go of.
 #[tokio::test]
-async fn a_rotation_sees_an_object_without_its_counter() {
+async fn a_rotation_rewrites_an_object_without_its_counter() {
     let dir = tempfile::tempdir().unwrap();
     let backend = files(dir.path());
     let (ring, old) = rotated(&backend, &["a", "b"]).await;
     std::fs::remove_file(counter(dir.path(), "notes/b.json")).unwrap();
 
-    let report = reencrypt(&backend, &ring, NO_LIMIT).await.unwrap();
-    assert_eq!((report.rewritten, report.unreadable), (3, vec!["notes/b.json".into()]));
     let usage = scan_key_usage(&backend, &ring, &old, "").await.unwrap();
-    assert_eq!(usage.still_encrypted_under_this_key, 1);
-    forget_key(&backend, &ring, &old).await.unwrap_err();
+    assert_eq!(usage.still_encrypted_under_this_key, 4);
+    let report = reencrypt(&backend, &ring, NO_LIMIT).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(report.rewritten, 4);
+    forget_key(&backend, &ring, &old).await.unwrap();
+    assert_eq!(get(&backend, ring.active_only(), "b").await, Some(1));
 }
 
 /// What the record names is recognised by its bytes when it is rolled back.
@@ -224,9 +226,13 @@ async fn a_check_reports_each_record_once_and_goes_on() {
     damage(dir.path(), &tombstones[0]);
     std::fs::remove_file(counter(dir.path(), &tombstones[1])).unwrap();
     let report = check(&backend, Some(cipher), &CheckOptions::default()).await.unwrap();
-    assert_eq!(unreadable(&report), [config, &tombstones[0], &tombstones[1]]);
+    assert_eq!(
+        unreadable(&report),
+        [config, &tombstones[0]],
+        "the other one is readable"
+    );
     let finding = report.of(Issue::UnreadableRecords).next().unwrap();
-    assert_eq!((finding.count, finding.severity), (3, Severity::Action));
+    assert_eq!((finding.count, finding.severity), (2, Severity::Action));
     assert!(!report.is_clean());
     assert_eq!(report.detection.evidence, clean.detection.evidence);
 
