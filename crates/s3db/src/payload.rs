@@ -175,7 +175,7 @@ pub(crate) fn open_json<T: DeserializeOwned + Default>(
 
 /// Reads back what [`encode`] made of a value.
 pub(crate) fn decode<T: DeserializeOwned>(key: &str, plain: &[u8]) -> Result<T> {
-    ensure_shallow(key, plain)?;
+    ensure_shallow(key, plain).map_err(|e| ErrorKind::Corrupt.tag(e))?;
     crate::msgpack::from_slice(plain)
         .with_context(|| format!("{key} is invalid"))
         .map_err(|e| ErrorKind::Corrupt.tag(e))
@@ -230,7 +230,7 @@ pub(crate) fn ensure_storable(key: &str, plain: &[u8]) -> Result<()> {
         );
     }
     // The encoder has no limit, so the entry would be stored and never read.
-    ensure_shallow(key, plain)
+    ensure_shallow(key, plain).map_err(|e| ErrorKind::InvalidInput.tag(e))
 }
 
 /// Same as [`get_json`] but WITHOUT encryption, and still plain JSON (not

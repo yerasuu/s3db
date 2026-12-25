@@ -5,9 +5,10 @@ use s3db::backend::{is_permanent, permanent};
 use s3db::backup::delete_backup;
 use s3db::bootstrap::{get_or_create_cipher, open_cipher};
 use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, Collection, ErrorKind, LocalBackend, LocalEngine, LocalParams, WriterLease,
-    get_json,
+    Backend, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy, ErrorKind, LocalBackend, LocalEngine,
+    LocalParams, WriterLease, get_json,
 };
+use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
 
@@ -142,4 +143,34 @@ async fn a_bucket_opened_the_wrong_way_is_a_configuration_error() {
     get_or_create_cipher(&backend, "correct horse").await.unwrap();
     let error = open_cipher(&backend, "battery staple").await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "wrong passphrase: {error:#}");
+}
+
+#[track_caller]
+fn assert_kind(error: &anyhow::Error, kind: ErrorKind) {
+    assert_eq!(ErrorKind::of(error), kind, "{error:#}");
+}
+
+fn nested(levels: usize) -> Value {
+    (0..levels).fold(Value::Null, |inner, _| Value::Array(vec![inner]))
+}
+
+#[tokio::test]
+async fn a_value_nested_too_deep_is_refused_on_write_and_corrupt_on_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = backend(dir.path());
+    let error = NOTES
+        .put(&backend, &cipher(), "deep", &nested(300), None)
+        .await
+        .unwrap_err();
+    assert_kind(&error, ErrorKind::InvalidInput);
+
+    // As a version before the limit stored it.
+    let plain = rmp_serde::to_vec_named(&nested(300)).unwrap();
+    let sealed = cipher()
+        .seal("notes/deep.json", &plain, CompressionStrategy::None)
+        .unwrap();
+    let written = backend.put_cas("notes/deep.json", sealed, None).await;
+    assert_eq!(written.unwrap(), Cas::Ok);
+    let error = NOTES.get::<Value>(&backend, &cipher(), "deep").await.unwrap_err();
+    assert_kind(&error, ErrorKind::Corrupt);
 }

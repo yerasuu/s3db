@@ -859,6 +859,11 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - A log that `Table::open` refuses keeps an incomplete record at its end, instead of
   losing it before the refusal.
 
+### Error kinds
+
+- A value nested too deeply is `ErrorKind::InvalidInput` when it is written and
+  `ErrorKind::Corrupt` when a stored one is read, instead of `ErrorKind::Other`.
+
 ### New APIs
 
 - `Table::read_log(&config)` returns the rows in a table's local log without opening
