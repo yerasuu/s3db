@@ -141,7 +141,9 @@ pub async fn put_with_index<T: Serialize, P: Serialize>(
     pointer: PointerPut<'_, P>,
 ) -> Result<BatchOutcome> {
     let atomic = as_atomic(backend).ok_or_else(|| {
-        anyhow::anyhow!("this backend has no native transaction capability (see docs/s3db-local-mode.md)")
+        crate::error::ErrorKind::InvalidInput.tag(anyhow::anyhow!(
+            "this backend has no native transaction capability (see docs/s3db-local-mode.md)"
+        ))
     })?;
 
     let row_key = row.collection.key(row.name)?;

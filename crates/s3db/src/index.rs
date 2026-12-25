@@ -575,8 +575,11 @@ impl SecondaryIndex {
                  value's ordering"
             );
         }
-        let range =
-            as_range(backend).context("this backend has no native range capability (see docs/s3db-local-mode.md)")?;
+        let range = as_range(backend).ok_or_else(|| {
+            crate::error::ErrorKind::InvalidInput.tag(anyhow::anyhow!(
+                "this backend has no native range capability (see docs/s3db-local-mode.md)"
+            ))
+        })?;
         let lower = self.segment_prefix(start_raw)?;
         let upper = self.segment_prefix(end_raw)?;
         // The store may panic on an inverted range.

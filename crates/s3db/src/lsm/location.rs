@@ -10,7 +10,7 @@
 use super::table::TableConfig;
 use crate::backend::Backend;
 use crate::cipher::Cipher;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -72,10 +72,12 @@ impl BackendRegistry {
     }
 
     pub fn resolve(&self, location: &TableLocation) -> Result<Arc<dyn Backend>> {
-        self.backends
-            .get(&location.backend_id)
-            .cloned()
-            .with_context(|| format!("no backend registered under id {:?}", location.backend_id))
+        self.backends.get(&location.backend_id).cloned().ok_or_else(|| {
+            crate::error::ErrorKind::Config.tag(anyhow::anyhow!(
+                "no backend registered under id {:?}",
+                location.backend_id
+            ))
+        })
     }
 
     /// Builds the [`TableConfig`] a [`super::Table::open`]/[`super::SecondaryLsmIndex::open`]

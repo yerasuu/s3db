@@ -72,7 +72,7 @@ use crate::record_format::RecordFormat;
 use crate::reindex::{Entities, ReindexReport};
 use crate::shard::shard_of;
 use crate::txn::sealed_hash;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::sync::Mutex;
@@ -661,7 +661,8 @@ impl ShardedIndex {
             );
         }
         if epoch.prefix_bits >= MAX_PREFIX_BITS {
-            bail!(
+            crate::error::fail!(
+                InvalidInput,
                 "{}/{} is already at the {MAX_PREFIX_BITS}-bit shard ceiling ({} shards), refusing to grow further",
                 self.root,
                 self.kind,

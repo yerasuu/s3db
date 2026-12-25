@@ -21,7 +21,7 @@ use crate::index::{IndexKey, SecondaryIndex, Segment};
 use crate::index_hash::IndexHasher;
 use crate::multi_index::MultiIndex;
 use crate::payload::{StoredObject, read_object};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 pub(crate) mod clear;
 
@@ -257,10 +257,16 @@ enum Copied {
 impl<'a> HashedCopy<'a> {
     fn new(root: &'a str, kind: &'a str, to: &'a Segment, from: &'a Segment, shape: Shape) -> Result<Self> {
         let Segment::Hashed(hasher) = to else {
-            bail!("copy_to_hashed: {root}/{kind} isn't a hashed index, there is nowhere to copy to");
+            crate::error::fail!(
+                InvalidInput,
+                "copy_to_hashed: {root}/{kind} isn't a hashed index, there is nowhere to copy to"
+            );
         };
         if matches!(from, Segment::Hashed(_)) {
-            bail!("copy_to_hashed: copies from Segment::Raw or Segment::Base64; a hashed entry doesn't say its value");
+            crate::error::fail!(
+                InvalidInput,
+                "copy_to_hashed: copies from Segment::Raw or Segment::Base64; a hashed entry doesn't say its value"
+            );
         }
         Ok(HashedCopy {
             root,

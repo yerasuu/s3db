@@ -44,7 +44,7 @@ use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use crate::backend::{Backend, Cas, DeleteOutcome, permanent};
 use crate::config::LocalParams;
 use crate::range::RangeBackend;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, Table, TableDefinition};
 #[cfg(feature = "streaming")]
 use std::path::Path;
@@ -251,7 +251,8 @@ impl RedbBackend {
                 let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
                 let existing = table.len().context("reading redb table size")?;
                 if existing > 0 {
-                    bail!(
+                    crate::error::fail!(
+                        Conflict,
                         "refusing to bulk-load: this redb table already has {existing} row(s) -- \
                          point the migration at a fresh location, or confirm this table is meant \
                          to be overwritten before deleting it yourself"

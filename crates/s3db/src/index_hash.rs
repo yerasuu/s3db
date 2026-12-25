@@ -238,7 +238,8 @@ impl IndexHasher {
 
 fn ensure_encrypted(cipher: &Cipher) -> Result<()> {
     if cipher.mode() == EncryptionMode::Disabled {
-        bail!(
+        crate::error::fail!(
+            Config,
             "index hashing needs an encrypted bucket: without encryption {INDEX_HASH_KEY} would hold the secret in \
              the clear, next to the entries it is meant to hide"
         );

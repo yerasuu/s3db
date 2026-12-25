@@ -115,7 +115,7 @@ impl std::str::FromStr for Step {
         Step::ALL
             .into_iter()
             .find(|step| step.name() == name)
-            .ok_or_else(|| anyhow::anyhow!("unknown step {name:?}"))
+            .ok_or_else(|| crate::error::ErrorKind::InvalidInput.tag(anyhow::anyhow!("unknown step {name:?}")))
     }
 }
 

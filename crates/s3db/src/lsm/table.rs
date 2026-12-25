@@ -272,7 +272,8 @@ impl Table {
         validate_table_root(&config.root)?;
         // It would look guarded while nothing kept a second writer off this root.
         if let WriterAccess::Leased(lease) = &access {
-            anyhow::ensure!(
+            crate::error::check!(
+                InvalidInput,
                 lease.root() == config.root,
                 "{}: the writer lease given was acquired for another table, {:?}",
                 config.root,

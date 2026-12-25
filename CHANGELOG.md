@@ -879,6 +879,13 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   racing a writer. So is an etag whose history can't take another value.
   `WriterLease::renew` doing so while nobody took the lease is
   `ErrorKind::Unconfirmed`, so that `Conflict` still means the lease is lost.
+- What a call, handle or backend can't do is `ErrorKind::InvalidInput`:
+  `put_with_index` and `resolve_range` on a backend without the capability,
+  `copy_to_hashed` between the wrong segments, growing a `ShardedIndex` past its
+  ceiling, a `WriterLease` of another table, an unknown `compat::Step` and a
+  `get_range` that overflows. Index hashing on an unencrypted bucket and a
+  `TableLocation` naming no registered backend are `ErrorKind::Config`, and
+  `bulk_load_with_etags` into a table that has rows is `ErrorKind::Conflict`.
 
 ### New APIs
 

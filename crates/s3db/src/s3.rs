@@ -520,7 +520,10 @@ impl Backend for S3Backend {
         let end = offset
             .checked_add(len)
             .and_then(|end| end.checked_sub(1))
-            .with_context(|| format!("get_range: offset {offset} + len {len} overflows"))?;
+            .ok_or_else(|| {
+                crate::error::ErrorKind::InvalidInput
+                    .tag(anyhow::anyhow!("get_range: offset {offset} + len {len} overflows"))
+            })?;
         let range = format!("bytes={offset}-{end}");
         let req = self
             .client
