@@ -170,8 +170,7 @@ async fn an_abandoned_rehash_leaves_the_secret_and_its_generation_is_not_reused(
 
     let abandoned = IndexHasher::begin_rehash(&b, &c).await.unwrap();
     index_all(&b, &c, &abandoned).await;
-    IndexHasher::abandon_rehash(&b, &c).await.unwrap();
-    IndexHasher::abandon_rehash(&b, &c).await.unwrap();
+    IndexHasher::abandon_rehash(&b, &c, &abandoned).await.unwrap();
 
     assert!(!IndexHasher::rehash_pending(&b, &c).await.unwrap());
     old.ensure_current(&b, &c).await.unwrap();
@@ -196,7 +195,7 @@ async fn a_rehash_needs_a_secret_to_replace() {
 
     assert!(IndexHasher::begin_rehash(&b, &c).await.is_err());
     assert!(IndexHasher::complete_rehash(&b, &c, &foreign).await.is_err());
-    assert!(IndexHasher::abandon_rehash(&b, &c).await.is_err());
+    assert!(IndexHasher::abandon_rehash(&b, &c, &foreign).await.is_err());
     assert!(IndexHasher::rehash_pending(&b, &c).await.is_err());
     assert!(IndexHasher::begin_rehash(&b, &Cipher::disabled()).await.is_err());
     assert!(list_all_keys(&b, "").await.unwrap().is_empty());
@@ -269,8 +268,9 @@ async fn a_forged_generation_does_not_keep_a_rehash_from_beginning() {
         assert_eq!(b.put_cas(&key, b"forged".to_vec(), None).await.unwrap(), Cas::Ok);
     }
     for expected in [3, 5] {
-        assert_eq!(IndexHasher::begin_rehash(&b, &c).await.unwrap().generation(), expected);
-        IndexHasher::abandon_rehash(&b, &c).await.unwrap();
+        let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
+        assert_eq!(next.generation(), expected);
+        IndexHasher::abandon_rehash(&b, &c, &next).await.unwrap();
     }
 }
 

@@ -199,8 +199,8 @@ async fn no_moment_is_too_late(index: Index, rehash: Rehash, conditional: bool) 
         claim_all(&racing, &Segment::Hashed(current.clone()), &VALUES).await;
         // Of an earlier secret, for the clear to have some to delete.
         let abandoned = IndexHasher::begin_rehash(&racing, &c).await.unwrap();
-        claim_all(&racing, &Segment::Hashed(abandoned), &VALUES).await;
-        IndexHasher::abandon_rehash(&racing, &c).await.unwrap();
+        claim_all(&racing, &Segment::Hashed(abandoned.clone()), &VALUES).await;
+        IndexHasher::abandon_rehash(&racing, &c, &abandoned).await.unwrap();
 
         racing.calls_before.store(calls, Ordering::SeqCst);
         let store: Box<dyn Backend> = if conditional {
@@ -240,7 +240,8 @@ async fn no_moment_is_too_late(index: Index, rehash: Rehash, conditional: bool) 
         } else {
             let refused = index.clear(racing, &current).await.unwrap_err();
             assert_eq!(ErrorKind::of(&refused), ErrorKind::Conflict, "{at}");
-            IndexHasher::abandon_rehash(racing, &c).await.unwrap();
+            let begun = IndexHasher::begin_rehash(racing, &c).await.unwrap();
+            IndexHasher::abandon_rehash(racing, &c, &begun).await.unwrap();
             (current, ".h1")
         };
         let report = index.clear(racing, &hasher).await.unwrap();

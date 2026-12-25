@@ -89,9 +89,12 @@ impl Bucket {
                 nicks(&current).begin_rebalance(b, &c).await.unwrap();
                 nicks(&current).complete_rebalance(b, &c).await.unwrap();
             }
-            Event::Abandon => IndexHasher::abandon_rehash(b, &c).await.unwrap(),
+            // Begun already in both, so this is only how to get to its secret.
+            Event::Abandon => {
+                let next = IndexHasher::begin_rehash(b, &c).await.unwrap();
+                IndexHasher::abandon_rehash(b, &c, &next).await.unwrap();
+            }
             Event::Complete => {
-                // Begun already, so this is only how to get to its secret.
                 let next = IndexHasher::begin_rehash(b, &c).await.unwrap();
                 IndexHasher::complete_rehash(b, &c, &next).await.unwrap();
             }
@@ -451,7 +454,7 @@ async fn only_the_secret_of_the_rehash_under_way_is_moved_to() {
     let abandoned = IndexHasher::begin_rehash(&b, &c).await.unwrap();
     refused(&old).await;
     refused(&foreign).await;
-    IndexHasher::abandon_rehash(&b, &c).await.unwrap();
+    IndexHasher::abandon_rehash(&b, &c, &abandoned).await.unwrap();
     refused(&abandoned).await;
     let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
     refused(&abandoned).await;

@@ -3,8 +3,8 @@
 
 use anyhow::Result;
 use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, ErrorKind, IndexHasher, LocalBackend,
-    LocalEngine, LocalParams, MultiIndex, SecondaryIndex, Segment, ShardedIndex, list_all_keys,
+    Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, ErrorKind, INDEX_HASH_KEY, IndexHasher,
+    LocalBackend, LocalEngine, LocalParams, MultiIndex, SecondaryIndex, Segment, ShardedIndex, list_all_keys,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -27,11 +27,12 @@ impl Backend for Ending {
     }
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         if key.contains("/.h1") && self.writes_before.fetch_sub(1, Ordering::SeqCst) == 0 {
+            // Begun already when it is abandoned: this is how to get to its secret.
+            let next = IndexHasher::begin_rehash(&self.inner, &cipher()).await?;
             if self.complete {
-                let next = IndexHasher::begin_rehash(&self.inner, &cipher()).await?;
                 IndexHasher::complete_rehash(&self.inner, &cipher(), &next).await?;
             } else {
-                IndexHasher::abandon_rehash(&self.inner, &cipher()).await?;
+                IndexHasher::abandon_rehash(&self.inner, &cipher(), &next).await?;
             }
         }
         self.inner.put_cas(key, body, expected_etag).await
@@ -120,7 +121,7 @@ async fn an_index_is_not_filled_under_a_secret_out_of_use() {
     let first = IndexHasher::get_or_create(&b, &c).await.unwrap();
     let foreign = IndexHasher::get_or_create(&other, &c).await.unwrap();
     let abandoned = IndexHasher::begin_rehash(&b, &c).await.unwrap();
-    IndexHasher::abandon_rehash(&b, &c).await.unwrap();
+    IndexHasher::abandon_rehash(&b, &c, &abandoned).await.unwrap();
     let second = IndexHasher::begin_rehash(&b, &c).await.unwrap();
     // Both are in use: one for the readers and one to move to.
     for hasher in [&first, &second] {
@@ -197,7 +198,7 @@ async fn a_rehash_is_only_completed_by_who_holds_its_secret() {
     assert_eq!(same.generation(), 1);
 
     let abandoned = IndexHasher::begin_rehash(&b, &c).await.unwrap();
-    IndexHasher::abandon_rehash(&b, &c).await.unwrap();
+    IndexHasher::abandon_rehash(&b, &c, &abandoned).await.unwrap();
     let refused = async |hasher: &IndexHasher| {
         let error = IndexHasher::complete_rehash(&b, &c, hasher).await.unwrap_err();
         assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{error:#}");
@@ -219,4 +220,42 @@ async fn a_rehash_is_only_completed_by_who_holds_its_secret() {
     refused(&second).await;
     refused(&first).await;
     third.ensure_current(&b, &c).await.unwrap();
+}
+
+/// Nor abandoned: what the other one moved would be lost, and it would be told of
+/// it only at the end.
+#[tokio::test]
+async fn a_rehash_is_only_abandoned_by_who_holds_its_secret() {
+    let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (b, other) = (bucket(dir.path()), bucket(elsewhere.path()));
+    let c = cipher();
+    let first = IndexHasher::get_or_create(&b, &c).await.unwrap();
+    IndexHasher::get_or_create(&other, &c).await.unwrap();
+    // Of the generation that the first rehash here gets.
+    let foreign = IndexHasher::begin_rehash(&other, &c).await.unwrap();
+    let refused = async |hasher: &IndexHasher| {
+        let before = b.get(INDEX_HASH_KEY).await.unwrap();
+        let error = IndexHasher::abandon_rehash(&b, &c, hasher).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{error:#}");
+        assert_eq!(b.get(INDEX_HASH_KEY).await.unwrap(), before);
+    };
+    refused(&first).await;
+    // Never given out here.
+    refused(&foreign).await;
+
+    let mine = IndexHasher::begin_rehash(&b, &c).await.unwrap();
+    refused(&first).await;
+    refused(&foreign).await;
+    IndexHasher::abandon_rehash(&b, &c, &mine).await.unwrap();
+    assert!(!IndexHasher::rehash_pending(&b, &c).await.unwrap());
+    // As when the answer was lost.
+    IndexHasher::abandon_rehash(&b, &c, &mine).await.unwrap();
+
+    let theirs = IndexHasher::begin_rehash(&b, &c).await.unwrap();
+    refused(&mine).await;
+    assert!(IndexHasher::rehash_pending(&b, &c).await.unwrap());
+    IndexHasher::complete_rehash(&b, &c, &theirs).await.unwrap();
+    // Too late: it is the bucket's secret.
+    refused(&theirs).await;
+    theirs.ensure_current(&b, &c).await.unwrap();
 }

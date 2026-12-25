@@ -1229,8 +1229,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   rehash under way fails with `ErrorKind::Conflict`, and so does that of a
   `ShardedIndex` that is being rebalanced. `complete_rehash` takes the hasher that
   `begin_rehash` returned, and fails with `ErrorKind::Conflict`, changing nothing,
-  if the rehash under way is another one. `IndexHasher::ensure_current` tells a
-  hasher that was replaced. `copy_to_hashed` and `reindex` refuse one, with
+  if the rehash under way is another one. `abandon_rehash` takes it too, and fails
+  the same way if that rehash was completed or another one is under way.
+  `IndexHasher::ensure_current` tells a hasher that was replaced. `copy_to_hashed` and `reindex` refuse one, with
   `ErrorKind::Conflict` too, unless it is the bucket's or the one of the rehash
   under way: no lookup would find what they wrote. `begin_rehash` lists the bucket
   once, so as not to share a directory with the entries of a secret that was lost

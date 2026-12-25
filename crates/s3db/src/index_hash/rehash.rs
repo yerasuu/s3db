@@ -180,19 +180,36 @@ impl IndexHasher {
         crate::error::fail!(Conflict, "couldn't complete the rehash: {INDEX_HASH_KEY} kept changing")
     }
 
-    /// Gives up the rehash under way, if any: its secret is forgotten and the
-    /// current one stays. The entries made with it are left for
-    /// `clear_unhashed`, and the next rehash gets a generation of its own.
+    /// Gives up the rehash of `next`, the secret that [`Self::begin_rehash`]
+    /// returned: it is forgotten and the current one stays. The entries made with it
+    /// are left for `clear_unhashed`, and the next rehash gets a generation of its
+    /// own. When it was abandoned already and nothing has begun or been completed
+    /// since, this does nothing, so one whose answer was lost is simply asked again.
+    ///
+    /// It takes `next` because the rehash under way may be another: if yours was
+    /// abandoned and somebody else began one, theirs goes on. To give up one whose
+    /// hasher was lost, as when its process died, get it from [`Self::begin_rehash`],
+    /// once you know that nobody is running it.
     ///
     /// # Errors
     ///
-    /// As [`Self::open`].
-    pub async fn abandon_rehash(backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
+    /// [`crate::ErrorKind::Conflict`], with nothing changed, when `next` isn't the
+    /// secret of the rehash under way, also because it was completed. And as
+    /// [`Self::open`].
+    pub async fn abandon_rehash(backend: &dyn Backend, cipher: &Cipher, next: &IndexHasher) -> Result<()> {
         for _ in 0..MAX_ATTEMPTS {
             let (mut stored, etag) = existing(backend, cipher).await?;
-            if stored.pending.take().is_none() {
-                return Ok(());
+            if !next.is_pending(&stored)? {
+                // Given out after the current one and no longer under way: it was
+                // abandoned. At or below the current one it may have been completed,
+                // and `Ok` would say that the secret before it is still in use.
+                let is_abandoned = next.generation > stored.generation && next.generation <= stored.issued;
+                if stored.pending.is_none() && is_abandoned {
+                    return Ok(());
+                }
+                return Err(next.not_under_way());
             }
+            stored.pending = None;
             if put_json(backend, INDEX_HASH_KEY, &stored, Some(&etag), cipher).await? == Cas::Ok {
                 return Ok(());
             }

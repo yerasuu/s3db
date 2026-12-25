@@ -269,9 +269,9 @@ let report = by_email.clear_unhashed(&backend, &cipher, Segment::Raw, "ana@examp
 ```
 
 Until `complete_rehash` the old entries go on answering and nothing has changed for readers, so an interrupted rehash is
-simply run again. `complete_rehash` takes the hasher so as never to complete a rehash that somebody else began. What
-can't be moved is listed and stays where it is: `without_value` has to be claimed again, with `reindex` or your own
-claims, in the index of the new secret before completing. The `index_hash::rehash` module docs have all the steps.
+simply run again. `complete_rehash` and `abandon_rehash` take the hasher so as never to end a rehash that somebody else
+began. What can't be moved is listed and stays where it is: `without_value` has to be claimed again, with `reindex` or
+your own claims, in the index of the new secret before completing. The `index_hash::rehash` module docs have all the steps.
 
 To move from the names in the clear, a `ShardedIndex` is made again with `reindex` instead, then `clear_unhashed`. The
 old names stay in the provider's logs and in the old versions of a versioned bucket.
