@@ -31,7 +31,7 @@ use crate::error::{UnreadableObject, is_corrupt};
 use crate::history_times::TimesOrigin;
 use crate::migrate::rewrites::prune;
 use crate::snapshot;
-use crate::tombstones::{self, Filed, Filings};
+use crate::tombstones::{self, Filings};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -489,12 +489,22 @@ async fn sweep_tombstones(
     }
     let mut is_alone = true;
     for filed in filings.others() {
+        if filings.is_being_checked(filed) {
+            continue;
+        }
         if !filings.is_superseded(filed) {
             is_alone = false;
             continue;
         }
-        match forget(backend, cipher, collection, name, filed).await {
-            Some(was_removed) => report.tombstones_replaced += usize::from(was_removed),
+        // Of the same delete as the last one, which is what is counted.
+        let is_moved = filings.is_moved(filed);
+        let removed = if is_moved {
+            filed.remove(backend, cipher).await
+        } else {
+            filed.forget(backend, cipher).await
+        };
+        match was_removed(collection, name, removed) {
+            Some(was_removed) => report.tombstones_replaced += usize::from(was_removed && !is_moved),
             None => {
                 report.tombstones_forget_failed += 1;
                 is_alone = false;
@@ -513,7 +523,7 @@ async fn sweep_tombstones(
         && !last.is_pending()
         && is_older(tombstone.deleted_at_ms, config.tombstone_purge_age)
     {
-        match forget(backend, cipher, collection, name, last).await {
+        match was_removed(collection, name, last.forget(backend, cipher).await) {
             Some(was_removed) => report.tombstones_forgotten += usize::from(was_removed),
             None => report.tombstones_forget_failed += 1,
         }
@@ -521,16 +531,10 @@ async fn sweep_tombstones(
     Ok(damaged)
 }
 
-/// Removes one tombstone, and says whether it was this call that did. `None` if it
-/// may still be there, which is not an error of the sweep.
-async fn forget(
-    backend: &dyn Backend,
-    cipher: &Cipher,
-    collection: &Collection,
-    name: &str,
-    filed: &Filed,
-) -> Option<bool> {
-    match filed.remove(backend, cipher).await {
+/// Whether it was this call that removed a tombstone. `None` if it may still be there,
+/// which is not an error of the sweep.
+fn was_removed(collection: &Collection, name: &str, removed: Result<bool>) -> Option<bool> {
+    match removed {
         Ok(was_removed) => Some(was_removed),
         Err(error) => {
             warn_tombstone_left(collection, name, &error);

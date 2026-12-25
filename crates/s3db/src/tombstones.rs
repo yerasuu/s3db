@@ -236,9 +236,10 @@ impl Filed {
         crate::error::fail!(Conflict, "{}: it kept changing while it was being removed", self.key)
     }
 
-    /// Deletes this one, the last of its name, and the copy that [`move_shared`] may have
-    /// made of it. `true` if it was this call that forgot the delete, and not another
-    /// that found only one of the two: see the module doc.
+    /// Deletes this one and the copy that [`move_shared`] may have made of it. Not for one
+    /// that [`Filings::is_moved`], whose copy is to stay. `true` if it was this call that
+    /// forgot the delete, and not another that found only one of the two: see the module
+    /// doc.
     pub(crate) async fn forget(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<bool> {
         let Some(copy_key) = self.copy_key() else {
             return self.remove(backend, cipher).await;
@@ -572,6 +573,18 @@ impl Filings {
             .iter()
             .rev()
             .filter(move |filed| Some(filed.key.as_str()) != current)
+    }
+
+    /// Whether what decides is the copy of `filed`, whose move died before deleting it.
+    pub(crate) fn is_moved(&self, filed: &Filed) -> bool {
+        self.current()
+            .is_some_and(|(current, _)| filed.copy_key().as_ref() == Some(&current.key) && filed.is_copied_by(current))
+    }
+
+    /// Whether `filed` is a provisional copy and the tombstone it is of is there: it goes
+    /// with that one.
+    pub(crate) fn is_being_checked(&self, filed: &Filed) -> bool {
+        filed.is_provisional() && self.filed.iter().any(|filed| filed.is_shared)
     }
 
     /// Whether nothing needs `filed`: a later delete is done. Never one of a later

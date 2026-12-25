@@ -2,10 +2,13 @@
 //! there are two of the same delete, and still only one call may say that it forgot it.
 
 use crate::faulty::{Fault, Faulty, Op, Unconditional};
-use crate::tombstone_races::{OWN, SHARED, USERS, deleted_by_v0_7_1, dies, keys, move_tombstones};
+use crate::tombstone_races::{
+    HOUR, OWN, SHARED, USERS, deleted_by_v0_7_1, dies, keys, move_tombstones, sweep_with, write,
+};
 use futures::future::BoxFuture;
 use s3db::{Backend, Cipher};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 pub fn store(backend: Arc<Faulty>, conditional: bool) -> Arc<dyn Backend> {
@@ -96,4 +99,73 @@ async fn a_move_gives_no_second_chance_to_a_tombstone_being_removed() {
     assert!(!backend.has_faults());
     assert!(!told.await.unwrap());
     assert!(keys(backend.as_ref()).await.is_empty());
+}
+
+/// What two sweeps count between them as forgotten and as replaced.
+async fn two_sweeps(store: &dyn Backend, cipher: &Cipher, purge_age: Duration) -> (usize, usize) {
+    let mut counted = (0, 0);
+    for _ in 0..2 {
+        let report = sweep_with(store, cipher, HOUR, purge_age).await;
+        assert!(report.is_complete(), "{report:?}");
+        counted.0 += report.tombstones_forgotten;
+        counted.1 += report.tombstones_replaced;
+    }
+    counted
+}
+
+/// Moved once the first sweep has read it, whether it is old enough to go or a later
+/// delete has taken its place.
+#[tokio::test]
+async fn sweeps_count_once_a_tombstone_that_is_being_moved() {
+    for conditional in [true, false] {
+        let (delete, removal) = if conditional {
+            (Op::DeleteCas, Op::DeleteCas)
+        } else {
+            (Op::Delete, Op::Put)
+        };
+        for last in [Some(delete), Some(Op::Put), None] {
+            for is_replaced in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (backend, cipher) = Faulty::new(dir.path());
+                let b = backend.as_ref();
+                deleted_by_v0_7_1(b, &cipher).await;
+                if is_replaced {
+                    write(b, &cipher, 2).await;
+                    USERS.delete(b, &cipher, "a").await.unwrap();
+                }
+                let meanwhile = move_until(last, backend.sibling(), cipher.clone(), conditional);
+                backend.next(removal, SHARED, Fault::After(Box::pin(meanwhile)));
+                let store = store(backend.clone(), conditional);
+                let purge_age = if is_replaced { HOUR } else { Duration::ZERO };
+                let counted = two_sweeps(store.as_ref(), &cipher, purge_age).await;
+                assert!(!backend.has_faults());
+                let expected = if is_replaced { (0, 1) } else { (1, 0) };
+                assert_eq!(counted, expected, "{conditional}, {last:?}");
+                assert_eq!(keys(b).await.len(), usize::from(is_replaced));
+            }
+        }
+    }
+}
+
+/// The move died before the sweeps, with its copy checked or not.
+#[tokio::test]
+async fn sweeps_count_once_a_tombstone_whose_move_died() {
+    for conditional in [true, false] {
+        let delete = if conditional { Op::DeleteCas } else { Op::Delete };
+        for last in [delete, Op::Put] {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher) = Faulty::new(dir.path());
+            deleted_by_v0_7_1(backend.as_ref(), &cipher).await;
+            move_until(Some(last), backend.clone(), cipher.clone(), conditional).await;
+            assert_eq!(keys(backend.as_ref()).await.len(), 2);
+            let store = store(backend.clone(), conditional);
+            // No later delete has replaced it: the two are of the same one.
+            let counted = two_sweeps(store.as_ref(), &cipher, HOUR).await;
+            assert_eq!(counted, (0, 0), "{conditional}, {last:?}");
+            assert_eq!(USERS.list_tombstones(store.as_ref(), &cipher).await.unwrap().len(), 1);
+            let counted = two_sweeps(store.as_ref(), &cipher, Duration::ZERO).await;
+            assert_eq!(counted, (1, 0), "{conditional}, {last:?}");
+            assert!(keys(backend.as_ref()).await.is_empty());
+        }
+    }
 }

@@ -865,6 +865,10 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   It takes two more reads for a tombstone of v0.7.1 or older. On a store without
   conditional deletes (R2, MinIO), one that a call had begun to remove when it died is
   removed by `compat::apply`, not moved.
+- `gc::sweep` counts once a tombstone that `compat::apply` is moving, in
+  `tombstones_forgotten` or `tombstones_replaced`: the next sweep found its copy and
+  counted it again. One whose move died goes when it is old enough. Each one of v0.7.1 or
+  older that a sweep removes takes two more reads.
 - `Collection::list_tombstones` says in its error the name of the deleted entry whose
   tombstone can't be read, and not only its key, which has a hash of it. When there is
   such a tombstone it lists the creation times for that, and the history if needed.
