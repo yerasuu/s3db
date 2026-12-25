@@ -156,6 +156,7 @@ async fn a_log_restored_from_before_a_flush_is_refused_and_left_alone() {
     drop(table);
 
     std::fs::write(&host.wal, &snapshot).unwrap();
+    assert_replaced(Table::open(host.config(), WriterAccess::SingleProcess).await);
     let error = host.refusal().await;
     assert!(error.contains("a.wal"), "{error}");
     assert_eq!(std::fs::read(&host.wal).unwrap(), snapshot);
@@ -340,7 +341,9 @@ async fn a_writer_refuses_a_manifest_older_than_the_one_it_wrote() {
 
     put_back(&bucket, old.clone()).await;
     put(&table, "c", "1").await;
-    let error = format!("{:#}", table.flush().await.unwrap_err());
+    let error = table.flush().await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+    let error = format!("{error:#}");
     assert!(error.contains("older manifest"), "{error}");
     assert!(table.get(b"a").await.is_err());
     assert!(table.scan(None, None).await.is_err());
@@ -371,6 +374,9 @@ async fn an_older_manifest_is_refused_with_an_empty_log_too() {
     drop(table);
 
     put_back(&bucket, old).await;
+    let refused = Table::open(host.config(), WriterAccess::SingleProcess).await;
+    let error = refused.err().expect("replayed over an older manifest");
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
     assert!(host.refusal().await.contains("older manifest"));
     // For whoever restored that manifest on purpose.
     std::fs::remove_file(&host.wal).unwrap();
@@ -412,6 +418,8 @@ async fn a_log_from_before_another_leaseholder_is_refused() {
         table.release_lease().await;
         drop(table);
 
+        assert_replaced(a.open_as("a").await);
+        a.lease("a").await.release(bucket.as_ref(), &cipher()).await;
         let answer = a.open_as("a").await;
         let error = format!("{:#}", answer.err().expect("replayed over the next writer's rows"));
         assert!(error.contains("a.wal"), "{error}");

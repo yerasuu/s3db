@@ -46,6 +46,7 @@ use super::memtable::MemValue;
 use super::typed_block::{self, ColumnStats};
 use super::value::Schema;
 use crate::cipher::{Cipher, CompressionStrategy};
+use crate::error::ErrorKind;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -300,8 +301,8 @@ fn parse_footer_plaintext(plain: &[u8]) -> Result<(Option<Bloom>, Vec<BlockIndex
         "SSTable footer shorter than its declared bloom filter"
     );
     let bloom = Bloom::from_bytes(&plain[4..4 + bloom_len]).context("parsing SSTable bloom filter")?;
-    let block_index: Vec<BlockIndexEntry> =
-        crate::msgpack::from_slice(&plain[4 + bloom_len..]).context("parsing SSTable block index")?;
+    let block_index: Vec<BlockIndexEntry> = crate::msgpack::from_slice(&plain[4 + bloom_len..])
+        .map_err(|e| ErrorKind::Corrupt.context(e, "parsing SSTable block index"))?;
     Ok((bloom, block_index))
 }
 
@@ -333,7 +334,8 @@ pub(crate) fn open_footer(
     );
     let blocks_end = (body.len() - footer_len) as u64;
     let sealed_footer = &body[body.len() - footer_len..];
-    let plain = open(&footer_aad(sstable_key), sealed_footer).context("opening SSTable footer")?;
+    let plain = open(&footer_aad(sstable_key), sealed_footer)
+        .map_err(|e| ErrorKind::Corrupt.context(e, "opening SSTable footer"))?;
     let (bloom, block_index) = parse_footer_plaintext(&plain)?;
     Ok(Footer {
         bloom,
@@ -355,7 +357,7 @@ pub(crate) fn open_footer_bytes(
 ) -> Result<(Option<Bloom>, Vec<BlockIndexEntry>)> {
     let plain = cipher
         .open(&footer_aad(sstable_key), sealed_footer)
-        .context("opening SSTable footer")?;
+        .map_err(|e| ErrorKind::Corrupt.context(e, "opening SSTable footer"))?;
     parse_footer_plaintext(&plain)
 }
 
@@ -391,10 +393,10 @@ fn decode_block_with(
     sealed: &[u8],
 ) -> Result<Vec<(LsmKey, MemValue)>> {
     let plain = open(&block_aad(sstable_key, block_idx), sealed)
-        .with_context(|| format!("opening block {block_idx} of {sstable_key}"))?;
+        .map_err(|e| ErrorKind::Corrupt.context(e, format!("opening block {block_idx} of {sstable_key}")))?;
     match schema {
         Some(schema) => typed_block::decode(schema, &plain),
-        None => crate::msgpack::from_slice(&plain).context("decoding SSTable block"),
+        None => crate::msgpack::from_slice(&plain).map_err(|e| ErrorKind::Corrupt.context(e, "decoding SSTable block")),
     }
 }
 

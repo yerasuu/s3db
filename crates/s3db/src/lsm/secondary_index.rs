@@ -23,7 +23,7 @@
 use super::LsmKey;
 use super::lease::WriterAccess;
 use super::table::{Table, TableConfig};
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 const SEPARATOR: u8 = 0x00;
 
@@ -54,10 +54,11 @@ fn compose_key(secondary: &[u8], primary: &[u8]) -> LsmKey {
 
 /// Reverses [`compose_key`], splitting at the first `0x00`.
 fn split_key(composite: &[u8]) -> Result<(&[u8], &[u8])> {
-    let separator_at = composite
-        .iter()
-        .position(|&b| b == SEPARATOR)
-        .with_context(|| format!("{composite:?}: not a composite secondary-index key (no separator byte)"))?;
+    let separator_at = composite.iter().position(|&b| b == SEPARATOR).ok_or_else(|| {
+        crate::error::ErrorKind::Corrupt.tag(anyhow::anyhow!(
+            "{composite:?}: not a composite secondary-index key (no separator byte)"
+        ))
+    })?;
     Ok((&composite[..separator_at], &composite[separator_at + 1..]))
 }
 

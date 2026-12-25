@@ -128,7 +128,8 @@ pub(crate) async fn load_since(
     evict(backend, root);
     let loaded = load(backend, cipher, root).await?;
     let found = loaded.0.generation.flushes;
-    anyhow::ensure!(
+    crate::error::check!(
+        Corrupt,
         found >= flushes,
         "{} is an older manifest: it is at flush {found} and this table got to {flushes}. Someone put it back or \
          deleted the newer one -- refusing to lose what was flushed since",

@@ -604,10 +604,11 @@ impl Table {
     /// nested too deep to be read back (around a thousand levels). `key` has the
     /// same limit as in [`Self::put`].
     pub async fn put_typed(&self, key: LsmKey, row: Vec<Value>) -> Result<()> {
-        let schema = self
-            .schema
-            .as_ref()
-            .context("put_typed needs a schema (see TableConfig::with_schema)")?;
+        let schema = self.schema.as_ref().ok_or_else(|| {
+            ErrorKind::InvalidInput.tag(anyhow::anyhow!(
+                "put_typed needs a schema (see TableConfig::with_schema)"
+            ))
+        })?;
         self.ensure_key_fits(&key)?;
         let bytes = typed_block::encode_row(schema, &key, &row)?;
         self.append_put(key, bytes).await
@@ -1145,7 +1146,8 @@ fn ensure_current(log: &RecoveredWal, published: &Generation, lease: &WriterLeas
     if let Some(oldest) = log.follows.first().filter(|_| !known) {
         // The table was at `oldest` once, so a manifest that isn't past it and
         // isn't one the log knows comes from before.
-        anyhow::ensure!(
+        crate::error::check!(
+            Corrupt,
             published.flushes > oldest.flushes,
             "it follows flush {} and the table has an older manifest, at flush {}: someone put that one back, or \
              deleted the newer one. Going on would lose what was flushed since. If it was restored on purpose, move \
@@ -1156,7 +1158,8 @@ fn ensure_current(log: &RecoveredWal, published: &Generation, lease: &WriterLeas
         // By a holder this log's writer had already replaced: a flush that was
         // under way then, or before that one noticed. Its rows are the older ones.
         let by_an_earlier_writer = published.writer != 0 && published.writer < last_writer;
-        anyhow::ensure!(
+        crate::error::check!(
+            Conflict,
             log.rows.is_empty() || by_an_earlier_writer,
             "it holds {} row(s) written before a flush that didn't come from it (the table is at flush {}): another \
              writer has published since, or this is an old copy of the log. Replaying it would put them over newer \
@@ -1168,7 +1171,8 @@ fn ensure_current(log: &RecoveredWal, published: &Generation, lease: &WriterLeas
     // Zero is a log from a version that didn't say, or didn't without a lease:
     // nothing to compare.
     if last_writer != 0 && !log.rows.is_empty() {
-        anyhow::ensure!(
+        crate::error::check!(
+            Conflict,
             lease.last_opened() <= last_writer,
             "it holds {} row(s) written under writer generation {last_writer}, and another writer has had the table \
              since, under {}. Replaying it would put them over that one's rows. Table::read_log returns them; \
@@ -1203,7 +1207,12 @@ async fn lookup_in_sstable(
         .byte_len
         .checked_sub(8)
         .and_then(|n| n.checked_sub(entry.footer_len))
-        .with_context(|| format!("{}: manifest entry's byte_len/footer_len is corrupt", entry.key))?;
+        .ok_or_else(|| {
+            ErrorKind::Corrupt.tag(anyhow::anyhow!(
+                "{}: manifest entry's byte_len/footer_len is corrupt",
+                entry.key
+            ))
+        })?;
     let sealed_footer = backend
         .get_range(&entry.key, footer_offset, entry.footer_len)
         .await
@@ -1255,7 +1264,12 @@ async fn scan_sstable(
         .byte_len
         .checked_sub(8)
         .and_then(|n| n.checked_sub(entry.footer_len))
-        .with_context(|| format!("{}: manifest entry's byte_len/footer_len is corrupt", entry.key))?;
+        .ok_or_else(|| {
+            ErrorKind::Corrupt.tag(anyhow::anyhow!(
+                "{}: manifest entry's byte_len/footer_len is corrupt",
+                entry.key
+            ))
+        })?;
     let sealed_footer = backend
         .get_range(&entry.key, footer_offset, entry.footer_len)
         .await

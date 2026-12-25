@@ -895,6 +895,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   typed table. `Collection::restore` with nothing to restore is
   `ErrorKind::NotFound`, and typed reads of a table without a schema, or a row that
   isn't one, are `ErrorKind::InvalidInput`.
+- LSM tables: an SSTable, manifest or log that is damaged or older than it should
+  be is `ErrorKind::Corrupt`, and a log that another writer has published over is
+  `ErrorKind::Conflict`. Typed writes of bytes that are no row, and typed calls
+  without a schema, are `ErrorKind::InvalidInput`.
 
 ### New APIs
 
