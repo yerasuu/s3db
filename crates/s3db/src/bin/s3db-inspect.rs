@@ -71,7 +71,8 @@ commands:
                           move-tombstones, reseal, remove-wal (needs --delete),
                           hash-indexes (copies the --index ones to names made
                           with a keyed hash, deletes nothing, and creates
-                          .conf/index-hash.json if the bucket has none).
+                          .conf/index-hash.json if the bucket has none and
+                          nothing blocks the step).
                           Transactions younger than --max-age-secs (default 300)
                           are left, and block the rest. reseal leaves objects over
                           --max-object-bytes (default 67108864). --algorithm is

@@ -2,7 +2,9 @@
 
 use super::shared::printable;
 use anyhow::{Context, Result, bail};
-use s3db::compat::{ApplyOptions, CheckOptions, CheckReport, HashedIndex, Step, StepOutcome, apply, check, config};
+use s3db::compat::{
+    ApplyOptions, ApplyReport, CheckOptions, CheckReport, HashedIndex, Step, StepOutcome, apply, check, config,
+};
 use s3db::index::Segment;
 use s3db::{Backend, Cipher, CipherAlgorithm, Collection, IndexHasher, MultiIndex, SecondaryIndex};
 use std::sync::Arc;
@@ -194,40 +196,91 @@ async fn apply_steps(backend: &dyn Backend, cipher: &Cipher, args: Args) -> Resu
         options = options.with_max_object_bytes(bytes);
     }
 
-    let mut indexes = Vec::new();
-    if !args.indexes.is_empty() {
-        if !options.steps.contains(&Step::HashIndexes) {
-            bail!("--index is for the hash-indexes step, which only runs when --steps names it");
+    let hashes_indexes = options.steps.contains(&Step::HashIndexes);
+    if hashes_indexes && args.indexes.is_empty() {
+        bail!("the hash-indexes step needs the indexes to copy: give each one with --index");
+    }
+    if !hashes_indexes && !args.indexes.is_empty() {
+        bail!("--index is for the hash-indexes step, which only runs when --steps names it");
+    }
+
+    let mut report = apply(backend, cipher, &options).await?;
+    // That step was refused in the run above, having no indexes, so the bucket's
+    // hash secret is only created once nothing blocks using it.
+    if hashes_indexes && report.blocked_by.is_empty() {
+        report.steps.retain(|(step, _)| *step != Step::HashIndexes);
+        match hash_indexes(backend, cipher, options, args.indexes).await {
+            Ok(hashed) => {
+                report.steps.extend(hashed.steps);
+                report.unmigrated.extend(hashed.unmigrated);
+            }
+            // What the steps before it did still has to be printed.
+            Err(error) => report.steps.push((
+                Step::HashIndexes,
+                StepOutcome::Failed {
+                    error: format!("{error:#}"),
+                },
+            )),
         }
-        let hasher = IndexHasher::get_or_create(backend, cipher).await?;
-        for spec in args.indexes {
+    }
+    print_applied(&report)
+}
+
+async fn hash_indexes(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    options: ApplyOptions<'_>,
+    specs: Vec<IndexSpec>,
+) -> Result<ApplyReport> {
+    let hasher = IndexHasher::get_or_create(backend, cipher).await?;
+    let indexes: Vec<Index> = specs
+        .into_iter()
+        .map(|spec| {
             let segment = Segment::Hashed(hasher.clone());
-            indexes.push(if spec.is_multi {
+            if spec.is_multi {
                 Index::Multi(MultiIndex::new_owned(spec.root, spec.kind, segment), spec.from)
             } else {
                 // As the suffix of a collection: `'static`, for one run.
                 let index = SecondaryIndex::new(spec.root.leak(), spec.kind.leak(), segment);
                 Index::Secondary(index, spec.from)
-            });
-        }
-    }
-    let options = options.with_hashed_indexes(indexes.iter().map(|index| match index {
-        Index::Secondary(index, from) => HashedIndex::Secondary {
-            index,
-            from: from.clone(),
-        },
-        Index::Multi(index, from) => HashedIndex::Multi {
-            index,
-            from: from.clone(),
-        },
-    }));
+            }
+        })
+        .collect();
+    let options = options
+        .with_steps([Step::HashIndexes])
+        .with_hashed_indexes(indexes.iter().map(|index| match index {
+            Index::Secondary(index, from) => HashedIndex::Secondary {
+                index,
+                from: from.clone(),
+            },
+            Index::Multi(index, from) => HashedIndex::Multi {
+                index,
+                from: from.clone(),
+            },
+        }));
+    apply(backend, cipher, &options).await
+}
 
-    let report = apply(backend, cipher, &options).await?;
+/// What the library says, in terms of this command: it names its own options,
+/// which nobody can set from a shell.
+fn in_flags(text: &str) -> String {
+    [
+        ("ApplyOptions::collections", "--collections or --collection"),
+        ("ApplyOptions::allow_delete", "--delete"),
+        ("ApplyOptions::max_object_bytes", "--max-object-bytes"),
+        ("Segment::Base64", "from=base64"),
+        ("Segment::Raw", "from=raw"),
+    ]
+    .iter()
+    .fold(printable(text), |text, (option, flag)| text.replace(option, flag))
+}
+
+fn print_applied(report: &ApplyReport) -> Result<()> {
     for (step, outcome) in &report.steps {
         match outcome {
             StepOutcome::Done { changed } => println!("{:<22} done, {changed} changed", step.name()),
-            StepOutcome::Refused { reason } => println!("{:<22} REFUSED: {}", step.name(), printable(reason)),
-            StepOutcome::Failed { error } => println!("{:<22} FAILED: {}", step.name(), printable(error)),
+            StepOutcome::Refused { reason } => println!("{:<22} REFUSED: {}", step.name(), in_flags(reason)),
+            StepOutcome::Failed { error } => println!("{:<22} FAILED: {}", step.name(), in_flags(error)),
             _ => println!("{:<22} {outcome:?}", step.name()),
         }
     }
@@ -236,7 +289,7 @@ async fn apply_steps(backend: &dyn Backend, cipher: &Cipher, args: Args) -> Resu
             "left by {}: {} ({})",
             left.step.name(),
             printable(&left.key),
-            printable(&left.reason)
+            in_flags(&left.reason)
         );
     }
     if !report.is_complete() {

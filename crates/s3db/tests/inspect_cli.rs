@@ -696,3 +696,49 @@ async fn compat_rejects_what_it_does_not_take() {
         assert!(out.stderr.contains(said), "{args:?}: {}", out.stderr);
     }
 }
+
+/// The hash secret is only created by a run that gets to use it.
+#[tokio::test]
+async fn compat_apply_that_is_refused_creates_no_hash_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compat/v0.7.1/files-xchacha");
+    copy_dir(&fixture, dir.path());
+
+    let refused = run(
+        dir.path(),
+        Some(FIXTURE_PASSPHRASE),
+        &[
+            "compat",
+            "apply",
+            "--steps",
+            "hash-indexes",
+            "--index",
+            "secondary:idx/email,from=base64",
+        ],
+    );
+    let text = &refused.stdout;
+    assert!(!refused.success, "{text}");
+    assert!(
+        text.contains("hash-indexes           REFUSED: the bucket has unfinished work"),
+        "{text}"
+    );
+    let (_, etag) = backend(dir.path()).get(".conf/index-hash.json").await.unwrap();
+    assert_eq!(etag, None);
+}
+
+/// What is missing is named as the flag that gives it.
+#[tokio::test]
+async fn compat_apply_names_its_flags_and_not_the_options_of_the_library() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    for (step, flag) in [
+        ("hash-indexes", "--index"),
+        ("settle-deletes", "--collection"),
+        ("remove-wal", "--delete"),
+    ] {
+        let out = run(dir.path(), Some(PASSPHRASE), &["compat", "apply", "--steps", step]);
+        let text = format!("{}{}", out.stdout, out.stderr);
+        assert!(!out.success, "{text}");
+        assert!(text.contains(flag) && !text.contains("ApplyOptions"), "{step}: {text}");
+    }
+}
