@@ -4,6 +4,7 @@
 
 use s3db::{Backend, Cas, FilesBackend, LocalEngine, LocalParams, RedbBackend};
 use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn files_backend(root: &std::path::Path) -> FilesBackend {
     FilesBackend::new(&LocalParams::new(
@@ -185,4 +186,36 @@ async fn migrate_prints_names_escaped() {
     assert!(!out.success, "{}", out.stdout);
     assert!(!out.stderr.contains(raw) && !forged(&out.stderr), "{:?}", out.stderr);
     assert!(out.stderr.contains("\\u{202e}"), "{:?}", out.stderr);
+}
+
+/// Neither is known any more, and the clock may have been set back since.
+#[tokio::test]
+async fn migrate_goes_on_above_the_versions_that_were_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = files_backend(dir.path());
+    let _ = files.put_cas("a", b"one".to_vec(), None).await.unwrap();
+    std::fs::remove_file(dir.path().join("a.s3dbrev")).unwrap();
+    let _ = files.put_cas("b", b"two".to_vec(), None).await.unwrap();
+    let _ = files.delete("b").await.unwrap();
+    let hour = Duration::from_secs(3600);
+    let floor = dir.path().join(".s3db-etag-floor.s3dbrev");
+    std::fs::write(&floor, b"garbage").unwrap();
+    for (path, then) in [(dir.path().join("a"), hour), (floor, hour * 2)] {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() + then).unwrap();
+    }
+
+    let dry = run(dir.path(), &["--dry-run"]);
+    assert!(dry.success, "{}", dry.stderr);
+    let out = run(dir.path(), &[]);
+    assert!(out.success, "{}", out.stderr);
+
+    let redb = redb_backend(dir.path());
+    let _ = redb.put_cas("b", b"new".to_vec(), None).await.unwrap();
+    for (key, then) in [("a", hour), ("b", hour * 2)] {
+        let version: u64 = redb.get(key).await.unwrap().1.unwrap().parse().unwrap();
+        let ahead = SystemTime::now() + then - Duration::from_secs(60);
+        let ahead = ahead.duration_since(UNIX_EPOCH).unwrap().as_micros();
+        assert!(u128::from(version) > ahead, "{key}: {version}");
+    }
 }

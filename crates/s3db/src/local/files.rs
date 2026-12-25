@@ -126,6 +126,28 @@ fn highest_counter(root: &Path) -> Result<u64> {
     Ok(highest)
 }
 
+/// A version no lower than those that the objects under `root` without a counter had from
+/// the clock, `0` if there are none.
+fn highest_lost(root: &Path) -> Result<u64> {
+    let mut highest = 0;
+    let _ = visit_files(root, |path| {
+        if !path.file_name().and_then(|name| name.to_str()).is_some_and(is_reserved)
+            && !with_suffix(path, REV_SUFFIX).exists()
+            && let Ok(found) = std::fs::metadata(path)
+        {
+            highest = highest.max(version_by_time_of(&found));
+        }
+        ControlFlow::Continue(())
+    })?;
+    Ok(highest)
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut path = path.as_os_str().to_os_string();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
 /// Calls `visit` with every file under `root`, in no order, until it breaks.
 fn visit_files(root: &Path, mut visit: impl FnMut(&Path) -> ControlFlow<()>) -> Result<ControlFlow<()>> {
     let mut dirs = vec![root.to_path_buf()];
@@ -227,15 +249,11 @@ impl FilesBackend {
     }
 
     fn rev_path(&self, key: &str) -> PathBuf {
-        let mut p = self.data_path(key).into_os_string();
-        p.push(REV_SUFFIX);
-        PathBuf::from(p)
+        with_suffix(&self.data_path(key), REV_SUFFIX)
     }
 
     fn lock_path(&self, key: &str) -> PathBuf {
-        let mut p = self.data_path(key).into_os_string();
-        p.push(LOCK_SUFFIX);
-        PathBuf::from(p)
+        with_suffix(&self.data_path(key), LOCK_SUFFIX)
     }
 
     /// The first `cap` objects under `prefix` that sort after `after`.
@@ -474,20 +492,28 @@ impl FilesBackend {
         }
     }
 
-    /// The highest version a delete in this bucket has recorded, `0` if none
-    /// has. Every key created from now on gets a version above it. Public for
-    /// `s3db-local-migrate`, which has to carry it into the new engine.
+    /// The version that a new engine has to start above, `0` if any will do. Public for
+    /// `s3db-local-migrate`: no less than the highest version that a delete in this
+    /// bucket has recorded, nor than those of the objects that have lost their counter,
+    /// as far as the time of their files tells. Goes through the whole bucket.
     ///
-    /// If that record is damaged, a version at least as high as far as what is left
-    /// tells. The next create or delete stores it.
+    /// If the record of the deletes is damaged, what is left of the bucket stands in for
+    /// it. The next create or delete stores that.
     pub async fn etag_floor(&self) -> Result<u64> {
-        match self.recorded_floor().await? {
-            Some(floor) => Ok(floor),
-            None => self.floor_from_the_rest().await,
-        }
+        let floor = match self.recorded_floor().await? {
+            Some(floor) => floor,
+            None => self.floor_from_the_rest().await?,
+        };
+        let root = self.root.clone();
+        let lost = tokio::task::spawn_blocking(move || highest_lost(&root))
+            .await
+            .context("lost version scan panicked")??;
+        Ok(floor.max(lost))
     }
 
-    /// [`Self::etag_floor`] as recorded, `None` if that is damaged.
+    /// The highest version a delete in this bucket has recorded, `0` if none has, or
+    /// `None` if that record is damaged. Every key created from now on gets a version
+    /// above it.
     async fn recorded_floor(&self) -> Result<Option<u64>> {
         match read_rev(&self.rev_path(FLOOR_KEY)).await {
             Ok(floor) => Ok(Some(floor.unwrap_or(0))),
@@ -512,32 +538,53 @@ impl FilesBackend {
     /// has now. The caller holds the key's exclusive lock, which is all the
     /// floor read needs: a delete of this same key can't be half recorded,
     /// and the floor file itself is only ever replaced whole.
-    async fn version_after(&self, current: Option<u64>) -> Result<u64> {
-        if let Some(version) = current {
-            return next_version(version);
-        }
-        let floor = match self.recorded_floor().await? {
-            Some(floor) => floor,
-            // Stored, since finding it out again takes going through the whole bucket.
-            None => self.raise_floor(0).await?,
+    ///
+    /// The floor goes up with every version that is ahead of the clock, as they are after
+    /// that was set back. Should this key lose its counter, neither the clock nor
+    /// [`Self::lost_version`] would tell that it had them.
+    async fn version_after(&self, key: &str, current: Option<u64>) -> Result<u64> {
+        let previous = match current {
+            Some(version) => version,
+            None => {
+                let floor = match self.recorded_floor().await? {
+                    Some(floor) => floor,
+                    // Stored, since finding it out again takes going through the whole
+                    // bucket.
+                    None => self.raise_floor(0).await?,
+                };
+                floor.max(self.lost_version(key).await?)
+            }
         };
-        next_version(floor)
+        let next = next_version(previous)?;
+        if next > clock_version() {
+            self.raise_floor(next).await?;
+        }
+        Ok(next)
     }
 
-    /// Records `deleted` in the floor and returns what that is then. Runs before the
-    /// counter is removed, so a crash in between leaves a floor that is too high, never
-    /// too low. The floor has its own lock because deletes of different keys share it;
-    /// always taken after a key's lock, never before one.
+    /// A version no lower than the one that `key`, whose counter is lost or damaged, got
+    /// from the clock, `0` if nothing of it is stored. Its files were written right after
+    /// that, by the same clock.
+    async fn lost_version(&self, key: &str) -> Result<u64> {
+        let body = version_when_written(&self.data_path(key)).await?;
+        let counter = version_when_written(&self.rev_path(key)).await?;
+        Ok(body.max(counter))
+    }
+
+    /// Records `version`, one deleted or about to be stored, in the floor and returns
+    /// what that is then. Runs before the counter is removed or written, so a crash in
+    /// between leaves a floor that is too high, never too low. The floor has its own lock
+    /// because different keys share it; always taken after a key's lock, never before one.
     ///
     /// A damaged floor is replaced: it is one for the whole bucket, where nothing could
     /// be created or deleted any more.
-    async fn raise_floor(&self, deleted: u64) -> Result<u64> {
+    async fn raise_floor(&self, version: u64) -> Result<u64> {
         let lock_file = lock_key(&self.lock_path(FLOOR_KEY), true).await?;
         let recorded = self.recorded_floor().await?;
         let floor = match recorded {
-            Some(floor) => floor.max(deleted),
+            Some(floor) => floor.max(version),
             None => {
-                let floor = self.floor_from_the_rest().await?.max(deleted);
+                let floor = self.floor_from_the_rest().await?.max(version);
                 tracing::warn!(target: "s3db::local::files", floor, "the record of the highest version deleted was damaged, it was made again from the rest of the bucket");
                 floor
             }
@@ -549,19 +596,22 @@ impl FilesBackend {
         Ok(floor)
     }
 
-    /// [`Self::raise_floor`] with whatever version `key` has. An unreadable
-    /// counter doesn't stop the delete, which is the only way to recover that
-    /// key: nobody can have read an etag from it, and the ones issued before
-    /// it broke are behind the clock.
+    /// [`Self::raise_floor`] with whatever version `key` has, or [`Self::lost_version`].
+    /// An unreadable counter doesn't stop the delete, which is the only way to recover
+    /// that key.
     async fn record_deleted_version(&self, key: &str) -> Result<()> {
-        match read_rev(&self.rev_path(key)).await {
-            Ok(Some(version)) => self.raise_floor(version).await.map(|_| ()),
-            Ok(None) => Ok(()),
+        let version = match read_rev(&self.rev_path(key)).await {
+            Ok(Some(version)) => version,
+            Ok(None) => self.lost_version(key).await?,
             Err(e) => {
                 tracing::warn!(target: "s3db::local::files", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "deleting a key with an unreadable version counter");
-                Ok(())
+                self.lost_version(key).await?
             }
+        };
+        if version > 0 {
+            self.raise_floor(version).await?;
         }
+        Ok(())
     }
 }
 
@@ -721,9 +771,13 @@ async fn read_rev(path: &Path) -> Result<Option<u64>> {
 /// A version no lower than any that the clock had given when the file at `path` was
 /// written, `0` if there is none.
 async fn version_when_written(path: &Path) -> Result<u64> {
-    let written = metadata(path).await?.and_then(|found| found.modified().ok());
+    Ok(metadata(path).await?.map_or(0, |found| version_by_time_of(&found)))
+}
+
+fn version_by_time_of(file: &std::fs::Metadata) -> u64 {
+    let written = file.modified().ok();
     let version = written.and_then(|at| version_at(at.checked_add(FILE_TIME_STEP)?));
-    Ok(version.filter(|version| *version <= MAX_LOST_VERSION).unwrap_or(0))
+    version.filter(|version| *version <= MAX_LOST_VERSION).unwrap_or(0)
 }
 
 /// The etag of an object that has no version counter. Made from the body, so that it
@@ -994,7 +1048,7 @@ impl Backend for FilesBackend {
         if let Some(batch) = crate::backend::committing() {
             self.reserve(&batch).await?;
         }
-        let next = self.version_after(counter).await?;
+        let next = self.version_after(key, counter).await?;
         write_atomic(&self.data_path(key), &body).await?;
         write_atomic(&rev_path, next.to_string().as_bytes()).await?;
         drop(lock_file); // releases the flock
@@ -1056,8 +1110,7 @@ impl Backend for FilesBackend {
             if self.stored_unnumbered_etag(key).await?.as_deref() != Some(expected_etag) {
                 return Ok(Cas::Conflict);
             }
-            // No version to record in the floor: the clock is all that keeps the next
-            // one above those this key had, as in `record_deleted_version`.
+            self.record_deleted_version(key).await?;
             self.remove_files(key).await?;
             drop(lock_file);
             return Ok(Cas::Ok);
@@ -1068,7 +1121,7 @@ impl Backend for FilesBackend {
         if !exists(&self.data_path(key)).await? {
             return Ok(Cas::Conflict);
         }
-        let _ = self.raise_floor(current).await?;
+        self.raise_floor(current).await?;
         self.remove_files(key).await?;
         drop(lock_file);
         Ok(Cas::Ok)
@@ -1107,7 +1160,7 @@ impl Backend for FilesBackend {
         self.create_parents(key, &[]).await?;
         let lock_file = lock_key(&self.lock_path(key), true).await?;
         let rev_path = self.rev_path(key);
-        let next = self.version_after(read_rev(&rev_path).await?).await?;
+        let next = self.version_after(key, read_rev(&rev_path).await?).await?;
         write_atomic_from_file(&self.data_path(key), source).await?;
         write_atomic(&rev_path, next.to_string().as_bytes()).await?;
         drop(lock_file);

@@ -605,6 +605,12 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   no longer makes every create and delete there fail, and `s3db-local-migrate` with
   them. The first create or delete makes it again, no lower than any version still
   stored, the clock and the time the file was written.
+- `files` engine: with the clock set back, an object whose version counter was lost or
+  damaged could get a version again that it had had, once replaced, deleted and created,
+  or moved to `redb`, so whoever still held that etag wrote over a value it had not
+  read. The next version now starts above the time its file was written, and those ahead
+  of the clock are recorded for the whole bucket, which takes one more small write each
+  until the clock catches up.
 - `RetryBackend` and the circuit breaker: an object that is stored and can't be read
   (`ErrorKind::Corrupt`) is no longer read five times over, which was enough to open the
   breaker and cut off every other read for 10 s.

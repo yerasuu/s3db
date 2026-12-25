@@ -325,3 +325,89 @@ async fn a_damaged_floor_is_made_again_above_the_versions_ahead_of_the_clock() {
         assert!(created > at_least, "{created}");
     }
 }
+
+/// Replaces what is at `k`, whose counter is lost or damaged, in one of the ways there are.
+async fn replace_uncounted(backend: &LocalBackend, how: &str) {
+    #[cfg(feature = "streaming")]
+    if how == "put_stream" {
+        let source = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(source.path(), b"new").unwrap();
+        return backend.put_stream("k", source.path()).await.unwrap();
+    }
+    let current = backend.get("k").await.map(|(_, etag)| etag).unwrap_or_default();
+    let expected = match how {
+        "put_cas" => current,
+        "delete_cas" => {
+            let deleted = backend.delete_cas("k", &current.unwrap()).await.unwrap();
+            assert_eq!(deleted, Cas::Ok);
+            None
+        }
+        _ => {
+            assert_eq!(backend.delete("k").await.unwrap().confirmed, 1);
+            None
+        }
+    };
+    let put = backend.put_cas("k", b"new".to_vec(), expected.as_deref()).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+}
+
+/// Each with whether the counter is damaged, instead of lost.
+fn ways_to_replace() -> Vec<(&'static str, bool)> {
+    let mut ways = vec![
+        ("put_cas", false),
+        ("delete_cas", false),
+        ("delete", false),
+        ("delete", true),
+    ];
+    if cfg!(feature = "streaming") {
+        ways.push(("put_stream", false));
+    }
+    ways
+}
+
+/// With the clock behind, versions are counted from the floor, which has to go up with
+/// them: those of a key whose counter is lost would otherwise be counted again.
+#[tokio::test]
+async fn versions_counted_ahead_of_the_clock_are_not_counted_again() {
+    const AHEAD: u64 = 1 << 60;
+    for (how, is_damaged) in ways_to_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = open(dir.path(), LocalEngine::Files);
+        write_old_format(dir.path(), LocalEngine::Files, "other", b"old", AHEAD);
+        assert_eq!(backend.delete("other").await.unwrap().confirmed, 1);
+        assert_eq!(backend.put_cas("k", b"first".to_vec(), None).await.unwrap(), Cas::Ok);
+        let first = etag(&backend, "k").await;
+        let put = backend.put_cas("k", b"second".to_vec(), Some(&first)).await;
+        assert_eq!(put.unwrap(), Cas::Ok);
+        let last: u64 = etag(&backend, "k").await.parse().unwrap();
+        assert!(last > AHEAD);
+        if is_damaged {
+            std::fs::write(counter(dir.path(), "k"), "garbage").unwrap();
+        } else {
+            std::fs::remove_file(counter(dir.path(), "k")).unwrap();
+        }
+        replace_uncounted(&backend, how).await;
+        let new: u64 = etag(&backend, "k").await.parse().unwrap();
+        assert!(new > last, "{how}, damaged {is_damaged}: {new} after {last}");
+    }
+}
+
+/// The time its body was written is as good as the version the clock gave it then.
+#[tokio::test]
+async fn a_lost_version_from_before_the_clock_was_set_back_is_not_reissued() {
+    for (how, is_damaged) in ways_to_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = open(dir.path(), LocalEngine::Files);
+        let (then, version) = before_the_clock_was_set_back();
+        write_old_format(dir.path(), LocalEngine::Files, "k", b"first", version);
+        set_modified(&dir.path().join("k"), then);
+        if is_damaged {
+            std::fs::write(counter(dir.path(), "k"), "garbage").unwrap();
+        } else {
+            std::fs::remove_file(counter(dir.path(), "k")).unwrap();
+        }
+        replace_uncounted(&backend, how).await;
+        let new: u64 = etag(&backend, "k").await.parse().unwrap();
+        assert!(new > version, "{how}, damaged {is_damaged}: {new} after {version}");
+    }
+}

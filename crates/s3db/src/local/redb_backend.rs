@@ -229,7 +229,7 @@ impl RedbBackend {
     /// The etags do have to survive it: tombstones, `.history/` keys and
     /// update records name versions by etag, and `etag_floor` (see
     /// [`crate::FilesBackend::etag_floor`]) is what keeps the ones already
-    /// deleted from being issued again here. An entry without an etag gets a
+    /// deleted or lost from being issued again here. An entry without an etag gets a
     /// fresh one.
     ///
     /// Refuses a table that already has rows, like [`Self::bulk_load_fresh`].
