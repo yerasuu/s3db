@@ -13,10 +13,13 @@ use s3db::snapshot::list_leases;
 use s3db::ttl::{clear_expiry, expiry_of, set_expiry};
 use s3db::txn::recover_stale;
 use s3db::{
-    Backend, Blob, Cas, Cipher, Collection, ErrorKind, GcConfig, INDEX_HASH_KEY, IndexHasher, LocalBackend,
-    LocalEngine, LocalParams, PurgeState, ReadSnapshot, Segment, ShardedIndex, Table, TableConfig, WriterLease,
-    get_json, list_all_keys, put_json, recover_stale_updates,
+    Backend, BackupManifest, Blob, BlobManifest, Cas, Cipher, Collection, ErrorKind, GcConfig, INDEX_HASH_KEY,
+    IndexHasher, LocalBackend, LocalEngine, LocalParams, PurgeState, ReadSnapshot, RestoreProgress, SchemaState,
+    Segment, ShardedIndex, SnapshotLease, Table, TableConfig, Tombstone, WriterLease, get_json, list_all_keys,
+    put_json, recover_stale_updates,
 };
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
@@ -544,4 +547,53 @@ async fn a_newer_backup_of_blobs_is_refused_as_such() {
     .await;
 
     assert_config(restored, "restore_blobs");
+}
+
+/// Read directly, with nothing but the type to say that it is one of the crate's records.
+#[tokio::test]
+async fn get_json_tells_a_newer_record_from_a_damaged_one() {
+    async fn read<T: DeserializeOwned + Default + std::fmt::Debug>(name: &str, mut later: Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = setup(dir.path(), LocalEngine::Redb);
+        store(&backend, &cipher, "newer", later.clone()).await;
+        assert_config(get_json::<T>(&backend, "newer", &cipher).await, name);
+
+        // These sort before `format`, so this version comes to them first.
+        for field in ["applied", "backup_id", "deleted_at_ms"] {
+            later[field] = json!({"of another": "shape"});
+        }
+        store(&backend, &cipher, "changed", later).await;
+        assert_config(get_json::<T>(&backend, "changed", &cipher).await, name);
+
+        store(&backend, &cipher, "damaged", json!({"format": "x"})).await;
+        let error = get_json::<T>(&backend, "damaged", &cipher).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{name}: {error:#}");
+    }
+    read::<Tombstone>("tombstone", newer(old_tombstone())).await;
+    read::<SnapshotLease>("snapshot lease", newer(old_snapshot_lease(1))).await;
+    read::<SchemaState>("schema state", newer(old_schema())).await;
+    read::<BlobManifest>("blob manifest", newer(json!({}))).await;
+    read::<BackupManifest>("backup manifest", newer(json!({}))).await;
+    read::<RestoreProgress>("restore progress", newer(json!({}))).await;
+}
+
+/// A value of the caller's may have a `format` too, which says nothing of this crate.
+#[tokio::test]
+async fn a_format_of_the_callers_own_is_not_taken_for_a_newer_record() {
+    #[derive(Debug, Default, Deserialize)]
+    #[allow(dead_code)]
+    struct Export {
+        format: u32,
+        pages: u32,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = setup(dir.path(), LocalEngine::Redb);
+    store(&backend, &cipher, "whole", json!({"format": 9, "pages": 1})).await;
+    let (whole, _) = get_json::<Export>(&backend, "whole", &cipher).await.unwrap();
+    assert_eq!((whole.format, whole.pages), (9, 1));
+
+    store(&backend, &cipher, "damaged", json!({"format": 9, "pages": "x"})).await;
+    let error = get_json::<Export>(&backend, "damaged", &cipher).await.unwrap_err();
+
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
 }

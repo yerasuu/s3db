@@ -970,6 +970,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   `migrate_history` refusing to run out of order (before `migrate_entries`, after a
   later version, or over older archives) is `ErrorKind::InvalidInput`, and a cursor
   of s3db 0.6.3 or older that can't be resumed is `ErrorKind::Conflict`.
+- `get_json` of one of this crate's own records (`Tombstone`, `BackupManifest`...) that
+  a newer version wrote is `ErrorKind::Config`, as in the rest of the crate. It was
+  `ErrorKind::Corrupt`, as if it were damaged.
 - A read through an expired `ReadSnapshot` is `ErrorKind::Conflict`.
 - `key_rotation::forget_key` refusing to drop the active key is
   `ErrorKind::InvalidInput`. It is `ErrorKind::Conflict` while objects or queued

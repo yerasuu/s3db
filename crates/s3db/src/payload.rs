@@ -7,7 +7,7 @@
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::error::{ErrorKind, is_corrupt};
-use crate::record_format::ensure_known;
+use crate::record_format::{ensure_known, is_newer_record};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -35,6 +35,12 @@ pub(crate) const MAX_DEPTH: usize = 256;
 /// exactly what [`put_json`] expects for a "create if not exists". A key that
 /// exists but holds no bytes is an error, not a default, and so is a value that
 /// nests 256 arrays or maps or more, which [`put_json`] refuses to write.
+///
+/// # Errors
+///
+/// Among others, [`ErrorKind::Corrupt`] for a value that can't be opened or isn't a `T`.
+/// If `T` is one of this crate's records and a newer version wrote it,
+/// [`ErrorKind::Config`]: nothing is wrong with it, read it with that version.
 pub async fn get_json<T: DeserializeOwned + Default>(
     backend: &dyn Backend,
     key: &str,
@@ -178,7 +184,12 @@ pub(crate) fn decode<T: DeserializeOwned>(key: &str, plain: &[u8]) -> Result<T> 
     ensure_shallow(key, plain).map_err(|e| ErrorKind::Corrupt.tag(e))?;
     crate::msgpack::from_slice(plain)
         .with_context(|| format!("{key} is invalid"))
-        .map_err(|e| ErrorKind::Corrupt.tag(e))
+        .or_else(|e| {
+            if is_newer_record::<T>(plain) {
+                ensure_known(key, plain)?;
+            }
+            Err(ErrorKind::Corrupt.tag(e))
+        })
 }
 
 /// Refuses a value that reaches [`MAX_DEPTH`]. A pass of its own because the

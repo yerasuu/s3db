@@ -54,7 +54,7 @@ fn newer(stored: u32) -> String {
 }
 
 /// Only the field every record has in common.
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Stored {
     #[serde(default)]
     format: u32,
@@ -73,6 +73,22 @@ pub(crate) fn decode_readable<T: DeserializeOwned>(key: &str, plain: &[u8]) -> R
     }
     ensure_known(key, plain)?;
     Ok(None)
+}
+
+/// Whether `T`, which `plain` couldn't be decoded as, is a record that a later version
+/// wrote.
+///
+/// `T` itself is asked, with the number alone: it may be a caller's type, whose `format`
+/// means whatever they want, and `plain` may be damaged in some other field as well.
+pub(crate) fn is_newer_record<T: DeserializeOwned>(plain: &[u8]) -> bool {
+    let Ok(stored) = crate::msgpack::from_slice::<Stored>(plain) else {
+        return false;
+    };
+    if stored.format <= CURRENT {
+        return false;
+    }
+    let refusal = rmp_serde::to_vec_named(&stored).map(|alone| crate::msgpack::from_slice::<T>(&alone).err());
+    matches!(refusal, Ok(Some(refusal)) if refusal.to_string().contains(&newer(stored.format)))
 }
 
 /// Fails if a later version wrote the record `plain`. For one that is decoded
