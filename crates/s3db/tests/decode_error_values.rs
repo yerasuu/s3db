@@ -329,8 +329,9 @@ async fn no_level_of_the_log_quotes_a_value() {
     );
     let by_owner = SecondaryIndex::new("notes.index", "owner", Segment::Base64);
     let pointers = |_: &str, _: &Account| [(String::from("ana"), 1u32)];
-    let error = by_owner.reindex(&backend, &cipher, &NOTES, pointers).await.unwrap_err();
-    assert_hides(&error, "hunter2");
+    let report = by_owner.reindex(&backend, &cipher, &NOTES, pointers).await.unwrap();
+    assert!(!report.is_complete(), "{report:?}");
+    assert!(!format!("{report:?}").contains("hunter2"), "{report:?}");
 
     let log = capture.0.lock().unwrap();
     assert!(log.contains("full error of the next report"), "nothing logged: {log}");

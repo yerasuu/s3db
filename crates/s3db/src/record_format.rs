@@ -87,7 +87,9 @@ pub(crate) fn is_newer_record<T: DeserializeOwned>(plain: &[u8]) -> bool {
     if stored.format <= CURRENT {
         return false;
     }
-    let refusal = rmp_serde::to_vec_named(&stored).map(|alone| crate::msgpack::from_slice::<T>(&alone).err());
+    // The decoder as it is: the wrapper drops the words of the refusal, which is all that
+    // is looked at here, and `alone` holds nothing but the number.
+    let refusal = rmp_serde::to_vec_named(&stored).map(|alone| rmp_serde::from_slice::<T>(&alone).err());
     matches!(refusal, Ok(Some(refusal)) if refusal.to_string().contains(&newer(stored.format)))
 }
 
