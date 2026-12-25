@@ -98,6 +98,7 @@
 //! | Snapshot leases, named after their time and duration | Read by every release, which goes by what they hold. `.conf/snapshots-unreadable/` is ignored and can be deleted |
 //! | Tombstones, each under `<prefix>/.deleted/.by-hash/` | **Not found** by older releases: `restore` has nothing to restore, and a `gc::sweep` fails on one that is due |
 //! | Deadlines, backups, LSM tables | Read by v0.7.x. A backup's `kind` and `.rewrites/` are ignored |
+//! | The record left by a deadline that was cancelled or carried out where deletes can't be conditional | v0.7.x takes it for a deadline that never comes, and replaces it with the next one set |
 //! | `.conf/encryption.json` of a bucket created by v0.7.0 or later | **Not opened** by v0.6.3 or older, by design |
 //! | SSTables, logs and streams | Not read by v0.6.3 or older |
 //!

@@ -171,7 +171,7 @@ async fn restore_creation_of_absent(ctx: &RestoreCtx<'_>, key: &str, name: &str)
 /// and until the next one it would delete whatever is created under that name.
 async fn restore_expiry_of_absent(ctx: &RestoreCtx<'_>, key: &str, name: &str) -> Result<()> {
     if !is_free(ctx, &ctx.collection.key(name)?).await?
-        || !is_free(ctx, &ttl::expiry_at_key(ctx.collection, name)?).await?
+        || ttl::has_expiry_record(ctx.dest_backend, ctx.dest_cipher, ctx.collection, name).await?
     {
         return Ok(());
     }

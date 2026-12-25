@@ -653,7 +653,6 @@ async fn an_expiry_is_cancelled_without_conditional_deletes() {
     for _ in 0..2 {
         clear_expiry(&refusing, &cipher, &SESSIONS, "a").await.unwrap();
         assert_eq!(expiry_of(&refusing, &cipher, &SESSIONS, "a").await.unwrap(), None);
-        assert_eq!(backend.get(DEADLINE).await.unwrap().1, None);
     }
     assert_eq!(sweep(&backend, &cipher, &hard()).await.unwrap().expired, 0);
     assert_eq!(value(&backend, &cipher, "a").await, Some(1));
@@ -662,15 +661,14 @@ async fn an_expiry_is_cancelled_without_conditional_deletes() {
     assert_expires_now(&backend, &cipher, &hard()).await;
 }
 
-/// The plain delete is only a cleanup: the deadline is cancelled before it.
+/// Where deletes can't be conditional the record of the deadline stays, and says
+/// that there is none.
 #[tokio::test]
 async fn an_expiry_is_cancelled_even_if_its_record_stays() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = due_entry(dir.path()).await;
     let refusing = NoConditionalDelete(Arc::clone(&backend));
-    backend.next(Op::Delete, DEADLINE, Fault::Fail);
     clear_expiry(&refusing, &cipher, &SESSIONS, "a").await.unwrap();
-    assert!(!backend.has_faults());
     assert!(backend.get(DEADLINE).await.unwrap().1.is_some());
 
     assert_eq!(expiry_of(&refusing, &cipher, &SESSIONS, "a").await.unwrap(), None);
@@ -687,8 +685,103 @@ async fn an_expiry_is_cancelled_even_if_its_record_stays() {
     .unwrap();
     assert_eq!(manifest.expiry_deadlines, 0);
 
-    clear_expiry(&refusing, &cipher, &SESSIONS, "a").await.unwrap();
+    clear_expiry(backend.as_ref(), &cipher, &SESSIONS, "a").await.unwrap();
     assert_eq!(backend.get(DEADLINE).await.unwrap().1, None);
+}
+
+/// Gives `a` an entry, if it has none, and a deadline of 9000 just before the
+/// record of its deadline is deleted.
+fn set_before_the_record_goes(backend: &Arc<Faulty>, cipher: &Arc<Cipher>) {
+    let (other, other_cipher) = (backend.sibling(), Arc::clone(cipher));
+    let sets = async move { set_later(&other, &other_cipher).await };
+    backend.next(Op::Delete, DEADLINE, Fault::After(Box::pin(sets)));
+}
+
+async fn set_later(backend: &Faulty, cipher: &Cipher) {
+    if value(backend, cipher, "a").await.is_none() {
+        put(backend, cipher, "a", 2).await;
+    }
+    set_expiry(backend, cipher, &SESSIONS, "a", at(9_000)).await.unwrap();
+}
+
+/// The deadline used to go with the record of the one cancelled, although
+/// `set_expiry` had returned `Ok`.
+#[tokio::test]
+async fn a_deadline_set_while_the_last_one_is_cancelled_is_kept_without_conditional_deletes() {
+    // The second time, over the record that the first one leaves.
+    for cancelled_before in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = due_entry(dir.path()).await;
+        let refusing = NoConditionalDelete(Arc::clone(&backend));
+        if cancelled_before {
+            clear_expiry(&refusing, &cipher, &SESSIONS, "a").await.unwrap();
+        }
+        set_before_the_record_goes(&backend, &cipher);
+        clear_expiry(&refusing, &cipher, &SESSIONS, "a").await.unwrap();
+        assert_a_later_deadline_counts(&backend, &cipher).await;
+    }
+}
+
+/// The same for the sweep that ends the deadline of a name without an entry.
+#[tokio::test]
+async fn a_deadline_set_while_the_last_one_is_finished_is_kept_without_conditional_deletes() {
+    for config in [hard(), soft()] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = due_name_without_entry(dir.path()).await;
+        let refusing = NoConditionalDelete(Arc::clone(&backend));
+        set_before_the_record_goes(&backend, &cipher);
+        let report = expire_due(&refusing, &cipher, &SESSIONS, at(2_000), &config).await;
+        assert!(report.unwrap().failures.is_empty());
+        assert_a_later_deadline_counts(&backend, &cipher).await;
+    }
+}
+
+async fn assert_a_later_deadline_counts(backend: &Faulty, cipher: &Cipher) {
+    let other = backend.sibling();
+    if backend.has_faults() {
+        // Nothing deleted the record, so nobody has set it yet.
+        set_later(&other, cipher).await;
+    }
+    let deadline = expiry_of(other.as_ref(), cipher, &SESSIONS, "a").await.unwrap();
+    assert_eq!(deadline, Some(at(9_000)));
+    let report = expire_due(other.as_ref(), cipher, &SESSIONS, at(9_000), &hard()).await;
+    assert_eq!(report.unwrap().expired, 1);
+    assert_eq!(value(&other, cipher, "a").await, None);
+}
+
+/// The record left by a cancelled deadline is no deadline, so a restore must not
+/// spare it as one.
+#[tokio::test]
+async fn a_restore_gives_a_deleted_name_its_deadline_over_a_cancelled_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = due_entry(dir.path()).await;
+    let refusing = NoConditionalDelete(Arc::clone(&backend));
+    let deadline = SystemTime::now() + Duration::from_secs(3_600);
+    set_expiry(&refusing, &cipher, &SESSIONS, "a", deadline).await.unwrap();
+    let deadline = expiry_of(&refusing, &cipher, &SESSIONS, "a").await.unwrap();
+    SESSIONS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+    let _ = backup_collection(
+        Source::new(&refusing, &cipher),
+        Destination::new(&refusing, &cipher),
+        &SESSIONS,
+        "daily",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+    clear_expiry(&refusing, &cipher, &SESSIONS, "a").await.unwrap();
+
+    restore_collection(
+        Source::new(&refusing, &cipher),
+        Destination::new(&refusing, &cipher),
+        &SESSIONS,
+        "daily",
+        RestoreOptions::default().on_existing(OnExisting::Overwrite),
+    )
+    .await
+    .unwrap();
+    assert!(deadline.is_some());
+    assert_eq!(expiry_of(&refusing, &cipher, &SESSIONS, "a").await.unwrap(), deadline);
 }
 
 /// A sweep that starts between two requests of `clear_expiry`, and is about to
@@ -697,7 +790,7 @@ async fn an_expiry_is_cancelled_even_if_its_record_stays() {
 #[tokio::test]
 async fn an_entry_whose_expiry_was_cancelled_outlives_a_sweep_in_between() {
     for config in [hard(), soft()] {
-        for op in [Op::Delete, Op::Put] {
+        for op in [Op::Get, Op::Put] {
             let dir = tempfile::tempdir().unwrap();
             let (backend, cipher) = due_entry(dir.path()).await;
             let (sweeper, sweep_cipher) = (backend.sibling(), Arc::clone(&cipher));
@@ -839,7 +932,7 @@ async fn a_due_name_without_an_entry_is_done_with_without_conditional_deletes() 
                 .unwrap();
             assert!(report.failures.is_empty(), "{claimed} {report:?}");
             assert_eq!(report.expired, 1, "{claimed}");
-            assert_eq!(backend.get(DEADLINE).await.unwrap().1, None);
+            assert_eq!(expiry_of(&refusing, &cipher, &SESSIONS, "a").await.unwrap(), None);
             let left = list_all_keys(&refusing, "sessions/.expiry/").await.unwrap();
             assert_eq!(left, Vec::<String>::new());
         }
@@ -866,7 +959,7 @@ async fn a_name_reused_after_a_half_done_expiry_is_released_without_conditional_
             assert_eq!((report.expired, report.stale_markers), (0, stale));
         }
         assert_eq!(value(&backend, &cipher, "a").await, Some(2));
-        assert_eq!(backend.get(DEADLINE).await.unwrap().1, None);
+        assert_eq!(expiry_of(&refusing, &cipher, &SESSIONS, "a").await.unwrap(), None);
 
         set_expiry(&refusing, &cipher, &SESSIONS, "a", at(1_000)).await.unwrap();
         assert_expires_now(&backend, &cipher, &config).await;
@@ -893,18 +986,17 @@ async fn a_deadline_set_again_as_its_name_is_done_with_is_met_without_conditiona
     assert_expires_now(&other, &cipher, &hard()).await;
 }
 
-/// The conditional write is what ends the claim; the plain delete is a cleanup.
+/// The conditional write is what ends the claim: nothing deletes its record.
 #[tokio::test]
 async fn a_claim_whose_record_stays_is_over_without_conditional_deletes() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = due_name_without_entry(dir.path()).await;
     let refusing = NoConditionalDelete(Arc::clone(&backend));
-    backend.next(Op::Delete, DEADLINE, Fault::Fail);
 
     let report = expire_due(&refusing, &cipher, &SESSIONS, at(2_000), &hard())
         .await
         .unwrap();
-    assert!(!backend.has_faults());
+    assert!(backend.get(DEADLINE).await.unwrap().1.is_some());
     assert!(report.failures.is_empty(), "{report:?}");
     put(&backend, &cipher, "a", 2).await;
     assert_eq!(expiry_of(&refusing, &cipher, &SESSIONS, "a").await.unwrap(), None);

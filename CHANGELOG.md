@@ -357,6 +357,8 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - What AES-256-GCM wrote before stays readable, and nothing has to be encrypted
   again. It gets the new protection (see Security) when it is next written.
 - The default XChaCha20-Poly1305 and unencrypted buckets keep their formats.
+- To v0.7.x, the record left by a cancelled deadline on a store without conditional
+  deletes is a deadline that never comes.
 
 ### Security
 
@@ -658,9 +660,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - TTL: `clear_expiry` works on a store without conditional deletes (R2, MinIO),
   where it always failed, and so does restoring an entry that had no deadline in
   the backup over one that has. An entry is never deleted by a sweep after its
-  expiry was cancelled. A `set_expiry` of the same name at that very moment can be
-  lost there, which leaves the entry without a deadline; see the function's
-  documentation.
+  expiry was cancelled, and a `set_expiry` of the same name at that very moment is
+  never lost. For that, the record of the deadline
+  (`<prefix>/.expiry-at/<name>.json`) stays there, saying that there is none, until
+  the name is given a deadline again.
 - TTL: restoring a backup over a deadline that can't be read works on a store
   without conditional deletes (R2, MinIO). The restore failed there, and so did
   every attempt to finish it.
@@ -671,8 +674,9 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   older versions.
 - TTL: on a store without conditional deletes, `expire_due` finishes with a due name
   whose entry is already gone. It reported the name in `ExpiryReport::failures` on
-  every sweep, also after an entry had been created again under it. A `set_expiry` of
-  that name at that very moment can be lost there, as with `clear_expiry`.
+  every sweep, also after an entry had been created again under it. As with
+  `clear_expiry`, a small object stays there for each name that expired, until it is
+  given a deadline again.
 - TTL: `expiry_of` answers `UNIX_EPOCH`, a deadline that has passed, while a sweep
   is deleting the entry. It used to be a time millions of years ahead, which made
   the entry look valid. It is `None` once that entry is gone, also for one written
