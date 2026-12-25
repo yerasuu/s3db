@@ -609,7 +609,9 @@ impl ShardedIndex {
     /// through [`Self::reindex`], with writers stopped; this is the step after
     /// the application reads it. `known` is a value claimed in this index now.
     /// What is deleted and what is kept, as in
-    /// [`crate::SecondaryIndex::clear_unhashed`].
+    /// [`crate::SecondaryIndex::clear_unhashed`]. The epoch record goes once no
+    /// claim is seen next to it: one that a writer of the old layout makes right
+    /// after that can't be found any more.
     ///
     /// # Errors
     ///

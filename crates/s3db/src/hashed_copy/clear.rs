@@ -2,11 +2,12 @@
 //! entry at a time and only what the hashed index is seen to have too.
 
 use super::{HashedCopy, PAGE_KEYS, Shape, indexed_value};
-use crate::backend::Backend;
+use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
+use crate::collection::MAX_UPDATE_ATTEMPTS;
 use crate::index::Segment;
 use crate::index_hash::IndexHasher;
-use crate::payload::{StoredObject, read_object};
+use crate::payload::{StoredObject, delete_unchanged, read_object};
 use crate::sharded_index::{ShardedIndex, open_claim};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
@@ -25,7 +26,8 @@ pub struct UnhashedClearReport {
     pub checked: u64,
     /// Deletes the backend confirmed.
     pub deleted: u64,
-    /// Deletes it didn't: those keys may still be there. Run it again.
+    /// Deletes it didn't, and entries left because they changed meanwhile: those
+    /// keys may still be there. Run it again.
     pub unconfirmed: u64,
     /// Keys of entries the hashed index doesn't have.
     pub missing: Vec<String>,
@@ -46,15 +48,31 @@ impl UnhashedClearReport {
         self.unconfirmed + (self.missing.len() + self.conflicts.len() + self.skipped.len()) as u64
     }
 
-    async fn delete(&mut self, backend: &dyn Backend, keys: &[String]) -> Result<()> {
-        if keys.is_empty() {
-            return Ok(());
+    /// Deletes `key` as it was when `etag` was read. One whose delete fails is
+    /// counted and doesn't stop the rest.
+    async fn delete(&mut self, backend: &dyn Backend, key: &str, etag: &str) -> Deletion {
+        match delete_unchanged(backend, key, etag).await {
+            Ok(Cas::Ok) => {
+                self.deleted += 1;
+                Deletion::Confirmed
+            }
+            Ok(Cas::Conflict) => Deletion::Changed,
+            Err(error) => {
+                tracing::warn!(target: "s3db::hashed_copy", key = %crate::redact::key(key), cause = %crate::redact::cause(error.as_ref()), "couldn't delete an old index entry");
+                self.unconfirmed += 1;
+                Deletion::Unconfirmed
+            }
         }
-        let confirmed = backend.delete_many(keys).await?.confirmed.min(keys.len());
-        self.deleted += confirmed as u64;
-        self.unconfirmed += (keys.len() - confirmed) as u64;
-        Ok(())
     }
+}
+
+/// What became of a key that was to be deleted.
+#[derive(PartialEq, Eq)]
+enum Deletion {
+    Confirmed,
+    Unconfirmed,
+    /// Written again or gone since it was read, and left alone.
+    Changed,
 }
 
 /// How the index keeps its entries, in each of its directories.
@@ -88,9 +106,9 @@ impl Layout<'_> {
     }
 
     async fn read(self, backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Held> {
-        let sealed = match read_object(backend, key).await? {
+        let (sealed, etag) = match read_object(backend, key).await? {
             StoredObject::Gone => return Ok(Held::Nothing),
-            StoredObject::Found { sealed, .. } => sealed,
+            StoredObject::Found { sealed, etag } => (sealed, etag),
             StoredObject::Damaged => return Ok(Held::Unreadable),
         };
         let opened = match self {
@@ -98,8 +116,8 @@ impl Layout<'_> {
             Layout::Sharded(..) => open_claim(cipher, key, &sealed),
         };
         Ok(match opened {
-            Ok(Some(plain)) => Held::Entry(plain),
-            Ok(None) => Held::Reservation,
+            Ok(Some(plain)) => Held::Entry { plain, etag },
+            Ok(None) => Held::Reservation { etag },
             Err(_) => Held::Unreadable,
         })
     }
@@ -109,21 +127,32 @@ impl Layout<'_> {
 enum Held {
     Nothing,
     /// Left by a rebalance, for nobody.
-    Reservation,
-    Entry(Vec<u8>),
+    Reservation {
+        etag: String,
+    },
+    Entry {
+        plain: Vec<u8>,
+        etag: String,
+    },
     Unreadable,
 }
 
 /// The entries of one secret that is no longer in use.
 #[derive(Default)]
 struct Earlier {
-    entries: Vec<(String, Fingerprint)>,
+    entries: Vec<EarlierEntry>,
     /// Deleted once nothing else is left.
     epoch: Option<String>,
     /// Entries kept or not confirmed as deleted.
     left: bool,
     /// How many more entries it has of each kind than the hashed index.
     excess: HashMap<Fingerprint, i64>,
+}
+
+struct EarlierEntry {
+    key: String,
+    etag: String,
+    print: Fingerprint,
 }
 
 type Fingerprint = [u8; 32];
@@ -201,8 +230,8 @@ impl<'a> Clear<'a> {
         let mut earlier = self.clear_plain(&mut report).await?;
         if !earlier.is_empty() {
             self.compare_with_current(&mut earlier).await?;
-            for secret in earlier.into_values() {
-                self.clear_earlier(secret, &mut report).await?;
+            for (directory, secret) in earlier {
+                self.clear_earlier(&directory, secret, &mut report).await?;
             }
         }
         Ok(report)
@@ -252,14 +281,14 @@ impl<'a> Clear<'a> {
     async fn is_hashed(&self, value: &[u8]) -> Result<bool> {
         if !matches!(self.layout, Layout::Flat(Shape::Memberships)) {
             let held = self.read(&self.hashed_key(value, ".json")).await?;
-            return Ok(matches!(held, Held::Entry(_)));
+            return Ok(matches!(held, Held::Entry { .. }));
         }
         let members = self.hashed_key(value, "/");
         let mut after: Option<String> = None;
         loop {
             let page = self.backend.list_page(&members, after.as_deref(), PAGE_KEYS).await?;
             for (key, _size) in &page.entries {
-                if key.ends_with(".json") && matches!(self.read(key).await?, Held::Entry(_)) {
+                if key.ends_with(".json") && matches!(self.read(key).await?, Held::Entry { .. }) {
                     return Ok(true);
                 }
             }
@@ -283,7 +312,8 @@ impl<'a> Clear<'a> {
         }
     }
 
-    /// Deletes the entries that aren't hashed and have their hashed twin.
+    /// Deletes the entries that aren't hashed and have their hashed twin, each
+    /// right after looking.
     /// Returns those of other secrets, which say nothing of their value.
     async fn clear_plain(&self, report: &mut UnhashedClearReport) -> Result<BTreeMap<String, Earlier>> {
         let all = format!("{}/{}/", self.root, self.kind);
@@ -296,7 +326,6 @@ impl<'a> Clear<'a> {
         let mut after: Option<String> = None;
         loop {
             let page = self.backend.list_page(&all, after.as_deref(), PAGE_KEYS).await?;
-            let mut proven = Vec::new();
             for (key, _size) in page.entries {
                 let Some(name) = key.strip_prefix(&all).filter(|_| !key.starts_with(&keep)) else {
                     continue;
@@ -310,16 +339,9 @@ impl<'a> Clear<'a> {
                 } else if self.layout.is_epoch(name) {
                     epoch = Some(key);
                 } else {
-                    match self.twin(&key, name).await? {
-                        Twin::Same => proven.push(key),
-                        Twin::Missing => report.missing.push(key),
-                        Twin::Different => report.conflicts.push(key),
-                        Twin::Unknown => report.skipped.push(key),
-                        Twin::Gone => {}
-                    }
+                    self.clear_entry(&key, name, report).await?;
                 }
             }
-            report.delete(self.backend, &proven).await?;
             match page.next_after {
                 Some(next) => after = Some(next),
                 None => break,
@@ -327,12 +349,65 @@ impl<'a> Clear<'a> {
         }
         if let Some(epoch) = epoch {
             if report.left() == left_by_others {
-                report.delete(self.backend, &[epoch]).await?;
+                self.clear_epoch(epoch, &all, report).await?;
             } else {
                 report.skipped.push(epoch);
             }
         }
         Ok(earlier)
+    }
+
+    /// Deletes `key` if the hashed index has the same, or reports it. Compares
+    /// again what was written since it was read: a claim or a release made in
+    /// the old layout is not in the hashed one.
+    async fn clear_entry(&self, key: &str, name: &str, report: &mut UnhashedClearReport) -> Result<()> {
+        for _ in 0..MAX_UPDATE_ATTEMPTS {
+            let etag = match self.twin(key, name).await? {
+                Twin::Same { etag } => etag,
+                Twin::Gone => return Ok(()),
+                Twin::Missing => {
+                    report.missing.push(key.to_string());
+                    return Ok(());
+                }
+                Twin::Different => {
+                    report.conflicts.push(key.to_string());
+                    return Ok(());
+                }
+                Twin::Unknown => {
+                    report.skipped.push(key.to_string());
+                    return Ok(());
+                }
+            };
+            if report.delete(self.backend, key, &etag).await != Deletion::Changed {
+                return Ok(());
+            }
+        }
+        report.unconfirmed += 1;
+        Ok(())
+    }
+
+    /// Deletes the epoch record of `directory`, whose claims were all deleted,
+    /// unless one was made there after the listing had gone past it.
+    async fn clear_epoch(&self, epoch: String, directory: &str, report: &mut UnhashedClearReport) -> Result<()> {
+        // Read before looking for claims, so that a rebalance begun since then
+        // makes the delete fail.
+        let etag = match read_object(self.backend, &epoch).await? {
+            StoredObject::Gone => return Ok(()),
+            StoredObject::Found { etag, .. } => etag,
+            StoredObject::Damaged => {
+                report.skipped.push(epoch);
+                return Ok(());
+            }
+        };
+        // Sorts after the directories of the hashed names and before every shard.
+        let before_shards = format!("{directory}0");
+        let claims = self.backend.list_page(directory, Some(&before_shards), 1).await?;
+        if !claims.entries.is_empty() {
+            report.skipped.push(epoch);
+        } else if report.delete(self.backend, &epoch, &etag).await == Deletion::Changed {
+            report.unconfirmed += 1;
+        }
+        Ok(())
     }
 
     async fn twin(&self, key: &str, name: &str) -> Result<Twin> {
@@ -345,16 +420,16 @@ impl<'a> Clear<'a> {
         let Some((value, rest)) = entry else {
             return Ok(Twin::Unknown);
         };
-        let old = match self.read(key).await? {
-            Held::Entry(old) => old,
-            Held::Reservation => return Ok(Twin::Same),
+        let (old, etag) = match self.read(key).await? {
+            Held::Entry { plain, etag } => (plain, etag),
+            Held::Reservation { etag } => return Ok(Twin::Same { etag }),
             Held::Nothing => return Ok(Twin::Gone),
             Held::Unreadable => return Ok(Twin::Unknown),
         };
         Ok(match self.read(&self.hashed_key(&value, rest)).await? {
-            Held::Entry(new) if new == old => Twin::Same,
-            Held::Entry(_) | Held::Unreadable => Twin::Different,
-            Held::Nothing | Held::Reservation => Twin::Missing,
+            Held::Entry { plain, .. } if plain == old => Twin::Same { etag },
+            Held::Entry { .. } | Held::Unreadable => Twin::Different,
+            Held::Nothing | Held::Reservation { .. } => Twin::Missing,
         })
     }
 
@@ -375,15 +450,17 @@ impl<'a> Clear<'a> {
             return Ok(());
         };
         match self.read(key).await? {
-            Held::Entry(plain) => {
+            Held::Entry { plain, etag } => {
                 let print = fingerprint(rest, &plain);
                 *secret.excess.entry(print).or_default() += 1;
-                secret.entries.push((key.to_string(), print));
+                secret.entries.push(EarlierEntry {
+                    key: key.to_string(),
+                    etag,
+                    print,
+                });
             }
-            Held::Reservation => {
-                let unconfirmed = report.unconfirmed;
-                report.delete(self.backend, &[key.to_string()]).await?;
-                secret.left |= report.unconfirmed != unconfirmed;
+            Held::Reservation { etag } => {
+                secret.left |= !self.delete_or_count(key, &etag, report).await;
             }
             Held::Nothing => {}
             Held::Unreadable => {
@@ -410,7 +487,7 @@ impl<'a> Clear<'a> {
                 {
                     continue;
                 }
-                let Held::Entry(plain) = self.read(key).await? else {
+                let Held::Entry { plain, .. } = self.read(key).await? else {
                     continue;
                 };
                 let print = fingerprint(rest, &plain);
@@ -430,37 +507,46 @@ impl<'a> Clear<'a> {
     /// Deletes the entries of an earlier secret that the hashed index has as
     /// many of. Of equal ones it can't tell which is missing, so it keeps them
     /// all: deleting the surplus would make the next run find nothing wrong.
-    async fn clear_earlier(&self, secret: Earlier, report: &mut UnhashedClearReport) -> Result<()> {
+    async fn clear_earlier(&self, directory: &str, secret: Earlier, report: &mut UnhashedClearReport) -> Result<()> {
         let mut left = secret.left;
-        let mut proven = Vec::new();
-        for (key, print) in secret.entries {
+        for EarlierEntry { key, etag, print } in secret.entries {
             if secret.excess.get(&print).is_some_and(|excess| *excess <= 0) {
-                proven.push(key);
+                left |= !self.delete_or_count(&key, &etag, report).await;
             } else {
                 report.missing.push(key);
                 left = true;
             }
         }
-        let unconfirmed = report.unconfirmed;
-        for keys in proven.chunks(PAGE_KEYS) {
-            report.delete(self.backend, keys).await?;
-        }
-        left |= report.unconfirmed != unconfirmed;
         if let Some(epoch) = secret.epoch {
             if left {
                 report.skipped.push(epoch);
             } else {
-                report.delete(self.backend, &[epoch]).await?;
+                let directory = format!("{}/{}/{directory}/", self.root, self.kind);
+                self.clear_epoch(epoch, &directory, report).await?;
             }
         }
         Ok(())
+    }
+
+    /// Whether `key` was deleted. One of an earlier secret that has changed since
+    /// it was read isn't looked at again: what was counted is no longer what
+    /// there is, and only another run counts it right.
+    async fn delete_or_count(&self, key: &str, etag: &str, report: &mut UnhashedClearReport) -> bool {
+        let deletion = report.delete(self.backend, key, etag).await;
+        if deletion == Deletion::Changed {
+            report.unconfirmed += 1;
+        }
+        deletion == Deletion::Confirmed
     }
 }
 
 /// How an old entry compares with its hashed one.
 enum Twin {
-    /// Also for an old key nobody holds, which needs none.
-    Same,
+    /// Also for an old key nobody holds, which needs none. With the etag of the
+    /// old one.
+    Same {
+        etag: String,
+    },
     Missing,
     Different,
     /// The old key says nothing that could be looked for.

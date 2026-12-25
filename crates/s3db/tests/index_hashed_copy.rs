@@ -18,11 +18,33 @@ struct Bucket {
     writes_left: AtomicU32,
     reads_left: AtomicU32,
     undeletable: Mutex<Vec<String>>,
+    late_write: Mutex<Option<LateWrite>>,
+}
+
+/// What another process writes right before the first delete of a key.
+#[derive(Debug)]
+struct LateWrite {
+    before_deleting: String,
+    key: String,
+    body: Vec<u8>,
 }
 
 impl Bucket {
     fn can_delete(&self, key: &str) -> bool {
         !self.undeletable.lock().unwrap().iter().any(|kept| kept == key)
+    }
+
+    async fn write_late(&self, deleting: &str) -> Result<()> {
+        let due = self
+            .late_write
+            .lock()
+            .unwrap()
+            .take_if(|write| write.before_deleting == deleting);
+        if let Some(LateWrite { key, body, .. }) = due {
+            let (_, etag) = self.inner.get(&key).await?;
+            assert_eq!(self.inner.put_cas(&key, body, etag.as_deref()).await?, Cas::Ok);
+        }
+        Ok(())
     }
 }
 
@@ -48,6 +70,9 @@ impl Backend for Bucket {
         self.delete_many(&[key.to_string()]).await
     }
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        for key in keys {
+            self.write_late(key).await?;
+        }
         let deletable: Vec<String> = keys.iter().filter(|key| self.can_delete(key)).cloned().collect();
         let confirmed = self.inner.delete_many(&deletable).await?.confirmed;
         Ok(DeleteOutcome::new(keys.len(), confirmed))
@@ -56,6 +81,7 @@ impl Backend for Bucket {
         if !self.can_delete(key) {
             bail!("the store didn't answer");
         }
+        self.write_late(key).await?;
         self.inner.delete_cas(key, expected_etag).await
     }
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
@@ -77,6 +103,36 @@ impl Backend for Bucket {
     }
 }
 
+/// The same on a store that can't delete on a condition, as R2: it has the
+/// provided `delete_cas`, which refuses.
+#[derive(Debug)]
+struct Unconditional(Bucket);
+
+#[async_trait::async_trait]
+impl Backend for Unconditional {
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.0.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        self.0.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.0.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.0.delete_many(keys).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.0.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.0.get_range(key, offset, len).await
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 fn bucket(root: &Path) -> Bucket {
     Bucket {
         inner: LocalBackend::new(&LocalParams::new(
@@ -86,6 +142,7 @@ fn bucket(root: &Path) -> Bucket {
         writes_left: AtomicU32::new(u32::MAX),
         reads_left: AtomicU32::new(u32::MAX),
         undeletable: Mutex::default(),
+        late_write: Mutex::default(),
     }
 }
 
@@ -925,4 +982,169 @@ async fn a_clear_stopped_by_a_read_error_loses_nothing_and_is_finished_by_the_ne
         assert_eq!(list_all_keys(&b, "users.index/").await.unwrap().len(), 5, "{reads}");
     }
     assert!(stopped_after_deleting);
+}
+
+/// A writer that still uses the old layout, between the comparison of an entry
+/// and its delete.
+#[tokio::test]
+async fn an_old_entry_written_again_while_it_is_cleared_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let (b, other) = (bucket(dir.path()), bucket(elsewhere.path()));
+    let c = cipher();
+    let old = emails(Segment::Raw);
+    let new = emails(Segment::Hashed(hasher(&b).await));
+    for value in ["ana", "eve", "joe"] {
+        assert!(old.claim_once(&b, &c, value, &1u32).await.unwrap());
+        assert!(new.claim_once(&b, &c, value, &1u32).await.unwrap());
+    }
+    let key = old.key("ana").unwrap();
+    assert!(old.claim_once(&other, &c, "ana", &7u32).await.unwrap());
+    *b.late_write.lock().unwrap() = Some(LateWrite {
+        before_deleting: key.clone(),
+        key: key.clone(),
+        body: other.get(&key).await.unwrap().0,
+    });
+    let report = new.clear_unhashed(&b, &c, Segment::Raw, "joe").await.unwrap();
+    assert_eq!((report.deleted, report.unconfirmed), (2, 0), "{report:?}");
+    assert_eq!(report.conflicts, [key]);
+    assert_eq!(old.resolve::<u32>(&b, &c, "ana").await.unwrap().0, Some(7));
+}
+
+/// As `reencrypt` leaves it: other bytes that hold the same.
+#[tokio::test]
+async fn an_old_entry_sealed_again_while_it_is_cleared_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let (b, other) = (bucket(dir.path()), bucket(elsewhere.path()));
+    let c = cipher();
+    let old = emails(Segment::Raw);
+    let new = emails(Segment::Hashed(hasher(&b).await));
+    for index in [&old, &new] {
+        assert!(index.claim_once(&b, &c, "ana", &1u32).await.unwrap());
+    }
+    let key = old.key("ana").unwrap();
+    assert!(old.claim_once(&other, &c, "ana", &1u32).await.unwrap());
+    *b.late_write.lock().unwrap() = Some(LateWrite {
+        before_deleting: key.clone(),
+        key: key.clone(),
+        body: other.get(&key).await.unwrap().0,
+    });
+    let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+    assert!(report.is_complete() && report.deleted == 1, "{report:?}");
+    assert!(b.late_write.lock().unwrap().is_none());
+}
+
+/// There only what is written in the instant between the last look at an entry and
+/// its delete is lost, not what is written while others are cleared.
+#[tokio::test]
+async fn each_old_entry_is_compared_right_before_its_delete_where_that_has_no_condition() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let c = cipher();
+    let b = Unconditional(bucket(dir.path()));
+    let other = bucket(elsewhere.path());
+    let old = emails(Segment::Raw);
+    let new = emails(Segment::Hashed(hasher(&b).await));
+    for value in ["ana", "eve", "joe"] {
+        assert!(old.claim_once(&b, &c, value, &1u32).await.unwrap());
+        assert!(new.claim_once(&b, &c, value, &1u32).await.unwrap());
+    }
+    assert!(old.claim_once(&other, &c, "joe", &7u32).await.unwrap());
+    let key = old.key("joe").unwrap();
+    // While an earlier one of the same page is deleted.
+    *b.0.late_write.lock().unwrap() = Some(LateWrite {
+        before_deleting: old.key("ana").unwrap(),
+        key: key.clone(),
+        body: other.get(&key).await.unwrap().0,
+    });
+    *b.0.undeletable.lock().unwrap() = vec![old.key("eve").unwrap()];
+    let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+    assert_eq!((report.deleted, report.unconfirmed), (1, 1), "{report:?}");
+    assert_eq!(report.conflicts, [key]);
+    assert_eq!(old.resolve::<u32>(&b, &c, "joe").await.unwrap().0, Some(7));
+}
+
+/// Its value isn't known, so there is no telling whether the new index has it.
+#[tokio::test]
+async fn an_entry_of_an_earlier_secret_written_again_while_it_is_cleared_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let (b, other) = (bucket(dir.path()), bucket(elsewhere.path()));
+    let c = cipher();
+    let old = emails(Segment::Hashed(hasher(&b).await));
+    let new = emails(Segment::Hashed(IndexHasher::begin_rehash(&b, &c).await.unwrap()));
+    for (value, id) in [("ana", 1u32), ("joe", 2)] {
+        assert!(old.claim_once(&b, &c, value, &id).await.unwrap());
+        assert!(new.claim_once(&b, &c, value, &id).await.unwrap());
+    }
+    IndexHasher::complete_rehash(&b, &c).await.unwrap();
+    assert!(old.claim_once(&other, &c, "ana", &7u32).await.unwrap());
+    let key = old.key("ana").unwrap();
+    *b.late_write.lock().unwrap() = Some(LateWrite {
+        before_deleting: key.clone(),
+        key: key.clone(),
+        body: other.get(&key).await.unwrap().0,
+    });
+
+    let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+    assert_eq!((report.deleted, report.unconfirmed), (1, 1), "{report:?}");
+    assert_eq!(old.resolve::<u32>(&b, &c, "ana").await.unwrap().0, Some(7));
+    let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+    assert_eq!(report.missing, [key]);
+}
+
+/// Without its epoch record, a claim made in the old layout can't be found.
+#[tokio::test]
+async fn a_claim_made_behind_the_listing_keeps_the_epoch_of_a_sharded_index() {
+    let c = cipher();
+    for rehashed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (b, other) = (bucket(dir.path()), bucket(elsewhere.path()));
+        let first = Segment::Hashed(hasher(&b).await);
+        let (old, directory) = if rehashed {
+            (nicks(first.clone()), "users.index/nick/.h1/")
+        } else {
+            (nicks(Segment::Raw), "users.index/nick/")
+        };
+        for value in ["ana", "joe"] {
+            assert!(old.claim_once(&b, &c, value, &1u32).await.unwrap());
+        }
+        assert!(old.claim_once(&other, &c, "eve", &1u32).await.unwrap());
+        for b in [&b, &other] {
+            old.begin_rebalance(b, &c).await.unwrap();
+            old.complete_rebalance(b, &c).await.unwrap();
+        }
+        let epoch = format!("{directory}.shard-epoch.json");
+        let claims = |keys: Vec<String>| -> Vec<String> {
+            let keys = keys.into_iter().filter(|key| *key != epoch);
+            keys.filter(|key| key.starts_with(directory)).collect()
+        };
+        let mut listed = claims(list_all_keys(&b, directory).await.unwrap());
+        listed.sort();
+        let new = if rehashed {
+            IndexHasher::begin_rehash(&b, &c).await.unwrap();
+            nicks(Segment::Hashed(IndexHasher::complete_rehash(&b, &c).await.unwrap()))
+        } else {
+            nicks(first)
+        };
+        for value in ["ana", "joe"] {
+            assert!(new.claim_once(&b, &c, value, &1u32).await.unwrap());
+        }
+        let late = claims(list_all_keys(&other, directory).await.unwrap()).remove(0);
+        *b.late_write.lock().unwrap() = Some(LateWrite {
+            before_deleting: listed.pop().unwrap(),
+            key: late.clone(),
+            body: other.get(&late).await.unwrap().0,
+        });
+
+        let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+        assert_eq!((report.deleted, report.skipped), (2, vec![epoch]), "{rehashed}");
+        assert_eq!(
+            old.resolve::<u32>(&b, &c, "eve").await.unwrap().0,
+            Some(1),
+            "{rehashed}"
+        );
+    }
 }

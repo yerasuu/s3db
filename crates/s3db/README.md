@@ -221,6 +221,10 @@ since), `conflicts` (it has the value with something else) and `skipped` (not en
 open). Don't run the copy again for a value released since, which would bring it back. Once you know that none is
 needed, pass the lists to `Backend::delete_many`.
 
+An old entry that a writer changes while it is being cleared is compared again and not lost. On a store without
+conditional deletes (R2, MinIO) that leaves a gap of one request between the last look and the delete, so there make
+sure that every writer has left the old layout.
+
 After a rehash, the old entries don't say their value. They are deleted when the new index has at least as many that
 hold the same, and otherwise all of those are listed in `missing`; `from` doesn't matter for them. Equal counts don't
 prove that the values are the same ones, so resolve several first, and clear before the writers are back if you can: a
