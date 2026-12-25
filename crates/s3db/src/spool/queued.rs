@@ -1,7 +1,7 @@
 //! What a spool still owes the store, for whoever must not go on until it is
 //! delivered. See the notes of [`super`].
 
-use super::{SpooledBackend, open_if_unlocked, pending_in, pending_one, restore_modified};
+use super::{Claim, SpooledBackend, file_claim, open_if_unlocked, pending_in, pending_one, restore_modified};
 use anyhow::Result;
 use redb::Database;
 use std::path::{Path, PathBuf};
@@ -12,11 +12,18 @@ pub(crate) struct Queued {
     pub(crate) writes: usize,
     /// Those that hold the writes, and those that can't be read, which may hold more.
     pub(crate) files: Vec<PathBuf>,
-    /// How many files somebody else has open, or may be about to.
-    pub(crate) not_seen: usize,
+    /// Files that somebody else has open, or may be about to.
+    pub(crate) not_seen: Vec<PathBuf>,
 }
 
 impl Queued {
+    /// Whether a file that wasn't seen has since been let go of, as `later` tells. What
+    /// it held may be in the bucket, put there by a sweep of another process.
+    pub(crate) fn may_have_landed(&self, later: &Queued) -> bool {
+        let still_there = |path| later.not_seen.contains(path) || later.files.contains(path);
+        !self.not_seen.iter().all(still_there)
+    }
+
     /// A file that can't be read counts as holding something, as it does in a sweep.
     fn add(&mut self, path: &Path, outcome: Result<usize>) {
         let writes = outcome.unwrap_or_else(|e| {
@@ -40,9 +47,10 @@ impl SpooledBackend {
             let outcome = self.left_in_own(db, prefix).await;
             queued.add(path, outcome);
         }
+        let _sweeps_ended = self.claim_siblings().await?;
         for (path, modified) in self.spool.orphan_candidates(&mut queued.not_seen).await? {
             match open_if_unlocked(path.clone()).await {
-                Ok(None) => queued.not_seen += 1,
+                Ok(None) => queued.not_seen.push(path),
                 Ok(Some(db)) => {
                     let outcome = left_in_orphan(db, prefix).await;
                     restore_modified(&path, modified).await;
@@ -57,6 +65,22 @@ impl SpooledBackend {
             }
         }
         Ok(queued)
+    }
+
+    /// Waits for the sweeps of this backend that have a sibling file open, and keeps
+    /// others from opening one: nobody else can look into it until they end, and it
+    /// looks new for as long.
+    async fn claim_siblings(&self) -> Result<Vec<Claim<'_>>> {
+        let mut paths = Vec::new();
+        let old_enough = self.spool.orphan_candidates(&mut paths).await?;
+        paths.extend(old_enough.into_iter().map(|(path, _)| path));
+        // In one order, so that two of these can't wait for each other.
+        paths.sort();
+        let mut claims = Vec::with_capacity(paths.len());
+        for path in paths {
+            claims.push(self.spool.claim_waiting(&file_claim(&path)).await);
+        }
+        Ok(claims)
     }
 
     /// Waits for the calls that have an intent here to end: every write in progress

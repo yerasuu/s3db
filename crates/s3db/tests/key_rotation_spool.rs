@@ -30,6 +30,10 @@ struct Own {
     slow: AtomicBool,
     entered: Notify,
     release: Notify,
+    /// While set, the next listing waits for `release_list` before it returns.
+    hold_list: AtomicBool,
+    listed: Notify,
+    release_list: Notify,
 }
 
 impl Own {
@@ -40,6 +44,9 @@ impl Own {
             slow: AtomicBool::new(false),
             entered: Notify::new(),
             release: Notify::new(),
+            hold_list: AtomicBool::new(false),
+            listed: Notify::new(),
+            release_list: Notify::new(),
         })
     }
 }
@@ -75,7 +82,12 @@ impl Backend for Own {
         self.inner.delete_cas(key, expected_etag).await
     }
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
-        self.inner.list_prefix(prefix).await
+        let listing = self.inner.list_prefix(prefix).await;
+        if self.hold_list.swap(false, Ordering::SeqCst) {
+            self.listed.notify_one();
+            self.release_list.notified().await;
+        }
+        listing
     }
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
         self.inner.get_range(key, offset, len).await
@@ -469,4 +481,76 @@ async fn a_renamed_write_of_another_store_is_left_out() {
     assert!(report.is_complete(), "{report:?}");
     forget_key(&backend, &ring, &old).await.unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), write.to_string());
+}
+
+/// While the sweep has the file open nobody can look into it, but it ends.
+#[tokio::test]
+async fn a_sweep_in_progress_is_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, old, old_cipher) = rotated(dir.path()).await;
+    let root = dir.path().join("spool");
+    age(&abandon_a_write(&store, &root, sealed(&old_cipher)).await);
+    let backend = Arc::new(SpooledBackend::new(store.clone(), &root));
+    store.slow.store(true, Ordering::SeqCst);
+    let sweeper = backend.clone();
+    let sweep = tokio::spawn(async move { sweeper.recover_pending().await });
+    store.entered.notified().await;
+    store.slow.store(false, Ordering::SeqCst);
+
+    let mut forgetting = Box::pin(forget_key(backend.as_ref(), &ring, &old));
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut forgetting).await;
+    assert!(early.is_err(), "{early:?}");
+    // Nobody else waits, another sweep included.
+    let cas = backend.put_cas("other", b"v".to_vec(), None).await.unwrap();
+    assert_eq!(cas, Cas::Ok);
+    assert_eq!(backend.delete("other").await.unwrap().confirmed, 1);
+    assert_eq!(backend.recover_pending().await.unwrap().skipped_files, 1);
+
+    store.release.notify_one();
+    assert_eq!(sweep.await.unwrap().unwrap().resolved, 1);
+    let refused = forgetting.await.unwrap_err();
+    assert!(format!("{refused:#}").contains("1 are still encrypted"), "{refused:#}");
+}
+
+/// The bucket was listed before the write landed, and the file it was in, which could
+/// not be looked into at first, is gone by the time the listing has been gone over.
+#[tokio::test]
+async fn a_write_delivered_during_the_check_is_found() {
+    for by_another_process in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, ring, old, old_cipher) = rotated(dir.path()).await;
+        let root = dir.path().join("spool");
+        let file = abandon_a_write(&store, &root, sealed(&old_cipher)).await;
+        let backend = SpooledBackend::new(store.clone(), &root);
+        let other = Arc::new(SpooledBackend::new(store.clone(), &root));
+        let mut sweep = None;
+        if by_another_process {
+            age(&file);
+            store.slow.store(true, Ordering::SeqCst);
+            let sweeper = other.clone();
+            sweep = Some(tokio::spawn(async move { sweeper.recover_pending().await }));
+            store.entered.notified().await;
+            store.slow.store(false, Ordering::SeqCst);
+        }
+
+        store.hold_list.store(true, Ordering::SeqCst);
+        let deliver = async {
+            store.listed.notified().await;
+            let swept = match sweep {
+                Some(sweep) => {
+                    store.release.notify_one();
+                    sweep.await.unwrap()
+                }
+                None => {
+                    age(&file);
+                    backend.recover_pending().await
+                }
+            };
+            assert_eq!(swept.unwrap().resolved, 1);
+            store.release_list.notify_one();
+        };
+        let (forgotten, ()) = tokio::join!(forget_key(&backend, &ring, &old), deliver);
+        let refused = forgotten.unwrap_err();
+        assert!(format!("{refused:#}").contains("1 are still encrypted"), "{refused:#}");
+    }
 }

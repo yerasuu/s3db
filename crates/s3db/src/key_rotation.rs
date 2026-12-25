@@ -673,7 +673,7 @@ pub struct KeyUsageReport {
     /// spool gives them. The latter are here whatever prefix was scanned, as they
     /// don't say what their key is.
     pub set_aside_unreadable: Vec<PathBuf>,
-    /// Writes queued in the spool when the scan began, whatever key sealed them: they
+    /// Writes queued in the spool when it was looked at, whatever key sealed them: they
     /// may land at any time, and [`forget_key`] refuses over any of them. A spool file
     /// that can't be read counts as one, whatever prefix was scanned.
     pub queued: usize,
@@ -731,20 +731,35 @@ pub async fn scan_key_usage(
 /// can't be told from what is damaged then, and is counted as unreadable.
 ///
 /// `queued` was looked at before, because a sweep moves those writes to where this
-/// looks: the other way round, one in between would be in neither place.
+/// looks: the other way round, one in between would be in neither place. A file that
+/// couldn't be looked into then may be delivered while this runs, by its owner's next
+/// sweep or another process, to a key that was already gone over. So if one was let go
+/// of, everything is gone over again, but only once: where processes come and go all the
+/// time there is always such a file, and this has to end.
 async fn usage(
     backend: &dyn Backend,
     ring: &KeyRing,
     key_id: &str,
     prefix: &str,
-    queued: Queued,
+    mut queued: Queued,
 ) -> Result<KeyUsageReport> {
+    let mut report = usage_of_stored(backend, ring, key_id, prefix).await?;
+    if queued.files.is_empty() && !queued.not_seen.is_empty() {
+        let later = queue::look(backend, prefix).await?;
+        if later.files.is_empty() && queued.may_have_landed(&later) {
+            report = usage_of_stored(backend, ring, key_id, prefix).await?;
+        }
+        queued = later;
+    }
+    report.queued = queued.writes;
+    report.queued_files = queued.files;
+    Ok(report)
+}
+
+/// [`usage`] in the bucket and in what the spool set aside, but not in its queue.
+async fn usage_of_stored(backend: &dyn Backend, ring: &KeyRing, key_id: &str, prefix: &str) -> Result<KeyUsageReport> {
     let (others, own) = ring.split_off(key_id)?;
-    let mut report = KeyUsageReport {
-        queued: queued.writes,
-        queued_files: queued.files,
-        ..KeyUsageReport::default()
-    };
+    let mut report = KeyUsageReport::default();
     for (key, size) in backend.list_prefix(prefix).await? {
         if key == ENCRYPTION_CONFIG_KEY {
             continue;
@@ -805,10 +820,13 @@ pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec
 /// [`Backend::as_spool`]). See the module doc for the whole order.
 ///
 /// Of that spool it checks the writes set aside and the queue, whatever key the
-/// queued ones need, once the writes in progress through `backend` have ended. As in
+/// queued ones need, once the writes and sweeps in progress through `backend` have
+/// ended; none is held up meanwhile. As in
 /// [`crate::SpooledBackend::recover_pending`], files that another backend has open, or
-/// modified less than a minute ago, can't be looked into. Those don't stop it: a
-/// warning in the log says how many there were.
+/// modified less than a minute ago, can't be looked into. If one of them is let go of
+/// during the check, what it held may have just landed, so the bucket is gone over once
+/// more. The ones still in use don't stop it: a warning in the log says how many there
+/// were.
 ///
 /// A no-op (`Ok(())`) if `key_id` is already gone or was never retired. Doesn't
 /// touch the in-memory `KeyRing`: [`KeyRing::forget_retired`] is separate, and
@@ -829,8 +847,9 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
     }
     let queued = queue::look(backend, "").await?;
     // Before going over the bucket, which may take long.
-    queue::ensure_empty(&queued, key_id)?;
+    queue::ensure_empty(queued.writes, &queued.files, key_id)?;
     let report = usage(backend, ring, key_id, "", queued).await?;
+    queue::ensure_empty(report.queued, &report.queued_files, key_id)?;
     if !report.is_unused() {
         let example = report.unreadable.first();
         let mut set_aside = String::new();

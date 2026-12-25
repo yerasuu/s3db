@@ -446,6 +446,10 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   `KeyUsageReport::{queued, queued_files}` and `ReencryptReport::{queued, queued_files}`.
   `is_unused` and `is_complete` are `false` while there are any: `is_unused` could be
   `true` for a key that `forget_key` then refused to forget.
+- `forget_key` no longer misses a write under the old key that a sweep delivers while
+  it checks. It waits for a `recover_pending` already running on the same backend, and
+  goes over the bucket a second time if a spool file that was in use at first, or less
+  than a minute old, was let go of meanwhile. No write waits for either.
 - A sweep that adopted a spool file and couldn't deliver all of it made the file
   look new, so sweeps in the following minute left it out. They now count and
   retry it.

@@ -208,15 +208,20 @@ struct WriteSpool {
     /// this instance's file name, and recovery leaves other owners' files be.
     owner: Option<String>,
     own: OnceCell<(PathBuf, Arc<Database>)>,
-    /// Op ids a task of this process is acting on — see [`Claim`]. A plain
-    /// lock over a set: held only for one insert or remove, never across an
-    /// `.await`.
+    /// Op ids a task of this process is acting on, and the files it has adopted (see
+    /// [`file_claim`]) — see [`Claim`]. A plain lock over a set: held only for one
+    /// insert or remove, never across an `.await`.
     claimed: Mutex<HashSet<String>>,
     /// Woken whenever a [`Claim`] is released, for [`Self::claim_waiting`].
     released: Notify,
 }
 
-/// Exclusive right to act on one intent within this process, released on
+/// What to claim for a whole file: a path, which no op id looks like.
+fn file_claim(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Exclusive right to act on one intent, or one file, within this process, released on
 /// drop — including when the future holding it is cancelled, which leaves the
 /// intent as a crash would: pending, and replayable by the next sweep.
 struct Claim<'a> {
@@ -349,7 +354,7 @@ impl WriteSpool {
     /// [`MIN_ORPHAN_AGE`] —, each with its modification time; the younger ones
     /// are added to `skipped`. Whether a candidate is actually abandoned is only
     /// known once opening it succeeds.
-    async fn orphan_candidates(&self, skipped: &mut usize) -> Result<Vec<(PathBuf, SystemTime)>> {
+    async fn orphan_candidates(&self, skipped: &mut Vec<PathBuf>) -> Result<Vec<(PathBuf, SystemTime)>> {
         let own = self.own.get().map(|(path, _)| path.clone());
         let mut entries = match tokio::fs::read_dir(&self.root).await {
             Ok(entries) => entries,
@@ -377,7 +382,7 @@ impl WriteSpool {
                 .filter(|modified| modified.elapsed().is_ok_and(|age| age >= MIN_ORPHAN_AGE));
             match old_enough {
                 Some(modified) => out.push((path, modified)),
-                None => *skipped += 1,
+                None => skipped.push(path),
             }
         }
         Ok(out)
@@ -651,7 +656,10 @@ impl SpooledBackend {
             let replayed = self.replay(Arc::clone(db), &mut report).await;
             report.contain(path, replayed.map(drop));
         }
-        for (path, modified) in self.spool.orphan_candidates(&mut report.skipped_files).await? {
+        let mut skipped = Vec::new();
+        let candidates = self.spool.orphan_candidates(&mut skipped).await?;
+        report.skipped_files += skipped.len();
+        for (path, modified) in candidates {
             let adopted = self.adopt(&path, modified, &mut report).await;
             report.contain(&path, adopted);
         }
@@ -661,6 +669,11 @@ impl SpooledBackend {
 
     /// Replays the spool file at `path`, unless somebody still holds it open.
     async fn adopt(&self, path: &Path, modified: SystemTime, report: &mut RecoveryReport) -> Result<()> {
+        // So that whoever checks what is queued can wait for this, see `queued`.
+        let Some(_claim) = self.spool.claim(&file_claim(path)) else {
+            report.skipped_files += 1;
+            return Ok(());
+        };
         let outcome = match open_if_unlocked(path.to_path_buf()).await {
             Ok(None) => {
                 report.skipped_files += 1;
