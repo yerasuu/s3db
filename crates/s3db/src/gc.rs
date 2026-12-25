@@ -5,7 +5,8 @@
 //! [`crate::snapshot::ReadSnapshot`] never has a version pulled out from
 //! under it. A lease that can't be read holds pruning back too, for
 //! [`GcConfig::unreadable_lease_max_age`] at most. Expired leases are deleted, and
-//! so is what [`crate::migrate`] recorded of its rewrites once no pending delete can need it. History is pruned for deleted entries too, except the version a
+//! so is what [`crate::migrate`] and [`crate::key_rotation::reencrypt`] recorded of their
+//! rewrites, once it is a day old and no pending delete can need it. History is pruned for deleted entries too, except the version a
 //! tombstone still names for [`Collection::restore`]. An archive of the value an entry holds right now
 //! stays as well, since a `delete` starting at any moment would rely on it.
 //! A version whose time was lost ages from the first sweep that finds it, and a
@@ -22,10 +23,11 @@
 use crate::backend::{Backend, Cas, is_permanent};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
-use crate::collection::{Collection, HistoryTimestamp, StoredTimes};
+use crate::collection::{Collection, HistoryTimestamp, Retried, StoredTimes};
+use crate::migrate::rewrites::prune;
 use crate::payload::{delete_confirmed, put_json};
+use crate::snapshot;
 use crate::tombstones::{self, Filed, Filings};
-use crate::{migrate, snapshot};
 use anyhow::Result;
 use std::time::Duration;
 
@@ -115,6 +117,15 @@ impl Default for GcConfig {
 pub struct GcReport {
     pub tombstones_retried: usize,
     pub tombstones_purged_now: usize,
+    /// Those retried that no retry will finish, because nothing tells whether the
+    /// entry now there is the deleted one, encrypted again or migrated since, or
+    /// somebody else's value. It was left as it is, with a warning in the log.
+    /// [`crate::key_rotation::reencrypt`] says when that happens.
+    ///
+    /// If the entry is to go, delete it again. If it is to stay, [`Collection::restore`]
+    /// settles the delete when the value is still the deleted one. Otherwise read the
+    /// value, delete the entry and store it again.
+    pub tombstones_in_doubt: usize,
     /// Tombstone records this sweep removed: those past
     /// [`GcConfig::tombstone_purge_age`], and any that a later delete of the same
     /// name had left behind.
@@ -161,6 +172,10 @@ pub struct GcReport {
 /// `Collection` itself already exposes, just driven periodically instead of
 /// only at the moment of the original `delete`/`put` call.
 ///
+/// The first sweep more than a day after a [`crate::key_rotation::reencrypt`] lists the
+/// whole bucket and reads every tombstone in it, to delete the records that no pending
+/// delete needs. While one does, that happens once a day.
+///
 /// # Errors
 ///
 /// A tombstone that can't be read doesn't stop the rest of the sweep: the first
@@ -193,7 +208,8 @@ pub async fn sweep(
         }
     }
 
-    migrate::rewrites::prune(backend, cipher, collection).await;
+    prune::prune_migrated(backend, cipher, collection).await;
+    prune::sweep_reencrypted(backend, cipher).await;
     let leases = snapshot::sweep_leases(backend, cipher, config.unreadable_lease_max_age).await;
     if let Ok(leases) = &leases {
         report.snapshot_leases_unreadable = leases.unreadable;
@@ -327,8 +343,10 @@ async fn sweep_tombstones(
             continue;
         }
         report.tombstones_retried += 1;
-        if collection.retry_purge(backend, cipher, name, filings, filed).await? {
-            report.tombstones_purged_now += 1;
+        match collection.retry_purge(backend, cipher, name, filings, filed).await? {
+            Retried::Settled => report.tombstones_purged_now += 1,
+            Retried::InDoubt => report.tombstones_in_doubt += 1,
+            Retried::Owed => {}
         }
     }
     if filings.is_changing {

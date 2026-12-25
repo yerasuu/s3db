@@ -561,6 +561,13 @@ async fn collections_under_conf_are_checked_and_upgraded() {
     let db = bucket.db.as_ref();
     store_also_under(db, &cipher, "users", ".conf/members").await;
     store_also_under(db, &cipher, "items", ".conf/txn-parts").await;
+    // Its pending delete names the original by its etag, and the copy has another: as
+    // it is, nothing would tell whether that is the deleted entry. This one landed.
+    for (name, tombstone) in MEMBERS.list_tombstones(db, &cipher).await.unwrap() {
+        if tombstone.purge_state == s3db::PurgeState::Pending {
+            let _ = db.delete(&MEMBERS.key(&name).unwrap()).await.unwrap();
+        }
+    }
     let backed_up = db.list_prefix(".conf/backups/").await.unwrap();
     assert!(backed_up.iter().any(|(key, _)| key.contains("/.deleted/")));
 

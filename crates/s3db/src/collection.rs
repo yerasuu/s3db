@@ -8,7 +8,7 @@ use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::error::ErrorKind;
-use crate::migrate::rewrites::is_rewritten_from;
+use crate::migrate::rewrites::{Deleted, Lineage, lineage};
 use crate::naming::{ensure_creatable, validate_path};
 use crate::payload::{
     decode, delete_best_effort, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, open_json,
@@ -59,6 +59,22 @@ pub struct Tombstone {
     /// [`crate::tombstones`].
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) seen: u64,
+    /// When the delete last found that version there, by the clock of its process:
+    /// the time is taken before the read. 0 in a tombstone up to v0.7.1.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) read_at_ms: u64,
+}
+
+impl Tombstone {
+    /// A time at which the version it names was still there. That may be long before
+    /// the tombstone was stored, if the process was stopped in between.
+    pub(crate) fn live_at_ms(&self) -> u64 {
+        if self.read_at_ms == 0 {
+            self.deleted_at_ms
+        } else {
+            self.deleted_at_ms.min(self.read_at_ms)
+        }
+    }
 }
 
 fn is_zero(number: &u64) -> bool {
@@ -284,46 +300,63 @@ pub(crate) enum SoftPurge {
     Raced,
 }
 
-/// Deletes `name` only if it still is the generation `tombstone` is for, or what `reencrypt` or a migration rewrote that one as; `true` once
-/// neither is there.
+/// How one more attempt at a delete that is owed ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Retried {
+    /// The version it is for is gone.
+    Settled,
+    Owed,
+    /// Owed, and trying again won't change that: nothing tells whether what is there
+    /// now is that version, rewritten.
+    InDoubt,
+}
+
+/// Deletes `name` only if it still is the generation `tombstone`, stored as `filed`,
+/// is for, or what `reencrypt` or a migration rewrote that one as.
 async fn purge_generation(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,
     name: &str,
-    tombstone: &Tombstone,
-) -> Result<bool> {
-    let etag = tombstone.restore_etag.as_deref();
+    (filed, tombstone): (&Filed, &Tombstone),
+) -> Result<Retried> {
+    let deleted = Deleted::of(filed, tombstone);
     let key = &collection.key(name)?;
-    if let Some(etag) = etag
-        && backend.delete_cas(key, etag).await? == Cas::Ok
+    if let Some(deleted) = deleted
+        && backend.delete_cas(key, deleted.etag).await? == Cas::Ok
     {
-        return Ok(true);
+        return Ok(Retried::Settled);
     }
     // `Conflict` doesn't say whether the key is missing or holds something
     // else. Either settles it, except the same etag still being there.
     let (sealed, current) = backend.get_uncached(key).await?;
-    let (current, etag) = match (current, etag) {
-        (None, _) => return Ok(true),
-        (Some(_), None) => return Ok(false),
-        (Some(current), Some(etag)) => (current, etag),
+    let (current, deleted) = match (current, deleted) {
+        (None, _) => return Ok(Retried::Settled),
+        (Some(_), None) => return Ok(Retried::Owed),
+        (Some(current), Some(deleted)) => (current, deleted),
     };
-    if current == etag {
-        return Ok(false);
+    if current == deleted.etag {
+        return Ok(Retried::Owed);
     }
     // Settling it unread would lose the delete if this is the rewritten entry
     // and this process hasn't loaded the new key yet.
     let is_rewrite = cipher
-        .is_reseal_of_version(key, &sealed, etag)
+        .is_reseal_of_version(key, &sealed, deleted.etag)
         .with_context(|| format!("{key} can't be opened to tell whether it is the entry that was deleted"))?;
-    // The records are read after the entry, and stored before it is rewritten: a
-    // rewrite seen above is there.
-    let replaced = (etag, tombstone.deleted_at_ms);
-    if !is_rewrite && !is_rewritten_from(backend, cipher, collection, name, &sealed, replaced).await? {
-        return Ok(true);
+    if !is_rewrite {
+        // The records are read after the entry, and stored before it is rewritten:
+        // a rewrite seen above is there.
+        match lineage(backend, cipher, collection, name, &sealed, deleted).await? {
+            Lineage::Rewritten => {}
+            Lineage::Another => return Ok(Retried::Settled),
+            Lineage::Unknown => return Ok(Retried::InDoubt),
+        }
     }
     // On a conflict it is somebody else's by now, or gone: the next retry looks.
-    Ok(backend.delete_cas(key, &current).await? == Cas::Ok)
+    Ok(match backend.delete_cas(key, &current).await? {
+        Cas::Ok => Retried::Settled,
+        Cas::Conflict => Retried::Owed,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -625,7 +658,12 @@ impl Collection {
     /// When the entry now at `name` was created, for the record of a version
     /// about to be archived. One that doesn't open is as good as none: it must
     /// not keep the entry from being replaced.
-    async fn creation_of_live(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<Option<u64>> {
+    pub(crate) async fn creation_of_live(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+    ) -> Result<Option<u64>> {
         let (record, _) = self
             .readable_creation(backend, cipher, &self.created_at_key(name)?)
             .await?;
@@ -1225,6 +1263,7 @@ impl Collection {
         // gone, one of them could be a later delete's, and this one's would come
         // after it naming an older value.
         backend.evict(&key);
+        let read_at_ms = now_ms();
         if backend.get(&key).await?.1.as_deref() != Some(etag) {
             return Ok(SoftPurge::Raced);
         }
@@ -1233,6 +1272,7 @@ impl Collection {
             deleted_at_ms: now_ms(),
             purge_state: PurgeState::Pending,
             restore_etag,
+            read_at_ms,
             ..Tombstone::default()
         };
         let (tombstone_key, pending) = tombstones::file_after(backend, cipher, self, name, pending, last).await?;
@@ -1409,19 +1449,17 @@ impl Collection {
         name: &str,
     ) -> Result<()> {
         let filings = tombstones::load(backend, cipher, self, name).await?;
-        let (last, tombstone) = filings
+        let (last, replaced) = filings
             .current()
-            .filter(|(_, tombstone)| tombstone.restore_etag.is_some())
+            .and_then(|(last, tombstone)| Some((last, Deleted::of(last, tombstone)?)))
             .context("nothing to restore: no archived version for this name")?;
-        let etag = tombstone.restore_etag.as_deref().unwrap_or_default();
-        let history_key = self.history_key(name, etag)?;
+        let history_key = self.history_key(name, replaced.etag)?;
         let (sealed, archived) = backend.get_uncached(&history_key).await?;
         archived.context("archived version vanished mid-restore")?;
         let deleted = cipher
             .open(&history_key, &sealed)
             .with_context(|| format!("couldn't open {history_key}"))?;
         decode::<T>(&history_key, &deleted)?;
-        let replaced = (etag, tombstone.deleted_at_ms);
         self.write_restored(backend, cipher, name, &deleted, replaced).await?;
         // Only the tombstones read above: the entry may have been deleted again
         // since, and that delete can only be undone through its own. The last one
@@ -1435,16 +1473,16 @@ impl Collection {
     }
 
     /// Writes `deleted` back to `name` unless someone else's value is there.
-    /// `replaced` is the version the delete was for, and when.
+    /// `replaced` is the version the delete was for.
     async fn write_restored(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         name: &str,
         deleted: &[u8],
-        replaced: (&str, u64),
+        replaced: Deleted<'_>,
     ) -> Result<()> {
-        let (deleted_etag, _) = replaced;
+        let deleted_etag = replaced.etag;
         let key = self.key(name)?;
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
             let (sealed, live_etag) = backend.get_uncached(&key).await?;
@@ -1460,12 +1498,19 @@ impl Collection {
                 && !cipher
                     .is_reseal_of_version(&key, &sealed, deleted_etag)
                     .unwrap_or(false)
-                && !is_rewritten_from(backend, cipher, self, name, &sealed, replaced).await?
             {
-                crate::error::fail!(
-                    Conflict,
-                    "restore: {name} holds a different value, written after the delete; it was left as it is"
-                );
+                match lineage(backend, cipher, self, name, &sealed, replaced).await? {
+                    Lineage::Rewritten => {}
+                    Lineage::Another => crate::error::fail!(
+                        Conflict,
+                        "restore: {name} holds a different value, written after the delete; it was left as it is"
+                    ),
+                    Lineage::Unknown => crate::error::fail!(
+                        Conflict,
+                        "restore: {name} holds a different value, and nothing tells any more whether it was written \
+                         after the delete; it was left as it is"
+                    ),
+                }
             }
             let resealed = cipher.seal(&key, deleted, CompressionStrategy::None)?;
             let written_at_ms = now_ms();
@@ -1538,12 +1583,15 @@ impl Collection {
     /// with no `restore_etag` can't tell the two apart, so it stays `Pending`
     /// for as long as something lives at `name`; calling [`Self::delete`]
     /// again is what removes that. It also stays `Pending`, with a warning in
-    /// the log, while what lives there can't be opened with `cipher`.
+    /// the log, while what lives there can't be opened with `cipher`, and if
+    /// nothing tells whether that is the deleted entry: see
+    /// [`crate::GcReport::tombstones_in_doubt`].
     pub async fn retry_pending_purge(&self, backend: &dyn Backend, cipher: &Cipher, name: &str) -> Result<bool> {
         let filings = tombstones::load(backend, cipher, self, name).await?;
         let mut is_settled = false;
         for filed in filings.iter() {
-            let settled = !filed.is_pending() || self.retry_purge(backend, cipher, name, &filings, filed).await?;
+            let settled = !filed.is_pending()
+                || self.retry_purge(backend, cipher, name, &filings, filed).await? == Retried::Settled;
             if filings.current().is_some_and(|(current, _)| current.key == filed.key) {
                 is_settled = settled;
             }
@@ -1560,9 +1608,9 @@ impl Collection {
         name: &str,
         filings: &Filings,
         filed: &Filed,
-    ) -> Result<bool> {
+    ) -> Result<Retried> {
         let Ok(tombstone) = &filed.record else {
-            return Ok(false);
+            return Ok(Retried::Owed);
         };
         // A failure here is one more attempt that didn't confirm, not a
         // reason to stop the sweep before the other tombstones.
@@ -1571,15 +1619,19 @@ impl Collection {
                 // Archived by the attempt that failed, and live until now.
                 self.dated(name, self.redate_archive(backend, cipher, name, etag).await)?;
             }
-            purge_generation(backend, cipher, self, name, tombstone).await
+            purge_generation(backend, cipher, self, name, (filed, tombstone)).await
         };
-        let gone = match purged.await {
-            Ok(gone) => gone,
+        let retried = match purged.await {
+            Ok(retried) => retried,
             Err(e) => {
                 tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "couldn't retry a pending purge");
-                false
+                Retried::Owed
             }
         };
+        if retried == Retried::InDoubt {
+            tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), "nothing tells whether an entry is the one of an unconfirmed delete, or was written since: it stays, and so does the delete until the entry is deleted again");
+        }
+        let gone = retried == Retried::Settled;
         if gone && filings.is_doubtful(filed) {
             // Settled, it would count as the last delete, and it isn't.
             filed.remove(backend, cipher).await?;
@@ -1592,10 +1644,11 @@ impl Collection {
                 // Another sweep may have settled it, but a restore may also have
                 // undone the delete, or a later one removed it.
                 let (current, etag) = get_json_uncached::<Tombstone>(backend, &filed.key, cipher).await?;
-                return Ok(etag.is_some() && current.purge_state == PurgeState::Purged);
+                let is_settled = etag.is_some() && current.purge_state == PurgeState::Purged;
+                return Ok(if is_settled { Retried::Settled } else { Retried::Owed });
             }
         }
-        Ok(gone)
+        Ok(retried)
     }
 
     /// Makes the tombstone `filed` of `name` be for `etag`:

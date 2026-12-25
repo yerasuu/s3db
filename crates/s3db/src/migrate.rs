@@ -55,8 +55,10 @@
 //! nothing else would tell a sweep that the entry is still the one to delete. Each
 //! rewrite is kept in the cursor and then, 50 at a time, in an object under
 //! `<prefix>/.rewrites/`. [`crate::gc::sweep`] deletes those a day later, once no
-//! delete is pending. Nothing else does, so a collection that is never swept keeps
-//! them.
+//! delete is pending, and notes until when in `pruned.json` there. Nothing else does,
+//! so a collection that is never swept keeps them. A delete from before then that is
+//! recorded later still is left pending if the nonce of the entry doesn't tell either:
+//! see [`crate::GcReport::tombstones_in_doubt`].
 //!
 //! **Archived versions are a separate, explicit pass.** [`migrate_entries`]
 //! leaves everything under `.history/` as it was written, because an archive is

@@ -140,14 +140,14 @@ Object keys are stored as they are, so listing the bucket shows:
 | `<prefix>/<name>.json` | collection prefix and entry name; blobs alike |
 | `<prefix>/.history/<name>/…`, `.created/` | which entries have archived versions or were created |
 | `<prefix>/.deleted/.by-hash/<hash>/<time>-<random>.json` | how many entries were deleted and when. The hash is a plain SHA-256 of the name: anyone who guesses the name can confirm it |
-| `<prefix>/.rewrites/<time>.json` | when a migration ran and roughly how many entries it rewrote |
+| `<prefix>/.rewrites/<time>.json`, `.rewrites/pruned.json` | when a migration ran and roughly how many entries it rewrote |
 | `<prefix>/.expiry/<deadline>/<name>.json`, `.expiry-at/` | which entries expire, and when |
 | `<root>/<kind>/<value>.json` | each value in a `SecondaryIndex` or `ShardedIndex` (the latter under a shard directory) |
 | `<root>/<kind>/<value>/<member>.json` | every value of a `MultiIndex` with all its members: who is in which group |
 | `<root>/<kind>/.h1/<hash>.json`, `.h1/<hash>/<member>.json` | with `Segment::Hashed`: how many values an index has, which members share one and how many, but not the values |
 | `<prefix>/.parts/<name>/<time>-<random>/<part>` | when a blob was written and how many parts it has |
 | `<table>/sst/<time>-<random>.sst` | LSM table names and when each SSTable was written |
-| `.conf/reencrypted/<time>.json` | when `reencrypt` ran and roughly how many entries it rewrote |
+| `.conf/reencrypted/<time>.json`, `.conf/reencrypted/pruned.json` | when `reencrypt` ran and roughly how many entries it rewrote |
 | `.conf/backups/<id>/…` | backup ids and, again, the prefixes and names they hold |
 | `.conf/txn-update/.locks/<key>.json` | which keys a transaction holds, including one a crash left locked |
 

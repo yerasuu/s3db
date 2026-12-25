@@ -7,7 +7,8 @@ use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone, UPDATE_BASE_BACKOFF};
 use crate::lsm::LeaseRecord;
-use crate::migrate::rewrites::{OwedDelete, REWRITES_PER_OBJECT, all_made_of, prune_reencrypted, store_reencrypted};
+use crate::migrate::rewrites::prune::prune_reencrypted;
+use crate::migrate::rewrites::{OwedDelete, REWRITES_PER_OBJECT, all_made_of, store_reencrypted};
 use crate::migrate::{PendingRewrite, digest};
 use crate::payload::MAX_OBJECT_BYTES;
 use crate::record_format::{decode_readable, ensure_known};
@@ -136,9 +137,18 @@ impl ReencryptReport {
 /// ring, or the delete stays pending. An entry that migrations rewrote while its
 /// delete was pending is left for after that sweep.
 ///
-/// Two cases aren't covered, and in them the entry may stay, to be deleted again:
-/// an entry that a run of v0.7.1 or older rewrote before it was killed, and a sweep
-/// by one of those releases after a run was.
+/// Two cases can't be told from an equal value that somebody wrote since, because
+/// what would tell is missing. In them nothing is deleted, and sweeps leave the delete
+/// pending and count it in [`crate::GcReport::tombstones_in_doubt`]:
+///
+/// - A run of v0.7.1 or older rewrote the entry before it was killed. It recorded
+///   nothing about it.
+/// - The process that was deleting stopped for more than a day before it could record
+///   the delete, died right after that, and in between the entry was rewritten more
+///   than once and the records of that were deleted.
+///
+/// A third one leaves no trace: a sweep by v0.7.1 or older after a run was killed
+/// records such a delete as done, and the entry stays, to be deleted again.
 ///
 /// **How a rewritten entry is recognised.** Its nonce isn't random: it is
 /// HMAC-SHA256, under a key derived from the active one, of the etag it had, its
@@ -150,8 +160,9 @@ impl ReencryptReport {
 /// That only leads to the version before. For a delete that recorded itself so late
 /// that the entry had been rewritten more than once, by this or by migrations, each
 /// rewrite of what may be an entry is also put on record, 50 at a time, in an object
-/// under `.conf/reencrypted/`. The first run more than a day later deletes those
-/// that no pending delete can need.
+/// under `.conf/reencrypted/`. The first run or [`crate::gc::sweep`] more than a day
+/// later deletes those that no pending delete can need, and notes until when in
+/// `.conf/reencrypted/pruned.json`.
 ///
 /// What this reveals: whoever holds the active key, and so can read the entry
 /// anyway, can also tell that it was rewritten by this and confirm a guess at the
@@ -180,7 +191,7 @@ pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: 
     let mut rewrites = Rewrites::default();
     let keys = objects.iter().map(|(key, _size)| key.as_str());
     let held = Held::find(backend, &cipher, keys, &mut rewrites).await?;
-    prune_reencrypted(backend, listed_at_ms, held.oldest_owed_ms).await;
+    prune_reencrypted(backend, &cipher, listed_at_ms, held.oldest_owed_ms).await;
     let target = Target::ActiveKey(ring.active_only());
     let report = reencrypt_all(
         backend,
@@ -220,7 +231,7 @@ pub(crate) async fn reseal_older_formats(
     let mut rewrites = Rewrites::default();
     let keys = objects.iter().map(|(key, _size)| key.as_str());
     let held = Held::find(backend, cipher, keys, &mut rewrites).await?;
-    prune_reencrypted(backend, listed_at_ms, held.oldest_owed_ms).await;
+    prune_reencrypted(backend, cipher, listed_at_ms, held.oldest_owed_ms).await;
     let target = Target::CurrentFormat;
     let report = reencrypt_all(backend, target, cipher, &held, objects, max_object_bytes, &mut rewrites).await;
     let kept = rewrites.keep_deletes_owed(backend, cipher).await;
@@ -548,14 +559,14 @@ impl Held {
                 if tombstone.purge_state == PurgeState::Pending
                     && let Some(etag) = &tombstone.restore_etag
                 {
-                    let deleted_at_ms = tombstone.deleted_at_ms;
-                    let oldest = held.oldest_owed_ms.unwrap_or(deleted_at_ms);
-                    held.oldest_owed_ms = Some(oldest.min(deleted_at_ms));
+                    let live_at_ms = tombstone.live_at_ms();
+                    let oldest = held.oldest_owed_ms.unwrap_or(live_at_ms);
+                    held.oldest_owed_ms = Some(oldest.min(live_at_ms));
                     held.pending_deletes.push(OwedDelete {
                         collection: format!("{collection}/"),
                         name,
                         etag: etag.clone(),
-                        deleted_at_ms,
+                        live_at_ms,
                     });
                 }
                 rewrites.add_earlier_tombstone(&key, tombstone);

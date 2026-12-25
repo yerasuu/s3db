@@ -521,8 +521,23 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
 - Nor is such a `delete` lost when `key_rotation::reencrypt` rewrote the entry as well,
   before or after a migration, or twice. For that, `reencrypt` records what it rewrites,
   except what can't be an entry: one more object per 50, under `.conf/reencrypted/`,
-  some 350 bytes per entry. The first run more than a day later deletes them, unless a
-  pending delete may need them. It holds up to 50 entries in memory at once.
+  some 350 bytes per entry. It holds up to 50 entries in memory at once. The first run
+  or `gc::sweep` more than a day later deletes them, unless a pending delete may need
+  them. For that, a sweep that finds such records lists the whole bucket and reads its
+  tombstones, once a day at most.
+- `gc::sweep` no longer records a `delete` as done when nothing tells whether the entry
+  there is the deleted one, rewritten, or a value somebody wrote since. It leaves the
+  entry and the delete as they are, counts it in the new
+  `GcReport::tombstones_in_doubt` and warns in the log. Two cases:
+  - A `reencrypt` of v0.7.1 or older rewrote the entry and was killed. It recorded
+    nothing, so the entry looks the same as an equal value written later.
+  - The process of the delete was stopped for more than a day, recorded it and died,
+    and meanwhile the entry was rewritten more than once and the records of that were
+    pruned. Up to when they were is now noted in `pruned.json` next to them. While they
+    are there, a delete stopped for that long is finished.
+
+  To settle one, delete the entry again, or call `Collection::restore` if it still holds
+  the deleted value.
 
 - `gc::sweep` counts in `GcReport::tombstones_forgotten` only the tombstones it
   removed. It also counted those whose delete was refused, as on a store without

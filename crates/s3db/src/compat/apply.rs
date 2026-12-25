@@ -404,7 +404,21 @@ async fn settle_deletes(
         match crate::gc::sweep(backend, cipher, collection, &settle_only()).await {
             Ok(swept) => {
                 changed += swept.tombstones_purged_now as u64;
-                let left = swept.tombstones_retried.saturating_sub(swept.tombstones_purged_now);
+                if swept.tombstones_in_doubt > 0 {
+                    unmigrated.push(Unmigrated {
+                        step: Step::SettleDeletes,
+                        key: format!("{}/.deleted/", collection.prefix),
+                        reason: format!(
+                            "{} deletes may be of the entry now there or of an earlier one, and nothing tells: \
+                             see GcReport::tombstones_in_doubt",
+                            swept.tombstones_in_doubt
+                        ),
+                    });
+                }
+                let left = swept
+                    .tombstones_retried
+                    .saturating_sub(swept.tombstones_purged_now)
+                    .saturating_sub(swept.tombstones_in_doubt);
                 if left > 0 {
                     unmigrated.push(Unmigrated {
                         step: Step::SettleDeletes,

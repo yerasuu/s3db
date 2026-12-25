@@ -20,15 +20,22 @@
 //! `reencrypt` goes over the whole bucket and can't tell which collection an object
 //! is of, so its records are all together, by key. Each is stored before the
 //! rewrites it is about: one that isn't made after all leads nowhere.
+//!
+//! Records don't stay for good (see [`prune`]), and a delete can be stopped for any
+//! time before it stores its tombstone. So what was pruned is recorded as well, and
+//! a delete from before that is left owed instead of taken for done.
+
+pub(crate) mod prune;
 
 use super::{InProgress, PendingRewrite, SchemaState, digest, is_made_by, state_key};
 use crate::backend::{Backend, Cas};
-use crate::cipher::Cipher;
+use crate::cipher::{Cipher, EncryptionMode};
 use crate::clock::now_ms;
-use crate::collection::{Collection, PurgeState, Tombstone};
+use crate::collection::{Collection, Tombstone};
 use crate::payload::{get_json_uncached, list_all_keys, put_json};
 use crate::record_format::{RecordFormat, decode_readable};
-use anyhow::{Result, bail};
+use crate::tombstones::Filed;
+use anyhow::Result;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -126,31 +133,71 @@ fn stored_at_ms(prefix: &str, key: &str) -> Option<u64> {
     key.strip_prefix(prefix)?.strip_suffix(".json")?.parse().ok()
 }
 
-/// Whether a delete recorded at `deleted_at_ms` may need a record stored at
-/// `stored_at_ms`: not one from longer before than [`KEEP_MS`], since the version
-/// it is for was still there then.
-fn may_need(deleted_at_ms: u64, stored_at_ms: u64) -> bool {
-    deleted_at_ms <= stored_at_ms.saturating_add(KEEP_MS)
-}
-
-/// The records of `reencrypt` that a delete recorded at `deleted_at_ms` or later
-/// may need.
-async fn reencrypted_since(backend: &dyn Backend, deleted_at_ms: u64) -> Result<Vec<String>> {
-    let mut keys = list_all_keys(backend, REENCRYPTED_PREFIX).await?;
-    keys.retain(|key| stored_at_ms(REENCRYPTED_PREFIX, key).is_some_and(|at| may_need(deleted_at_ms, at)));
+/// The records of the migrations of `collection`.
+async fn migration_records(backend: &dyn Backend, collection: &Collection) -> Result<Vec<String>> {
+    let prefix = rewrites_prefix(collection);
+    let mut keys = list_all_keys(backend, &prefix).await?;
+    keys.retain(|key| stored_at_ms(&prefix, key).is_some());
     Ok(keys)
 }
 
-/// Whether `sealed`, stored at `name`, is what migrations and `reencrypt` made of
-/// the version `replaced`, which was deleted at `deleted_at_ms`.
-pub(crate) async fn is_rewritten_from(
+/// Whether a delete that found its version there at `live_at_ms` may need a record
+/// stored at `stored_at_ms`: not one from longer before than [`KEEP_MS`], since
+/// that version was still there then.
+fn may_need(live_at_ms: u64, stored_at_ms: u64) -> bool {
+    live_at_ms <= stored_at_ms.saturating_add(KEEP_MS)
+}
+
+/// The records of `reencrypt` that a delete may need if it found its version there
+/// at `live_at_ms` or later.
+async fn reencrypted_since(backend: &dyn Backend, live_at_ms: u64) -> Result<Vec<String>> {
+    let mut keys = list_all_keys(backend, REENCRYPTED_PREFIX).await?;
+    keys.retain(|key| stored_at_ms(REENCRYPTED_PREFIX, key).is_some_and(|at| may_need(live_at_ms, at)));
+    Ok(keys)
+}
+
+/// The version that a delete is for.
+#[derive(Clone, Copy)]
+pub(crate) struct Deleted<'a> {
+    pub(crate) etag: &'a str,
+    live_at_ms: u64,
+    /// Whether a release up to v0.7.1 stored the tombstone. The `reencrypt` of those
+    /// left no record, nor a nonce that tells: only the contents, which are the same.
+    is_from_older_release: bool,
+}
+
+impl<'a> Deleted<'a> {
+    /// `None` if the tombstone names no version.
+    pub(crate) fn of(filed: &Filed, tombstone: &'a Tombstone) -> Option<Self> {
+        Some(Deleted {
+            etag: tombstone.restore_etag.as_deref()?,
+            live_at_ms: tombstone.live_at_ms(),
+            is_from_older_release: filed.order.at == 0,
+        })
+    }
+}
+
+/// What an entry is to the version that a delete is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lineage {
+    /// What migrations and `reencrypt` made of it.
+    Rewritten,
+    /// Written by somebody else.
+    Another,
+    /// Either of them: what would tell is gone, or was never stored.
+    Unknown,
+}
+
+/// What `sealed`, stored at `name` and not under the etag of `deleted`, is to it.
+pub(crate) async fn lineage(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,
     name: &str,
     sealed: &[u8],
-    (replaced, deleted_at_ms): (&str, u64),
-) -> Result<bool> {
+    deleted: Deleted<'_>,
+) -> Result<Lineage> {
+    let replaced = deleted.etag;
     let current = digest(sealed);
     let (state, _) = get_json_uncached::<SchemaState>(backend, &state_key(collection), cipher).await?;
     let mut rewrites = in_cursor(state);
@@ -163,20 +210,61 @@ pub(crate) async fn is_rewritten_from(
         .any(|rewrite| rewrite.old_etag == replaced && is_made_by(cipher, &entry_key, sealed, rewrite))
         || made_of(&rewrites, replaced).contains(current.as_str())
     {
-        return Ok(true);
+        return Ok(Lineage::Rewritten);
     }
-    for key in list_all_keys(backend, &rewrites_prefix(collection)).await? {
+    for key in migration_records(backend, collection).await? {
         let (stored, _) = get_json_uncached::<Rewritten>(backend, &key, cipher).await?;
         rewrites.extend(stored.rewrites.into_iter().filter(|rewrite| rewrite.name == name));
     }
     if made_of(&rewrites, replaced).contains(current.as_str()) {
-        return Ok(true);
+        return Ok(Lineage::Rewritten);
     }
-    for key in reencrypted_since(backend, deleted_at_ms).await? {
+    let was_migrated = !rewrites.is_empty();
+    for key in reencrypted_since(backend, deleted.live_at_ms).await? {
         let (stored, _) = get_json_uncached::<Rewritten>(backend, &key, cipher).await?;
         rewrites.extend(stored.rewrites.into_iter().filter(|rewrite| rewrite.name == entry_key));
     }
-    Ok(made_of(&rewrites, replaced).contains(current.as_str()))
+    if made_of(&rewrites, replaced).contains(current.as_str()) {
+        return Ok(Lineage::Rewritten);
+    }
+
+    // After the records: one that was deleted while they were read shows here.
+    let mut is_unknown = prune::was_pruned(backend, cipher, &rewrites_prefix(collection), deleted.live_at_ms).await?
+        || prune::was_pruned(backend, cipher, REENCRYPTED_PREFIX, deleted.live_at_ms).await?;
+    if !is_unknown && deleted.is_from_older_release && cipher.mode() != EncryptionMode::Disabled {
+        // A migration since then changed the contents, and nothing says what they
+        // were before it.
+        is_unknown = (was_migrated && rewrites.iter().any(|rewrite| rewrite.new_sealed.contains(&current)))
+            || has_contents_of(backend, cipher, collection, name, sealed, replaced).await?;
+    }
+    if !is_unknown {
+        return Ok(Lineage::Another);
+    }
+    // Only a delete that landed lets the entry be created again.
+    let created_at_ms = collection.creation_of_live(backend, cipher, name).await?;
+    Ok(if created_at_ms.is_some_and(|at| at > deleted.live_at_ms) {
+        Lineage::Another
+    } else {
+        Lineage::Unknown
+    })
+}
+
+/// Whether `sealed`, stored at `name`, holds the same as its archived `version`.
+/// Also `true` if that one can't be read, which proves nothing.
+async fn has_contents_of(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    name: &str,
+    sealed: &[u8],
+    version: &str,
+) -> Result<bool> {
+    let live = cipher.open(&collection.key(name)?, sealed)?;
+    let archive_key = collection.history_key(name, version)?;
+    let (archive, _) = backend.get_uncached(&archive_key).await?;
+    Ok(cipher
+        .open(&archive_key, &archive)
+        .map_or(true, |archived| archived == live))
 }
 
 /// A delete whose tombstone is still pending.
@@ -185,7 +273,8 @@ pub(crate) struct OwedDelete {
     pub(crate) collection: String,
     pub(crate) name: String,
     pub(crate) etag: String,
-    pub(crate) deleted_at_ms: u64,
+    /// See [`Tombstone::live_at_ms`].
+    pub(crate) live_at_ms: u64,
 }
 
 impl OwedDelete {
@@ -207,7 +296,7 @@ pub(crate) async fn all_made_of(
     cipher: &Cipher,
     deletes: &[OwedDelete],
 ) -> Result<HashSet<String>> {
-    let Some(oldest_ms) = deletes.iter().map(|delete| delete.deleted_at_ms).min() else {
+    let Some(oldest_ms) = deletes.iter().map(|delete| delete.live_at_ms).min() else {
         return Ok(HashSet::new());
     };
     let mut reencrypted = Vec::new();
@@ -227,7 +316,7 @@ pub(crate) async fn all_made_of(
         let state = read_readable::<SchemaState>(backend, cipher, &state_key(&collection)).await?;
         let mut migrated = state.map(in_cursor).unwrap_or_default();
         migrated.retain(|rewrite| names.contains(rewrite.name.as_str()));
-        for key in list_all_keys(backend, &rewrites_prefix(&collection)).await? {
+        for key in migration_records(backend, &collection).await? {
             let stored = read_readable::<Rewritten>(backend, cipher, &key).await?;
             let stored = stored.into_iter().flat_map(|stored| stored.rewrites);
             migrated.extend(stored.filter(|rewrite| names.contains(rewrite.name.as_str())));
@@ -276,70 +365,4 @@ fn made_of<'a>(rewrites: impl IntoIterator<Item = &'a PendingRewrite> + Clone, r
             return made;
         }
     }
-}
-
-/// Deletes the objects that no delete can need any more. Best-effort: what stays
-/// is for the next sweep.
-pub(crate) async fn prune(backend: &dyn Backend, cipher: &Cipher, collection: &Collection) {
-    if let Err(error) = try_prune(backend, cipher, collection).await {
-        tracing::warn!(target: "s3db::migrate", collection = %collection.prefix, cause = %crate::redact::cause(error.as_ref()), "couldn't remove the old records of what migrations rewrote");
-    }
-}
-
-async fn try_prune(backend: &dyn Backend, cipher: &Cipher, collection: &Collection) -> Result<()> {
-    let prefix = rewrites_prefix(collection);
-    let now = now_ms();
-    let mut old = list_all_keys(backend, &prefix).await?;
-    old.retain(|key| stored_at_ms(&prefix, key).is_some_and(|at| is_old(now, at)));
-    if old.is_empty() {
-        return Ok(());
-    }
-    // After the listing: whichever delete needs one of these has stored its
-    // tombstone by now. Any that is still owed keeps them all, since it may be
-    // for something they lead to only together.
-    for key in list_all_keys(backend, &format!("{}/.deleted/", collection.prefix)).await? {
-        let (tombstone, _) = get_json_uncached::<Tombstone>(backend, &key, cipher).await?;
-        // One that names no version is never finished by a sweep.
-        if tombstone.purge_state == PurgeState::Pending && tombstone.restore_etag.is_some() {
-            return Ok(());
-        }
-    }
-    delete_records(backend, &old).await
-}
-
-/// Deletes the records of earlier runs of `reencrypt` that no delete can need any
-/// more, given what a listing of the bucket from `listed_at_ms` on has: the oldest
-/// delete still owed is from `oldest_owed_ms`. Best-effort: what stays is for the
-/// next run.
-pub(crate) async fn prune_reencrypted(backend: &dyn Backend, listed_at_ms: u64, oldest_owed_ms: Option<u64>) {
-    let pruned = async {
-        let mut old = list_all_keys(backend, REENCRYPTED_PREFIX).await?;
-        old.retain(|key| {
-            stored_at_ms(REENCRYPTED_PREFIX, key)
-                .is_some_and(|at| is_old(listed_at_ms, at) && oldest_owed_ms.is_none_or(|owed| !may_need(owed, at)))
-        });
-        delete_records(backend, &old).await
-    };
-    if let Err(error) = pruned.await {
-        tracing::warn!(target: "s3db::key_rotation", cause = %crate::redact::cause(error.as_ref()), "couldn't remove the old records of what reencrypt rewrote");
-    }
-}
-
-fn is_old(now_ms: u64, stored_at_ms: u64) -> bool {
-    now_ms.saturating_sub(stored_at_ms) > KEEP_MS
-}
-
-async fn delete_records(backend: &dyn Backend, keys: &[String]) -> Result<()> {
-    if keys.is_empty() {
-        return Ok(());
-    }
-    let outcome = backend.delete_many(keys).await?;
-    if outcome.confirmed < outcome.attempted {
-        bail!(
-            "the backend confirmed {} of {} deletes",
-            outcome.confirmed,
-            outcome.attempted
-        );
-    }
-    Ok(())
 }

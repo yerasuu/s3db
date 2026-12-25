@@ -16,26 +16,26 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-const PLAIN: Collection = Collection::new("people");
+pub(crate) const PLAIN: Collection = Collection::new("people");
 const HASHED: Collection = Collection::new("hashed").with_hash_prefix(16);
 const NESTED: Collection = Collection::new_with_suffix("nested", "/.conf/config.json");
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-struct Old {
-    full_name: String,
+pub(crate) struct Old {
+    pub(crate) full_name: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-struct New {
-    display: String,
+pub(crate) struct New {
+    pub(crate) display: String,
 }
 
-struct Bucket {
-    backend: Arc<Faulty>,
-    cipher: Arc<Cipher>,
-    collection: Collection,
+pub(crate) struct Bucket {
+    pub(crate) backend: Arc<Faulty>,
+    pub(crate) cipher: Arc<Cipher>,
+    pub(crate) collection: Collection,
 }
 
 impl Bucket {
@@ -54,7 +54,7 @@ impl Bucket {
         bucket
     }
 
-    fn b(&self) -> &dyn Backend {
+    pub(crate) fn b(&self) -> &dyn Backend {
         self.backend.as_ref()
     }
 
@@ -62,7 +62,7 @@ impl Bucket {
         self.collection.key(name).unwrap()
     }
 
-    async fn write<T: Serialize>(&self, name: &str, value: &T) {
+    pub(crate) async fn write<T: Serialize>(&self, name: &str, value: &T) {
         let (_, etag) = self.backend.get(&self.key(name)).await.unwrap();
         let cas = self
             .collection
@@ -70,7 +70,7 @@ impl Bucket {
         assert_eq!(cas.await.unwrap(), Cas::Ok);
     }
 
-    async fn display(&self, name: &str) -> Option<String> {
+    pub(crate) async fn display(&self, name: &str) -> Option<String> {
         let read = self.collection.get::<New>(self.b(), &self.cipher, name).await;
         read.unwrap().0.map(|new| new.display)
     }
@@ -85,7 +85,7 @@ impl Bucket {
     }
 
     /// The delete doesn't reach the storage, and its tombstone does.
-    async fn delete_unconfirmed(&self, name: &str) {
+    pub(crate) async fn delete_unconfirmed(&self, name: &str) {
         self.backend.next(Op::DeleteCas, &self.key(name), Fault::Fail);
         let deleted = self.collection.delete(self.b(), &self.cipher, name).await;
         assert!(deleted.is_err());
@@ -99,7 +99,7 @@ impl Bucket {
         self.backend.next(Op::Put, &at, Fault::After(Box::pin(delete)));
     }
 
-    async fn migrate(&self) -> Result<MigrationReport> {
+    pub(crate) async fn migrate(&self) -> Result<MigrationReport> {
         migrate_entries::<Old, New, _>(
             self.backend.as_ref(),
             &self.cipher,
@@ -165,8 +165,7 @@ impl Bucket {
     /// What says which entries the migrations rewrote.
     async fn rewrite_records(&self) -> Vec<String> {
         let prefix = format!("{}/.rewrites/", self.collection.prefix);
-        let listed = self.backend.list_prefix(&prefix).await.unwrap();
-        listed.into_iter().map(|(key, _)| key).collect()
+        records_at(self.b(), &prefix).await
     }
 
     /// Makes them look as if they had been stored in 1970.
@@ -732,7 +731,7 @@ async fn an_entry_restored_after_two_migrations_missed_its_delete_stays() {
 }
 
 /// A bucket whose key can be rotated.
-async fn with_keyring(dir: &Path) -> (Bucket, KeyRing) {
+pub(crate) async fn with_keyring(dir: &Path) -> (Bucket, KeyRing) {
     let (backend, _) = Faulty::new(dir);
     let ring = get_or_create_keyring(backend.as_ref(), "p1", &HashMap::new()).await;
     drop(backend);
@@ -782,7 +781,7 @@ async fn reencrypt_leaves_an_entry_whose_delete_missed_the_migrations() {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Step {
+pub(crate) enum Step {
     Migrate,
     MigrateAgain,
     /// Under a new key.
@@ -795,7 +794,7 @@ enum Step {
 
 /// Runs `steps` while a delete of `a` is between its last look at the entry and
 /// its tombstone, which is all it does.
-async fn delete_during(dir: &Path, steps: &'static [Step]) -> (Bucket, KeyRing) {
+pub(crate) async fn delete_during(dir: &Path, steps: &'static [Step]) -> (Bucket, KeyRing) {
     let (mut bucket, mut ring) = with_keyring(dir).await;
     let mut other = bucket.other_process();
     let (finished, ring_after) = tokio::sync::oneshot::channel();
@@ -881,11 +880,17 @@ async fn the_next_reencrypt_leaves_that_entry_for_the_sweep() {
     assert_eq!(bucket.display("a").await, None);
 }
 
-const REENCRYPTED: &str = ".conf/reencrypted/";
+/// The keys under `prefix`, without the note of what was pruned.
+pub(crate) async fn records_at(backend: &dyn Backend, prefix: &str) -> Vec<String> {
+    let listed = backend.list_prefix(prefix).await.unwrap();
+    let keys = listed.into_iter().map(|(key, _)| key);
+    keys.filter(|key| !key.ends_with("/pruned.json")).collect()
+}
+
+pub(crate) const REENCRYPTED: &str = ".conf/reencrypted/";
 
 async fn reencrypt_records(bucket: &Bucket) -> Vec<String> {
-    let listed = bucket.backend.list_prefix(REENCRYPTED).await.unwrap();
-    listed.into_iter().map(|(key, _)| key).collect()
+    records_at(bucket.b(), REENCRYPTED).await
 }
 
 /// Two days older, as is the tombstone if there is one.
