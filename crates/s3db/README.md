@@ -366,7 +366,7 @@ for (key, value) in log.rows {
 table.flush().await?;
 ```
 
-A key the table doesn't have may also have been deleted since. The library never removes a refused log: delete `wal_path` and `<wal_path>.rotating`, if there is one, when you no longer need them. Read it before `forget_key` drops the key it was written under. A log damaged before its end is an `ErrorKind::Corrupt` and returns nothing.
+A key the table doesn't have may also have been deleted since. The library never removes a refused log: delete `wal_path` and `<wal_path>.rotating`, if there is one, when you no longer need them. Read it before `forget_key` drops the key it was written under. A log damaged before its end is an `ErrorKind::Corrupt` and returns nothing. `Table::salvage_log(&config)` is for that one: it returns the rows around the damage, and in `gaps` every place where something is missing, with how many acknowledged writes were there if the log says. Any of its rows may be older than one lost in a gap, so none should go back into the table unchecked.
 
 The log counts its records, so `Table::open` refuses one that lost acknowledged writes, wherever it was cut. Not noticed: the loss of only the last write when the power also went right after it, a log emptied, deleted or cut within its first bytes, and an older copy of the whole file. A log begun by v0.7.x or older has no count until the next flush.
 

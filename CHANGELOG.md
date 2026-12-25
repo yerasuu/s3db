@@ -119,7 +119,7 @@
     in the middle of an acknowledged one, which passed for a write interrupted by a
     crash. One that was interrupted is still dropped, as before. If the disk or a
     virtual machine confirms writes that it doesn't keep, a power loss can now
-    stop a table from opening. `Table::read_log` returns the rows still there.
+    stop a table from opening. `Table::salvage_log` returns the rows still there.
   - What it can't tell: the loss of only the very last write, if the power also went
     right after it; a log emptied, deleted or cut within its first bytes; and an older
     copy of the whole file.
@@ -1002,6 +1002,11 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   or from another table or key, is an `ErrorKind::Corrupt`. Compare the rows with the
   table's before writing them again: nothing tells which are newer. Read the log
   before `forget_key` drops the key it was written under.
+- `Table::salvage_log(&config)` returns the rows around the damage in a log that
+  `Table::open` and `Table::read_log` refuse, and a `LogGap` for every place where
+  something is missing: the file, the bytes, and how many acknowledged writes were
+  there if the log says. It changes nothing in the log. A write lost in a gap may
+  have replaced or deleted any of the rows returned.
 - `S3Params::allow_unconditional_delete` and `R2Params::allow_unconditional_delete`
   (`allow_unconditional_delete = true` in a config file, or
   `with_allow_unconditional_delete`), off by default, let entries and blobs be deleted

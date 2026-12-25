@@ -64,6 +64,7 @@ pub use secondary_index::SecondaryLsmIndex;
 pub use table::{FlushedSSTable, LogContents, Table, TableConfig};
 pub use typed_block::ColumnStats;
 pub use value::{ColumnDef, Schema, Value, ValueKind};
+pub use wal::{LogGap, SalvagedLog};
 
 /// A row's sort key in an LSM [`Table`] — arbitrary bytes, ordering is
 /// whatever `Ord` on `Vec<u8>` gives (plain byte-lexicographic). Same

@@ -13,7 +13,7 @@ use super::lease::{WriterAccess, WriterLease, stored_last_opened};
 use super::manifest::{self, Generation, Manifest, ManifestEntry};
 use super::memtable::{MemValue, Memtable};
 use super::value::{Schema, Value};
-use super::wal::{RecoveredWal, Wal, WalLock};
+use super::wal::{RecoveredWal, SalvagedLog, Wal, WalLock};
 use super::{LsmKey, query, sstable, typed_block};
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
@@ -261,6 +261,7 @@ impl Table {
     ///
     /// Also fails if the log is damaged before its end, or has fewer records than
     /// were acknowledged. Only a write that a crash interrupted is dropped.
+    /// [`Self::salvage_log`] returns the rows that are left.
     ///
     /// Also fails, giving up none of them, if the log holds rows from before a
     /// flush that isn't its own: another writer has published since, or the log
@@ -383,6 +384,7 @@ impl Table {
     ///   open, a replaced one included: drop that one first.
     /// - [`ErrorKind::Corrupt`](crate::ErrorKind::Corrupt), returning no row, if it
     ///   is damaged before its end, or is from another [`TableConfig::root`] or key.
+    ///   [`Self::salvage_log`] returns the rows around damage.
     ///
     /// A damaged end is not an error: look at [`LogContents::unreadable_bytes`] and
     /// [`LogContents::missing_records`].
@@ -390,6 +392,33 @@ impl Table {
         super::wal::read_log(&config.wal_path, &config.cipher, &super::wal::wal_aad(&config.root))
             .await
             .with_context(|| format!("{}: reading the log {}", config.root, config.wal_path.display()))
+    }
+
+    /// The rows around the damage in a log that [`Self::open`] and
+    /// [`Self::read_log`] refuse, and every gap between them. For a log that nothing
+    /// better is left of: use [`Self::read_log`] first.
+    ///
+    /// What is lost in a gap may be newer than any row returned here: a later value
+    /// of the same key, or its delete. So what [`Self::read_log`] says about
+    /// comparing with the table before writing a row again goes twice for these.
+    ///
+    /// Like it, this changes nothing in the log and makes no request to the bucket.
+    /// To salvage a log that [`Self::open`] kept as `<wal_path>.damaged-<n>`, give
+    /// that as [`TableConfig::wal_path`].
+    ///
+    /// With encryption disabled nothing vouches for what a record says, only for
+    /// where it starts and ends: damage inside one goes unnoticed, as it does in
+    /// `read_log`, and bytes of a damaged row that look like a record pass for one.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::read_log`], except that a log is only
+    /// [`ErrorKind::Corrupt`](crate::ErrorKind::Corrupt) if nothing in it can be
+    /// read, as with one from another [`TableConfig::root`] or key.
+    pub async fn salvage_log(config: &TableConfig) -> Result<SalvagedLog> {
+        super::wal::salvage_log(&config.wal_path, &config.cipher, &super::wal::wal_aad(&config.root))
+            .await
+            .with_context(|| format!("{}: salvaging the log {}", config.root, config.wal_path.display()))
     }
 
     /// Opens the table for reading only: no WAL is created or replayed, the

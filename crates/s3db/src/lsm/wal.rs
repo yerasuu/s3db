@@ -94,6 +94,11 @@
 //! just created or renamed into place may not be there. So no write is
 //! acknowledged, and no leftover removed, until the directory is synced too.
 
+mod salvage;
+
+pub(super) use salvage::salvage_log;
+pub use salvage::{LogGap, SalvagedLog};
+
 use super::LsmKey;
 use super::manifest::Generation;
 use super::memtable::MemValue;
@@ -403,37 +408,44 @@ async fn fold_rotating_wal(path: &Path, cipher: &Cipher, aad: &str) -> Result<Op
     }))
 }
 
-/// Both files of the log at `path`, as [`heal_rotating_wal`] and [`Wal::recover`]
-/// would leave them, without writing to either.
-///
-/// Under the [`WalLock`], or a flush could move rows from one file to the other
-/// between the two reads.
-pub(super) async fn read_log(path: &Path, cipher: &Cipher, aad: &str) -> Result<LogContents> {
-    let rotating = rotating_path(path);
+/// Both files of the log at `path`, those that are there, oldest first, and the
+/// lock they were read under: without it a flush could move rows from one file to
+/// the other between the two reads.
+async fn log_files(path: &Path) -> Result<(WalLock, Vec<(PathBuf, Vec<u8>)>)> {
+    let files = [rotating_path(path), path.to_path_buf()];
     // Before locking, which would create the directories of a mistyped path.
     // An error and not an empty log: it would pass for having nothing to recover.
     let mut found = false;
-    for file in [path, &rotating] {
+    for file in &files {
         found |= fs::try_exists(file)
             .await
             .with_context(|| format!("looking for WAL {}", file.display()))?;
     }
     crate::error::check!(NotFound, found, "there is no WAL at {}", path.display());
-    let _lock = WalLock::acquire(path).await?;
+    let lock = WalLock::acquire(path).await?;
+    let mut read = Vec::with_capacity(files.len());
+    for file in files {
+        match fs::read(&file).await {
+            Ok(bytes) => read.push((file, bytes)),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("reading WAL {}", file.display())),
+        }
+    }
+    Ok((lock, read))
+}
 
+/// Both files of the log at `path`, as [`heal_rotating_wal`] and [`Wal::recover`]
+/// would leave them, without writing to either.
+pub(super) async fn read_log(path: &Path, cipher: &Cipher, aad: &str) -> Result<LogContents> {
+    let (_lock, files) = log_files(path).await?;
     let mut contents = LogContents {
         rows: BTreeMap::new(),
         unreadable_bytes: 0,
         missing_records: 0,
     };
     // Oldest first, so that newer rows replace them.
-    for file in [&rotating, path] {
-        let bytes = match fs::read(file).await {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("reading WAL {}", file.display())),
-        };
-        let decoded = decode_log(file, &bytes, cipher, aad)?;
+    for (file, bytes) in files {
+        let decoded = decode_log(&file, &bytes, cipher, aad)?;
         contents.rows.extend(decoded.rows);
         contents.unreadable_bytes += (bytes.len() - decoded.intact_len) as u64;
         contents.missing_records = contents.missing_records.saturating_add(decoded.missing);
@@ -565,7 +577,7 @@ impl Wal {
             Corrupt,
             missing == 0,
             "WAL {} has lost {missing} acknowledged record(s) at its end: it was cut short, or the disk dropped \
-             writes it had confirmed. Table::read_log returns the rows still in it; move the file away to open the \
+             writes it had confirmed. Table::salvage_log returns the rows still in it; move the file away to open the \
              table without them",
             path.display()
         );
@@ -843,7 +855,8 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
                 crate::error::fail!(
                     Corrupt,
                     "WAL {} is damaged at byte {pos}, before its end: what follows isn't a write a crash \
-                     interrupted. Refusing to replay past it rather than silently dropping acknowledged writes.",
+                     interrupted. Refusing to replay past it rather than silently dropping acknowledged writes. \
+                     Table::salvage_log returns the rows around the damage.",
                     path.display()
                 );
             }
@@ -858,7 +871,7 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
                     && cipher.mode() != EncryptionMode::Disabled
                     && has_encrypted_header(frame.sealed)
                     && has_unwritten_part(tail, pos)
-                    && !holds_intact_frame(tail, cipher, aad) =>
+                    && next_intact_frame(tail, cipher, aad).is_none() =>
             {
                 break;
             }
@@ -866,7 +879,7 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
                 return Err(crate::error::ErrorKind::Corrupt.tag(error.context(format!(
                     "WAL {} has a frame this table's key can't open -- a log from another table, a different \
                      encryption key, or tampering. Refusing to replay past it rather than silently dropping \
-                     acknowledged writes.",
+                     acknowledged writes. Table::salvage_log returns the rows around damage.",
                     path.display()
                 ))));
             }
@@ -883,7 +896,8 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
             Corrupt,
             in_order,
             "WAL {} has a record at byte {pos} that doesn't follow the one before it: others are missing or out of \
-             place. Refusing to replay it rather than silently dropping acknowledged writes.",
+             place. Refusing to replay it rather than silently dropping acknowledged writes. Table::salvage_log \
+             returns the rows around the damage.",
             path.display()
         );
         pos += frame.consumed;
@@ -901,7 +915,7 @@ fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<D
             // this is a real inconsistency rather than the crash case.
             Some((_, Record::Header(_))) | None => crate::error::fail!(
                 Corrupt,
-                "WAL {} holds a sealed frame that isn't a valid record",
+                "WAL {} holds a sealed frame that isn't a valid record. Table::salvage_log returns the others.",
                 path.display()
             ),
         }
@@ -934,7 +948,7 @@ fn is_torn_tail(tail: &[u8], cipher: &Cipher, aad: &str) -> bool {
     // An older version appended after a torn tail, and a damaged length can
     // point past the end of the file: both look torn from here, and an intact
     // frame further on is what tells them apart.
-    !holds_intact_frame(tail, cipher, aad)
+    next_intact_frame(tail, cipher, aad).is_none()
 }
 
 /// The least a disk writes at once; file systems use this or a multiple.
@@ -991,8 +1005,8 @@ fn can_follow_a_frame(rest: &[u8]) -> bool {
     u32::from_le_bytes(*prefix) as usize <= MAX_FRAME_LEN || has_record_header(&rest[4..])
 }
 
-/// Whether a whole frame of this log starts anywhere in `tail` but at its
-/// first byte.
+/// Where the first whole frame of this log starts in `tail`, looking anywhere
+/// but at its first byte.
 ///
 /// Sealed data read as a length is a possible one every few hundred bytes, and
 /// authenticating what each claims to cover adds up to the cube of the tail's
@@ -1000,8 +1014,8 @@ fn can_follow_a_frame(rest: &[u8]) -> bool {
 /// it is authenticated, and a large one also has to have a neighbour that does.
 /// What that gives up is a row over [`ALWAYS_TRIED_FRAME_LEN`] with damage
 /// right before it and, right after it, damage to both signs of the next frame.
-fn holds_intact_frame(tail: &[u8], cipher: &Cipher, aad: &str) -> bool {
-    (1..tail.len()).any(|at| {
+fn next_intact_frame(tail: &[u8], cipher: &Cipher, aad: &str) -> Option<usize> {
+    (1..tail.len()).find(|&at| {
         next_frame(&tail[at..])
             .filter(|frame| has_record_header(frame.sealed))
             .filter(|frame| {
