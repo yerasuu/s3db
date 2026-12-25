@@ -138,6 +138,9 @@ pub struct LogContents {
     pub unreadable_bytes: u64,
 }
 
+/// `start <= key < end`, `None` for no bound.
+pub(super) type KeyRange<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
+
 struct State {
     /// `None` in a read-only table: there is nothing to log, and creating a
     /// WAL file in a reader would be the first step towards it accidentally
@@ -348,6 +351,9 @@ impl Table {
     /// published some of these. So compare each with [`Self::get`] before writing it
     /// again with [`Self::put`] or [`Self::delete`] in the table opened by its
     /// current writer.
+    ///
+    /// The keys in the log of a [`super::SecondaryLsmIndex`] are its composite ones.
+    /// They go back as they are, through [`super::SecondaryLsmIndex::table`].
     ///
     /// Nothing here or in the bucket's maintenance removes a refused log. Once its
     /// rows are flushed elsewhere, delete `wal_path`, and `<wal_path>.rotating` if
@@ -706,7 +712,13 @@ impl Table {
     /// it always wins) -- the same rule [`crate::lsm::compactor`] uses,
     /// just scoped to a key range and read-only.
     pub async fn scan(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Result<Vec<(LsmKey, Vec<u8>)>> {
-        let merged = self.scan_merged(start, end, &[]).await?;
+        self.scan_ranges(&[(start, end)]).await
+    }
+
+    /// [`Self::scan`] over several ranges at one point in time: a row that a writer
+    /// moves from one to another between two scans could be missing from both.
+    pub(super) async fn scan_ranges(&self, ranges: &[KeyRange<'_>]) -> Result<Vec<(LsmKey, Vec<u8>)>> {
+        let merged = self.scan_merged(ranges, &[]).await?;
         Ok(merged
             .into_iter()
             .filter_map(|(key, value)| mem_value_to_get_result(value).map(|bytes| (key, bytes)))
@@ -751,7 +763,7 @@ impl Table {
                 "scan_typed_where needs a schema (see TableConfig::with_schema)"
             ))
         })?;
-        let merged = self.scan_merged(start, end, predicates).await?;
+        let merged = self.scan_merged(&[(start, end)], predicates).await?;
         let mut out = Vec::new();
         for (key, value) in merged {
             let Some(bytes) = mem_value_to_get_result(value) else {
@@ -768,7 +780,7 @@ impl Table {
     }
 
     /// The shared merge behind [`Self::scan`]/[`Self::scan_typed_where`]:
-    /// every SSTable whose `[min_key, max_key]` overlaps `[start, end)`,
+    /// every SSTable whose `[min_key, max_key]` overlaps one of `ranges`,
     /// oldest to newest, then the memtable last (always freshest) -- same
     /// order [`crate::lsm::compactor`] merges in. `predicates` (empty for
     /// [`Self::scan`]) only ever affects which *blocks* get fetched inside
@@ -776,25 +788,30 @@ impl Table {
     /// that final filter is each caller's own job.
     async fn scan_merged(
         &self,
-        start: Option<&[u8]>,
-        end: Option<&[u8]>,
+        ranges: &[KeyRange<'_>],
         predicates: &[query::Predicate],
     ) -> Result<BTreeMap<LsmKey, MemValue>> {
         // Taken before the manifest is read: a flush that finishes in between
         // moves its rows from here to an SSTable, and in the other order this
         // scan would look in each place while they are in the other.
-        let unflushed = self.state.lock().await.range(start, end);
+        let unflushed: Vec<_> = {
+            let state = self.state.lock().await;
+            ranges
+                .iter()
+                .flat_map(|&(start, end)| state.range(start, end))
+                .collect()
+        };
 
         // Same one-retry reasoning as `Self::get_from_sstables`: a
         // concurrent `compact()` can delete an SSTable this scan just
         // started reading, right after this call's own manifest load --
         // reload (each attempt calls `scan_sstables_merged` fresh) and try
         // once more before treating it as a real failure.
-        let mut merged = match self.scan_sstables_merged(start, end, predicates).await {
+        let mut merged = match self.scan_sstables_merged(ranges, predicates).await {
             Ok(merged) => merged,
             Err(_) => {
                 manifest::evict(self.backend.as_ref(), &self.root);
-                self.scan_sstables_merged(start, end, predicates).await?
+                self.scan_sstables_merged(ranges, predicates).await?
             }
         };
 
@@ -807,35 +824,36 @@ impl Table {
 
     async fn scan_sstables_merged(
         &self,
-        start: Option<&[u8]>,
-        end: Option<&[u8]>,
+        ranges: &[KeyRange<'_>],
         predicates: &[query::Predicate],
     ) -> Result<BTreeMap<LsmKey, MemValue>> {
         let mut merged: BTreeMap<LsmKey, MemValue> = BTreeMap::new();
 
         let (manifest, _) = self.load_manifest().await?;
         for entry in &manifest.sstables {
-            if let Some(end) = end
-                && entry.min_key.as_slice() >= end
-            {
-                continue; // this whole SSTable starts at or after the range
+            for &(start, end) in ranges {
+                if let Some(end) = end
+                    && entry.min_key.as_slice() >= end
+                {
+                    continue; // this whole SSTable starts at or after the range
+                }
+                if let Some(start) = start
+                    && entry.max_key.as_slice() < start
+                {
+                    continue; // this whole SSTable ends before the range
+                }
+                let rows = scan_sstable(
+                    self.backend.as_ref(),
+                    &self.cipher,
+                    self.schema.as_ref(),
+                    entry,
+                    (start, end),
+                    predicates,
+                    &merged,
+                )
+                .await?;
+                merged.extend(rows);
             }
-            if let Some(start) = start
-                && entry.max_key.as_slice() < start
-            {
-                continue; // this whole SSTable ends before the range
-            }
-            let rows = scan_sstable(
-                self.backend.as_ref(),
-                &self.cipher,
-                self.schema.as_ref(),
-                entry,
-                (start, end),
-                predicates,
-                &merged,
-            )
-            .await?;
-            merged.extend(rows);
         }
 
         Ok(merged)

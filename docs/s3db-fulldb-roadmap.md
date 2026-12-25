@@ -131,6 +131,13 @@ un task en background dentro del crate.
 > tal cual, sin separador — misma prueba que `SecondaryIndex::segment_prefix`
 > (`crates/s3db/src/index.rs`) ya usa: extender un string nunca lo hace
 > ordenar antes que el string que extiende.
+>
+> Desde v0.8.0, una `secondary` que contiene `0x00` se guarda escapada:
+> `escape(secondary) || 0x01 0x01 || escape(primary)`, con `0x00` como
+> `0x01 0x02` y `0x01` como `0x01 0x03`. Esas keys no contienen ningún
+> `0x00` y todas las anteriores sí, así que no se confunden y no hay nada
+> que migrar. `scan` lee entonces dos rangos, uno por forma, cuando los
+> bounds contienen `0x00` o `0x01`.
 
 **Cambio de trait necesario — implementado.** `Backend::get_range(key,
 offset, len) -> Result<Vec<u8>>` ya está en todos los drivers (`Range` header

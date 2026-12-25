@@ -14,52 +14,138 @@
 //! secondary field picks a byte encoding that already sorts that way
 //! ([`crate::ordinal`] names for integers, ISO-8601 timestamps).
 //!
-//! `secondary_key` must not itself contain a `0x00` byte -- [`split_key`]
-//! finds the *first* one and treats it as the separator, so `put`, `delete`
-//! and `lookup` refuse it. Text rarely has one, but the big-endian bytes of an
-//! integer nearly always do: index [`crate::ordinal::encode_u64`] or
-//! [`crate::ordinal::encode_i64`] of it instead, which sort the same way.
+//! A `secondary_key` that contains a `0x00` can't be stored that way: the first
+//! one is what ends it. And every key with a `0x00` in it already means something
+//! in an index written before those were accepted (up to v0.7.1), so theirs has
+//! none: `escape(secondary_key) || 0x01 0x01 || escape(primary_key)`, where
+//! [`escape`] writes `0x00` as `0x01 0x02` and `0x01` as `0x01 0x03`. Whether a
+//! stored key contains a `0x00` therefore says which of the two it is, and old
+//! indexes need no migration. Each form sorts by secondary key and then primary
+//! key on its own, but not among the keys of the other: hence the two ranges of
+//! [`SecondaryLsmIndex::scan`].
 
 use super::LsmKey;
 use super::lease::WriterAccess;
-use super::table::{Table, TableConfig};
+use super::table::{KeyRange, Table, TableConfig};
 use anyhow::Result;
 
 const SEPARATOR: u8 = 0x00;
 
-/// Enforces this module's own documented invariant: `secondary` must never
-/// contain a `0x00` byte, or [`split_key`] would find *that* embedded byte
-/// instead of the real separator and silently hand back the wrong
-/// primary/secondary split for this entry.
-fn ensure_no_separator(secondary: &[u8]) -> Result<()> {
-    crate::error::check!(
-        InvalidInput,
-        !secondary.contains(&SEPARATOR),
-        "{secondary:?}: secondary key contains a 0x00 byte, which this index reserves as its separator"
-    );
-    Ok(())
+/// Starts every escape sequence. Not `0x00`, which an escaped key can't contain.
+const ESCAPE: u8 = 0x01;
+/// After [`ESCAPE`], the end of the secondary key. The lowest of the three codes,
+/// so that a key sorts before the longer ones it is a prefix of.
+const END_CODE: u8 = 0x01;
+const ZERO_CODE: u8 = 0x02;
+const ESCAPE_CODE: u8 = 0x03;
+
+/// `bytes` without any `0x00`, sorting as `bytes` does.
+fn escape(bytes: &[u8]) -> Vec<u8> {
+    let mut escaped = Vec::with_capacity(bytes.len() + 2);
+    for &byte in bytes {
+        match byte {
+            SEPARATOR => escaped.extend([ESCAPE, ZERO_CODE]),
+            ESCAPE => escaped.extend([ESCAPE, ESCAPE_CODE]),
+            _ => escaped.push(byte),
+        }
+    }
+    escaped
 }
 
-/// `secondary || 0x00 || primary` -- the actual key stored in the index
-/// table. Kept as a free function (not a method) since [`prefix_successor`]
-/// needs to build the same shape independently, over just `secondary`, to
-/// derive [`SecondaryLsmIndex::lookup`]'s upper bound.
+/// What every stored key of `secondary` starts with, and no other's in the same form.
+fn secondary_prefix(secondary: &[u8]) -> Vec<u8> {
+    if secondary.contains(&SEPARATOR) {
+        let mut prefix = escape(secondary);
+        prefix.extend([ESCAPE, END_CODE]);
+        prefix
+    } else {
+        let mut prefix = secondary.to_vec();
+        prefix.push(SEPARATOR);
+        prefix
+    }
+}
+
+/// The key stored in the index table, in the form the module docs give for
+/// `secondary`.
 fn compose_key(secondary: &[u8], primary: &[u8]) -> LsmKey {
-    let mut key = Vec::with_capacity(secondary.len() + 1 + primary.len());
-    key.extend_from_slice(secondary);
-    key.push(SEPARATOR);
-    key.extend_from_slice(primary);
+    let mut key = secondary_prefix(secondary);
+    if secondary.contains(&SEPARATOR) {
+        key.extend(escape(primary));
+    } else {
+        key.extend_from_slice(primary);
+    }
     key
 }
 
-/// Reverses [`compose_key`], splitting at the first `0x00`.
-fn split_key(composite: &[u8]) -> Result<(&[u8], &[u8])> {
-    let separator_at = composite.iter().position(|&b| b == SEPARATOR).ok_or_else(|| {
-        crate::error::ErrorKind::Corrupt.tag(anyhow::anyhow!(
-            "{composite:?}: not a composite secondary-index key (no separator byte)"
-        ))
-    })?;
-    Ok((&composite[..separator_at], &composite[separator_at + 1..]))
+/// Reverses [`compose_key`], refusing what it never returns.
+fn split_key(composite: &[u8]) -> Result<(LsmKey, LsmKey)> {
+    if let Some(separator_at) = composite.iter().position(|&b| b == SEPARATOR) {
+        return Ok((
+            composite[..separator_at].to_vec(),
+            composite[separator_at + 1..].to_vec(),
+        ));
+    }
+    split_escaped(composite).ok_or_else(|| {
+        crate::error::ErrorKind::Corrupt.tag(anyhow::anyhow!("{composite:?}: not a composite secondary-index key"))
+    })
+}
+
+fn split_escaped(composite: &[u8]) -> Option<(LsmKey, LsmKey)> {
+    let mut secondary = None;
+    let mut current = Vec::with_capacity(composite.len());
+    let mut bytes = composite.iter();
+    while let Some(&byte) = bytes.next() {
+        if byte != ESCAPE {
+            current.push(byte);
+            continue;
+        }
+        match *bytes.next()? {
+            ZERO_CODE => current.push(SEPARATOR),
+            ESCAPE_CODE => current.push(ESCAPE),
+            // Without a 0x00 it would have been stored in the other form, where
+            // `lookup` and `delete` go for it.
+            END_CODE if secondary.is_none() && current.contains(&SEPARATOR) => {
+                secondary = Some(std::mem::take(&mut current));
+            }
+            _ => return None,
+        }
+    }
+    Some((secondary?, current))
+}
+
+/// A bound that splits the unescaped keys as `bound` splits their secondary keys.
+/// With a `0x00` in it, `bound` itself would fall among the primary keys of the
+/// secondary key before that `0x00`. No other secondary key without one lies
+/// between that and `before || 0x01`, so this moves none across.
+fn unescaped_bound(bound: &[u8]) -> Vec<u8> {
+    match bound.iter().position(|&b| b == SEPARATOR) {
+        Some(zero_at) => [&bound[..zero_at], &[SEPARATOR + 1]].concat(),
+        None => bound.to_vec(),
+    }
+}
+
+/// The ranges of stored keys that hold every secondary key from `start` up to
+/// `end`: one for each form, or a single one where they overlap, so that nothing
+/// is read twice. With no `0x00` or `0x01` in the bounds they are the same range.
+///
+/// They can also hold entries of the other form that are out of bounds.
+fn stored_ranges(start: &[u8], end: Option<&[u8]>) -> Vec<(LsmKey, Option<LsmKey>)> {
+    let mut ranges = vec![
+        (unescaped_bound(start), end.map(unescaped_bound)),
+        (escape(start), end.map(escape)),
+    ];
+    ranges.retain(|(from, to)| to.as_ref().is_none_or(|to| from < to));
+    ranges.sort();
+    if let [(_, first_end), (second_start, second_end)] = ranges.as_mut_slice()
+        && first_end.as_ref().is_none_or(|end| *second_start <= *end)
+    {
+        *first_end = match (first_end.take(), second_end.take()) {
+            (Some(first), Some(second)) => Some(first.max(second)),
+            _ => None,
+        };
+        ranges.truncate(1);
+    }
+    ranges
 }
 
 /// The smallest byte string that sorts strictly after every string starting
@@ -121,61 +207,73 @@ impl SecondaryLsmIndex {
         &self.table
     }
 
-    /// Records that `primary` has `secondary`. Both together have to stay under
-    /// the limit [`Table::put`] sets for one key, 4 KiB with the separator.
+    /// Records that `primary` has `secondary`. Both can be any bytes. Together they
+    /// have to stay under the limit [`Table::put`] sets for one key, 4 KiB with the
+    /// separator. If `secondary` contains a `0x00`, the separator takes two bytes,
+    /// and so does every `0x00` and `0x01` in either of them.
+    ///
+    /// v0.7.x can't read an entry whose `secondary` contains a `0x00`: its `scan`
+    /// fails if there is one in the range. Its `lookup` isn't affected by them.
     pub async fn put(&self, secondary: &[u8], primary: &[u8]) -> Result<()> {
-        ensure_no_separator(secondary)?;
         self.table.put(compose_key(secondary, primary), Vec::new()).await
     }
 
     pub async fn delete(&self, secondary: &[u8], primary: &[u8]) -> Result<()> {
-        ensure_no_separator(secondary)?;
         self.table.delete(compose_key(secondary, primary)).await
     }
 
     /// Every primary key currently indexed under exactly `secondary` --
     /// an equality lookup, not a range.
     ///
-    /// The scan bounds are `[secondary || 0x00, prefix_successor(secondary || 0x00))`,
-    /// deliberately over `secondary || 0x00` (the separator included in the
-    /// prefix), not over bare `secondary`: without the separator, a longer
-    /// secondary key that merely starts with these same bytes (e.g. looking
-    /// up `"ab"` while `"abc"` is also indexed) would wrongly fall inside
-    /// the range too, since `"abc\0..."` sorts between `"ab\0..."` and
-    /// `prefix_successor("ab")`. Appending the separator before computing
-    /// the successor closes exactly that gap: `"abc..."` now sorts *past*
-    /// `prefix_successor("ab\0")` because its third byte (`c`) is greater
-    /// than the `0x00` the bound was built from.
+    /// The scan covers the keys starting with `secondary` *and* what ends it, not
+    /// with bare `secondary`: a longer secondary key that merely starts with these
+    /// same bytes (`"abc"` when looking up `"ab"`) would be in that range too.
     pub async fn lookup(&self, secondary: &[u8]) -> Result<Vec<LsmKey>> {
-        ensure_no_separator(secondary)?;
-        let mut prefix = secondary.to_vec();
-        prefix.push(SEPARATOR);
+        let prefix = secondary_prefix(secondary);
         let upper = prefix_successor(&prefix);
         let rows = self.table.scan(Some(&prefix), upper.as_deref()).await?;
-        rows.into_iter()
-            .map(|(key, _)| split_key(&key).map(|(_, primary)| primary.to_vec()))
-            .collect()
+        let mut found = Vec::with_capacity(rows.len());
+        for (key, _) in rows {
+            let (stored, primary) = split_key(&key)?;
+            // An unescaped key can start with the bytes of an escaped one.
+            if stored == secondary {
+                found.push(primary);
+            }
+        }
+        Ok(found)
     }
 
     /// Every `(secondary_key, primary_key)` pair with `start <= secondary_key < end`
-    /// (either bound `None` for unbounded) -- a genuine range over the
+    /// (either bound `None` for unbounded), sorted -- a genuine range over the
     /// secondary field, e.g. "every row with `created_at` in this window."
     ///
-    /// Unlike [`Self::lookup`], the bounds are used exactly as given, no
-    /// separator appended: comparing a bound *without* a suffix directly
-    /// against a composite key *with* one is always correct on its own --
-    /// extending a string can never make it sort before the string it
-    /// extends -- the same proof `crate::index::SecondaryIndex::segment_prefix`
-    /// already relies on, just against `0x00 || primary` as the suffix
-    /// instead of `.json`.
+    /// With a `0x00` in `start` it can read more entries than it returns, up to all
+    /// those that share with `start` what comes before that `0x00`. An `end` that
+    /// shares it too avoids that. For big-endian integers, which nearly always begin
+    /// with one, that means giving both bounds, or indexing
+    /// [`crate::ordinal::encode_u64`] of them instead.
     pub async fn scan(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Result<Vec<(LsmKey, LsmKey)>> {
-        let rows = self.table.scan(start, end).await?;
-        rows.into_iter()
-            .map(|(key, _)| {
-                let (secondary, primary) = split_key(&key)?;
-                Ok((secondary.to_vec(), primary.to_vec()))
-            })
-            .collect()
+        // Nothing sorts before the empty key, so it is the same as no bound.
+        let start = start.unwrap_or_default();
+        if end.is_some_and(|end| start >= end) {
+            return Ok(Vec::new());
+        }
+        let ranges = stored_ranges(start, end);
+        let ranges: Vec<KeyRange<'_>> = ranges
+            .iter()
+            .map(|(from, to)| (Some(from.as_slice()), to.as_deref()))
+            .collect();
+        let rows = self.table.scan_ranges(&ranges).await?;
+        let mut found = Vec::with_capacity(rows.len());
+        for (key, _) in rows {
+            let (secondary, primary) = split_key(&key)?;
+            if secondary.as_slice() >= start && end.is_none_or(|end| secondary.as_slice() < end) {
+                found.push((secondary, primary));
+            }
+        }
+        // The two forms come interleaved in the order of their stored bytes.
+        found.sort();
+        Ok(found)
     }
 }
 

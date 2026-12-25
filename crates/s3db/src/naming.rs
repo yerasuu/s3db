@@ -13,10 +13,9 @@
 //! filters `.history/`/`.deleted/`/`.created/` out of its listing precisely
 //! because those namespaces are supposed to be unreachable by name.
 //!
-//! [`crate::lsm::SecondaryLsmIndex`] has enforced the equivalent invariant on
-//! its own composite keys (`ensure_no_separator`) from the start; this is
-//! that same discipline applied to the object-key layer, which had been
-//! documenting the requirement without checking it.
+//! [`crate::lsm::SecondaryLsmIndex`] has the same problem with the separator of
+//! its composite keys, and escapes it. Here a name is part of a key that people
+//! and other tools read, so it is refused instead.
 //!
 //! Two rules, not one, because the two layers genuinely differ:
 //! [`validate_segment`] is for a name that must stay a *single* path

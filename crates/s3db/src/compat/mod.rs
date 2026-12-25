@@ -54,6 +54,8 @@
 //! | An entry claimed by an expiry sweep that stopped | v0.4.0 on | Read; the next `expire_due` frees it |
 //! | Backups, manifest without `kind`; the layout of v0.6.3 for prefixes with `/` | v0.1.0 to v0.7.1 | Restored as before |
 //! | LSM tables: `MANIFEST.json` without `generation`, SSTables with an unmarked bloom filter | v0.3.0 to v0.6.3 | Read; a compaction rewrites them |
+//! | `SecondaryLsmIndex` entries | v0.3.0 on | Read, and written the same way unless the secondary key contains a `0x00` |
+//! | `SecondaryLsmIndex` entries whose secondary key contains a `0x00`, escaped | v0.8.0 on | Read. Older releases refused such keys |
 //! | `local` directories of both engines, counter etags | every release | Read |
 //! | Spool files, `spool.redb` included | v0.4.11 on | Adopted by `SpooledBackend::recover_pending` |
 //! | Cache files written as `dir/<key>` | up to v0.6.3 | Ignored: delete them by hand |
@@ -99,7 +101,8 @@
 //! | Index entries under `.h1/` | Not found by older releases, which look for the entries of the old layout: keep those until nothing older reads the index |
 //! | Snapshot leases, named after their time and duration | Read by every release, which goes by what they hold. `.conf/snapshots-unreadable/` is ignored and can be deleted |
 //! | Tombstones, each under `<prefix>/.deleted/.by-hash/` | **Not found** by older releases: `restore` has nothing to restore, and a `gc::sweep` fails on one that is due |
-//! | Deadlines, backups, LSM tables | Read by v0.7.x. A backup's `kind` and `.rewrites/` are ignored |
+//! | `SecondaryLsmIndex` entries whose secondary key contains a `0x00` | **Not read** by any older release: a `scan` with one in its range fails ("not a composite secondary-index key"). `lookup` of other keys, writes, flushes and compactions work, and keep them. Delete them with this release first |
+//! | Deadlines, backups, other LSM tables | Read by v0.7.x. A backup's `kind` and `.rewrites/` are ignored |
 //! | The record left by a deadline that was cancelled or carried out where deletes can't be conditional | v0.7.x takes it for a deadline that never comes, and replaces it with the next one set |
 //! | `.conf/encryption.json` of a bucket created by v0.7.0 or later | **Not opened** by v0.6.3 or older, by design |
 //! | SSTables, logs and streams | Not read by v0.6.3 or older |

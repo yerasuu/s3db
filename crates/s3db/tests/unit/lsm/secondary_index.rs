@@ -14,10 +14,7 @@ fn test_cipher() -> Cipher {
 #[test]
 fn compose_key_then_split_key_round_trips() {
     let composite = compose_key(b"active", b"row-1");
-    assert_eq!(
-        split_key(&composite).unwrap(),
-        (b"active".as_slice(), b"row-1".as_slice())
-    );
+    assert_eq!(split_key(&composite).unwrap(), (b"active".to_vec(), b"row-1".to_vec()));
 }
 
 #[test]

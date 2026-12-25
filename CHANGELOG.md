@@ -858,6 +858,20 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   `ErrorKind::Corrupt` instead of `Other`.
 - A log that `Table::open` refuses keeps an incomplete record at its end, instead of
   losing it before the refusal.
+- `SecondaryLsmIndex` takes secondary keys that contain a `0x00`, which it refused, so
+  the big-endian bytes of an integer can be one. Lookups and the order of scans work
+  as for any other key.
+  - Existing indexes need no migration: only entries with such a key are stored in a
+    new form, escaped, and the old form is read and written as before.
+  - v0.7.x can't read the new form. Its `scan` fails if there is such an entry in the
+    range, and its `lookup` of other keys works. Upgrade the readers before writing the
+    first one.
+  - In those entries each `0x00` and `0x01`, of either key, counts twice for the 4 KiB
+    limit.
+  - Give `scan` both bounds when they are big-endian integers: without an end it may
+    read the whole index.
+- `SecondaryLsmIndex::scan` compares a bound that contains a `0x00` with the secondary
+  keys only, as documented. It compared the rest of the bound with the primary keys.
 
 ### Error kinds
 
