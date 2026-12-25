@@ -153,7 +153,14 @@ pub struct GcReport {
     /// Tombstone records of either kind whose removal the backend refused or didn't
     /// confirm. The next sweep tries again.
     pub tombstones_forget_failed: usize,
-    /// Archived versions this sweep removed.
+    /// Archived versions this sweep removed. Of several sweeps at once, one counts each:
+    /// the one that also removes the record of when it was archived. None does if a sweep
+    /// that found the version already gone was first to remove it.
+    ///
+    /// On a store without [`Backend::delete_cas`] (R2, MinIO) nothing tells which of them
+    /// removed a version, and more than one may count it. The same goes for a version
+    /// whose record the store fails to remove, or that is restored from a backup then. One that a call to
+    /// [`Collection::forget_history_version`] removes at the same time may count too.
     pub history_versions_pruned: usize,
     /// Archived versions past [`GcConfig::history_max_age`] whose removal failed or
     /// wasn't confirmed. The next sweep tries again those still there.
@@ -356,10 +363,17 @@ pub async fn sweep(
                 }
                 match collection.forget_archive(backend, &name, &version).await {
                     Ok(was_there) => {
-                        // If not, another sweep got here first.
-                        report.history_versions_pruned += usize::from(was_there);
                         let origin = TimesOrigin::of(&times);
-                        if let Err(error) = collection.forget_times(backend, &name, &version, record, origin).await {
+                        let time_taken = collection.forget_times(backend, &name, &version, record, origin).await;
+                        // Two sweeps may both have seen the version there, and its delete
+                        // doesn't say whose it was. That of its time does, for free, where
+                        // it is conditional.
+                        let is_ours = match &time_taken {
+                            Ok(Some(taken)) => *taken == Cas::Ok,
+                            Ok(None) | Err(_) => was_there,
+                        };
+                        report.history_versions_pruned += usize::from(is_ours);
+                        if let Err(error) = time_taken {
                             warn_time_left(collection, &name, &error);
                         }
                     }
@@ -384,7 +398,10 @@ pub async fn sweep(
                             Ok(true) => Ok(()),
                             Ok(false) => {
                                 let origin = TimesOrigin::of(&times);
-                                collection.forget_times(backend, &name, &version, record, origin).await
+                                collection
+                                    .forget_times(backend, &name, &version, record, origin)
+                                    .await
+                                    .map(|_| ())
                             }
                             Err(error) => Err(error),
                         }

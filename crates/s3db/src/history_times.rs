@@ -218,6 +218,10 @@ impl Collection {
     ///
     /// That one first: were this cut off in between, only the readable one tells the
     /// next sweep that both can go.
+    ///
+    /// [`Cas::Ok`] if it was this call that deleted `found`, and [`Cas::Conflict`] if
+    /// another had. `None` if that can't be told: the store has no conditional delete, or
+    /// there is another record in its place, as after a restore.
     pub(crate) async fn forget_times(
         &self,
         backend: &dyn Backend,
@@ -225,7 +229,7 @@ impl Collection {
         version: &str,
         mut found: TimeRecord,
         origin: TimesOrigin,
-    ) -> Result<()> {
+    ) -> Result<Option<Cas>> {
         if let Some(damaged) = found.instead_of.take() {
             self.forget_time(backend, name, version, *damaged, TimesOrigin::Unknown)
                 .await?;
@@ -243,10 +247,10 @@ impl Collection {
         ] {
             let read = backend.get_uncached(&key).await;
             let forgotten = match TimeRecord::of(key, read) {
-                Ok(found) if found.is_there() => {
-                    self.forget_time(backend, name, version, found, TimesOrigin::Unknown)
-                        .await
-                }
+                Ok(found) if found.is_there() => self
+                    .forget_time(backend, name, version, found, TimesOrigin::Unknown)
+                    .await
+                    .map(|_| ()),
                 Ok(_) => Ok(()),
                 Err(error) if is_refused(&error) => Ok(()),
                 Err(error) => Err(error),
@@ -256,7 +260,7 @@ impl Collection {
         outcome
     }
 
-    /// The part of [`Self::forget_times`] for one record.
+    /// The part of [`Self::forget_times`] for one record, with the same answer.
     ///
     /// Restoring a backup may archive that version again meanwhile. It stores the
     /// value first and then its time, unless it finds one, so the order here is the
@@ -280,7 +284,7 @@ impl Collection {
         version: &str,
         found: TimeRecord,
         origin: TimesOrigin,
-    ) -> Result<()> {
+    ) -> Result<Option<Cas>> {
         let TimeRecord {
             key,
             sealed,
@@ -291,26 +295,29 @@ impl Collection {
         let Some(etag) = etag else {
             // No conditional delete can land on a damaged one, nor could it go back.
             if damage.is_none() || self.is_archived(backend, name, version).await? {
-                return Ok(());
+                return Ok(None);
             }
-            return delete_confirmed(backend, &key).await;
+            return delete_confirmed(backend, &key).await.map(|()| None);
         };
         let deleted = match backend.delete_cas(&key, &etag).await {
             Err(error) if is_permanent(&error) && origin != TimesOrigin::MadeUp => {
                 if origin == TimesOrigin::Unknown && self.is_archived(backend, name, version).await? {
-                    return Ok(());
+                    return Ok(None);
                 }
-                delete_confirmed(backend, &key).await.map(|()| Cas::Ok)
+                delete_confirmed(backend, &key).await.map(|()| None)
             }
-            deleted => deleted,
+            deleted => deleted.map(Some),
         };
         // Also after an error, which may only be a lost reply.
-        if !matches!(deleted, Ok(Cas::Conflict)) && self.is_archived(backend, name, version).await? {
+        if !matches!(deleted, Ok(Some(Cas::Conflict))) && self.is_archived(backend, name, version).await? {
             // Under the same key, so what was sealed for it still opens. A conflict is
             // the time of whoever brought the version back.
             let _ = backend.put_cas(&key, sealed, None).await?;
         }
-        deleted.map(|_| ())
+        if matches!(deleted, Ok(Some(Cas::Conflict))) && backend.get_uncached(&key).await?.1.is_some() {
+            return Ok(None);
+        }
+        deleted
     }
 
     /// Whether the value of that `version` of `name` is there now.
