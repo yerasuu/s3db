@@ -896,7 +896,11 @@ impl Backend for SpooledBackend {
                 Ok(cas)
             }
             // A replay could only be turned down again.
-            Err(e) if crate::backend::is_refused(&e) => {
+            // Nor may it be there next to the one that the caller now writes at the second key.
+            Err(e)
+                if crate::backend::is_refused(&e)
+                    || (crate::backend::is_clash(&e) && crate::backend::second_key_of(key).is_some()) =>
+            {
                 self.spool.clear_intent(&op_id).await?;
                 Err(e)
             }

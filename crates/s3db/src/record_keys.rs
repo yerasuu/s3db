@@ -7,13 +7,19 @@
 //! does. No name has a component starting with a dot, so it can't be the key of another
 //! one, nor need a directory where another one is a file.
 //!
+//! That engine can't have the usual ones of `a` and `a.json/b` together either. The
+//! second of them to be written goes to its hashed key as well. Nothing in a name tells
+//! that, so the local engines say so when the usual key is read or written, see
+//! [`or_at_second_key`], and no other store is asked twice.
+//!
 //! That key doesn't tell the name, so the record there does, sealed with the rest. Whoever
 //! lists them reads each one for it, and checks it against the hash.
 //!
 //! As with [`crate::history_times`], the hashed key is for when the usual one is
-//! refused, and a bucket can be moved to where either fits.
+//! refused, and a bucket can be moved to where either fits. If that isn't a local engine,
+//! only the names that [`may_lack_room`] tells are looked for at both.
 
-use crate::backend::{Backend, Cas, is_clash, is_refused};
+use crate::backend::{Backend, Cas, is_clash, is_refused, or_at_second_key};
 use crate::cipher::Cipher;
 use crate::migrate::digest;
 use crate::naming::validate_path;
@@ -36,10 +42,10 @@ pub(crate) fn may_lack_room(name: &str) -> bool {
 }
 
 /// Whether a record of `name` goes to its hashed key after `error`, from writing it at the
-/// usual one. Only with a name that [`find`] looks for there: at any other's it would
-/// never be read.
+/// usual one. Only if [`find`] looks for it there: elsewhere it would never be read. A
+/// store that has clashes tells where the record is.
 pub(crate) fn needs_hashed(name: &str, error: &anyhow::Error) -> bool {
-    may_lack_room(name) && (is_refused(error) || is_clash(error))
+    is_clash(error) || (may_lack_room(name) && is_refused(error))
 }
 
 /// Which of its two keys a record is at.
@@ -56,15 +62,33 @@ pub(crate) struct RecordKey<'a> {
     pub(crate) name: &'a str,
     pub(crate) layout: Layout,
     pub(crate) key: String,
+    /// The one of the other [`Layout`].
+    other: String,
 }
 
 impl<'a> RecordKey<'a> {
     pub(crate) fn new(prefix: &str, name: &'a str, layout: Layout) -> Self {
-        let key = match layout {
-            Layout::Usual => format!("{prefix}{name}{SUFFIX}"),
-            Layout::Hashed => hashed_key(prefix, &digest(name.as_bytes())),
+        let usual = format!("{prefix}{name}{SUFFIX}");
+        let hashed = hashed_key(prefix, &digest(name.as_bytes()));
+        let (key, other) = match layout {
+            Layout::Usual => (usual, hashed),
+            Layout::Hashed => (hashed, usual),
         };
-        RecordKey { name, layout, key }
+        RecordKey {
+            name,
+            layout,
+            key,
+            other,
+        }
+    }
+
+    /// Runs `call`, which reads this key or creates it. At the usual one it fails so that
+    /// [`needs_hashed`] is `true` if a local engine has the record at the hashed one.
+    pub(crate) async fn run<F: Future>(&self, call: F) -> F::Output {
+        match self.layout {
+            Layout::Usual => or_at_second_key(self.key.clone(), self.other.clone(), call).await,
+            Layout::Hashed => call.await,
+        }
     }
 
     /// What to store here for `record`, which has to be a struct.
@@ -79,7 +103,15 @@ impl<'a> RecordKey<'a> {
         record: &T,
         expected_etag: Option<&str>,
     ) -> Result<Cas> {
-        put_json(backend, &self.key, &self.stored(record), expected_etag, cipher).await
+        let stored = self.stored(record);
+        let put = self
+            .run(put_json(backend, &self.key, &stored, expected_etag, cipher))
+            .await;
+        if self.layout == Layout::Hashed {
+            // A cache may remember that nothing was there, which was the whole answer then.
+            backend.evict(&self.other);
+        }
+        put
     }
 }
 
@@ -223,10 +255,11 @@ pub(crate) enum Read {
     Uncached,
 }
 
-async fn read<'a>(backend: &dyn Backend, at: RecordKey<'a>, how: Read) -> Result<Found<'a>> {
+/// What is at that key. Fails so that [`needs_hashed`] is `true` as [`RecordKey::run`] says.
+pub(crate) async fn read<'a>(backend: &dyn Backend, at: RecordKey<'a>, how: Read) -> Result<Found<'a>> {
     let (sealed, etag) = match how {
-        Read::Cached => backend.get(&at.key).await?,
-        Read::Uncached => backend.get_uncached(&at.key).await?,
+        Read::Cached => at.run(backend.get(&at.key)).await?,
+        Read::Uncached => at.run(backend.get_uncached(&at.key)).await?,
     };
     Ok(Found { at, sealed, etag })
 }
@@ -236,7 +269,7 @@ pub(crate) async fn find<'a>(backend: &dyn Backend, prefix: &str, name: &'a str,
     let usual = match read(backend, RecordKey::new(prefix, name, Layout::Usual), how).await {
         Ok(usual) if usual.etag.is_some() || !may_lack_room(name) => return Ok(usual),
         Ok(absent) => Some(absent),
-        Err(error) if is_refused(&error) => None,
+        Err(error) if is_refused(&error) || is_clash(&error) => None,
         Err(error) => return Err(error),
     };
     let hashed = RecordKey::new(prefix, name, Layout::Hashed);

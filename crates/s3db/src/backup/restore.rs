@@ -14,11 +14,13 @@ use crate::clock::now_ms;
 use crate::collection::Collection;
 #[cfg(test)]
 use crate::collection::Tombstone;
-use crate::payload::{delete_confirmed, delete_unchanged, get_cached_record, get_record, put_json};
+use crate::payload::{delete_confirmed, delete_unchanged, get_cached_record, get_record, list_all_keys, put_json};
 use crate::record_format::RecordFormat;
+use crate::record_keys::hashed_prefix;
 use crate::ttl;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// Entities/tombstones restored per page, and per cursor checkpoint --
 /// same reasoning as [`crate::migrate`]'s `MIGRATE_PAGE`: a crash loses at
@@ -261,7 +263,7 @@ pub async fn restore_collection(
     // entropy the live collection has, so this must not inherit either: with
     // them, no backup key matched and restore found nothing, without error.
     let backup_view = Collection::new_owned(prefix);
-    let ctx = RestoreCtx {
+    let mut ctx = RestoreCtx {
         backup_backend,
         backup_cipher,
         dest_backend,
@@ -272,6 +274,7 @@ pub async fn restore_collection(
         includes_history: manifest.includes_history,
         includes_times: manifest.includes_times,
         started_at_ms: manifest.started_at_ms,
+        hashed_times: HashSet::new(),
     };
 
     let progress_key = restore_progress_key(collection);
@@ -287,6 +290,14 @@ pub async fn restore_collection(
                  collection -- finish it, or give it up with abandon_restore, before restoring a different backup here",
                 existing.backup_id
             );
+        }
+        if manifest.includes_times {
+            // What `check_backup` does for a new one.
+            let mut keys = Vec::new();
+            for times in [backup_view.created_prefix(), ttl::expiry_at_prefix(&backup_view)] {
+                keys.extend(list_all_keys(backup_backend, &hashed_prefix(&times)).await?);
+            }
+            ctx.hashed_times = keys.into_iter().collect();
         }
         progress_etag = Some(existing_etag);
         if manifest.includes_times && existing.times_restored.is_none() {
@@ -305,7 +316,7 @@ pub async fn restore_collection(
         if options.on_existing == OnExisting::Refuse {
             refuse_entries(dest_backend, collection, backup_id).await?;
         }
-        check_backup(&ctx, &manifest).await?;
+        check_backup(&mut ctx, &manifest).await?;
         let fresh = RestoreProgress {
             backup_id: backup_id.to_string(),
             started_at_ms: now_ms(),

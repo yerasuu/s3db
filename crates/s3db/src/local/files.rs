@@ -61,7 +61,10 @@
 mod repair;
 
 use super::{DB_FILENAME, MAX_VERSION, UNNUMBERED_PREFIX, clock_version, next_version, redb_backend, version_at};
-use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, clash, displaced, is_refused, permanent, refused};
+use crate::backend::{
+    Backend, Cas, DeleteOutcome, ListPage, at_second_key, clash, displaced, is_refused, permanent, refused,
+    second_key_of,
+};
 use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::config::LocalParams;
 use crate::error::is_corrupt;
@@ -340,6 +343,18 @@ impl FilesBackend {
         }
         if self.is_directory(key).await? {
             return Err(clash(directory_in_the_way(key)));
+        }
+        Ok(())
+    }
+
+    /// Fails if nothing is at `key` and what it is for is at its second key, see
+    /// [`crate::backend::or_at_second_key`].
+    async fn refuse_at_second_key(&self, key: &str) -> Result<()> {
+        if let Some(second) = second_key_of(key)
+            && holds_object(&self.data_path(&second)).await?
+            && !holds_object(&self.data_path(key)).await?
+        {
+            return Err(at_second_key(key, &second));
         }
         Ok(())
     }
@@ -1002,6 +1017,7 @@ impl Backend for FilesBackend {
             self.refuse_no_room(key).await?;
             self.refuse_clash(key, &batch).await?;
         }
+        self.refuse_at_second_key(key).await?;
         let Some(lock_file) = self.lock_existing(key, false).await? else {
             return Ok((Vec::new(), None));
         };
@@ -1063,6 +1079,7 @@ impl Backend for FilesBackend {
         self.check_directory().await?;
         let lock_file = if expected_etag.is_none() {
             ensure_creatable(key)?;
+            self.refuse_at_second_key(key).await?;
             let batch = crate::backend::finishing_batch();
             if let Some(batch) = &batch {
                 self.refuse_displaced(key, batch).await?;

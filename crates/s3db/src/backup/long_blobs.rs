@@ -15,8 +15,9 @@ use anyhow::{Result, anyhow};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-/// Whether a blob goes there after `error`, from writing it at its usual key. Whatever its
-/// name is, unlike with [`record_keys::needs_hashed`]: a backup is only read by listing it.
+/// Whether a blob goes there after `error`, from writing it at its usual key. Whatever the
+/// length of its name is, unlike with [`record_keys::needs_hashed`]: a backup is only read
+/// by listing it.
 pub(super) fn needs_long(error: &anyhow::Error) -> bool {
     is_refused(error) || is_clash(error)
 }

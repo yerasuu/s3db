@@ -497,8 +497,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   names. Older releases can't restore a backup that has any. A restore checks each against
   its key before writing anything. The collection restored into needs room for the entry:
   on the `files` engine, one with a suffix like `/.conf/config.json`.
-- For the same reason a backup on the `files` engine can hold both an entry with more than
-  100 bytes in the last part of its name and one named `<name>.json/<other>`.
+- In the same way a backup on the `files` engine can hold both an entry named `a` and one
+  named `a.json/b`. It failed, also when the second one appeared between an interrupted
+  backup and running it again.
 - `backup_blobs` holds a blob whose `<name>.json` the destination refuses: on the `files`
   engine, a name with 242 bytes or more in its last part or over 255 in any other, and one
   of two such as `a` and `a.json/b`, also when the second appeared between an interrupted
@@ -865,6 +866,14 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   each key.
 - On the `files` engine, a name of 237 to 241 bytes and the same one with `.json` after it
   can both have a creation time and a deadline, whichever is created first.
+- So can `a` and `a.json/b` there, in a collection with a suffix like `/.conf/config.json`.
+  The second one created had no creation time, without an error, and `ttl::set_expiry`
+  failed on it. Its records are now at the same `.by-hash/` keys as those of a name that is
+  too long, and older releases don't read them. The `redb` engine finds them after
+  `s3db-local-migrate`. S3 and R2 are not asked twice for a name because of this, so in a
+  bucket copied to them from a `files` directory such an entry has no creation time and
+  doesn't expire: set its deadline again there. An entry created before this release still
+  has no creation time.
 - The `files` engine answers `ErrorKind::Refused` to a write at a key that is a directory
   of others, or below one that is stored. It was `ErrorKind::Other`, which
   `ResilientBackend` retried and `SpooledBackend` queued for good.

@@ -87,7 +87,8 @@ pub(crate) fn displaced(err: anyhow::Error) -> anyhow::Error {
 }
 
 /// [`permanent`], for a key that can't be created next to another one, stored or
-/// about to be. Nothing was written.
+/// about to be, or whose object is elsewhere, see [`or_at_second_key`]. Nothing was
+/// written.
 pub(crate) fn clash(err: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(Permanent {
         error: err,
@@ -181,6 +182,8 @@ tokio::task_local! {
     static COMMITTING: Arc<[String]>;
     /// The keys given to [`finishing`] while it writes one of them.
     static FINISHING: Arc<[String]>;
+    /// The keys given to [`or_at_second_key`] while it reads or creates the first.
+    static SECOND_KEY: (String, String);
 }
 
 /// Tells the decorators above a driver that a delete it is reporting as
@@ -265,6 +268,30 @@ pub(crate) async fn finishing<F: Future>(keys: Arc<[String]>, write: F) -> F::Ou
 /// The batch of the [`finishing`] the write being run comes from.
 pub(crate) fn finishing_batch() -> Option<Arc<[String]>> {
     FINISHING.try_with(Arc::clone).ok()
+}
+
+/// Runs `call`, which reads `usual` or creates it, a key whose object goes to `second`
+/// where a store can't hold it next to others. A local engine fails with a [`clash`] error
+/// if nothing is at `usual` and something at `second`, as it can look at no cost. S3 doesn't,
+/// so that nobody pays there for what only the `files` engine does.
+///
+/// Not a method of [`Backend`], as in [`before_creating`]. If a decorator from outside
+/// this crate runs the call in another task, what is at `second` isn't found.
+pub(crate) async fn or_at_second_key<F: Future>(usual: String, second: String, call: F) -> F::Output {
+    SECOND_KEY.scope((usual, second), call).await
+}
+
+/// The second key of `key`, if the call being run comes from [`or_at_second_key`] for it.
+pub(crate) fn second_key_of(key: &str) -> Option<String> {
+    let second = SECOND_KEY.try_with(|(usual, second)| (usual == key).then(|| second.clone()));
+    second.ok().flatten()
+}
+
+/// What a driver says when `key` has nothing and its second key does.
+pub(crate) fn at_second_key(key: &str, second: &str) -> anyhow::Error {
+    clash(anyhow::anyhow!(
+        "nothing is at {key:?}, what it is for is at {second:?}"
+    ))
 }
 
 /// Runs `delete` and returns the keys it gave [`report_transient_delete`],

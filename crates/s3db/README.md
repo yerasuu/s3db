@@ -151,7 +151,7 @@ Object keys are stored as they are, so listing the bucket shows:
 |---|---|
 | `<prefix>/<name>.json` | collection prefix and entry name; blobs alike |
 | `<prefix>/.history/<name>/…`, `.created/` | which entries have archived versions or were created |
-| `<prefix>/.created/.by-hash/<hash>.json`, `.expiry-at/.by-hash/…`, `.expiry/<deadline>/.by-hash/…` | the same as without the hash, but not the name: only for names with no room for `.json` after them, and a plain SHA-256 as below |
+| `<prefix>/.created/.by-hash/<hash>.json`, `.expiry-at/.by-hash/…`, `.expiry/<deadline>/.by-hash/…` | the same as without the hash, but not the name: only for names with no room for `.json` after them, or on the `files` engine for one of two such as `a` and `a.json/b`, and a plain SHA-256 as below |
 | `<prefix>/.deleted/.by-hash/<hash>/<time>-<random>.json` | how many entries were deleted and when. The hash is a plain SHA-256 of the name: anyone who guesses the name can confirm it |
 | `<prefix>/.rewrites/<time>.json`, `.rewrites/pruned.json` | when a migration ran and roughly how many entries it rewrote |
 | `<prefix>/.expiry/<deadline>/<name>.json`, `.expiry-at/` | which entries expire, and when |
@@ -161,7 +161,7 @@ Object keys are stored as they are, so listing the bucket shows:
 | `<prefix>/.parts/<name>/<time>-<random>/<part>` | when a blob was written and how many parts it has |
 | `<table>/sst/<time>-<random>.sst` | LSM table names and when each SSTable was written |
 | `.conf/reencrypted/<time>.json`, `.conf/reencrypted/pruned.json` | when `reencrypt` ran and roughly how many entries it rewrote |
-| `.conf/backups/<id>/…` | backup ids and, again, the prefixes and names they hold. A name with no room for `.json` after it is only there as its plain SHA-256, blobs included, except in `.history/` |
+| `.conf/backups/<id>/…` | backup ids and, again, the prefixes and names they hold. A name with no room for `.json` after it, or on the `files` engine one of two such as `a` and `a.json/b`, is only there as its plain SHA-256, blobs included, except in `.history/` |
 | `.conf/txn-update/.locks/<key>.json` | which keys a transaction holds, including one a crash left locked |
 
 `Segment::Raw` is the value itself and `Segment::Base64` is reversible encoding, not a hash: neither hides the value,

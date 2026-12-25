@@ -212,8 +212,10 @@ fn due_prefix(collection: &Collection) -> String {
     format!("{}/.expiry/", collection.prefix)
 }
 
-/// The due marker is in the same [`Layout`] as the deadline: what refuses the usual
-/// key of one refuses the other's, which ends the same way.
+/// The due marker is in the same [`Layout`] as the deadline, since what refuses the usual
+/// key of one for its length refuses the other's, which ends the same way. Only on the
+/// `files` engine may it be at its hashed key with the deadline at its usual one: another
+/// name can be in the way of the marker alone.
 fn due_key<'a>(collection: &Collection, name: &'a str, layout: Layout, expires_at_ms: u64) -> Result<RecordKey<'a>> {
     validate_path(name, "entity name")?;
     let prefix = format!("{}{}/", due_prefix(collection), ordinal::encode_u64(expires_at_ms));
@@ -295,7 +297,15 @@ pub(crate) async fn set_expiry_ms(
             Ok(Cas::Ok) => return Ok(()),
             Ok(Cas::Conflict) => attempts += 1,
             // Not every store refuses to read a key that it refuses to write.
-            Err(error) if is_new && needs_hashed(name, &error) => is_hashed = true,
+            Err(error) if is_new && needs_hashed(name, &error) => {
+                is_hashed = true;
+                // Written before it was known that the deadline can't be there too. A sweep
+                // would only find it stale.
+                let due = due_key(collection, name, Layout::Usual, expires_at_ms)?;
+                if let Ok(due) = DueMarkerSeen::read(backend, due).await {
+                    due.drop(backend).await;
+                }
+            }
             Err(error) => return Err(error),
         }
     }
@@ -320,7 +330,6 @@ async fn set_found(
     } = found;
     let (name, layout) = (reverse.name, reverse.layout);
     let entry_key = collection.key(name)?;
-    let new_due = due_key(collection, name, layout, expires_at_ms)?;
     let (previous_value, reverse_etag) = open_record::<ReverseMarker>(&reverse.key, (sealed, etag), cipher)?;
     // `expire_due` has already committed to deleting this entry and is
     // partway through doing so -- writing over the sentinel (whether
@@ -347,13 +356,22 @@ async fn set_found(
     // that an earlier attempt at the same deadline already created it. Not
     // before the check above, which tells a claim of v0.6.3 from a deadline of
     // `u64::MAX` by the marker this would create.
-    let _ = put_due(backend, cipher, &new_due, None).await?;
+    let mut new_due = due_key(collection, name, layout, expires_at_ms)?;
+    match put_due(backend, cipher, &new_due, None).await {
+        Err(error) if layout == Layout::Usual && needs_hashed(name, &error) => {
+            new_due = due_key(collection, name, Layout::Hashed, expires_at_ms)?;
+            let _ = put_due(backend, cipher, &new_due, None).await?;
+        }
+        created => {
+            let _ = created?;
+        }
+    }
     // A claim doesn't say which due marker is its own; the next sweep finds
     // that one stale.
     let old_due =
         if reverse_etag.is_some() && previous_value.claim.is_none() && previous_value.expires_at_ms != expires_at_ms {
             let old_due = due_key(collection, name, layout, previous_value.expires_at_ms)?;
-            Some(DueMarkerSeen::read(backend, old_due).await?)
+            Some(DueMarkerSeen::find(backend, collection, old_due, previous_value.expires_at_ms).await?)
         } else {
             None
         };
@@ -422,6 +440,16 @@ impl<'a> DueMarkerSeen<'a> {
     async fn read(backend: &dyn Backend, at: RecordKey<'a>) -> Result<Self> {
         let etag = backend.get_uncached(&at.key).await?.1;
         Ok(DueMarkerSeen { at, etag })
+    }
+
+    /// The marker of `deadline`, at `at` or else at its hashed key, see [`due_key`].
+    async fn find(backend: &dyn Backend, collection: &Collection, at: RecordKey<'a>, deadline: u64) -> Result<Self> {
+        let hashed = due_key(collection, at.name, Layout::Hashed, deadline)?;
+        match record_keys::read(backend, at, Read::Uncached).await {
+            Ok(Found { at, etag, .. }) => Ok(DueMarkerSeen { at, etag }),
+            Err(error) if needs_hashed(hashed.name, &error) => Self::read(backend, hashed).await,
+            Err(error) => Err(error),
+        }
     }
 
     /// Best-effort: a stale marker left behind is dropped by the first sweep after
@@ -687,11 +715,8 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
         // Conditional, so that a sweep claiming the entry since that read is
         // noticed. Only this marker decides: without it, a due marker left
         // behind is stale and the sweep drops it.
-        let due = DueMarkerSeen::read(
-            backend,
-            due_key(collection, name, reverse.layout, current.expires_at_ms)?,
-        )
-        .await?;
+        let due = due_key(collection, name, reverse.layout, current.expires_at_ms)?;
+        let due = DueMarkerSeen::find(backend, collection, due, current.expires_at_ms).await?;
         let cancelled = match backend.delete_cas(&reverse.key, &etag).await {
             Err(e) if is_permanent(&e) => put_cleared(backend, cipher, &reverse, &etag).await?,
             outcome => outcome?,
@@ -1066,7 +1091,8 @@ impl Purge<'_> {
     async fn unclaim(&self, claim_etag: &str) -> Result<Cas> {
         // The due marker that led here may be a stale one of another deadline.
         let deadline = self.claim.deadline_ms.unwrap_or(self.deadline);
-        let due_key = due_key(self.collection, self.name, self.reverse.layout, deadline)?;
+        let due_at = |layout| due_key(self.collection, self.name, layout, deadline);
+        let layout = self.reverse.layout;
         let marker = ReverseMarker {
             format: RecordFormat::CURRENT,
             expires_at_ms: deadline,
@@ -1079,7 +1105,12 @@ impl Purge<'_> {
         if cas == Cas::Ok {
             // As in `set_expiry`: a sweep that read another deadline before the
             // claim may be about to drop this marker as stale.
-            renew_due(self.backend, self.cipher, &due_key).await?;
+            match renew_due(self.backend, self.cipher, &due_at(layout)?).await {
+                Err(error) if layout == Layout::Usual && needs_hashed(self.name, &error) => {
+                    renew_due(self.backend, self.cipher, &due_at(Layout::Hashed)?).await?;
+                }
+                renewed => renewed?,
+            }
         }
         Ok(cas)
     }

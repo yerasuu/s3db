@@ -1,5 +1,6 @@
 //! The value of a live entry whose name leaves no room for the key a backup usually has it
 //! at, `<name>.json`: on the `files` engine, with more than 241 bytes after its last `/`.
+//! Or can't have that key next to another's, as `a` and `a.json/b` there.
 //!
 //! It goes where [`crate::record_keys`] has the records of such names, in a record of its
 //! own with the name. The value is in it as the bytes it was stored as: it may be anything,

@@ -10,11 +10,12 @@ use crate::error::ErrorKind;
 use crate::history_times::TimeRecord;
 use crate::naming::validate_path;
 use crate::payload::{get_record, open_record};
-use crate::record_keys::{self, Read, Whose};
+use crate::record_keys::{self, Layout, Read, RecordKey, Whose, hashed_prefix};
 use crate::tombstones::{self, Filed};
 use crate::ttl::{self, ExpiryAt};
 use anyhow::{Context, Result, anyhow};
 use serde::de::DeserializeOwned;
+use std::collections::HashSet;
 
 /// Everything one [`restore_collection`] call shares across every entity
 /// and tombstone it restores -- bundled so `restore_one_entity`/
@@ -33,6 +34,18 @@ pub(super) struct RestoreCtx<'a> {
     pub(super) includes_times: bool,
     /// When the backup was started.
     pub(super) started_at_ms: u64,
+    /// The keys of the creation times and deadlines that the backup has at their hashed
+    /// key, from [`hashed_times`]. If it was moved here from the `files` engine, nothing
+    /// else tells that a short name's is there, and looking for each would cost a read.
+    pub(super) hashed_times: HashSet<String>,
+}
+
+/// Those of `keys`, of creation times or deadlines of the backup seen as `view`, that are
+/// hashed ones.
+pub(super) fn hashed_times(view: &Collection, keys: Vec<String>) -> HashSet<String> {
+    let prefixes = [view.created_prefix(), ttl::expiry_at_prefix(view)].map(|prefix| hashed_prefix(&prefix));
+    let is_hashed = |key: &String| prefixes.iter().any(|prefix| key.starts_with(prefix));
+    keys.into_iter().filter(is_hashed).collect()
 }
 
 /// Restores the entity `name`, whose value in the backup is `plain`, into `ctx.collection`, overwriting the
@@ -351,7 +364,12 @@ async fn backed_up_about<T: DeserializeOwned + Default>(
     name: &str,
 ) -> Result<Option<T>> {
     validate_path(name, "entity name")?;
-    let found = record_keys::find(ctx.backup_backend, prefix, name, Read::Uncached).await?;
+    let hashed = RecordKey::new(prefix, name, Layout::Hashed);
+    let found = if ctx.hashed_times.contains(&hashed.key) {
+        record_keys::read(ctx.backup_backend, hashed, Read::Uncached).await?
+    } else {
+        record_keys::find(ctx.backup_backend, prefix, name, Read::Uncached).await?
+    };
     let (record, etag) = open_record::<T>(&found.at.key, (found.sealed, found.etag), ctx.backup_cipher)?;
     Ok(etag.map(|_| record))
 }

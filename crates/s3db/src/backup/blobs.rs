@@ -97,8 +97,7 @@ pub async fn backup_blobs(
     }
 
     let mut written = HashSet::new();
-    // In reverse for the same reason as the entries of `backup_collection`.
-    for name in blobs.list_names(source.backend.as_ref()).await?.into_iter().rev() {
+    for name in blobs.list_names(source.backend.as_ref()).await? {
         let Some(body) = read_blob(blobs, source, &name).await? else {
             continue; // deleted since it was listed
         };

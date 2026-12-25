@@ -41,7 +41,7 @@
 use super::shared_database::SharedDatabase;
 use super::{DB_FILENAME, MAX_VERSION, clock_version, files, next_version};
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
-use crate::backend::{Backend, Cas, DeleteOutcome, permanent};
+use crate::backend::{Backend, Cas, DeleteOutcome, at_second_key, permanent, second_key_of};
 use crate::config::LocalParams;
 use crate::range::RangeBackend;
 use anyhow::{Context, Result};
@@ -302,6 +302,22 @@ impl RedbBackend {
     }
 }
 
+/// Fails if what `key`, which has nothing, is for is at `second`, see
+/// [`crate::backend::or_at_second_key`]. Every key fits here, but a bucket that was in the
+/// `files` engine has them where that one put them.
+fn refuse_at_second_key(
+    table: &impl ReadableTable<&'static str, (u64, &'static [u8])>,
+    key: &str,
+    second: Option<&str>,
+) -> Result<()> {
+    if let Some(second) = second
+        && table.get(second).context("reading from redb")?.is_some()
+    {
+        return Err(at_second_key(key, second));
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl Backend for RedbBackend {
     fn as_any(&self) -> &dyn std::any::Any {
@@ -319,6 +335,7 @@ impl Backend for RedbBackend {
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
         let db = self.database().await?.clone();
         let key = key.to_string();
+        let second = second_key_of(&key);
         tokio::task::spawn_blocking(move || {
             let read_txn = db.begin_read().context("beginning redb read transaction")?;
             let table = match read_txn.open_table(TABLE) {
@@ -334,7 +351,10 @@ impl Backend for RedbBackend {
                     let (version, body) = guard.value();
                     Ok((body.to_vec(), Some(version.to_string())))
                 }
-                None => Ok((Vec::new(), None)),
+                None => {
+                    refuse_at_second_key(&table, &key, second.as_deref())?;
+                    Ok((Vec::new(), None))
+                }
             }
         })
         .await
@@ -376,6 +396,7 @@ impl Backend for RedbBackend {
         let db = self.database().await?.clone();
         let key = key.to_string();
         let expected_etag = expected_etag.map(str::to_string);
+        let second = second_key_of(&key).filter(|_| expected_etag.is_none());
         tokio::task::spawn_blocking(move || {
             let write_txn = db.begin_write().context("beginning redb write transaction")?;
             let outcome = {
@@ -388,6 +409,7 @@ impl Backend for RedbBackend {
                 if expected_etag.as_deref() != current_etag.as_deref() {
                     Cas::Conflict
                 } else {
+                    refuse_at_second_key(&table, &key, second.as_deref())?;
                     let next = version_after(&table, &floor, &key)?;
                     table
                         .insert(key.as_str(), (next, body.as_slice()))

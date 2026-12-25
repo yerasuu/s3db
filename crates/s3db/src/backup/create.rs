@@ -3,7 +3,7 @@ use super::{
     BackupConsistency, BackupKind, BackupManifest, BackupOptions, Destination, Source, already_used, backup_prefix,
     find_backup, manifest_key, write_over,
 };
-use crate::backend::{Backend, Cas, is_refused};
+use crate::backend::{Backend, Cas, is_refused, or_at_second_key};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{Collection, CreatedAt, StoredTimes, Tombstone};
@@ -56,10 +56,10 @@ async fn copy_object(
 /// Writes `plain`, the value of the live entry `name`, to the backup. Returns the key it
 /// is at.
 async fn write_entry(dest: (&dyn Backend, &Cipher), view: &Collection, name: &str, plain: Vec<u8>) -> Result<String> {
-    let usual = view.key(name)?;
-    match write_plain(dest, &usual, &plain).await {
+    let usual = RecordKey::new(&format!("{}/", view.prefix), name, Layout::Usual);
+    match usual.run(write_plain(dest, &usual.key, &plain)).await {
         Err(error) if needs_hashed(name, &error) => write_long_entry(dest, view, name, plain).await,
-        written => written.map(|()| usual),
+        written => written.map(|()| usual.key),
     }
 }
 
@@ -78,7 +78,8 @@ async fn write_about<T: Serialize>(
     value: &T,
 ) -> Result<String> {
     let usual = RecordKey::new(prefix, name, Layout::Usual);
-    match write_record(dest, &usual.key, &usual.stored(value)).await {
+    let stored = usual.stored(value);
+    match usual.run(write_record(dest, &usual.key, &stored)).await {
         Err(error) if needs_hashed(name, &error) => {
             let hashed = RecordKey::new(prefix, name, Layout::Hashed);
             write_record(dest, &hashed.key, &hashed.stored(value)).await?;
@@ -112,9 +113,10 @@ async fn write_tombstone(
         ..tombstone
     };
     let usual = format!("{}/.deleted/{name}.json", view.prefix);
-    match write_record(dest, &usual, &tombstone).await {
+    let hashed = tombstones::long_name_backup_key(view, &name);
+    let written = write_record(dest, &usual, &tombstone);
+    match or_at_second_key(usual.clone(), hashed.clone(), written).await {
         Err(error) if needs_hashed(&name, &error) => {
-            let hashed = tombstones::long_name_backup_key(view, &name);
             write_record(dest, &hashed, &Tombstone { name, ..tombstone }).await?;
             Ok(hashed)
         }
@@ -214,8 +216,8 @@ async fn write_twin(
 /// it: leave it there, and take the backup with that version.
 ///
 /// [`crate::ErrorKind::Refused`] if the destination can't hold one of the keys the backup
-/// needs, as the `files` engine those of both `a` and `a.json/b`. A name that leaves no
-/// room for `.json` after it isn't such a case, see [`crate::backup`].
+/// needs. A name that leaves no room for `.json` after it isn't such a case, nor are both
+/// `a` and `a.json/b` on the `files` engine, see [`crate::backup`].
 pub async fn backup_collection(
     source: Source<'_>,
     destination: Destination<'_>,
@@ -239,10 +241,8 @@ pub async fn backup_collection(
     let dest = (dest_backend, dest_cipher);
     let view = Collection::new_owned(prefix.clone());
     let mut written = HashSet::new();
-    // In reverse, so that `<name>.json/<other>` comes before `<name>`: the `files` engine
-    // can't have the usual keys of both, and the second, if it is long, can do without.
     let mut entity_count = 0;
-    for name in collection.list_names(src_backend).await?.iter().rev() {
+    for name in &collection.list_names(src_backend).await? {
         if let Some(plain) = read_plain(src, &collection.key(name)?).await? {
             written.insert(write_entry(dest, &view, name, plain).await?);
             entity_count += 1;
@@ -287,9 +287,8 @@ pub async fn backup_collection(
         }
     }
 
-    // In reverse for the same reason as the entries.
     let mut creation_times = 0;
-    for name in names_with_record(src, &collection.created_prefix()).await?.iter().rev() {
+    for name in &names_with_record(src, &collection.created_prefix()).await? {
         let found = collection.find_creation(src_backend, name).await?;
         let (creation, etag) = open_record::<CreatedAt>(&found.at.key, (found.sealed, found.etag), src_cipher)?;
         if etag.is_some() {
@@ -298,11 +297,7 @@ pub async fn backup_collection(
         }
     }
     let mut expiry_deadlines = 0;
-    for name in names_with_record(src, &ttl::expiry_at_prefix(collection))
-        .await?
-        .iter()
-        .rev()
-    {
+    for name in &names_with_record(src, &ttl::expiry_at_prefix(collection)).await? {
         if let Some(expiry) = ttl::expiry_to_back_up(src_backend, src_cipher, collection, name).await? {
             written.insert(write_about(dest, &ttl::expiry_at_prefix(&view), name, &expiry).await?);
             expiry_deadlines += 1;

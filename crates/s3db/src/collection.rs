@@ -411,7 +411,10 @@ async fn purge_generation(
 /// between two `/`.
 ///
 /// On the `files` engine no key can be a directory of another: with an entry at `a.json`,
-/// one named `a.json/b` is refused, and so is the record that needs that.
+/// one named `a.json/b` is refused. With a suffix such as `/.conf/config.json` there is
+/// room for both, their creation times and deadlines included. Those of the second go to a
+/// key with the hash of its name, where the `redb` engine finds them after a migration, but
+/// S3 and R2 don't if the bucket is copied there.
 ///
 /// The clocks of the machines that write to a bucket have to agree to within the time
 /// between the writes they date. [`Self::version_timestamp`],

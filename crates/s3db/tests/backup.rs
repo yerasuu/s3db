@@ -161,13 +161,13 @@ async fn an_interrupted_backup_run_again_holds_the_current_values() {
     put(&live, &USERS, "b", 1).await;
     assert!(back_up(&live, &backup, &USERS).await.is_err());
     let copied = list_all_keys(&backup, "").await.unwrap();
-    assert_eq!(copied, [".conf/backups/daily/users/b.json"]);
+    assert_eq!(copied, [".conf/backups/daily/users/a.json"]);
 
     backup.writes_left.store(usize::MAX, Ordering::SeqCst);
-    put(&live, &USERS, "b", 2).await;
+    put(&live, &USERS, "a", 2).await;
     assert_eq!(back_up(&live, &backup, &USERS).await.unwrap(), 2);
 
-    assert_eq!(restored(&backup, &USERS).await, named(&[("a", 1), ("b", 2)]));
+    assert_eq!(restored(&backup, &USERS).await, named(&[("a", 2), ("b", 1)]));
 }
 
 /// Finishing it would produce a backup whose restore never adds up.
@@ -183,12 +183,12 @@ async fn an_interrupted_backup_holding_a_deleted_entry_is_not_finished() {
     put(&live, &USERS, "b", 1).await;
     assert!(back_up(&live, &backup, &USERS).await.is_err());
     let copied = list_all_keys(&backup, "").await.unwrap();
-    assert_eq!(copied, [".conf/backups/daily/users/b.json"]);
+    assert_eq!(copied, [".conf/backups/daily/users/a.json"]);
 
     backup.writes_left.store(usize::MAX, Ordering::SeqCst);
-    let _ = live.delete(&USERS.key("b").unwrap()).await.unwrap();
+    let _ = live.delete(&USERS.key("a").unwrap()).await.unwrap();
     let error = back_up(&live, &backup, &USERS).await.unwrap_err();
-    assert!(error.to_string().contains("users/b.json"), "{error}");
+    assert!(error.to_string().contains("users/a.json"), "{error}");
 }
 
 /// Losing an object of the backup, or damaging one, is found out before the
