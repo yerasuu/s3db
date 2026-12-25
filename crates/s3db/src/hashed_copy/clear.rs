@@ -1,0 +1,479 @@
+//! `clear_unhashed`: deleting what an index holds outside its hashed names, one
+//! entry at a time and only what the hashed index is seen to have too.
+
+use super::{HashedCopy, PAGE_KEYS, Shape, indexed_value};
+use crate::backend::Backend;
+use crate::cipher::Cipher;
+use crate::index::Segment;
+use crate::index_hash::IndexHasher;
+use crate::sharded_index::{ShardedIndex, open_claim};
+use anyhow::Result;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+
+/// What one `clear_unhashed` did.
+///
+/// Every key in its lists was left where it is. The application may well have
+/// released or changed those values since it uses the hashed index: once it is
+/// sure that none is needed, [`Backend::delete_many`] takes the lists as they are.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[must_use = "entries that weren't deleted are only reported here"]
+pub struct UnhashedClearReport {
+    /// Keys looked at outside the hashed names in use.
+    pub checked: u64,
+    /// Deletes the backend confirmed.
+    pub deleted: u64,
+    /// Deletes it didn't: those keys may still be there. Run it again.
+    pub unconfirmed: u64,
+    /// Keys of entries the hashed index doesn't have.
+    pub missing: Vec<String>,
+    /// Keys of entries whose value the hashed index has with something else
+    /// stored for it.
+    pub conflicts: Vec<String>,
+    /// Keys that aren't entries of this index as described, or don't open.
+    pub skipped: Vec<String>,
+}
+
+impl UnhashedClearReport {
+    /// `true` when only the hashed names in use are left.
+    pub fn is_complete(&self) -> bool {
+        self.unconfirmed == 0 && self.missing.is_empty() && self.conflicts.is_empty() && self.skipped.is_empty()
+    }
+
+    fn left(&self) -> u64 {
+        self.unconfirmed + (self.missing.len() + self.conflicts.len() + self.skipped.len()) as u64
+    }
+
+    async fn delete(&mut self, backend: &dyn Backend, keys: &[String]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let confirmed = backend.delete_many(keys).await?.confirmed.min(keys.len());
+        self.deleted += confirmed as u64;
+        self.unconfirmed += (keys.len() - confirmed) as u64;
+        Ok(())
+    }
+}
+
+/// How the index keeps its entries, in each of its directories.
+#[derive(Clone, Copy)]
+pub(crate) enum Layout<'a> {
+    Flat(Shape),
+    /// With the shard bits its hashed names have now.
+    Sharded(&'a ShardedIndex, u8),
+}
+
+/// The record a sharded index keeps in each of its directories. Without it the
+/// claims next to it can't be found, so it goes after the last of them.
+const EPOCH: &str = ".shard-epoch.json";
+
+impl Layout<'_> {
+    /// The encoded value in `name`, what follows an index's directory in a key,
+    /// and what tells apart the entries of one value.
+    fn split(self, name: &str) -> Option<(&str, &str)> {
+        match self {
+            Layout::Flat(shape) => shape.split(name),
+            Layout::Sharded(..) => {
+                let (_shard, file) = name.split_once('/')?;
+                let value = file.strip_suffix(".json").filter(|value| !value.contains('/'))?;
+                Some((value, ".json"))
+            }
+        }
+    }
+
+    fn is_epoch(self, name: &str) -> bool {
+        matches!(self, Layout::Sharded(..)) && name == EPOCH
+    }
+
+    async fn read(self, backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Held> {
+        let (sealed, etag) = backend.get_uncached(key).await?;
+        if etag.is_none() {
+            return Ok(Held::Nothing);
+        }
+        let opened = match self {
+            Layout::Flat(_) => cipher.open(key, &sealed).map(Some),
+            Layout::Sharded(..) => open_claim(cipher, key, &sealed),
+        };
+        Ok(match opened {
+            Ok(Some(plain)) => Held::Entry(plain),
+            Ok(None) => Held::Reservation,
+            Err(_) => Held::Unreadable,
+        })
+    }
+}
+
+/// What a key holds.
+enum Held {
+    Nothing,
+    /// Left by a rebalance, for nobody.
+    Reservation,
+    Entry(Vec<u8>),
+    Unreadable,
+}
+
+/// The entries of one secret that is no longer in use.
+#[derive(Default)]
+struct Earlier {
+    entries: Vec<(String, Fingerprint)>,
+    /// Deleted once nothing else is left.
+    epoch: Option<String>,
+    /// Entries kept or not confirmed as deleted.
+    left: bool,
+    /// How many more entries it has of each kind than the hashed index.
+    excess: HashMap<Fingerprint, i64>,
+}
+
+type Fingerprint = [u8; 32];
+
+/// Tells entries apart by all that can be compared between two secrets: what
+/// they hold and, in a [`crate::MultiIndex`], the member.
+fn fingerprint(rest: &str, plain: &[u8]) -> Fingerprint {
+    let mut hash = Sha256::new();
+    // With its length, so that no member can pass for the start of a payload.
+    hash.update((rest.len() as u64).to_be_bytes());
+    hash.update(rest.as_bytes());
+    hash.update(plain);
+    hash.finalize().into()
+}
+
+/// One index whose old entries are being deleted.
+pub(crate) struct Clear<'a> {
+    root: &'a str,
+    kind: &'a str,
+    segment: &'a Segment,
+    hasher: &'a IndexHasher,
+    from: &'a Segment,
+    layout: Layout<'a>,
+    backend: &'a dyn Backend,
+    cipher: &'a Cipher,
+}
+
+impl<'a> Clear<'a> {
+    /// Fails unless `segment` is the bucket's current hashed one.
+    pub(crate) async fn new(
+        backend: &'a dyn Backend,
+        cipher: &'a Cipher,
+        (root, kind, segment): (&'a str, &'a str, &'a Segment),
+        from: &'a Segment,
+        layout: Layout<'a>,
+    ) -> Result<Self> {
+        let Segment::Hashed(hasher) = segment else {
+            crate::error::fail!(
+                InvalidInput,
+                "clear_unhashed: {root}/{kind} isn't a hashed index, this would delete all of it"
+            );
+        };
+        if matches!(from, Segment::Hashed(_)) {
+            crate::error::fail!(
+                InvalidInput,
+                "clear_unhashed: takes the segment {root}/{kind} had before it was hashed, Segment::Raw or \
+                 Segment::Base64"
+            );
+        }
+        // With a secret that was replaced, or one not in use yet, the entries the
+        // application reads are the ones this would delete.
+        hasher.ensure_current(backend, cipher).await?;
+        if IndexHasher::rehash_pending(backend, cipher).await? {
+            crate::error::fail!(
+                Conflict,
+                "clear_unhashed: a rehash is under way, and this would delete what it has made so far: complete or \
+                 abandon it first"
+            );
+        }
+        Ok(Clear {
+            root,
+            kind,
+            segment,
+            hasher,
+            from,
+            layout,
+            backend,
+            cipher,
+        })
+    }
+
+    pub(crate) async fn run(&self, known: &[u8]) -> Result<UnhashedClearReport> {
+        self.require_known(known).await?;
+        let mut report = UnhashedClearReport::default();
+        let mut earlier = self.clear_plain(&mut report).await?;
+        if !earlier.is_empty() {
+            self.compare_with_current(&mut earlier).await?;
+            for secret in earlier.into_values() {
+                self.clear_earlier(secret, &mut report).await?;
+            }
+        }
+        Ok(report)
+    }
+
+    /// Fails unless the hashed index has `known`.
+    async fn require_known(&self, known: &[u8]) -> Result<()> {
+        let (root, kind, from) = (self.root, self.kind, self.from);
+        // The value stays out of the messages, which may be logged.
+        if known.is_empty() || !self.is_hashed(known).await? {
+            crate::error::fail!(
+                InvalidInput,
+                "clear_unhashed: the hashed index {root}/{kind} has no entry that opens for the known value. Nothing \
+                 was deleted. If the application finds it in the old index, the hashed one was never made or was \
+                 made wrong: use copy_to_hashed, or reindex, first"
+            );
+        }
+        // The copy of an index described wrong has every name hashed as if it
+        // were the value, and compares equal: only `known` tells. It can be in
+        // the hashed index all the same, claimed there since.
+        let Layout::Flat(shape) = self.layout else {
+            return Ok(());
+        };
+        let copy = HashedCopy {
+            root,
+            kind,
+            hasher: self.hasher,
+            from,
+            shape,
+        };
+        let old = from.directory(root, kind);
+        let other = copy.other_segment();
+        if !copy.has_entry(self.backend, self.cipher, &old, from, known).await?
+            && copy.has_entry(self.backend, self.cipher, &old, &other, known).await?
+        {
+            crate::error::fail!(
+                InvalidInput,
+                "clear_unhashed: {root}/{kind} has the known value under the name Segment::{other:?} gives it, not \
+                 Segment::{from:?}. Nothing was deleted. Pass Segment::{other:?}, and check that the copy was made \
+                 with it"
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether the hashed index has an entry of `value`.
+    async fn is_hashed(&self, value: &[u8]) -> Result<bool> {
+        if !matches!(self.layout, Layout::Flat(Shape::Memberships)) {
+            let held = self.read(&self.hashed_key(value, ".json")).await?;
+            return Ok(matches!(held, Held::Entry(_)));
+        }
+        let members = self.hashed_key(value, "/");
+        let mut after: Option<String> = None;
+        loop {
+            let page = self.backend.list_page(&members, after.as_deref(), PAGE_KEYS).await?;
+            for (key, _size) in &page.entries {
+                if key.ends_with(".json") && matches!(self.read(key).await?, Held::Entry(_)) {
+                    return Ok(true);
+                }
+            }
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => return Ok(false),
+            }
+        }
+    }
+
+    async fn read(&self, key: &str) -> Result<Held> {
+        self.layout.read(self.backend, self.cipher, key).await
+    }
+
+    /// Where the hashed index has the entry of `value` that ends in `rest`.
+    fn hashed_key(&self, value: &[u8], rest: &str) -> String {
+        let name = self.hasher.segment(self.root, self.kind, value);
+        match self.layout {
+            Layout::Flat(_) => format!("{}{name}{rest}", self.segment.directory(self.root, self.kind)),
+            Layout::Sharded(index, bits) => index.key_named(&name, &name, bits),
+        }
+    }
+
+    /// Deletes the entries that aren't hashed and have their hashed twin.
+    /// Returns those of other secrets, which say nothing of their value.
+    async fn clear_plain(&self, report: &mut UnhashedClearReport) -> Result<BTreeMap<String, Earlier>> {
+        let all = format!("{}/{}/", self.root, self.kind);
+        let keep = self.segment.directory(self.root, self.kind);
+        let mut earlier = BTreeMap::<String, Earlier>::new();
+        let mut epoch = None;
+        // What `report` lists of the entries that aren't hashed: the ones of
+        // other secrets don't need the epoch record of these.
+        let mut left_by_others = 0;
+        let mut after: Option<String> = None;
+        loop {
+            let page = self.backend.list_page(&all, after.as_deref(), PAGE_KEYS).await?;
+            let mut proven = Vec::new();
+            for (key, _size) in page.entries {
+                let Some(name) = key.strip_prefix(&all).filter(|_| !key.starts_with(&keep)) else {
+                    continue;
+                };
+                report.checked += 1;
+                if let Some((directory, name)) = split_secret(name) {
+                    let secret = earlier.entry(directory.to_string()).or_default();
+                    let before = report.left();
+                    self.note_earlier(&key, name, secret, report).await?;
+                    left_by_others += report.left() - before;
+                } else if self.layout.is_epoch(name) {
+                    epoch = Some(key);
+                } else {
+                    match self.twin(&key, name).await? {
+                        Twin::Same => proven.push(key),
+                        Twin::Missing => report.missing.push(key),
+                        Twin::Different => report.conflicts.push(key),
+                        Twin::Unknown => report.skipped.push(key),
+                        Twin::Gone => {}
+                    }
+                }
+            }
+            report.delete(self.backend, &proven).await?;
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        if let Some(epoch) = epoch {
+            if report.left() == left_by_others {
+                report.delete(self.backend, &[epoch]).await?;
+            } else {
+                report.skipped.push(epoch);
+            }
+        }
+        Ok(earlier)
+    }
+
+    async fn twin(&self, key: &str, name: &str) -> Result<Twin> {
+        let entry = self
+            .layout
+            .split(name)
+            // No value starts with a `.`.
+            .filter(|_| !name.starts_with('.'))
+            .and_then(|(encoded, rest)| Some((indexed_value(self.from, encoded)?, rest)));
+        let Some((value, rest)) = entry else {
+            return Ok(Twin::Unknown);
+        };
+        let old = match self.read(key).await? {
+            Held::Entry(old) => old,
+            Held::Reservation => return Ok(Twin::Same),
+            Held::Nothing => return Ok(Twin::Gone),
+            Held::Unreadable => return Ok(Twin::Unknown),
+        };
+        Ok(match self.read(&self.hashed_key(&value, rest)).await? {
+            Held::Entry(new) if new == old => Twin::Same,
+            Held::Entry(_) | Held::Unreadable => Twin::Different,
+            Held::Nothing | Held::Reservation => Twin::Missing,
+        })
+    }
+
+    async fn note_earlier(
+        &self,
+        key: &str,
+        name: &str,
+        secret: &mut Earlier,
+        report: &mut UnhashedClearReport,
+    ) -> Result<()> {
+        if self.layout.is_epoch(name) {
+            secret.epoch = Some(key.to_string());
+            return Ok(());
+        }
+        let Some((_hash, rest)) = self.layout.split(name) else {
+            report.skipped.push(key.to_string());
+            secret.left = true;
+            return Ok(());
+        };
+        match self.read(key).await? {
+            Held::Entry(plain) => {
+                let print = fingerprint(rest, &plain);
+                *secret.excess.entry(print).or_default() += 1;
+                secret.entries.push((key.to_string(), print));
+            }
+            Held::Reservation => {
+                let unconfirmed = report.unconfirmed;
+                report.delete(self.backend, &[key.to_string()]).await?;
+                secret.left |= report.unconfirmed != unconfirmed;
+            }
+            Held::Nothing => {}
+            Held::Unreadable => {
+                report.skipped.push(key.to_string());
+                secret.left = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes what the hashed index has from the count of each earlier secret.
+    async fn compare_with_current(&self, earlier: &mut BTreeMap<String, Earlier>) -> Result<()> {
+        let current = self.segment.directory(self.root, self.kind);
+        let mut after: Option<String> = None;
+        loop {
+            let page = self.backend.list_page(&current, after.as_deref(), PAGE_KEYS).await?;
+            for (key, _size) in &page.entries {
+                let Some((hash, rest)) = key.strip_prefix(&current).and_then(|name| self.layout.split(name)) else {
+                    continue;
+                };
+                // One that a lookup wouldn't reach vouches for nothing.
+                if let Layout::Sharded(index, bits) = self.layout
+                    && index.key_named(hash, hash, bits) != *key
+                {
+                    continue;
+                }
+                let Held::Entry(plain) = self.read(key).await? else {
+                    continue;
+                };
+                let print = fingerprint(rest, &plain);
+                for secret in earlier.values_mut() {
+                    if let Some(excess) = secret.excess.get_mut(&print) {
+                        *excess -= 1;
+                    }
+                }
+            }
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// Deletes the entries of an earlier secret that the hashed index has as
+    /// many of. Of equal ones it can't tell which is missing, so it keeps them
+    /// all: deleting the surplus would make the next run find nothing wrong.
+    async fn clear_earlier(&self, secret: Earlier, report: &mut UnhashedClearReport) -> Result<()> {
+        let mut left = secret.left;
+        let mut proven = Vec::new();
+        for (key, print) in secret.entries {
+            if secret.excess.get(&print).is_some_and(|excess| *excess <= 0) {
+                proven.push(key);
+            } else {
+                report.missing.push(key);
+                left = true;
+            }
+        }
+        let unconfirmed = report.unconfirmed;
+        for keys in proven.chunks(PAGE_KEYS) {
+            report.delete(self.backend, keys).await?;
+        }
+        left |= report.unconfirmed != unconfirmed;
+        if let Some(epoch) = secret.epoch {
+            if left {
+                report.skipped.push(epoch);
+            } else {
+                report.delete(self.backend, &[epoch]).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How an old entry compares with its hashed one.
+enum Twin {
+    /// Also for an old key nobody holds, which needs none.
+    Same,
+    Missing,
+    Different,
+    /// The old key says nothing that could be looked for.
+    Unknown,
+    /// Deleted since the listing.
+    Gone,
+}
+
+/// Splits `name` into the directory of a hash secret and what follows it.
+fn split_secret(name: &str) -> Option<(&str, &str)> {
+    let (directory, rest) = name.split_once('/')?;
+    let generation = directory.strip_prefix(".h1")?;
+    let is_secret = generation.is_empty()
+        || generation
+            .strip_prefix('-')
+            .is_some_and(|number| number.parse::<u32>().is_ok());
+    is_secret.then_some((directory, rest))
+}

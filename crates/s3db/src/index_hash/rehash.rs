@@ -19,7 +19,9 @@
 //! 4. [`IndexHasher::complete_rehash`] makes it the bucket's secret.
 //!    [`IndexHasher::open`] returns it from then on: restart the application,
 //!    or hand it the new hasher, and let the writers back in.
-//! 5. `clear_unhashed` on each index deletes the entries of the old secret.
+//! 5. `clear_unhashed` on each index deletes the entries of the old secret,
+//!    except those that hold something the new one has fewer entries of. Best
+//!    done before the writers are back, since what they release counts too.
 //!
 //! Interrupted before step 4, nothing has changed for readers: do steps 3 and 4
 //! again, which only add what is missing, or [`IndexHasher::abandon_rehash`].

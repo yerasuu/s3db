@@ -1,7 +1,7 @@
 //! Moving an index that already has entries to [`Segment::Hashed`], in two
 //! steps that can each be run again: `copy_to_hashed` gives every entry of the
-//! old layout a hashed twin, and `clear_unhashed` deletes the old layout once
-//! the application reads the new one.
+//! old layout a hashed twin, and `clear_unhashed` deletes the old entries that
+//! have theirs, once the application reads the new layout.
 //!
 //! Between the two, readers of either layout find every entry. Writers have to
 //! be stopped from the copy until they use the hashed index: a value claimed or
@@ -20,8 +20,12 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::index::{IndexKey, SecondaryIndex, Segment};
 use crate::index_hash::IndexHasher;
 use crate::multi_index::MultiIndex;
-use crate::payload::SweepReport;
 use anyhow::{Context, Result, bail};
+
+pub(crate) mod clear;
+
+pub use clear::UnhashedClearReport;
+use clear::{Clear, Layout};
 
 /// Keys listed at a time.
 const PAGE_KEYS: usize = 1000;
@@ -41,8 +45,8 @@ pub struct HashedCopyReport {
     /// left as they are.
     pub conflicts: Vec<String>,
     /// Keys under the index's prefix that aren't entries of the old layout as
-    /// described, or don't open: not copied, and `clear_unhashed` would delete
-    /// them.
+    /// described, or don't open: not copied, and `clear_unhashed` leaves them
+    /// too.
     pub skipped: Vec<String>,
 }
 
@@ -105,18 +109,45 @@ impl SecondaryIndex {
         copy.run(backend, cipher, &known.key_bytes()).await
     }
 
-    /// Deletes every entry of this index that isn't under its hashed names:
-    /// the layout [`Self::copy_to_hashed`] copied from, and the entries of an
-    /// earlier secret after a rehash. Run it again until the report is
-    /// complete.
+    /// Deletes the entries of this index that aren't under its hashed names,
+    /// each only if the hashed index has it too. Run it again until the report
+    /// is complete, or until what it lists is known not to be needed.
+    ///
+    /// `known` is a value this index has now, as for [`Self::copy_to_hashed`],
+    /// and `from` the segment the old entries were made with. Take `known` from
+    /// the application's data: nothing stored tells a copy made with the wrong
+    /// segment from a right one, and it would find none of the values.
+    ///
+    /// - An entry of [`Segment::Raw`] or [`Segment::Base64`] is deleted when its
+    ///   value resolves here to the same. One released or claimed again since
+    ///   the application uses this index is kept and reported: don't copy again
+    ///   to make up for it, that would bring back what was released.
+    /// - An entry of an earlier secret, after a rehash or an abandoned one, doesn't
+    ///   say its value (and `from` doesn't matter for it). It is deleted when this
+    ///   index has at least as many entries that hold the same, so an index
+    ///   made again only in part keeps them. That says that none is missing by
+    ///   count, not which values they are of: resolve some more first.
     ///
     /// # Errors
     ///
-    /// When this index isn't hashed, when its [`IndexHasher`] isn't the
-    /// bucket's current one (see [`IndexHasher::ensure_current`]) or a rehash
-    /// is under way, and when the bucket can't be listed.
-    pub async fn clear_unhashed(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<SweepReport> {
-        clear_unhashed(backend, cipher, self.root, self.kind, &self.segment).await
+    /// Before anything is deleted: [`crate::ErrorKind::InvalidInput`] when this
+    /// index isn't hashed or `from` is, when `known` has no entry here, and when
+    /// it has an old one under the name of the segment that isn't `from`.
+    /// Also when its [`IndexHasher`] isn't the bucket's current one (see
+    /// [`IndexHasher::ensure_current`]) or a rehash is under way.
+    ///
+    /// When the bucket can't be read. What was deleted before that had its
+    /// hashed entry.
+    pub async fn clear_unhashed(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        from: Segment,
+        known: &(impl IndexKey + ?Sized),
+    ) -> Result<UnhashedClearReport> {
+        let index = (self.root, self.kind, &self.segment);
+        let clear = Clear::new(backend, cipher, index, &from, Layout::Flat(Shape::Pointers)).await?;
+        clear.run(&known.key_bytes()).await
     }
 }
 
@@ -138,19 +169,28 @@ impl MultiIndex {
         copy.run(backend, cipher, &known.key_bytes()).await
     }
 
-    /// [`SecondaryIndex::clear_unhashed`] for this index.
+    /// [`SecondaryIndex::clear_unhashed`] for the memberships of this index.
+    /// `known` is a value that has members now.
     ///
     /// # Errors
     ///
     /// As [`SecondaryIndex::clear_unhashed`].
-    pub async fn clear_unhashed(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<SweepReport> {
-        clear_unhashed(backend, cipher, &self.root, &self.kind, &self.segment).await
+    pub async fn clear_unhashed(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        from: Segment,
+        known: &(impl IndexKey + ?Sized),
+    ) -> Result<UnhashedClearReport> {
+        let index = (self.root.as_ref(), self.kind.as_ref(), &self.segment);
+        let clear = Clear::new(backend, cipher, index, &from, Layout::Flat(Shape::Memberships)).await?;
+        clear.run(&known.key_bytes()).await
     }
 }
 
 /// How the keys of an index go on after its prefix.
 #[derive(Clone, Copy)]
-enum Shape {
+pub(crate) enum Shape {
     /// `<value>.json`
     Pointers,
     /// `<value>/<member>.json`
@@ -229,7 +269,7 @@ impl<'a> HashedCopy<'a> {
                 let value = self
                     .shape
                     .split(name)
-                    .and_then(|(encoded, rest)| Some((self.value(encoded)?, rest)));
+                    .and_then(|(encoded, rest)| Some((indexed_value(self.from, encoded)?, rest)));
                 let Some((value, rest)) = value else {
                     report.skipped.push(key.clone());
                     continue;
@@ -254,10 +294,7 @@ impl<'a> HashedCopy<'a> {
         if self.has_entry(backend, cipher, old, self.from, known).await? {
             return Ok(());
         }
-        let other = match self.from {
-            Segment::Raw => Segment::Base64,
-            _ => Segment::Raw,
-        };
+        let other = self.other_segment();
         // The value itself stays out of the message, which may be logged: it is
         // what a hashed index hides.
         let (root, kind, from) = (self.root, self.kind, self.from);
@@ -275,6 +312,14 @@ impl<'a> HashedCopy<'a> {
              or a MultiIndex, and that the value is in it, written as the application passes it. An index with no \
              entries, or cleared already, has nothing to copy"
         );
+    }
+
+    /// The one `from` can be mistaken for.
+    fn other_segment(&self) -> Segment {
+        match self.from {
+            Segment::Raw => Segment::Base64,
+            _ => Segment::Raw,
+        }
     }
 
     /// Whether `value` has an entry in `old` under the name `segment` gives it.
@@ -351,22 +396,22 @@ impl<'a> HashedCopy<'a> {
         }
         Ok(())
     }
+}
 
-    /// The bytes that were indexed as `encoded`, `None` if it isn't a name the
-    /// old segment gives.
-    fn value(&self, encoded: &str) -> Option<Vec<u8>> {
-        if encoded.is_empty() {
-            return None;
+/// The bytes that were indexed as `encoded`, `None` if it isn't a name that
+/// `from` gives.
+fn indexed_value(from: &Segment, encoded: &str) -> Option<Vec<u8>> {
+    if encoded.is_empty() {
+        return None;
+    }
+    match from {
+        Segment::Raw => Some(encoded.as_bytes().to_vec()),
+        Segment::Base64 => {
+            use base64::Engine;
+            let value = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded).ok()?;
+            (!value.is_empty()).then_some(value)
         }
-        match self.from {
-            Segment::Raw => Some(encoded.as_bytes().to_vec()),
-            Segment::Base64 => {
-                use base64::Engine;
-                let value = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded).ok()?;
-                (!value.is_empty()).then_some(value)
-            }
-            Segment::Hashed(_) => None,
-        }
+        Segment::Hashed(_) => None,
     }
 }
 
@@ -420,51 +465,4 @@ async fn copy_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
     } else {
         Copied::Conflict
     })
-}
-
-/// Deletes what the index `root`/`kind` holds outside the directory of
-/// `segment`, which has to be the bucket's current hashed one.
-pub(crate) async fn clear_unhashed(
-    backend: &dyn Backend,
-    cipher: &Cipher,
-    root: &str,
-    kind: &str,
-    segment: &Segment,
-) -> Result<SweepReport> {
-    let Segment::Hashed(hasher) = segment else {
-        bail!("clear_unhashed: {root}/{kind} isn't a hashed index, this would delete all of it");
-    };
-    // With a secret that was replaced, or one not in use yet, the entries the
-    // application reads are the ones this would delete.
-    hasher.ensure_current(backend, cipher).await?;
-    if IndexHasher::rehash_pending(backend, cipher).await? {
-        bail!(
-            "clear_unhashed: a rehash is under way, and this would delete what it has made so far: complete or \
-             abandon it first"
-        );
-    }
-    let all = format!("{root}/{kind}/");
-    let keep = segment.directory(root, kind);
-    let mut report = SweepReport::default();
-    let mut after: Option<String> = None;
-    loop {
-        let page = backend.list_page(&all, after.as_deref(), PAGE_KEYS).await?;
-        let keys: Vec<String> = page
-            .entries
-            .into_iter()
-            .map(|(key, _size)| key)
-            .filter(|key| !key.starts_with(&keep))
-            .collect();
-        if !keys.is_empty() {
-            let outcome = backend.delete_many(&keys).await?;
-            report.attempted += keys.len();
-            report.confirmed += outcome.confirmed;
-        }
-        match page.next_after {
-            Some(next) => after = Some(next),
-            None => break,
-        }
-    }
-    report.remaining = report.attempted - report.confirmed.min(report.attempted);
-    Ok(report)
 }

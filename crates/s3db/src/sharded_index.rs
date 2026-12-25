@@ -61,11 +61,11 @@
 use crate::backend::{Backend, Cas, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
+use crate::hashed_copy::UnhashedClearReport;
+use crate::hashed_copy::clear::{Clear, Layout};
 use crate::index::Segment;
 use crate::metrics::{MetricsRecorder, escape_label_value};
-use crate::payload::{
-    SweepReport, decode, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, put_json,
-};
+use crate::payload::{decode, delete_confirmed, encode, get_json, get_json_uncached, list_all_keys, put_json};
 use crate::record_format::RecordFormat;
 use crate::reindex::{Entities, ReindexReport};
 use crate::shard::shard_of;
@@ -180,7 +180,7 @@ impl ShardedIndex {
         Ok(self.key_named(&name, placed_by, prefix_bits))
     }
 
-    fn key_named(&self, name: &str, placed_by: &str, prefix_bits: u8) -> String {
+    pub(crate) fn key_named(&self, name: &str, placed_by: &str, prefix_bits: u8) -> String {
         let shard = shard_of(placed_by, prefix_bits);
         format!("{}{name}.json", self.shard_prefix(shard, prefix_bits))
     }
@@ -600,17 +600,39 @@ impl ShardedIndex {
         Err(self.epoch_kept_changing())
     }
 
-    /// Deletes everything this index holds outside its hashed layout: the
-    /// shards and the epoch it had before it was hashed, and those of an
+    /// Deletes the claims this index holds outside its hashed layout, each only
+    /// if the hashed layout has it too, and the epoch records left without any:
+    /// those from before it was hashed, made with `from`, and those of an
     /// earlier secret after a rehash. A sharded index gets to its hashed layout
     /// through [`Self::reindex`], with writers stopped; this is the step after
-    /// the application reads it. Run it again until the report is complete.
+    /// the application reads it. `known` is a value claimed in this index now.
+    /// What is deleted and what is kept, as in
+    /// [`crate::SecondaryIndex::clear_unhashed`].
     ///
     /// # Errors
     ///
-    /// As [`crate::SecondaryIndex::clear_unhashed`].
-    pub async fn clear_unhashed(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<SweepReport> {
-        crate::hashed_copy::clear_unhashed(backend, cipher, &self.root, &self.kind, &self.segment).await
+    /// As [`crate::SecondaryIndex::clear_unhashed`], except that a `from` that
+    /// isn't the right one is no error: the claims are kept and reported.
+    /// [`crate::ErrorKind::Conflict`] while this index is being rebalanced.
+    pub async fn clear_unhashed(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        from: Segment,
+        known: &str,
+    ) -> Result<UnhashedClearReport> {
+        let (epoch, _etag) = self.stored_epoch(backend, cipher, Read::Uncached).await?;
+        if epoch.prev_prefix_bits.is_some() {
+            crate::error::fail!(
+                Conflict,
+                "clear_unhashed: {}/{} is being rebalanced, complete that first",
+                self.root,
+                self.kind
+            );
+        }
+        let index = (self.root.as_str(), self.kind.as_str(), &self.segment);
+        let clear = Clear::new(backend, cipher, index, &from, Layout::Sharded(self, epoch.prefix_bits)).await?;
+        clear.run(known.as_bytes()).await
     }
 
     /// Doubles `prefix_bits`, keeping the old layout (`prev_prefix_bits`)
@@ -883,6 +905,14 @@ fn open_entry(cipher: &Cipher, key: &str, sealed: &[u8]) -> Result<Stored> {
         }
         _ => crate::error::fail!(Corrupt, "{key} is invalid"),
     }
+}
+
+/// The value claimed at `key`, serialized, `None` for a reservation.
+pub(crate) fn open_claim(cipher: &Cipher, key: &str, sealed: &[u8]) -> Result<Option<Vec<u8>>> {
+    Ok(match open_entry(cipher, key, sealed)? {
+        Stored::Reserved => None,
+        Stored::Claim(claim) => Some(claim.value),
+    })
 }
 
 /// [`open_entry`] for an entry that is only going to be compared, never decoded.

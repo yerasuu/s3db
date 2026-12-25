@@ -825,12 +825,19 @@ The stored format doesn't change: tables, logs, history and deadlines of v0.7.x 
   rotation.
 - `SecondaryIndex::copy_to_hashed` and `MultiIndex::copy_to_hashed` copy the
   entries of an existing index to their hashed names, and `clear_unhashed` (also
-  on `ShardedIndex`) deletes the old layout afterwards. Both are safe to run
+  on `ShardedIndex`) deletes the old entries afterwards. Both are safe to run
   again after an interruption. The copy takes a value the index is known to have,
   and is refused with nothing written unless its entry is found under the name the
   segment given makes: with the wrong segment, or a mistyped root or kind, it would
   end without any error and find none of the values. Copying from `Segment::Raw` is
   also refused when every entry has a name that `Segment::Base64` could have given.
+- `clear_unhashed` takes the segment the old entries were made with and a known
+  value too. It fails with `InvalidInput`, with nothing deleted, unless the hashed
+  index has that value, and then deletes only the entries the hashed index has
+  with the same stored for them. The rest stay, listed in its
+  `UnhashedClearReport` as `missing`, `conflicts` or `skipped`. The entries of a
+  replaced secret, which don't say their value, are deleted only when the new
+  index has as many that hold the same.
 - `IndexHasher::begin_rehash`, `complete_rehash`, `abandon_rehash` and
   `rehash_pending` replace the secret, for after a data key leaked: the indexes
   are made again under the new one in a directory of their own (`.h1-2/`) while

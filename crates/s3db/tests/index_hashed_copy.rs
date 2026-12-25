@@ -83,6 +83,10 @@ fn roles(segment: Segment) -> MultiIndex {
     MultiIndex::new("users.index", "role", segment)
 }
 
+fn nicks(segment: Segment) -> ShardedIndex {
+    ShardedIndex::new("users.index", "nick", segment)
+}
+
 fn address(n: usize) -> String {
     format!("user{n}@example.org")
 }
@@ -130,9 +134,12 @@ async fn a_unique_index_is_copied_then_cleared_whatever_its_entries_hold() {
         assert!(again.is_complete(), "{again:?}");
         assert_eq!((again.checked, again.copied), (6, 0));
 
-        let cleared = new.clear_unhashed(&b, &c).await.unwrap();
+        let cleared = new
+            .clear_unhashed(&b, &c, plain.clone(), address(0).as_str())
+            .await
+            .unwrap();
         assert!(cleared.is_complete(), "{cleared:?}");
-        assert_eq!(cleared.confirmed, 6);
+        assert_eq!((cleared.checked, cleared.deleted), (6, 6));
         let keys = list_all_keys(&b, "users.index/").await.unwrap();
         assert_eq!(keys.len(), 6, "{keys:?}");
         for key in &keys {
@@ -143,7 +150,8 @@ async fn a_unique_index_is_copied_then_cleared_whatever_its_entries_hold() {
             new.resolve::<String>(&b, &c, &address(4)).await.unwrap().0.as_deref(),
             Some("u4")
         );
-        assert_eq!(new.clear_unhashed(&b, &c).await.unwrap().attempted, 0);
+        let again = new.clear_unhashed(&b, &c, plain, address(0).as_str()).await.unwrap();
+        assert!(again.is_complete() && again.checked == 0, "{again:?}");
     }
 }
 
@@ -429,7 +437,8 @@ async fn a_multi_index_is_copied_with_its_members_and_payloads() {
         assert_eq!(new.payload::<u32>(&b, &c, "admin", "team/eve").await.unwrap(), Some(5));
         assert_eq!(old.members(&b, &c, "guest").await.unwrap(), ["joe"]);
 
-        assert!(new.clear_unhashed(&b, &c).await.unwrap().is_complete());
+        let cleared = new.clear_unhashed(&b, &c, plain, "admin").await.unwrap();
+        assert!(cleared.is_complete() && cleared.deleted == 3, "{cleared:?}");
         assert!(old.members_unverified(&b, "admin").await.unwrap().is_empty());
         assert_eq!(new.members(&b, &c, "guest").await.unwrap(), ["joe"]);
         for key in list_all_keys(&b, "users.index/").await.unwrap() {
@@ -457,21 +466,24 @@ async fn copying_and_clearing_refuse_an_index_they_would_damage() {
         "a hash doesn't say its value"
     );
     for refused in [
-        plain.clear_unhashed(&b, &c).await,
-        roles(Segment::Base64).clear_unhashed(&b, &c).await,
-        ShardedIndex::new("users.index", "email", Segment::Raw)
-            .clear_unhashed(&b, &c)
+        plain.clear_unhashed(&b, &c, Segment::Raw, "ana").await,
+        roles(Segment::Base64)
+            .clear_unhashed(&b, &c, Segment::Base64, "ana")
             .await,
+        ShardedIndex::new("users.index", "email", Segment::Raw)
+            .clear_unhashed(&b, &c, Segment::Raw, "ana")
+            .await,
+        new.clear_unhashed(&b, &c, Segment::Hashed(h.clone()), "ana").await,
     ] {
-        assert!(refused.is_err());
+        assert_eq!(ErrorKind::of(&refused.unwrap_err()), ErrorKind::InvalidInput);
     }
 
     // While a rehash is under way, and with the secret it replaced.
     let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
-    assert!(new.clear_unhashed(&b, &c).await.is_err());
+    assert!(new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.is_err());
     assert!(
         emails(Segment::Hashed(next.clone()))
-            .clear_unhashed(&b, &c)
+            .clear_unhashed(&b, &c, Segment::Raw, "ana")
             .await
             .is_err()
     );
@@ -483,15 +495,15 @@ async fn copying_and_clearing_refuse_an_index_they_would_damage() {
     );
     IndexHasher::complete_rehash(&b, &c).await.unwrap();
     assert!(
-        new.clear_unhashed(&b, &c).await.is_err(),
+        new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.is_err(),
         "its entries are the old ones now"
     );
     assert_eq!(list_all_keys(&b, "users.index/").await.unwrap().len(), 3);
 
     // With the current one: the plain entry and the old generation go.
     let current = emails(Segment::Hashed(IndexHasher::open(&b, &c).await.unwrap()));
-    let cleared = current.clear_unhashed(&b, &c).await.unwrap();
-    assert!(cleared.is_complete() && cleared.confirmed == 2, "{cleared:?}");
+    let cleared = current.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+    assert!(cleared.is_complete() && cleared.deleted == 2, "{cleared:?}");
     let keys = list_all_keys(&b, "users.index/").await.unwrap();
     assert_eq!(keys.len(), 1, "{keys:?}");
     assert!(keys[0].starts_with("users.index/email/.h1-2/"), "{keys:?}");
@@ -524,7 +536,9 @@ async fn a_sharded_index_is_made_again_hashed_and_its_plain_layout_cleared() {
     let pointers = |name: &str, user: &User| Some((user.email.clone(), name.to_string()));
     let report = new.reindex(&b, &c, &USERS, pointers).await.unwrap();
     assert_eq!((report.entities, report.indexed), (12, 12), "{report:?}");
-    assert!(new.clear_unhashed(&b, &c).await.unwrap().is_complete());
+    let cleared = new.clear_unhashed(&b, &c, Segment::Base64, &address(3)).await.unwrap();
+    // The epoch record too.
+    assert!(cleared.is_complete() && cleared.deleted == 13, "{cleared:?}");
 
     let keys = list_all_keys(&b, "users.index/").await.unwrap();
     for key in &keys {
@@ -536,4 +550,245 @@ async fn a_sharded_index_is_made_again_hashed_and_its_plain_layout_cleared() {
         let found = new.resolve::<String>(&b, &c, &address(n)).await.unwrap().0;
         assert_eq!(found, Some(format!("u{n}")));
     }
+}
+
+/// Nothing had been copied, so the old entries were the only ones.
+#[tokio::test]
+async fn an_index_that_was_never_copied_is_not_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let hashed = Segment::Hashed(hasher(&b).await);
+    assert!(emails(Segment::Raw).claim_once(&b, &c, "ana", &1u32).await.unwrap());
+    roles(Segment::Raw).add_member(&b, &c, "admin", "ana").await.unwrap();
+    assert!(nicks(Segment::Raw).claim_once(&b, &c, "ana", &1u32).await.unwrap());
+    let before = list_all_keys(&b, "").await.unwrap();
+
+    for from in [Segment::Raw, Segment::Base64] {
+        for refused in [
+            emails(hashed.clone()).clear_unhashed(&b, &c, from.clone(), "ana").await,
+            emails(hashed.clone()).clear_unhashed(&b, &c, from.clone(), "").await,
+            roles(hashed.clone())
+                .clear_unhashed(&b, &c, from.clone(), "admin")
+                .await,
+            nicks(hashed.clone()).clear_unhashed(&b, &c, from.clone(), "ana").await,
+        ] {
+            let error = refused.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput);
+            assert!(!format!("{error:#}").contains("ana"), "{error:#}");
+        }
+    }
+    assert_eq!(list_all_keys(&b, "").await.unwrap(), before);
+}
+
+/// Each encoded name was hashed as if it were the value, so the copy is complete
+/// and no lookup finds it.
+#[tokio::test]
+async fn an_index_copied_with_the_wrong_segment_is_not_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let old = emails(Segment::Base64);
+    let new = emails(Segment::Hashed(hasher(&b).await));
+    for n in 0..3u32 {
+        let value = address(n as usize);
+        assert!(old.claim_once(&b, &c, &value, &n).await.unwrap());
+        let key = old.key(&value).unwrap();
+        let name = key.rsplit('/').next().unwrap().trim_end_matches(".json");
+        assert!(new.claim_once(&b, &c, name, &n).await.unwrap());
+    }
+    let known = address(0);
+    let error = new.clear_unhashed(&b, &c, Segment::Raw, &known).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput);
+
+    // Its lookup missed, so somebody could claim it again.
+    assert!(new.claim_once(&b, &c, &known, &9u32).await.unwrap());
+    let error = new.clear_unhashed(&b, &c, Segment::Raw, &known).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput);
+    assert!(format!("{error:#}").contains("Pass Segment::Base64"), "{error:#}");
+
+    let kept = new.clear_unhashed(&b, &c, Segment::Base64, &known).await.unwrap();
+    assert_eq!((kept.deleted, kept.missing.len(), kept.conflicts.len()), (0, 2, 1));
+    for n in 0..3u32 {
+        let found = old.resolve::<u32>(&b, &c, &address(n as usize)).await.unwrap().0;
+        assert_eq!(found, Some(n));
+    }
+}
+
+#[tokio::test]
+async fn only_the_entries_with_a_hashed_twin_are_cleared() {
+    for plain in [Segment::Raw, Segment::Base64] {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bucket(dir.path());
+        let c = cipher();
+        let old = emails(plain.clone());
+        let new = emails(Segment::Hashed(hasher(&b).await));
+        for value in ["ana", "joe", "eve", "bob"] {
+            assert!(old.claim_once(&b, &c, value, &1u32).await.unwrap());
+        }
+        let _ = new.copy_to_hashed(&b, &c, plain.clone(), "ana").await.unwrap();
+        new.release(&b, "joe").await.unwrap();
+        new.release(&b, "eve").await.unwrap();
+        assert!(new.claim_once(&b, &c, "eve", &2u32).await.unwrap());
+        // Written without the key, one of them under the name of an entry.
+        let forged = old.key("mallory").unwrap();
+        let stray = "users.index/email/0/nested.json".to_string();
+        let hidden = "users.index/email/.other/x.json".to_string();
+        for key in [&forged, &stray, &hidden] {
+            assert_eq!(b.put_cas(key, b"x".to_vec(), None).await.unwrap(), Cas::Ok);
+        }
+
+        let report = new.clear_unhashed(&b, &c, plain.clone(), "ana").await.unwrap();
+        assert!(!report.is_complete());
+        assert_eq!((report.checked, report.deleted, report.unconfirmed), (7, 2, 0));
+        assert_eq!(report.missing, [old.key("joe").unwrap()]);
+        assert_eq!(report.conflicts, [old.key("eve").unwrap()]);
+        let mut skipped = report.skipped.clone();
+        skipped.sort();
+        let mut expected = vec![forged, stray, hidden];
+        expected.sort();
+        assert_eq!(skipped, expected);
+        assert_eq!(old.resolve::<u32>(&b, &c, "joe").await.unwrap().0, Some(1));
+        assert_eq!(old.resolve::<u32>(&b, &c, "eve").await.unwrap().0, Some(1));
+
+        // Running it again insists on nothing.
+        let again = new.clear_unhashed(&b, &c, plain.clone(), "ana").await.unwrap();
+        assert_eq!((again.checked, again.deleted), (5, 0));
+        assert_eq!((&again.missing, &again.conflicts), (&report.missing, &report.conflicts));
+
+        let lists = [report.missing, report.conflicts, report.skipped].concat();
+        assert_eq!(b.delete_many(&lists).await.unwrap().confirmed, lists.len());
+        let last = new.clear_unhashed(&b, &c, plain, "ana").await.unwrap();
+        assert!(last.is_complete() && last.checked == 0, "{last:?}");
+    }
+}
+
+#[tokio::test]
+async fn memberships_without_their_hashed_twin_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let old = roles(Segment::Raw);
+    let new = roles(Segment::Hashed(hasher(&b).await));
+    for (role, member) in [("admin", "ana"), ("admin", "team/eve"), ("guest", "joe")] {
+        old.add_member(&b, &c, role, member).await.unwrap();
+    }
+    new.add_member(&b, &c, "admin", "ana").await.unwrap();
+
+    let report = new.clear_unhashed(&b, &c, Segment::Raw, "admin").await.unwrap();
+    assert_eq!(report.deleted, 1);
+    let kept = [("admin", "team/eve"), ("guest", "joe")].map(|(role, member)| old.entry_key(role, member).unwrap());
+    assert_eq!(report.missing, kept);
+    assert_eq!(old.members(&b, &c, "guest").await.unwrap(), ["joe"]);
+}
+
+/// A hash doesn't say its value, so entries of the old secret are told to be
+/// missing by what they hold.
+#[tokio::test]
+async fn a_rehash_that_left_entries_behind_is_not_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let first = Segment::Hashed(hasher(&b).await);
+    let (old, old_roles, old_nicks) = (emails(first.clone()), roles(first.clone()), nicks(first));
+    // Two of them hold the same.
+    for (value, id) in [("ana", 1u32), ("ana2", 1), ("joe", 2), ("eve", 3)] {
+        assert!(old.claim_once(&b, &c, value, &id).await.unwrap());
+        assert!(old_nicks.claim_once(&b, &c, value, &id).await.unwrap());
+        old_roles.add_member(&b, &c, value, "ana").await.unwrap();
+    }
+    old_nicks.begin_rebalance(&b, &c).await.unwrap();
+    old_nicks.complete_rebalance(&b, &c).await.unwrap();
+    IndexHasher::begin_rehash(&b, &c).await.unwrap();
+    let second = Segment::Hashed(IndexHasher::complete_rehash(&b, &c).await.unwrap());
+    let (new, new_roles, new_nicks) = (emails(second.clone()), roles(second.clone()), nicks(second));
+    let before = list_all_keys(&b, "").await.unwrap();
+    for refused in [
+        new.clear_unhashed(&b, &c, Segment::Raw, "ana").await,
+        new_roles.clear_unhashed(&b, &c, Segment::Raw, "ana").await,
+        new_nicks.clear_unhashed(&b, &c, Segment::Raw, "ana").await,
+    ] {
+        assert_eq!(ErrorKind::of(&refused.unwrap_err()), ErrorKind::InvalidInput);
+    }
+    assert_eq!(list_all_keys(&b, "").await.unwrap(), before);
+
+    for (value, id) in [("ana", 1u32), ("joe", 2)] {
+        assert!(new.claim_once(&b, &c, value, &id).await.unwrap());
+        assert!(new_nicks.claim_once(&b, &c, value, &id).await.unwrap());
+        new_roles.add_member(&b, &c, value, "ana").await.unwrap();
+    }
+    // Which of the two that hold the same is missing can't be told, now or in
+    // the next run.
+    for deleted in [1, 0] {
+        let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+        assert_eq!((report.deleted, report.missing.len()), (deleted, 3), "{report:?}");
+        let report = new_nicks.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+        assert_eq!((report.deleted, report.missing.len()), (deleted, 3), "{report:?}");
+        assert_eq!(report.skipped, ["users.index/nick/.h1/.shard-epoch.json"]);
+        let report = new_roles.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+        assert_eq!((report.deleted, report.missing.len()), (0, 4), "{report:?}");
+    }
+    for value in ["ana", "ana2", "eve"] {
+        assert!(old.resolve::<u32>(&b, &c, value).await.unwrap().0.is_some());
+        assert!(old_nicks.resolve::<u32>(&b, &c, value).await.unwrap().0.is_some());
+    }
+
+    for (value, id) in [("ana2", 1u32), ("eve", 3)] {
+        assert!(new.claim_once(&b, &c, value, &id).await.unwrap());
+        assert!(new_nicks.claim_once(&b, &c, value, &id).await.unwrap());
+        new_roles.add_member(&b, &c, value, "ana").await.unwrap();
+    }
+    for report in [
+        new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap(),
+        new_roles.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap(),
+        new_nicks.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap(),
+    ] {
+        assert!(report.is_complete(), "{report:?}");
+    }
+    for key in list_all_keys(&b, "users.index/").await.unwrap() {
+        assert!(key.contains("/.h1-2/"), "{key}");
+    }
+}
+
+/// Without its epoch record, the claims a sharded index has left can't be found.
+#[tokio::test]
+async fn a_sharded_index_made_again_in_part_keeps_the_rest_and_its_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let old = nicks(Segment::Base64);
+    for n in 0..8u32 {
+        assert!(old.claim_once(&b, &c, &address(n as usize), &n).await.unwrap());
+    }
+    old.begin_rebalance(&b, &c).await.unwrap();
+    old.complete_rebalance(&b, &c).await.unwrap();
+    let new = nicks(Segment::Hashed(hasher(&b).await));
+    for n in 0..5u32 {
+        assert!(new.claim_once(&b, &c, &address(n as usize), &n).await.unwrap());
+    }
+    new.begin_rebalance(&b, &c).await.unwrap();
+    let error = new
+        .clear_unhashed(&b, &c, Segment::Base64, &address(0))
+        .await
+        .unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict);
+    new.complete_rebalance(&b, &c).await.unwrap();
+
+    let wrong = new.clear_unhashed(&b, &c, Segment::Raw, &address(0)).await.unwrap();
+    assert_eq!((wrong.deleted, wrong.missing.len()), (0, 8), "{wrong:?}");
+
+    let report = new.clear_unhashed(&b, &c, Segment::Base64, &address(0)).await.unwrap();
+    assert_eq!((report.deleted, report.missing.len()), (5, 3), "{report:?}");
+    assert_eq!(report.skipped, ["users.index/nick/.shard-epoch.json"]);
+    for n in 5..8u32 {
+        let found = nicks(Segment::Base64)
+            .resolve::<u32>(&b, &c, &address(n as usize))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(found, Some(n));
+        assert!(new.claim_once(&b, &c, &address(n as usize), &n).await.unwrap());
+    }
+    let report = new.clear_unhashed(&b, &c, Segment::Base64, &address(0)).await.unwrap();
+    assert!(report.is_complete() && report.deleted == 4, "{report:?}");
 }

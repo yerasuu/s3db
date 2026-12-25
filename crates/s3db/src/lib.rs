@@ -98,7 +98,7 @@ pub use config::{BackendConfig, LocalEngine, LocalParams, R2Params, S3Params};
 pub use error::ErrorKind;
 pub use fingerprint::BucketFingerprint;
 pub use gc::{GcConfig, GcReport};
-pub use hashed_copy::HashedCopyReport;
+pub use hashed_copy::{HashedCopyReport, UnhashedClearReport};
 pub use health::HealthProbe;
 pub use index::{IndexKey, SecondaryIndex, Segment};
 pub use index_hash::{INDEX_HASH_KEY, IndexHasher};

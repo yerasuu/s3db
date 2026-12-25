@@ -184,12 +184,14 @@ create another.
 
 An index that already has entries moves in two steps, with its writers stopped: `copy_to_hashed`, on the hashed
 `SecondaryIndex` or `MultiIndex`, copies every entry to its hashed name, and once the application reads the hashed
-index, `clear_unhashed` deletes the old ones. Both can be run again after an interruption.
+index, `clear_unhashed` deletes the old ones that have their copy. Both can be run again after an interruption.
 
 ```rust
 let by_email = SecondaryIndex::new("users.index", "email", Segment::Hashed(hasher));
 // The segment the entries have now, and a value one of them is known to have.
 let report = by_email.copy_to_hashed(&backend, &cipher, Segment::Raw, "ana@example.org").await?;
+// Later, with the same two:
+let report = by_email.clear_unhashed(&backend, &cipher, Segment::Raw, "ana@example.org").await?;
 ```
 
 Nothing stored says how the names were made, and with the wrong segment every value would be hashed wrong and every
@@ -208,6 +210,17 @@ The copy leaves the old entries as they were. Before `clear_unhashed`, which can
 
 If a lookup misses, don't clear: the old index is intact, and what the copy made is all under `<root>/<kind>/.h1/`
 (`.h1-<n>/` after a rehash). Make the hashed index with `reindex` instead, once that directory is emptied.
+
+`clear_unhashed` deletes nothing unless the hashed index has the known value, and then only the entries whose value it
+has with the same stored for it. The others are left and listed in the report: `missing` (never copied, or released
+since), `conflicts` (it has the value with something else) and `skipped` (not entries of this index, or they don't
+open). Don't run the copy again for a value released since, which would bring it back. Once you know that none is
+needed, pass the lists to `Backend::delete_many`.
+
+After a rehash, the old entries don't say their value. They are deleted when the new index has at least as many that
+hold the same, and otherwise all of those are listed in `missing`; `from` doesn't matter for them. Equal counts don't
+prove that the values are the same ones, so resolve several first, and clear before the writers are back if you can: a
+release since then keeps the old entries that hold the same.
 
 A `ShardedIndex` is made again with `reindex` instead, then `clear_unhashed`. The old names stay in the provider's logs
 and in the old versions of a versioned bucket.
