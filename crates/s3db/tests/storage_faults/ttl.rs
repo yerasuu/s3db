@@ -935,8 +935,8 @@ async fn a_deadline_set_again_is_met_without_conditional_deletes() {
     }
 }
 
-/// A store without conditional deletes that is allowed to delete entries, as with
-/// `S3Params::allow_unconditional_delete`.
+/// A store without conditional deletes for the records of an expiry but not for the
+/// entries, as R2 and MinIO are.
 #[derive(Debug)]
 struct DeletesEntriesOnly(NoConditionalDelete);
 

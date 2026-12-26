@@ -3,7 +3,7 @@
 //! repo configs, server settings, ...) turned out to need, previously
 //! hand-written once per entity.
 
-use crate::backend::{Backend, Cas, delete_entry, is_permanent};
+use crate::backend::{Backend, Cas, delete_marking, is_permanent};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
@@ -434,7 +434,7 @@ async fn purge_generation(
     let key = &collection.key(name)?;
     let mut refusal = None;
     if let Some(deleted) = deleted {
-        match delete_entry(backend, key, deleted.etag).await {
+        match delete_marking(backend, key, deleted.etag).await {
             Ok(Cas::Ok) => return Ok(Retried::Settled),
             Ok(Cas::Conflict) => {}
             // Nothing was deleted, and it doesn't say whether there was anything to
@@ -470,7 +470,7 @@ async fn purge_generation(
         }
     }
     // On a conflict it is somebody else's by now, or gone: the next retry looks.
-    Ok(match delete_entry(backend, key, &current).await? {
+    Ok(match delete_marking(backend, key, &current).await? {
         Cas::Ok => Retried::Settled,
         Cas::Conflict => Retried::Owed,
     })
@@ -1362,10 +1362,8 @@ impl Collection {
     /// When the entry can't be read, can't be decrypted or can't be archived,
     /// or when the tombstone can't be written: nothing was deleted then. Also
     /// when other writers keep winning the race, or when the backend refuses
-    /// the delete in a way no retry fixes -- a backend without
-    /// [`Backend::delete_cas`] among them, unless
-    /// [`crate::S3Params::allow_unconditional_delete`] is set. Such a refusal
-    /// leaves the entry as it was and its tombstone `Pending`, so
+    /// the delete in a way no retry fixes -- one from outside this crate
+    /// without [`Backend::delete_cas`] among them. Such a refusal leaves the entry as it was and its tombstone `Pending`, so
     /// [`crate::key_rotation::reencrypt`] skips the entry until the delete is
     /// settled: by [`Self::restore`], by writing a new value, or by
     /// [`crate::gc::sweep`] once the backend can delete.
@@ -1506,7 +1504,7 @@ impl Collection {
             return Ok(SoftPurge::Raced);
         }
 
-        let deleted = delete_entry(backend, &key, etag).await;
+        let deleted = delete_marking(backend, &key, etag).await;
         // The entry was there after its tombstone was stored, so this delete is
         // later than all of those listed. Whether or not it landed, `restore` is
         // to undo this one, and with no other left there is one object per name.

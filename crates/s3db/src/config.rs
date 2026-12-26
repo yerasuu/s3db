@@ -52,23 +52,13 @@ pub struct S3Params {
     /// either way.
     #[serde(default)]
     pub allow_insecure_http: bool,
-    /// Lets entries and blobs be deleted on an endpoint that ignores `If-Match` on
-    /// `DELETE`, as MinIO does and R2 may. Off by default: every such delete is an
-    /// error there. Where the endpoint honours the condition this changes nothing.
+    /// Has no effect, and is only accepted so that a config that sets it still loads.
     ///
-    /// With it, the object is looked at again and, if it is still the version to be
-    /// deleted, deleted with a plain request. **A write that lands between those two
-    /// requests is lost**, although it was reported as successful: the new value is
-    /// deleted with the old one, and unlike the old one it isn't archived, so
-    /// [`crate::Collection::restore`] can't bring it back. Nothing reports it. Set
-    /// this only if nobody writes to a name while it is being deleted or expires, or
-    /// if losing that write is acceptable.
-    ///
-    /// It covers [`crate::Collection::delete`], `delete_without_archive` and
-    /// `retry_pending_purge`, [`crate::Blob::delete`], [`crate::ttl::expire_due`], and
-    /// [`crate::gc::sweep`] when it finishes a delete, also one that failed before this
-    /// was set. It doesn't cover the rebalance of a [`crate::ShardedIndex`] nor direct
-    /// calls to [`crate::Backend::delete_cas`], which stay errors.
+    /// It let entries and blobs be deleted with a plain request on an endpoint that
+    /// ignores `If-Match` on `DELETE` (R2, MinIO), at the cost of losing a write that
+    /// landed right before. There the object is now replaced, with `If-Match`, by a marker
+    /// of 20 bytes that this driver takes for no object, which loses none and needs no
+    /// permission.
     #[serde(default)]
     pub allow_unconditional_delete: bool,
 }
@@ -89,8 +79,7 @@ impl S3Params {
         }
     }
 
-    /// Sets [`Self::allow_unconditional_delete`], which can lose a write: read there
-    /// what it costs.
+    /// Sets [`Self::allow_unconditional_delete`], which has no effect.
     #[must_use]
     pub fn with_allow_unconditional_delete(mut self, allow_unconditional_delete: bool) -> Self {
         self.allow_unconditional_delete = allow_unconditional_delete;
@@ -128,9 +117,7 @@ pub struct R2Params {
     pub account_id: String,
     pub access_key_id: String,
     pub secret_access_key: Secret,
-    /// As [`S3Params::allow_unconditional_delete`], at the same cost: **a write that
-    /// lands while its name is being deleted can be lost.** Cloudflare doesn't list
-    /// conditional deletes as supported, so expect to need this on R2.
+    /// Has no effect: see [`S3Params::allow_unconditional_delete`].
     #[serde(default)]
     pub allow_unconditional_delete: bool,
 }
@@ -151,8 +138,7 @@ impl R2Params {
         }
     }
 
-    /// Sets [`Self::allow_unconditional_delete`], which can lose a write: read there
-    /// what it costs.
+    /// Sets [`Self::allow_unconditional_delete`], which has no effect.
     #[must_use]
     pub fn with_allow_unconditional_delete(mut self, allow_unconditional_delete: bool) -> Self {
         self.allow_unconditional_delete = allow_unconditional_delete;

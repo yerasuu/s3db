@@ -106,7 +106,7 @@ let per_shard: Vec<usize> = hot.occupancy(b, &cipher, &InMemoryMetrics::default(
 hot.release(b, &cipher, "evt-1").await?;
 ```
 
-Rebalancing needs [conditional deletes](configuration-and-backends.md#conditional-deletes). Behind a cache, `resolve`
+Rebalancing works on every built-in driver; a `Backend` of your own needs `delete_cas` for it. Behind a cache, `resolve`
 can lag another process by up to the cache TTL.
 
 ## Range queries

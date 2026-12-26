@@ -20,7 +20,7 @@ use s3db::{BackendConfig, R2Params, S3Params, build_backend};
 
 for text in [
     "driver = \"r2\"\nbucket = \"b\"\naccount_id = \"a\"\naccess_key_id = \"k\"\nsecret_access_key = \"s\"",
-    "driver = \"s3\"\nbucket = \"b\"\nendpoint_url = \"http://localhost:9000\"\npath_style = true\nallow_insecure_http = true\nallow_unconditional_delete = true\naccess_key_id = \"k\"\nsecret_access_key = \"s\"",
+    "driver = \"s3\"\nbucket = \"b\"\nendpoint_url = \"http://localhost:9000\"\npath_style = true\nallow_insecure_http = true\naccess_key_id = \"k\"\nsecret_access_key = \"s\"",
     "driver = \"local\"\nbucket = \"/var/lib/app\"\nengine = \"redb\"",
 ] {
     let config: BackendConfig = toml::from_str(text)?;
@@ -31,7 +31,7 @@ for text in [
 let mut params = S3Params::new("b", "k", "s".to_string().into());
 params.region = Some("eu-west-1".into());
 let s3 = BackendConfig::S3(params);
-let r2 = R2Params::new("b", "account", "k", "s".to_string().into()).with_allow_unconditional_delete(true);
+let r2 = R2Params::new("b", "account", "k", "s".to_string().into());
 ```
 
 ### `s3` parameters
@@ -43,9 +43,9 @@ let r2 = R2Params::new("b", "account", "k", "s".to_string().into()).with_allow_u
 | `endpoint_url` | none (AWS) | for another S3-compatible server |
 | `path_style` | `false` | path-style addressing |
 | `allow_insecure_http` | `false` | required for an `http://` endpoint |
-| `allow_unconditional_delete` | `false` | see [conditional deletes](#conditional-deletes) |
+| `allow_unconditional_delete` | `false` | no effect; accepted so that a config that sets it loads |
 
-`r2` takes `bucket`, `account_id`, `access_key_id`, `secret_access_key` and `allow_unconditional_delete`.
+`r2` takes `bucket`, `account_id`, `access_key_id`, `secret_access_key` and `allow_unconditional_delete` (no effect).
 
 ### `local` parameters and engines
 
@@ -114,20 +114,19 @@ Neither engine is for a directory shared between machines (NFS and the like).
 endpoint honours `If-Match` on `DELETE` (writing and removing a small object under `.conf/s3-delete-probe/`). Where it
 doesn't:
 
-- `Collection::delete`, `Blob::delete`, `ttl::expire_due`, `ShardedIndex::begin_rebalance` and `Backend::delete_cas`
-  return an error. A refused `Collection::delete` leaves the entry, plus a tombstone marked `Pending` that
-  `gc::sweep` retries and that makes `reencrypt` skip the entry. Settle it with `restore`, a new write, or the flag
-  below followed by `gc::sweep`.
-- With `allow_unconditional_delete = true` the driver reads the object again and deletes it with a plain request.
-  **A write landing between those two requests is lost, with no error and no archived copy.** Rebalancing and direct
-  `delete_cas` calls still fail.
-- What the crate has to undo or release by itself (the keys of a failed `txn::run`, the locks of `run_update`, index
-  claims) needs no flag and loses no write. The object is replaced, with `If-Match`, by a **marker**: the 20 bytes
-  `s3db deleted object` and a newline. The `s3`/`r2` drivers take it for no object: reads don't find it, listings leave
-  it out and a create replaces it.
-  - Markers stay until their key is created again: one small object for each key released, a lock for every key ever
-    given to `run_update` among them. Such a release is a `PUT` where a `DELETE` would do, and creating over a marker
-    takes two `PUT`s and a `HEAD`.
+- What the crate deletes at a key that is used again is replaced, with `If-Match`, by a **marker**: the 20 bytes
+  `s3db deleted object` and a newline. That covers entries and blobs (`delete`, `expire_due`, `gc::sweep`), the keys of
+  a failed `txn::run`, the locks of `run_update` and index claims, moved ones included. So a write that lands meanwhile
+  is never deleted unseen. The `s3`/`r2` drivers take a marker for no object: reads don't find it, listings leave it
+  out and a create replaces it.
+- A direct call to `Backend::delete_cas` returns an error and deletes nothing.
+- What markers cost:
+  - They stay until their key is created again: one small object for each entry deleted, each key released, and a lock
+    for every key ever given to `run_update`. Such a delete is a `PUT`, and creating over a marker takes two `PUT`s and
+    a `HEAD`.
+  - A listing still goes through them. With endpoints whose etags aren't the MD5 of the body it also takes a `HEAD` and
+    a `GET` for each.
+  - On MinIO, one at `a` keeps `a/b` out of listings, as an object there does.
   - s3db 0.7.x reads a marker as a damaged object, and other tools list it. To clean up, stop every process that uses
     the bucket and delete the objects with exactly that body.
 

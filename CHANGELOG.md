@@ -42,10 +42,13 @@ differently. The sections further down give the detail.
 6. Rename the keys of your config files (table below), and decide on the new defaults:
    history is kept and grows without bound, expired entries are kept (`soft`), and the
    cache is bounded.
-7. If your code builds or matches enum variants with named fields (`EncryptionMode::Enabled`,
+7. On R2 and MinIO, look for the deletes that 0.7.x refused (`list_tombstones`, `Pending`):
+   the first `gc::sweep` of this release carries them out if the entry hasn't been written
+   since. `restore` the names you want to keep.
+8. If your code builds or matches enum variants with named fields (`EncryptionMode::Enabled`,
    `CacheBacking::Disk`, `BatchOp::Put` and others), change it to their constructors and to
    patterns with `..`: the table is in Compile errors, under "Types and attributes".
-8. On MinIO, look for hidden entries before you next forget a key: those with a name such
+9. On MinIO, look for hidden entries before you next forget a key: those with a name such
    as `par.json/kid`, that is, with a part before a `/` that ends in `.json` or in the
    suffix of the collection. MinIO stops listing them once `par` exists, so no backup,
    migration or `reencrypt` has seen them. If a key was forgotten already, they can only
@@ -127,11 +130,11 @@ back**:
   entries, going back means building the indexes again.
 - **Spool**: writes set aside as impossible go to its `rejected` directory, which 0.7.x
   doesn't look at.
-- **Markers** on stores without conditional deletes (R2, MinIO): the keys of an undone
-  transaction, freed locks and released index claims hold the 20 bytes
-  `s3db deleted object` and a newline, which counts as no object. For 0.7.x the object is
-  damaged: it can't read or create such a key. Before going back, stop every process and
-  delete the objects with that body.
+- **Markers** on stores without conditional deletes (R2, MinIO): deleted entries and
+  blobs, the keys of an undone transaction, freed locks and released index claims hold the
+  20 bytes `s3db deleted object` and a newline, which counts as no object. For 0.7.x the
+  object is damaged: it can't read or create such a key. Before going back, stop every
+  process and delete the objects with that body.
 
 To go back: stop every process of this release, deliver its queued writes with
 `recover_pending`, finish its transactions, migrations and restores, flush and close LSM
@@ -388,7 +391,7 @@ These compile and then do something else. Check each one that applies.
 **On MinIO**
 
 - `key_rotation::forget_key` always refuses, with `ErrorKind::Refused`. Run
-  `scan_key_usage`, look for hidden entries (point 8 of "Before you upgrade") and call
+  `scan_key_usage`, look for hidden entries (point 9 of "Before you upgrade") and call
   `forget_key_unchecked`.
 - New entries, blobs and index members with a name such as `par.json/kid` are refused.
   See Security for both.
@@ -401,7 +404,8 @@ These compile and then do something else. Check each one that applies.
   bucket has opened with one. See Security.
 - `gc::sweep` with `history_max_age` also prunes archived versions that have no time record.
 - On a store without conditional deletes (R2, MinIO) old tombstones are now removed, so `restore`
-  no longer works after `tombstone_purge_age`, and `ShardedIndex` rebalances are refused.
+  no longer works after `tombstone_purge_age`. Entries and blobs can be deleted there, and
+  a `ShardedIndex` rebalanced: see Security and Indexes.
 
 **Binaries and local engines**
 
@@ -739,8 +743,12 @@ These compile and then do something else. Check each one that applies.
   - Markers are 20 bytes and stay until their key is created again, at the cost of one
     `PUT` for each release, and of a `HEAD` and a second `PUT` to create over one. Any create
     that conflicts takes one more `HEAD`, on every endpoint. See "Storage format changes".
-  - Not covered: a `Backend` of your own that doesn't implement `delete_cas`, and deletes
-    of entries and blobs under `allow_unconditional_delete`, which accepts that loss.
+  - Entries and blobs are deleted that way too, by `Collection::delete`,
+    `delete_without_archive`, `retry_pending_purge`, `Blob::delete`, `expire_due` and
+    `gc::sweep`. Since v0.7.0 those were an error there. A write that lands meanwhile is
+    kept, or archived and deleted in turn.
+  - Not covered: a `Backend` of your own that doesn't implement `delete_cas`. Direct calls
+    to `Backend::delete_cas` still fail on those endpoints.
 
 - `WriteCoalescer::write` returned before anything was stored: the value was lost if the
   process died first, and its flush overwrote what other processes had stored, however much
@@ -1286,8 +1294,8 @@ These compile and then do something else. Check each one that applies.
 - `gc::sweep` no longer prunes a version that is replaced while it runs, if an
   earlier attempt to replace it had failed longer than `history_max_age` ago. A
   `ReadSnapshot` opened in between lost it and answered with the newer value.
-- TTL: an entry whose delete the store refuses, as every one is on an endpoint
-  without conditional deletes (expect it on R2), or that other writers kept
+- TTL: an entry whose delete the store refuses, as every one was in v0.7 on an endpoint
+  without conditional deletes, or that other writers kept
   changing, no longer stays claimed by the sweep. `set_expiry` refused it from then
   on, and one rewritten meanwhile lost its deadline and never expired. It now gets
   its deadline back, also if an older version left it claimed, and every sweep
@@ -1463,19 +1471,9 @@ These compile and then do something else. Check each one that applies.
   something is missing: the file, the bytes, and how many acknowledged writes were
   there if the log says. It changes nothing in the log. A write lost in a gap may
   have replaced or deleted any of the rows returned.
-- `S3Params::allow_unconditional_delete` and `R2Params::allow_unconditional_delete`
-  (`allow_unconditional_delete = true` in a config file, or
-  `with_allow_unconditional_delete`), off by default, let entries and blobs be deleted
-  on an endpoint that ignores `If-Match` on `DELETE` (R2, MinIO), which has been an
-  error since v0.7.0. The object is looked at again and then deleted with a plain
-  request. **A write that lands between those two requests is lost without an error**,
-  and can't be restored: don't set it if others may write to a name while it is being
-  deleted or expires.
-  - It covers `Collection::delete`, `delete_without_archive`, `retry_pending_purge`,
-    `Blob::delete`, `expire_due`, and `gc::sweep` when it finishes a delete, including
-    those that failed before it was set. Rebalancing a `ShardedIndex` and direct
-    calls to `Backend::delete_cas` still fail there.
-  - Where the endpoint honours the condition, the conditional delete is still used.
+- `S3Params::allow_unconditional_delete` and `R2Params::allow_unconditional_delete` are
+  accepted and have no effect: nothing has to be allowed for entries and blobs to be deleted
+  on R2 and MinIO.
 - The REST browser answers 400, 404, 409 or 503 when the class of a failure
   (`ErrorKind`) says so, instead of 500 for every one. The body stays a fixed
   text that names nothing stored.
@@ -1541,12 +1539,12 @@ These compile and then do something else. Check each one that applies.
 
 ### Indexes
 
-- `ShardedIndex::begin_rebalance`, and `maybe_rebalance` once a shard is over the
-  threshold, fail with `ErrorKind::Refused` on a store without conditional deletes
-  (R2, MinIO) and change nothing. The rebalance they started there could never be
-  completed, and every claim and miss looked in both layouts from then on. Each
-  start makes one more request. A rebalance already in flight there stays so, with
-  every entry reachable.
+- `ShardedIndex` can be rebalanced on stores without conditional deletes (R2, MinIO). A
+  rebalance could be started there and never completed, and every claim and miss looked in
+  both layouts from then on; `complete_rebalance` finishes it now. On a `Backend` of your
+  own without `delete_cas`, `begin_rebalance`, and `maybe_rebalance` once a shard is over
+  the threshold, fail with `ErrorKind::Refused` and change nothing. Each start makes one
+  more request.
 - `Segment::Hashed(IndexHasher)` names index entries by a keyed hash of their
   value (HMAC-SHA256), so that a listing of the bucket no longer shows the indexed
   values, nor their lengths but in blocks of 256 bytes. It works on

@@ -1464,6 +1464,7 @@ async fn the_shell_leaves_nothing_of_its_own_in_the_spool() {
     assert!(ok, "{applied}");
 }
 
+/// Has no effect any more.
 const PLAIN_DELETES: &str = "allow_unconditional_delete = true";
 static USERS: Collection = Collection::new("users");
 const ENTRY: &str = "users/a.json";
@@ -1485,173 +1486,173 @@ async fn user(s3: &dyn Backend, cipher: &Cipher) -> Option<u32> {
 }
 
 #[tokio::test]
-async fn an_entry_is_deleted_without_conditional_deletes_only_if_allowed() {
+async fn an_entry_is_deleted_without_conditional_deletes() {
     for endpoint in [Endpoint::DeletesAnyway, Endpoint::RefusesConditionalDelete] {
-        for settings in ["", "allow_unconditional_delete = false"] {
+        for settings in ["", PLAIN_DELETES] {
             let (fake, s3, cipher) = one_user(endpoint, settings).await;
-            let err = USERS.delete(&s3, &cipher, "a").await.unwrap_err();
-            assert_eq!(ErrorKind::of(&err), ErrorKind::Refused, "{:#}", err);
-            assert!(format!("{err:#}").contains("no conditional delete"), "{err:#}");
-            assert!(!USERS.retry_pending_purge(&s3, &cipher, "a").await.unwrap());
+            let state = USERS.delete(&s3, &cipher, "a").await.unwrap();
+            assert_eq!(state, PurgeState::Purged);
+            assert_eq!(user(&s3, &cipher).await, None);
+            assert_eq!(USERS.list_names(&s3).await.unwrap(), Vec::<String>::new());
+            USERS.restore::<u32>(&s3, &cipher, "a").await.unwrap();
             assert_eq!(user(&s3, &cipher).await, Some(1));
-            assert_eq!(fake.count(&format!("DELETE {ENTRY}")), 0);
-            assert_eq!(fake.count("HEAD"), 0);
+            assert_eq!(
+                USERS.delete_without_archive(&s3, &cipher, "a").await.unwrap(),
+                PurgeState::Purged
+            );
+            assert_eq!(user(&s3, &cipher).await, None);
+            assert_eq!(
+                fake.count(&format!("DELETE {ENTRY}")),
+                0,
+                "a plain one can lose a write"
+            );
         }
-
-        let (fake, s3, cipher) = one_user(endpoint, PLAIN_DELETES).await;
-        let state = USERS.delete(&s3, &cipher, "a").await.unwrap();
-        assert_eq!(state, PurgeState::Purged);
-        assert_eq!(user(&s3, &cipher).await, None);
-        assert_eq!(fake.count(&format!("DELETE {ENTRY}")), 1);
-        USERS.restore::<u32>(&s3, &cipher, "a").await.unwrap();
-        assert_eq!(user(&s3, &cipher).await, Some(1));
-        assert_eq!(
-            USERS.delete_without_archive(&s3, &cipher, "a").await.unwrap(),
-            PurgeState::Purged
-        );
-        assert_eq!(user(&s3, &cipher).await, None);
     }
 }
 
-/// The condition closes the window that the setting accepts, so it is used
-/// wherever there is one.
+/// Whenever it lands, a newer value is found, archived and deleted in turn, not lost
+/// with the older one.
 #[tokio::test]
-async fn allowing_plain_deletes_changes_nothing_where_the_etag_is_checked() {
-    let (fake, s3, cipher) = one_user(Endpoint::Aws, PLAIN_DELETES).await;
-    let newer = cipher.seal(ENTRY, b"2", CompressionStrategy::None).unwrap();
-    fake.next(&format!("DELETE {ENTRY}"), Mishap::Write(newer));
-    assert_eq!(USERS.delete(&s3, &cipher, "a").await.unwrap(), PurgeState::Purged);
-    assert_eq!(fake.count("HEAD"), 0);
-    assert_eq!(fake.count(&format!("DELETE {ENTRY}")), 2, "the first was refused");
-    let versions = USERS.list_versions(&s3, "a").await.unwrap();
-    assert_eq!(versions.len(), 2, "both values were archived: {versions:?}");
-}
-
-/// Only a write between the last look and the delete is lost. One before it is
-/// archived and deleted in turn, as with a conditional delete.
-#[tokio::test]
-async fn a_plain_delete_looks_at_the_entry_again_first() {
-    for (lands_before, archived) in [("HEAD", 2), ("DELETE", 1)] {
-        let (fake, s3, cipher) = one_user(Endpoint::DeletesAnyway, PLAIN_DELETES).await;
-        let newer = cipher.seal(ENTRY, b"2", CompressionStrategy::None).unwrap();
-        fake.next(&format!("{lands_before} {ENTRY}"), Mishap::Write(newer));
-        assert_eq!(USERS.delete(&s3, &cipher, "a").await.unwrap(), PurgeState::Purged);
-        assert_eq!(user(&s3, &cipher).await, None);
-        assert_eq!(fake.count(&format!("DELETE {ENTRY}")), 1, "{lands_before}");
-        let versions = USERS.list_versions(&s3, "a").await.unwrap();
-        assert_eq!(versions.len(), archived, "{lands_before}: {versions:?}");
+async fn a_value_stored_right_before_its_entry_is_deleted_is_not_lost() {
+    for (endpoint, request) in [(Endpoint::Aws, "DELETE"), (Endpoint::DeletesAnyway, "PUT")] {
+        for settings in ["", PLAIN_DELETES] {
+            let (fake, s3, cipher) = one_user(endpoint, settings).await;
+            let newer = cipher.seal(ENTRY, b"\x02", CompressionStrategy::None).unwrap();
+            fake.next(&format!("{request} {ENTRY}"), Mishap::Write(newer));
+            assert_eq!(USERS.delete(&s3, &cipher, "a").await.unwrap(), PurgeState::Purged);
+            assert_eq!(user(&s3, &cipher).await, None);
+            let versions = USERS.list_versions(&s3, "a").await.unwrap();
+            assert_eq!(versions.len(), 2, "both values were archived: {versions:?}");
+            USERS.restore::<u32>(&s3, &cipher, "a").await.unwrap();
+            assert_eq!(user(&s3, &cipher).await, Some(2));
+        }
     }
 }
 
-/// Sent again blindly, it would delete what was created in the meantime.
+/// Deleted unseen, it would leave its parts behind with nothing that names them.
 #[tokio::test]
-async fn a_plain_delete_without_a_reply_is_not_repeated_without_looking() {
-    let (fake, s3, cipher) = one_user(Endpoint::DeletesAnyway, PLAIN_DELETES).await;
-    fake.next(&format!("DELETE {ENTRY}"), Mishap::LoseReply);
+async fn a_blob_stored_right_before_the_older_one_is_deleted_leaves_no_parts() {
+    const FILES: Blob = Blob::new("files");
+    const MANIFEST: &str = "files/f.json";
+    let (fake, s3) = Fake::start(Endpoint::DeletesAnyway).await;
+    let cipher = Arc::new(test_cipher());
+    assert_eq!(FILES.put(&*s3, &cipher, "f", b"old", None).await.unwrap(), Cas::Ok);
+    let (_, etag) = FILES.get(&s3, &cipher, "f").await.unwrap();
+    let old = fake.objects.lock().unwrap()[MANIFEST].clone();
+    let put = FILES.put(&*s3, &cipher, "f", b"new", etag.as_deref()).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+    let new = fake.objects.lock().unwrap().insert(MANIFEST.to_string(), old).unwrap();
+
+    fake.next(&format!("PUT {MANIFEST}"), Mishap::Write(new.0));
+    assert!(FILES.delete(&*s3, &cipher, "f").await.unwrap().is_complete());
+    assert_eq!(fake.count(&format!("DELETE {MANIFEST}")), 0);
+    assert_eq!(s3.list_prefix("files/").await.unwrap(), []);
+}
+
+/// Sent again after a lost reply, it finds its own marker.
+#[tokio::test]
+async fn a_delete_without_a_reply_is_settled_by_looking() {
+    let (fake, s3, cipher) = one_user(Endpoint::DeletesAnyway, "").await;
+    fake.next(&format!("PUT {ENTRY}"), Mishap::LoseReply);
     assert_eq!(USERS.delete(&s3, &cipher, "a").await.unwrap(), PurgeState::Purged);
     assert_eq!(user(&s3, &cipher).await, None);
-    assert_eq!(fake.count(&format!("DELETE {ENTRY}")), 1);
-    assert_eq!(fake.count(&format!("HEAD {ENTRY}")), 2);
 }
 
 /// Through the whole stack, as an application has it.
 #[tokio::test]
-async fn blobs_and_expired_entries_are_deleted_plainly_if_allowed() {
+async fn blobs_and_expired_entries_are_deleted_without_conditional_deletes() {
     const FILES: Blob = Blob::new("files");
     for soft in [true, false] {
-        for allowed in [true, false] {
-            let settings = if allowed { PLAIN_DELETES } else { "" };
-            let (_fake, s3) = Fake::start_with(Endpoint::DeletesAnyway, settings).await;
-            let dir = tempfile::tempdir().unwrap();
-            let (shared, cipher) = (spooling(s3, dir.path()).backend, Arc::new(test_cipher()));
-            let stack = shared.as_ref();
-            assert_eq!(USERS.put(stack, &cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
-            assert_eq!(FILES.put(stack, &cipher, "f", b"body", None).await.unwrap(), Cas::Ok);
-            let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
-            set_expiry(stack, &cipher, &USERS, "a", past).await.unwrap();
+        let (_fake, s3) = Fake::start(Endpoint::DeletesAnyway).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, cipher) = (spooling(s3, dir.path()).backend, Arc::new(test_cipher()));
+        let stack = shared.as_ref();
+        assert_eq!(USERS.put(stack, &cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
+        assert_eq!(FILES.put(stack, &cipher, "f", b"body", None).await.unwrap(), Cas::Ok);
+        let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        set_expiry(stack, &cipher, &USERS, "a", past).await.unwrap();
 
-            let config = ExpiryConfig::default().with_soft(soft);
-            let report = expire_due(stack, &cipher, &USERS, SystemTime::now(), &config)
-                .await
-                .unwrap();
-            let deleted = FILES.delete(stack, &cipher, "f").await;
-
-            assert_eq!(
-                (report.expired, report.failures.len()),
-                if allowed { (1, 0) } else { (0, 1) }
-            );
-            assert_eq!(user(stack, &cipher).await.is_none(), allowed);
-            assert_eq!(deleted.is_ok(), allowed, "{deleted:?}");
-            assert_eq!(FILES.get(&shared, &cipher, "f").await.unwrap().0.is_none(), allowed);
-        }
+        let config = ExpiryConfig::default().with_soft(soft);
+        let report = expire_due(stack, &cipher, &USERS, SystemTime::now(), &config)
+            .await
+            .unwrap();
+        assert_eq!((report.expired, report.failures.len()), (1, 0));
+        assert_eq!(user(stack, &cipher).await, None);
+        assert!(FILES.delete(stack, &cipher, "f").await.unwrap().is_complete());
+        assert!(FILES.get(&shared, &cipher, "f").await.unwrap().0.is_none());
+        assert_eq!(FILES.put(stack, &cipher, "f", b"again", None).await.unwrap(), Cas::Ok);
+        assert_eq!(FILES.get(&shared, &cipher, "f").await.unwrap().0.unwrap(), b"again");
     }
 }
 
-/// The setting is about losing a write to what is being deleted. These would lose
-/// something else.
+/// An entry written again just as it expires isn't the one that was due.
 #[tokio::test]
-async fn allowing_plain_deletes_does_not_reach_other_conditional_deletes() {
+async fn an_entry_written_right_before_it_expires_is_not_deleted_unseen() {
+    let (fake, s3, cipher) = one_user(Endpoint::DeletesAnyway, "").await;
+    let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+    set_expiry(&s3, &cipher, &USERS, "a", past).await.unwrap();
+    let newer = cipher.seal(ENTRY, b"\x02", CompressionStrategy::None).unwrap();
+    fake.next(&format!("PUT {ENTRY}"), Mishap::Write(newer));
+    let config = ExpiryConfig::default().with_soft(true);
+    let _ = expire_due(&s3, &cipher, &USERS, SystemTime::now(), &config)
+        .await
+        .unwrap();
+    // Kept, or archived before it went: either way it can be had.
+    if user(&s3, &cipher).await.is_none() {
+        USERS.restore::<u32>(&s3, &cipher, "a").await.unwrap();
+    }
+    assert_eq!(user(&s3, &cipher).await, Some(2));
+    assert_eq!(fake.count(&format!("DELETE {ENTRY}")), 0);
+}
+
+/// Of a caller's own, whose key may be one that is never used again: it isn't told that
+/// something stays there.
+#[tokio::test]
+async fn a_direct_conditional_delete_is_still_refused() {
     let (fake, s3) = Fake::start_with(Endpoint::DeletesAnyway, PLAIN_DELETES).await;
     let current = fake.store("k", b"v");
     assert!(s3.delete_cas("k", &current).await.is_err());
-    assert_eq!(fake.count("DELETE k"), 0);
-
-    let cipher = test_cipher();
-    let index = ShardedIndex::new("idx", "name", Segment::Raw);
-    // Enough of them for some to change shard.
-    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
-    for name in names {
-        assert!(index.claim_once(s3.as_ref(), &cipher, name, &1u32).await.unwrap());
-    }
-    let err = index.begin_rebalance(s3.as_ref(), &cipher).await.unwrap_err();
-    assert_eq!(ErrorKind::of(&err), ErrorKind::Refused, "{err:#}");
-    // One that v0.7.1 started there.
-    let epoch = serde_json::json!({"epoch": 1, "prefix_bits": 1, "prev_prefix_bits": 0});
-    let begun = put_json(s3.as_ref(), "idx/name/.shard-epoch.json", &epoch, None, &cipher).await;
-    assert_eq!(begun.unwrap(), Cas::Ok);
-    let index = ShardedIndex::new("idx", "name", Segment::Raw);
-    let err = index.complete_rebalance(s3.as_ref(), &cipher).await.unwrap_err();
-    assert_eq!(ErrorKind::of(&err), ErrorKind::Refused, "{:#}", err);
-    assert!(format!("{err:#}").contains("no conditional delete"), "{err:#}");
-    for name in names {
-        let (held, _) = index.resolve::<u32>(s3.as_ref(), &cipher, name).await.unwrap();
-        assert_eq!(held, Some(1), "{name}");
-    }
+    assert_eq!(fake.count("DELETE k") + fake.count("PUT k"), 0);
 }
 
 /// It asks by deleting a key that isn't there, which S3 answers with a 404.
 #[tokio::test]
-async fn an_index_is_rebalanced_where_the_etag_is_checked() {
-    let (fake, s3) = Fake::start(Endpoint::Aws).await;
-    let (s3, cipher) = (retrying(s3), test_cipher());
-    let index = ShardedIndex::new("idx", "name", Segment::Raw);
-    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
-    for name in names {
-        assert!(index.claim_once(&s3, &cipher, name, &1u32).await.unwrap());
+async fn an_index_is_rebalanced_on_every_endpoint() {
+    for endpoint in [
+        Endpoint::Aws,
+        Endpoint::DeletesAnyway,
+        Endpoint::RefusesConditionalDelete,
+    ] {
+        let (_fake, s3) = Fake::start(endpoint).await;
+        let (s3, cipher) = (retrying(s3), test_cipher());
+        let index = ShardedIndex::new("idx", "name", Segment::Raw);
+        // Enough of them for some to change shard.
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        for name in names {
+            assert!(index.claim_once(&s3, &cipher, name, &1u32).await.unwrap());
+        }
+        index.begin_rebalance(&s3, &cipher).await.unwrap();
+        index.complete_rebalance(&s3, &cipher).await.unwrap();
+        for name in names {
+            let (held, _) = index.resolve::<u32>(&s3, &cipher, name).await.unwrap();
+            assert_eq!(held, Some(1), "{name}");
+        }
+        let left = s3.list_prefix("idx/").await.unwrap();
+        assert_eq!(left.len(), names.len() + 1, "{left:?}");
+        // One that finds the old layout empty is over: another can begin.
+        index.begin_rebalance(&s3, &cipher).await.unwrap();
     }
-    index.begin_rebalance(&s3, &cipher).await.unwrap();
-    index.complete_rebalance(&s3, &cipher).await.unwrap();
-    for name in names {
-        let (held, _) = index.resolve::<u32>(&s3, &cipher, name).await.unwrap();
-        assert_eq!(held, Some(1), "{name}");
-    }
-    assert_eq!(fake.keys().len(), names.len() + 1, "{:?}", fake.keys());
 }
 
-/// The way out for an application that has been without the setting.
+/// Refused by an older release, which left it owed.
 #[tokio::test]
-async fn a_delete_that_failed_is_finished_once_plain_ones_are_allowed() {
+async fn a_delete_an_older_release_could_not_make_is_finished() {
     let (fake, s3, cipher) = one_user(Endpoint::DeletesAnyway, "").await;
-    assert!(USERS.delete(&s3, &cipher, "a").await.is_err());
-
-    let allowing = fake.connect(PLAIN_DELETES);
-    assert!(
-        USERS
-            .retry_pending_purge(allowing.as_ref(), &cipher, "a")
-            .await
-            .unwrap()
-    );
+    let etag = s3.get(ENTRY).await.unwrap().1.unwrap();
+    let owed = serde_json::json!({"deleted_at_ms": 1, "purge_state": "Pending", "restore_etag": etag});
+    let put = put_json(&s3, "users/.deleted/a.json", &owed, None, &cipher).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+    assert!(USERS.retry_pending_purge(&s3, &cipher, "a").await.unwrap());
     assert_eq!(user(&s3, &cipher).await, None);
-    USERS.restore::<u32>(&s3, &cipher, "a").await.unwrap();
-    assert_eq!(user(&s3, &cipher).await, Some(1));
+    assert_eq!(fake.count(&format!("DELETE {ENTRY}")), 0);
 }

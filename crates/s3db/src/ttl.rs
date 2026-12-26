@@ -60,7 +60,7 @@ mod move_deadline;
 
 pub(crate) use move_deadline::move_deadline;
 
-use crate::backend::{Backend, Cas, delete_entry, is_permanent};
+use crate::backend::{Backend, Cas, delete_marking, is_permanent};
 use crate::cipher::Cipher;
 use crate::clock;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, SoftPurge, UPDATE_BASE_BACKOFF};
@@ -840,12 +840,11 @@ pub(crate) async fn has_expiry_record(
 /// "Never expires" as v0.7.1 stored it is stored anew the first time a sweep sees it, and
 /// the due marker it had is dropped.
 ///
-/// On a backend without [`Backend::delete_cas`], the entries themselves can only be deleted if
-/// [`crate::S3Params::allow_unconditional_delete`] is set; without it they are in
-/// [`ExpiryReport::failures`].
+/// On a backend from outside this crate without [`Backend::delete_cas`] no entry can be
+/// deleted: they are in [`ExpiryReport::failures`].
 ///
-/// There too, the record of the deadline of an expired name is replaced as
-/// [`clear_expiry`] does it: a small object stays for each until the name is given
+/// There, and on R2 and MinIO, the record of the deadline of an expired name is
+/// replaced as [`clear_expiry`] does it: a small object stays for each until the name is given
 /// a deadline again.
 ///
 /// An entry that couldn't be expired doesn't stop the ones after it, and is **not
@@ -1331,7 +1330,7 @@ impl Purge<'_> {
                         .purge_soft(backend, cipher, &self.due.name, &sealed, &etag)
                         .await?
                 }
-                Some(etag) => match delete_entry(backend, self.entry_key, &etag).await {
+                Some(etag) => match delete_marking(backend, self.entry_key, &etag).await {
                     Ok(Cas::Ok) => SoftPurge::Confirmed(PurgeState::Purged),
                     Ok(Cas::Conflict) => SoftPurge::Raced,
                     Err(e) => SoftPurge::Unconfirmed(e),

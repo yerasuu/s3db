@@ -58,7 +58,7 @@
 //! reason about and CAS correctly than a family of them, and a rebalance is
 //! expected to be rare and short-lived, not a steady-state operation.
 
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, delete_marking};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
 use crate::error::is_corrupt;
@@ -769,10 +769,9 @@ impl ShardedIndex {
     ///
     /// # Errors
     ///
-    /// [`crate::ErrorKind::Refused`] on a backend without [`Backend::delete_cas`]
-    /// (R2, MinIO), also with [`crate::S3Params::allow_unconditional_delete`] set:
-    /// [`Self::complete_rebalance`] could never finish there. The index goes on
-    /// working with the shards it has.
+    /// [`crate::ErrorKind::Refused`] on a [`Backend`] from outside this crate without
+    /// [`Backend::delete_cas`]: [`Self::complete_rebalance`] could never finish there. The
+    /// index goes on working with the shards it has.
     pub async fn begin_rebalance(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         let (mut epoch, etag) = self.stored_epoch(backend, cipher, Read::Uncached).await?;
         if epoch.prev_prefix_bits.is_some() {
@@ -811,7 +810,7 @@ impl ShardedIndex {
     async fn check_conditional_delete(&self, backend: &dyn Backend) -> Result<()> {
         let key = format!("{}{DELETE_CHECK}", self.directory());
         // Whatever the answer, that there is one is what counts.
-        let _ = backend.delete_cas(&key, NO_ETAG).await.with_context(|| {
+        let _ = delete_marking(backend, &key, NO_ETAG).await.with_context(|| {
             format!(
                 "{}/{} can't be rebalanced: moving its entries takes a conditional delete",
                 self.root, self.kind
@@ -835,8 +834,8 @@ impl ShardedIndex {
     /// reachable, for a later call to finish.
     ///
     /// Needs [`Backend::delete_cas`]: a plain delete could discard a release
-    /// that landed since the entry was read. On a backend without it this
-    /// fails and the rebalance stays in flight, with every entry reachable.
+    /// that landed since the entry was read. On a backend from outside
+    /// this crate without it this fails and the rebalance stays in flight, with every entry reachable.
     /// [`Self::begin_rebalance`] refuses to start one there; up to v0.7.1 it did.
     pub async fn complete_rebalance(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         // All of it: a copy that lands once the entry was released brings it back.
@@ -958,8 +957,8 @@ impl ShardedIndex {
     /// # Errors
     ///
     /// Among others those of [`Self::begin_rebalance`], once a shard is over
-    /// `threshold`. On a backend without [`Backend::delete_cas`] that is every call
-    /// from then on: don't call this there.
+    /// `threshold`. On a backend from outside this crate without [`Backend::delete_cas`]
+    /// that is every call from then on: don't call this there.
     pub async fn maybe_rebalance(
         &self,
         backend: &dyn Backend,
@@ -1174,7 +1173,7 @@ async fn holds_own_write(backend: &dyn Backend, cipher: &Cipher, key: &str, own:
         if let Some(claim) = open_lenient(cipher, key, stored) {
             return Ok(own.include(&claim));
         }
-        if backend.delete_cas(key, &etag).await? == Cas::Ok {
+        if delete_marking(backend, key, &etag).await? == Cas::Ok {
             return Ok(false);
         }
     }
@@ -1210,7 +1209,7 @@ async fn release_entry(backend: &dyn Backend, cipher: &Cipher, key: &str, releas
 /// that write, and it is no longer this caller's to take back.
 async fn withdraw(backend: &dyn Backend, key: &str, sealed: &[u8]) -> Result<bool> {
     match read_uncached(backend, key).await? {
-        Some((stored, etag)) if stored == sealed => Ok(backend.delete_cas(key, &etag).await? == Cas::Ok),
+        Some((stored, etag)) if stored == sealed => Ok(delete_marking(backend, key, &etag).await? == Cas::Ok),
         _ => Ok(false),
     }
 }
@@ -1224,7 +1223,7 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
     };
     let Stored::Claim(claim) = open_entry(cipher, old_key, &sealed)? else {
         // Left by an earlier rebalance, for an entry that was released.
-        let _ = backend.delete_cas(old_key, &old_etag).await?;
+        let _ = delete_marking(backend, old_key, &old_etag).await?;
         return Ok(true);
     };
     // A copy that is still one here is of a withdrawn write, and its claimant
@@ -1251,7 +1250,7 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
                 .await?
                 .is_none_or(|(_, etag)| etag != old_etag)
             {
-                let _ = backend.delete_cas(new_key, &new_etag).await?;
+                let _ = delete_marking(backend, new_key, &new_etag).await?;
                 return Ok(true);
             }
             let copy = seal_claim(cipher, new_key, &claim)?;
@@ -1269,7 +1268,7 @@ async fn move_entry(backend: &dyn Backend, cipher: &Cipher, old_key: &str, new_k
     // On a conflict the old key was released, withdrawn or dropped by another
     // run. The copy stays as it is: the release deletes it, and the claimant
     // that withdrew its write has to recognize it.
-    if backend.delete_cas(old_key, &old_etag).await? == Cas::Ok
+    if delete_marking(backend, old_key, &old_etag).await? == Cas::Ok
         && is_original
         && let Some(copy) = unfinished_copy
         && let Some((stored, etag)) = read_uncached(backend, new_key).await?

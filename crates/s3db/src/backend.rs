@@ -192,9 +192,7 @@ tokio::task_local! {
     static RETRIED_ABOVE: ();
     /// Set while a key is read by [`before_creating`].
     static BEFORE_CREATING: ();
-    /// Set while [`delete_entry`] is calling into the driver.
-    static DELETING_ENTRY: ();
-    /// Set while [`delete_or_mark`] is calling into the driver, to `true` once it asked.
+    /// Set while [`marking_deleted`] is calling into the driver, to `true` once it asked.
     static MAY_MARK_DELETED: Cell<bool>;
     /// The keys given to [`before_committing`] while it reads one of them, or
     /// writes the record that commits them.
@@ -239,46 +237,39 @@ pub(crate) fn is_before_creating() -> bool {
     BEFORE_CREATING.try_with(|()| ()).is_ok()
 }
 
-/// [`Backend::delete_cas`] of an object a caller asked to delete, or that expired: an
-/// entry or the manifest of a blob. Only these are what
-/// [`crate::S3Params::allow_unconditional_delete`] is about. The rest of this crate's
-/// conditional deletes either have a way of their own around a store without them, which
-/// loses less, or guard something worse to lose than a write, such as an index claim
-/// staying unique, and keep getting the error.
+/// [`Backend::delete_cas`] that a driver without conditional deletes may carry out by
+/// writing something over the object that it takes for none from then on. For a key that is
+/// used again: an entry, the manifest of a blob, an index claim. One that never is has no
+/// newer write to lose, and that something would stay there for good, so the records with
+/// a key of their own keep getting the error and go with a plain delete.
 ///
 /// Not a method of [`Backend`], as in [`before_creating`]. If a decorator from outside
 /// this crate runs the call in another task, the driver doesn't see this and refuses.
-pub(crate) async fn delete_entry(backend: &dyn Backend, key: &str, expected_etag: &str) -> Result<Cas> {
-    DELETING_ENTRY.scope((), backend.delete_cas(key, expected_etag)).await
+pub(crate) async fn delete_marking(backend: &dyn Backend, key: &str, expected_etag: &str) -> Result<Cas> {
+    marking_deleted(backend, key, expected_etag).await.0
 }
 
-/// Whether the delete being run comes from [`delete_entry`].
-pub(crate) fn is_deleting_entry() -> bool {
-    DELETING_ENTRY.try_with(|()| ()).is_ok()
-}
-
-/// [`Backend::delete_cas`] that a driver without conditional deletes may carry out by
-/// writing something over the object that it takes for none from then on. For what has to
-/// go even there, or it would block its key for good.
-///
-/// `None` if the driver can't do either: it fails for good and never asked
+/// [`delete_marking`] for what has to go on any backend, or it would block its key for
+/// good. `None` if the driver can't do it either way: it fails for good and never asked
 /// [`may_mark_deleted`]. Any other failure is of a delete that would have been safe.
-///
-/// Not a method of [`Backend`], as in [`before_creating`].
 pub(crate) async fn delete_or_mark(backend: &dyn Backend, key: &str, expected_etag: &str) -> Result<Option<Cas>> {
-    let (deleted, asked) = MAY_MARK_DELETED
+    match marking_deleted(backend, key, expected_etag).await {
+        (Err(error), false) if is_permanent(&error) => Ok(None),
+        (deleted, _) => deleted.map(Some),
+    }
+}
+
+/// And whether the driver asked [`may_mark_deleted`].
+async fn marking_deleted(backend: &dyn Backend, key: &str, expected_etag: &str) -> (Result<Cas>, bool) {
+    MAY_MARK_DELETED
         .scope(Cell::new(false), async {
             let deleted = backend.delete_cas(key, expected_etag).await;
             (deleted, MAY_MARK_DELETED.with(Cell::get))
         })
-        .await;
-    match deleted {
-        Err(error) if !asked && is_permanent(&error) => Ok(None),
-        deleted => deleted.map(Some),
-    }
+        .await
 }
 
-/// Whether the delete being run comes from [`delete_or_mark`].
+/// Whether the delete being run comes from [`delete_marking`] or [`delete_or_mark`].
 pub(crate) fn may_mark_deleted() -> bool {
     MAY_MARK_DELETED.try_with(|asked| asked.set(true)).is_ok()
 }
@@ -544,9 +535,9 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// lock/transaction as [`Self::put_cas`]. `s3`/`r2` send `DeleteObject`
     /// with `If-Match`, after checking once that the endpoint honours it: on
     /// one that doesn't, which R2 isn't documented to, this is the same
-    /// permanent error as the provided body. That also holds for a direct call
-    /// with [`crate::S3Params::allow_unconditional_delete`] set, which only
-    /// changes how this crate deletes entries and blobs.
+    /// permanent error as the provided body. This crate's own deletes of entries,
+    /// blobs and index claims work there all the same: they replace the object, with
+    /// `If-Match`, by a marker of 20 bytes that both drivers take for no object.
     ///
     /// # Errors
     ///

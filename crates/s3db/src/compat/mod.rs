@@ -55,7 +55,7 @@
 //! | `.conf/snapshots/<opened>-<duration>-<random>.json` | v0.8.0 on | Read. One that can't be only holds back what its name says |
 //! | Tombstones at `<prefix>/.deleted/<name>.json`, one key for every delete of the name | v0.1.0 to v0.7.1 | Read, as older than any at a key of its own; [`Step::MoveTombstones`] moves them |
 //! | Tombstones that say who is removing them, or that they are a copy not checked yet, where the store has no conditional delete | v0.8.0 on | Read. The first are deleted by whoever removes them next, and the second count for nothing: [`Step::MoveTombstones`] or a `gc::sweep` finishes with them. Builds of v0.8.0 from before its release take both for any other |
-//! | Objects of 20 bytes, `s3db deleted object` and a newline, in place of what was undone or released where the store has no conditional delete | v0.8.0 on | Taken for no object by the `s3` and `r2` drivers. Older releases find a damaged one there |
+//! | Objects of 20 bytes, `s3db deleted object` and a newline, in place of what was deleted, undone or released where the store has no conditional delete | v0.8.0 on | Taken for no object by the `s3` and `r2` drivers. Older releases find a damaged one there |
 //! | Creation times, deadlines and their marks, writer leases | as introduced | Read |
 //! | An entry claimed by an expiry sweep that stopped | v0.4.0 on | Read; the next `expire_due` frees it |
 //! | Index entries under `.h1/` without their value | builds of v0.8.0 from before its release | Read. A rehash reports them instead of moving them ([`Issue::HashedWithoutValue`]); `reindex`, or writing one again through its index, gives it the value |

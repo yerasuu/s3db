@@ -47,25 +47,17 @@ the default encryption.
 
 | `driver` | Params |
 |---|---|
-| `s3` | `S3Params { bucket, region, endpoint_url, access_key_id, secret_access_key, path_style, allow_insecure_http, allow_unconditional_delete }` |
-| `r2` | `R2Params { bucket, account_id, access_key_id, secret_access_key, allow_unconditional_delete }` |
+| `s3` | `S3Params { bucket, region, endpoint_url, access_key_id, secret_access_key, path_style, allow_insecure_http, allow_unconditional_delete }`, the last one without effect |
+| `r2` | `R2Params { bucket, account_id, access_key_id, secret_access_key, allow_unconditional_delete }`, the last one without effect |
 | `local` | `LocalParams { bucket, engine }` — a filesystem directory, `engine = "redb"` (single file, real ACID CAS, shareable between processes) or `"files"`, deprecated but still the default when omitted |
 
-`s3` and `r2` check once per backend, on the first `Backend::delete_cas`, that the endpoint honours `If-Match` on `DELETE`. They write, and then remove, one small object under `.conf/s3-delete-probe/`, so the credentials need access to that prefix. Where the endpoint doesn't, `delete_cas` returns an error instead of deleting unconditionally, and so does what depends on it: `Collection::delete`, `Blob::delete`, `expire_due` and `ShardedIndex::begin_rebalance`, which doesn't start what `complete_rebalance` couldn't finish. Transaction rollback works there, with a small window: see [Transactions](#transactions). Cloudflare doesn't list that condition as supported on R2, so expect it there.
+`s3` and `r2` check once per backend, on the first delete that needs it, that the endpoint honours `If-Match` on `DELETE`. They write, and then remove, one small object under `.conf/s3-delete-probe/`, so the credentials should have access to that prefix. AWS S3 general purpose buckets honour the condition, and so did RustFS 1.1.0 when tried. MinIO (RELEASE.2025-10-15) ignores it, and Cloudflare doesn't list it as supported on R2.
 
-To delete entries and blobs on such an endpoint, set `allow_unconditional_delete = true` next to the other keys of the driver, or use `with_allow_unconditional_delete(true)` in code. It is off by default because of what it costs: the object is looked at again and then deleted with a plain request, and **a write that lands between those two requests is lost**. Whoever made it was told it succeeded, nothing reports the loss, and `Collection::restore` can't bring that value back. Set it only if nobody writes to a name while it is being deleted or expires, or if you can afford to lose that write. It also lets `gc::sweep` finish deletes that failed before it was set. Rebalancing a `ShardedIndex` and direct calls to `Backend::delete_cas` still fail, and where the endpoint does honour the condition nothing changes.
+Where the endpoint doesn't, a plain delete could take a value that somebody else has just stored. So an entry, a blob, a key of a transaction being undone, a lock or an index claim is replaced instead, with `If-Match`, by a marker: the 20 bytes `s3db deleted object` and a newline. Both drivers take it for no object, in reads and in listings, and a create replaces it. What to expect there:
 
-AWS S3 general purpose buckets honour the condition, and so did RustFS 1.1.0 when tried. MinIO
-(RELEASE.2025-10-15) ignores it. Besides the calls above, this is what to expect without it, and without the setting:
-
-- A refused `Collection::delete` leaves the entry as it was, readable and listed, and also a tombstone marked
-  `PurgeState::Pending`: the delete is still owed, and `list_tombstones` shows the name. `gc::sweep` tries it again,
-  and its report is not complete. `reencrypt` skips the entry as `PendingDelete`, so `forget_key` refuses. To settle
-  it, do one of these: `restore` the name, which keeps the entry; write a new value to it, which the next sweep leaves
-  alone; or set `allow_unconditional_delete` and run `gc::sweep`, which deletes the entry.
-- A `ShardedIndex` that was already in the middle of a rebalance stays there: v0.7.1 and older could start one on
-  such a store. Its entries stay reachable, but `begin_rebalance` says that one is in progress and
-  `complete_rebalance` fails, with `allow_unconditional_delete` too.
+- One small object stays for each of those keys until it is created again. A delete is a `PUT`, and creating over a marker takes two `PUT`s and a `HEAD`. s3db 0.7.x and other tools see the markers as objects. To clean up, stop every process that uses the bucket and delete the objects with exactly that body.
+- A direct call to `Backend::delete_cas` returns an error and deletes nothing.
+- A delete that v0.7.1 or older had refused there is still owed, and the first `gc::sweep` carries it out unless the entry has been written since. `restore` the name before that to keep it; `list_tombstones` has it as `PurgeState::Pending`.
 - Where `gc::sweep` had to date an archived version itself, having found no record of when it was archived, pruning
   that version leaves the small record behind, with a warning in the log.
 
@@ -394,7 +386,7 @@ let backend = s3db::resilience::build_resilient_backend(raw_backend, config, met
 - **`Singleton`** — same shape, one fixed key, no history.
 - **`Blob`** — a value spanning several objects past the 256 KiB single-object cap, still addressed and CAS'd as one thing. A write that dies halfway leaves parts that nothing names: `sweep_all_orphan_parts` removes those of every blob under the prefix, and nothing runs it for you. A blob whose manifest can't be read keeps its parts and is no error: check `is_complete()` of the `SweepReport`, and its `unreadable`.
 - **`SecondaryIndex`** / **`MultiIndex`** — unique and non-unique lookup pointers. A unique claim and the entry it points to are two objects: `claim_self_healing`, write the entry, then `confirm_claim`, which says if somebody else took it over in between; `release_if_unused` frees one its holder has no use for. `MultiIndex` opens every entry it counts as a member; its `*_unverified` calls go by key names alone, which anyone who can write to the bucket can create, so never decide on access with them. `reindex`, on these two and on `ShardedIndex`, makes an index again from the entries of its collection.
-- **`ShardedIndex`** — `SecondaryIndex` that spreads across shards for a hot index, with online, two-phase rebalancing. That needs a store with conditional deletes; elsewhere it stays with the shards it has. Behind a `CachedBackend`, `resolve` can see another process's changes up to one cache TTL late; claims and releases read past the cache.
+- **`ShardedIndex`** — `SecondaryIndex` that spreads across shards for a hot index, with online, two-phase rebalancing. On a `Backend` of your own that needs `delete_cas`. Behind a `CachedBackend`, `resolve` can see another process's changes up to one cache TTL late; claims and releases read past the cache.
 - **`#[derive(Entity)]`** (from `s3db-macros`) — implements the `s3db::Entity` trait (`get`, `put`, `delete`, `list_keys`, …) and generates the claim, resolve, release and reindex methods of each index as a second trait, `UserIndexes` for `User`. `#[entity(collection = "…", without_history)]` turns its history off. Its `put` and `delete` don't claim or release indexes: call `claim_<field>`/`release_<field>` yourself. `release_<field>` leaves a value another entity holds alone and returns `false`. `reindex_<field>` claims the field for every stored entity.
 
 ```rust

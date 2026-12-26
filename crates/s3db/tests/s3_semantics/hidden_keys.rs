@@ -159,7 +159,7 @@ async fn store_nested(s3: &dyn Backend, cipher: &Cipher, value: u32) {
 
 #[tokio::test]
 async fn one_already_stored_can_still_be_written_and_deleted() {
-    let (_fake, s3) = Fake::start_with(Endpoint::HidesNested, "allow_unconditional_delete = true").await;
+    let (_fake, s3) = Fake::start(Endpoint::HidesNested).await;
     let (s3, cipher) = (s3.as_ref(), &cipher());
     store_nested(s3, cipher, 1).await;
     let name = "par.json/kid";
