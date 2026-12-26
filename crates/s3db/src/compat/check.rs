@@ -16,7 +16,6 @@ use crate::record_format::{decode_readable, ensure_known};
 use crate::record_keys::{may_lack_room, name_in};
 use crate::sharded_index::open_claim;
 use crate::snapshot;
-use crate::spool::Queued;
 use crate::tombstones::{Place, parse_key};
 use anyhow::Result;
 use serde::Deserialize;
@@ -263,7 +262,9 @@ impl CheckReport {
 /// [`Issue::UnwrappedEncryptionConfig`] is dealt with.
 ///
 /// It lists the whole bucket and reads each record this crate keeps, plus the
-/// first bytes of every object unless [`CheckOptions::sealed_formats`] is off.
+/// first bytes of every object unless [`CheckOptions::sealed_formats`] is off. With it on,
+/// it does so once more if a spool file that couldn't be looked into was let go of
+/// meanwhile, as what it held may have landed behind it.
 /// Collections aren't named anywhere, so they are found by the records next to
 /// their entries (`.schema.json`, `.deleted/`, `.history/`, `.expiry-at/`), and
 /// one that has none isn't reported on, unless it is in
@@ -299,14 +300,35 @@ pub(super) async fn check_records(backend: &dyn Backend, cipher: &Cipher) -> Res
 }
 
 async fn scan(backend: &dyn Backend, cipher: Option<&Cipher>, sealed_formats: bool) -> Result<Scan> {
+    if !sealed_formats {
+        return scan_stored(backend, cipher, false).await;
+    }
+    // Before listing: what is delivered from then on isn't in the list.
+    let mut queued = queue::in_older_formats(backend).await?;
+    let mut scan = scan_stored(backend, cipher, true).await?;
+    // As in `scan_key_usage`: a file let go of meanwhile may have been delivered to a key
+    // already gone over, and once more is enough, as there may always be such a file.
+    if queued.files.is_empty() && !queued.not_seen.is_empty() {
+        let later = queue::in_older_formats(backend).await?;
+        if later.files.is_empty() && queued.may_have_landed(&later) {
+            scan = scan_stored(backend, cipher, true).await?;
+        }
+        queued = later;
+    }
+    for path in queued.files {
+        scan.find(Issue::OlderSealedFormats, "", &path.display().to_string());
+    }
+    for path in queued.not_seen {
+        scan.find(Issue::UnseenSpoolFiles, "", &path.display().to_string());
+    }
+    Ok(scan)
+}
+
+/// [`scan`] of the bucket and of what the spool set aside, but not of its queue.
+async fn scan_stored(backend: &dyn Backend, cipher: Option<&Cipher>, sealed_formats: bool) -> Result<Scan> {
     let mut scan = Scan::default();
     scan.detection.records_read = cipher.is_some();
     scan.reads_entries = sealed_formats;
-    // Before listing: what is delivered from then on isn't in the list.
-    let queued = match sealed_formats {
-        true => queue::in_older_formats(backend).await?,
-        false => Queued::default(),
-    };
     for (key, size) in backend.list_prefix("").await? {
         scan.detection.objects += 1;
         if key == ENCRYPTION_CONFIG_KEY {
@@ -319,15 +341,8 @@ async fn scan(backend: &dyn Backend, cipher: Option<&Cipher>, sealed_formats: bo
         scan.record(backend, cipher, &key, size).await?;
     }
     if sealed_formats {
-        for path in set_aside::in_older_formats(backend)
-            .await?
-            .into_iter()
-            .chain(queued.files)
-        {
+        for path in set_aside::in_older_formats(backend).await? {
             scan.find(Issue::OlderSealedFormats, "", &path.display().to_string());
-        }
-        for path in queued.not_seen {
-            scan.find(Issue::UnseenSpoolFiles, "", &path.display().to_string());
         }
     }
     Ok(scan)

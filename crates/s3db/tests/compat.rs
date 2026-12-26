@@ -26,6 +26,7 @@ use s3db::{
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
@@ -710,6 +711,11 @@ impl Backend for Unreachable {
     }
 }
 
+fn set_age(file: &Path, age: Duration) {
+    let handle = std::fs::File::options().write(true).open(file).unwrap();
+    handle.set_modified(SystemTime::now() - age).unwrap();
+}
+
 /// Leaves a write in the queue of `spool`, as a process that is long gone.
 async fn queue_a_write(db: &Arc<dyn Backend>, spool: &Path, key: &str, body: Vec<u8>) -> String {
     let files = || -> std::collections::BTreeSet<_> {
@@ -721,11 +727,96 @@ async fn queue_a_write(db: &Arc<dyn Backend>, spool: &Path, key: &str, body: Vec
     assert!(dead.put_cas(key, body, None).await.is_err());
     drop(dead);
     let file = files().difference(&before).next().unwrap().clone();
-    let handle = std::fs::File::options().write(true).open(&file).unwrap();
-    handle
-        .set_modified(SystemTime::now() - Duration::from_secs(120))
-        .unwrap();
+    set_age(&file, Duration::from_secs(120));
     file.display().to_string()
+}
+
+/// A store to which another process delivers what is queued in `file` while the bucket is
+/// gone over: right after it is listed for the `at`th time.
+#[derive(Debug)]
+struct DeliveredMeanwhile {
+    store: Arc<dyn Backend>,
+    file: PathBuf,
+    at: usize,
+    listings: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Backend for DeliveredMeanwhile {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, key: &str) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+        self.store.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> anyhow::Result<Cas> {
+        self.store.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
+        self.store.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
+        self.store.delete_many(keys).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        let listing = self.store.list_prefix(prefix).await;
+        if prefix.is_empty() && self.listings.fetch_add(1, Ordering::SeqCst) + 1 == self.at {
+            set_age(&self.file, Duration::from_secs(120));
+            let other = SpooledBackend::new(self.store.clone(), self.file.parent().unwrap());
+            assert_eq!(other.recover_pending().await.unwrap().resolved, 1);
+        }
+        listing
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> anyhow::Result<Vec<u8>> {
+        self.store.get_range(key, offset, len).await
+    }
+}
+
+const LATE_KEY: &str = "users/ana.json";
+
+/// A bucket with everything in the current format, and a write in an older one queued in a
+/// file too recent to be looked into, delivered as [`DeliveredMeanwhile`] says.
+async fn with_a_late_delivery(at: usize) -> (Bucket, Cipher, SpooledBackend) {
+    let (bucket, cipher) = open("v0.7.1/redb-aes", AES).await;
+    abandon_migration(bucket.db.as_ref(), &cipher, &ITEMS, 2).await.unwrap();
+    let old = bucket.db.get(LATE_KEY).await.unwrap().0;
+    let _ = bucket.db.delete(LATE_KEY).await.unwrap();
+    // An entry that an expiry claimed can't be brought up to date.
+    for (key, _) in bucket.db.list_prefix("sessions/").await.unwrap() {
+        let _ = bucket.db.delete(&key).await.unwrap();
+    }
+    let options = ApplyOptions::default()
+        .with_transaction_max_age(Duration::ZERO)
+        .with_collections([&USERS, &ITEMS]);
+    let applied = apply(bucket.db.as_ref(), &cipher, &options).await.unwrap();
+    assert!(applied.is_complete(), "{applied:?}");
+
+    let spool = bucket.dir.path().join("spool");
+    let file = PathBuf::from(queue_a_write(&bucket.db, &spool, LATE_KEY, old).await);
+    set_age(&file, Duration::ZERO);
+    let store = DeliveredMeanwhile {
+        store: bucket.db.clone(),
+        file,
+        at,
+        listings: AtomicUsize::new(0),
+    };
+    let db = SpooledBackend::new(Arc::new(store), spool);
+    (bucket, cipher, db)
+}
+
+/// Neither in the listing nor in the queue any more: only a second look finds it.
+#[tokio::test]
+async fn a_write_delivered_during_a_check_is_found() {
+    let (_bucket, cipher, db) = with_a_late_delivery(1).await;
+    let report = check(&db, Some(&cipher), &CheckOptions::default()).await.unwrap();
+    let found: Vec<_> = report.of(Issue::OlderSealedFormats).collect();
+    assert_eq!(found.len(), 1, "{report:?}");
+    assert_eq!(
+        (found[0].count, &found[0].examples[..]),
+        (1, &[LATE_KEY.to_string()][..])
+    );
+    // The file is gone, so nobody has to wait for it.
+    assert_eq!(report.of(Issue::UnseenSpoolFiles).count(), 0);
 }
 
 /// Once delivered it is an object in the older format, after `apply` said that there

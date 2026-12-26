@@ -1421,7 +1421,8 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
     `SpooledBackend::recover_pending` and run it again. So is a spool file that can't be read.
     One that can't be looked into, because the application has it open or it changed less than a minute ago, is
     `Issue::UnseenSpoolFiles` in `check` and is in `ApplyReport::unmigrated` too, so `is_clean` and `is_complete`
-    are `false`. `s3db-inspect compat` prints both, and never delivers what is queued.
+    are `false`. `s3db-inspect compat` prints both, and never delivers what is queued. If the application lets go of
+    one while `check` or that step runs, the bucket is gone over once more, so that what it delivered is found too.
   - `HashIndexes` is a choice, not an upgrade (every release stored indexes the same way): it runs
     `copy_to_hashed` on the indexes given in `ApplyOptions::hashed_indexes`, and never deletes the old entries.
   - `compat::config::upgrade_tree` and `upgrade_section` rename the configuration keys that changed, on the parsed
