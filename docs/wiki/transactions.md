@@ -62,6 +62,28 @@ What to know:
   with a `max_age` well above the longest pause a live process can have.
 - A committed value that can never be stored is kept under `.conf/txn-update-aborted/` for a person to resolve.
 
+## What readers see meanwhile
+
+Except on `redb`, a transaction is all-or-nothing in how it ends, **not in what others read while it runs**. No read
+looks at the records or locks of a transaction: not `get`, listings, index lookups, snapshots or backups.
+
+| While it runs, or after a crash until its recovery | `txn::run` | `run_update` |
+|---|---|---|
+| Some keys of the batch without the others | yes | yes, once committed |
+| Values that are undone later | **yes**, if the batch conflicts, fails or crashes | no |
+| Ends with | `txn::recover_stale` | `recover_stale_updates` |
+
+- Keep values that must always be read together in one entry.
+- Don't act on a key that `txn::run` may be creating (an e-mail sent, a payment made) before that call returns
+  `Cas::Ok`. If readers can't know, use `run_update` with `UpdateOp::create` only: it writes nothing before
+  committing. In exchange, a plain write that creates one of its keys at the same time can be overwritten, and is
+  then listed in `report.overwrote_unlocked`; `txn::run` would give way to it.
+- Run both recoveries at startup and periodically: they end what a crash left in sight.
+- A backup taken meanwhile keeps the half it saw, and no recovery completes it where it is restored.
+
+On `redb` a batch appears all at once. Two reads are still two instants, with a whole transaction possibly in between,
+and `list_all` or an index lookup followed by its entry are several reads.
+
 ## Stores without conditional deletes
 
 On R2 or MinIO, undoing a `txn::run` reads each key again and then deletes it. What is written there in between, for

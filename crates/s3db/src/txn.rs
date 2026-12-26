@@ -63,6 +63,21 @@
 //! [`crate::Collection::put`]: a [`crate::snapshot::ReadSnapshot`] opened before
 //! the transaction may show them.
 //!
+//! # What readers see meanwhile
+//!
+//! **Without a native transaction, readers see the keys of a batch before it
+//! commits.** Each one is there for every read from the moment it is created:
+//! [`crate::Collection::get`], listings, index lookups, backups. If the batch then
+//! conflicts or fails, its keys are deleted again, so a reader may have acted on a
+//! value that never committed. If the process died, they stay until
+//! [`recover_stale`] rolls them back.
+//!
+//! [`crate::run_update`] with only [`crate::UpdateOp::create`] ops writes no key
+//! before it commits, so what a reader finds there is never undone. It has limits
+//! of its own: a reader can still see some of the keys without the others, and a
+//! plain write that creates one of them once it has been checked is overwritten.
+//! See [`crate::txn_update`].
+//!
 //! # Without conditional deletes
 //!
 //! Undoing a write deletes its key only while it holds the bytes that attempt
@@ -486,6 +501,9 @@ async fn run_atomic(
 }
 
 /// Applies `ops` atomically: every key ends up created, or none do.
+///
+/// Without a native transaction that is how it ends, not what is seen meanwhile:
+/// readers see keys of a batch that may still be undone, see the module doc.
 ///
 /// Each value has the limits of [`crate::put_json`],
 /// [`crate::MAX_OBJECT_BYTES`] among them. Without a native transaction the

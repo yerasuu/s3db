@@ -848,6 +848,13 @@ These compile and then do something else. Check each one that applies.
   transaction holds the lock of `a`: a lock left by a crash has to be released by
   `recover_stale_updates` first.
 
+- Now documented, unchanged since these calls exist: except on `redb`, readers aren't
+  isolated from a transaction. While a `run_update` writes its keys, or after a crash
+  until `recover_stale_updates`, a read can find some of them new and others old. With
+  `txn::run` it can also find a created key that is deleted later because the batch
+  didn't commit; `run_update` never shows a value that isn't committed. See "What readers
+  see meanwhile" in `docs/wiki/transactions.md`.
+
 ### Collections and maintenance
 
 - `ReadSnapshot::open`: a lease that failed to be stored is no longer left in the spool. Once

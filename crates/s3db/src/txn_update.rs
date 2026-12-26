@@ -45,6 +45,20 @@
 //! back in [`UpdateReport::overwrote_unlocked`] rather than being swallowed. A
 //! caller that never mixes the two never sees it.
 //!
+//! **Not isolated from readers.** No read consults the locks or the record either.
+//! Nothing is written before the commit point, so a reader never sees a value of a
+//! transaction that didn't commit. But step 5 writes the keys one by one, and until
+//! it is over a reader can find the new value of one and the old value of another,
+//! or a created key without the rest. That goes for every read:
+//! [`crate::Collection::get`], listings, index lookups, a
+//! [`crate::snapshot::ReadSnapshot`], a backup. It lasts as long as those writes do,
+//! or, if the process died or this returned [`UpdateState::Unfinished`], until
+//! [`recover_stale_updates`] finishes them. A backup taken meanwhile keeps the half
+//! it saw: the record that would complete it isn't part of a backup. Values that
+//! must always be read together belong in one entry. A native transaction has no
+//! such state, but there too two reads are two instants, with a whole transaction
+//! possibly in between.
+//!
 //! **No history.** Unlike [`crate::Collection::put`], a transaction doesn't
 //! archive the values it replaces nor record when it creates an entry: they are
 //! gone once it commits, and a [`crate::snapshot::ReadSnapshot`] opened before it
@@ -399,7 +413,8 @@ async fn held_lock(backend: &dyn Backend, cipher: &Cipher, data_key: &str) -> Re
 /// Applies `ops` atomically, updates included.
 ///
 /// Read the module doc before relying on this: the guarantee is atomicity
-/// against other transactions, not isolation against plain writes.
+/// against other transactions, not isolation against plain writes, nor from
+/// readers, who can see some of the keys written and others not yet.
 ///
 /// Each value has the limits of [`crate::put_json`],
 /// [`crate::MAX_OBJECT_BYTES`] among them. Without a native transaction the
