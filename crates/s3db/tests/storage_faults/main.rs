@@ -17,6 +17,7 @@ mod listings;
 mod migrate_deletes;
 mod migrate_runners;
 mod names;
+mod prune_counts;
 mod reencrypt;
 mod release;
 mod request_cache;

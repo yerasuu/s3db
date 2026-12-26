@@ -8,6 +8,17 @@
 //! for when the usual one is refused. And since a bucket can be moved to where
 //! either fits, a time not found at one is looked for at the other. With both there,
 //! the usual one counts, unless it is damaged and the other isn't.
+//!
+//! # Which sweep pruned a version
+//!
+//! The delete of a version doesn't say whether there was anything to delete, so of
+//! several sweeps at once the one that removes its time is who pruned it. That is
+//! whoever deletes it, where the store has conditional deletes. Where it hasn't, whoever
+//! first writes in it that they do, [`HistoryTimestamp::removed_by`]: of several only one
+//! can, and the rest delete it all the same, since that one may have died.
+//!
+//! The version always goes before its time says so. One that is there with a time that
+//! somebody was removing has been restored since, and is pruned anew.
 
 use crate::backend::{Backend, Cas, is_permanent, is_refused};
 use crate::cipher::Cipher;
@@ -15,6 +26,7 @@ use crate::collection::{Collection, HistoryTimestamp, StoredTimes};
 use crate::error::is_corrupt;
 use crate::naming::validate_segment;
 use crate::payload::{delete_confirmed, put_json};
+use crate::tombstones::random_claimant;
 use anyhow::Result;
 
 const USUAL_SUFFIX: &str = ".meta.json";
@@ -36,9 +48,10 @@ pub(crate) struct TimeRecord {
     /// Why the store can't give the object it has, as the `files` engine if the
     /// version counter is damaged.
     pub(crate) damage: Option<anyhow::Error>,
-    /// The damaged one at the usual key that this one is read in place of. Without
-    /// its version it says nothing, so it goes with this one.
-    instead_of: Option<Box<TimeRecord>>,
+    /// The one at the other key, if it is known to be there: a damaged one that this is
+    /// read in place of, or what [`Collection::with_second_time`] found. Without its
+    /// version it says nothing, so it goes with this one.
+    other: Option<Box<TimeRecord>>,
 }
 
 impl TimeRecord {
@@ -54,7 +67,7 @@ impl TimeRecord {
             sealed,
             etag,
             damage,
-            instead_of: None,
+            other: None,
         })
     }
 
@@ -63,25 +76,21 @@ impl TimeRecord {
     }
 }
 
-/// Whose the times of a version are, for [`Collection::forget_times`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TimesOrigin {
-    /// Those of whoever archived it: a restore leaves them.
-    Archived,
-    /// A sweep's, for want of any: a restore puts the backup's in their place.
-    MadeUp,
-    /// Can't be told without the cipher.
-    Unknown,
+/// What [`Collection::forget_times`] did.
+pub(crate) struct ForgottenTimes {
+    /// Whether it is for this call to say that the version was pruned.
+    pub(crate) is_ours: bool,
+    /// Why the time may still be there.
+    pub(crate) left: Result<()>,
 }
 
-impl TimesOrigin {
-    pub(crate) fn of(times: &HistoryTimestamp) -> Self {
-        if times.first_seen_at_ms.is_some() {
-            TimesOrigin::MadeUp
-        } else {
-            TimesOrigin::Archived
-        }
-    }
+/// Who removed the time of a version.
+enum Remover {
+    Us,
+    /// Or nobody yet, and then the sweep that does will say so.
+    Another,
+    /// Nobody: a restore wrote its own over it, for the version that it brought back.
+    Restored,
 }
 
 impl Collection {
@@ -165,7 +174,7 @@ impl Collection {
                 {
                     // As it was read: one that the store can't give is deleted otherwise.
                     usual.damage = usual.etag.is_none().then_some(error);
-                    record.instead_of = Some(Box::new(usual));
+                    record.other = Some(Box::new(usual));
                 }
                 StoredTimes::Found { times, record }
             }
@@ -213,28 +222,191 @@ impl Collection {
         }
     }
 
-    /// Deletes `found`, the time of a `version` that was seen not to be there after
-    /// it stopped being live, and the damaged one it is read in place of.
+    /// `found` with the time that the same version has at the short key, if that is
+    /// another one that can be read. Left behind, it would be taken for that of one more
+    /// version by the next sweep.
+    pub(crate) async fn with_second_time(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        (name, version): (&str, &str),
+        mut found: TimeRecord,
+    ) -> Result<TimeRecord> {
+        let key = self.short_timestamp_key(name, version)?;
+        if found.key == key || found.other.is_some() {
+            return Ok(found);
+        }
+        let read = backend.get_uncached(&key).await;
+        if let StoredTimes::Found { record, .. } = StoredTimes::open(TimeRecord::of(key, read)?, cipher) {
+            found.other = Some(Box::new(record));
+        }
+        Ok(found)
+    }
+
+    /// Deletes `found`, the `times` of a `version` that was seen not to be there after
+    /// it stopped being live, and the one it has at the other key. `was_there` if the
+    /// version still was after `found` was read, and this call deleted it.
     ///
-    /// That one first: were this cut off in between, only the readable one tells the
-    /// next sweep that both can go.
+    /// The other one first: were this cut off in between, only `found` tells the next
+    /// sweep that both can go.
     ///
-    /// [`Cas::Ok`] if it was this call that deleted `found`, and [`Cas::Conflict`] if
-    /// another had. `None` if that can't be told: the store has no conditional delete, or
-    /// there is another record in its place, as after a restore.
+    /// Restoring a backup may archive that version again meanwhile. It stores the
+    /// value first and then its time, unless it finds one, so the order here is the
+    /// opposite: the value is looked for once the time is gone, and if it is back
+    /// the time goes back too.
+    ///
+    /// Without a conditional delete a plain one does, because here nobody has a new
+    /// time to write. No two sealed objects are the same, with encryption disabled
+    /// either, so this version doesn't go live again. Whoever replaced it had stored
+    /// its archive before that, so the one missing now was removed on purpose. Only a
+    /// time that a sweep made up gives way to the backup's, which a plain delete could
+    /// take: that one stays, and it is an error.
     pub(crate) async fn forget_times(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        (name, version): (&str, &str),
+        (times, mut found): (&HistoryTimestamp, TimeRecord),
+        was_there: bool,
+    ) -> ForgottenTimes {
+        if let Some(other) = found.other.take()
+            && let Err(error) = self.forget_time(backend, name, version, *other).await
+        {
+            // With `found` still there, the next sweep counts it.
+            return ForgottenTimes {
+                is_ours: false,
+                left: Err(error),
+            };
+        }
+        let is_counted = times.removed_by.is_some() && !was_there;
+        let (remover, mut left) = self
+            .remove_time(backend, cipher, (name, version), (times, &found), is_counted)
+            .await;
+        // Not after a conflict: what is there is the time of whoever brought it back.
+        // But after an error, which may only be a lost reply.
+        if matches!(remover, Remover::Us) || left.is_err() {
+            let kept = self
+                .keep_time_of_restored(backend, cipher, (name, version), (&found.key, times))
+                .await;
+            left = left.and(kept);
+        }
+        ForgottenTimes {
+            is_ours: match remover {
+                Remover::Us => !is_counted,
+                Remover::Another => false,
+                Remover::Restored => was_there,
+            },
+            left,
+        }
+    }
+
+    /// The part of [`Self::forget_times`] that removes the time. If `is_counted`, a call
+    /// that wrote in it that it was removing it has answered for that, or died.
+    async fn remove_time(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        (name, version): (&str, &str),
+        (times, found): (&HistoryTimestamp, &TimeRecord),
+        is_counted: bool,
+    ) -> (Remover, Result<()>) {
+        let TimeRecord { key, etag, .. } = found;
+        let Some(etag) = etag else {
+            return (Remover::Another, Ok(()));
+        };
+        let refusal = match backend.delete_cas(key, etag).await {
+            Ok(Cas::Ok) => return (Remover::Us, Ok(())),
+            Ok(Cas::Conflict) => return self.who_changed_time(backend, name, version, key).await,
+            Err(error) if is_permanent(&error) => error,
+            // Only the reply may be lost, and then no other sweep finds anything to count.
+            Err(error) => {
+                return match backend.get_uncached(key).await {
+                    Ok((_, None)) => (Remover::Us, Ok(())),
+                    Ok((_, Some(_))) | Err(_) => (Remover::Another, Err(error)),
+                };
+            }
+        };
+        if !is_counted {
+            match self.claim_time(backend, cipher, (times, key, etag)).await {
+                Ok(true) => {}
+                Ok(false) => return self.who_changed_time(backend, name, version, key).await,
+                Err(error) => return (Remover::Another, Err(error)),
+            }
+        }
+        if times.first_seen_at_ms.is_some() {
+            return (Remover::Us, Err(refusal));
+        }
+        (Remover::Us, delete_confirmed(backend, key).await)
+    }
+
+    /// Writes in the time at `key`, read as `times` with `etag`, that this call is
+    /// removing it. `false` if it isn't any more as it was read.
+    async fn claim_time(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        (times, key, etag): (&HistoryTimestamp, &str, &str),
+    ) -> Result<bool> {
+        let claimed = HistoryTimestamp {
+            removed_by: Some(random_claimant()?),
+            ..times.clone()
+        };
+        let written = put_json(backend, key, &claimed, Some(etag), cipher).await;
+        if matches!(written, Ok(Cas::Ok)) {
+            return Ok(true);
+        }
+        // The write may have landed and only its reply be lost, which a client that
+        // sends it again by itself gets a conflict for.
+        let read = TimeRecord::of(key.to_string(), backend.get_uncached(key).await);
+        if let Ok(record) = read
+            && let StoredTimes::Found { times: stored, .. } = StoredTimes::open(record, cipher)
+            && stored.removed_by == claimed.removed_by
+        {
+            return Ok(true);
+        }
+        written.map(|_| false)
+    }
+
+    /// Who is behind the time at `key` not being as it was read.
+    async fn who_changed_time(
         &self,
         backend: &dyn Backend,
         name: &str,
         version: &str,
-        mut found: TimeRecord,
-        origin: TimesOrigin,
-    ) -> Result<Option<Cas>> {
-        if let Some(damaged) = found.instead_of.take() {
-            self.forget_time(backend, name, version, *damaged, TimesOrigin::Unknown)
-                .await?;
+        key: &str,
+    ) -> (Remover, Result<()>) {
+        let is_there = match backend.get_uncached(key).await {
+            Ok((_, etag)) => etag.is_some(),
+            Err(error) => return (Remover::Another, Err(error)),
+        };
+        if !is_there {
+            return (Remover::Another, Ok(()));
         }
-        self.forget_time(backend, name, version, found, origin).await
+        match self.is_archived(backend, name, version).await {
+            Ok(true) => (Remover::Restored, Ok(())),
+            Ok(false) => (Remover::Another, Ok(())),
+            Err(error) => (Remover::Another, Err(error)),
+        }
+    }
+
+    /// Puts `times` back at `key` if their `version` is there again.
+    async fn keep_time_of_restored(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        (name, version): (&str, &str),
+        (key, times): (&str, &HistoryTimestamp),
+    ) -> Result<()> {
+        if self.is_archived(backend, name, version).await? {
+            // Whoever was removing them did so with the version that is gone.
+            let times = HistoryTimestamp {
+                removed_by: None,
+                ..times.clone()
+            };
+            // A conflict is a time the version has already.
+            let _ = put_json(backend, key, &times, None, cipher).await?;
+        }
+        Ok(())
     }
 
     /// Deletes whatever is stored as the times of a `version` that is gone, at either
@@ -247,10 +419,7 @@ impl Collection {
         ] {
             let read = backend.get_uncached(&key).await;
             let forgotten = match TimeRecord::of(key, read) {
-                Ok(found) if found.is_there() => self
-                    .forget_time(backend, name, version, found, TimesOrigin::Unknown)
-                    .await
-                    .map(|_| ()),
+                Ok(found) if found.is_there() => self.forget_time(backend, name, version, found).await,
                 Ok(_) => Ok(()),
                 Err(error) if is_refused(&error) => Ok(()),
                 Err(error) => Err(error),
@@ -260,62 +429,43 @@ impl Collection {
         outcome
     }
 
-    /// The part of [`Self::forget_times`] for one record, with the same answer.
+    /// [`Self::forget_times`] for one record, without the cipher and so without knowing
+    /// what it says, nor telling whether it was this call that deleted it.
     ///
-    /// Restoring a backup may archive that version again meanwhile. It stores the
-    /// value first and then its time, unless it finds one, so the order here is the
-    /// opposite: the value is looked for once the time is gone, and if it is back
-    /// the time goes back too, as it was.
-    ///
-    /// Without a conditional delete a plain one does, because here nobody has a new
-    /// time to write. No two sealed objects are the same, with encryption disabled
-    /// either, so this version doesn't go live again. Whoever replaced it had stored
-    /// its archive before that, so the one missing now was removed on purpose. Only a
-    /// time that a sweep made up, or a damaged one, gives way to the backup's, which a
-    /// plain delete could take. The first stays, and it is an error; the second is of
-    /// unknown `origin`. If that doesn't tell, the value is looked for before the
-    /// delete too, and the time left alone if it is back. A restore stores the value
-    /// first, so the time can only be the backup's by the delete if all of that restore
-    /// of the version happens between the two requests.
-    async fn forget_time(
-        &self,
-        backend: &dyn Backend,
-        name: &str,
-        version: &str,
-        found: TimeRecord,
-        origin: TimesOrigin,
-    ) -> Result<Option<Cas>> {
+    /// Where a plain delete has to do, the value is looked for before it too, and the
+    /// time left alone if it is back. A restore stores the value first, so the time can
+    /// only be the backup's by the delete if all of that restore of the version happens
+    /// between the two requests.
+    async fn forget_time(&self, backend: &dyn Backend, name: &str, version: &str, found: TimeRecord) -> Result<()> {
         let TimeRecord {
             key,
             sealed,
             etag,
             damage,
-            instead_of: _,
+            other: _,
         } = found;
         let Some(etag) = etag else {
             // No conditional delete can land on a damaged one, nor could it go back.
             if damage.is_none() || self.is_archived(backend, name, version).await? {
-                return Ok(None);
+                return Ok(());
             }
-            return delete_confirmed(backend, &key).await.map(|()| None);
+            return delete_confirmed(backend, &key).await;
         };
         let deleted = match backend.delete_cas(&key, &etag).await {
-            Err(error) if is_permanent(&error) && origin != TimesOrigin::MadeUp => {
-                if origin == TimesOrigin::Unknown && self.is_archived(backend, name, version).await? {
-                    return Ok(None);
+            // The time of whoever brought the version back, or nothing.
+            Ok(Cas::Conflict) => return Ok(()),
+            Err(error) if is_permanent(&error) => {
+                if self.is_archived(backend, name, version).await? {
+                    return Ok(());
                 }
-                delete_confirmed(backend, &key).await.map(|()| None)
+                delete_confirmed(backend, &key).await
             }
-            deleted => deleted.map(Some),
+            deleted => deleted.map(|_| ()),
         };
         // Also after an error, which may only be a lost reply.
-        if !matches!(deleted, Ok(Some(Cas::Conflict))) && self.is_archived(backend, name, version).await? {
-            // Under the same key, so what was sealed for it still opens. A conflict is
-            // the time of whoever brought the version back.
+        if self.is_archived(backend, name, version).await? {
+            // Under the same key, so what was sealed for it still opens.
             let _ = backend.put_cas(&key, sealed, None).await?;
-        }
-        if matches!(deleted, Ok(Some(Cas::Conflict))) && backend.get_uncached(&key).await?.1.is_some() {
-            return Ok(None);
         }
         deleted
     }

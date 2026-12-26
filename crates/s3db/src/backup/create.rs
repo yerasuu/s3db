@@ -6,7 +6,7 @@ use super::{
 use crate::backend::{Backend, Cas, is_refused, or_at_second_key};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::collection::{Collection, CreatedAt, StoredTimes, Tombstone};
+use crate::collection::{Collection, CreatedAt, HistoryTimestamp, StoredTimes, Tombstone};
 use crate::naming::validate_segment;
 use crate::payload::{list_all_keys, open_record, put_json};
 use crate::record_format::RecordFormat;
@@ -146,6 +146,11 @@ async fn copy_times(
         StoredTimes::Found { times, record } => (times, record),
         StoredTimes::Missing => return Ok(false),
         StoredTimes::Damaged { error, .. } | StoredTimes::NewerFormat(error) => return Err(error),
+    };
+    // Whoever is removing it there isn't doing so here.
+    let times = HistoryTimestamp {
+        removed_by: None,
+        ..times
     };
     // Under the same one of its two keys, where an interrupted run has left it.
     let is_usual = record.key == collection.history_timestamp_key(name, version)?;

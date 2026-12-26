@@ -106,7 +106,7 @@ pub enum PurgeState {
 
 /// Companion record for one `.history/{name}/{etag}.json` archive -- see
 /// [`Collection::archive_history_timestamp`]/[`Collection::version_timestamp`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct HistoryTimestamp {
     /// See [`crate::RecordFormat`].
     #[serde(default)]
@@ -124,6 +124,11 @@ pub(crate) struct HistoryTimestamp {
     /// take it for the version it wants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) first_seen_at_ms: Option<u64>,
+    /// The sweep removing this record, its version gone by then, on a store without
+    /// [`Backend::delete_cas`]: it is the one to count that version. See
+    /// [`crate::history_times`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) removed_by: Option<String>,
 }
 
 impl HistoryTimestamp {
@@ -134,6 +139,7 @@ impl HistoryTimestamp {
         archived_at_ms: 0,
         created_at_ms: None,
         first_seen_at_ms: None,
+        removed_by: None,
     };
 
     /// For a version whose own times are lost, found at `at_ms`.
@@ -208,6 +214,8 @@ pub(crate) struct HistoryListing {
     /// Versions of which only the timestamp was listed. One archived during the
     /// listing may be among them.
     pub(crate) orphan_times: Vec<String>,
+    /// Those with a time under both of its keys, sorted, their version listed or not.
+    pub(crate) twice_dated: Vec<String>,
 }
 
 /// What an object under `.history/` belongs to.
@@ -874,6 +882,7 @@ impl Collection {
             // was read.
             created_at_ms: created_at_ms.filter(|at| *at <= archived_at_ms),
             first_seen_at_ms: None,
+            removed_by: None,
         };
         let written = match self.store_times(backend, cipher, (name, etag), &record, None).await {
             Ok(Cas::Ok) => Ok(()),
@@ -962,11 +971,13 @@ impl Collection {
                 // whenever the same sealed bytes do, as those of equal values did
                 // before 0.2.1 with encryption off.
                 created_at_ms: stored
+                    .as_ref()
                     .and_then(|stored| stored.created_at_ms)
                     .into_iter()
                     .chain(created_at_ms)
                     .min(),
                 first_seen_at_ms: None,
+                removed_by: None,
             };
             if backend.get_uncached(&self.key(name)?).await?.1.as_deref() != Some(etag)
                 || stored.is_some_and(|stored| stored.archived_at_ms >= record.archived_at_ms)
@@ -1063,7 +1074,7 @@ impl Collection {
                 }
                 let older = Archived { plain: older, times };
                 self.archive_beside(backend, cipher, name, etag, 2, &older).await?;
-                if times.is_some_and(|times| times != HistoryTimestamp::UNKNOWN) {
+                if older.times.is_some_and(|times| times != HistoryTimestamp::UNKNOWN) {
                     let unknown = &HistoryTimestamp::UNKNOWN;
                     let cleared = self
                         .store_times(backend, cipher, (name, etag), unknown, times_record.as_ref())
@@ -1133,6 +1144,11 @@ impl Collection {
         version: &str,
         record: &HistoryTimestamp,
     ) -> Result<()> {
+        // Whoever was removing the one it is a copy of isn't removing this one.
+        let record = &HistoryTimestamp {
+            removed_by: None,
+            ..record.clone()
+        };
         let mut replaced = None;
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
             let kept = self
@@ -2195,11 +2211,16 @@ impl Collection {
             }
         }
         versions.sort();
-        // One may have times under both its keys.
         orphan_times.sort();
+        let pairs = orphan_times.windows(2).filter(|pair| pair[0] == pair[1]);
+        let twice_dated = pairs.map(|pair| pair[0].clone()).collect();
         orphan_times.dedup();
         orphan_times.retain(|version| versions.binary_search(version).is_err());
-        Ok(HistoryListing { versions, orphan_times })
+        Ok(HistoryListing {
+            versions,
+            orphan_times,
+            twice_dated,
+        })
     }
 
     /// Reads one archived version of `name`. `None` if that particular

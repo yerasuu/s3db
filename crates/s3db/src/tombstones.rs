@@ -409,7 +409,8 @@ async fn claim(
     put_json(backend, key, &claimed, Some(etag), cipher).await
 }
 
-fn random_claimant() -> Result<String> {
+/// Tells a call that removes a record from any other.
+pub(crate) fn random_claimant() -> Result<String> {
     Ok(format!("{:016x}", random_u64()?))
 }
 

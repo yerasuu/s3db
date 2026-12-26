@@ -28,7 +28,7 @@ use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{Collection, HistoryTimestamp, Retried, StoredTimes};
 use crate::error::{UnreadableObject, is_corrupt};
-use crate::history_times::TimesOrigin;
+use crate::history_times::{ForgottenTimes, TimeRecord};
 use crate::migrate::rewrites::prune;
 use crate::snapshot;
 use crate::tombstones::{self, Filings};
@@ -154,13 +154,18 @@ pub struct GcReport {
     /// confirm. The next sweep tries again.
     pub tombstones_forget_failed: usize,
     /// Archived versions this sweep removed. Of several sweeps at once, one counts each:
-    /// the one that also removes the record of when it was archived. None does if a sweep
-    /// that found the version already gone was first to remove it.
+    /// the one that also removes the record of when it was archived. On a store without
+    /// [`Backend::delete_cas`] (R2, MinIO) that is the first to write in the record that it
+    /// does, which takes one more write for each version. If that sweep dies before it
+    /// returns, no other counts the version.
     ///
-    /// On a store without [`Backend::delete_cas`] (R2, MinIO) nothing tells which of them
-    /// removed a version, and more than one may count it. The same goes for a version
-    /// whose record the store fails to remove, or that is restored from a backup then. One that a call to
-    /// [`Collection::forget_history_version`] removes at the same time may count too.
+    /// A record whose version is gone already counts too, unless a sweep has written that
+    /// in it: an interrupted sweep left it, or [`Collection::forget_history_version`]. A
+    /// version that a call to that one removes at the same time may count as well.
+    ///
+    /// If restoring a backup brings a version back while several sweeps remove it, more
+    /// than one may count it. And none may, if the store loses the reply to the
+    /// conditional delete of the record and the client sends it again by itself.
     pub history_versions_pruned: usize,
     /// Archived versions past [`GcConfig::history_max_age`] whose removal failed or
     /// wasn't confirmed. The next sweep tries again those still there.
@@ -361,19 +366,21 @@ pub async fn sweep(
                 if filings.name_version(&version) {
                     continue;
                 }
+                let id = (name.as_str(), version.as_str());
+                let record = if history.twice_dated.binary_search(&version).is_ok() {
+                    collection.with_second_time(backend, cipher, id, record).await?
+                } else {
+                    record
+                };
                 match collection.forget_archive(backend, &name, &version).await {
                     Ok(was_there) => {
-                        let origin = TimesOrigin::of(&times);
-                        let time_taken = collection.forget_times(backend, &name, &version, record, origin).await;
                         // Two sweeps may both have seen the version there, and its delete
-                        // doesn't say whose it was. That of its time does, for free, where
-                        // it is conditional.
-                        let is_ours = match &time_taken {
-                            Ok(Some(taken)) => *taken == Cas::Ok,
-                            Ok(None) | Err(_) => was_there,
-                        };
-                        report.history_versions_pruned += usize::from(is_ours);
-                        if let Err(error) = time_taken {
+                        // doesn't say whose it was. The removal of its time does.
+                        let forgotten = collection
+                            .forget_times(backend, cipher, id, (&times, record), was_there)
+                            .await;
+                        report.history_versions_pruned += usize::from(forgotten.is_ours);
+                        if let Err(error) = forgotten.left {
                             warn_time_left(collection, &name, &error);
                         }
                     }
@@ -384,6 +391,7 @@ pub async fn sweep(
                 }
             }
             for version in history.orphan_times {
+                let id = (name.as_str(), version.as_str());
                 let forgotten = match collection.stored_times(backend, cipher, &name, &version).await {
                     // The age is what keeps a record from the future, by the clock
                     // of another machine: a writer leaves such a one as it is.
@@ -392,16 +400,15 @@ pub async fn sweep(
                         if now_ms().saturating_sub(times.aged_from_ms()) > max_age_ms
                             && live_etag.as_ref() != Some(&version) =>
                     {
-                        // Read before looking for the value, which is the order that
-                        // `forget_times` counts on.
-                        match collection.is_archived(backend, &name, &version).await {
-                            Ok(true) => Ok(()),
-                            Ok(false) => {
-                                let origin = TimesOrigin::of(&times);
-                                collection
-                                    .forget_times(backend, &name, &version, record, origin)
-                                    .await
-                                    .map(|_| ())
+                        let is_twice_dated = history.twice_dated.binary_search(&version).is_ok();
+                        let forgotten =
+                            forget_orphan_time(backend, cipher, collection, id, (&times, record), is_twice_dated);
+                        match forgotten.await {
+                            // Whoever deleted the version died before counting it, or
+                            // doesn't count any.
+                            Ok(forgotten) => {
+                                report.history_versions_pruned += usize::from(forgotten.is_ours);
+                                forgotten.left
                             }
                             Err(error) => Err(error),
                         }
@@ -562,6 +569,32 @@ fn was_removed(collection: &Collection, name: &str, removed: Result<bool>) -> Op
 
 fn warn_tombstone_left(collection: &Collection, name: &str, error: &anyhow::Error) {
     tracing::warn!(target: "s3db::gc", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't remove an old tombstone");
+}
+
+/// Removes the time of a version that wasn't listed, unless that one is there after all.
+async fn forget_orphan_time(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    (name, version): (&str, &str),
+    (times, mut record): (&HistoryTimestamp, TimeRecord),
+    is_twice_dated: bool,
+) -> Result<ForgottenTimes> {
+    // With the time read already, which is the order that `forget_times` counts on.
+    if collection.is_archived(backend, name, version).await? {
+        return Ok(ForgottenTimes {
+            is_ours: false,
+            left: Ok(()),
+        });
+    }
+    if is_twice_dated {
+        record = collection
+            .with_second_time(backend, cipher, (name, version), record)
+            .await?;
+    }
+    Ok(collection
+        .forget_times(backend, cipher, (name, version), (times, record), false)
+        .await)
 }
 
 /// Starts the age of a `version` that has no time. `Conflict` if it has one by now.

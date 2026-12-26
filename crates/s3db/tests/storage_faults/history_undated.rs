@@ -226,7 +226,8 @@ async fn a_time_without_its_version_is_removed_once_it_is_old() {
     let _ = sweep_older_than(backend.as_ref(), &cipher, HOUR).await;
     assert!(exists(backend.as_ref(), &time_key(&version)).await);
     let report = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
-    assert_eq!(report, GcReport::default());
+    assert_eq!(report.history_versions_pruned, 1);
+    assert!(report.is_complete());
     assert!(!exists(backend.as_ref(), &time_key(&version)).await);
 }
 
@@ -303,7 +304,8 @@ async fn without_conditional_deletes_an_old_time_without_its_version_is_removed(
         assert!(exists(&backend, &time_key(&version)).await, "{encrypted}");
         let report = sweep_older_than(&backend, &cipher, Duration::ZERO).await;
 
-        assert_eq!(report, GcReport::default(), "{encrypted}");
+        assert_eq!(report.history_versions_pruned, 1, "{encrypted}");
+        assert!(report.is_complete(), "{encrypted}");
         assert!(!exists(&backend, &time_key(&version)).await, "{encrypted}");
     }
 }

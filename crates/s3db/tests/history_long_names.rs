@@ -141,7 +141,8 @@ async fn a_time_left_behind_under_the_short_key_is_removed() {
 
     assert_eq!(sweep_older_than(&backend, HOUR).await, GcReport::default());
     assert_eq!(history(&backend).await.len(), 1);
-    assert_eq!(sweep_older_than(&backend, Duration::ZERO).await, GcReport::default());
+    let old = sweep_older_than(&backend, Duration::ZERO).await;
+    assert_eq!((old.history_versions_pruned, old.is_complete()), (1, true));
     assert_eq!(history(&backend).await, Vec::<String>::new());
 }
 

@@ -842,7 +842,14 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   MinIO) more than one still may.
 - Of several `gc::sweep` that prune an archived version at the same time, only one counts
   it in `GcReport::history_versions_pruned`. On a store without conditional deletes (R2,
-  MinIO) more than one still may: nothing there tells whose delete it was.
+  MinIO) the record of when the version was archived says which sweep is removing it, in
+  the new optional field `removed_by`, which takes one more write for each version pruned.
+  Older releases ignore the field. If that sweep dies before it returns, no other counts
+  the version.
+- `gc::sweep` also counts there a version that was gone already when it removes the record
+  of when it was archived, as an interrupted sweep or `Collection::forget_history_version`
+  may leave it. That version was in no count. If its record is at both of the keys that it
+  can have, both go in one sweep.
 - Old tombstones are removed on stores without conditional deletes too (R2, MinIO), by
   `gc::sweep` and `Collection::forget_tombstone`. Every delete of a name wrote the same
   key there, so none could be removed safely, and each stayed for good with a warning in
