@@ -540,7 +540,9 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// `offset + len` past the object's actual end is an error, not a
     /// short read — a caller that computed `offset`/`len` from a manifest
     /// entry (the only place they should come from) has a real bug if they
-    /// don't match what's actually stored.
+    /// don't match what's actually stored. A `len` of zero is within that rule:
+    /// it gives no bytes for an `offset` up to the object's size, and fails for
+    /// a missing key or a larger `offset` like any other range.
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>>;
     /// Uploads `source` (a file already on local disk, already-sealed
     /// ciphertext) to `key`, streaming — bounded memory regardless of the

@@ -578,6 +578,11 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
 
 ### Backends
 
+- `Backend::get_range` with a `len` of zero is an empty result on every driver, for
+  an `offset` up to the object's size; `s3`/`r2` returned
+  `ErrorKind::InvalidInput`. A missing key is `ErrorKind::NotFound` and a larger
+  `offset` `ErrorKind::InvalidInput`, as on `files`. The `redb` engine now gives
+  `ErrorKind::NotFound` for any range of a missing key, not `ErrorKind::Other`.
 - `SpooledBackend::recover_pending` no longer reports `0` and `0` while writes
   may still be queued. The spool files it doesn't look into, those modified less
   than a minute ago or held open by another backend or sweep, are counted in

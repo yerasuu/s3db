@@ -1,7 +1,6 @@
 //! The one thing in this driver that can be checked without a live
 //! endpoint: whether it refuses to carry credentials over cleartext.
 
-use s3db::ErrorKind;
 use s3db::config::S3Params;
 use s3db::*;
 
@@ -35,12 +34,4 @@ fn https_and_an_explicit_opt_in_are_both_accepted() {
     assert!(S3Backend::new(&params(Some("http://minio:9000"), true)).is_ok());
     // No endpoint at all is real S3, always TLS.
     assert!(S3Backend::new(&params(None, false)).is_ok());
-}
-
-/// Refused before any request is made: the call is at fault, not the store.
-#[tokio::test]
-async fn an_empty_range_is_invalid_input() {
-    let backend = S3Backend::new(&params(Some("https://minio.invalid:9000"), false)).unwrap();
-    let error = backend.get_range("k", 7, 0).await.unwrap_err();
-    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{error:#}");
 }

@@ -1,10 +1,12 @@
 //! What the S3 driver puts on the wire, against a local server that answers
 //! whatever each test needs.
 
+use s3db::backend::is_permanent;
 use s3db::config::S3Params;
 use s3db::resilience::RetryBackend;
 use s3db::{
-    Backend, Cas, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, RecoveryReport, S3Backend, SpooledBackend,
+    Backend, Cas, DeleteOutcome, ErrorKind, LocalBackend, LocalEngine, LocalParams, RecoveryReport, S3Backend,
+    SpooledBackend,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -315,4 +317,29 @@ async fn a_forbidden_write_stays_queued_until_the_credentials_are_fixed() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 6);
     assert!(seen[5].0.starts_with("PUT /b/k"), "{}", seen[5].0);
+}
+
+/// S3 has no `Range` for no bytes, so the driver asks for the object's size.
+#[tokio::test]
+async fn an_empty_range_is_an_empty_result_within_the_object() {
+    let (backend, seen) = server(|_| (200, "short".to_string())).await;
+    for offset in [0, 5] {
+        assert_eq!(backend.get_range("k", offset, 0).await.unwrap(), b"");
+    }
+    let error = backend.get_range("k", 6, 0).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{error:#}");
+    assert!(is_permanent(&error), "{error:#}");
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn an_empty_range_of_a_missing_key_is_not_found() {
+    let (backend, seen) = server(|_| (404, "<Error><Code>NoSuchKey</Code></Error>".to_string())).await;
+    let error = retrying(backend).get_range("k", 0, 0).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::NotFound, "{error:#}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    let (backend, _) = server(|_| (404, "<Error><Code>NoSuchBucket</Code></Error>".to_string())).await;
+    let error = backend.get_range("k", 0, 0).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
 }

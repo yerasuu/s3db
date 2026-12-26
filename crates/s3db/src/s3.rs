@@ -62,6 +62,7 @@ mod upload;
 
 use crate::backend::{Backend, Cas, DeleteOutcome};
 use crate::config::{R2Params, S3Params};
+use crate::error::ErrorKind;
 use anyhow::{Context, Result};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::client::customize::CustomizableOperation;
@@ -226,6 +227,37 @@ impl S3Backend {
             Err(err) if is_not_found(&err) => crate::error::fail!(NotFound, "{key} doesn't exist in S3"),
             Err(err) => Err(err).with_context(|| format!("couldn't read {key} from S3")),
         }
+    }
+
+    /// [`Backend::get_range`] of no bytes, which no `Range` header can ask for:
+    /// only the headers of the object are read, to fail as a longer range would
+    /// on a missing key or an offset past the end. A `GET` and not a `HEAD`,
+    /// whose 404 can't tell a missing key from a missing bucket.
+    async fn empty_range(&self, key: &str, offset: u64) -> Result<Vec<u8>> {
+        let req = self.client.get_object().bucket(&self.bucket).key(key).customize();
+        let object = match Self::leave_retries_above(req).send().await {
+            Ok(object) => object,
+            Err(err) if is_not_found(&err) => {
+                let err = anyhow::anyhow!("{key} doesn't exist in S3");
+                return Err(ErrorKind::NotFound.tag(crate::backend::permanent(err)));
+            }
+            Err(err) => {
+                let permanent = status_is_permanent(&err);
+                return tag_if(
+                    permanent,
+                    Err(err).with_context(|| format!("couldn't read range of {key} from S3")),
+                );
+            }
+        };
+        let size = object
+            .content_length()
+            .and_then(|size| u64::try_from(size).ok())
+            .with_context(|| format!("S3 returned {key} with no length"))?;
+        if offset > size {
+            let err = anyhow::anyhow!("get_range: offset {offset} is past the end of the {size} bytes of {key}");
+            return Err(ErrorKind::InvalidInput.tag(crate::backend::permanent(err)));
+        }
+        Ok(Vec::new())
     }
 
     async fn send_listing(&self, prefix: &str, req: ListObjectsV2FluentBuilder) -> Result<ListObjectsV2Output> {
@@ -508,19 +540,16 @@ impl Backend for S3Backend {
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
-        crate::error::check!(
-            InvalidInput,
-            len > 0,
-            "get_range: len must be > 0 (got 0 at offset {offset})"
-        );
+        if len == 0 {
+            return self.empty_range(key, offset).await;
+        }
         // `Range` is an inclusive-end HTTP byte range: `len` bytes starting
         // at `offset` ends at `offset + len - 1`.
         let end = offset
             .checked_add(len)
             .and_then(|end| end.checked_sub(1))
             .ok_or_else(|| {
-                crate::error::ErrorKind::InvalidInput
-                    .tag(anyhow::anyhow!("get_range: offset {offset} + len {len} overflows"))
+                ErrorKind::InvalidInput.tag(anyhow::anyhow!("get_range: offset {offset} + len {len} overflows"))
             })?;
         let range = format!("bytes={offset}-{end}");
         let req = self

@@ -372,10 +372,9 @@ impl Backend for RedbBackend {
                 Err(redb::TableError::TableDoesNotExist(_)) => crate::error::fail!(NotFound, "{key} doesn't exist"),
                 Err(e) => return Err(e).context("opening redb table"),
             };
-            let guard = table
-                .get(key.as_str())
-                .context("reading from redb")?
-                .with_context(|| format!("{key} doesn't exist"))?;
+            let Some(guard) = table.get(key.as_str()).context("reading from redb")? else {
+                crate::error::fail!(NotFound, "{key} doesn't exist");
+            };
             let (_, body) = guard.value();
             let end = offset
                 .checked_add(len)
