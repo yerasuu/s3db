@@ -1314,6 +1314,11 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
 - `Collection::update_existing` changes an entry only if it is there: `None` if it isn't,
   or if it is deleted meanwhile. `Collection::update` creates it from the default, and so
   brings back, nearly blank, one that somebody has just deleted.
+- `error::is_undecodable(&error)`: whether a read failed only because the object, which was
+  opened, isn't a value of the type asked for. It tells a damaged value, which a listing
+  can leave out and count, from one that can't be decrypted, as none can under the wrong
+  key. Both are `ErrorKind::Corrupt`. Use it instead of looking for
+  `rmp_serde::decode::Error` in the chain, which takes the same `rmp-serde` as s3db's.
 - `cas_backoff(attempt)` waits as `Collection::update` does between tries, for a
   compare-and-swap loop of your own.
 - `s3db::Entity`, the trait `#[derive(Entity)]` implements, for code generic over

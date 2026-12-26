@@ -117,7 +117,11 @@ impl ErrorKind {
     /// caller's own layer, whose errors should be told apart like this crate's.
     #[must_use]
     pub fn tag(self, err: anyhow::Error) -> anyhow::Error {
-        anyhow::Error::new(Tagged { error: err, kind: self })
+        anyhow::Error::new(Tagged {
+            error: err,
+            kind: self,
+            origin: Origin::Unstated,
+        })
     }
 
     /// [`Self::tag`] as a layer of context. For an error from a decoder or the
@@ -148,6 +152,15 @@ impl std::fmt::Display for Classified {
 struct Tagged {
     error: anyhow::Error,
     kind: ErrorKind,
+    origin: Origin,
+}
+
+/// What [`is_undecodable`] looks for. Not a `bool`: `{:?}` of the error shows it, where a
+/// `true` next to the message would read as the value that was stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Unstated,
+    Decoding,
 }
 
 impl std::fmt::Display for Tagged {
@@ -193,6 +206,56 @@ impl UnreadableObject {
 /// attempt changes, instead of the store failing to answer.
 pub(crate) fn is_corrupt(err: &anyhow::Error) -> bool {
     ErrorKind::of(err) == ErrorKind::Corrupt
+}
+
+/// Whether a read failed only because of what the object holds: it was fetched and
+/// opened, and isn't a value of the type asked for. That damage is this object's own, so
+/// a page showing many can leave it out and say so.
+///
+/// `false` for the rest of [`ErrorKind::Corrupt`], above all for an object that can't be
+/// opened. That is also what every object looks like under the wrong key, where leaving
+/// them out would show a full collection as an empty one. `false` too when the store
+/// failed, and for a record of this crate's that a newer version wrote
+/// ([`ErrorKind::Config`]).
+///
+/// It is about the reads of typed values: [`crate::get_json`] and those of
+/// [`crate::Collection`], [`crate::Singleton`] and the indexes.
+///
+/// ```
+/// use s3db::error::is_undecodable;
+/// use s3db::{Backend, Cipher, Collection};
+///
+/// const NOTES: Collection = Collection::new("notes");
+///
+/// /// The note to show, or why there is none.
+/// async fn shown(backend: &dyn Backend, cipher: &Cipher, name: &str) -> anyhow::Result<String> {
+///     match NOTES.get::<String>(backend, cipher, name).await {
+///         Ok((note, _etag)) => Ok(note.unwrap_or_else(|| "no such note".to_string())),
+///         Err(error) if is_undecodable(&error) => Ok("this note is damaged".to_string()),
+///         Err(error) => Err(error),
+///     }
+/// }
+/// ```
+#[must_use]
+pub fn is_undecodable(err: &anyhow::Error) -> bool {
+    let mut layer = err;
+    // A class given on top of it hides the mark.
+    while let Some(tagged) = layer.downcast_ref::<Tagged>() {
+        if tagged.origin == Origin::Decoding {
+            return true;
+        }
+        layer = &tagged.error;
+    }
+    false
+}
+
+/// Gives `err` [`ErrorKind::Corrupt`] and what [`is_undecodable`] looks for.
+pub(crate) fn undecodable(err: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(Tagged {
+        error: err,
+        kind: ErrorKind::Corrupt,
+        origin: Origin::Decoding,
+    })
 }
 
 /// `downcast_ref`, also looking under the classes given on top of the error:

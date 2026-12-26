@@ -6,7 +6,7 @@
 
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::error::{ErrorKind, UnreadableObject, is_corrupt};
+use crate::error::{ErrorKind, UnreadableObject, is_corrupt, undecodable};
 use crate::index_hash::HashedEntry;
 use crate::record_format::{ensure_known, is_newer_record};
 use anyhow::{Context, Result, bail};
@@ -185,16 +185,17 @@ pub(crate) fn decode<T: DeserializeOwned>(key: &str, plain: &[u8]) -> Result<T> 
     // Nothing else starts as an index entry with its value does, so whoever has
     // only its key reads it like any other object.
     let plain = HashedEntry::parse(plain)
-        .with_context(|| format!("{key} is invalid"))?
+        .with_context(|| format!("{key} is invalid"))
+        .map_err(undecodable)?
         .stored;
-    ensure_shallow(key, plain).map_err(|e| ErrorKind::Corrupt.tag(e))?;
+    ensure_shallow(key, plain).map_err(undecodable)?;
     crate::msgpack::from_slice(plain)
         .with_context(|| format!("{key} is invalid"))
         .or_else(|e| {
             if is_newer_record::<T>(plain) {
                 ensure_known(key, plain)?;
             }
-            Err(ErrorKind::Corrupt.tag(e))
+            Err(undecodable(e))
         })
 }
 
