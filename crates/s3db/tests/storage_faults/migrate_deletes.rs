@@ -176,7 +176,7 @@ impl Bucket {
             let aged = format!("{}/.rewrites/{at_ms:020}.json", self.collection.prefix);
             let stored = put_json(self.b(), &aged, &record, None, &self.cipher).await;
             assert_eq!(stored.unwrap(), Cas::Ok);
-            let _ = self.backend.delete(&key).await.unwrap();
+            self.backend.delete(&key).await.unwrap().ensure_complete().unwrap();
         }
     }
 
@@ -187,6 +187,7 @@ impl Bucket {
             built.tombstone_retry_age = Duration::ZERO;
             built
         };
+        // Some scenarios block the sweep on purpose: callers assert what it left.
         let _ = sweep(self.b(), &self.cipher, &self.collection, &config).await.unwrap();
     }
 
@@ -267,7 +268,7 @@ async fn what_it_deleted_is_migrated_with_the_rest_of_the_history() {
         let dir = tempfile::tempdir().unwrap();
         let bucket = Bucket::new(dir.path(), cipher, &PLAIN).await;
         bucket.delete_unconfirmed("a").await;
-        let _ = bucket.migrate().await.unwrap();
+        assert!(bucket.migrate().await.unwrap().is_clean());
         let rename = |old: Old| Ok(Rewrite::Write(New { display: old.full_name }));
         let report = migrate_history(bucket.backend.as_ref(), &bucket.cipher, &PLAIN, 1, "rename", rename).await;
         assert!(report.unwrap().is_clean());
@@ -361,7 +362,7 @@ async fn a_value_written_after_the_migrated_one_stays() {
         bucket
             .backend
             .next(Op::Put, "people/b.json", Fault::After(Box::pin(write)));
-        let _ = bucket.migrate().await.unwrap();
+        assert!(bucket.migrate().await.unwrap().is_clean());
         assert!(!bucket.backend.has_faults());
         bucket.sweep().await;
         assert_eq!(bucket.display("a").await.as_deref(), Some("A"));
@@ -917,7 +918,7 @@ async fn age_reencrypt_records(bucket: &Bucket) {
         let name = key.strip_prefix(REENCRYPTED).unwrap().strip_suffix(".json").unwrap();
         let aged = format!("{REENCRYPTED}{:020}.json", name.parse::<u64>().unwrap() - TWO_DAYS_MS);
         assert_eq!(put_json(b, &aged, &record, None, cipher).await.unwrap(), Cas::Ok);
-        let _ = b.delete(&key).await.unwrap();
+        b.delete(&key).await.unwrap().ensure_complete().unwrap();
     }
     for (key, _) in b.list_prefix("people/.deleted/").await.unwrap() {
         let (mut tombstone, etag) = get_json::<serde_json::Value>(b, &key, cipher).await.unwrap();
@@ -935,17 +936,17 @@ async fn records_of_a_reencrypt_go_with_the_next_one_once_no_delete_can_need_the
     let (bucket, ring) = delete_during(dir.path(), &[Migrate, Reencrypt]).await;
     assert_eq!(reencrypt_records(&bucket).await.len(), 1);
     // A delete may still be on its way to storing its tombstone.
-    let _ = reencrypt(bucket.b(), &ring, u64::MAX).await.unwrap();
+    assert!(reencrypt(bucket.b(), &ring, u64::MAX).await.unwrap().is_complete());
     assert_eq!(reencrypt_records(&bucket).await.len(), 1);
 
     // Nor does it go while one is owed from then.
     age_reencrypt_records(&bucket).await;
-    let _ = reencrypt(bucket.b(), &ring, u64::MAX).await.unwrap();
+    assert!(reencrypt(bucket.b(), &ring, u64::MAX).await.unwrap().is_complete());
     assert_eq!(reencrypt_records(&bucket).await.len(), 1);
     bucket.sweep().await;
     assert_eq!(bucket.display("a").await, None);
 
-    let _ = reencrypt(bucket.b(), &ring, u64::MAX).await.unwrap();
+    assert!(reencrypt(bucket.b(), &ring, u64::MAX).await.unwrap().is_complete());
     assert_eq!(reencrypt_records(&bucket).await, Vec::<String>::new());
 }
 

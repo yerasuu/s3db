@@ -448,7 +448,7 @@ async fn an_abandoned_attempt_does_not_block_a_key_rotation() {
     let mut ring = get_or_create_keyring(&*backend, "p1", &HashMap::new()).await.unwrap();
     let old = ring.cipher().unwrap();
     let stalled = stalled_past_two_sweeps(&backend, old.clone()).await;
-    let _ = put_json(&*backend, "data/a", &7i64, None, &old).await.unwrap();
+    assert_eq!(put_json(&*backend, "data/a", &7i64, None, &old).await.unwrap(), Cas::Ok);
     dies_after_its_write(&backend, stalled).await;
     rotate(&*backend, &mut ring, "p2").await.unwrap();
 
@@ -518,9 +518,12 @@ async fn put_old_txn_record(backend: &Faulty, status: &str, cipher: &Cipher) {
             { "key": "data/c", "value": 3 },
         ],
     });
-    let _ = put_json(backend, ".conf/txn/old.json", &record, None, cipher)
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(backend, ".conf/txn/old.json", &record, None, cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 }
 
 /// Such a record can't tell its own writes from anybody else's, an index entry
@@ -579,7 +582,7 @@ async fn an_old_record_does_not_block_a_key_rotation_once_swept() {
         let mut ring = get_or_create_keyring(&*backend, "p1", &HashMap::new()).await.unwrap();
         let old = ring.cipher().unwrap();
         put_old_txn_record(&backend, status, &old).await;
-        let _ = put_json(&*backend, "data/a", &1i64, None, &old).await.unwrap();
+        assert_eq!(put_json(&*backend, "data/a", &1i64, None, &old).await.unwrap(), Cas::Ok);
         rotate(&*backend, &mut ring, "p2").await.unwrap();
 
         sweep_with(&backend, &ring.cipher().unwrap()).await;
@@ -728,7 +731,10 @@ async fn a_slow_sweep_keeps_the_lock_of_a_new_owner() {
     let backend = Faulty::new(dir.path());
     let lock = format!("{UPDATES}.locks/a.json");
     let orphan = serde_json::json!({ "txn_id": "gone", "acquired_at_ms": 1 });
-    let _ = put_json(&*backend, &lock, &orphan, None, &cipher()).await.unwrap();
+    assert_eq!(
+        put_json(&*backend, &lock, &orphan, None, &cipher()).await.unwrap(),
+        Cas::Ok
+    );
     backend.inject(Call::DeleteCas, ".locks/", Fault::Unsupported);
     let (reached, resume) = backend.stall(Call::Get, "gone.json");
     let slow = tokio::spawn({
@@ -736,9 +742,12 @@ async fn a_slow_sweep_keeps_the_lock_of_a_new_owner() {
         async move { sweep_updates(&backend).await }
     });
     reached.acquire().await.unwrap().forget();
-    let _ = backend.inner.delete(&lock).await.unwrap();
+    backend.inner.delete(&lock).await.unwrap().ensure_complete().unwrap();
     let taken = serde_json::json!({ "txn_id": "new", "acquired_at_ms": 2 });
-    let _ = put_json(&backend.inner, &lock, &taken, None, &cipher()).await.unwrap();
+    assert_eq!(
+        put_json(&backend.inner, &lock, &taken, None, &cipher()).await.unwrap(),
+        Cas::Ok
+    );
 
     resume.add_permits(1);
     slow.await.unwrap();
@@ -760,14 +769,20 @@ async fn put_old_update_record(backend: &Faulty, etags: [&str; 2], locked: &[&st
             { "key": "data/b", "value": 20, "expected_etag": etags[1] },
         ],
     });
-    let _ = put_json(backend, &format!("{UPDATES}old.json"), &record, None, &cipher())
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(backend, &format!("{UPDATES}old.json"), &record, None, &cipher())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     for lock in locked {
         let held = serde_json::json!({ "txn_id": "old", "acquired_at_ms": 1 });
-        let _ = put_json(backend, &format!("{UPDATES}.locks/{lock}.json"), &held, None, &cipher())
-            .await
-            .unwrap();
+        assert_eq!(
+            put_json(backend, &format!("{UPDATES}.locks/{lock}.json"), &held, None, &cipher())
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
     }
 }
 
@@ -943,9 +958,12 @@ async fn the_record_of_an_update_with_an_empty_key_is_swept() {
             "started_at_ms": 1,
             "ops": [{ "key": "", "value": 1, "expected_etag": null }],
         });
-        let _ = put_json(&*backend, ".conf/txn-update/00.json", &record, None, &cipher())
-            .await
-            .unwrap();
+        assert_eq!(
+            put_json(&*backend, ".conf/txn-update/00.json", &record, None, &cipher())
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
 
         assert_eq!(sweep_updates(&backend).await, 1, "{status}");
         assert!(keys(&backend, "").await.is_empty(), "{status}");
@@ -972,7 +990,10 @@ async fn the_record_of_a_batch_with_an_empty_key_is_swept() {
     for hashes in [Some(["0", "0"]), None] {
         let dir = tempfile::tempdir().unwrap();
         let backend = Faulty::new(dir.path());
-        let _ = put_json(&*backend, "data/a", &1i64, None, &cipher()).await.unwrap();
+        assert_eq!(
+            put_json(&*backend, "data/a", &1i64, None, &cipher()).await.unwrap(),
+            Cas::Ok
+        );
         let mut record = serde_json::json!({
             "txn_id": "00",
             "status": "Preparing",
@@ -982,9 +1003,12 @@ async fn the_record_of_a_batch_with_an_empty_key_is_swept() {
         if let Some(hashes) = hashes {
             record["sealed_hashes"] = serde_json::json!(hashes);
         }
-        let _ = put_json(&*backend, ".conf/txn/00.json", &record, None, &cipher())
-            .await
-            .unwrap();
+        assert_eq!(
+            put_json(&*backend, ".conf/txn/00.json", &record, None, &cipher())
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
 
         let swept = txn::recover_stale(&*backend, &cipher(), Duration::ZERO).await;
         assert_eq!(swept.unwrap(), 1, "{hashes:?}");
@@ -1071,7 +1095,10 @@ async fn a_record_stays_until_what_can_not_be_written_is_set_aside() {
         (format!("{UPDATES}00.json"), record),
         (format!("{UPDATES}.locks/{encoded}.json"), lock),
     ] {
-        let _ = put_json(&*backend, &key, &value, None, &cipher()).await.unwrap();
+        assert_eq!(
+            put_json(&*backend, &key, &value, None, &cipher()).await.unwrap(),
+            Cas::Ok
+        );
     }
     let kept = keys(&backend, "").await;
 

@@ -120,7 +120,7 @@ async fn a_restored_entity_is_found_again_and_keeps_its_unique_values() {
     let bob = user("bob", "bob@example.com", None);
     let gone = user("gone", "gone@example.com", None);
     for user in [&alice, &bob, &gone] {
-        let _ = user.put(&from, &c, None).await.unwrap();
+        assert_eq!(user.put(&from, &c, None).await.unwrap(), Cas::Ok);
         assert!(user.claim_email(&from, &c).await.unwrap());
         assert!(user.claim_nick(&from, &c).await.unwrap());
     }
@@ -232,7 +232,7 @@ async fn a_large_collection_is_indexed_whole() {
     let spread = Collection::new("numbers").with_hash_prefix(16);
     let index = SecondaryIndex::new("numbers.index", "square", Segment::Raw);
     for n in 0..450u64 {
-        let _ = spread.put(&b, &c, &format!("n{n}"), &n, None).await.unwrap();
+        assert_eq!(spread.put(&b, &c, &format!("n{n}"), &n, None).await.unwrap(), Cas::Ok);
     }
     let pointer = |name: &str, n: &u64| Some(((n * n).to_string(), name.to_string()));
     let report = index.reindex(&b, &c, &spread, pointer).await.unwrap();
@@ -259,7 +259,7 @@ async fn a_damaged_entry_is_in_the_report_which_is_not_complete() {
     let b = local(dir.path());
     put_work(&b, "good", "good", &[]).await;
     let key = WORKS.key("damaged").unwrap();
-    let _ = b.put_cas(&key, b"not sealed".to_vec(), None).await.unwrap();
+    assert_eq!(b.put_cas(&key, b"not sealed".to_vec(), None).await.unwrap(), Cas::Ok);
     let report = reindex_slugs(&b).await.unwrap();
     assert!(!report.is_complete());
     assert_eq!((report.entities, report.indexed), (1, 1));
@@ -275,10 +275,13 @@ async fn a_damaged_entry_is_in_the_report_which_is_not_complete() {
 async fn it_can_be_spawned() {
     let dir = tempfile::tempdir().unwrap();
     let b = local(dir.path());
-    let _ = user("alice", "alice@example.com", None)
-        .put(&b, &cipher(), None)
-        .await
-        .unwrap();
+    assert_eq!(
+        user("alice", "alice@example.com", None)
+            .put(&b, &cipher(), None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     let task = tokio::spawn(async move { User::reindex_email(&b, &cipher()).await });
     assert_eq!(task.await.unwrap().unwrap(), all_indexed(1, 1));
 }

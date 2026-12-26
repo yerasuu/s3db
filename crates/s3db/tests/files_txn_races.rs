@@ -239,14 +239,17 @@ async fn an_update_racing_a_clashing_creation_never_gets_stuck() {
 async fn a_key_deleted_while_it_is_updated_is_not_replaced_by_one_below_it() {
     let dir = tempfile::tempdir().unwrap();
     let backend = files(dir.path());
-    let _ = put_json(&*backend, "data/a", &1i64, None, &cipher()).await.unwrap();
+    assert_eq!(
+        put_json(&*backend, "data/a", &1i64, None, &cipher()).await.unwrap(),
+        Cas::Ok
+    );
     let etag = backend.get("data/a").await.unwrap().1.unwrap();
     let inner = backend.clone();
     let racing = Interrupted {
         inner: backend.clone(),
         step: Step::Apply,
         other: Mutex::new(Some(Box::pin(async move {
-            let _ = inner.delete("data/a").await.unwrap();
+            inner.delete("data/a").await.unwrap().ensure_complete().unwrap();
             assert!(!create(&*inner, Writer::Plain, "data/a/b").await);
             // Expecting a version it never had: no creation, and no trace of one.
             let stale = inner.put_cas("data/a/b", vec![1], Some("1")).await;

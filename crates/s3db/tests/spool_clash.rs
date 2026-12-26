@@ -118,7 +118,7 @@ async fn a_refused_blob_does_not_come_back_without_its_parts() {
         assert_eq!(blobs.put(&backend, &cipher, first, b"1", None).await.unwrap(), Cas::Ok);
         let refused = blobs.put(&backend, &cipher, second, b"2", None).await.unwrap_err();
         assert_eq!(ErrorKind::of(&refused), ErrorKind::Refused, "{refused:#}");
-        let _ = blobs.delete(&backend, &cipher, first).await.unwrap();
+        assert!(blobs.delete(&backend, &cipher, first).await.unwrap().is_complete());
 
         assert_eq!(sweep(&backend).await, RecoveryReport::default(), "{second}");
 

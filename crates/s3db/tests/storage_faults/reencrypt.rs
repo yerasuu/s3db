@@ -67,6 +67,7 @@ async fn sweep_now(backend: &Faulty, cipher: &Cipher, collection: &Collection) {
         built.tombstone_retry_age = Duration::ZERO;
         built
     };
+    // Some scenarios leave the delete pending on purpose: callers assert what it left.
     let _ = sweep(backend, cipher, collection, &config).await.unwrap();
 }
 

@@ -77,7 +77,7 @@ async fn both_times_go_when_their_version_is_gone_already() {
             assert!(exists(backend.as_ref(), &time_key(&version)).await, "{what}");
             let store = Unconditional(backend.clone());
             let store: &dyn Backend = if conditional { backend.as_ref() } else { &store };
-            let _ = sweep_older_than(store, &cipher, Duration::ZERO).await;
+            assert!(sweep_older_than(store, &cipher, Duration::ZERO).await.is_complete());
 
             for key in [time_key(&version), short_key(&version)] {
                 assert!(!exists(backend.as_ref(), &key).await, "{what}, {conditional}: {key}");
@@ -101,7 +101,11 @@ async fn both_times_stay_with_a_version_that_comes_back() {
     };
     backend.next(Op::DeleteCas, &time_key(&version), Fault::After(Box::pin(comes_back)));
 
-    let _ = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+    assert!(
+        sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO)
+            .await
+            .is_complete()
+    );
 
     assert!(!backend.has_faults(), "the race was never set up");
     assert!(archived_at.is_some());

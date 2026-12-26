@@ -83,10 +83,13 @@ async fn an_entry_that_cannot_be_decrypted_is_reported_and_left_unclaimed() {
         let dir = tempfile::tempdir().unwrap();
         let (backend, cipher) = due_entry(dir.path()).await;
         let (sound, etag) = backend.get(ENTRY).await.unwrap();
-        let _ = backend
-            .put_cas(ENTRY, b"damaged".to_vec(), etag.as_deref())
-            .await
-            .unwrap();
+        assert_eq!(
+            backend
+                .put_cas(ENTRY, b"damaged".to_vec(), etag.as_deref())
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
         if claimed {
             let (_, damaged) = backend.get(ENTRY).await.unwrap();
             let marker = serde_json::json!({
@@ -94,9 +97,12 @@ async fn an_entry_that_cannot_be_decrypted_is_reported_and_left_unclaimed() {
                 "claim": { "entry_etag": damaged, "takeovers": 0 },
             });
             let (_, etag) = backend.get(DEADLINE).await.unwrap();
-            let _ = put_json(backend.as_ref(), DEADLINE, &marker, etag.as_deref(), &cipher)
-                .await
-                .unwrap();
+            assert_eq!(
+                put_json(backend.as_ref(), DEADLINE, &marker, etag.as_deref(), &cipher)
+                    .await
+                    .unwrap(),
+                Cas::Ok
+            );
         }
 
         for _ in 0..2 {
@@ -122,7 +128,10 @@ async fn an_entry_that_cannot_be_decrypted_is_reported_and_left_unclaimed() {
             .unwrap();
         assert_eq!(sweep(&backend, &cipher, &soft()).await.unwrap().unarchivable, 1);
         let (_, damaged) = backend.get(ENTRY).await.unwrap();
-        let _ = backend.put_cas(ENTRY, sound, damaged.as_deref()).await.unwrap();
+        assert_eq!(
+            backend.put_cas(ENTRY, sound, damaged.as_deref()).await.unwrap(),
+            Cas::Ok
+        );
         assert_expires_now(&backend, &cipher, &soft()).await;
     }
 }
@@ -229,7 +238,7 @@ async fn a_deadline_of_never_is_not_taken_for_an_unfinished_expiry() {
         .await
         .unwrap();
     // The superseded marker is dropped best-effort; here that didn't land.
-    let _ = backend.put_cas(&old_marker[0], body, None).await.unwrap();
+    assert_eq!(backend.put_cas(&old_marker[0], body, None).await.unwrap(), Cas::Ok);
 
     let report = sweep(&backend, &cipher, &hard()).await.unwrap();
     assert_eq!((report.expired, report.stale_markers), (0, 1));
@@ -350,9 +359,12 @@ async fn put_old_claim(backend: &Faulty, cipher: &Cipher) {
     let claim = ExpiryAt {
         expires_at_ms: u64::MAX,
     };
-    let _ = put_json(backend, DEADLINE, &claim, etag.as_deref(), cipher)
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(backend, DEADLINE, &claim, etag.as_deref(), cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 }
 
 #[tokio::test]
@@ -619,9 +631,12 @@ async fn an_entry_whose_delete_is_refused_takes_a_new_deadline() {
                 built
             };
             tokio::time::sleep(Duration::from_millis(5)).await;
-            let _ = s3db::gc::sweep(backend.as_ref(), &cipher, &SESSIONS, &gc)
-                .await
-                .unwrap();
+            assert!(
+                s3db::gc::sweep(backend.as_ref(), &cipher, &SESSIONS, &gc)
+                    .await
+                    .unwrap()
+                    .is_complete()
+            );
             assert_eq!(sweep(&backend, &cipher, &config).await.unwrap().expired, 0);
             assert_eq!(value(&backend, &cipher, "a").await, Some(1), "{config:?} {claimed}");
 
@@ -1045,7 +1060,7 @@ async fn a_due_name_whose_entry_is_already_gone_did_not_expire() {
 /// `a` is due and was deleted without its deadline.
 async fn due_name_without_entry(root: &std::path::Path) -> (Arc<Faulty>, Arc<Cipher>) {
     let (backend, cipher) = due_entry(root).await;
-    let _ = backend.delete(ENTRY).await.unwrap();
+    backend.delete(ENTRY).await.unwrap().ensure_complete().unwrap();
     (backend, cipher)
 }
 
@@ -1237,7 +1252,7 @@ async fn an_entry_that_could_not_expire_gets_back_the_deadline_it_had() {
     let cas = put_json(backend.as_ref(), DEADLINE, &claim, etag.as_deref(), &cipher).await;
     assert_eq!(cas.unwrap(), Cas::Ok);
     let marker = due_marker(&backend).await;
-    let _ = backend.delete(&marker).await.unwrap();
+    backend.delete(&marker).await.unwrap().ensure_complete().unwrap();
     for deadline in [1_000, 1_500] {
         put_old_marker(&backend, &cipher, "a", deadline).await;
     }
@@ -1307,7 +1322,7 @@ async fn moved_deadline(backend: &Faulty, cipher: &Cipher, name: &str, ms: u64) 
     record["name"] = serde_json::Value::from(name);
     let moved = put_json(backend, &hashed_key(prefix, name), &record, None, cipher).await;
     assert_eq!(moved.unwrap(), Cas::Ok);
-    let _ = backend.delete(&usual).await.unwrap();
+    backend.delete(&usual).await.unwrap().ensure_complete().unwrap();
 }
 
 /// With one at each key, clearing the deadline would bring back the other.

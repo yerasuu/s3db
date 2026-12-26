@@ -1,3 +1,4 @@
+use s3db::Cas;
 use s3db::ErrorKind;
 use s3db::backend::Backend;
 use s3db::cipher::Cipher;
@@ -31,18 +32,21 @@ struct WorkV2 {
 
 async fn seed(backend: &Arc<dyn Backend>, cipher: &Arc<Cipher>, count: u32) {
     for n in 0..count {
-        let _ = WORKS
-            .put(
-                backend.as_ref(),
-                cipher,
-                &format!("w{n:04}"),
-                &WorkV1 {
-                    name: format!("work {n}"),
-                },
-                None,
-            )
-            .await
-            .unwrap();
+        assert_eq!(
+            WORKS
+                .put(
+                    backend.as_ref(),
+                    cipher,
+                    &format!("w{n:04}"),
+                    &WorkV1 {
+                        name: format!("work {n}"),
+                    },
+                    None,
+                )
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
     }
 }
 
@@ -163,19 +167,22 @@ async fn an_interrupted_pass_resumes_from_its_cursor() {
     for n in 0..2 {
         let name = format!("w{n:04}");
         let (_old, etag) = WORKS.get::<WorkV1>(backend.as_ref(), &cipher, &name).await.unwrap();
-        let _ = WORKS
-            .put(
-                backend.as_ref(),
-                &cipher,
-                &name,
-                &WorkV2 {
-                    title: format!("work {n}"),
-                    lang: "en".to_string(),
-                },
-                etag.as_deref(),
-            )
-            .await
-            .unwrap();
+        assert_eq!(
+            WORKS
+                .put(
+                    backend.as_ref(),
+                    &cipher,
+                    &name,
+                    &WorkV2 {
+                        title: format!("work {n}"),
+                        lang: "en".to_string(),
+                    },
+                    etag.as_deref(),
+                )
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
     }
     let interrupted = {
         let mut outer = s3db::migrate::SchemaState::default();
@@ -193,15 +200,18 @@ async fn an_interrupted_pass_resumes_from_its_cursor() {
         });
         outer
     };
-    let _ = s3db::payload::put_json(
-        backend.as_ref(),
-        &format!("{}/.schema.json", WORKS.prefix),
-        &interrupted,
-        None,
-        &cipher,
-    )
-    .await
-    .unwrap();
+    assert_eq!(
+        s3db::payload::put_json(
+            backend.as_ref(),
+            &format!("{}/.schema.json", WORKS.prefix),
+            &interrupted,
+            None,
+            &cipher,
+        )
+        .await
+        .unwrap(),
+        Cas::Ok
+    );
 
     let report =
         s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(backend.as_ref(), &cipher, &WORKS, 1, "v1", |old| {
@@ -236,30 +246,33 @@ async fn a_cursor_from_a_different_version_is_refused_not_discarded() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     seed(&backend, &cipher, 1).await;
-    let _ = s3db::payload::put_json(
-        backend.as_ref(),
-        &format!("{}/.schema.json", WORKS.prefix),
-        &{
-            let mut outer = s3db::migrate::SchemaState::default();
-            outer.version = 0;
-            outer.applied = Vec::new();
-            outer.in_progress = Some({
-                let mut built = s3db::migrate::InProgress::default();
-                built.version = 7;
-                built.name = "someone else".to_string();
-                built.started_at_ms = 1;
-                built.last_name = None;
-                built.entries_rewritten = 0;
-                built.pending = None;
-                built
-            });
-            outer
-        },
-        None,
-        &cipher,
-    )
-    .await
-    .unwrap();
+    assert_eq!(
+        s3db::payload::put_json(
+            backend.as_ref(),
+            &format!("{}/.schema.json", WORKS.prefix),
+            &{
+                let mut outer = s3db::migrate::SchemaState::default();
+                outer.version = 0;
+                outer.applied = Vec::new();
+                outer.in_progress = Some({
+                    let mut built = s3db::migrate::InProgress::default();
+                    built.version = 7;
+                    built.name = "someone else".to_string();
+                    built.started_at_ms = 1;
+                    built.last_name = None;
+                    built.entries_rewritten = 0;
+                    built.pending = None;
+                    built
+                });
+                outer
+            },
+            None,
+            &cipher,
+        )
+        .await
+        .unwrap(),
+        Cas::Ok
+    );
 
     let err = s3db::migrate::migrate_entries::<WorkV1, WorkV1, _>(backend.as_ref(), &cipher, &WORKS, 1, "v1", |old| {
         Ok(Rewrite::Write(old))
@@ -314,14 +327,17 @@ async fn require_max_known_version_allows_a_binary_that_is_current_or_ahead() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     seed(&backend, &cipher, 2).await;
-    let _ = s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(backend.as_ref(), &cipher, &WORKS, 1, "v1", |old| {
-        Ok(Rewrite::Write(WorkV2 {
-            title: old.name,
-            lang: "en".to_string(),
-        }))
-    })
-    .await
-    .unwrap();
+    assert!(
+        s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(backend.as_ref(), &cipher, &WORKS, 1, "v1", |old| {
+            Ok(Rewrite::Write(WorkV2 {
+                title: old.name,
+                lang: "en".to_string(),
+            }))
+        })
+        .await
+        .unwrap()
+        .is_clean()
+    );
 
     // Exactly caught up, and ahead of what's recorded -- both fine.
     s3db::migrate::require_max_known_version(backend.as_ref(), &cipher, &WORKS, 1)
@@ -343,14 +359,17 @@ async fn require_max_known_version_refuses_a_binary_older_than_the_recorded_migr
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     seed(&backend, &cipher, 2).await;
-    let _ = s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(backend.as_ref(), &cipher, &WORKS, 1, "v1", |old| {
-        Ok(Rewrite::Write(WorkV2 {
-            title: old.name,
-            lang: "en".to_string(),
-        }))
-    })
-    .await
-    .unwrap();
+    assert!(
+        s3db::migrate::migrate_entries::<WorkV1, WorkV2, _>(backend.as_ref(), &cipher, &WORKS, 1, "v1", |old| {
+            Ok(Rewrite::Write(WorkV2 {
+                title: old.name,
+                lang: "en".to_string(),
+            }))
+        })
+        .await
+        .unwrap()
+        .is_clean()
+    );
 
     // This binary's code only knows about version 0 (as if it predated the
     // migration above) -- it must refuse rather than let its caller read
@@ -418,7 +437,7 @@ async fn entries_nested_too_deeply_to_read_are_flattened_by_a_migration() {
     for name in ["kept", "deleted"] {
         let key = WORKS.key(name).unwrap();
         let sealed = cipher.seal(&key, &plain, s3db::cipher::CompressionStrategy::None);
-        let _ = backend.put_cas(&key, sealed.unwrap(), None).await.unwrap();
+        assert_eq!(backend.put_cas(&key, sealed.unwrap(), None).await.unwrap(), Cas::Ok);
     }
     WORKS.delete(backend.as_ref(), &cipher, "deleted").await.unwrap();
 

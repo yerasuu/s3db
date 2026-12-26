@@ -7,7 +7,7 @@
 //! single objects behind the driver's back, which takes one file per key.
 #![allow(deprecated)]
 
-use s3db::{Backend, Collection, LocalBackend, LocalEngine, LocalParams};
+use s3db::{Backend, Cas, Collection, LocalBackend, LocalEngine, LocalParams};
 use std::process::Command;
 
 const PASSPHRASE: &str = "cli test passphrase";
@@ -32,10 +32,13 @@ async fn seeded(root: &std::path::Path) {
         .await
         .unwrap();
     for n in 0..3u32 {
-        let _ = WIDGETS
-            .put(&backend, &cipher, &format!("w{n}"), &Widget { count: n }, None)
-            .await
-            .unwrap();
+        assert_eq!(
+            WIDGETS
+                .put(&backend, &cipher, &format!("w{n}"), &Widget { count: n }, None)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
     }
     s3db::migrate::baseline(&backend, &cipher, &WIDGETS, 2, "cli test")
         .await
@@ -109,10 +112,13 @@ async fn local_reads_a_redb_directory() {
         LocalEngine::Redb,
     ));
     let cipher = s3db::bootstrap::get_or_create_cipher(&redb, PASSPHRASE).await.unwrap();
-    let _ = WIDGETS
-        .put(&redb, &cipher, "w1", &Widget { count: 1 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        WIDGETS
+            .put(&redb, &cipher, "w1", &Widget { count: 1 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let while_open = run(dir.path(), None, &["names", "widgets"]);
     assert_eq!(while_open.stdout, "w1\n1 entry name(s)\n", "{}", while_open.stderr);
@@ -266,10 +272,13 @@ async fn verify_passes_a_bucket_with_tables_large_objects_and_leftovers() {
     let sealed = dir.path().join("sealed");
     std::fs::write(&plain, vec![7u8; 4096]).unwrap();
     cipher.seal_stream("packs/one", &plain, &sealed).await.unwrap();
-    let _ = files
-        .put_cas("packs/one", std::fs::read(&sealed).unwrap(), None)
-        .await
-        .unwrap();
+    assert_eq!(
+        files
+            .put_cas("packs/one", std::fs::read(&sealed).unwrap(), None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     std::fs::write(bucket.join("widgets/.s3db-tmp-Ab12Cd"), b"half a write").unwrap();
     std::fs::write(bucket.join("s3db.redb"), b"not a sealed object").unwrap();
 
@@ -315,10 +324,13 @@ async fn an_entry_named_like_the_config_is_decrypted_and_verified() {
     seeded(dir.path()).await;
     let files = backend(dir.path());
     let cipher = s3db::bootstrap::open_cipher(&files, PASSPHRASE).await.unwrap();
-    let _ = WIDGETS
-        .put(&files, &cipher, "my-encryption", &Widget { count: 9 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        WIDGETS
+            .put(&files, &cipher, "my-encryption", &Widget { count: 9 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let get = run(dir.path(), Some(PASSPHRASE), &["get", "widgets/my-encryption.json"]);
     assert!(get.stdout.contains("\"count\": 9"), "{}", get.stdout);
@@ -347,13 +359,16 @@ async fn stored_text_reaches_the_terminal_escaped() {
         format!("widgets/line\nINJECTED{hostile}.json"),
     ];
     for key in &garbage {
-        let _ = files.put_cas(key, b"garbage".to_vec(), None).await.unwrap();
+        assert_eq!(files.put_cas(key, b"garbage".to_vec(), None).await.unwrap(), Cas::Ok);
     }
     std::fs::write(dir.path().join(format!("widgets/.s3db-tmp-{hostile}")), b"half").unwrap();
-    let _ = WIDGETS
-        .put(&files, &cipher, "text", &hostile.to_string(), None)
-        .await
-        .unwrap();
+    assert_eq!(
+        WIDGETS
+            .put(&files, &cipher, "text", &hostile.to_string(), None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     let meta = s3db::bootstrap::ENCRYPTION_META_KEY;
     let (config, etag) = files.get(meta).await.unwrap();
 
@@ -373,7 +388,7 @@ async fn stored_text_reaches_the_terminal_escaped() {
         outputs.push(("get garbage", out));
     }
     let forged = [&config[..], hostile.as_bytes()].concat();
-    let _ = files.put_cas(meta, forged, etag.as_deref()).await.unwrap();
+    assert_eq!(files.put_cas(meta, forged, etag.as_deref()).await.unwrap(), Cas::Ok);
     outputs.push(("get config", run(dir.path(), None, &["get", meta])));
 
     for (command, out) in outputs {
@@ -409,7 +424,10 @@ async fn shows_a_value_set_aside_and_deletes_it() {
         (".conf/txn-update/00.json", record),
         (&format!(".conf/txn-update/.locks/{encoded}.json"), lock),
     ] {
-        let _ = s3db::put_json(&backend, key, &value, None, &cipher).await.unwrap();
+        assert_eq!(
+            s3db::put_json(&backend, key, &value, None, &cipher).await.unwrap(),
+            Cas::Ok
+        );
     }
     s3db::recover_stale_updates(&backend, &cipher, std::time::Duration::ZERO)
         .await
@@ -512,12 +530,18 @@ async fn compat_check_compares_the_entries_of_the_collections_given() {
         let cipher = s3db::bootstrap::open_cipher(&backend, FIXTURE_PASSPHRASE)
             .await
             .unwrap();
-        let _ = s3db::put_json(&backend, "widgets/w0.json", &Renamed { total: 0 }, None, &cipher)
-            .await
-            .unwrap();
-        let _ = s3db::put_json(&backend, "widgets/w1.json", &Widget { count: 1 }, None, &cipher)
-            .await
-            .unwrap();
+        assert_eq!(
+            s3db::put_json(&backend, "widgets/w0.json", &Renamed { total: 0 }, None, &cipher)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
+        assert_eq!(
+            s3db::put_json(&backend, "widgets/w1.json", &Widget { count: 1 }, None, &cipher)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
     }
 
     let checked = run(
@@ -595,13 +619,19 @@ async fn compat_takes_the_layout_of_a_collection() {
             Collection::new("sharded").with_hash_prefix(4),
         ] {
             let renamed = collection.key("a").unwrap();
-            let _ = s3db::put_json(&backend, &renamed, &Renamed { total: 0 }, None, &cipher)
-                .await
-                .unwrap();
+            assert_eq!(
+                s3db::put_json(&backend, &renamed, &Renamed { total: 0 }, None, &cipher)
+                    .await
+                    .unwrap(),
+                Cas::Ok
+            );
             let current = collection.key("b").unwrap();
-            let _ = s3db::put_json(&backend, &current, &Widget { count: 1 }, None, &cipher)
-                .await
-                .unwrap();
+            assert_eq!(
+                s3db::put_json(&backend, &current, &Widget { count: 1 }, None, &cipher)
+                    .await
+                    .unwrap(),
+                Cas::Ok
+            );
         }
     }
 
@@ -973,11 +1003,14 @@ async fn rebind_keeps_the_algorithm_of_the_object() {
         let cipher = s3db::bootstrap::get_or_create_cipher_for(&backend, mode, PASSPHRASE)
             .await
             .unwrap();
-        let _ = s3db::put_json(&backend, "old.json", &Widget { count: 7 }, None, &cipher)
-            .await
-            .unwrap();
+        assert_eq!(
+            s3db::put_json(&backend, "old.json", &Widget { count: 7 }, None, &cipher)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
         let (sealed, _) = backend.get("old.json").await.unwrap();
-        let _ = backend.put_cas("new.json", sealed, None).await.unwrap();
+        assert_eq!(backend.put_cas("new.json", sealed, None).await.unwrap(), Cas::Ok);
 
         let args = ["rebind", "new.json", "--from", "old.json", "--apply"];
         let out = run(dir.path(), Some(PASSPHRASE), &args);
@@ -986,7 +1019,7 @@ async fn rebind_keeps_the_algorithm_of_the_object() {
         assert!(cipher.open("new.json", &resealed).is_ok());
         assert_eq!(s3db::Cipher::sealed_format(&resealed).unwrap().sealed_with, sealed_with);
         for key in ["old.json", "new.json"] {
-            let _ = backend.delete(key).await.unwrap();
+            backend.delete(key).await.unwrap().ensure_complete().unwrap();
         }
     }
 }
@@ -1010,13 +1043,19 @@ async fn compat_takes_names_that_hold_a_comma() {
             .unwrap();
         for collection in [Collection::new("a,b"), Collection::new_with_suffix("c,d", ",v1.bin")] {
             let renamed = collection.key("a").unwrap();
-            let _ = s3db::put_json(&backend, &renamed, &Renamed { total: 0 }, None, &cipher)
-                .await
-                .unwrap();
+            assert_eq!(
+                s3db::put_json(&backend, &renamed, &Renamed { total: 0 }, None, &cipher)
+                    .await
+                    .unwrap(),
+                Cas::Ok
+            );
             let current = collection.key("b").unwrap();
-            let _ = s3db::put_json(&backend, &current, &Widget { count: 1 }, None, &cipher)
-                .await
-                .unwrap();
+            assert_eq!(
+                s3db::put_json(&backend, &current, &Widget { count: 1 }, None, &cipher)
+                    .await
+                    .unwrap(),
+                Cas::Ok
+            );
         }
     }
 
@@ -1083,21 +1122,27 @@ async fn a_bucket_with_key_rotation_is_opened_with_its_retired_keys() {
     let retired_id = ring.active_key_id().to_string();
     let before = ring.cipher().unwrap();
     for name in ["w0", "gone"] {
-        let _ = WIDGETS
-            .put(&backend, &before, name, &Widget { count: 5 }, None)
-            .await
-            .unwrap();
+        assert_eq!(
+            WIDGETS
+                .put(&backend, &before, name, &Widget { count: 5 }, None)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
     }
     let (sealed, _) = backend.get("widgets/w0.json").await.unwrap();
-    let _ = backend.put_cas("moved.json", sealed, None).await.unwrap();
+    assert_eq!(backend.put_cas("moved.json", sealed, None).await.unwrap(), Cas::Ok);
     s3db::key_rotation::rotate(&backend, &mut ring, NEXT_PASSPHRASE)
         .await
         .unwrap();
     let after = ring.cipher().unwrap();
-    let _ = WIDGETS
-        .put(&backend, &after, "w1", &Widget { count: 6 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        WIDGETS
+            .put(&backend, &after, "w1", &Widget { count: 6 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     let config = backend.get(".conf/encryption.json").await.unwrap().0;
 
     let retired = serde_json::json!({ &retired_id: PASSPHRASE }).to_string();
@@ -1149,10 +1194,13 @@ async fn an_unencrypted_bucket_is_only_opened_when_said_to_be_one() {
     let dir = tempfile::tempdir().unwrap();
     let backend = backend(dir.path());
     let plain = s3db::Cipher::disabled();
-    let _ = WIDGETS
-        .put(&backend, &plain, "w0", &Widget { count: 5 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        WIDGETS
+            .put(&backend, &plain, "w0", &Widget { count: 5 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let unsaid = run(dir.path(), Some(PASSPHRASE), &["get", "widgets/w0.json"]);
     assert!(!unsaid.success);
@@ -1224,7 +1272,12 @@ async fn an_encrypted_bucket_is_not_opened_as_unencrypted() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compat/v0.7.1/files-xchacha");
     copy_dir(&fixture, dir.path());
     let backend = backend(dir.path());
-    let _ = backend.delete(".conf/encryption.json").await.unwrap();
+    backend
+        .delete(".conf/encryption.json")
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
     let before = contents(&backend).await;
     let args = [
         "--unencrypted",

@@ -1,3 +1,4 @@
+use s3db::Cas;
 use s3db::ErrorKind;
 use s3db::LocalBackend;
 use s3db::backend::Backend;
@@ -40,8 +41,8 @@ async fn updates_two_existing_keys_together() {
     for engine in [LocalEngine::Files, LocalEngine::Redb] {
         let dir = tempfile::tempdir().unwrap();
         let (backend, cipher) = backend_and_cipher(dir.path(), engine);
-        let _ = put_json(&backend, "a", &1i64, None, &cipher).await.unwrap();
-        let _ = put_json(&backend, "b", &1i64, None, &cipher).await.unwrap();
+        assert_eq!(put_json(&backend, "a", &1i64, None, &cipher).await.unwrap(), Cas::Ok);
+        assert_eq!(put_json(&backend, "b", &1i64, None, &cipher).await.unwrap(), Cas::Ok);
         let (a_etag, b_etag) = (etag_of(&backend, "a").await, etag_of(&backend, "b").await);
 
         let report = run_update(
@@ -75,8 +76,8 @@ async fn a_stale_expected_etag_applies_nothing() {
     for engine in [LocalEngine::Files, LocalEngine::Redb] {
         let dir = tempfile::tempdir().unwrap();
         let (backend, cipher) = backend_and_cipher(dir.path(), engine);
-        let _ = put_json(&backend, "a", &1i64, None, &cipher).await.unwrap();
-        let _ = put_json(&backend, "b", &1i64, None, &cipher).await.unwrap();
+        assert_eq!(put_json(&backend, "a", &1i64, None, &cipher).await.unwrap(), Cas::Ok);
+        assert_eq!(put_json(&backend, "b", &1i64, None, &cipher).await.unwrap(), Cas::Ok);
         let a_etag = etag_of(&backend, "a").await.unwrap();
 
         let report = run_update(
@@ -107,7 +108,10 @@ async fn a_stale_expected_etag_applies_nothing() {
 async fn creates_and_updates_mix_in_one_batch() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = backend_and_cipher(dir.path(), LocalEngine::Files);
-    let _ = put_json(&backend, "existing", &1i64, None, &cipher).await.unwrap();
+    assert_eq!(
+        put_json(&backend, "existing", &1i64, None, &cipher).await.unwrap(),
+        Cas::Ok
+    );
     let etag = etag_of(&backend, "existing").await.unwrap();
 
     let report = run_update(
@@ -130,7 +134,10 @@ async fn creates_and_updates_mix_in_one_batch() {
 async fn a_create_op_conflicts_when_the_key_already_exists() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = backend_and_cipher(dir.path(), LocalEngine::Files);
-    let _ = put_json(&backend, "taken", &1i64, None, &cipher).await.unwrap();
+    assert_eq!(
+        put_json(&backend, "taken", &1i64, None, &cipher).await.unwrap(),
+        Cas::Ok
+    );
 
     let report = run_update(
         &backend,
@@ -191,8 +198,14 @@ async fn only_one_of_two_overlapping_transactions_applies() {
     let (backend, cipher) = backend_and_cipher(dir.path(), LocalEngine::Files);
     let backend = std::sync::Arc::new(backend);
     let cipher = std::sync::Arc::new(cipher);
-    let _ = put_json(backend.as_ref(), "a", &0i64, None, &cipher).await.unwrap();
-    let _ = put_json(backend.as_ref(), "b", &0i64, None, &cipher).await.unwrap();
+    assert_eq!(
+        put_json(backend.as_ref(), "a", &0i64, None, &cipher).await.unwrap(),
+        Cas::Ok
+    );
+    assert_eq!(
+        put_json(backend.as_ref(), "b", &0i64, None, &cipher).await.unwrap(),
+        Cas::Ok
+    );
     let a_etag = etag_of(&backend, "a").await.unwrap();
     let b_etag = etag_of(&backend, "b").await.unwrap();
 
@@ -244,7 +257,7 @@ async fn a_value_put_json_refuses_is_refused_on_every_engine() {
     for engine in [LocalEngine::Files, LocalEngine::Redb] {
         let dir = tempfile::tempdir().unwrap();
         let (backend, cipher) = backend_and_cipher(dir.path(), engine);
-        let _ = put_json(&backend, "a", &1i64, None, &cipher).await.unwrap();
+        assert_eq!(put_json(&backend, "a", &1i64, None, &cipher).await.unwrap(), Cas::Ok);
         let etag = etag_of(&backend, "a").await.unwrap();
         for refused in ["x".repeat(MAX_OBJECT_BYTES).into(), nested(256)] {
             let ops = vec![

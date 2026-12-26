@@ -110,7 +110,7 @@ async fn the_value_takes_nothing_from_the_limit_of_what_is_stored() {
     assert!(nicks(&segment).claim_once(&b, &c, &value, &largest).await.unwrap());
     let op = index.put_op("another", &largest, None).unwrap();
     // The record of that transaction doesn't fit, but not for what the entry has.
-    let _ = run_update(&b, &c, vec![op]).await;
+    assert!(run_update(&b, &c, vec![op]).await.is_err());
     assert_eq!(
         index.resolve::<String>(&b, &c, &value).await.unwrap().0,
         Some(largest.clone())

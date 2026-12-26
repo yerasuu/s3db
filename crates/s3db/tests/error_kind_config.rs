@@ -45,7 +45,7 @@ async fn what_needs_a_bootstrapped_bucket_is_a_configuration_error_without_one()
     assert_kind(&error, ErrorKind::Config);
 
     let mut ring = get_or_create_keyring(&backend, "a", &HashMap::new()).await.unwrap();
-    let _ = backend.delete(CONFIG).await.unwrap();
+    backend.delete(CONFIG).await.unwrap().ensure_complete().unwrap();
     let error = rotate(&backend, &mut ring, "b").await.unwrap_err();
     assert_kind(&error, ErrorKind::Config);
 }

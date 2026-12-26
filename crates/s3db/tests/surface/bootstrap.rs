@@ -1,4 +1,5 @@
 use crate::common;
+use s3db::Cas;
 use s3db::ErrorKind;
 use s3db::LocalBackend;
 use s3db::backend::Backend;
@@ -53,9 +54,17 @@ async fn deleting_the_config_of_a_populated_bucket_refuses_to_re_key() {
     let sealed = cipher
         .seal("users/alice.json", b"secret", CompressionStrategy::None)
         .unwrap();
-    let _ = backend.put_cas("users/alice.json", sealed, None).await.unwrap();
+    assert_eq!(
+        backend.put_cas("users/alice.json", sealed, None).await.unwrap(),
+        Cas::Ok
+    );
 
-    let _ = backend.delete(ENCRYPTION_META_KEY).await.unwrap();
+    backend
+        .delete(ENCRYPTION_META_KEY)
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
 
     let err = get_or_create_cipher(&backend, "pw").await.unwrap_err();
     let msg = format!("{err:#}");
@@ -66,10 +75,13 @@ async fn deleting_the_config_of_a_populated_bucket_refuses_to_re_key() {
 #[tokio::test]
 async fn adopting_a_populated_bucket_works_when_asked_for_explicitly() {
     let (_dir, backend) = temp_backend();
-    let _ = backend
-        .put_cas("preexisting.bin", b"not ours".to_vec(), None)
-        .await
-        .unwrap();
+    assert_eq!(
+        backend
+            .put_cas("preexisting.bin", b"not ours".to_vec(), None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     assert!(
         get_or_create_cipher_with_policy(
             &backend,

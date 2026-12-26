@@ -18,6 +18,7 @@ async fn both_local_engines_answer_an_empty_range_alike() {
         for _ in 0..2 {
             let error = backend.get_range("missing", 0, 0).await.unwrap_err();
             assert_eq!(ErrorKind::of(&error), ErrorKind::NotFound, "{error:#}");
+            // Conflicts on the second pass, when `k` is already there.
             let _ = backend.put_cas("k", b"short".to_vec(), None).await.unwrap();
         }
         for offset in [0, 3, 5] {

@@ -17,7 +17,7 @@ async fn flush_writes_the_latest_pending_value() {
     coalescer.write("k".to_string(), b"v1".to_vec());
     coalescer.write("k".to_string(), b"v2".to_vec()); // supersedes v1 before any flush ran
 
-    let _ = coalescer.flush("k").await.unwrap();
+    assert_eq!(coalescer.flush("k").await.unwrap(), Cas::Ok);
     let (bytes, _) = inner.get("k").await.unwrap();
     assert_eq!(bytes, b"v2");
 }
@@ -39,9 +39,12 @@ async fn flush_wins_over_a_write_that_landed_during_the_debounce_window() {
     // Something else writes `k` directly (not through the coalescer)
     // before the flush runs -- the etag captured at debounce-start time
     // (there wasn't one, key didn't exist) is now stale.
-    let _ = inner.put_cas("k", b"other writer".to_vec(), None).await.unwrap();
+    assert_eq!(
+        inner.put_cas("k", b"other writer".to_vec(), None).await.unwrap(),
+        Cas::Ok
+    );
 
-    let _ = coalescer.flush("k").await.unwrap();
+    assert_eq!(coalescer.flush("k").await.unwrap(), Cas::Ok);
     let (bytes, _) = inner.get("k").await.unwrap();
     assert_eq!(
         bytes, b"coalesced",
@@ -81,7 +84,7 @@ impl Backend for ConflictThenSupersede {
         if key == self.key && !self.triggered.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let coalescer = self.coalescer.get().expect("set right after construction").clone();
             coalescer.write(self.key.clone(), self.newer_value.clone());
-            let _ = coalescer.flush(&self.key).await.unwrap();
+            assert_eq!(coalescer.flush(&self.key).await.unwrap(), Cas::Ok);
             return Ok(Cas::Conflict);
         }
         self.inner.put_cas(key, body, expected_etag).await

@@ -1,7 +1,7 @@
 use crate::faulty::{Fault, Faulty, Op};
 use base64::Engine;
 use s3db::{
-    Backend, Cipher, UpdateOp, UpdateState, get_json, list_all_keys, put_json, recover_stale_updates, run_update,
+    Backend, Cas, Cipher, UpdateOp, UpdateState, get_json, list_all_keys, put_json, recover_stale_updates, run_update,
 };
 use serde::Serialize;
 use std::time::Duration;
@@ -22,7 +22,7 @@ fn lock_key(data_key: &str) -> String {
 }
 
 async fn update_op(backend: &dyn Backend, cipher: &Cipher) -> UpdateOp {
-    let _ = put_json(backend, KEY, &1u32, None, cipher).await.unwrap();
+    assert_eq!(put_json(backend, KEY, &1u32, None, cipher).await.unwrap(), Cas::Ok);
     let (_, etag) = get_json::<u32>(backend, KEY, cipher).await.unwrap();
     UpdateOp::update(KEY.into(), &2u32, &etag.unwrap()).unwrap()
 }
@@ -44,7 +44,10 @@ async fn a_lock_landing_after_its_record_is_gone_is_freed() {
         txn_id: "gone".to_string(),
         acquired_at_ms: now_ms(),
     };
-    let _ = put_json(backend, &lock_key(KEY), &late, None, &cipher).await.unwrap();
+    assert_eq!(
+        put_json(backend, &lock_key(KEY), &late, None, &cipher).await.unwrap(),
+        Cas::Ok
+    );
 
     // It could still belong to a running call, until it is older than `max_age`.
     recover_stale_updates(backend, &cipher, Duration::from_secs(60))
@@ -86,9 +89,12 @@ async fn an_old_lock_with_a_young_record_is_kept() {
             .to_string(),
         acquired_at_ms: 1,
     };
-    let _ = put_json(backend.as_ref(), &lock_key(KEY), &old, etag.as_deref(), &cipher)
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(backend.as_ref(), &lock_key(KEY), &old, etag.as_deref(), &cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let age = Duration::from_secs(60);
     assert_eq!(recover_stale_updates(backend.as_ref(), &cipher, age).await.unwrap(), 0);
@@ -102,15 +108,21 @@ async fn a_broken_lock_does_not_stop_the_sweep() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
     let broken = lock_key("a");
-    let _ = backend.put_cas(&broken, b"garbage".to_vec(), None).await.unwrap();
+    assert_eq!(
+        backend.put_cas(&broken, b"garbage".to_vec(), None).await.unwrap(),
+        Cas::Ok
+    );
     for (key, txn_id) in [("b", "../../escape"), ("c", ""), ("d", "gone")] {
         let lock = Lock {
             txn_id: txn_id.to_string(),
             acquired_at_ms: 1,
         };
-        let _ = put_json(backend.as_ref(), &lock_key(key), &lock, None, &cipher)
-            .await
-            .unwrap();
+        assert_eq!(
+            put_json(backend.as_ref(), &lock_key(key), &lock, None, &cipher)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
     }
 
     recover_stale_updates(backend.as_ref(), &cipher, Duration::from_secs(60))
@@ -142,7 +154,7 @@ async fn a_write_failing_in_the_sweep_leaves_only_its_own_key_locked() {
     for key in others {
         assert_eq!(get_json::<u32>(backend, key, &cipher).await.unwrap().0, 2, "{key}");
         assert!(backend.get(&lock_key(key)).await.unwrap().1.is_none(), "{key}");
-        let _ = backend.delete(key).await.unwrap();
+        backend.delete(key).await.unwrap().ensure_complete().unwrap();
     }
 
     assert_eq!(

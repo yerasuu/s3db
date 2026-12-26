@@ -325,7 +325,12 @@ async fn an_interrupted_backup_goes_on_with_both() {
             let created = entry(&live, first, deleted).await;
             let backup = open(&dir.path().join("backup"), LocalEngine::Files);
             back_up(&live, &backup).await.unwrap();
-            let _ = backup.delete(&format!("{BACKUP}.manifest.json")).await.unwrap();
+            backup
+                .delete(&format!("{BACKUP}.manifest.json"))
+                .await
+                .unwrap()
+                .ensure_complete()
+                .unwrap();
             let created = [created, entry(&live, second, deleted).await];
 
             back_up(&live, &backup).await.unwrap();

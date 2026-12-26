@@ -102,7 +102,7 @@ async fn of_two_deletes_that_died_the_one_of_the_newer_value_counts() {
         both_died(&backend, &cipher).await;
         let b = backend.as_ref();
         for _ in 0..sweeps {
-            let _ = sweep_with(b, &cipher, Duration::ZERO, 24 * HOUR).await;
+            assert!(sweep_with(b, &cipher, Duration::ZERO, 24 * HOUR).await.is_complete());
         }
         USERS.restore::<u32>(b, &cipher, "a").await.unwrap();
         assert_eq!(value(b, &cipher).await, Some(2), "after {sweeps} sweeps");
@@ -125,9 +125,9 @@ async fn a_sweep_between_the_ages_of_two_deletes_that_died_keeps_the_newer() {
     let stored = put_json(b, &older, &aged, etag.as_deref(), &cipher).await.unwrap();
     assert_eq!(stored, Cas::Ok);
 
-    let _ = sweep_with(b, &cipher, HOUR, 24 * HOUR).await;
+    assert!(sweep_with(b, &cipher, HOUR, 24 * HOUR).await.is_complete());
     assert!(USERS.retry_pending_purge(b, &cipher, "a").await.unwrap());
-    let _ = sweep_with(b, &cipher, Duration::ZERO, 24 * HOUR).await;
+    assert!(sweep_with(b, &cipher, Duration::ZERO, 24 * HOUR).await.is_complete());
     assert_eq!(keys(b).await.len(), 1);
     USERS.restore::<u32>(b, &cipher, "a").await.unwrap();
     assert_eq!(value(b, &cipher).await, Some(2));
@@ -145,7 +145,7 @@ pub async fn deleted_by_v0_7_1(backend: &dyn Backend, cipher: &Cipher) {
         old.as_object_mut().unwrap().remove(new);
     }
     assert_eq!(put_json(backend, SHARED, &old, None, cipher).await.unwrap(), Cas::Ok);
-    let _ = backend.delete(&key).await.unwrap();
+    backend.delete(&key).await.unwrap().ensure_complete().unwrap();
 }
 
 pub async fn move_tombstones(backend: &dyn Backend, cipher: &Cipher) {
@@ -390,7 +390,11 @@ async fn a_tombstone_that_does_not_open_says_whose_it_is() {
             USERS.delete(b, &cipher, name).await.unwrap();
         }
         if recorded != "creation and history" {
-            let _ = b.delete("users/.created/someone/else.json").await.unwrap();
+            b.delete("users/.created/someone/else.json")
+                .await
+                .unwrap()
+                .ensure_complete()
+                .unwrap();
         }
         let key = keys(b).await.remove(0);
         let (_, etag) = b.get(&key).await.unwrap();
@@ -420,7 +424,7 @@ async fn only_one_of_two_sweeps_at_once_counts_a_delete_it_finished() {
         owed_delete(&backend, &cipher).await;
         if !conditional {
             // Such a store can't finish it, only see that it is.
-            let _ = backend.delete(ENTRY).await.unwrap();
+            backend.delete(ENTRY).await.unwrap().ensure_complete().unwrap();
         }
         let (other, other_cipher) = (backend.sibling(), cipher.clone());
         let first = async move {

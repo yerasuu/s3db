@@ -4,7 +4,7 @@
 use crate::faulty::{Fault, Faulty, Op};
 use s3db::batch_loader::MemoryBudget;
 use s3db::cipher::SALT_LEN;
-use s3db::{Backend, CacheConfig, CachedBackend, Cipher, Collection, MultiIndex, RequestCache, Segment};
+use s3db::{Backend, CacheConfig, CachedBackend, Cas, Cipher, Collection, MultiIndex, RequestCache, Segment};
 use std::sync::Arc;
 
 static USERS: Collection = Collection::new("users");
@@ -29,7 +29,10 @@ async fn listed(backend: &Arc<dyn Backend>, cipher: &Arc<Cipher>) -> [anyhow::Re
 async fn seeded(root: &std::path::Path) -> (Arc<Faulty>, Arc<Cipher>, [String; 2]) {
     let (backend, cipher) = Faulty::new(root);
     for (name, value) in [("ana", 1u32), ("bob", 2)] {
-        let _ = USERS.put(backend.as_ref(), &cipher, name, &value, None).await.unwrap();
+        assert_eq!(
+            USERS.put(backend.as_ref(), &cipher, name, &value, None).await.unwrap(),
+            Cas::Ok
+        );
         BY_ROLE
             .add(backend.as_ref(), &cipher, "admin", name, &value)
             .await
@@ -77,7 +80,7 @@ async fn an_entry_deleted_while_listing_is_left_out() {
         let other = faulty.sibling();
         let gone = key.clone();
         let delete = Box::pin(async move {
-            let _ = other.delete(&gone).await.unwrap();
+            other.delete(&gone).await.unwrap().ensure_complete().unwrap();
         });
         faulty.next(Op::Get, &key, Fault::After(delete));
     }
@@ -103,7 +106,10 @@ async fn an_entry_a_cache_remembers_as_absent_is_not_left_out() {
         }
     }
     // Written by another process, which the caches can't know about.
-    let _ = USERS.put(store.as_ref(), &cipher, "cid", &3u32, None).await.unwrap();
+    assert_eq!(
+        USERS.put(store.as_ref(), &cipher, "cid", &3u32, None).await.unwrap(),
+        Cas::Ok
+    );
     BY_ROLE
         .add(store.as_ref(), &cipher, "admin", "cid", &3u32)
         .await

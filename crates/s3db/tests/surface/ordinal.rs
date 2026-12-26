@@ -1,3 +1,4 @@
+use s3db::Cas;
 use s3db::ordinal::*;
 
 use crate::common;
@@ -52,10 +53,13 @@ async fn collection_list_names_comes_back_in_numeric_order() {
     let chapters = Collection::new("chapters");
 
     for n in [1u64, 2, 9, 10, 11, 100] {
-        let _ = chapters
-            .put(&backend, &cipher, &encode_u64(n), &Chapter { n }, None)
-            .await
-            .unwrap();
+        assert_eq!(
+            chapters
+                .put(&backend, &cipher, &encode_u64(n), &Chapter { n }, None)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
     }
 
     let listed: Vec<u64> = chapters

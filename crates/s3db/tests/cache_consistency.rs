@@ -164,7 +164,7 @@ async fn a_streamed_write_drops_the_cached_object() {
     for backing in backings(dir.path()) {
         let driver = Driver::new(&dir.path().join(format!("{backing:?}").replace('/', "_")));
         let cached = cache(&driver, backing.clone());
-        let _ = cached.put_cas("k", b"old".to_vec(), None).await.unwrap();
+        assert_eq!(cached.put_cas("k", b"old".to_vec(), None).await.unwrap(), Cas::Ok);
         assert_eq!(body(cached.as_ref(), "k").await, b"old", "{backing:?}");
 
         cached.put_stream("k", &source).await.unwrap();
@@ -273,7 +273,7 @@ impl Write {
     async fn land(self, driver: &Driver) -> Option<&'static [u8]> {
         match self {
             Write::Delete | Write::DeleteMany | Write::DeleteCas => {
-                let _ = driver.store.delete("k").await.unwrap();
+                driver.store.delete("k").await.unwrap().ensure_complete().unwrap();
                 None
             }
             _ => {
@@ -350,9 +350,12 @@ async fn a_refreshed_object_is_still_cached() {
     for (n, backing) in backings(root.path()).into_iter().enumerate() {
         let driver = Driver::new(&root.path().join(n.to_string()));
         let cached = cache(&driver, backing.clone());
-        let _ = cached.put_cas("k", b"v1".to_vec(), None).await.unwrap();
+        assert_eq!(cached.put_cas("k", b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
         let (_, etag) = cached.get("k").await.unwrap();
-        let _ = cached.put_cas("k", b"v2".to_vec(), etag.as_deref()).await.unwrap();
+        assert_eq!(
+            cached.put_cas("k", b"v2".to_vec(), etag.as_deref()).await.unwrap(),
+            Cas::Ok
+        );
 
         let before = driver.gets();
         assert_eq!(body(cached.as_ref(), "k").await, b"v2", "{backing:?}");

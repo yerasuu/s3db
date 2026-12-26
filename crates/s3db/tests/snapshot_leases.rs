@@ -99,9 +99,12 @@ async fn sweep_deletes_expired_leases_and_keeps_live_ones() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
 
-    let _ = sweep(&backend, &cipher, &Collection::new("widgets"), &GcConfig::default())
-        .await
-        .unwrap();
+    assert!(
+        sweep(&backend, &cipher, &Collection::new("widgets"), &GcConfig::default())
+            .await
+            .unwrap()
+            .is_complete()
+    );
 
     let left: Vec<String> = backend
         .list_prefix(".conf/snapshots/")
@@ -146,7 +149,13 @@ async fn an_unreadable_lease_of_an_older_release_counts_from_the_first_sweep_tha
     // One without the key can't read the record either, and must not start again.
     let other = Cipher::derive("another passphrase", &[12u8; SALT_LEN]).unwrap();
     let elsewhere = Collection::new("elsewhere");
-    let _ = sweep(&backend, &other, &elsewhere, &GcConfig::default()).await.unwrap();
+    // Incomplete: the lease it finds is unreadable.
+    assert!(
+        !sweep(&backend, &other, &elsewhere, &GcConfig::default())
+            .await
+            .unwrap()
+            .is_complete()
+    );
     assert_eq!(outcome(&prune(&backend, &cipher, DAY).await), (1, 0, 0));
     assert_eq!(keys(&backend, FIRST_SEEN).await, seen);
 
@@ -158,7 +167,7 @@ async fn an_unreadable_lease_of_an_older_release_counts_from_the_first_sweep_tha
         "it is never deleted"
     );
 
-    let _ = backend.delete(OLD_LEASE).await.unwrap();
+    backend.delete(OLD_LEASE).await.unwrap().ensure_complete().unwrap();
     assert_eq!(outcome(&prune(&backend, &cipher, DAY).await), (0, 0, 0));
     assert!(keys(&backend, FIRST_SEEN).await.is_empty(), "nothing needs the record");
 }
@@ -388,7 +397,13 @@ async fn an_unreadable_lease_of_an_older_release_is_forgotten_after_the_configur
     let forget = async |age| forget_unreadable_leases(&backend, &cipher, &gc(age)).await.unwrap();
 
     assert_eq!(forget(Duration::ZERO).await, 0, "no sweep has seen it");
-    let _ = sweep(&backend, &cipher, &WIDGETS, &gc(DAY)).await.unwrap();
+    // Incomplete: the lease it finds is unreadable.
+    assert!(
+        !sweep(&backend, &cipher, &WIDGETS, &gc(DAY))
+            .await
+            .unwrap()
+            .is_complete()
+    );
     tick().await;
     assert_eq!(forget(DAY).await, 0);
     assert_eq!(forget(Duration::from_millis(1)).await, 1);
@@ -407,7 +422,8 @@ async fn a_lease_of_a_newer_format_is_forgotten_only_if_its_key_says_it_is_over(
         assert_eq!(put_json(&backend, key, &lease, None, &cipher).await.unwrap(), Cas::Ok);
     }
     let config = gc(Duration::ZERO);
-    let _ = sweep(&backend, &cipher, &WIDGETS, &config).await.unwrap();
+    // Incomplete: the lease it finds is unreadable.
+    assert!(!sweep(&backend, &cipher, &WIDGETS, &config).await.unwrap().is_complete());
     tick().await;
 
     assert_eq!(forget_unreadable_leases(&backend, &cipher, &config).await.unwrap(), 1);

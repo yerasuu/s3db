@@ -33,7 +33,7 @@ async fn dropping_an_instance_with_nothing_pending_removes_its_file() {
     let root = dir.path().join("spool");
     let spooled = SpooledBackend::new(local(&dir.path().join("data")), &root);
 
-    let _ = spooled.put_cas("k", b"value".to_vec(), None).await.unwrap();
+    assert_eq!(spooled.put_cas("k", b"value".to_vec(), None).await.unwrap(), Cas::Ok);
     assert_eq!(spool_files(&root).len(), 1);
     drop(spooled);
 

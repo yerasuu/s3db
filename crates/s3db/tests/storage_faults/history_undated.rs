@@ -56,7 +56,7 @@ pub(crate) async fn overwritten(backend: &dyn Backend, cipher: &Cipher) -> Strin
 
 pub(crate) async fn remove(backend: &dyn Backend, key: &str) {
     assert!(exists(backend, key).await);
-    let _ = backend.delete(key).await.unwrap();
+    backend.delete(key).await.unwrap().ensure_complete().unwrap();
 }
 
 pub(crate) async fn sweep_older_than(backend: &dyn Backend, cipher: &Cipher, max_age: Duration) -> GcReport {
@@ -223,7 +223,7 @@ async fn a_time_without_its_version_is_removed_once_it_is_old() {
     let version = overwritten(backend.as_ref(), &cipher).await;
     remove(backend.as_ref(), &value_key(&version)).await;
 
-    let _ = sweep_older_than(backend.as_ref(), &cipher, HOUR).await;
+    assert!(sweep_older_than(backend.as_ref(), &cipher, HOUR).await.is_complete());
     assert!(exists(backend.as_ref(), &time_key(&version)).await);
     let report = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
     assert_eq!(report.history_versions_pruned, 1);
@@ -254,7 +254,11 @@ async fn a_time_whose_version_comes_back_during_the_sweep_is_kept() {
         } else {
             backend.next(op, &time_key(&version), Fault::After(Box::pin(comes_back)));
         }
-        let _ = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+        assert!(
+            sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO)
+                .await
+                .is_complete()
+        );
 
         assert!(!backend.has_faults(), "{op:?} {lost_reply}: the race was never set up");
         assert_eq!(
@@ -280,7 +284,11 @@ async fn a_time_written_anew_during_the_sweep_is_kept() {
         assert_eq!(cas.unwrap(), Cas::Ok);
     };
     backend.next(Op::DeleteCas, &time_key(&version), Fault::After(Box::pin(redates)));
-    let _ = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+    assert!(
+        sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO)
+            .await
+            .is_complete()
+    );
 
     assert!(!backend.has_faults(), "the race was never set up");
     assert_eq!(time_of(backend.as_ref(), &cipher, &version).await, Some(7));
@@ -300,7 +308,7 @@ async fn without_conditional_deletes_an_old_time_without_its_version_is_removed(
         let version = overwritten(&backend, &cipher).await;
         remove(&backend, &value_key(&version)).await;
 
-        let _ = sweep_older_than(&backend, &cipher, HOUR).await;
+        assert!(sweep_older_than(&backend, &cipher, HOUR).await.is_complete());
         assert!(exists(&backend, &time_key(&version)).await, "{encrypted}");
         let report = sweep_older_than(&backend, &cipher, Duration::ZERO).await;
 
@@ -342,7 +350,7 @@ async fn without_conditional_deletes_a_time_whose_version_comes_back_is_kept() {
             assert_eq!(other.put_cas(&back, sealed, None).await.unwrap(), Cas::Ok);
         };
         inner.next(op, &time_key(&version), Fault::After(Box::pin(comes_back)));
-        let _ = sweep_older_than(&backend, &cipher, Duration::ZERO).await;
+        assert!(sweep_older_than(&backend, &cipher, Duration::ZERO).await.is_complete());
 
         assert!(!inner.has_faults(), "{op:?}: the race was never set up");
         assert!(archived_at.is_some());
@@ -362,7 +370,7 @@ async fn without_conditional_deletes_the_time_of_the_live_version_stays() {
     assert!(put(&backend, &cipher, 2).await.is_err());
     remove(&backend, &value_key(&version)).await;
 
-    let _ = sweep_older_than(&backend, &cipher, Duration::ZERO).await;
+    assert!(sweep_older_than(&backend, &cipher, Duration::ZERO).await.is_complete());
 
     assert!(exists(&backend, &time_key(&version)).await);
 }
@@ -378,7 +386,7 @@ async fn without_conditional_deletes_a_time_a_restore_would_replace_stays() {
     assert_eq!(found.history_versions_dated, 1);
     remove(&backend, &value_key(&version)).await;
 
-    let _ = sweep_older_than(&backend, &cipher, Duration::ZERO).await;
+    assert!(sweep_older_than(&backend, &cipher, Duration::ZERO).await.is_complete());
 
     assert!(exists(&backend, &time_key(&version)).await);
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::Cas;
 use crate::ErrorKind;
 use crate::local::LocalBackend;
 
@@ -131,9 +132,12 @@ async fn a_tampered_config_in_the_bucket_is_refused_on_reopen() {
         .unwrap();
     // Whoever can write to the bucket swaps in a salt of their choosing.
     meta.salt = BASE64.encode([0xABu8; SALT_LEN]);
-    let _ = put_json_plain(&backend, ENCRYPTION_META_KEY, &meta, etag.as_deref())
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json_plain(&backend, ENCRYPTION_META_KEY, &meta, etag.as_deref())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let err = get_or_create_cipher(&backend, "pw").await.unwrap_err();
     assert!(format!("{err:#}").contains("doesn't match the passphrase"), "{err:#}");
@@ -154,10 +158,13 @@ async fn seed_legacy_bucket(backend: &dyn Backend, passphrase: &str) -> ([u8; SA
                 .unwrap(),
         ),
     });
-    let _ = backend
-        .put_cas(ENCRYPTION_META_KEY, serde_json::to_vec(&legacy).unwrap(), None)
-        .await
-        .unwrap();
+    assert_eq!(
+        backend
+            .put_cas(ENCRYPTION_META_KEY, serde_json::to_vec(&legacy).unwrap(), None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     (salt, data_cipher)
 }
 
@@ -170,7 +177,10 @@ async fn migrating_a_legacy_bucket_keeps_every_object_readable() {
     let sealed = legacy_cipher
         .seal("repos/acme/thing", b"payload", CompressionStrategy::None)
         .unwrap();
-    let _ = backend.put_cas("repos/acme/thing", sealed, None).await.unwrap();
+    assert_eq!(
+        backend.put_cas("repos/acme/thing", sealed, None).await.unwrap(),
+        Cas::Ok
+    );
 
     // Before: today's code refuses the bucket outright.
     assert!(open_cipher(&backend, "hunter2").await.is_err());

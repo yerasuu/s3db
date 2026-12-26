@@ -18,10 +18,13 @@ async fn serving(root: &std::path::Path) -> SocketAddr {
         LocalEngine::Files,
     )));
     let cipher = Cipher::derive("rest surface test", &[3u8; 16]).unwrap();
-    let _ = Collection::new("users")
-        .put(backend.as_ref(), &cipher, "alice", &"secret".to_string(), None)
-        .await
-        .unwrap();
+    assert_eq!(
+        Collection::new("users")
+            .put(backend.as_ref(), &cipher, "alice", &"secret".to_string(), None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     // `serve` doesn't report the port it bound, so one is picked beforehand.
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = probe.local_addr().unwrap();
@@ -179,7 +182,7 @@ async fn store_raw(root: &std::path::Path, name: &str, plain: &[u8]) {
     let cipher = Cipher::derive("rest surface test", &[3u8; 16]).unwrap();
     let key = format!("users/{name}.json");
     let sealed = cipher.seal(&key, plain, CompressionStrategy::None).unwrap();
-    let _ = backend.put_cas(&key, sealed, None).await.unwrap();
+    assert_eq!(backend.put_cas(&key, sealed, None).await.unwrap(), Cas::Ok);
 }
 
 #[tokio::test]

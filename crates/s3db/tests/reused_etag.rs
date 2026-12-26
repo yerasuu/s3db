@@ -35,15 +35,21 @@ async fn reused(root: &Path) -> (LocalBackend, String) {
     let (_, etag) = backend.get("docs/acct.json").await.unwrap();
     let etag = etag.unwrap();
     let archive = format!("docs/.history/acct/{etag}");
-    let _ = put_json(&backend, &format!("{archive}.json"), &1u32, None, &cipher())
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(&backend, &format!("{archive}.json"), &1u32, None, &cipher())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     let timestamp = Timestamp {
         archived_at_ms: RETIRED_AT_MS,
     };
-    let _ = put_json(&backend, &format!("{archive}.meta.json"), &timestamp, None, &cipher())
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(&backend, &format!("{archive}.meta.json"), &timestamp, None, &cipher())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     (backend, etag)
 }
 
@@ -95,7 +101,12 @@ async fn an_overwritten_value_is_archived_under_its_own_etag() {
         built.history_max_age = Some(Duration::from_secs(3600));
         built
     };
-    let _ = gc::sweep(&backend, &cipher(), &DOCS, &config).await.unwrap();
+    assert!(
+        gc::sweep(&backend, &cipher(), &DOCS, &config)
+            .await
+            .unwrap()
+            .is_complete()
+    );
     assert_eq!(DOCS.list_versions(&backend, "acct").await.unwrap(), [etag]);
 }
 
@@ -107,10 +118,13 @@ async fn an_archive_that_does_not_open_is_not_written_over() {
     let archive = format!("docs/.history/acct/{etag}.json");
     let (mut body, archive_etag) = backend.get(&archive).await.unwrap();
     *body.last_mut().unwrap() ^= 1;
-    let _ = backend
-        .put_cas(&archive, body.clone(), archive_etag.as_deref())
-        .await
-        .unwrap();
+    assert_eq!(
+        backend
+            .put_cas(&archive, body.clone(), archive_etag.as_deref())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let error = DOCS.delete(&backend, &cipher(), "acct").await.err().unwrap();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{:#}", error);

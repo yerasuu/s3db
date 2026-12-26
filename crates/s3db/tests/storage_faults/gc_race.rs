@@ -13,7 +13,10 @@ const ENTRY: &str = "widgets/a.json";
 async fn a_delete_during_the_history_sweep_stays_restorable() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
-    let _ = WIDGETS.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap();
+    assert_eq!(
+        WIDGETS.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap(),
+        Cas::Ok
+    );
     let etag = backend.get(ENTRY).await.unwrap().1.unwrap();
     backend.next(Op::Put, ENTRY, Fault::Fail);
     let overwrite = WIDGETS.put(backend.as_ref(), &cipher, "a", &2u32, Some(&etag)).await;
@@ -31,7 +34,12 @@ async fn a_delete_during_the_history_sweep_stays_restorable() {
         built.history_max_age = Some(Duration::ZERO);
         built
     };
-    let _ = sweep(backend.as_ref(), &cipher, &WIDGETS, &config).await.unwrap();
+    assert!(
+        sweep(backend.as_ref(), &cipher, &WIDGETS, &config)
+            .await
+            .unwrap()
+            .is_complete()
+    );
     // Not reached if the sweep leaves the archive alone.
     if backend.has_faults() {
         WIDGETS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
@@ -63,7 +71,10 @@ async fn a_delete_during_the_history_sweep_stays_restorable() {
 async fn a_version_that_two_sweeps_prune_at_once_counts_once() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
-    let _ = WIDGETS.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap();
+    assert_eq!(
+        WIDGETS.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap(),
+        Cas::Ok
+    );
     let etag = backend.get(ENTRY).await.unwrap().1.unwrap();
     let cas = WIDGETS.put(backend.as_ref(), &cipher, "a", &2u32, Some(&etag)).await;
     assert_eq!(cas.unwrap(), Cas::Ok);

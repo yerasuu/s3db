@@ -116,10 +116,13 @@ async fn refusing_a_populated_bucket_does_not_list_all_of_it() {
         listed: AtomicUsize::new(0),
     };
     for i in 0..20 {
-        let _ = backend
-            .put_cas(&format!("users/{i:02}"), b"sealed".to_vec(), None)
-            .await
-            .unwrap();
+        assert_eq!(
+            backend
+                .put_cas(&format!("users/{i:02}"), b"sealed".to_vec(), None)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
     }
 
     let err = get_or_create_cipher(&backend, "pw").await.unwrap_err();
@@ -178,7 +181,10 @@ impl Backend for Overtaken {
                 Setup::SingleKey => drop(get_or_create_cipher(&self.inner, "pw").await?),
                 Setup::Keyring => drop(get_or_create_keyring(&self.inner, "pw", &HashMap::new()).await?),
             }
-            let _ = self.inner.put_cas("users/alice", b"sealed".to_vec(), None).await?;
+            assert_eq!(
+                self.inner.put_cas("users/alice", b"sealed".to_vec(), None).await?,
+                Cas::Ok
+            );
         }
         self.inner.list_page(prefix, after, limit).await
     }

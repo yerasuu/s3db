@@ -259,6 +259,7 @@ async fn a_deadline_set_during_a_sweep_that_dies_is_met() {
                 let sweeper = Process::new(&backend, conditional)
                     .meanwhile(set_at, sets)
                     .dies_before(dies_before);
+                // This sweep may die, as arranged.
                 let _ = sweep(&sweeper, &cipher).await;
                 assert_settled(&backend, conditional, &cipher, &name, &case).await;
                 if is_set.load(Ordering::SeqCst) == 1 {
@@ -311,6 +312,7 @@ async fn setting_dies_during_a_sweep_that_dies(conditional: bool) {
                 let sweeper = Process::new(&backend, conditional).dies_before(sweep_dies_before);
                 let other_cipher = Arc::clone(&cipher);
                 let sweeps = async move {
+                    // This sweep may die, as arranged.
                     let _ = sweep(&sweeper, &other_cipher).await;
                 };
                 let setter = Process::new(&backend, conditional)
@@ -344,6 +346,7 @@ async fn an_entry_whose_expiry_was_cancelled_stays_whatever_dies() {
             before.set_up(&backend, conditional, &cipher, &name).await;
             let (sweeper, other_cipher) = (Process::new(&backend, conditional), Arc::clone(&cipher));
             let sweeps = async move {
+                // This sweep may die, as arranged.
                 let _ = sweep(&sweeper, &other_cipher).await;
             };
             let clearer = Process::new(&backend, conditional)
@@ -416,6 +419,7 @@ async fn the_marker_of_never_of_an_older_release_goes_whatever_dies() {
             put(&store, &cipher, &name).await;
             put_old(&store, &cipher, &name, u64::MAX).await;
             let dying = Process::new(&backend, conditional).dies_before(dies_before);
+            // This sweep may die, as arranged.
             let _ = sweep(&dying, &cipher).await;
             assert_eq!(deadline(&store, &cipher, &name).await, Some(at(u64::MAX)));
 

@@ -49,7 +49,7 @@ async fn a_key_cannot_take_the_place_of_the_engines_own_files() {
     create(&backend, "repos/foo", b"data").await;
     // Leaves a floor behind, so that its name is taken as well.
     create(&backend, "gone", b"data").await;
-    let _ = backend.delete("gone").await.unwrap();
+    backend.delete("gone").await.unwrap().ensure_complete().unwrap();
     let before = backend.get("repos/foo").await.unwrap();
 
     for key in [
@@ -64,8 +64,18 @@ async fn a_key_cannot_take_the_place_of_the_engines_own_files() {
         assert!(backend.put_cas(key, b"9".to_vec(), None).await.is_err(), "{key}");
     }
     // Deleting a name that is no key is as harmless as deleting a missing one.
-    let _ = backend.delete("repos/foo.s3dbrev").await.unwrap();
-    let _ = backend.delete(".s3db-etag-floor").await.unwrap();
+    backend
+        .delete("repos/foo.s3dbrev")
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
+    backend
+        .delete(".s3db-etag-floor")
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
 
     assert_eq!(backend.get("repos/foo").await.unwrap(), before);
     assert_eq!(backend.get("repos/foo.s3dbrev").await.unwrap(), (Vec::new(), None));
@@ -138,7 +148,12 @@ async fn data_already_stored_under_a_refused_key_stays_reachable() {
         .unwrap();
     assert_eq!(updated, Cas::Ok);
     assert_eq!(backend.get("x/odd.s3dblock").await.unwrap().0, b"new");
-    let _ = backend.delete("x/odd.s3dblock").await.unwrap();
+    backend
+        .delete("x/odd.s3dblock")
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
     assert_eq!(keys(&backend, "x/").await, ["x/.s3db-tmp-mine", "x/plain"]);
 }
 
@@ -306,7 +321,7 @@ async fn a_page_is_the_same_on_both_engines() {
     write_raw(files_dir.path(), "a/y/old.s3dblock", b"xy", "7");
     create(&redb, "a/y/old.s3dblock", b"xy").await;
     create(&files, "a/gone/k", b"xy").await;
-    let _ = files.delete("a/gone/k").await.unwrap();
+    files.delete("a/gone/k").await.unwrap().ensure_complete().unwrap();
 
     let cursors = [
         "",

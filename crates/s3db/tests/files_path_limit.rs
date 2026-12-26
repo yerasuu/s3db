@@ -146,9 +146,12 @@ async fn an_update_replacing_a_value_with_no_room_for_a_temporary_file_writes_no
 
     assert_refused(&error, "update");
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let _ = recover_stale_updates(&*backend, &cipher(), Duration::from_millis(1))
-        .await
-        .unwrap();
+    assert_eq!(
+        recover_stale_updates(&*backend, &cipher(), Duration::from_millis(1))
+            .await
+            .unwrap(),
+        1
+    );
     assert_eq!(stored(&*backend).await, [(key.clone(), 1)]);
     assert_eq!(backend.get(&key).await.unwrap(), before);
 }

@@ -135,7 +135,7 @@ async fn a_restore_that_left_its_progress_behind_is_not_complete() {
             RestoreOptions::default().on_existing(OnExisting::Overwrite),
         )
     };
-    let _ = USERS.put(backend, &cipher, "a", &1u32, None).await.unwrap();
+    assert_eq!(USERS.put(backend, &cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
     backup_collection(
         Source::new(backend, &cipher),
         Destination::new(backend, &cipher),
@@ -170,7 +170,7 @@ async fn a_restore_whose_progress_went_without_a_reply_is_complete() {
     let (backend, cipher) = Faulty::new(dir.path());
     let backend = backend.as_ref();
     let (source, destination) = (Source::new(backend, &cipher), Destination::new(backend, &cipher));
-    let _ = USERS.put(backend, &cipher, "a", &1u32, None).await.unwrap();
+    assert_eq!(USERS.put(backend, &cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
     backup_collection(source, destination, &USERS, "daily", BackupOptions::default())
         .await
         .unwrap();
@@ -191,7 +191,7 @@ async fn half_restored(root: &Path) -> (Arc<Faulty>, Unconditional, Arc<Cipher>)
     let (faulty, cipher) = Faulty::new(root);
     let backend = Unconditional(faulty.clone());
     for name in ["a", "b"] {
-        let _ = USERS.put(&backend, &cipher, name, &1u32, None).await.unwrap();
+        assert_eq!(USERS.put(&backend, &cipher, name, &1u32, None).await.unwrap(), Cas::Ok);
     }
     let (source, destination) = (Source::new(&backend, &cipher), Destination::new(&backend, &cipher));
     backup_collection(source, destination, &USERS, "daily", BackupOptions::default())

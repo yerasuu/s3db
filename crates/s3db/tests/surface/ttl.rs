@@ -38,18 +38,21 @@ struct Session {
 }
 
 async fn put(backend: &LocalBackend, cipher: &Cipher, name: &str) {
-    let _ = SESSIONS
-        .put(
-            backend,
-            cipher,
-            name,
-            &Session {
-                token: name.to_string(),
-            },
-            None,
-        )
-        .await
-        .unwrap();
+    assert_eq!(
+        SESSIONS
+            .put(
+                backend,
+                cipher,
+                name,
+                &Session {
+                    token: name.to_string(),
+                },
+                None,
+            )
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 }
 
 #[tokio::test]
@@ -149,15 +152,18 @@ async fn a_stale_marker_is_dropped_without_touching_the_entry() {
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     put(&backend, &cipher, "a").await;
     // A due marker with no reverse marker at all: the crash case.
-    let _ = s3db::payload::put_json(
-        &backend,
-        &format!("sessions/.expiry/{}/a.json", s3db::ordinal::encode_u64(1_000)),
-        &(),
-        None,
-        &cipher,
-    )
-    .await
-    .unwrap();
+    assert_eq!(
+        s3db::payload::put_json(
+            &backend,
+            &format!("sessions/.expiry/{}/a.json", s3db::ordinal::encode_u64(1_000)),
+            &(),
+            None,
+            &cipher,
+        )
+        .await
+        .unwrap(),
+        Cas::Ok
+    );
 
     let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, at(5_000), &ExpiryConfig::default())
         .await
@@ -607,10 +613,13 @@ async fn a_foreign_key_under_the_expiry_namespace_is_left_alone() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     put(&backend, &cipher, "a").await;
-    let _ = backend
-        .put_cas("sessions/.expiry/not-an-ordinal/a.json", b"?".to_vec(), None)
-        .await
-        .unwrap();
+    assert_eq!(
+        backend
+            .put_cas("sessions/.expiry/not-an-ordinal/a.json", b"?".to_vec(), None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let report = s3db::ttl::expire_due(&backend, &cipher, &SESSIONS, at(u64::MAX), &ExpiryConfig::default())
         .await

@@ -1,4 +1,5 @@
 use crate::common;
+use s3db::Cas;
 use s3db::metrics::*;
 
 #[test]
@@ -93,7 +94,7 @@ async fn a_metered_backend_reports_into_it() {
     let metrics = Arc::new(InMemoryMetrics::default());
     let metered = s3db::resilience::MeteredBackend::new(raw, metrics.clone());
 
-    let _ = metered.put_cas("k", b"v".to_vec(), None).await.unwrap();
+    assert_eq!(metered.put_cas("k", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
     metered.get("k").await.unwrap();
 
     let body = metrics.render_prometheus();

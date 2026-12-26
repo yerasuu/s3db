@@ -1,4 +1,5 @@
 use crate::common;
+use s3db::Cas;
 use s3db::backend::Backend;
 use s3db::cipher::Cipher;
 use s3db::lsm::Table;
@@ -43,7 +44,7 @@ async fn resolve_finds_a_backend_registered_under_the_locations_id() {
     let resolved = registry.resolve(&TableLocation::new("audit_log")).unwrap();
     // Same underlying backend -- a fresh write through the resolved handle
     // must be visible through the original one.
-    let _ = resolved.put_cas("k", b"v".to_vec(), None).await.unwrap();
+    assert_eq!(resolved.put_cas("k", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
     assert_eq!(backend.get("k").await.unwrap().0, b"v");
 }
 

@@ -43,7 +43,10 @@ async fn contents(backend: &dyn Backend) -> Vec<(String, Vec<u8>)> {
 async fn with_committed_update(dir: &Path) -> (Arc<Faulty>, String) {
     let (backend, _) = Faulty::new(dir);
     let cipher = Cipher::disabled();
-    let _ = put_json(backend.as_ref(), KEY, &1u32, None, &cipher).await.unwrap();
+    assert_eq!(
+        put_json(backend.as_ref(), KEY, &1u32, None, &cipher).await.unwrap(),
+        Cas::Ok
+    );
     let (_, etag) = get_json::<u32>(backend.as_ref(), KEY, &cipher).await.unwrap();
     let op = UpdateOp::update(KEY.into(), &2u32, &etag.unwrap()).unwrap();
     backend.next(Op::Put, KEY, Fault::Fail);
@@ -77,7 +80,7 @@ async fn an_update_record_that_names_another_transaction_leaves_it_alone() {
             let error = swept.expect_err(&case);
             assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{case}: {error:#}");
             assert!(format!("{error:#}").contains(&forged), "{case}: {error:#}");
-            let _ = backend.delete(&forged).await.unwrap();
+            backend.delete(&forged).await.unwrap().ensure_complete().unwrap();
         }
     }
 

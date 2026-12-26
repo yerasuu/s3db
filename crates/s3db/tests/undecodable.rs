@@ -43,7 +43,7 @@ async fn collections_and_indexes_say_it_too() {
     let backend = store(dir.path());
     let cipher = cipher(1);
     let notes = Collection::new("notes");
-    let _ = notes.put(&backend, &cipher, "a", &"text", None).await.unwrap();
+    assert_eq!(notes.put(&backend, &cipher, "a", &"text", None).await.unwrap(), Cas::Ok);
     let error = notes.get::<u32>(&backend, &cipher, "a").await.unwrap_err();
     assert!(is_undecodable(&error));
 
@@ -61,8 +61,11 @@ async fn collections_and_indexes_say_it_too() {
 async fn an_object_that_does_not_open_is_not() {
     let dir = tempfile::tempdir().unwrap();
     let backend = store(dir.path());
-    let _ = put_json(&backend, "a.json", &1u32, None, &cipher(1)).await.unwrap();
-    let _ = backend.put_cas("cut.json", vec![7; 9], None).await.unwrap();
+    assert_eq!(
+        put_json(&backend, "a.json", &1u32, None, &cipher(1)).await.unwrap(),
+        Cas::Ok
+    );
+    assert_eq!(backend.put_cas("cut.json", vec![7; 9], None).await.unwrap(), Cas::Ok);
     for (key, with) in [("a.json", cipher(2)), ("cut.json", cipher(1))] {
         let error = get_json::<u32>(&backend, key, &with).await.unwrap_err();
         assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{key}");
@@ -76,7 +79,10 @@ async fn a_record_of_a_newer_version_is_not() {
     let dir = tempfile::tempdir().unwrap();
     let backend = store(dir.path());
     let newer = serde_json::json!({ "format": 9999, "purge_state": "Unheard" });
-    let _ = put_json(&backend, "a.json", &newer, None, &cipher(1)).await.unwrap();
+    assert_eq!(
+        put_json(&backend, "a.json", &newer, None, &cipher(1)).await.unwrap(),
+        Cas::Ok
+    );
     let error = get_json::<Tombstone>(&backend, "a.json", &cipher(1)).await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{error:#}");
     assert!(!is_undecodable(&error));

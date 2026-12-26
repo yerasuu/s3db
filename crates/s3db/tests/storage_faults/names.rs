@@ -1,7 +1,7 @@
 use crate::faulty::Faulty;
 use s3db::ErrorKind;
 use s3db::gc::sweep;
-use s3db::{Collection, GcConfig};
+use s3db::{Cas, Collection, GcConfig};
 use std::time::Duration;
 
 const REPOS: Collection = Collection::new("repos");
@@ -14,12 +14,18 @@ async fn the_history_of_a_name_leaves_out_the_names_nested_under_it() {
     let (backend, cipher) = Faulty::new(dir.path());
     let mut archived = Vec::new();
     for name in ["acme", "acme/web"] {
-        let _ = REPOS.put(backend.as_ref(), &cipher, name, &1u32, None).await.unwrap();
+        assert_eq!(
+            REPOS.put(backend.as_ref(), &cipher, name, &1u32, None).await.unwrap(),
+            Cas::Ok
+        );
         let (_, etag) = REPOS.get::<u32>(backend.as_ref(), &cipher, name).await.unwrap();
-        let _ = REPOS
-            .put(backend.as_ref(), &cipher, name, &2u32, etag.as_deref())
-            .await
-            .unwrap();
+        assert_eq!(
+            REPOS
+                .put(backend.as_ref(), &cipher, name, &2u32, etag.as_deref())
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
         archived.push((name, etag.unwrap()));
     }
     for (name, etag) in &archived {
@@ -45,7 +51,10 @@ async fn the_history_of_a_name_leaves_out_the_names_nested_under_it() {
 async fn a_page_of_no_names_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
-    let _ = REPOS.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap();
+    assert_eq!(
+        REPOS.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap(),
+        Cas::Ok
+    );
 
     for after in [None, Some("a")] {
         let err = REPOS.list_names_page(backend.as_ref(), after, 0).await.unwrap_err();

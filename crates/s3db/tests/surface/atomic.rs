@@ -1,3 +1,4 @@
+use s3db::Cas;
 use s3db::ErrorKind;
 use s3db::LocalBackend;
 use s3db::atomic::*;
@@ -231,7 +232,7 @@ async fn a_batch_through_a_cache_invalidates_what_it_touched() {
         dir.path().to_string_lossy().to_string(),
         s3db::config::LocalEngine::Redb,
     )));
-    let _ = raw.put_cas("k", b"old".to_vec(), None).await.unwrap();
+    assert_eq!(raw.put_cas("k", b"old".to_vec(), None).await.unwrap(), Cas::Ok);
     let cached: Arc<dyn Backend> = Arc::new(s3db::cache::CachedBackend::new(
         Arc::clone(&raw),
         s3db::cache::CacheConfig::default(),

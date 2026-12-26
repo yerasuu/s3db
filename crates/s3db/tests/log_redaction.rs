@@ -104,7 +104,7 @@ async fn warnings_name_the_area_of_a_key_but_never_the_key() {
         LocalEngine::Files,
     ));
     let key = "repos/alice-secret-project";
-    let _ = local.put_cas(key, b"v".to_vec(), None).await.unwrap();
+    assert_eq!(local.put_cas(key, b"v".to_vec(), None).await.unwrap(), Cas::Ok);
     std::fs::remove_file(dir.path().join(key)).unwrap();
     std::fs::create_dir(dir.path().join(key)).unwrap();
     assert_eq!(local.delete(key).await.unwrap().confirmed, 0);
@@ -142,7 +142,7 @@ async fn a_queued_write_that_retrying_will_not_fix_is_a_warning() {
     // changes, which keeps the write queued: one to a key it could
     // never hold is set aside.
     let redb = LocalBackend::new(&params(LocalEngine::Redb));
-    let _ = redb.put_cas("seed", b"v".to_vec(), None).await.unwrap();
+    assert_eq!(redb.put_cas("seed", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
     drop(redb);
     let local = LocalBackend::new(&params(LocalEngine::Files));
     let spooled = SpooledBackend::new(Arc::new(local), dir.path().join("spool"));
@@ -179,9 +179,12 @@ async fn an_old_transaction_that_is_given_up_is_a_warning() {
         "started_at_ms": 1,
         "ops": [{ "key": "people/alice", "value": 1 }],
     });
-    let _ = s3db::put_json(&backend, ".conf/txn/old.json", &record, None, &cipher)
-        .await
-        .unwrap();
+    assert_eq!(
+        s3db::put_json(&backend, ".conf/txn/old.json", &record, None, &cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     s3db::txn::recover_stale(&backend, &cipher, Duration::ZERO)
         .await
@@ -211,7 +214,10 @@ async fn a_history_time_that_cannot_be_read_is_a_warning() {
     }
     let newer = "people/.history/alice/v3.meta.json";
     let record = serde_json::json!({ "format": 2, "archived_at_ms": 1 });
-    let _ = s3db::put_json(&backend, newer, &record, None, &cipher).await.unwrap();
+    assert_eq!(
+        s3db::put_json(&backend, newer, &record, None, &cipher).await.unwrap(),
+        Cas::Ok
+    );
     let mut config = s3db::GcConfig::default();
     config.history_max_age = Some(Duration::ZERO);
 
@@ -297,7 +303,8 @@ async fn a_snapshot_lease_that_cannot_be_read_is_a_warning() {
         (Duration::ZERO, "too old by now to protect archived versions"),
     ] {
         let config = s3db::GcConfig::default().with_unreadable_lease_max_age(max_age);
-        let _ = s3db::gc::sweep(&backend, &cipher, &people, &config).await.unwrap();
+        let report = s3db::gc::sweep(&backend, &cipher, &people, &config).await.unwrap();
+        assert!(!report.is_complete(), "the lease is unreadable: {report:?}");
 
         let events = std::mem::take(&mut *capture.0.lock().unwrap());
         let warnings: Vec<_> = events
@@ -340,7 +347,10 @@ async fn a_value_set_aside_is_a_warning_naming_its_object() {
         (".conf/txn-update/00.json", record),
         (&format!(".conf/txn-update/.locks/{encoded}.json"), lock),
     ] {
-        let _ = s3db::put_json(&backend, key, &value, None, &cipher).await.unwrap();
+        assert_eq!(
+            s3db::put_json(&backend, key, &value, None, &cipher).await.unwrap(),
+            Cas::Ok
+        );
     }
 
     s3db::recover_stale_updates(&backend, &cipher, Duration::ZERO)
@@ -371,7 +381,10 @@ async fn going_on_over_an_unreadable_record_says_why() {
     ));
     let cipher = Cipher::from_key(&[7; 32], s3db::CipherAlgorithm::default());
     let people = s3db::Collection::new("people");
-    let _ = people.put(&backend, &cipher, "alice", &1u32, None).await.unwrap();
+    assert_eq!(
+        people.put(&backend, &cipher, "alice", &1u32, None).await.unwrap(),
+        Cas::Ok
+    );
     let _ = backup_collection(
         Source::new(&backend, &cipher),
         Destination::new(&backend, &cipher),
@@ -401,10 +414,13 @@ async fn going_on_over_an_unreadable_record_says_why() {
     )
     .await
     .unwrap();
-    let _ = s3db::Blob::new("files")
-        .delete(&backend, &cipher, "alice")
-        .await
-        .unwrap();
+    assert!(
+        s3db::Blob::new("files")
+            .delete(&backend, &cipher, "alice")
+            .await
+            .unwrap()
+            .is_complete()
+    );
 
     let events = capture.0.lock().unwrap();
     for message in [

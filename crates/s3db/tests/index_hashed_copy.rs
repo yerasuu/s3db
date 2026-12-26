@@ -716,7 +716,12 @@ async fn only_the_entries_with_a_hashed_twin_are_cleared() {
         for value in ["ana", "joe", "eve", "bob"] {
             assert!(old.claim_once(&b, &c, value, &1u32).await.unwrap());
         }
-        let _ = new.copy_to_hashed(&b, &c, plain.clone(), "ana").await.unwrap();
+        assert!(
+            new.copy_to_hashed(&b, &c, plain.clone(), "ana")
+                .await
+                .unwrap()
+                .is_complete()
+        );
         new.release(&b, "joe").await.unwrap();
         new.release(&b, "eve").await.unwrap();
         assert!(new.claim_once(&b, &c, "eve", &2u32).await.unwrap());
@@ -1253,8 +1258,15 @@ async fn an_index_that_mixes_text_and_typed_keys_is_cleared_after_both_copies() 
     let old = emails(Segment::Raw);
     let new = emails(Segment::Hashed(hasher(&b).await));
     let _ = claim_mixed(&b, &old).await;
-    let _ = new.copy_to_hashed(&b, &c, Segment::Raw, MAIL).await.unwrap();
-    let _ = new.copy_to_hashed(&b, &c, Segment::Base64, &ID).await.unwrap();
+    assert!(
+        new.copy_to_hashed(&b, &c, Segment::Raw, MAIL)
+            .await
+            .unwrap()
+            .is_complete()
+    );
+    // The texts that don't decode as base64 are reported as skipped.
+    let report = new.copy_to_hashed(&b, &c, Segment::Base64, &ID).await.unwrap();
+    assert!(!report.is_complete(), "{report:?}");
 
     let report = new.clear_unhashed(&b, &c, Segment::Raw, MAIL).await.unwrap();
     assert!(report.is_complete() && report.deleted == 4, "{report:?}");

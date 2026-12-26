@@ -2,7 +2,7 @@ use s3db::ErrorKind;
 use s3db::cipher::Cipher;
 use s3db::index::*;
 
-use s3db::{Backend, DeleteOutcome, LocalBackend};
+use s3db::{Backend, Cas, DeleteOutcome, LocalBackend};
 
 fn test_backend_and_cipher(root: &std::path::Path) -> (LocalBackend, Cipher) {
     test_backend_and_cipher_with(root, s3db::config::LocalEngine::Files)
@@ -311,7 +311,10 @@ async fn resolve_range_refuses_a_stored_value_nested_too_deeply() {
     let sealed = cipher
         .seal(&key, &plain, s3db::cipher::CompressionStrategy::None)
         .unwrap();
-    let _ = s3db::Backend::put_cas(&backend, &key, sealed, None).await.unwrap();
+    assert_eq!(
+        s3db::Backend::put_cas(&backend, &key, sealed, None).await.unwrap(),
+        Cas::Ok
+    );
 
     let found = idx
         .resolve_range::<serde_json::Value>(&backend, &cipher, "01", "07")

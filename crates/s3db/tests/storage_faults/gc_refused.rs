@@ -4,7 +4,7 @@
 use crate::faulty::{Fault, Faulty, Op};
 use s3db::gc::sweep;
 use s3db::snapshot::forget_unreadable_leases;
-use s3db::{Backend, Cipher, Collection, ErrorKind, GcConfig, GcReport, PurgeState, ReadSnapshot};
+use s3db::{Backend, Cas, Cipher, Collection, ErrorKind, GcConfig, GcReport, PurgeState, ReadSnapshot};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ const ENTRY: &str = "widgets/a.json";
 const TOMBSTONE: &str = "widgets/.deleted/.by-hash/*";
 
 async fn create(backend: &Faulty, cipher: &Cipher, value: u32) {
-    let _ = WIDGETS.put(backend, cipher, "a", &value, None).await.unwrap();
+    assert_eq!(WIDGETS.put(backend, cipher, "a", &value, None).await.unwrap(), Cas::Ok);
 }
 
 /// Sweeps with every tombstone past both of its ages.
@@ -144,7 +144,10 @@ async fn a_purge_another_sweep_recorded_first_is_settled() {
 async fn archive_one(backend: &Faulty, cipher: &Cipher) -> (String, String) {
     create(backend, cipher, 1).await;
     let etag = backend.get(ENTRY).await.unwrap().1.unwrap();
-    let _ = WIDGETS.put(backend, cipher, "a", &2u32, Some(&etag)).await.unwrap();
+    assert_eq!(
+        WIDGETS.put(backend, cipher, "a", &2u32, Some(&etag)).await.unwrap(),
+        Cas::Ok
+    );
     let archive = format!("widgets/.history/a/{etag}.json");
     (etag, archive)
 }
@@ -203,7 +206,7 @@ async fn forgetting_a_version_that_is_gone_removes_the_time_it_left() {
     let (backend, cipher) = Faulty::new(dir.path());
     let b = backend.as_ref();
     let (version, archive) = archive_one(b, &cipher).await;
-    let _ = b.delete(&archive).await.unwrap();
+    b.delete(&archive).await.unwrap().ensure_complete().unwrap();
 
     assert!(!WIDGETS.forget_history_version(b, "a", &version).await.unwrap());
     let time = WIDGETS.version_timestamp(b, &cipher, "a", &version).await.unwrap();
@@ -241,7 +244,10 @@ async fn an_unreadable_lease_the_store_refuses_to_delete_is_an_error_and_the_nex
     let (backend, cipher) = Faulty::new(dir.path());
     let leases = [1, 2].map(|n| format!(".conf/snapshots/{n}-1-0123456789abcdef0123456789abcdef.json"));
     for lease in &leases {
-        let _ = backend.put_cas(lease, b"damaged".to_vec(), None).await.unwrap();
+        assert_eq!(
+            backend.put_cas(lease, b"damaged".to_vec(), None).await.unwrap(),
+            Cas::Ok
+        );
     }
     let forget = async || forget_unreadable_leases(backend.as_ref(), &cipher, &GcConfig::default()).await;
 
@@ -284,7 +290,10 @@ async fn a_tombstone_damaged_while_it_is_settled_is_reported() {
     let (other, key) = (backend.sibling(), tombstone.clone());
     let damage = async move {
         let (_, etag) = other.get(&key).await.unwrap();
-        let _ = other.put_cas(&key, b"damaged".to_vec(), etag.as_deref()).await.unwrap();
+        assert_eq!(
+            other.put_cas(&key, b"damaged".to_vec(), etag.as_deref()).await.unwrap(),
+            Cas::Ok
+        );
     };
     backend.next(Op::Put, TOMBSTONE, Fault::After(Box::pin(damage)));
     let report = sweep_now(&backend, &cipher).await;
@@ -304,10 +313,13 @@ async fn an_entry_that_cannot_be_opened_is_reported_by_the_retry_of_its_delete()
     let (backend, cipher) = Faulty::new(dir.path());
     owe_a_delete(&backend, &cipher).await;
     let (_, etag) = backend.get(ENTRY).await.unwrap();
-    let _ = backend
-        .put_cas(ENTRY, b"damaged".to_vec(), etag.as_deref())
-        .await
-        .unwrap();
+    assert_eq!(
+        backend
+            .put_cas(ENTRY, b"damaged".to_vec(), etag.as_deref())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let report = sweep_now(&backend, &cipher).await;
 
@@ -343,7 +355,10 @@ async fn a_damaged_tombstone_of_an_earlier_delete_is_reported_until_it_is_remove
     let (last, _) = backend.list_prefix("widgets/.deleted/").await.unwrap().remove(0);
     let (dir_key, _) = last.rsplit_once('/').unwrap();
     let earlier = format!("{dir_key}/{:016x}-{:016x}.json", 1, 1);
-    let _ = backend.put_cas(&earlier, b"damaged".to_vec(), None).await.unwrap();
+    assert_eq!(
+        backend.put_cas(&earlier, b"damaged".to_vec(), None).await.unwrap(),
+        Cas::Ok
+    );
 
     backend.next(Op::DeleteCas, &earlier, Fault::Fail);
     let refused = sweep_now(&backend, &cipher).await;

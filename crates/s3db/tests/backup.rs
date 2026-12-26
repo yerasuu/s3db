@@ -186,7 +186,11 @@ async fn an_interrupted_backup_holding_a_deleted_entry_is_not_finished() {
     assert_eq!(copied, [".conf/backups/daily/users/a.json"]);
 
     backup.writes_left.store(usize::MAX, Ordering::SeqCst);
-    let _ = live.delete(&USERS.key("a").unwrap()).await.unwrap();
+    live.delete(&USERS.key("a").unwrap())
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
     let error = back_up(&live, &backup, &USERS).await.unwrap_err();
     assert!(error.to_string().contains("users/a.json"), "{error}");
 }
@@ -223,9 +227,9 @@ async fn an_unusable_backup_changes_nothing_and_blocks_nothing() {
             let (mut body, etag) = live.get(&object).await.unwrap();
             if damaged {
                 *body.last_mut().unwrap() ^= 1;
-                let _ = live.put_cas(&object, body, etag.as_deref()).await.unwrap();
+                assert_eq!(live.put_cas(&object, body, etag.as_deref()).await.unwrap(), Cas::Ok);
             } else {
-                let _ = live.delete(&object).await.unwrap();
+                live.delete(&object).await.unwrap().ensure_complete().unwrap();
             }
             put(&live, &USERS, "a", 2).await;
 
@@ -310,10 +314,12 @@ async fn a_restored_entry_loses_the_tombstone_of_a_later_delete() {
     }
     of_names.sort();
     let (_, damaged, etag) = &of_names[0];
-    let _ = live
-        .put_cas(damaged, b"damaged".to_vec(), etag.as_deref())
-        .await
-        .unwrap();
+    assert_eq!(
+        live.put_cas(damaged, b"damaged".to_vec(), etag.as_deref())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     restore_collection(
         Source::new(&live, &cipher()),
@@ -419,7 +425,10 @@ async fn a_restored_version_does_not_replace_another_with_its_etag() {
     let etag = deleted.restore_etag.unwrap();
     let other = local(&dir.path().join("other"));
     let archive = format!("users/.history/gone/{etag}.json");
-    let _ = put_json(&other, &archive, &77u32, None, &cipher()).await.unwrap();
+    assert_eq!(
+        put_json(&other, &archive, &77u32, None, &cipher()).await.unwrap(),
+        Cas::Ok
+    );
 
     restore_collection(
         Source::new(&backup, &cipher()),
@@ -591,7 +600,12 @@ async fn an_abandoned_restore_makes_room_for_another_backup() {
     live.writes_left.store(2, Ordering::SeqCst);
     assert!(restore("bad").await.is_err());
     live.writes_left.store(usize::MAX, Ordering::SeqCst);
-    let _ = backup.delete(".conf/backups/bad/users/b.json").await.unwrap();
+    backup
+        .delete(".conf/backups/bad/users/b.json")
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
     let error = restore("bad").await.err().unwrap();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{:#}", error);
     let refused = restore("good").await.unwrap_err();
@@ -651,21 +665,30 @@ async fn an_older_versions_unfinished_restore_is_finished() {
         tombstone_conflicts: 0,
     };
     let at = ".conf/backups/daily/users";
-    let _ = put_json(&backup, &format!("{at}/kept.json"), &3u32, None, &cipher())
+    assert_eq!(
+        put_json(&backup, &format!("{at}/kept.json"), &3u32, None, &cipher())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
+    assert_eq!(
+        put_json(
+            &backup,
+            &format!("{at}/.deleted/gone.json"),
+            &tombstone,
+            None,
+            &cipher(),
+        )
         .await
-        .unwrap();
-    let _ = put_json(
-        &backup,
-        &format!("{at}/.deleted/gone.json"),
-        &tombstone,
-        None,
-        &cipher(),
-    )
-    .await
-    .unwrap();
-    let _ = put_json(&backup, &format!("{at}.manifest.json"), &manifest, None, &cipher())
-        .await
-        .unwrap();
+        .unwrap(),
+        Cas::Ok
+    );
+    assert_eq!(
+        put_json(&backup, &format!("{at}.manifest.json"), &manifest, None, &cipher())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     // Entities done, tombstones not: into the bucket that has the archives.
     let progress = OldProgress {
@@ -678,9 +701,12 @@ async fn an_older_versions_unfinished_restore_is_finished() {
         tombstones_restored: 0,
     };
     USERS.forget_tombstone(&live, &cipher(), "gone").await.unwrap();
-    let _ = put_json(&live, "users/.restore.json", &progress, None, &cipher())
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(&live, "users/.restore.json", &progress, None, &cipher())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     let restored = restore_collection(
         Source::new(&backup, &cipher()),
         Destination::new(&live, &cipher()),
@@ -734,15 +760,21 @@ async fn a_nested_backup_from_an_older_version_is_still_found() {
     .await
     .unwrap();
     for key in list_all_keys(&backup, ".conf/backups/").await.unwrap() {
-        let _ = backup.delete(&key).await.unwrap();
+        backup.delete(&key).await.unwrap().ensure_complete().unwrap();
     }
     let old = ".conf/backups/daily/repos/hooks";
-    let _ = put_json(&backup, &format!("{old}/push.json"), &2u32, None, &cipher())
-        .await
-        .unwrap();
-    let _ = put_json(&backup, &format!("{old}.manifest.json"), &manifest, None, &cipher())
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(&backup, &format!("{old}/push.json"), &2u32, None, &cipher())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
+    assert_eq!(
+        put_json(&backup, &format!("{old}.manifest.json"), &manifest, None, &cipher())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     assert_eq!(restored(&backup, &HOOKS).await, named(&[("push", 2)]));
     assert!(back_up(&live, &backup, &HOOKS).await.is_err(), "the id is taken");
@@ -775,10 +807,13 @@ async fn blobs_come_back_whole() {
     assert!(run().await.is_err(), "the id is taken");
 
     // Something newer is in the way of one of them.
-    let _ = pages
-        .put(fresh.as_ref(), &live_cipher, "en/home", b"newer", None)
-        .await
-        .unwrap();
+    assert_eq!(
+        pages
+            .put(fresh.as_ref(), &live_cipher, "en/home", b"newer", None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     restore_blobs(
         BlobSource::new(&backup, &backup_cipher),
         Destination::new(fresh.as_ref(), &live_cipher),
@@ -848,10 +883,13 @@ async fn blobs_backed_up(dir: &Path) -> (Arc<dyn Backend>, Arc<Cipher>) {
     let backup: Arc<dyn Backend> = Arc::new(local(&dir.join("backup")));
     let cipher = Arc::new(cipher());
     for name in ["a", "b"] {
-        let _ = PAGES
-            .put(live.as_ref(), &cipher, name, b"several parts", None)
-            .await
-            .unwrap();
+        assert_eq!(
+            PAGES
+                .put(live.as_ref(), &cipher, name, b"several parts", None)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
     }
     let destination = Destination::new(backup.as_ref(), &cipher);
     let manifest = backup_blobs(BlobSource::new(&live, &cipher), destination, &PAGES, "daily").await;
@@ -872,7 +910,10 @@ async fn a_restore_refuses_blobs_other_than_those_of_the_backup() {
         ("empty", "b", b""),
     ] {
         let live: Arc<dyn Backend> = Arc::new(local(&dir.path().join(case)));
-        let _ = PAGES.put(live.as_ref(), &cipher, name, body, None).await.unwrap();
+        assert_eq!(
+            PAGES.put(live.as_ref(), &cipher, name, body, None).await.unwrap(),
+            Cas::Ok
+        );
         let before = list_all_keys(live.as_ref(), "").await.unwrap();
         let restore = async |options| {
             let destination = Destination::new(live.as_ref(), &cipher);

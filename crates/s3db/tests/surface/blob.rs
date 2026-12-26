@@ -61,7 +61,10 @@ async fn an_empty_body_roundtrips_as_a_zero_part_blob() {
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let blob = blob();
 
-    let _ = blob.put(backend.as_ref(), &cipher, "empty", b"", None).await.unwrap();
+    assert_eq!(
+        blob.put(backend.as_ref(), &cipher, "empty", b"", None).await.unwrap(),
+        Cas::Ok
+    );
 
     let (manifest, _etag) = blob.head(backend.as_ref(), &cipher, "empty").await.unwrap();
     assert_eq!(manifest.unwrap().parts, 0);
@@ -74,10 +77,12 @@ async fn put_is_compare_and_swap_on_the_manifest() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let blob = blob();
-    let _ = blob
-        .put(backend.as_ref(), &cipher, "k", &body_of(2000), None)
-        .await
-        .unwrap();
+    assert_eq!(
+        blob.put(backend.as_ref(), &cipher, "k", &body_of(2000), None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     // Create-only against an existing blob loses.
     assert_eq!(
@@ -112,10 +117,12 @@ async fn a_conflicting_put_sweeps_the_parts_it_wrote() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let blob = blob();
-    let _ = blob
-        .put(backend.as_ref(), &cipher, "k", &body_of(2000), None)
-        .await
-        .unwrap();
+    assert_eq!(
+        blob.put(backend.as_ref(), &cipher, "k", &body_of(2000), None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     let parts_before = s3db::payload::list_all_keys(backend.as_ref(), "pages/.parts/k/")
         .await
         .unwrap()
@@ -145,17 +152,21 @@ async fn an_overwrite_writes_a_new_generation_and_retires_the_old_one() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let blob = blob();
-    let _ = blob
-        .put(backend.as_ref(), &cipher, "k", &body_of(3000), None)
-        .await
-        .unwrap();
+    assert_eq!(
+        blob.put(backend.as_ref(), &cipher, "k", &body_of(3000), None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     let (first, etag) = blob.head(backend.as_ref(), &cipher, "k").await.unwrap();
     let first_generation = first.unwrap().generation;
 
-    let _ = blob
-        .put(backend.as_ref(), &cipher, "k", &body_of(3000), etag.as_deref())
-        .await
-        .unwrap();
+    assert_eq!(
+        blob.put(backend.as_ref(), &cipher, "k", &body_of(3000), etag.as_deref())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     let (second, _etag) = blob.head(backend.as_ref(), &cipher, "k").await.unwrap();
     let second_generation = second.unwrap().generation;
 
@@ -177,18 +188,22 @@ async fn get_refuses_to_return_a_truncated_body() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let blob = blob();
-    let _ = blob
-        .put(backend.as_ref(), &cipher, "k", &body_of(3000), None)
-        .await
-        .unwrap();
+    assert_eq!(
+        blob.put(backend.as_ref(), &cipher, "k", &body_of(3000), None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     // Remove one part behind the manifest's back -- what a half-finished
     // delete, or a sweep racing a read, looks like.
     let (manifest, _etag) = blob.head(backend.as_ref(), &cipher, "k").await.unwrap();
     let generation = manifest.unwrap().generation;
-    let _ = backend
+    backend
         .delete(&format!("pages/.parts/k/{generation}/0001"))
         .await
+        .unwrap()
+        .ensure_complete()
         .unwrap();
 
     let err = blob.get(&backend, &cipher, "k").await.unwrap_err();
@@ -204,10 +219,12 @@ async fn delete_removes_the_manifest_and_every_part() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let blob = blob();
-    let _ = blob
-        .put(backend.as_ref(), &cipher, "k", &body_of(3000), None)
-        .await
-        .unwrap();
+    assert_eq!(
+        blob.put(backend.as_ref(), &cipher, "k", &body_of(3000), None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let report = blob.delete(backend.as_ref(), &cipher, "k").await.unwrap();
 
@@ -228,10 +245,12 @@ async fn list_names_sees_blobs_and_not_their_parts() {
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let blob = blob();
     for name in ["b", "a", "nested/c"] {
-        let _ = blob
-            .put(backend.as_ref(), &cipher, name, &body_of(2000), None)
-            .await
-            .unwrap();
+        assert_eq!(
+            blob.put(backend.as_ref(), &cipher, name, &body_of(2000), None)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
     }
 
     assert_eq!(
@@ -278,10 +297,12 @@ async fn sweep_orphan_parts_removes_abandoned_writes_but_spares_the_live_one() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let blob = blob();
-    let _ = blob
-        .put(backend.as_ref(), &cipher, "k", &body_of(3000), None)
-        .await
-        .unwrap();
+    assert_eq!(
+        blob.put(backend.as_ref(), &cipher, "k", &body_of(3000), None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     let (manifest, _etag) = blob.head(backend.as_ref(), &cipher, "k").await.unwrap();
     let live_generation = manifest.unwrap().generation;
 
@@ -292,7 +313,7 @@ async fn sweep_orphan_parts_removes_abandoned_writes_but_spares_the_live_one() {
         let sealed = cipher
             .seal(&key, b"orphan", s3db::cipher::CompressionStrategy::None)
             .unwrap();
-        let _ = backend.put_cas(&key, sealed, None).await.unwrap();
+        assert_eq!(backend.put_cas(&key, sealed, None).await.unwrap(), Cas::Ok);
     }
 
     let report = blob
@@ -323,7 +344,7 @@ async fn sweep_orphan_parts_spares_a_generation_younger_than_the_guard() {
     let sealed = cipher
         .seal(&key, b"in flight", s3db::cipher::CompressionStrategy::None)
         .unwrap();
-    let _ = backend.put_cas(&key, sealed, None).await.unwrap();
+    assert_eq!(backend.put_cas(&key, sealed, None).await.unwrap(), Cas::Ok);
 
     let report = blob
         .sweep_orphan_parts(backend.as_ref(), &cipher, "k", MIN_ORPHAN_PART_AGE)
@@ -346,10 +367,12 @@ async fn sweep_all_orphan_parts_covers_every_blob_under_the_prefix_in_one_call()
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let blob = blob();
     for name in ["k1", "k2"] {
-        let _ = blob
-            .put(backend.as_ref(), &cipher, name, &body_of(3000), None)
-            .await
-            .unwrap();
+        assert_eq!(
+            blob.put(backend.as_ref(), &cipher, name, &body_of(3000), None)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
     }
     let live_generation_of = |name: &str| {
         let backend = backend.clone();
@@ -374,7 +397,7 @@ async fn sweep_all_orphan_parts_covers_every_blob_under_the_prefix_in_one_call()
         let sealed = cipher
             .seal(&key, b"orphan", s3db::cipher::CompressionStrategy::None)
             .unwrap();
-        let _ = backend.put_cas(&key, sealed, None).await.unwrap();
+        assert_eq!(backend.put_cas(&key, sealed, None).await.unwrap(), Cas::Ok);
     }
 
     let report = blob

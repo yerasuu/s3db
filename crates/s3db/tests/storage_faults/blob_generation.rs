@@ -110,7 +110,7 @@ async fn a_manifest_naming_the_parts_of_another_blob_is_corrupt() {
     }
 
     // The way out of it.
-    let _ = DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+    assert!(DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap().is_complete());
     assert_nested_is_whole(&backend, &cipher, "a/b", "deleted").await;
     put(&backend, &cipher, "a", b"new").await;
     assert_eq!(
@@ -168,7 +168,7 @@ async fn a_generation_named_as_a_nested_blob_is_removed_alone() {
     for operation in ["put", "delete", "sweep", "sweep all"] {
         let dir = tempfile::tempdir().unwrap();
         let (backend, cipher) = bucket(dir.path(), &nested).await;
-        let _ = backend.put_cas(&stray, b"stray".to_vec(), None).await.unwrap();
+        assert_eq!(backend.put_cas(&stray, b"stray".to_vec(), None).await.unwrap(), Cas::Ok);
         if !operation.starts_with("sweep") {
             forge(&backend, &cipher, "docs/a.json", "docs/a.json", DATED).await;
         }

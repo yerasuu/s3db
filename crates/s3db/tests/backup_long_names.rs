@@ -106,7 +106,12 @@ async fn an_interrupted_backup_of_a_long_name_is_finished() {
     let created = deleted(&live, name).await;
     let backup = open(&dir.path().join("backup"), LocalEngine::Files);
     back_up(&live, &backup).await.unwrap();
-    let _ = backup.delete(&format!("{BACKUP}.manifest.json")).await.unwrap();
+    backup
+        .delete(&format!("{BACKUP}.manifest.json"))
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
     // Meanwhile it has been brought back and deleted again.
     REPOS.restore::<u32>(&live, &cipher(), name).await.unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -344,7 +349,12 @@ async fn an_interrupted_backup_of_a_live_long_name_holds_its_current_value() {
     assert_eq!(put.unwrap(), Cas::Ok);
     let backup = open(&dir.path().join("backup"), LocalEngine::Files);
     back_up(&live, &backup).await.unwrap();
-    let _ = backup.delete(&format!("{BACKUP}.manifest.json")).await.unwrap();
+    backup
+        .delete(&format!("{BACKUP}.manifest.json"))
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
     let (_, etag) = REPOS.get::<u32>(&live, &cipher(), name).await.unwrap();
     let put = REPOS.put(&live, &cipher(), name, &2u32, etag.as_deref()).await;
     assert_eq!(put.unwrap(), Cas::Ok);
@@ -452,7 +462,7 @@ async fn a_live_long_name_of_a_backup_that_is_not_the_one_of_its_key_is_refused(
     let put = backup.put_cas(&key, b"damaged".to_vec(), etag.as_deref()).await;
     assert_eq!(put.unwrap(), Cas::Ok);
     assert_refused(&backup, dir.path(), ErrorKind::Corrupt, "damaged").await;
-    let _ = backup.delete(&key).await.unwrap();
+    backup.delete(&key).await.unwrap().ensure_complete().unwrap();
     assert_refused(&backup, dir.path(), ErrorKind::Corrupt, "missing").await;
 }
 
@@ -472,7 +482,12 @@ async fn a_backup_with_two_values_of_a_live_long_name_is_refused() {
         let (body, _) = backup.get(&key).await.unwrap();
         assert_eq!(moved.put_cas(&key, body, None).await.unwrap(), Cas::Ok);
     }
-    let _ = moved.delete(&format!("{BACKUP}/short.json")).await.unwrap();
+    moved
+        .delete(&format!("{BACKUP}/short.json"))
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
     let put = put_json(&moved, &format!("{BACKUP}/{name}.json"), &7u32, None, &cipher()).await;
     assert_eq!(put.unwrap(), Cas::Ok);
 

@@ -198,7 +198,7 @@ async fn the_name_of_a_damaged_tombstone_is_told_by_a_hashed_creation_time() {
         let mut damaged = list_all_keys(&backend, &tombstones).await.unwrap();
         if with_creation {
             for archived in list_all_keys(&backend, "repos/.history/").await.unwrap() {
-                let _ = backend.delete(&archived).await.unwrap();
+                backend.delete(&archived).await.unwrap().ensure_complete().unwrap();
             }
         } else {
             damaged.push(format!("repos/.created/.by-hash/{hash}.json"));

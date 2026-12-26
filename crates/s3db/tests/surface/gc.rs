@@ -1,3 +1,4 @@
+use s3db::Cas;
 use s3db::cipher::Cipher;
 use s3db::gc::*;
 
@@ -23,10 +24,12 @@ async fn sweep_leaves_a_fresh_pending_tombstone_alone() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    let _ = coll
-        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     coll.delete(&backend, &cipher, "a").await.unwrap();
 
     let report = sweep(&backend, &cipher, &coll, &GcConfig::default()).await.unwrap();
@@ -41,10 +44,12 @@ async fn sweep_retries_an_aged_pending_delete() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    let _ = coll
-        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     coll.delete(&backend, &cipher, "a").await.unwrap();
     // Since LocalBackend's own delete always confirms, the tombstone is
     // already Purged after `delete` -- age it out immediately with a
@@ -67,10 +72,12 @@ async fn sweep_forgets_an_aged_purged_tombstone() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    let _ = coll
-        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     coll.delete(&backend, &cipher, "a").await.unwrap(); // LocalBackend confirms -> tombstone is Purged
     tokio::time::sleep(Duration::from_millis(5)).await; // ensure strictly past a zero-width grace period
 
@@ -89,15 +96,19 @@ async fn sweep_prunes_old_history_when_enabled() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    let _ = coll
-        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     let (_, etag) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
-    let _ = coll
-        .put(&backend, &cipher, "a", &Widget { count: 2 }, etag.as_deref())
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "a", &Widget { count: 2 }, etag.as_deref())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     assert_eq!(coll.list_versions(&backend, "a").await.unwrap().len(), 1);
     // Millisecond-resolution timestamps: make sure the archive's own
     // timestamp is strictly in the past relative to the sweep below,
@@ -119,20 +130,24 @@ async fn sweep_never_prunes_history_a_live_snapshot_still_needs() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    let _ = coll
-        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     let (_, etag) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
 
     let snap = ReadSnapshot::open(&backend, &cipher, Duration::from_secs(300))
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let _ = coll
-        .put(&backend, &cipher, "a", &Widget { count: 2 }, etag.as_deref())
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "a", &Widget { count: 2 }, etag.as_deref())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let config = {
         let mut built = GcConfig::default();

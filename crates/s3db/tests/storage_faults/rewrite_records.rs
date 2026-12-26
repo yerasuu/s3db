@@ -39,7 +39,7 @@ async fn age_record(bucket: &Bucket, prefix: &str, key: &str, days: u64) {
     let stored_at: u64 = key[prefix.len()..].strip_suffix(".json").unwrap().parse().unwrap();
     let aged = format!("{prefix}{:020}.json", stored_at - days * DAY_MS);
     assert_eq!(put_json(b, &aged, &record, None, cipher).await.unwrap(), Cas::Ok);
-    let _ = b.delete(key).await.unwrap();
+    b.delete(key).await.unwrap().ensure_complete().unwrap();
 }
 
 /// Changes the only tombstone there is.
@@ -99,11 +99,11 @@ async fn late_delete(dir: &std::path::Path, steps: &'static [Step]) -> Bucket {
     let b = bucket.b();
     let (key, _) = b.list_prefix("people/.deleted/").await.unwrap().remove(0);
     let (tombstone, _) = get_json::<Value>(b, &key, &bucket.cipher).await.unwrap();
-    let _ = b.delete(&key).await.unwrap();
+    b.delete(&key).await.unwrap().ensure_complete().unwrap();
     for prefix in [MIGRATED, REENCRYPTED] {
         age_records(&bucket, prefix, 2).await;
     }
-    let _ = sweep_of(&bucket, &PLAIN).await;
+    assert!(sweep_of(&bucket, &PLAIN).await.is_complete());
     for prefix in [MIGRATED, REENCRYPTED] {
         assert_eq!(records_at(b, prefix).await, Vec::<String>::new());
     }
@@ -163,7 +163,13 @@ async fn such_a_delete_is_done_once_the_entry_was_created_again() {
     for steps in LATE {
         let dir = tempfile::tempdir().unwrap();
         let bucket = late_delete(dir.path(), steps).await;
-        let _ = bucket.backend.delete("people/a.json").await.unwrap();
+        bucket
+            .backend
+            .delete("people/a.json")
+            .await
+            .unwrap()
+            .ensure_complete()
+            .unwrap();
         let display = "Another".to_string();
         bucket.write("a", &New { display }).await;
         assert_eq!(sweep_of(&bucket, &PLAIN).await.tombstones_purged_now, 1, "{steps:?}");
@@ -182,7 +188,7 @@ async fn a_delete_stopped_for_days_is_finished_while_the_records_are_there() {
             age_records(&bucket, prefix, 2).await;
         }
         stopped_for(&bucket, 3).await;
-        let _ = reencrypt(bucket.b(), &ring, u64::MAX).await.unwrap();
+        assert!(reencrypt(bucket.b(), &ring, u64::MAX).await.unwrap().is_complete());
         let report = sweep_of(&bucket, &PLAIN).await;
         assert_eq!((report.tombstones_purged_now, report.tombstones_in_doubt), (1, 0));
         assert!(!exists(&bucket).await, "{steps:?}");
@@ -223,7 +229,7 @@ async fn rewritten_by_v0_7_1(dir: &std::path::Path) -> Bucket {
     for field in ["format", "name", "seen", "read_at_ms"] {
         tombstone.as_object_mut().unwrap().remove(field);
     }
-    let _ = b.delete(&key).await.unwrap();
+    b.delete(&key).await.unwrap().ensure_complete().unwrap();
     let stored = put_json(b, "people/.deleted/a.json", &tombstone, None, cipher).await;
     assert_eq!(stored.unwrap(), Cas::Ok);
 
@@ -245,7 +251,12 @@ async fn a_delete_whose_entry_v0_7_1_encrypted_again_is_not_taken_for_done() {
         let bucket = rewritten_by_v0_7_1(dir.path()).await;
         if moved {
             let options = ApplyOptions::default().with_steps([Upgrade::MoveTombstones]);
-            let _ = compat::apply(bucket.b(), &bucket.cipher, &options).await.unwrap();
+            assert!(
+                compat::apply(bucket.b(), &bucket.cipher, &options)
+                    .await
+                    .unwrap()
+                    .is_complete()
+            );
             assert!(bucket.b().get("people/.deleted/a.json").await.unwrap().1.is_none());
         }
         assert_in_doubt(&bucket).await;
@@ -274,7 +285,13 @@ async fn a_delete_of_v0_7_1_is_done_if_the_entry_is_clearly_another() {
         let dir = tempfile::tempdir().unwrap();
         let bucket = rewritten_by_v0_7_1(dir.path()).await;
         let full_name = if created_again {
-            let _ = bucket.backend.delete("people/a.json").await.unwrap();
+            bucket
+                .backend
+                .delete("people/a.json")
+                .await
+                .unwrap()
+                .ensure_complete()
+                .unwrap();
             "A" // as the deleted one
         } else {
             "Another"
@@ -296,11 +313,11 @@ async fn a_sweep_removes_the_records_of_a_reencrypt() {
     bucket.cipher = Arc::new(ring.cipher().unwrap());
 
     // A delete may still be on its way to storing its tombstone.
-    let _ = sweep_of(&bucket, &PLAIN).await;
+    assert!(sweep_of(&bucket, &PLAIN).await.is_complete());
     assert_eq!(records_at(bucket.b(), REENCRYPTED).await.len(), 1);
 
     age_records(&bucket, REENCRYPTED, 2).await;
-    let _ = sweep_of(&bucket, &OTHER).await;
+    assert!(sweep_of(&bucket, &OTHER).await.is_complete());
     assert_eq!(records_at(bucket.b(), REENCRYPTED).await, Vec::<String>::new());
     // What it leaves is an object like any other to the rest of the crate.
     assert!(reencrypt(bucket.b(), &ring, u64::MAX).await.unwrap().is_complete());
@@ -313,12 +330,12 @@ async fn a_sweep_keeps_the_records_that_a_delete_in_another_collection_needs() {
     let (bucket, _) = delete_during(dir.path(), &[Step::Reencrypt, Step::Reencrypt]).await;
     age_records(&bucket, REENCRYPTED, 2).await;
     stopped_for(&bucket, 3).await;
-    let _ = sweep_of(&bucket, &OTHER).await;
+    assert!(sweep_of(&bucket, &OTHER).await.is_complete());
     assert_eq!(records_at(bucket.b(), REENCRYPTED).await.len(), 2);
 
     // Listing everything is too much to do in every sweep.
     bucket.backend.next(Op::List, "", Fault::Fail);
-    let _ = sweep_of(&bucket, &OTHER).await;
+    assert!(sweep_of(&bucket, &OTHER).await.is_complete());
     assert!(bucket.backend.has_faults(), "it listed the bucket again");
 
     assert_eq!(sweep_of(&bucket, &PLAIN).await.tombstones_purged_now, 1);
@@ -335,10 +352,10 @@ async fn records_stay_if_it_cannot_be_noted_that_they_go() {
         age_records(&bucket, prefix, 2).await;
         let note = format!("{prefix}pruned.json");
         bucket.backend.next(Op::Put, &note, Fault::Fail);
-        let _ = sweep_of(&bucket, &PLAIN).await;
+        assert!(sweep_of(&bucket, &PLAIN).await.is_complete());
         assert!(!bucket.backend.has_faults());
         assert_eq!(records_at(bucket.b(), prefix).await.len(), 1, "{prefix}");
-        let _ = sweep_of(&bucket, &PLAIN).await;
+        assert!(sweep_of(&bucket, &PLAIN).await.is_complete());
         assert_eq!(records_at(bucket.b(), prefix).await, Vec::<String>::new(), "{prefix}");
     }
 }
@@ -372,7 +389,7 @@ async fn a_delete_of_such_an_entry_is_not_taken_for_done_without_the_record() {
         let dir = tempfile::tempdir().unwrap();
         let (bucket, _) = rewritten_long_after_its_record(dir.path(), steps).await;
         let before = records_at(bucket.b(), REENCRYPTED).await.len();
-        let _ = sweep_of(&bucket, &OTHER).await;
+        assert!(sweep_of(&bucket, &OTHER).await.is_complete());
         assert_eq!(records_at(bucket.b(), REENCRYPTED).await.len(), before - 1);
         assert_in_doubt(&bucket).await;
     }
@@ -389,7 +406,7 @@ async fn a_rewrite_made_long_after_its_record_is_recorded_again() {
         let dir = tempfile::tempdir().unwrap();
         let (bucket, _) = delete_during(dir.path(), steps).await;
         // Unless the second run has done so already.
-        let _ = sweep_of(&bucket, &OTHER).await;
+        assert!(sweep_of(&bucket, &OTHER).await.is_complete());
         for key in records_at(bucket.b(), REENCRYPTED).await {
             let stored_at: u64 = key[REENCRYPTED.len()..].strip_suffix(".json").unwrap().parse().unwrap();
             assert!(now_ms() - stored_at < DAY_MS, "the first record is gone: {steps:?}");
@@ -428,7 +445,7 @@ async fn an_equal_value_encrypted_again_is_only_left_in_doubt() {
     let dir = tempfile::tempdir().unwrap();
     let steps = &[Step::Reencrypt, Step::WriteEqual, Step::Reencrypt];
     let (bucket, _) = rewritten_long_after_its_record(dir.path(), steps).await;
-    let _ = sweep_of(&bucket, &OTHER).await;
+    assert!(sweep_of(&bucket, &OTHER).await.is_complete());
     assert_in_doubt(&bucket).await;
     PLAIN.restore::<Old>(bucket.b(), &bucket.cipher, "a").await.unwrap();
     assert_eq!(sweep_of(&bucket, &PLAIN).await.tombstones_retried, 0);
@@ -440,7 +457,7 @@ async fn an_equal_value_encrypted_again_is_only_left_in_doubt() {
 async fn another_value_encrypted_again_stays_and_settles_such_a_delete() {
     let dir = tempfile::tempdir().unwrap();
     let (mut bucket, mut ring) = rewritten_long_after_its_record(dir.path(), REWRITTEN_LATE[0]).await;
-    let _ = sweep_of(&bucket, &OTHER).await;
+    assert!(sweep_of(&bucket, &OTHER).await.is_complete());
     let full_name = "Another".to_string();
     bucket.write("a", &Old { full_name }).await;
     rotate(bucket.b(), &mut ring, "p9").await.unwrap();

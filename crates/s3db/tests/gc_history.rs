@@ -4,7 +4,7 @@
 
 use s3db::cipher::SALT_LEN;
 use s3db::gc::sweep;
-use s3db::{Backend, Cipher, Collection, ErrorKind, GcConfig, LocalBackend, LocalEngine, LocalParams};
+use s3db::{Backend, Cas, Cipher, Collection, ErrorKind, GcConfig, LocalBackend, LocalEngine, LocalParams};
 use std::time::Duration;
 
 #[tokio::test]
@@ -16,9 +16,12 @@ async fn sweep_prunes_a_deleted_entrys_history_but_keeps_it_restorable() {
     ));
     let cipher = Cipher::derive("test passphrase", &[9u8; SALT_LEN]).unwrap();
     let coll = Collection::new("widgets");
-    let _ = coll.put(&backend, &cipher, "a", &1u32, None).await.unwrap();
+    assert_eq!(coll.put(&backend, &cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
     let (_, etag) = coll.get::<u32>(&backend, &cipher, "a").await.unwrap();
-    let _ = coll.put(&backend, &cipher, "a", &2u32, etag.as_deref()).await.unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "a", &2u32, etag.as_deref()).await.unwrap(),
+        Cas::Ok
+    );
     coll.delete(&backend, &cipher, "a").await.unwrap();
     assert_eq!(coll.list_versions(&backend, "a").await.unwrap().len(), 2);
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -43,7 +46,12 @@ async fn sweep_prunes_a_deleted_entrys_history_but_keeps_it_restorable() {
         built.tombstone_purge_age = Duration::ZERO;
         built
     };
-    let _ = sweep(&backend, &cipher, &coll, &forget_tombstone).await.unwrap();
+    assert!(
+        sweep(&backend, &cipher, &coll, &forget_tombstone)
+            .await
+            .unwrap()
+            .is_complete()
+    );
     assert!(coll.list_versions(&backend, "a").await.unwrap().is_empty());
 }
 
@@ -58,7 +66,7 @@ async fn only_the_creation_time_of_a_deleted_entry_outlives_the_sweeps() {
     ));
     let cipher = Cipher::derive("test passphrase", &[9u8; SALT_LEN]).unwrap();
     let coll = Collection::new("widgets");
-    let _ = coll.put(&backend, &cipher, "a", &1u32, None).await.unwrap();
+    assert_eq!(coll.put(&backend, &cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
     let created_at = coll.created_at(&backend, &cipher, "a").await.unwrap();
     assert!(created_at.is_some());
     coll.delete(&backend, &cipher, "a").await.unwrap();
@@ -68,13 +76,18 @@ async fn only_the_creation_time_of_a_deleted_entry_outlives_the_sweeps() {
         .with_tombstone_purge_age(Duration::ZERO)
         .with_history_max_age(Some(Duration::ZERO));
     for _ in 0..2 {
-        let _ = sweep(&backend, &cipher, &coll, &everything).await.unwrap();
+        assert!(
+            sweep(&backend, &cipher, &coll, &everything)
+                .await
+                .unwrap()
+                .is_complete()
+        );
     }
     let left = backend.list_prefix("widgets/").await.unwrap();
     let left: Vec<&str> = left.iter().map(|(key, _)| key.as_str()).collect();
     assert_eq!(left, ["widgets/.created/a.json"]);
 
-    let _ = coll.put(&backend, &cipher, "a", &2u32, None).await.unwrap();
+    assert_eq!(coll.put(&backend, &cipher, "a", &2u32, None).await.unwrap(), Cas::Ok);
     assert_eq!(coll.created_at(&backend, &cipher, "a").await.unwrap(), created_at);
 }
 
@@ -91,17 +104,23 @@ async fn an_unreadable_tombstone_does_not_stop_history_pruning() {
     let coll = Collection::new("widgets");
     // "0" is listed, and so swept, before "a".
     for name in ["0", "a"] {
-        let _ = coll.put(&backend, &cipher, name, &1u32, None).await.unwrap();
+        assert_eq!(coll.put(&backend, &cipher, name, &1u32, None).await.unwrap(), Cas::Ok);
         let (_, etag) = coll.get::<u32>(&backend, &cipher, name).await.unwrap();
-        let _ = coll.put(&backend, &cipher, name, &2u32, etag.as_deref()).await.unwrap();
+        assert_eq!(
+            coll.put(&backend, &cipher, name, &2u32, etag.as_deref()).await.unwrap(),
+            Cas::Ok
+        );
     }
     coll.delete(&backend, &cipher, "0").await.unwrap();
     let (tombstone, _) = backend.list_prefix("widgets/.deleted/").await.unwrap().remove(0);
     let (_, etag) = backend.get(&tombstone).await.unwrap();
-    let _ = backend
-        .put_cas(&tombstone, b"damaged".to_vec(), etag.as_deref())
-        .await
-        .unwrap();
+    assert_eq!(
+        backend
+            .put_cas(&tombstone, b"damaged".to_vec(), etag.as_deref())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     tokio::time::sleep(Duration::from_millis(5)).await;
     let config = {
         let mut built = GcConfig::default();

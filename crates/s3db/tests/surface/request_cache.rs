@@ -81,7 +81,7 @@ fn local_backend(root: &Path) -> LocalBackend {
 async fn a_second_get_on_the_same_key_is_served_from_the_cache() {
     let dir = tempfile::tempdir().unwrap();
     let counting = Arc::new(CountingBackend::new(local_backend(dir.path())));
-    let _ = counting.put_cas("k", b"v1".to_vec(), None).await.unwrap();
+    assert_eq!(counting.put_cas("k", b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
 
     let cache = RequestCache::new(Arc::clone(&counting) as Arc<dyn Backend>);
     let (bytes1, _) = cache.get("k").await.unwrap();
@@ -96,14 +96,17 @@ async fn a_second_get_on_the_same_key_is_served_from_the_cache() {
 async fn put_cas_invalidates_so_the_next_get_is_real_and_fresh() {
     let dir = tempfile::tempdir().unwrap();
     let counting = Arc::new(CountingBackend::new(local_backend(dir.path())));
-    let _ = counting.put_cas("k", b"v1".to_vec(), None).await.unwrap();
+    assert_eq!(counting.put_cas("k", b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
 
     let cache = RequestCache::new(Arc::clone(&counting) as Arc<dyn Backend>);
     let (_, etag1) = cache.get("k").await.unwrap();
     assert_eq!(counting.get_count(), 1);
 
     // Write through the cache itself, as a real caller would.
-    let _ = cache.put_cas("k", b"v2".to_vec(), etag1.as_deref()).await.unwrap();
+    assert_eq!(
+        cache.put_cas("k", b"v2".to_vec(), etag1.as_deref()).await.unwrap(),
+        Cas::Ok
+    );
 
     let (bytes2, _) = cache.get("k").await.unwrap();
     assert_eq!(bytes2, b"v2");
@@ -116,14 +119,14 @@ async fn put_cas_invalidates_so_the_next_get_is_real_and_fresh() {
 async fn delete_invalidates_so_the_next_get_sees_the_key_is_gone() {
     let dir = tempfile::tempdir().unwrap();
     let counting = Arc::new(CountingBackend::new(local_backend(dir.path())));
-    let _ = counting.put_cas("k", b"v1".to_vec(), None).await.unwrap();
+    assert_eq!(counting.put_cas("k", b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
 
     let cache = RequestCache::new(Arc::clone(&counting) as Arc<dyn Backend>);
     let (bytes1, _) = cache.get("k").await.unwrap();
     assert_eq!(bytes1, b"v1");
     assert_eq!(counting.get_count(), 1);
 
-    let _ = cache.delete("k").await.unwrap();
+    cache.delete("k").await.unwrap().ensure_complete().unwrap();
 
     let (bytes2, etag2) = cache.get("k").await.unwrap();
     assert!(bytes2.is_empty());
@@ -135,15 +138,20 @@ async fn delete_invalidates_so_the_next_get_sees_the_key_is_gone() {
 async fn delete_many_invalidates_every_key_it_touches() {
     let dir = tempfile::tempdir().unwrap();
     let counting = Arc::new(CountingBackend::new(local_backend(dir.path())));
-    let _ = counting.put_cas("a", b"v1".to_vec(), None).await.unwrap();
-    let _ = counting.put_cas("b", b"v1".to_vec(), None).await.unwrap();
+    assert_eq!(counting.put_cas("a", b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
+    assert_eq!(counting.put_cas("b", b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
 
     let cache = RequestCache::new(Arc::clone(&counting) as Arc<dyn Backend>);
     cache.get("a").await.unwrap();
     cache.get("b").await.unwrap();
     assert_eq!(counting.get_count(), 2);
 
-    let _ = cache.delete_many(&["a".to_string(), "b".to_string()]).await.unwrap();
+    cache
+        .delete_many(&["a".to_string(), "b".to_string()])
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
 
     cache.get("a").await.unwrap();
     cache.get("b").await.unwrap();

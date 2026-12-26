@@ -223,7 +223,12 @@ async fn a_flush_overtaken_by_a_compaction_does_not_list_what_it_uploaded_before
     let uploaded = backend.last_upload_before_compacting.lock().unwrap().clone();
     assert_ne!(Some(&flushed.key), uploaded.as_ref());
     // Harmless if the compaction does delete it, so do it for sure.
-    let _ = backend.delete(&uploaded.unwrap()).await.unwrap();
+    backend
+        .delete(&uploaded.unwrap())
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
     for key in ["a", "b", "c"] {
         assert_eq!(table.get(key.as_bytes()).await.unwrap(), Some(b"v".to_vec()));
     }
@@ -293,7 +298,7 @@ async fn an_sstable_with_blocks_cut_out_stops_the_compaction() {
 
         let (whole, etag) = backend.get(&newer).await.unwrap();
         let cut = without_blocks_from(&whole, keep);
-        let _ = backend.put_cas(&newer, cut, etag.as_deref()).await.unwrap();
+        assert_eq!(backend.put_cas(&newer, cut, etag.as_deref()).await.unwrap(), Cas::Ok);
         let before = stored(backend.as_ref()).await;
         let error = table.compact().await.expect_err("merged what was left of it");
         assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{:#}", error);
@@ -302,7 +307,7 @@ async fn an_sstable_with_blocks_cut_out_stops_the_compaction() {
 
         // Nothing was given up: the original object back in place is enough.
         let (_, etag) = backend.get(&newer).await.unwrap();
-        let _ = backend.put_cas(&newer, whole, etag.as_deref()).await.unwrap();
+        assert_eq!(backend.put_cas(&newer, whole, etag.as_deref()).await.unwrap(), Cas::Ok);
         assert_eq!(table.compact().await.unwrap().rows_read, 5);
         let rows = table.scan(None, None).await.unwrap();
         assert_eq!(

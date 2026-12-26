@@ -273,6 +273,7 @@ async fn newer_leases_are_refused_and_left() {
         assert_config(WriterLease::current(&backend, &cipher, "tables/t").await, "current");
         assert_config(list_leases(&backend, &cipher).await, "list_leases");
         // The sweep deletes expired snapshot leases on its way.
+        // Its result is not what is under test: the leases are.
         let _ = s3db::gc::sweep(&backend, &cipher, &USERS, &GcConfig::default()).await;
 
         assert_eq!(backend.get(WRITER_LEASE).await.unwrap(), writer, "{engine:?}");

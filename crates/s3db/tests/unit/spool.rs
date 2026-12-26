@@ -1,4 +1,5 @@
 use super::*;
+use crate::Cas;
 use std::sync::Arc;
 
 fn local(root: &std::path::Path) -> Arc<dyn Backend> {
@@ -70,11 +71,14 @@ async fn a_write_that_already_landed_resolves_via_conflict_without_touching_data
     // Simulates a crash right after the real write landed but before its
     // intent record was cleared: the write already happened, straight
     // through `inner`, bypassing `SpooledBackend::put_cas` entirely.
-    let _ = spooled
-        .inner
-        .put_cas("k", b"already there".to_vec(), None)
-        .await
-        .unwrap();
+    assert_eq!(
+        spooled
+            .inner
+            .put_cas("k", b"already there".to_vec(), None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     let op_id = random_op_id().unwrap();
     spooled
         .spool

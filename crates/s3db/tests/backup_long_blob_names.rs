@@ -184,7 +184,12 @@ async fn an_interrupted_backup_goes_on_with_a_blob_and_one_below_its_key() {
         put(&live, first, BODY).await;
         let backup = open(&dir.path().join("backup"), LocalEngine::Files);
         back_up(&live, &backup).await.unwrap();
-        let _ = backup.delete(&format!("{BACKUP}.manifest.json")).await.unwrap();
+        backup
+            .delete(&format!("{BACKUP}.manifest.json"))
+            .await
+            .unwrap()
+            .ensure_complete()
+            .unwrap();
         put(&live, second, b"second").await;
 
         back_up(&live, &backup).await.unwrap();
@@ -234,7 +239,12 @@ async fn an_interrupted_backup_holding_a_deleted_long_name_is_not_finished() {
     put(&live, "short", BODY).await;
     let backup = open(&dir.path().join("backup"), LocalEngine::Files);
     back_up(&live, &backup).await.unwrap();
-    let _ = backup.delete(&format!("{BACKUP}.manifest.json")).await.unwrap();
+    backup
+        .delete(&format!("{BACKUP}.manifest.json"))
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
     let deleted = PAGES.delete(live.as_ref(), &cipher(), &long("a")).await.unwrap();
     assert!(deleted.is_complete(), "{deleted:?}");
 
@@ -389,11 +399,11 @@ async fn a_long_blob_name_of_a_backup_that_is_not_whole_is_refused() {
     let part = parts.iter().rfind(|part| **part != key).unwrap();
     damage(&backup, part).await;
     assert_refused(&backup, dir.path(), ErrorKind::Corrupt, "damaged-part").await;
-    let _ = backup.delete(part).await.unwrap();
+    backup.delete(part).await.unwrap().ensure_complete().unwrap();
     assert_refused(&backup, dir.path(), ErrorKind::Corrupt, "missing-part").await;
     damage(&backup, &key).await;
     assert_refused(&backup, dir.path(), ErrorKind::Corrupt, "damaged").await;
-    let _ = backup.delete(&key).await.unwrap();
+    backup.delete(&key).await.unwrap().ensure_complete().unwrap();
     assert_refused(&backup, dir.path(), ErrorKind::Corrupt, "missing").await;
 }
 
@@ -409,7 +419,12 @@ async fn a_backup_with_two_blobs_of_a_long_name_is_refused() {
     back_up(&live, &backup).await.unwrap();
     let moved = moved(&backup, dir.path()).await;
     // With the count of the manifest still right.
-    let _ = moved.delete(&format!("{BACKUP}/short.json")).await.unwrap();
+    moved
+        .delete(&format!("{BACKUP}/short.json"))
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
     let view = Blob::new(BACKUP);
     let put = view.put(moved.as_ref(), &cipher(), name, b"other", None).await;
     assert_eq!(put.unwrap(), Cas::Ok);
@@ -426,7 +441,12 @@ async fn a_backup_with_a_key_that_is_no_blob_is_refused() {
     put(&live, "b", BODY).await;
     let backup = open(&dir.path().join("backup"), LocalEngine::Files);
     back_up(&live, &backup).await.unwrap();
-    let _ = backup.delete(&format!("{BACKUP}/b.json")).await.unwrap();
+    backup
+        .delete(&format!("{BACKUP}/b.json"))
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
     replace(&backup, &format!("{BACKUP}/.by-hash/evil.json"), &json!({"name": "b"})).await;
 
     assert_refused(&backup, dir.path(), ErrorKind::Corrupt, "stray").await;

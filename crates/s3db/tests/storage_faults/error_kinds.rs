@@ -4,8 +4,8 @@ use crate::faulty::{Fault, Faulty, Op};
 use futures::FutureExt;
 use s3db::key_rotation::{forget_key, forget_key_unchecked, get_or_create_keyring, rotate};
 use s3db::{
-    Backend, ErrorKind, INDEX_HASH_KEY, IndexHasher, SecondaryIndex, Segment, SpooledBackend, UpdateOp, UpdateState,
-    WriterLease, put_json, recover_stale_updates, run_update,
+    Backend, Cas, ErrorKind, INDEX_HASH_KEY, IndexHasher, SecondaryIndex, Segment, SpooledBackend, UpdateOp,
+    UpdateState, WriterLease, put_json, recover_stale_updates, run_update,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,7 +23,7 @@ fn contend(backend: &Arc<Faulty>, key: &'static str, times: usize) {
         let other = backend.sibling();
         let rewrite = async move {
             let (body, etag) = other.get(key).await.unwrap();
-            let _ = other.put_cas(key, body, etag.as_deref()).await.unwrap();
+            assert_eq!(other.put_cas(key, body, etag.as_deref()).await.unwrap(), Cas::Ok);
         };
         backend.next(Op::Put, key, Fault::After(rewrite.boxed()));
     }
@@ -101,17 +101,17 @@ async fn a_secret_that_keeps_appearing_and_disappearing_is_a_conflict() {
     // A secret that opens: one that didn't would be damage, not contention.
     IndexHasher::get_or_create(backend.as_ref(), &cipher).await.unwrap();
     let secret = backend.get(INDEX_HASH_KEY).await.unwrap().0;
-    let _ = backend.delete(INDEX_HASH_KEY).await.unwrap();
+    backend.delete(INDEX_HASH_KEY).await.unwrap().ensure_complete().unwrap();
     for _ in 0..5 {
         let (other, secret) = (backend.sibling(), secret.clone());
         let appear = async move {
-            let _ = other.put_cas(INDEX_HASH_KEY, secret, None).await.unwrap();
+            assert_eq!(other.put_cas(INDEX_HASH_KEY, secret, None).await.unwrap(), Cas::Ok);
         };
         backend.next(Op::Put, INDEX_HASH_KEY, Fault::After(appear.boxed()));
         // Every read, the first one too, finds it gone again.
         let other = backend.sibling();
         let disappear = async move {
-            let _ = other.delete(INDEX_HASH_KEY).await.unwrap();
+            other.delete(INDEX_HASH_KEY).await.unwrap().ensure_complete().unwrap();
         };
         backend.next(Op::Get, INDEX_HASH_KEY, Fault::After(disappear.boxed()));
     }
@@ -161,7 +161,10 @@ async fn a_committed_write_that_keeps_being_overtaken_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
     const KEY: &str = "data/a.json";
-    let _ = put_json(backend.as_ref(), KEY, &1i64, None, &cipher).await.unwrap();
+    assert_eq!(
+        put_json(backend.as_ref(), KEY, &1i64, None, &cipher).await.unwrap(),
+        Cas::Ok
+    );
     let (_, etag) = backend.get(KEY).await.unwrap();
     backend.next(Op::Put, KEY, Fault::Fail);
     let op = UpdateOp::update(KEY.into(), &2i64, etag.as_deref().unwrap()).unwrap();

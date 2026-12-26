@@ -1,4 +1,5 @@
 use super::*;
+use crate::Cas;
 use crate::config::LocalEngine;
 
 fn backend(root: &Path) -> FilesBackend {
@@ -20,7 +21,7 @@ fn backend(root: &Path) -> FilesBackend {
 async fn get_waits_out_an_exclusive_lock_instead_of_racing_it() {
     let dir = tempfile::tempdir().unwrap();
     let b = std::sync::Arc::new(backend(dir.path()));
-    let _ = b.put_cas("k", b"v1".to_vec(), None).await.unwrap();
+    assert_eq!(b.put_cas("k", b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
     let etag = b.get("k").await.unwrap().1.unwrap();
 
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));

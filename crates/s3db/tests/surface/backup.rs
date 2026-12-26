@@ -1,4 +1,5 @@
 use crate::common;
+use s3db::Cas;
 use s3db::LocalBackend;
 use s3db::backend::Backend;
 use s3db::backup::*;
@@ -23,10 +24,12 @@ async fn backup_then_restore_roundtrips_every_entity() {
     let (backend, cipher) = test_backend_and_cipher(dir.path(), 31);
     let coll = Collection::new("widgets");
     for (name, count) in [("a", 1), ("b", 2), ("c", 3)] {
-        let _ = coll
-            .put(&backend, &cipher, name, &Widget { count }, None)
-            .await
-            .unwrap();
+        assert_eq!(
+            coll.put(&backend, &cipher, name, &Widget { count }, None)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
     }
 
     let manifest = backup_collection(
@@ -43,7 +46,12 @@ async fn backup_then_restore_roundtrips_every_entity() {
 
     // Wipe the live collection, then restore.
     for name in ["a", "b", "c"] {
-        let _ = backend.delete(&coll.key(name).unwrap()).await.unwrap();
+        backend
+            .delete(&coll.key(name).unwrap())
+            .await
+            .unwrap()
+            .ensure_complete()
+            .unwrap();
     }
     assert!(coll.list_names(&backend).await.unwrap().is_empty());
 
@@ -71,10 +79,12 @@ async fn backup_then_restore_roundtrips_a_collection_with_a_suffix() {
     let (backend, cipher) = test_backend_and_cipher(dir.path(), 32);
     let coll = Collection::new_with_suffix("configs", "/.conf/config.json");
     for (name, count) in [("a", 1), ("b", 2)] {
-        let _ = coll
-            .put(&backend, &cipher, name, &Widget { count }, None)
-            .await
-            .unwrap();
+        assert_eq!(
+            coll.put(&backend, &cipher, name, &Widget { count }, None)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
     }
 
     let manifest = backup_collection(
@@ -89,7 +99,12 @@ async fn backup_then_restore_roundtrips_a_collection_with_a_suffix() {
     assert_eq!(manifest.entity_count, 2);
 
     for name in ["a", "b"] {
-        let _ = backend.delete(&coll.key(name).unwrap()).await.unwrap();
+        backend
+            .delete(&coll.key(name).unwrap())
+            .await
+            .unwrap()
+            .ensure_complete()
+            .unwrap();
     }
     restore_collection(
         Source::new(&backend, &cipher),
@@ -112,10 +127,12 @@ async fn backup_includes_tombstones_by_default_and_restore_brings_them_back() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path(), 37);
     let coll = Collection::new("widgets");
-    let _ = coll
-        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     coll.delete(&backend, &cipher, "a").await.unwrap();
     assert_eq!(coll.list_tombstones(&backend, &cipher).await.unwrap().len(), 1);
 
@@ -151,10 +168,12 @@ async fn backup_can_opt_out_of_tombstones_and_says_so_in_the_manifest() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path(), 41);
     let coll = Collection::new("widgets");
-    let _ = coll
-        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     coll.delete(&backend, &cipher, "a").await.unwrap();
 
     let manifest = backup_collection(
@@ -177,10 +196,12 @@ async fn backup_reencrypts_under_a_different_destination_key() {
     let dest_dir = tempfile::tempdir().unwrap();
     let (dest_backend, dest_cipher) = test_backend_and_cipher(dest_dir.path(), 47);
     let coll = Collection::new("widgets");
-    let _ = coll
-        .put(&backend, &src_cipher, "a", &Widget { count: 9 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &src_cipher, "a", &Widget { count: 9 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     backup_collection(
         Source::new(&backend, &src_cipher),
@@ -215,10 +236,12 @@ async fn restore_resumes_from_a_checkpoint_instead_of_redoing_completed_work() {
     let (backend, cipher) = test_backend_and_cipher(dir.path(), 53);
     let coll = Collection::new("widgets");
     for (name, count) in [("a", 1), ("b", 2)] {
-        let _ = coll
-            .put(&backend, &cipher, name, &Widget { count }, None)
-            .await
-            .unwrap();
+        assert_eq!(
+            coll.put(&backend, &cipher, name, &Widget { count }, None)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
     }
     backup_collection(
         Source::new(&backend, &cipher),
@@ -230,17 +253,24 @@ async fn restore_resumes_from_a_checkpoint_instead_of_redoing_completed_work() {
     .await
     .unwrap();
     for name in ["a", "b"] {
-        let _ = backend.delete(&coll.key(name).unwrap()).await.unwrap();
+        backend
+            .delete(&coll.key(name).unwrap())
+            .await
+            .unwrap()
+            .ensure_complete()
+            .unwrap();
     }
 
     // Simulate a crash right after "a" was restored: a checkpoint whose
     // cursor already points past it, plus a sentinel value at "a" that a
     // real restore of "a" would have overwritten -- if resume actually
     // skips it as already done, the sentinel survives.
-    let _ = coll
-        .put(&backend, &cipher, "a", &Widget { count: 999 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "a", &Widget { count: 999 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     let progress = {
         let mut built = RestoreProgress::default();
         built.backup_id = "backup1".to_string();
@@ -254,9 +284,12 @@ async fn restore_resumes_from_a_checkpoint_instead_of_redoing_completed_work() {
         built.times_restored = Some(0);
         built
     };
-    let _ = put_json(&backend, "widgets/.restore.json", &progress, None, &cipher)
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(&backend, "widgets/.restore.json", &progress, None, &cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     restore_collection(
         Source::new(&backend, &cipher),
@@ -287,10 +320,12 @@ async fn restore_refuses_a_different_backup_id_while_one_is_in_progress() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path(), 57);
     let coll = Collection::new("widgets");
-    let _ = coll
-        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     backup_collection(
         Source::new(&backend, &cipher),
         Destination::new(&backend, &cipher),
@@ -316,9 +351,12 @@ async fn restore_refuses_a_different_backup_id_while_one_is_in_progress() {
         built.started_at_ms = common::now_ms();
         built
     };
-    let _ = put_json(&backend, "widgets/.restore.json", &progress, None, &cipher)
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(&backend, "widgets/.restore.json", &progress, None, &cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let err = restore_collection(
         Source::new(&backend, &cipher),
@@ -341,10 +379,12 @@ async fn restore_refuses_to_complete_if_the_backup_is_missing_something_its_mani
     let (backend, cipher) = test_backend_and_cipher(dir.path(), 61);
     let coll = Collection::new("widgets");
     for (name, count) in [("a", 1), ("b", 2)] {
-        let _ = coll
-            .put(&backend, &cipher, name, &Widget { count }, None)
-            .await
-            .unwrap();
+        assert_eq!(
+            coll.put(&backend, &cipher, name, &Widget { count }, None)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
     }
     backup_collection(
         Source::new(&backend, &cipher),
@@ -360,7 +400,7 @@ async fn restore_refuses_to_complete_if_the_backup_is_missing_something_its_mani
     // out from under its own manifest.
     let object = ".conf/backups/backup1/widgets/b.json";
     assert!(backend.get(object).await.unwrap().1.is_some());
-    let _ = backend.delete(object).await.unwrap();
+    backend.delete(object).await.unwrap().ensure_complete().unwrap();
 
     let err = restore_collection(
         Source::new(&backend, &cipher),

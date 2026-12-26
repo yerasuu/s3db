@@ -1,4 +1,5 @@
 use crate::common;
+use s3db::Cas;
 use s3db::cipher::Cipher;
 use s3db::lsm::lease::*;
 use std::sync::Arc;
@@ -62,9 +63,12 @@ async fn an_expired_lease_can_be_taken_over() {
         built.ttl_ms = 10;
         built
     };
-    let _ = s3db::payload::put_json(backend.as_ref(), "rows/WRITER-LEASE.json", &stale, None, &cipher)
-        .await
-        .unwrap();
+    assert_eq!(
+        s3db::payload::put_json(backend.as_ref(), "rows/WRITER-LEASE.json", &stale, None, &cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let taken = WriterLease::acquire(backend.as_ref(), &cipher, "rows", "writer-b", TTL)
         .await
@@ -99,22 +103,25 @@ async fn renewing_a_lease_that_was_taken_over_fails() {
     let (_record, etag) = s3db::payload::get_json::<LeaseRecord>(backend.as_ref(), "rows/WRITER-LEASE.json", &cipher)
         .await
         .unwrap();
-    let _ = s3db::payload::put_json(
-        backend.as_ref(),
-        "rows/WRITER-LEASE.json",
-        &{
-            let mut built = LeaseRecord::default();
-            built.holder_id = "writer-b".into();
-            built.acquired_at_ms = 2;
-            built.renewed_at_ms = 2;
-            built.ttl_ms = 30_000;
-            built
-        },
-        etag.as_deref(),
-        &cipher,
-    )
-    .await
-    .unwrap();
+    assert_eq!(
+        s3db::payload::put_json(
+            backend.as_ref(),
+            "rows/WRITER-LEASE.json",
+            &{
+                let mut built = LeaseRecord::default();
+                built.holder_id = "writer-b".into();
+                built.acquired_at_ms = 2;
+                built.renewed_at_ms = 2;
+                built.ttl_ms = 30_000;
+                built
+            },
+            etag.as_deref(),
+            &cipher,
+        )
+        .await
+        .unwrap(),
+        Cas::Ok
+    );
 
     let err = first.renew(backend.as_ref(), &cipher).await.unwrap_err();
     assert!(err.to_string().contains("lease lost"), "{err}");
@@ -155,22 +162,25 @@ async fn releasing_a_lease_someone_else_now_holds_does_nothing() {
     let (_record, etag) = s3db::payload::get_json::<LeaseRecord>(backend.as_ref(), "rows/WRITER-LEASE.json", &cipher)
         .await
         .unwrap();
-    let _ = s3db::payload::put_json(
-        backend.as_ref(),
-        "rows/WRITER-LEASE.json",
-        &{
-            let mut built = LeaseRecord::default();
-            built.holder_id = "writer-b".into();
-            built.acquired_at_ms = 2;
-            built.renewed_at_ms = common::now_ms();
-            built.ttl_ms = 30_000;
-            built
-        },
-        etag.as_deref(),
-        &cipher,
-    )
-    .await
-    .unwrap();
+    assert_eq!(
+        s3db::payload::put_json(
+            backend.as_ref(),
+            "rows/WRITER-LEASE.json",
+            &{
+                let mut built = LeaseRecord::default();
+                built.holder_id = "writer-b".into();
+                built.acquired_at_ms = 2;
+                built.renewed_at_ms = common::now_ms();
+                built.ttl_ms = 30_000;
+                built
+            },
+            etag.as_deref(),
+            &cipher,
+        )
+        .await
+        .unwrap(),
+        Cas::Ok
+    );
 
     first.release(backend.as_ref(), &cipher).await;
 

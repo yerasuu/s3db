@@ -4,7 +4,9 @@
 use anyhow::{Result, bail};
 use md5::{Digest, Md5};
 use s3db::cipher::KEY_LEN;
-use s3db::{Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, RecoveryReport, SpooledBackend};
+use s3db::{
+    Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, PurgeState, RecoveryReport, SpooledBackend,
+};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,7 +87,7 @@ impl Backend for Store {
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         for key in keys {
-            let _ = self.delete(key).await?;
+            self.delete(key).await?.ensure_complete()?;
         }
         Ok(DeleteOutcome::new(keys.len(), keys.len()))
     }
@@ -158,7 +160,10 @@ impl Setup {
     }
 
     async fn delete_elsewhere(&self, collection: &Collection, name: &str) {
-        let _ = collection.delete(&self.other, &self.cipher, name).await.unwrap();
+        assert_eq!(
+            collection.delete(&self.other, &self.cipher, name).await.unwrap(),
+            PurgeState::Purged
+        );
         assert_eq!(self.value(collection, name).await, None);
     }
 }

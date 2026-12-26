@@ -298,6 +298,7 @@ async fn a_renewal_interrupted_halfway_does_not_lose_the_lease() {
         let backend = Overtaken::new(dir.path(), "nobody");
         let mut lease = backend.acquire(TTL).await.unwrap();
         *backend.next_write.lock().unwrap() = Some(interrupted);
+        // The interrupted renewal may fail; the next ones must not.
         let _ = lease.renew(&backend, &cipher()).await;
         for _ in 0..2 {
             let renewed = lease.renew(&backend, &cipher()).await;
@@ -428,7 +429,13 @@ async fn a_flush_does_not_publish_once_its_lease_is_lost() {
 
     let losing_the_lease = async {
         backend.arrived.acquire().await.unwrap().forget();
-        let _ = backend.inner.delete("t/WRITER-LEASE.json").await.unwrap();
+        backend
+            .inner
+            .delete("t/WRITER-LEASE.json")
+            .await
+            .unwrap()
+            .ensure_complete()
+            .unwrap();
         backend.take_over().await;
         table.renew_lease().await.unwrap_err();
         backend.let_go.add_permits(1);
@@ -532,12 +539,21 @@ async fn a_single_process_writer_is_refused_when_the_lease_cannot_be_read() {
     assert!(error.contains("connection reset"), "{error}");
 
     for damaged in [b"not a lease".to_vec(), Vec::new()] {
-        let _ = backend.inner.delete("t/WRITER-LEASE.json").await.unwrap();
-        let _ = backend
+        backend
             .inner
-            .put_cas("t/WRITER-LEASE.json", damaged, None)
+            .delete("t/WRITER-LEASE.json")
             .await
+            .unwrap()
+            .ensure_complete()
             .unwrap();
+        assert_eq!(
+            backend
+                .inner
+                .put_cas("t/WRITER-LEASE.json", damaged, None)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
         let error = refusal(backend.clone(), dir.path()).await;
         let error = format!("{error:#}");
         assert!(error.contains("WRITER-LEASE.json"), "{error}");

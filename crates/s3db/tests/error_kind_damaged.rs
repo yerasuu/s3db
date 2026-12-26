@@ -52,7 +52,10 @@ async fn a_blob_backup_short_of_a_blob_is_corrupt() {
     let live: Arc<dyn Backend> = Arc::new(backend(&dir.path().join("live")));
     let store: Arc<dyn Backend> = Arc::new(backend(&dir.path().join("store")));
     let cipher = Arc::new(Cipher::disabled());
-    let _ = FILES.put(live.as_ref(), &cipher, "a", b"body", None).await.unwrap();
+    assert_eq!(
+        FILES.put(live.as_ref(), &cipher, "a", b"body", None).await.unwrap(),
+        Cas::Ok
+    );
     backup_blobs(
         BlobSource::new(&live, &cipher),
         Destination::new(store.as_ref(), &cipher),
@@ -70,7 +73,7 @@ async fn a_blob_backup_short_of_a_blob_is_corrupt() {
         restore_blobs(source, destination, &FILES, "daily", RestoreOptions::default()).await
     };
     let manifest = key_ending(store.as_ref(), "/a.json").await;
-    let _ = store.delete(&manifest).await.unwrap();
+    store.delete(&manifest).await.unwrap().ensure_complete().unwrap();
     assert_kind(&restore().await.unwrap_err(), ErrorKind::Corrupt);
 }
 
@@ -80,7 +83,10 @@ async fn a_live_blob_that_does_not_open_stops_a_restore_as_corrupt() {
     let live: Arc<dyn Backend> = Arc::new(backend(&dir.path().join("live")));
     let store = backend(&dir.path().join("store"));
     let cipher = Arc::new(Cipher::from_key(&[7u8; 32], CipherAlgorithm::default()));
-    let _ = FILES.put(live.as_ref(), &cipher, "a", b"body", None).await.unwrap();
+    assert_eq!(
+        FILES.put(live.as_ref(), &cipher, "a", b"body", None).await.unwrap(),
+        Cas::Ok
+    );
     backup_blobs(
         BlobSource::new(&live, &cipher),
         Destination::new(&store, &cipher),
@@ -110,7 +116,7 @@ async fn a_backed_up_version_that_does_not_open_is_corrupt() {
     let live = backend(&dir.path().join("live"));
     let store = backend(&dir.path().join("store"));
     let cipher = Cipher::from_key(&[7u8; 32], CipherAlgorithm::default());
-    let _ = NOTES.put(&live, &cipher, "a", &1u32, None).await.unwrap();
+    assert_eq!(NOTES.put(&live, &cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
     NOTES.delete(&live, &cipher, "a").await.unwrap();
     backup_collection(
         Source::new(&live, &cipher),
@@ -180,7 +186,7 @@ async fn a_pointer_a_reindex_cannot_open_is_reported_as_corrupt() {
     let backend = backend(dir.path());
     let cipher = Cipher::from_key(&[7u8; 32], CipherAlgorithm::default());
     let index = SecondaryIndex::new("by", "word", Segment::Raw);
-    let _ = NOTES.put(&backend, &cipher, "n", &1u32, None).await.unwrap();
+    assert_eq!(NOTES.put(&backend, &cipher, "n", &1u32, None).await.unwrap(), Cas::Ok);
     replace(&backend, "by/word/a.json", b"damaged".to_vec()).await;
     let report = index
         .reindex(&backend, &cipher, &NOTES, |_, _: &u32| [("a".to_string(), 1u32)])
@@ -345,7 +351,13 @@ async fn a_manifest_that_does_not_fit_its_sstable_is_corrupt() {
     assert_kind(&table.get(b"a").await.unwrap_err(), ErrorKind::Corrupt);
     assert_kind(&table.scan(None, None).await.unwrap_err(), ErrorKind::Corrupt);
 
-    let _ = sstable.backend.delete(&sstable.key).await.unwrap();
+    sstable
+        .backend
+        .delete(&sstable.key)
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
     assert_kind(&table.compact().await.map(drop).unwrap_err(), ErrorKind::Corrupt);
 }
 

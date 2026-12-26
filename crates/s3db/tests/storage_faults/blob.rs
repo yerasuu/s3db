@@ -23,7 +23,7 @@ async fn read(backend: &Arc<Faulty>, cipher: &Arc<Cipher>, name: &str) -> Option
 /// A part no manifest names, written long ago.
 async fn orphan(backend: &Faulty, name: &str) -> String {
     let key = format!("docs/.parts/{name}/0000000000001-deadbeef/0000");
-    let _ = backend.put_cas(&key, b"orphan".to_vec(), None).await.unwrap();
+    assert_eq!(backend.put_cas(&key, b"orphan".to_vec(), None).await.unwrap(), Cas::Ok);
     key
 }
 
@@ -129,12 +129,18 @@ async fn a_blob_with_a_broken_or_forged_manifest_is_deleted_alone() {
         built.generation = "b".to_string();
         built
     };
-    let _ = put_json(backend.as_ref(), MANIFEST, &forged, None, &cipher)
-        .await
-        .unwrap();
-    let _ = DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
-    let _ = backend.put_cas(MANIFEST, b"damaged".to_vec(), None).await.unwrap();
-    let _ = DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+    assert_eq!(
+        put_json(backend.as_ref(), MANIFEST, &forged, None, &cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
+    assert!(DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap().is_complete());
+    assert_eq!(
+        backend.put_cas(MANIFEST, b"damaged".to_vec(), None).await.unwrap(),
+        Cas::Ok
+    );
+    assert!(DOCS.delete(backend.as_ref(), &cipher, "a").await.unwrap().is_complete());
 
     assert_eq!(DOCS.list_names(backend.as_ref()).await.unwrap(), ["a/b"]);
     assert_eq!(read(&backend, &cipher, "a/b").await.as_deref(), Some(&b"a/b"[..]));
@@ -213,7 +219,12 @@ async fn the_orphan_sweep_reports_a_bad_blob_and_goes_on() {
     // Without the damaged manifests nothing names those parts, and the strays gone the
     // sweep has nothing to report.
     for name in ["a", "b"] {
-        let _ = DOCS.delete(backend.as_ref(), &cipher, name).await.unwrap();
+        assert!(
+            DOCS.delete(backend.as_ref(), &cipher, name)
+                .await
+                .unwrap()
+                .is_complete()
+        );
     }
     for key in strays {
         assert_eq!(backend.delete(key).await.unwrap().confirmed, 1);
@@ -255,7 +266,10 @@ async fn a_forged_manifest_is_an_error_whatever_sizes_it_declares() {
     let (backend, _) = Faulty::new(dir.path());
     let backend: Arc<dyn Backend> = backend;
     let cipher = Arc::new(Cipher::disabled());
-    let _ = DOCS.put(backend.as_ref(), &cipher, "a", b"real", None).await.unwrap();
+    assert_eq!(
+        DOCS.put(backend.as_ref(), &cipher, "a", b"real", None).await.unwrap(),
+        Cas::Ok
+    );
     let (real, _) = DOCS.head(backend.as_ref(), &cipher, "a").await.unwrap();
     let real = real.unwrap();
 
@@ -275,9 +289,12 @@ async fn a_forged_manifest_is_an_error_whatever_sizes_it_declares() {
             built
         };
         let (_, etag) = backend.get(MANIFEST).await.unwrap();
-        let _ = put_json(backend.as_ref(), MANIFEST, &forged, etag.as_deref(), &cipher)
-            .await
-            .unwrap();
+        assert_eq!(
+            put_json(backend.as_ref(), MANIFEST, &forged, etag.as_deref(), &cipher)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
         let read = DOCS.get(&backend, &cipher, "a").await;
         let error = read.expect_err("a forged manifest was read");
         assert_eq!(
@@ -295,7 +312,10 @@ async fn a_blob_of_many_parts_is_assembled_in_order() {
     let (backend, cipher) = Faulty::new(dir.path());
     let blob = DOCS.with_part_bytes(3);
     let body: Vec<u8> = (0..100).collect();
-    let _ = blob.put(backend.as_ref(), &cipher, "a", &body, None).await.unwrap();
+    assert_eq!(
+        blob.put(backend.as_ref(), &cipher, "a", &body, None).await.unwrap(),
+        Cas::Ok
+    );
     assert_eq!(read(&backend, &cipher, "a").await, Some(body));
 }
 

@@ -126,7 +126,7 @@ async fn a_slow_consumer_neither_blocks_writers_nor_sees_their_write() {
     let dir = tempfile::tempdir().unwrap();
     let backend = local(dir.path(), LocalEngine::Files);
     let old = vec![1; 8 << 20];
-    let _ = backend.put_cas("k", old.clone(), None).await.unwrap();
+    assert_eq!(backend.put_cas("k", old.clone(), None).await.unwrap(), Cas::Ok);
     let (_, etag) = backend.get("k").await.unwrap();
 
     let (mut writer, mut reader) = tokio::io::duplex(1024);

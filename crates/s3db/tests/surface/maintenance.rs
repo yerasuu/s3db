@@ -1,4 +1,5 @@
 use crate::common;
+use s3db::Cas;
 use s3db::LocalBackend;
 use s3db::cipher::Cipher;
 use s3db::collection::Collection;
@@ -23,15 +24,21 @@ async fn run_sweeps_every_registered_collection() {
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let widgets = Collection::new("widgets");
     let gadgets = Collection::new("gadgets");
-    let _ = widgets
-        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        widgets
+            .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     widgets.delete(&backend, &cipher, "a").await.unwrap();
-    let _ = gadgets
-        .put(&backend, &cipher, "b", &Widget { count: 2 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        gadgets
+            .put(&backend, &cipher, "b", &Widget { count: 2 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     gadgets.delete(&backend, &cipher, "b").await.unwrap();
 
     let scanner = MaintenanceScanner::new({
@@ -59,14 +66,20 @@ async fn the_scanner_also_expires_due_entries() {
 
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
-    let _ = SESSIONS
-        .put(&backend, &cipher, "gone", &Session { token: "x".into() }, None)
-        .await
-        .unwrap();
-    let _ = SESSIONS
-        .put(&backend, &cipher, "kept", &Session { token: "y".into() }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        SESSIONS
+            .put(&backend, &cipher, "gone", &Session { token: "x".into() }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
+    assert_eq!(
+        SESSIONS
+            .put(&backend, &cipher, "kept", &Session { token: "y".into() }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     // One deadline already in the past, one far in the future.
     s3db::ttl::set_expiry(&backend, &cipher, &SESSIONS, "gone", UNIX_EPOCH)
         .await

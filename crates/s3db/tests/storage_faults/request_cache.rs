@@ -78,7 +78,7 @@ async fn read_after(write: Write) -> Option<Vec<u8>> {
         read: Semaphore::new(0),
         release: Semaphore::new(0),
     });
-    let _ = slow.put_cas("k", b"old".to_vec(), None).await.unwrap();
+    assert_eq!(slow.put_cas("k", b"old".to_vec(), None).await.unwrap(), Cas::Ok);
     let etag = slow.inner.get("k").await.unwrap().1.unwrap();
     let cache = Arc::new(RequestCache::new(slow.clone()));
 
@@ -118,14 +118,19 @@ async fn a_read_overtaken_by_a_write_is_not_remembered() {
 
     let after_delete = read_after(|cache, _, _| {
         Box::pin(async move {
-            let _ = cache.delete("k").await.unwrap();
+            cache.delete("k").await.unwrap().ensure_complete().unwrap();
         })
     });
     assert_eq!(after_delete.await, None, "delete");
 
     let after_delete_many = read_after(|cache, _, _| {
         Box::pin(async move {
-            let _ = cache.delete_many(&["k".to_string()]).await.unwrap();
+            cache
+                .delete_many(&["k".to_string()])
+                .await
+                .unwrap()
+                .ensure_complete()
+                .unwrap();
         })
     });
     assert_eq!(after_delete_many.await, None, "delete_many");
@@ -216,7 +221,7 @@ impl Backend for Unanswered {
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         let (key, etag) = (key.to_string(), expected_etag.map(str::to_string));
         self.apply(|inner| async move {
-            let _ = inner.put_cas(&key, body, etag.as_deref()).await.unwrap();
+            assert_eq!(inner.put_cas(&key, body, etag.as_deref()).await.unwrap(), Cas::Ok);
         })
         .await?;
         unreachable!()
@@ -224,7 +229,7 @@ impl Backend for Unanswered {
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         let key = key.to_string();
         self.apply(|inner| async move {
-            let _ = inner.delete(&key).await.unwrap();
+            inner.delete(&key).await.unwrap().ensure_complete().unwrap();
         })
         .await?;
         unreachable!()
@@ -232,7 +237,7 @@ impl Backend for Unanswered {
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         let keys = keys.to_vec();
         self.apply(|inner| async move {
-            let _ = inner.delete_many(&keys).await.unwrap();
+            inner.delete_many(&keys).await.unwrap().ensure_complete().unwrap();
         })
         .await?;
         unreachable!()
@@ -240,7 +245,7 @@ impl Backend for Unanswered {
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         let (key, etag) = (key.to_string(), expected_etag.to_string());
         self.apply(|inner| async move {
-            let _ = inner.delete_cas(&key, &etag).await.unwrap();
+            assert_eq!(inner.delete_cas(&key, &etag).await.unwrap(), Cas::Ok);
         })
         .await?;
         unreachable!()
@@ -283,7 +288,10 @@ async fn read_after_unanswered(write: Write, ending: Ending, lands: Lands) -> Op
         landed: Arc::new(Semaphore::new(0)),
         ending,
     });
-    let _ = backend.inner.put_cas("k", b"old".to_vec(), None).await.unwrap();
+    assert_eq!(
+        backend.inner.put_cas("k", b"old".to_vec(), None).await.unwrap(),
+        Cas::Ok
+    );
     let etag = backend.inner.get("k").await.unwrap().1.unwrap();
     let cache = Arc::new(RequestCache::new(backend.clone()));
     assert_eq!(cache.get("k").await.unwrap().0, b"old");

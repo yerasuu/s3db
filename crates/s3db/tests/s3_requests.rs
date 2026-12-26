@@ -89,7 +89,8 @@ async fn a_delete_the_retry_layer_retries_is_not_retried_by_the_driver_too() {
 #[tokio::test]
 async fn a_bare_driver_still_retries_a_delete() {
     let (backend, seen) = server(unavailable).await;
-    let _ = backend.delete("k").await.unwrap();
+    let outcome = backend.delete("k").await.unwrap();
+    assert_eq!(outcome, DeleteOutcome::new(1, 0));
     assert_eq!(seen.lock().unwrap().len(), 4);
 }
 
@@ -274,7 +275,7 @@ async fn a_queued_write_to_a_key_too_long_for_s3_is_set_aside() {
     // Data of the other engine makes this one refuse whatever the key is, which
     // queues the write without ever judging the key.
     let redb = LocalBackend::new(&params(LocalEngine::Redb));
-    let _ = redb.put_cas("seed", b"v".to_vec(), None).await.unwrap();
+    assert_eq!(redb.put_cas("seed", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
     drop(redb);
     let local = LocalBackend::new(&params(LocalEngine::Files));
     let dead = SpooledBackend::new(Arc::new(local), &root);

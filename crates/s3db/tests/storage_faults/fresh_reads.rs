@@ -18,7 +18,10 @@ async fn neither_repeats_what_a_cache_remembers() {
     assert_eq!(get_json::<u32>(&ours, "a", &cipher).await.unwrap(), (0, None));
     assert!(!object_exists(&ours, "a").await.unwrap());
 
-    let _ = put_json(theirs.as_ref(), "a", &1u32, None, &cipher).await.unwrap();
+    assert_eq!(
+        put_json(theirs.as_ref(), "a", &1u32, None, &cipher).await.unwrap(),
+        Cas::Ok
+    );
     assert_eq!(get_json::<u32>(&ours, "a", &cipher).await.unwrap(), (0, None));
     assert!(object_exists(&ours, "a").await.unwrap());
     let (value, etag) = get_json_uncached::<u32>(&ours, "a", &cipher).await.unwrap();
@@ -42,12 +45,12 @@ async fn a_key_that_only_starts_others_does_not_exist() {
         let root = dir.path().join(format!("{engine:?}"));
         let backend = LocalBackend::new(&LocalParams::new(root.to_string_lossy().into_owned(), engine));
         for key in ["dir/a-1", "dir/ab", "dir/a.json/b", "dir/b"] {
-            let _ = backend.put_cas(key, b"x".to_vec(), None).await.unwrap();
+            assert_eq!(backend.put_cas(key, b"x".to_vec(), None).await.unwrap(), Cas::Ok);
         }
         for key in ["dir/a", "dir", "dir/", "dir/a.json", "", "dir/c"] {
             assert!(!object_exists(&backend, key).await.unwrap(), "{engine:?} {key:?}");
         }
-        let _ = backend.put_cas("dir/a", b"x".to_vec(), None).await.unwrap();
+        assert_eq!(backend.put_cas("dir/a", b"x".to_vec(), None).await.unwrap(), Cas::Ok);
         for key in ["dir/a", "dir/ab", "dir/a.json/b", "dir/b"] {
             assert!(object_exists(&backend, key).await.unwrap(), "{engine:?} {key:?}");
         }

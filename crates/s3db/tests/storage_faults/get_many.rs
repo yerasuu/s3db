@@ -23,7 +23,10 @@ async fn each_name_gets_its_own_answer_in_its_own_place() {
     for (name, value) in [("a", 1), ("b", 2), ("c", 3)] {
         put(store, &cipher, name, value).await;
     }
-    let _ = NOTES.put(store, &cipher, "text", &"no number", None).await.unwrap();
+    assert_eq!(
+        NOTES.put(store, &cipher, "text", &"no number", None).await.unwrap(),
+        Cas::Ok
+    );
     let other_key = Cipher::from_key(&[1; 32], CipherAlgorithm::default());
     put(store, &other_key, "locked", 4).await;
     backend.next(Op::Get, "notes/b.json", Fault::Fail);

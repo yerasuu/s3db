@@ -1,4 +1,5 @@
 use crate::common;
+use s3db::Cas;
 use s3db::backend::Backend;
 use s3db::batch_loader::*;
 use s3db::cipher::Cipher;
@@ -15,9 +16,12 @@ async fn load_many_reports_found_and_missing_keys_distinctly() {
     let dir = tempfile::tempdir().unwrap();
     let backend: Arc<dyn Backend> = Arc::new(common::files_backend(dir.path()));
     let cipher = Arc::new(Cipher::derive("test passphrase", &[53u8; s3db::cipher::SALT_LEN]).unwrap());
-    let _ = s3db::payload::put_json(backend.as_ref(), "a.json", &Widget { count: 1 }, None, &cipher)
-        .await
-        .unwrap();
+    assert_eq!(
+        s3db::payload::put_json(backend.as_ref(), "a.json", &Widget { count: 1 }, None, &cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let loader = BatchLoader::new(MemoryBudget::default());
     let results = loader

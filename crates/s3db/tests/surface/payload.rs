@@ -22,18 +22,21 @@ struct Widget {
 async fn put_then_get_roundtrips_through_messagepack() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
-    let _ = put_json(
-        &backend,
-        "k",
-        &Widget {
-            count: 3,
-            name: "a".into(),
-        },
-        None,
-        &cipher,
-    )
-    .await
-    .unwrap();
+    assert_eq!(
+        put_json(
+            &backend,
+            "k",
+            &Widget {
+                count: 3,
+                name: "a".into(),
+            },
+            None,
+            &cipher,
+        )
+        .await
+        .unwrap(),
+        Cas::Ok
+    );
     let (value, etag): (Widget, _) = get_json(&backend, "k", &cipher).await.unwrap();
     assert_eq!(
         value,
@@ -72,7 +75,7 @@ async fn a_value_nested_too_deeply_is_refused_when_written() {
     let (backend, cipher) = test_backend_and_cipher(dir.path());
 
     let deepest = nested(DEEPEST);
-    let _ = put_json(&backend, "k", &deepest, None, &cipher).await.unwrap();
+    assert_eq!(put_json(&backend, "k", &deepest, None, &cipher).await.unwrap(), Cas::Ok);
     let (stored, _): (serde_json::Value, _) = get_json(&backend, "k", &cipher).await.unwrap();
     assert_eq!(stored, deepest);
 
@@ -173,7 +176,7 @@ async fn delete_prefix_clears_only_its_own_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, _cipher) = test_backend_and_cipher(dir.path());
     for key in ["work/a/1", "work/a/2", "work/a/nested/3", "work/b/1"] {
-        let _ = backend.put_cas(key, b"body".to_vec(), None).await.unwrap();
+        assert_eq!(backend.put_cas(key, b"body".to_vec(), None).await.unwrap(), Cas::Ok);
     }
 
     let report = delete_prefix(&backend, "work/a/").await.unwrap();
@@ -192,7 +195,7 @@ async fn delete_prefix_clears_only_its_own_prefix() {
 async fn delete_prefix_refuses_an_empty_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, _cipher) = test_backend_and_cipher(dir.path());
-    let _ = backend.put_cas("k", b"body".to_vec(), None).await.unwrap();
+    assert_eq!(backend.put_cas("k", b"body".to_vec(), None).await.unwrap(), Cas::Ok);
 
     let error = delete_prefix(&backend, "").await.err().unwrap();
     assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
@@ -211,7 +214,7 @@ async fn delete_prefix_refuses_whatever_reaches_the_encryption_config() {
     let (backend, _cipher) = test_backend_and_cipher(dir.path());
     let keys = [".conf/encryption.json", ".conf/txn/1.json", ".confetti/1"];
     for key in keys {
-        let _ = backend.put_cas(key, b"body".to_vec(), None).await.unwrap();
+        assert_eq!(backend.put_cas(key, b"body".to_vec(), None).await.unwrap(), Cas::Ok);
     }
 
     for prefix in [
@@ -253,7 +256,7 @@ async fn delete_prefix_reports_what_it_could_not_delete_without_spinning() {
     let dir = tempfile::tempdir().unwrap();
     let (inner, _cipher) = test_backend_and_cipher(dir.path());
     for key in ["work/a/1", "work/a/2"] {
-        let _ = inner.put_cas(key, b"body".to_vec(), None).await.unwrap();
+        assert_eq!(inner.put_cas(key, b"body".to_vec(), None).await.unwrap(), Cas::Ok);
     }
     let backend = NeverDeletesBackend {
         inner,
@@ -276,9 +279,9 @@ async fn delete_prefix_reports_what_it_could_not_delete_without_spinning() {
 async fn count_prefix_counts_keys_and_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, _cipher) = test_backend_and_cipher(dir.path());
-    let _ = backend.put_cas("c/1", vec![0u8; 10], None).await.unwrap();
-    let _ = backend.put_cas("c/2", vec![0u8; 25], None).await.unwrap();
-    let _ = backend.put_cas("other/1", vec![0u8; 99], None).await.unwrap();
+    assert_eq!(backend.put_cas("c/1", vec![0u8; 10], None).await.unwrap(), Cas::Ok);
+    assert_eq!(backend.put_cas("c/2", vec![0u8; 25], None).await.unwrap(), Cas::Ok);
+    assert_eq!(backend.put_cas("other/1", vec![0u8; 99], None).await.unwrap(), Cas::Ok);
 
     assert_eq!(count_prefix(&backend, "c/").await.unwrap(), {
         let mut built = PrefixUsage::default();
@@ -352,10 +355,13 @@ async fn delete_prefix_and_count_prefix_go_through_pages_not_one_big_listing() {
         full_listings: std::sync::atomic::AtomicUsize::new(0),
     };
     for n in 0..25u32 {
-        let _ = backend
-            .put_cas(&format!("work/{n:04}"), b"body".to_vec(), None)
-            .await
-            .unwrap();
+        assert_eq!(
+            backend
+                .put_cas(&format!("work/{n:04}"), b"body".to_vec(), None)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
     }
 
     assert_eq!(count_prefix(&backend, "work/").await.unwrap().objects, 25);
@@ -379,7 +385,7 @@ async fn delete_prefix_and_count_prefix_go_through_pages_not_one_big_listing() {
 async fn delete_object_tells_a_delete_that_landed_from_one_that_did_not() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, _cipher) = test_backend_and_cipher(dir.path());
-    let _ = backend.put_cas("k", b"body".to_vec(), None).await.unwrap();
+    assert_eq!(backend.put_cas("k", b"body".to_vec(), None).await.unwrap(), Cas::Ok);
     let outcome = |confirmed| s3db::backend::DeleteOutcome::new(1, confirmed);
 
     assert_eq!(delete_object(&backend, "k").await.unwrap(), outcome(1));

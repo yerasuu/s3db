@@ -55,7 +55,7 @@ impl Backend for Flaky {
         match fault {
             None => return self.inner.delete_cas(key, expected_etag).await,
             Some(Fault::LandsUnconfirmed) => {
-                let _ = self.inner.delete_cas(key, expected_etag).await?;
+                assert_eq!(self.inner.delete_cas(key, expected_etag).await?, Cas::Ok);
             }
             Some(Fault::DoesNotLand) => {}
         }
@@ -174,10 +174,13 @@ async fn an_unreadable_tombstone_does_not_keep_the_others_from_being_retried() {
         let dir = tempfile::tempdir().unwrap();
         let (backend, cipher) = setup(dir.path(), engine);
         // Listed before the tombstone of "a".
-        let _ = backend
-            .put_cas("users/.deleted/0.json", b"damaged".to_vec(), None)
-            .await
-            .unwrap();
+        assert_eq!(
+            backend
+                .put_cas("users/.deleted/0.json", b"damaged".to_vec(), None)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
         create(&backend, &cipher, 1).await;
         delete_with(&backend, &cipher, Fault::DoesNotLand).await;
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -213,9 +216,12 @@ async fn a_tombstone_without_an_etag_deletes_nothing() {
             built.purge_state = PurgeState::Pending;
             built
         };
-        let _ = put_json(&backend, "users/.deleted/a.json", &pending, None, &cipher)
-            .await
-            .unwrap();
+        assert_eq!(
+            put_json(&backend, "users/.deleted/a.json", &pending, None, &cipher)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
         create(&backend, &cipher, 2).await;
 
         assert_eq!(sweep_now(&backend, &cipher).await, 0, "{engine:?}");
@@ -224,7 +230,10 @@ async fn a_tombstone_without_an_etag_deletes_nothing() {
 
         // Once the name is free again there is nothing left to owe.
         let (_, etag) = USERS.get::<u32>(&backend, &cipher, "a").await.unwrap();
-        let _ = backend.delete_cas("users/a.json", &etag.unwrap()).await.unwrap();
+        assert_eq!(
+            backend.delete_cas("users/a.json", &etag.unwrap()).await.unwrap(),
+            Cas::Ok
+        );
         assert_eq!(sweep_now(&backend, &cipher).await, 1, "{engine:?}");
         assert_eq!(purge_state(&backend, &cipher).await, PurgeState::Purged, "{engine:?}");
     }

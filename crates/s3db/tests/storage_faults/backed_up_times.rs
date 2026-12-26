@@ -43,7 +43,7 @@ async fn a_backup_fails_at_a_time_that_cannot_be_read() {
         assert_eq!(live.get(&key).await.unwrap(), before, "{what}");
 
         // What the documentation says to do about it.
-        let _ = live.delete(&key).await.unwrap();
+        live.delete(&key).await.unwrap().ensure_complete().unwrap();
         let taken = back_up(live.as_ref(), stored.as_ref(), &cipher).await;
         assert!(taken.is_ok(), "{what}: {taken:?}");
     }

@@ -780,10 +780,10 @@ async fn with_a_late_delivery(at: usize) -> (Bucket, Cipher, SpooledBackend) {
     let (bucket, cipher) = open("v0.7.1/redb-aes", AES).await;
     abandon_migration(bucket.db.as_ref(), &cipher, &ITEMS, 2).await.unwrap();
     let old = bucket.db.get(LATE_KEY).await.unwrap().0;
-    let _ = bucket.db.delete(LATE_KEY).await.unwrap();
+    bucket.db.delete(LATE_KEY).await.unwrap().ensure_complete().unwrap();
     // An entry that an expiry claimed can't be brought up to date.
     for (key, _) in bucket.db.list_prefix("sessions/").await.unwrap() {
-        let _ = bucket.db.delete(&key).await.unwrap();
+        bucket.db.delete(&key).await.unwrap().ensure_complete().unwrap();
     }
     let options = ApplyOptions::default()
         .with_transaction_max_age(Duration::ZERO)
@@ -871,7 +871,7 @@ async fn queued_writes_in_an_older_format_are_reported() {
     let key = "users/ana.json";
     let old = bucket.db.get(key).await.unwrap().0;
     let value = cipher.open(key, &old).unwrap();
-    let _ = bucket.db.delete(key).await.unwrap();
+    bucket.db.delete(key).await.unwrap().ensure_complete().unwrap();
     let current = cipher.seal("b", b"v", CompressionStrategy::None).unwrap();
     let spool = bucket.dir.path().join("spool");
     let older = queue_a_write(&bucket.db, &spool, key, old).await;
@@ -1047,7 +1047,11 @@ async fn collections_under_conf_are_checked_and_upgraded() {
     // it is, nothing would tell whether that is the deleted entry. This one landed.
     for (name, tombstone) in MEMBERS.list_tombstones(db, &cipher).await.unwrap() {
         if tombstone.purge_state == s3db::PurgeState::Pending {
-            let _ = db.delete(&MEMBERS.key(&name).unwrap()).await.unwrap();
+            db.delete(&MEMBERS.key(&name).unwrap())
+                .await
+                .unwrap()
+                .ensure_complete()
+                .unwrap();
         }
     }
     let backed_up = db.list_prefix(".conf/backups/").await.unwrap();
@@ -1104,10 +1108,13 @@ async fn a_moved_tombstone_does_not_undo_a_later_delete() {
     let options = ApplyOptions::default()
         .with_transaction_max_age(Duration::ZERO)
         .with_steps([Step::RecoverTransactions, Step::RecoverUpdates, Step::MoveTombstones]);
-    let _ = USERS
-        .put(db, &cipher, "bea", &user("new@x.org", 1), None)
-        .await
-        .unwrap();
+    assert_eq!(
+        USERS
+            .put(db, &cipher, "bea", &user("new@x.org", 1), None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     USERS.delete_without_archive(db, &cipher, "bea").await.unwrap();
 
     let applied = apply(db, &cipher, &options).await.unwrap();
@@ -1446,9 +1453,12 @@ async fn a_migration_v0_6_3_left_past_its_first_page_blocks() {
         }),
     };
     let (_, etag) = db.get("items/.schema.json").await.unwrap();
-    let _ = s3db::put_json(db, "items/.schema.json", &state, etag.as_deref(), &cipher)
-        .await
-        .unwrap();
+    assert_eq!(
+        s3db::put_json(db, "items/.schema.json", &state, etag.as_deref(), &cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let report = full_check(&bucket, &cipher).await;
     let legacy = report.of(Issue::LegacyUnfinishedMigration).next().expect("a finding");
@@ -1748,7 +1758,7 @@ async fn snapshot_leases_are_told_apart_by_their_key() {
     let db = bucket.db.as_ref();
     let before = full_check(&bucket, &cipher).await;
     let old = ".conf/snapshots/0123456789abcdef0123456789abcdef.json";
-    let _ = db.put_cas(old, b"damaged".to_vec(), None).await.unwrap();
+    assert_eq!(db.put_cas(old, b"damaged".to_vec(), None).await.unwrap(), Cas::Ok);
     let snapshot = ReadSnapshot::open(db, &cipher, Duration::from_secs(300)).await.unwrap();
     let new = format!(".conf/snapshots/{}.json", snapshot.snapshot_id());
     let report = s3db::gc::sweep(db, &cipher, &USERS, &s3db::GcConfig::default())

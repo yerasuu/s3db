@@ -1,3 +1,4 @@
+use s3db::Cas;
 use s3db::cipher::Cipher;
 use s3db::snapshot::*;
 
@@ -24,10 +25,12 @@ async fn snapshot_sees_the_live_value_when_nothing_has_changed_since() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    let _ = coll
-        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let snap = ReadSnapshot::open(&backend, &cipher, Duration::from_secs(60))
         .await
@@ -53,10 +56,12 @@ async fn snapshot_sees_the_value_as_of_its_own_moment_not_later_writes() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    let _ = coll
-        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     let (_, etag1) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
 
     let snap = ReadSnapshot::open(&backend, &cipher, Duration::from_secs(60))
@@ -69,10 +74,12 @@ async fn snapshot_sees_the_value_as_of_its_own_moment_not_later_writes() {
 
     // Written *after* the snapshot was opened -- must not be visible
     // through it.
-    let _ = coll
-        .put(&backend, &cipher, "a", &Widget { count: 2 }, etag1.as_deref())
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "a", &Widget { count: 2 }, etag1.as_deref())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let value: Option<Widget> = snap.get(&backend, &cipher, &coll, "a").await.unwrap();
     assert_eq!(value, Some(Widget { count: 1 }));
@@ -101,10 +108,12 @@ async fn snapshot_does_not_see_an_entity_created_after_it_was_opened() {
 
     // Created *after* the snapshot was opened, and never touched again --
     // exactly the case with no history entry to place it in time.
-    let _ = coll
-        .put(&backend, &cipher, "brand-new", &Widget { count: 1 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "brand-new", &Widget { count: 1 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let value: Option<Widget> = snap.get(&backend, &cipher, &coll, "brand-new").await.unwrap();
     assert_eq!(
@@ -130,10 +139,12 @@ async fn snapshot_falls_back_to_the_live_value_when_creation_time_is_unknown() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let _ = coll
-        .put(&backend, &cipher, "plain", &Widget { count: 1 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "plain", &Widget { count: 1 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let value: Option<Widget> = snap.get(&backend, &cipher, &coll, "plain").await.unwrap();
     assert_eq!(value, Some(Widget { count: 1 }));
@@ -162,20 +173,24 @@ async fn an_expired_snapshot_is_an_error_and_not_the_live_value() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path());
     let coll = Collection::new("widgets");
-    let _ = coll
-        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     let (_, etag) = coll.get::<Widget>(&backend, &cipher, "a").await.unwrap();
 
     let snap = ReadSnapshot::open(&backend, &cipher, Duration::from_millis(50))
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let _ = coll
-        .put(&backend, &cipher, "a", &Widget { count: 2 }, etag.as_deref())
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "a", &Widget { count: 2 }, etag.as_deref())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     tokio::time::sleep(Duration::from_millis(60)).await;
     let config = {
         let mut built = s3db::GcConfig::default();

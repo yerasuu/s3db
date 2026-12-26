@@ -5,7 +5,7 @@ use crate::faulty::{Fault, Faulty, Op};
 use anyhow::Result;
 use s3db::ErrorKind;
 use s3db::migrate::{InProgress, migrate_entries, schema_state};
-use s3db::{Backend, Cipher, Collection, MigrationReport, RetryBackend, Rewrite, SchemaState, put_json};
+use s3db::{Backend, Cas, Cipher, Collection, MigrationReport, RetryBackend, Rewrite, SchemaState, put_json};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,7 +41,10 @@ async fn people(root: &std::path::Path) -> (Arc<Faulty>, Arc<Cipher>) {
         let old = Old {
             full_name: name.to_uppercase(),
         };
-        let _ = PEOPLE.put(backend.as_ref(), &cipher, name, &old, None).await.unwrap();
+        assert_eq!(
+            PEOPLE.put(backend.as_ref(), &cipher, name, &old, None).await.unwrap(),
+            Cas::Ok
+        );
     }
     (backend, cipher)
 }
@@ -161,9 +164,12 @@ async fn a_resume_changes_the_record_before_it_reads_an_entry() {
         });
         outer
     };
-    let _ = put_json(backend.as_ref(), "people/.schema.json", &state, None, &cipher)
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(backend.as_ref(), "people/.schema.json", &state, None, &cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     backend.next(Op::Get, A, Fault::Fail);
     assert!(rename(backend.clone(), cipher.clone()).await.is_err());

@@ -65,7 +65,7 @@ async fn as_v0_7_1(backend: &dyn Backend, cipher: &Cipher) {
         fields.remove(new);
     }
     store(backend, cipher, SHARED, &record).await;
-    let _ = backend.delete(&key).await.unwrap();
+    backend.delete(&key).await.unwrap().ensure_complete().unwrap();
 }
 
 /// Makes the only tombstone be of a machine whose clock is an hour ahead.
@@ -75,7 +75,7 @@ async fn an_hour_ahead(backend: &dyn Backend, cipher: &Cipher) {
     let (at, unique) = id.split_once('-').unwrap();
     let at = u64::from_str_radix(at, 16).unwrap() + 3_600_000;
     store(backend, cipher, &format!("{dir}/{at:016x}-{unique}"), &record).await;
-    let _ = backend.delete(&key).await.unwrap();
+    backend.delete(&key).await.unwrap().ensure_complete().unwrap();
 }
 
 /// Sweeps with every pending tombstone due, and the settled ones once older than
@@ -212,7 +212,7 @@ async fn a_sweep_removes_replaced_tombstones_and_keeps_the_last() {
             as_v0_7_1(b, &cipher).await;
         }
         let (first, record) = only(b, &cipher).await;
-        let _ = b.delete(&first).await.unwrap();
+        b.delete(&first).await.unwrap().ensure_complete().unwrap();
         write(b, &cipher, 2).await;
         delete(b, &cipher).await;
         store(b, &cipher, &first, &record).await;
@@ -278,7 +278,7 @@ async fn died_with_a_late_tombstone(backend: &Arc<Faulty>, cipher: &Arc<Cipher>)
             // The order of the late one is the time before its request was sent.
             let (dir, id) = key.rsplit_once('/').unwrap();
             store(b, cipher, &format!("{dir}/{:016x}-{}", 1, &id[17..]), &record).await;
-            let _ = b.delete(&key).await.unwrap();
+            b.delete(&key).await.unwrap().ensure_complete().unwrap();
         }
     }
     let listed = keys(b).await;
@@ -295,7 +295,7 @@ async fn a_late_tombstone_of_an_older_value_does_not_count() {
         died_with_a_late_tombstone(&backend, &cipher).await;
         let b = backend.as_ref();
         for _ in 0..sweeps {
-            let _ = sweep_with(b, &cipher, MONTH).await;
+            assert!(sweep_with(b, &cipher, MONTH).await.is_complete());
         }
         restore(b, &cipher).await;
         assert_eq!(value(b, &cipher).await, Some(2), "after {sweeps} sweeps");
@@ -340,7 +340,7 @@ async fn a_delete_that_found_nothing_does_not_hide_another() {
         let (dir, id) = key.rsplit_once('/').unwrap();
         let earlier = format!("{dir}/{:016x}-{}", 1, &id[17..]);
         store(other.as_ref(), &other_cipher, &earlier, &record).await;
-        let _ = other.delete(&key).await.unwrap();
+        other.delete(&key).await.unwrap().ensure_complete().unwrap();
     };
     backend.next(Op::Put, OWN, Fault::After(Box::pin(meanwhile)));
     delete(backend.as_ref(), &cipher).await;
@@ -368,7 +368,10 @@ async fn deletes_the_store_refuses_leave_one_tombstone() {
     let mut soft = ExpiryConfig::default();
     soft.soft = true;
     for _ in 0..3 {
-        let _ = expire_due(&backend, &cipher, &USERS, SystemTime::now(), &soft).await;
+        let report = expire_due(&backend, &cipher, &USERS, SystemTime::now(), &soft)
+            .await
+            .unwrap();
+        assert!(!report.is_complete(), "the store refuses the delete: {report:?}");
         assert_eq!(keys(&backend).await.len(), 1);
     }
     assert_eq!(value(&backend, &cipher).await, Some(1));
@@ -481,7 +484,7 @@ async fn a_migration_keeps_an_unconfirmed_delete_of_v0_7_1_owed() {
     assert!(migrated.unwrap().is_clean());
     let (_, after) = only(b, &cipher).await;
     assert_ne!(after["restore_etag"], before["restore_etag"]);
-    let _ = sweep_with(b, &cipher, MONTH).await;
+    assert!(sweep_with(b, &cipher, MONTH).await.is_complete());
     assert_eq!(value(b, &cipher).await, None);
 }
 

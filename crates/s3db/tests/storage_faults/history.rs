@@ -201,7 +201,10 @@ async fn an_entry_that_cannot_be_decrypted_is_only_overwritten_without_history()
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
     let lost = Cipher::derive("another passphrase", &[1u8; s3db::cipher::SALT_LEN]).unwrap();
-    let _ = put_json(backend.as_ref(), ENTRY, &1u32, None, &lost).await.unwrap();
+    assert_eq!(
+        put_json(backend.as_ref(), ENTRY, &1u32, None, &lost).await.unwrap(),
+        Cas::Ok
+    );
     let etag = backend.get(ENTRY).await.unwrap().1;
 
     let refused = COUNTERS
@@ -240,7 +243,12 @@ async fn the_history_sweep_keeps_a_version_replaced_while_it_runs() {
         built.history_max_age = Some(Duration::ZERO);
         built
     };
-    let _ = sweep(backend.as_ref(), &cipher, &COUNTERS, &config).await.unwrap();
+    assert!(
+        sweep(backend.as_ref(), &cipher, &COUNTERS, &config)
+            .await
+            .unwrap()
+            .is_complete()
+    );
 
     assert!(!backend.has_faults(), "the race was never set up");
     let seen = snapshot.get::<u32>(backend.as_ref(), &cipher, &COUNTERS, "a").await;

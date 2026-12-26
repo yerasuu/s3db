@@ -98,7 +98,10 @@ async fn an_update_stores_what_a_put_would() {
     for engine in ENGINES {
         let dir = tempfile::tempdir().unwrap();
         let (backend, cipher) = open(dir.path(), engine);
-        let _ = PEERS.put(&backend, &cipher, "a", &peer(1), None).await.unwrap();
+        assert_eq!(
+            PEERS.put(&backend, &cipher, "a", &peer(1), None).await.unwrap(),
+            Cas::Ok
+        );
         let (_, etag) = read(&backend, &cipher, "a").await;
         let ops = vec![
             UpdateOp::update(key("a"), &peer(2), &etag).unwrap(),
@@ -186,12 +189,18 @@ async fn commit_unapplied(backend: &dyn Backend, cipher: &Cipher) {
         acquired_at_ms: 1,
     };
     let lock_name = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("a");
-    let _ = put_json(backend, ".conf/txn-update/old.json", &record, None, cipher)
-        .await
-        .unwrap();
-    let _ = put_json(backend, &format!("{LOCKS}{lock_name}.json"), &lock, None, cipher)
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(backend, ".conf/txn-update/old.json", &record, None, cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
+    assert_eq!(
+        put_json(backend, &format!("{LOCKS}{lock_name}.json"), &lock, None, cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 }
 
 async fn assert_recovered(backend: &dyn Backend, cipher: &Cipher) {
@@ -220,7 +229,7 @@ async fn a_record_is_finished_over_a_value_nested_too_deeply() {
     let mut plain = vec![0x91; 1000];
     plain.push(0xc0);
     let sealed = cipher.seal("a", &plain, s3db::cipher::CompressionStrategy::None);
-    let _ = backend.put_cas("a", sealed.unwrap(), None).await.unwrap();
+    assert_eq!(backend.put_cas("a", sealed.unwrap(), None).await.unwrap(), Cas::Ok);
     commit_unapplied(&backend, &cipher).await;
     assert_recovered(&backend, &cipher).await;
 }

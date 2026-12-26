@@ -3,7 +3,7 @@
 #![allow(deprecated)]
 
 use s3db::backend::is_permanent;
-use s3db::{Backend, ErrorKind, FilesBackend, LocalEngine, LocalParams, RedbBackend};
+use s3db::{Backend, Cas, ErrorKind, FilesBackend, LocalEngine, LocalParams, RedbBackend};
 use std::path::Path;
 
 fn params(root: &Path, engine: LocalEngine) -> LocalParams {
@@ -21,10 +21,13 @@ fn redb(root: &Path) -> RedbBackend {
 #[tokio::test]
 async fn redb_refuses_a_files_directory_and_creates_nothing_in_it() {
     let dir = tempfile::tempdir().unwrap();
-    let _ = files(dir.path())
-        .put_cas("nested/a", b"one".to_vec(), None)
-        .await
-        .unwrap();
+    assert_eq!(
+        files(dir.path())
+            .put_cas("nested/a", b"one".to_vec(), None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     let err = redb(dir.path()).list_prefix("").await.unwrap_err();
     assert!(err.to_string().contains("s3db-local-migrate"), "{err:#}");
@@ -39,7 +42,7 @@ async fn redb_refuses_a_files_directory_and_creates_nothing_in_it() {
 async fn a_database_with_nothing_committed_counts_for_neither_engine() {
     let dir = tempfile::tempdir().unwrap();
     let store = files(dir.path());
-    let _ = store.put_cas("a", b"one".to_vec(), None).await.unwrap();
+    assert_eq!(store.put_cas("a", b"one".to_vec(), None).await.unwrap(), Cas::Ok);
     drop(redb::Database::create(dir.path().join("s3db.redb")).unwrap());
 
     assert_eq!(store.get("a").await.unwrap().0, b"one");
@@ -54,7 +57,7 @@ async fn files_refuses_a_redb_directory() {
     assert!(store.list_prefix("").await.unwrap().is_empty());
 
     let database = redb(dir.path());
-    let _ = database.put_cas("a", b"one".to_vec(), None).await.unwrap();
+    assert_eq!(database.put_cas("a", b"one".to_vec(), None).await.unwrap(), Cas::Ok);
     // Open by its owner, then closed, and by a `files` backend built before
     // the database existed, like a process still running during a migration.
     store.list_prefix("").await.unwrap_err();
@@ -76,7 +79,7 @@ async fn the_database_name_is_not_an_object_of_the_files_engine() {
     assert!(store.list_prefix("").await.unwrap().is_empty());
     assert_eq!(store.get("s3db.redb").await.unwrap(), (Vec::new(), None));
     store.put_cas("s3db.redb", b"x".to_vec(), None).await.unwrap_err();
-    let _ = store.delete("s3db.redb").await.unwrap();
+    store.delete("s3db.redb").await.unwrap().ensure_complete().unwrap();
     assert!(dir.path().join("s3db.redb").exists());
 }
 
@@ -114,7 +117,7 @@ async fn redb_refuses_a_files_directory_that_lost_its_counters() {
         } else {
             "nested/a"
         };
-        let _ = store.put_cas(key, b"one".to_vec(), None).await.unwrap();
+        assert_eq!(store.put_cas(key, b"one".to_vec(), None).await.unwrap(), Cas::Ok);
         remove_all(dir.path(), ".s3dbrev");
         if is_without_locks {
             remove_all(dir.path(), ".s3dblock");
@@ -132,8 +135,8 @@ async fn redb_refuses_a_files_directory_that_lost_its_counters() {
 async fn redb_opens_a_directory_with_nothing_of_the_files_engine() {
     let dir = tempfile::tempdir().unwrap();
     let store = files(dir.path());
-    let _ = store.put_cas("nested/a", b"one".to_vec(), None).await.unwrap();
-    let _ = store.delete("nested/a").await.unwrap();
+    assert_eq!(store.put_cas("nested/a", b"one".to_vec(), None).await.unwrap(), Cas::Ok);
+    store.delete("nested/a").await.unwrap().ensure_complete().unwrap();
     std::fs::write(dir.path().join(".gitkeep"), b"").unwrap();
     std::fs::write(dir.path().join("README"), b"the data of the server").unwrap();
 
@@ -146,14 +149,17 @@ async fn redb_opens_a_directory_with_nothing_of_the_files_engine() {
 #[tokio::test]
 async fn the_wrong_engine_is_a_configuration_error() {
     let dir = tempfile::tempdir().unwrap();
-    let _ = files(dir.path()).put_cas("a", b"one".to_vec(), None).await.unwrap();
+    assert_eq!(
+        files(dir.path()).put_cas("a", b"one".to_vec(), None).await.unwrap(),
+        Cas::Ok
+    );
     let error = redb(dir.path()).get("a").await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{error:#}");
     assert!(is_permanent(&error), "{error:#}");
 
     let dir = tempfile::tempdir().unwrap();
     let database = redb(dir.path());
-    let _ = database.put_cas("a", b"one".to_vec(), None).await.unwrap();
+    assert_eq!(database.put_cas("a", b"one".to_vec(), None).await.unwrap(), Cas::Ok);
     // Open by its owner, then closed.
     let open = files(dir.path()).get("a").await.unwrap_err();
     drop(database);

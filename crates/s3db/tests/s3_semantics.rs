@@ -418,7 +418,7 @@ async fn an_absent_key_in_an_existing_bucket_is_not_an_error() {
 async fn overwriting_a_key_deleted_meanwhile_is_a_conflict() {
     let (fake, s3) = Fake::start(Endpoint::Aws).await;
     let read = fake.store("k", b"v1");
-    let _ = s3.delete("k").await.unwrap();
+    s3.delete("k").await.unwrap().ensure_complete().unwrap();
     assert_eq!(
         s3.put_cas("k", b"v2".to_vec(), Some(&read)).await.unwrap(),
         Cas::Conflict
@@ -642,9 +642,12 @@ async fn a_dead_transaction_with_a_key_too_long_for_s3_does_not_fail_the_sweeps(
         "ops": [{ "key": "k".repeat(1025), "value": 1 }],
         "sealed_hashes": ["0"],
     });
-    let _ = put_json(&*s3, ".conf/txn/00.json", &record, None, &cipher())
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(&*s3, ".conf/txn/00.json", &record, None, &cipher())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     assert_eq!(sweep(&*s3).await, 1);
     assert_eq!(sweep(&*s3).await, 0);
@@ -683,22 +686,28 @@ async fn a_committed_update_locked_under_the_older_long_name_is_finished() {
         "started_at_ms": 1,
         "ops": [{ "key": long, "value": 1, "expected_etag": null }],
     });
-    let _ = put_json(&*s3, ".conf/txn-update/00.json", &record, None, &cipher())
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(&*s3, ".conf/txn-update/00.json", &record, None, &cipher())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     let lock = serde_json::json!({ "txn_id": "00", "acquired_at_ms": 1 });
     let name = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&long);
-    let _ = put_json(
-        &*s3,
-        &format!(".conf/txn-update/.locks/{name}.json"),
-        &lock,
-        None,
-        &cipher(),
-    )
-    .await
-    .unwrap();
+    assert_eq!(
+        put_json(
+            &*s3,
+            &format!(".conf/txn-update/.locks/{name}.json"),
+            &lock,
+            None,
+            &cipher(),
+        )
+        .await
+        .unwrap(),
+        Cas::Ok
+    );
     // Taken, the key holds something else, so finishing it has to look at the lock.
-    let _ = put_json(&*s3, &long, &7i64, None, &cipher()).await.unwrap();
+    assert_eq!(put_json(&*s3, &long, &7i64, None, &cipher()).await.unwrap(), Cas::Ok);
 
     assert_eq!(sweep_updates(&*s3).await, 1);
 
@@ -715,9 +724,12 @@ async fn a_dead_update_whose_lock_key_is_too_long_for_s3_is_rolled_back() {
         "started_at_ms": 1,
         "ops": [{ "key": "k".repeat(800), "value": 1, "expected_etag": null }],
     });
-    let _ = put_json(&*s3, ".conf/txn-update/00.json", &record, None, &cipher())
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(&*s3, ".conf/txn-update/00.json", &record, None, &cipher())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     assert_eq!(sweep_updates(&*s3).await, 1);
     assert_eq!(fake.keys(), Vec::<String>::new());
@@ -792,9 +804,12 @@ async fn leave_transaction(s3: &dyn Backend, key: &str) {
         "ops": [{ "key": key, "value": 1 }],
         "sealed_hashes": ["0"],
     });
-    let _ = put_json(s3, ".conf/txn/00.json", &record, None, &cipher())
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(s3, ".conf/txn/00.json", &record, None, &cipher())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 }
 
 /// The shapes RustFS turns down, all of them with `InvalidArgument`.
@@ -861,9 +876,12 @@ async fn a_dead_update_with_a_key_the_server_rejects_is_rolled_back() {
             "started_at_ms": 1,
             "ops": [{ "key": key, "value": 1, "expected_etag": null }],
         });
-        let _ = put_json(&*s3, ".conf/txn-update/00.json", &record, None, &cipher())
-            .await
-            .unwrap();
+        assert_eq!(
+            put_json(&*s3, ".conf/txn-update/00.json", &record, None, &cipher())
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
 
         assert_eq!(sweep_updates(&*s3).await, 1, "{code}");
         assert_eq!(fake.keys(), Vec::<String>::new(), "{code}");
@@ -917,21 +935,27 @@ async fn leave_update(s3: &dyn Backend) {
         "started_at_ms": 1,
         "ops": keys.map(|key| serde_json::json!({ "key": key, "value": 1, "expected_etag": null })),
     });
-    let _ = put_json(s3, ".conf/txn-update/00.json", &record, None, &cipher())
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(s3, ".conf/txn-update/00.json", &record, None, &cipher())
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     for key in keys {
         let lock = serde_json::json!({ "txn_id": "00", "acquired_at_ms": 1 });
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
-        let _ = put_json(
-            s3,
-            &format!(".conf/txn-update/.locks/{encoded}.json"),
-            &lock,
-            None,
-            &cipher(),
-        )
-        .await
-        .unwrap();
+        assert_eq!(
+            put_json(
+                s3,
+                &format!(".conf/txn-update/.locks/{encoded}.json"),
+                &lock,
+                None,
+                &cipher(),
+            )
+            .await
+            .unwrap(),
+            Cas::Ok
+        );
     }
 }
 
@@ -959,7 +983,7 @@ async fn a_committed_value_whose_key_can_not_be_created_is_set_aside() {
 async fn a_committed_update_stays_until_its_value_is_set_aside() {
     let (fake, s3) = Fake::start(Endpoint::Aws).await;
     leave_update(&*s3).await;
-    let _ = put_json(&*s3, ASIDE, &2i64, None, &cipher()).await.unwrap();
+    assert_eq!(put_json(&*s3, ASIDE, &2i64, None, &cipher()).await.unwrap(), Cas::Ok);
 
     tokio::time::sleep(Duration::from_millis(5)).await;
     let swept = recover_stale_updates(&*s3, &cipher(), Duration::from_millis(1)).await;
@@ -968,7 +992,7 @@ async fn a_committed_update_stays_until_its_value_is_set_aside() {
     let lock = format!(".conf/txn-update/.locks/{encoded}.json");
     assert_eq!(fake.keys(), [ASIDE, &lock, ".conf/txn-update/00.json", "data/b"]);
 
-    let _ = s3.delete(ASIDE).await.unwrap();
+    s3.delete(ASIDE).await.unwrap().ensure_complete().unwrap();
     assert_eq!(sweep_updates(&*s3).await, 1);
     assert_eq!(fake.keys(), [ASIDE, "data/b"]);
 }
@@ -1447,7 +1471,10 @@ async fn an_entry_is_deleted_without_conditional_deletes_only_if_allowed() {
         assert_eq!(fake.count(&format!("DELETE {ENTRY}")), 1);
         USERS.restore::<u32>(&s3, &cipher, "a").await.unwrap();
         assert_eq!(user(&s3, &cipher).await, Some(1));
-        let _ = USERS.delete_without_archive(&s3, &cipher, "a").await.unwrap();
+        assert_eq!(
+            USERS.delete_without_archive(&s3, &cipher, "a").await.unwrap(),
+            PurgeState::Purged
+        );
         assert_eq!(user(&s3, &cipher).await, None);
     }
 }
@@ -1459,7 +1486,7 @@ async fn allowing_plain_deletes_changes_nothing_where_the_etag_is_checked() {
     let (fake, s3, cipher) = one_user(Endpoint::Aws, PLAIN_DELETES).await;
     let newer = cipher.seal(ENTRY, b"2", CompressionStrategy::None).unwrap();
     fake.next(&format!("DELETE {ENTRY}"), Mishap::Write(newer));
-    let _ = USERS.delete(&s3, &cipher, "a").await.unwrap();
+    assert_eq!(USERS.delete(&s3, &cipher, "a").await.unwrap(), PurgeState::Purged);
     assert_eq!(fake.count("HEAD"), 0);
     assert_eq!(fake.count(&format!("DELETE {ENTRY}")), 2, "the first was refused");
     let versions = USERS.list_versions(&s3, "a").await.unwrap();
@@ -1474,7 +1501,7 @@ async fn a_plain_delete_looks_at_the_entry_again_first() {
         let (fake, s3, cipher) = one_user(Endpoint::DeletesAnyway, PLAIN_DELETES).await;
         let newer = cipher.seal(ENTRY, b"2", CompressionStrategy::None).unwrap();
         fake.next(&format!("{lands_before} {ENTRY}"), Mishap::Write(newer));
-        let _ = USERS.delete(&s3, &cipher, "a").await.unwrap();
+        assert_eq!(USERS.delete(&s3, &cipher, "a").await.unwrap(), PurgeState::Purged);
         assert_eq!(user(&s3, &cipher).await, None);
         assert_eq!(fake.count(&format!("DELETE {ENTRY}")), 1, "{lands_before}");
         let versions = USERS.list_versions(&s3, "a").await.unwrap();
@@ -1487,7 +1514,7 @@ async fn a_plain_delete_looks_at_the_entry_again_first() {
 async fn a_plain_delete_without_a_reply_is_not_repeated_without_looking() {
     let (fake, s3, cipher) = one_user(Endpoint::DeletesAnyway, PLAIN_DELETES).await;
     fake.next(&format!("DELETE {ENTRY}"), Mishap::LoseReply);
-    let _ = USERS.delete(&s3, &cipher, "a").await.unwrap();
+    assert_eq!(USERS.delete(&s3, &cipher, "a").await.unwrap(), PurgeState::Purged);
     assert_eq!(user(&s3, &cipher).await, None);
     assert_eq!(fake.count(&format!("DELETE {ENTRY}")), 1);
     assert_eq!(fake.count(&format!("HEAD {ENTRY}")), 2);

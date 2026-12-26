@@ -60,7 +60,7 @@ impl Backend for Stubborn {
         let left = self.deletes_left.load(Ordering::SeqCst);
         let deleted = left.min(keys.len());
         self.deletes_left.store(left - deleted, Ordering::SeqCst);
-        let _ = self.inner.delete_many(&keys[..deleted]).await?;
+        self.inner.delete_many(&keys[..deleted]).await?.ensure_complete()?;
         Ok(DeleteOutcome::new(keys.len(), deleted))
     }
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {

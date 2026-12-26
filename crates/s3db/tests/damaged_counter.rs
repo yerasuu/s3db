@@ -671,7 +671,12 @@ async fn a_reindex_goes_on_past_it_and_reports_it() {
     assert_eq!(found.as_deref(), Some("c"));
 
     std::fs::write(counter(dir.path(), "notes/a.json"), was).unwrap();
-    let _ = backend.delete("idx/value/1.json").await.unwrap();
+    backend
+        .delete("idx/value/1.json")
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
     let report = unique.reindex(&backend, &cipher, &NOTES, pointer).await.unwrap();
     assert!(report.is_complete(), "{report:?}");
     assert_eq!((report.entities, report.indexed), (3, 3));
@@ -1102,7 +1107,7 @@ async fn a_sweep_reports_the_damaged_tombstone_of_an_earlier_delete() {
     put(&backend, &cipher, &NOTES, "a", 2).await;
     NOTES.delete(&backend, &cipher, "a").await.unwrap();
     // The later delete removed it once it was done, unless it died right before.
-    let _ = backend.put_cas(&earlier, body, None).await.unwrap();
+    assert_eq!(backend.put_cas(&earlier, body, None).await.unwrap(), Cas::Ok);
     assert_eq!(keys(&backend, "notes/.deleted/").await.len(), 2);
     let was = damage(dir.path(), &earlier);
 

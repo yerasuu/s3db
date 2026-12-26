@@ -236,12 +236,18 @@ async fn records_without_a_creation_time_per_version_still_work() {
         .await
         .unwrap();
     assert!(created.created_at_ms > 0 && created.created_at_ms < retired.archived_at_ms);
-    let _ = put_json(backend.as_ref(), CREATED, &created, created_etag.as_deref(), &cipher)
-        .await
-        .unwrap();
-    let _ = put_json(backend.as_ref(), &archived, &retired, retired_etag.as_deref(), &cipher)
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(backend.as_ref(), CREATED, &created, created_etag.as_deref(), &cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
+    assert_eq!(
+        put_json(backend.as_ref(), &archived, &retired, retired_etag.as_deref(), &cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
 
     assert_eq!(seen(&first_snapshot, &backend, &cipher).await, Some(1));
     delete(&backend, &cipher).await;
@@ -284,16 +290,22 @@ async fn a_value_archived_under_a_reused_etag_is_not_in_the_snapshot() {
         put(&backend, &cipher, 1).await;
         let reused = etag(&backend).await.unwrap();
         let archive = format!("users/.history/a/{reused}");
-        let _ = put_json(backend.as_ref(), &format!("{archive}.json"), &9u32, None, &cipher)
-            .await
-            .unwrap();
+        assert_eq!(
+            put_json(backend.as_ref(), &format!("{archive}.json"), &9u32, None, &cipher)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
         let times = Times {
             archived_at_ms: 1000,
             created_at_ms: 500,
         };
-        let _ = put_json(backend.as_ref(), &format!("{archive}.meta.json"), &times, None, &cipher)
-            .await
-            .unwrap();
+        assert_eq!(
+            put_json(backend.as_ref(), &format!("{archive}.meta.json"), &times, None, &cipher)
+                .await
+                .unwrap(),
+            Cas::Ok
+        );
         let snapshot = open(&backend, &cipher).await;
 
         if let Some((object, nth)) = failure {
@@ -386,12 +398,18 @@ async fn reused_etag(backend: &Faulty, cipher: &Cipher) -> (String, ReadSnapshot
         archived_at_ms: 1_000,
         created_at_ms: 500,
     };
-    let _ = put_json(backend, &format!("{archive}.json"), &1u32, None, cipher)
-        .await
-        .unwrap();
-    let _ = put_json(backend, &format!("{archive}.meta.json"), &times, None, cipher)
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(backend, &format!("{archive}.json"), &1u32, None, cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
+    assert_eq!(
+        put_json(backend, &format!("{archive}.meta.json"), &times, None, cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     (etag, snapshot)
 }
 
@@ -454,7 +472,10 @@ async fn a_snapshot_that_expires_during_the_read_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = Faulty::new(dir.path());
     let coll = Collection::new("late");
-    let _ = coll.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap();
+    assert_eq!(
+        coll.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap(),
+        Cas::Ok
+    );
     let snapshot = ReadSnapshot::open(backend.as_ref(), &cipher, Duration::from_millis(500))
         .await
         .unwrap();

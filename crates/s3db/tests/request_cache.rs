@@ -2,7 +2,7 @@
 #![cfg(feature = "streaming")]
 #![allow(deprecated)]
 
-use s3db::{Backend, LocalBackend, LocalEngine, LocalParams, RequestCache};
+use s3db::{Backend, Cas, LocalBackend, LocalEngine, LocalParams, RequestCache};
 use std::sync::Arc;
 
 #[tokio::test]
@@ -13,7 +13,7 @@ async fn put_stream_invalidates_the_cached_body() {
         LocalEngine::Files,
     ));
     let cache = RequestCache::new(Arc::new(inner));
-    let _ = cache.put_cas("k", b"old".to_vec(), None).await.unwrap();
+    assert_eq!(cache.put_cas("k", b"old".to_vec(), None).await.unwrap(), Cas::Ok);
     assert_eq!(cache.get("k").await.unwrap().0, b"old");
 
     let source = dir.path().join("source");

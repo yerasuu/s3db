@@ -66,7 +66,7 @@ impl Backend for Bucket {
             None => self.inner.put_cas(key, body, expected_etag).await,
             Some(Fault::Refused) => bail!("connection refused"),
             Some(Fault::ReplyLost) => {
-                let _ = self.inner.put_cas(key, body, expected_etag).await?;
+                assert_eq!(self.inner.put_cas(key, body, expected_etag).await?, Cas::Ok);
                 bail!("connection reset")
             }
         }
@@ -479,11 +479,21 @@ async fn a_lease_that_starts_over_does_not_lock_the_table() {
     for _ in 0..3 {
         publish(&a.open_as("a").await.unwrap(), "k", "v1").await;
     }
-    let _ = bucket.delete("t/WRITER-LEASE.json").await.unwrap();
+    bucket
+        .delete("t/WRITER-LEASE.json")
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
     let table = b.open_as("b").await.unwrap();
     publish(&table, "k", "v2").await;
     drop(table);
-    let _ = bucket.delete("t/WRITER-LEASE.json").await.unwrap();
+    bucket
+        .delete("t/WRITER-LEASE.json")
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
     let table = b.open_as("b").await.unwrap();
     put(&table, "k", "v3").await;
     table.release_lease().await;
@@ -643,7 +653,12 @@ async fn a_dead_writer_without_a_lease_blocks_nobody() {
 /// What someone does by hand about a lease that looks stuck. Whoever opens the
 /// table next finds nothing of the generations there were, unless a flush says.
 async fn delete_lease(bucket: &Bucket) {
-    let _ = bucket.delete("t/WRITER-LEASE.json").await.unwrap();
+    bucket
+        .delete("t/WRITER-LEASE.json")
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
     // Generations are told apart by the millisecond.
     tokio::time::sleep(Duration::from_millis(5)).await;
 }

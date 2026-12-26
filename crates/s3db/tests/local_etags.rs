@@ -80,7 +80,7 @@ async fn an_etag_of_a_deleted_generation_never_matches_a_later_one() {
             let case = format!("{engine:?}/{how}");
             let dir = tempfile::tempdir().unwrap();
             let backend = open(dir.path(), engine);
-            let _ = backend.put_cas("k", b"first".to_vec(), None).await.unwrap();
+            assert_eq!(backend.put_cas("k", b"first".to_vec(), None).await.unwrap(), Cas::Ok);
             let stale = etag(&backend, "k").await;
             match how {
                 "delete" => assert_eq!(backend.delete("k").await.unwrap().confirmed, 1),
@@ -119,7 +119,7 @@ async fn a_deleted_version_ahead_of_the_clock_is_not_reissued_after_a_reopen() {
                 }
             }
             let backend = open(dir.path(), engine);
-            let _ = backend.put_cas("k", b"second".to_vec(), None).await.unwrap();
+            assert_eq!(backend.put_cas("k", b"second".to_vec(), None).await.unwrap(), Cas::Ok);
             let recreated: u64 = etag(&backend, "k").await.parse().unwrap();
             assert!(recreated > AHEAD, "{case}: {recreated}");
             assert!(
@@ -134,7 +134,7 @@ async fn a_deleted_version_ahead_of_the_clock_is_not_reissued_after_a_reopen() {
 async fn an_atomic_batch_never_reissues_a_deleted_version() {
     let dir = tempfile::tempdir().unwrap();
     let backend = open(dir.path(), LocalEngine::Redb);
-    let _ = backend.put_cas("k", b"first".to_vec(), None).await.unwrap();
+    assert_eq!(backend.put_cas("k", b"first".to_vec(), None).await.unwrap(), Cas::Ok);
     let stale = etag(&backend, "k").await;
     let atomic = backend.as_atomic().unwrap();
     let delete = BatchOp::Delete { key: "k".to_string() };
@@ -156,9 +156,9 @@ async fn a_streamed_write_never_reissues_a_deleted_version() {
         let source = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(source.path(), b"second").unwrap();
         let backend = open(dir.path(), engine);
-        let _ = backend.put_cas("k", b"first".to_vec(), None).await.unwrap();
+        assert_eq!(backend.put_cas("k", b"first".to_vec(), None).await.unwrap(), Cas::Ok);
         let stale = etag(&backend, "k").await;
-        let _ = backend.delete("k").await.unwrap();
+        backend.delete("k").await.unwrap().ensure_complete().unwrap();
         backend.put_stream("k", source.path()).await.unwrap();
         assert_refused(&backend, "k", &stale, b"second", &format!("{engine:?}")).await;
     }
@@ -197,7 +197,7 @@ async fn a_key_deleted_by_an_older_version_does_not_get_its_etags_back() {
         write_old_format(dir.path(), engine, "k", b"first", 1);
         delete_old_format(dir.path(), engine, "k");
         let backend = open(dir.path(), engine);
-        let _ = backend.put_cas("k", b"second".to_vec(), None).await.unwrap();
+        assert_eq!(backend.put_cas("k", b"second".to_vec(), None).await.unwrap(), Cas::Ok);
         assert_refused(&backend, "k", "1", b"second", &format!("{engine:?}")).await;
     }
 }
@@ -248,9 +248,9 @@ async fn a_bulk_load_does_not_reissue_versions_deleted_from_that_database() {
         dir.path().to_string_lossy().into_owned(),
         LocalEngine::Redb,
     ));
-    let _ = backend.put_cas("k", b"first".to_vec(), None).await.unwrap();
+    assert_eq!(backend.put_cas("k", b"first".to_vec(), None).await.unwrap(), Cas::Ok);
     let stale = etag(&backend, "k").await;
-    let _ = backend.delete("k").await.unwrap();
+    backend.delete("k").await.unwrap().ensure_complete().unwrap();
     backend
         .bulk_load_fresh(vec![("k".to_string(), b"loaded".to_vec())])
         .await

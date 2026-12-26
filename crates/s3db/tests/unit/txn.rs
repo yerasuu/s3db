@@ -1,4 +1,5 @@
 use super::*;
+use crate::Cas;
 use crate::local::LocalBackend;
 use crate::payload::get_json;
 
@@ -93,9 +94,12 @@ async fn recover_stale_rolls_back_an_abandoned_transaction() {
         swept_at_ms: None,
         ended: false,
     };
-    let _ = put_json(&backend, &txn_key(&record.txn_id), &record, None, &cipher)
-        .await
-        .unwrap();
+    assert_eq!(
+        put_json(&backend, &txn_key(&record.txn_id), &record, None, &cipher)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     // Simulates the real partial-apply a crashed `run` would leave behind.
     assert_eq!(backend.put_cas(&op.key, sealed, None).await.unwrap(), Cas::Ok);
 

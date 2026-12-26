@@ -1,4 +1,5 @@
 use super::*;
+use crate::Cas;
 use crate::backup::BackupOptions;
 use crate::local::LocalBackend;
 
@@ -18,10 +19,12 @@ async fn restore_cleans_up_its_progress_marker_once_complete() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = test_backend_and_cipher(dir.path(), 51);
     let coll = Collection::new("widgets");
-    let _ = coll
-        .put(&backend, &cipher, "a", &Widget { count: 1 }, None)
-        .await
-        .unwrap();
+    assert_eq!(
+        coll.put(&backend, &cipher, "a", &Widget { count: 1 }, None)
+            .await
+            .unwrap(),
+        Cas::Ok
+    );
     backup_collection(
         Source::new(&backend, &cipher),
         Destination::new(&backend, &cipher),
@@ -31,7 +34,12 @@ async fn restore_cleans_up_its_progress_marker_once_complete() {
     )
     .await
     .unwrap();
-    let _ = backend.delete(&coll.key("a").unwrap()).await.unwrap();
+    backend
+        .delete(&coll.key("a").unwrap())
+        .await
+        .unwrap()
+        .ensure_complete()
+        .unwrap();
 
     restore_collection(
         Source::new(&backend, &cipher),

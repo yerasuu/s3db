@@ -127,7 +127,10 @@ async fn a_rotation_that_loses_every_write_is_a_conflict() {
 async fn a_blob_whose_part_or_manifest_is_taken_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = busy(dir.path());
-    let _ = FILES.put(backend.as_ref(), &cipher, "a", b"body", None).await.unwrap();
+    assert_eq!(
+        FILES.put(backend.as_ref(), &cipher, "a", b"body", None).await.unwrap(),
+        Cas::Ok
+    );
 
     backend.lose(Lose::Puts, "files/.parts/");
     assert_conflict(FILES.put(backend.as_ref(), &cipher, "b", b"body", None).await);
@@ -140,7 +143,10 @@ async fn a_blob_backup_or_restore_that_is_overtaken_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (live, cipher) = busy(&dir.path().join("live"));
     let (store, _) = busy(&dir.path().join("store"));
-    let _ = FILES.put(live.as_ref(), &cipher, "a", b"body", None).await.unwrap();
+    assert_eq!(
+        FILES.put(live.as_ref(), &cipher, "a", b"body", None).await.unwrap(),
+        Cas::Ok
+    );
     let source: Arc<dyn Backend> = live.clone();
     let stored: Arc<dyn Backend> = store.clone();
     backup_blobs(
@@ -180,7 +186,10 @@ async fn a_collection_backup_that_is_overtaken_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (live, cipher) = busy(&dir.path().join("live"));
     let (store, _) = busy(&dir.path().join("store"));
-    let _ = NOTES.put(live.as_ref(), &cipher, "a", &1u32, None).await.unwrap();
+    assert_eq!(
+        NOTES.put(live.as_ref(), &cipher, "a", &1u32, None).await.unwrap(),
+        Cas::Ok
+    );
     store.lose(Lose::Puts, "notes/a.json");
     let backup = s3db::backup::backup_collection(
         Source::new(live.as_ref(), &cipher),
@@ -207,7 +216,10 @@ async fn a_coalesced_write_that_loses_every_flush_is_a_conflict() {
 async fn an_entry_that_keeps_changing_under_a_write_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = busy(dir.path());
-    let _ = NOTES.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap();
+    assert_eq!(
+        NOTES.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap(),
+        Cas::Ok
+    );
 
     backend.lose(Lose::Puts, "notes/a.json");
     let updated = NOTES
@@ -225,7 +237,10 @@ async fn an_entry_that_keeps_changing_under_a_write_is_a_conflict() {
 async fn a_delete_that_cannot_file_its_tombstone_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = busy(dir.path());
-    let _ = NOTES.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap();
+    assert_eq!(
+        NOTES.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap(),
+        Cas::Ok
+    );
     backend.lose(Lose::Puts, "notes/.deleted/");
     assert_conflict(NOTES.delete(backend.as_ref(), &cipher, "a").await);
 }
@@ -234,7 +249,10 @@ async fn a_delete_that_cannot_file_its_tombstone_is_a_conflict() {
 async fn a_restore_overtaken_at_every_write_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = busy(dir.path());
-    let _ = NOTES.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap();
+    assert_eq!(
+        NOTES.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap(),
+        Cas::Ok
+    );
     NOTES.delete(backend.as_ref(), &cipher, "a").await.unwrap();
     backend.lose(Lose::Puts, "notes/a.json");
     assert_conflict(NOTES.restore::<u32>(backend.as_ref(), &cipher, "a").await);
@@ -249,7 +267,10 @@ async fn an_index_entry_that_keeps_changing_is_a_conflict() {
     backend.lose(Lose::Deletes, "by/word/a.json");
     assert_conflict(index.release_if_held_by(backend.as_ref(), &cipher, "a", &1u32).await);
 
-    let _ = NOTES.put(backend.as_ref(), &cipher, "n", &1u32, None).await.unwrap();
+    assert_eq!(
+        NOTES.put(backend.as_ref(), &cipher, "n", &1u32, None).await.unwrap(),
+        Cas::Ok
+    );
     backend.lose(Lose::Puts, "by/word/b.json");
     let rebuilt = index
         .reindex(backend.as_ref(), &cipher, &NOTES, |_, _: &u32| {
@@ -281,7 +302,10 @@ async fn a_sharded_claim_that_keeps_changing_is_a_conflict() {
 async fn a_deadline_that_loses_every_write_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = busy(dir.path());
-    let _ = NOTES.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap();
+    assert_eq!(
+        NOTES.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap(),
+        Cas::Ok
+    );
     let at = SystemTime::now() + Duration::from_secs(3600);
     set_expiry(backend.as_ref(), &cipher, &NOTES, "a", at).await.unwrap();
 
@@ -296,7 +320,10 @@ async fn a_deadline_that_loses_every_write_is_a_conflict() {
 async fn a_deadline_marker_that_keeps_changing_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = busy(dir.path());
-    let _ = NOTES.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap();
+    assert_eq!(
+        NOTES.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap(),
+        Cas::Ok
+    );
     backend.lose(Lose::Puts, "notes/.expiry/");
     let at = SystemTime::now() + Duration::from_secs(3600);
     assert_conflict(set_expiry(backend.as_ref(), &cipher, &NOTES, "a", at).await);
@@ -327,7 +354,10 @@ fn keep(value: u32) -> Result<Rewrite<u32>> {
 async fn an_abandoned_migration_overtaken_by_another_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = busy(dir.path());
-    let _ = NOTES.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap();
+    assert_eq!(
+        NOTES.put(backend.as_ref(), &cipher, "a", &1u32, None).await.unwrap(),
+        Cas::Ok
+    );
     let stopped = migrate_entries::<u32, u32, _>(backend.as_ref(), &cipher, &NOTES, 1, "v1", |_| {
         anyhow::bail!("stopped half way")
     })

@@ -34,7 +34,7 @@ async fn etag(backend: &dyn Backend, key: &str) -> Option<String> {
 async fn a_matching_etag_deletes_the_key() {
     let dir = tempfile::tempdir().unwrap();
     for (engine, backend) in engines(dir.path()) {
-        let _ = backend.put_cas("k", b"v1".to_vec(), None).await.unwrap();
+        assert_eq!(backend.put_cas("k", b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
         let current = etag(backend.as_ref(), "k").await.unwrap();
 
         assert_eq!(backend.delete_cas("k", &current).await.unwrap(), Cas::Ok, "{engine}");
@@ -49,7 +49,7 @@ async fn a_matching_etag_deletes_the_key() {
 async fn an_edit_after_the_read_is_not_deleted() {
     let dir = tempfile::tempdir().unwrap();
     for (engine, backend) in engines(dir.path()) {
-        let _ = backend.put_cas("k", b"v1".to_vec(), None).await.unwrap();
+        assert_eq!(backend.put_cas("k", b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
         let read = etag(backend.as_ref(), "k").await.unwrap();
         assert_eq!(
             backend.put_cas("k", b"v2".to_vec(), Some(&read)).await.unwrap(),
@@ -88,10 +88,13 @@ async fn caching_layers_drop_the_key_on_every_outcome() {
             ("RequestCache", Arc::new(RequestCache::new(Arc::clone(&store)))),
         ];
         for (layer, cached) in layers {
-            let _ = store.put_cas("k", b"v1".to_vec(), None).await.unwrap();
+            assert_eq!(store.put_cas("k", b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
             let read = etag(cached.as_ref(), "k").await.unwrap();
             let fresh = etag(store.as_ref(), "k").await;
-            let _ = store.put_cas("k", b"v2".to_vec(), fresh.as_deref()).await.unwrap();
+            assert_eq!(
+                store.put_cas("k", b"v2".to_vec(), fresh.as_deref()).await.unwrap(),
+                Cas::Ok
+            );
 
             assert_eq!(cached.delete_cas("k", &read).await.unwrap(), Cas::Conflict);
             assert_eq!(cached.get("k").await.unwrap().0, b"v2", "{engine}/{layer}");
@@ -166,7 +169,7 @@ impl Backend for LoseFirstDeleteReply {
 async fn a_retried_delete_whose_first_attempt_landed_reports_ok() {
     let dir = tempfile::tempdir().unwrap();
     let [(_, store), _] = engines(dir.path());
-    let _ = store.put_cas("k", b"v1".to_vec(), None).await.unwrap();
+    assert_eq!(store.put_cas("k", b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
     let current = etag(store.as_ref(), "k").await.unwrap();
     let flaky = Arc::new(LoseFirstDeleteReply {
         inner: Arc::clone(&store),
@@ -230,7 +233,7 @@ impl Backend for External {
 async fn a_backend_without_conditional_delete_fails_and_keeps_the_key() {
     let dir = tempfile::tempdir().unwrap();
     let [(_, store), _] = engines(dir.path());
-    let _ = store.put_cas("k", b"v1".to_vec(), None).await.unwrap();
+    assert_eq!(store.put_cas("k", b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
     let current = etag(store.as_ref(), "k").await.unwrap();
     let external = Arc::new(External(Arc::clone(&store)));
     let retrying = RetryBackend::new(external, 5, Duration::from_secs(60));
