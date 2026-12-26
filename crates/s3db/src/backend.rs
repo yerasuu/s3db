@@ -3,7 +3,7 @@ use crate::error::ErrorKind;
 #[cfg(feature = "streaming")]
 use anyhow::Context;
 use anyhow::Result;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::io::AsyncWrite;
@@ -194,6 +194,8 @@ tokio::task_local! {
     static BEFORE_CREATING: ();
     /// Set while [`delete_entry`] is calling into the driver.
     static DELETING_ENTRY: ();
+    /// Set while [`delete_or_mark`] is calling into the driver, to `true` once it asked.
+    static MAY_MARK_DELETED: Cell<bool>;
     /// The keys given to [`before_committing`] while it reads one of them, or
     /// writes the record that commits them.
     static COMMITTING: Arc<[String]>;
@@ -253,6 +255,32 @@ pub(crate) async fn delete_entry(backend: &dyn Backend, key: &str, expected_etag
 /// Whether the delete being run comes from [`delete_entry`].
 pub(crate) fn is_deleting_entry() -> bool {
     DELETING_ENTRY.try_with(|()| ()).is_ok()
+}
+
+/// [`Backend::delete_cas`] that a driver without conditional deletes may carry out by
+/// writing something over the object that it takes for none from then on. For what has to
+/// go even there, or it would block its key for good.
+///
+/// `None` if the driver can't do either: it fails for good and never asked
+/// [`may_mark_deleted`]. Any other failure is of a delete that would have been safe.
+///
+/// Not a method of [`Backend`], as in [`before_creating`].
+pub(crate) async fn delete_or_mark(backend: &dyn Backend, key: &str, expected_etag: &str) -> Result<Option<Cas>> {
+    let (deleted, asked) = MAY_MARK_DELETED
+        .scope(Cell::new(false), async {
+            let deleted = backend.delete_cas(key, expected_etag).await;
+            (deleted, MAY_MARK_DELETED.with(Cell::get))
+        })
+        .await;
+    match deleted {
+        Err(error) if !asked && is_permanent(&error) => Ok(None),
+        deleted => deleted.map(Some),
+    }
+}
+
+/// Whether the delete being run comes from [`delete_or_mark`].
+pub(crate) fn may_mark_deleted() -> bool {
+    MAY_MARK_DELETED.try_with(|asked| asked.set(true)).is_ok()
 }
 
 /// Runs `read`, the read of a key about to be created by a batch that isn't

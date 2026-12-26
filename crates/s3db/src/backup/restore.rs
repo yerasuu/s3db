@@ -472,7 +472,7 @@ async fn copy_back(
 /// with [`OnExisting::Overwrite`], which starts from its first entry. A restore still running fails at its next
 /// checkpoint.
 ///
-/// On a backend without [`Backend::delete_cas`] the record is checked just before a
+/// On a [`Backend`] from outside this crate without [`Backend::delete_cas`] the record is checked just before a
 /// plain delete. If a restore begins or goes on between those two requests, it is
 /// given up as well.
 ///
@@ -495,7 +495,7 @@ pub async fn abandon_restore(
                 collection.prefix
             ))
         })?;
-    // A checked plain delete will do where there is no conditional one, because a
+    // A checked plain delete, which is what such a backend gets, will do where there is no conditional one, because a
     // newer cursor is all it can take, never an entry. Checkpoints are conditional
     // writes, so the restore it was of fails at its next one, as if abandoned a moment
     // later, or had none left to write and is complete.

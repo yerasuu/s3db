@@ -297,9 +297,7 @@ or a typed key. In a `SecondaryIndex` it is deleted only if the hashed index has
 and is `skipped` otherwise. If nothing was ever claimed in the index with `claim_once_typed`, say so by calling
 `clear_unhashed_untyped` instead, which deletes those too once the hashed index has them.
 
-An old entry that a writer changes while it is being cleared is compared again and not lost. On a store without
-conditional deletes (R2, MinIO) that leaves a gap of one request between the last look and the delete, so there make
-sure that every writer has left the old layout.
+An old entry that a writer changes while it is being cleared is compared again and not lost.
 
 After a rehash, each old entry is compared with the new one by the value it holds; `from` doesn't matter for them. Those
 without their value (see below) are deleted when the new index has at least as many entries that hold the same, and
@@ -427,7 +425,7 @@ Object keys sort as bytes — `ordinal::encode_u64`/`encode_i64` give fixed-widt
 
 - `txn::run` — several create-only writes as one all-or-nothing unit; `txn::recover_stale` sweeps a crash mid-transaction.
 - `txn_update::run_update` — the same for a mix of creates and updates, on drivers without a native transaction (`redb`'s `AtomicBackend` skips this entirely). `recover_stale_updates` finishes what a crash left; a committed value that can never be written to its key is kept under `.conf/txn-update-aborted/`, to be resolved by hand (see the module doc).
-- On an endpoint without conditional deletes (R2, MinIO), undoing a `txn::run` reads each key again and then deletes it. Whatever is written to the key between those two requests, for instance by a retry of the same batch, is deleted instead.
+- On an endpoint without conditional deletes (R2, MinIO), undoing a `txn::run` or freeing a lock replaces the object by a 20-byte marker that the driver takes for no object, so that a write landing meanwhile isn't lost. See "Conditional deletes" in `docs/wiki/configuration-and-backends.md`.
 
 Neither keeps history: the values a transaction replaces are gone, and it doesn't record when it creates an entry.
 

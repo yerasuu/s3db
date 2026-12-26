@@ -58,7 +58,7 @@
 //! reason about and CAS correctly than a family of them, and a rebalance is
 //! expected to be rare and short-lived, not a steady-state operation.
 
-use crate::backend::{Backend, Cas, is_permanent};
+use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
 use crate::error::is_corrupt;
@@ -69,7 +69,7 @@ use crate::index::Segment;
 use crate::index_hash::{HashedEntry, MARK};
 use crate::metrics::{MetricsRecorder, escape_label_value};
 use crate::payload::{
-    decode, delete_confirmed, encode, get_cached_record, get_record_or_default, list_all_keys, put_json,
+    decode, delete_unchanged, encode, get_cached_record, get_record_or_default, list_all_keys, put_json,
 };
 use crate::record_format::RecordFormat;
 use crate::reindex::{Entities, ReindexReport};
@@ -1196,13 +1196,10 @@ async fn release_entry(backend: &dyn Backend, cipher: &Cipher, key: &str, releas
         if open_lenient(cipher, key, sealed).is_some_and(|claim| claim.value != releasing) {
             return Ok(());
         }
-        match backend.delete_cas(key, &etag).await {
-            Ok(Cas::Ok) => return Ok(()),
-            Ok(Cas::Conflict) => {}
-            // No conditional delete, so no rebalance can finish here either.
-            // Refusing would leave every claim on such a backend unreleasable.
-            Err(error) if is_permanent(&error) => return delete_confirmed(backend, key).await,
-            Err(error) => return Err(error),
+        // Also where there is no conditional delete: refusing would leave every claim
+        // on such a backend unreleasable.
+        if delete_unchanged(backend, key, &etag).await? == Cas::Ok {
+            return Ok(());
         }
     }
     crate::error::fail!(Conflict, "{key}: kept changing while it was being released")

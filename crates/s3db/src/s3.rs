@@ -14,7 +14,8 @@
 //! `.conf/s3-delete-probe/`, sends a `DELETE` with a wrong `If-Match` for it,
 //! and removes it. If the endpoint doesn't refuse that, every `delete_cas`
 //! fails with a permanent error and deletes nothing, except those of entries and
-//! blobs under [`S3Params::allow_unconditional_delete`]. The credentials need
+//! blobs under [`S3Params::allow_unconditional_delete`], and those of what this crate
+//! has to take back or release (see [below](#markers)). The credentials need
 //! write and delete access to that prefix, and a process that dies halfway
 //! leaves the object behind, which is safe to delete.
 //!
@@ -27,6 +28,21 @@
 //! and listings to it as well, or the attempts of both would multiply; only the
 //! later pages of a listing keep the SDK's, since a retry from above starts the
 //! whole listing again.
+//!
+//! # Markers
+//!
+//! Where there is no conditional delete, undoing a transaction, freeing a lock or
+//! releasing an index claim replaces the object, with `If-Match`, by a marker: the 20
+//! bytes `s3db deleted object` and a newline. A plain delete could take what somebody
+//! else had just written there. This driver takes a marker for no object: reads don't
+//! find it, listings leave it out, and a create replaces it. That costs a create that
+//! conflicts one more request, to look at what is there, and a listing one or two for
+//! each marker if the endpoint's etags aren't the MD5 of the body.
+//!
+//! A marker stays until its key is created or deleted again, as removing it safely would
+//! take the delete that is missing. s3db 0.7.x and other tools see it as an object. To
+//! clean up, stop every process that uses the bucket and delete the objects with exactly
+//! that body.
 //!
 //! # What the bucket has to be
 //!
@@ -64,10 +80,11 @@
 //! refuses to create an entry with such a name, and [`crate::key_rotation::forget_key`]
 //! refuses too. [`Backend::put_cas`] doesn't look: don't write such keys with it.
 
+mod marker;
 #[cfg(feature = "streaming")]
 mod upload;
 
-use crate::backend::{Backend, Cas, DeleteOutcome};
+use crate::backend::{Backend, Cas, DeleteOutcome, is_permanent};
 use crate::config::{R2Params, S3Params};
 use crate::error::ErrorKind;
 use anyhow::{Context, Result};
@@ -86,6 +103,7 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::EncodingType;
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::result::SdkError;
+use bytes::Bytes;
 use sha2::{Digest, Sha256};
 #[cfg(feature = "streaming")]
 use std::path::Path;
@@ -233,6 +251,9 @@ impl S3Backend {
     #[cfg(feature = "streaming")]
     async fn start_download(&self, key: &str) -> Result<GetObjectOutput> {
         match self.client.get_object().bucket(&self.bucket).key(key).send().await {
+            Ok(object) if marker::has_size(object.content_length()) && self.marker_at(key).await?.is_some() => {
+                crate::error::fail!(NotFound, "{key} doesn't exist in S3")
+            }
             Ok(object) => Ok(object),
             Err(err) if is_not_found(&err) => crate::error::fail!(NotFound, "{key} doesn't exist in S3"),
             Err(err) => Err(err).with_context(|| format!("couldn't read {key} from S3")),
@@ -247,10 +268,7 @@ impl S3Backend {
         let req = self.client.get_object().bucket(&self.bucket).key(key).customize();
         let object = match Self::leave_retries_above(req).send().await {
             Ok(object) => object,
-            Err(err) if is_not_found(&err) => {
-                let err = anyhow::anyhow!("{key} doesn't exist in S3");
-                return Err(ErrorKind::NotFound.tag(crate::backend::permanent(err)));
-            }
+            Err(err) if is_not_found(&err) => return Err(no_such_object(key)),
             Err(err) => {
                 let permanent = status_is_permanent(&err);
                 return tag_if(
@@ -263,6 +281,9 @@ impl S3Backend {
             .content_length()
             .and_then(|size| u64::try_from(size).ok())
             .with_context(|| format!("S3 returned {key} with no length"))?;
+        if marker::has_size(object.content_length()) && self.marker_at(key).await?.is_some() {
+            return Err(no_such_object(key));
+        }
         if offset > size {
             let err = anyhow::anyhow!("get_range: offset {offset} is past the end of the {size} bytes of {key}");
             return Err(ErrorKind::InvalidInput.tag(crate::backend::permanent(err)));
@@ -375,7 +396,8 @@ impl S3Backend {
             } else {
                 tracing::warn!(
                     target: "s3db::s3",
-                    "this S3 endpoint has no conditional delete, so every delete_cas will fail"
+                    "this S3 endpoint has no conditional delete, so entries and blobs can't be deleted and \
+                     delete_cas fails"
                 );
             }
         }
@@ -419,6 +441,43 @@ impl S3Backend {
         supported
     }
 
+    /// What is stored at `key`, a [`marker`] included.
+    async fn read(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        let req = self.client.get_object().bucket(&self.bucket).key(key).customize();
+        match Self::leave_retries_above(req).send().await {
+            Ok(out) => {
+                // Returned as `None` it would read as "no such key", and a
+                // caller would create over, or default, an object that is
+                // there. Permanent: whatever drops the header does it again.
+                let Some(etag) = out.e_tag().map(str::to_string) else {
+                    return Err(crate::backend::permanent(anyhow::anyhow!(
+                        "S3 returned {key} with no ETag header, which conditional writes depend on \
+                         (check the S3 endpoint/proxy)"
+                    )));
+                };
+                let bytes = out
+                    .body
+                    .collect()
+                    .await
+                    .with_context(|| format!("reading body of {key}"))?
+                    .into_bytes();
+                Ok((bytes.to_vec(), Some(etag)))
+            }
+            Err(err) if is_not_found(&err) => Ok((Vec::new(), None)),
+            Err(err) => {
+                let permanent = status_is_permanent(&err);
+                // Asked all the same, in case the endpoint takes longer keys
+                // and an earlier version stored one.
+                let never_stored = permanent && rejects_key(key, &err);
+                let err = anyhow::Error::new(err).context(format!("couldn't read {key} from S3"));
+                if never_stored {
+                    return Err(crate::backend::refused(err));
+                }
+                tag_if(permanent, Err(err))
+            }
+        }
+    }
+
     /// Whether `key` is still the version `expected_etag` names. A `HEAD`, because
     /// downloading the body would only leave more time for a write to land before the
     /// delete that follows.
@@ -433,6 +492,39 @@ impl S3Backend {
                     permanent,
                     Err(err).with_context(|| format!("couldn't check {key} in S3 before deleting it")),
                 )
+            }
+        }
+    }
+
+    /// `PutObject` on condition that `key` is still the version `expected_etag` names, or
+    /// that nothing is there, not even a [`marker`].
+    async fn put_if(&self, key: &str, body: Bytes, expected_etag: Option<&str>) -> Result<Cas> {
+        let body_len = body.len() as u64;
+        let req = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .body(ByteStream::from(body));
+        let req = match expected_etag {
+            Some(etag) => req.if_match(etag),
+            None => req.if_none_match("*"),
+        };
+        let req = req.customize().config_override(Self::conditional_call(body_len));
+        match req.send().await {
+            Ok(_) => Ok(Cas::Ok),
+            Err(err) if is_precondition_failed(&err) => Ok(Cas::Conflict),
+            // What S3 answers to `If-Match` when the object was deleted since
+            // it was read: a lost race like any other.
+            Err(err) if expected_etag.is_some() && is_not_found(&err) => Ok(Cas::Conflict),
+            Err(err) => {
+                let permanent = status_is_permanent(&err);
+                let rejected = permanent && rejects_key(key, &err);
+                let err = anyhow::Error::new(err).context(format!("couldn't write {key} to S3"));
+                if rejected {
+                    return Err(crate::backend::refused(err));
+                }
+                tag_if(permanent, Err(err))
             }
         }
     }
@@ -510,44 +602,14 @@ impl Backend for S3Backend {
     }
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
-        let req = self.client.get_object().bucket(&self.bucket).key(key).customize();
-        match Self::leave_retries_above(req).send().await {
-            Ok(out) => {
-                // Returned as `None` it would read as "no such key", and a
-                // caller would create over, or default, an object that is
-                // there. Permanent: whatever drops the header does it again.
-                let Some(etag) = out.e_tag().map(str::to_string) else {
-                    return Err(crate::backend::permanent(anyhow::anyhow!(
-                        "S3 returned {key} with no ETag header, which conditional writes depend on \
-                         (check the S3 endpoint/proxy)"
-                    )));
-                };
-                let bytes = out
-                    .body
-                    .collect()
-                    .await
-                    .with_context(|| format!("reading body of {key}"))?
-                    .into_bytes();
-                Ok((bytes.to_vec(), Some(etag)))
-            }
-            Err(err) if is_not_found(&err) => {
-                if crate::backend::is_before_creating() {
-                    ensure_listable(key)?;
-                }
-                Ok((Vec::new(), None))
-            }
-            Err(err) => {
-                let permanent = status_is_permanent(&err);
-                // Asked all the same, in case the endpoint takes longer keys
-                // and an earlier version stored one.
-                let never_stored = permanent && rejects_key(key, &err);
-                let err = anyhow::Error::new(err).context(format!("couldn't read {key} from S3"));
-                if never_stored {
-                    return Err(crate::backend::refused(err));
-                }
-                tag_if(permanent, Err(err))
-            }
+        let (body, etag) = self.read(key).await?;
+        if etag.is_some() && body != marker::BODY {
+            return Ok((body, etag));
         }
+        if crate::backend::is_before_creating() {
+            ensure_listable(key)?;
+        }
+        Ok((Vec::new(), None))
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
@@ -573,6 +635,10 @@ impl Backend for S3Backend {
         let out = match Self::leave_retries_above(req).send().await {
             Ok(out) => out,
             Err(err) => {
+                // A range past the end of a marker is one of an object that isn't there.
+                if raw_status(&err) == Some(416) && self.marker_at(key).await?.is_some() {
+                    return Err(no_such_object(key));
+                }
                 let permanent = status_is_permanent(&err);
                 return tag_if(
                     permanent,
@@ -580,6 +646,14 @@ impl Backend for S3Backend {
                 );
             }
         };
+        // An endpoint that ignores `Range` sends the whole object and no `Content-Range`.
+        let size = match out.content_range().and_then(|range| range.rsplit_once('/')) {
+            Some((_, size)) => size.parse().ok(),
+            None => out.content_length(),
+        };
+        if marker::has_size(size) && self.marker_at(key).await?.is_some() {
+            return Err(no_such_object(key));
+        }
         let bytes = out
             .body
             .collect()
@@ -605,33 +679,17 @@ impl Backend for S3Backend {
         if expected_etag.is_none() {
             ensure_listable(key)?;
         }
-        let body_len = body.len() as u64;
-        let req = self
-            .client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .body(ByteStream::from(body));
-        let req = match expected_etag {
-            Some(etag) => req.if_match(etag),
-            None => req.if_none_match("*"),
-        };
-        let req = req.customize().config_override(Self::conditional_call(body_len));
-        match req.send().await {
-            Ok(_) => Ok(Cas::Ok),
-            Err(err) if is_precondition_failed(&err) => Ok(Cas::Conflict),
-            // What S3 answers to `If-Match` when the object was deleted since
-            // it was read: a lost race like any other.
-            Err(err) if expected_etag.is_some() && is_not_found(&err) => Ok(Cas::Conflict),
-            Err(err) => {
-                let permanent = status_is_permanent(&err);
-                let rejected = permanent && rejects_key(key, &err);
-                let err = anyhow::Error::new(err).context(format!("couldn't write {key} to S3"));
-                if rejected {
-                    return Err(crate::backend::refused(err));
-                }
-                tag_if(permanent, Err(err))
-            }
+        let body = Bytes::from(body);
+        if self.put_if(key, body.clone(), expected_etag).await? == Cas::Ok {
+            return Ok(Cas::Ok);
+        }
+        if expected_etag.is_some() {
+            return Ok(Cas::Conflict);
+        }
+        // To every reader a marker is nothing, so a create can't conflict with one.
+        match self.marker_at(key).await? {
+            Some(marker) => self.put_if(key, body, Some(&marker)).await,
+            None => Ok(Cas::Conflict),
         }
     }
 
@@ -663,7 +721,16 @@ impl Backend for S3Backend {
     /// `Conflict` like a mismatched etag: the version the caller meant to
     /// delete is not there either way.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
-        let if_match = if self.has_conditional_delete().await? {
+        let may_mark = crate::backend::may_mark_deleted();
+        let is_conditional = match self.has_conditional_delete().await {
+            // Not allowed to probe. A marker is right on any endpoint.
+            Err(error) if may_mark && is_permanent(&error) => false,
+            known => known?,
+        };
+        if may_mark && !is_conditional {
+            return self.mark_deleted(key, expected_etag).await;
+        }
+        let if_match = if is_conditional {
             Some(expected_etag.to_string())
         } else if self.allow_unconditional_delete && crate::backend::is_deleting_entry() {
             if !self.is_still(key, expected_etag).await? {
@@ -776,7 +843,7 @@ impl Backend for S3Backend {
                 // bigger page was honoured.
                 .max_keys(limit.clamp(1, 1000) as i32);
             let out = self.send_listing(prefix, req).await?;
-            let entries = listed_entries(&out)?;
+            let entries = self.live_entries(&out).await?;
             // `is_truncated` is S3's own answer to "is there more", which is
             // more reliable than comparing the page's length against a
             // `max_keys` the service may have clamped.
@@ -786,12 +853,14 @@ impl Backend for S3Backend {
                     next_after: None,
                 });
             }
-            if let Some((last, _)) = entries.last() {
-                let next_after = Some(last.clone());
+            // Not the last of `entries`: the markers after it would be looked at again.
+            if !entries.is_empty()
+                && let Some(last) = listed_entries(&out)?.pop()
+            {
+                let next_after = Some(last.key);
                 return Ok(crate::backend::ListPage { entries, next_after });
             }
-            // With no key to resume after, returning this page would say the
-            // listing is exhausted.
+            // A caller takes a page without entries for the end of the listing.
             continuation = Some(self.next_token(prefix, &out, continuation.as_deref())?);
         }
     }
@@ -823,7 +892,7 @@ impl Backend for S3Backend {
                 .prefix(prefix)
                 .set_continuation_token(continuation.clone());
             let out = self.send_listing(prefix, req).await?;
-            objects.extend(listed_entries(&out)?);
+            objects.extend(self.live_entries(&out).await?);
             if !out.is_truncated().unwrap_or(false) {
                 return Ok(objects);
             }
@@ -973,17 +1042,26 @@ async fn copy_body(
     dest.flush().await.with_context(|| format!("writing {dest_name}"))
 }
 
-/// The keys and sizes of a page. They are decoded only when the response says
-/// they are encoded: an endpoint that ignores the request sends them as they
+struct Listed {
+    key: String,
+    size: i64,
+    etag: Option<String>,
+}
+
+/// The objects of a page, markers included. The keys are decoded only when the response
+/// says they are encoded: an endpoint that ignores the request sends them as they
 /// are, `%` and `+` included.
-fn listed_entries(page: &ListObjectsV2Output) -> Result<Vec<(String, u64)>> {
+fn listed_entries(page: &ListObjectsV2Output) -> Result<Vec<Listed>> {
     let encoded = page.encoding_type() == Some(&EncodingType::Url);
     page.contents()
         .iter()
-        .filter_map(|object| Some((object.key()?, object.size().unwrap_or(0).max(0) as u64)))
-        .map(|(key, size)| {
-            let key = if encoded { url_decode(key)? } else { key.to_string() };
-            Ok((key, size))
+        .filter_map(|object| Some((object.key()?, object)))
+        .map(|(key, object)| {
+            Ok(Listed {
+                key: if encoded { url_decode(key)? } else { key.to_string() },
+                size: object.size().unwrap_or(0),
+                etag: object.e_tag().map(str::to_string),
+            })
         })
         .collect()
 }
@@ -1077,6 +1155,10 @@ fn ensure_listable(key: &str) -> Result<()> {
     Err(crate::backend::refused(anyhow::anyhow!(
         "{key:?}: S3 can't list a key holding a character XML 1.0 doesn't allow"
     )))
+}
+
+fn no_such_object(key: &str) -> anyhow::Error {
+    ErrorKind::NotFound.tag(crate::backend::permanent(anyhow::anyhow!("{key} doesn't exist in S3")))
 }
 
 /// The key doesn't exist. A missing bucket answers 404 as well, but says

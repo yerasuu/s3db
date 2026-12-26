@@ -834,7 +834,7 @@ async fn release(backend: &dyn Backend, cipher: &Cipher, txn_id: &str, ops: &[Up
 
 /// Deletes the lock at `key` as it was when `etag` was read.
 ///
-/// On a backend without [`Backend::delete_cas`], a lock released and taken again
+/// On a backend from outside this crate without [`Backend::delete_cas`], a lock released and taken again
 /// within the window of [`delete_unchanged`] is still deleted, and its owner loses
 /// its exclusion. Not deleting at all isn't an option: a lock that is never
 /// released blocks its key for good.

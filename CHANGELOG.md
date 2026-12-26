@@ -127,6 +127,11 @@ back**:
   entries, going back means building the indexes again.
 - **Spool**: writes set aside as impossible go to its `rejected` directory, which 0.7.x
   doesn't look at.
+- **Markers** on stores without conditional deletes (R2, MinIO): the keys of an undone
+  transaction, freed locks and released index claims hold the 20 bytes
+  `s3db deleted object` and a newline, which counts as no object. For 0.7.x the object is
+  damaged: it can't read or create such a key. Before going back, stop every process and
+  delete the objects with that body.
 
 To go back: stop every process of this release, deliver its queued writes with
 `recover_pending`, finish its transactions, migrations and restores, flush and close LSM
@@ -721,14 +726,26 @@ These compile and then do something else. Check each one that applies.
   - A collection made with `/.schema.json`, `/.restore.json` or `/.shard-epoch.json` for a
     suffix isn't spooled either.
 
+- On stores without conditional deletes (R2, MinIO), a committed write could be deleted by
+  the undoing of an earlier one. The key was read and then deleted, so what landed between
+  those two requests went with it: the write of a retry of a failed `txn::run`, already
+  reported as stored, a claim just made or confirmed in a `SecondaryIndex` or
+  `ShardedIndex` while an older one was released, or the lock another `run_update` had just
+  taken. Now the object is replaced, on condition that it is the one that was read, by a
+  marker that the `s3` and `r2` drivers take for no object.
+  - Markers are 20 bytes and stay until their key is created again, at the cost of one
+    `PUT` for each release, and of a `HEAD` and a second `PUT` to create over one. Any create
+    that conflicts takes one more `HEAD`, on every endpoint. See "Storage format changes".
+  - Not covered: a `Backend` of your own that doesn't implement `delete_cas`, and deletes
+    of entries and blobs under `allow_unconditional_delete`, which accepts that loss.
+
 ### Backups
 
 - `restore_collection` no longer reports a finished restore as failed when only the
   reply to its last delete was lost.
 - `abandon_restore` works on a store without conditional deletes (R2, MinIO). It
   always failed there, so a restore whose backup was damaged or gone could neither be
-  finished nor given up. It needs no setting: the record is checked right before a
-  plain delete, and all that a checkpoint written in between can lose is that record.
+  finished nor given up. It needs no setting.
 - `restore_collection` no longer fails because the backup has a damaged record of when
   a version was archived. One that opened but made no sense was only found halfway, and
   that restore could never be finished. The version now comes back without its time,
@@ -889,10 +906,8 @@ These compile and then do something else. Check each one that applies.
   honour `If-Match` on `DELETE`, such as MinIO and R2. There, a batch that lost
   returned an error and left the keys it had created, and its record stayed under
   `.conf/txn/`, with `recover_stale` failing on it every time. `recover_stale` now
-  clears what is stuck, those keys included. Such an endpoint can't check and
-  delete in one step, so each key is read again and then deleted: whatever is
-  written to it between those two requests, for instance by a retry of the same
-  batch, is deleted instead.
+  clears what is stuck, those keys included, without deleting what others write
+  there meanwhile: see Security.
 
 - A key that the server rejects no longer leaves a transaction stuck. RustFS and
   MinIO take at most 255 bytes between slashes, less than a name can have here,
@@ -1567,9 +1582,7 @@ These compile and then do something else. Check each one that applies.
   `UnhashedClearReport` as `missing`, `conflicts` or `skipped`. The entries of a
   replaced secret are compared by the value they hold, and those without it are
   deleted only when the new index has as many that hold the same. An old entry
-  written again while this runs isn't deleted with what it holds now, except on a
-  store without conditional deletes (R2, MinIO) if that happens right before its
-  delete. It makes one delete request per entry. In a `SecondaryIndex` under
+  written again while this runs isn't deleted with what it holds now. It makes one delete request per entry. In a `SecondaryIndex` under
   `Segment::Raw`, an entry whose name is also valid base64 (a UUID, for one) may
   be of a typed key that was copied as a text: it stays, in `skipped`, unless the
   hashed index has it as both. An index that mixes texts and typed keys gets there

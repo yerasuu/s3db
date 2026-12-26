@@ -121,6 +121,15 @@ doesn't:
 - With `allow_unconditional_delete = true` the driver reads the object again and deletes it with a plain request.
   **A write landing between those two requests is lost, with no error and no archived copy.** Rebalancing and direct
   `delete_cas` calls still fail.
+- What the crate has to undo or release by itself (the keys of a failed `txn::run`, the locks of `run_update`, index
+  claims) needs no flag and loses no write. The object is replaced, with `If-Match`, by a **marker**: the 20 bytes
+  `s3db deleted object` and a newline. The `s3`/`r2` drivers take it for no object: reads don't find it, listings leave
+  it out and a create replaces it.
+  - Markers stay until their key is created again: one small object for each key released, a lock for every key ever
+    given to `run_update` among them. Such a release is a `PUT` where a `DELETE` would do, and creating over a marker
+    takes two `PUT`s and a `HEAD`.
+  - s3db 0.7.x reads a marker as a damaged object, and other tools list it. To clean up, stop every process that uses
+    the bucket and delete the objects with exactly that body.
 
 ## Config files
 

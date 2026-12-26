@@ -86,8 +86,9 @@ and `list_all` or an index lookup followed by its entry are several reads.
 
 ## Stores without conditional deletes
 
-On R2 or MinIO, undoing a `txn::run` reads each key again and then deletes it. What is written there in between, for
-instance by a retry of the same batch, is deleted instead.
+On R2 or MinIO, undoing a `txn::run` or freeing a lock never takes what somebody else has just written there: the
+object is replaced on condition that it hasn't changed, by a [marker](configuration-and-backends.md#conditional-deletes)
+that counts as no object. A `Backend` of your own has to implement `delete_cas` to have that guarantee.
 
 ## One native transaction (`redb`)
 

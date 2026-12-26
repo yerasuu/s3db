@@ -4,7 +4,7 @@
 //! [`put_json`] is MessagePack now, but the function names/signatures stay
 //! the same, so nothing above this module noticed the switch.
 
-use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, is_permanent};
+use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, delete_or_mark};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::error::{ErrorKind, UnreadableObject, is_corrupt, undecodable};
 use crate::index_hash::HashedEntry;
@@ -352,23 +352,22 @@ pub(crate) async fn delete_confirmed(backend: &dyn Backend, key: &str) -> Result
 }
 
 /// Deletes `key` as it was when `etag` was read. [`Cas::Conflict`] if it has changed
-/// or gone since, and then it is left alone.
+/// or gone since, and then it is left alone. The `s3` and `r2` drivers keep to that
+/// without conditional deletes too, see [`delete_or_mark`].
 ///
-/// On a backend without [`Backend::delete_cas`] that is only checked just before
-/// a plain delete, so what is written between those two requests is deleted
-/// instead. Nothing short of a conditional delete closes that: only for a caller
-/// that is worse off leaving the key there.
+/// On a [`Backend`] from outside this crate that doesn't implement
+/// [`Backend::delete_cas`] it is only checked just before a plain delete, so what is
+/// written between those two requests is deleted instead: only for a caller that is
+/// worse off leaving the key there.
 pub(crate) async fn delete_unchanged(backend: &dyn Backend, key: &str, etag: &str) -> Result<Cas> {
-    match backend.delete_cas(key, etag).await {
-        Err(error) if is_permanent(&error) => {
-            if backend.get_uncached(key).await?.1.as_deref() != Some(etag) {
-                return Ok(Cas::Conflict);
-            }
-            delete_confirmed(backend, key).await?;
-            Ok(Cas::Ok)
-        }
-        outcome => outcome,
+    if let Some(outcome) = delete_or_mark(backend, key, etag).await? {
+        return Ok(outcome);
     }
+    if backend.get_uncached(key).await?.1.as_deref() != Some(etag) {
+        return Ok(Cas::Conflict);
+    }
+    delete_confirmed(backend, key).await?;
+    Ok(Cas::Ok)
 }
 
 /// Whether something is stored at `key`, without reading it, which for a large object

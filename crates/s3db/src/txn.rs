@@ -80,16 +80,16 @@
 //!
 //! # Without conditional deletes
 //!
-//! Undoing a write deletes its key only while it holds the bytes that attempt
-//! wrote. On a store that doesn't honour `If-Match` on `DELETE` (R2, MinIO) that
-//! is checked by reading the key again right before a plain delete, and **what is
-//! written to the key between those two requests is deleted instead.** It can be:
+//! Undoing a write removes its key only while it holds the bytes that attempt wrote,
+//! never what a retry of the same batch, or anybody else, has written there since. On a
+//! store that doesn't honour `If-Match` on `DELETE` (R2, MinIO) the `s3` and `r2`
+//! drivers replace the object with a marker of 20 bytes instead, `s3db deleted object`
+//! and a newline, which they take for no object from then on.
 //!
-//! - a retry of the same batch taking the key over, which then reports success
-//!   with that key missing;
-//! - an update of the value by a caller that read it before it was undone;
-//! - a new create, if somebody else (another sweep, or the attempt itself)
-//!   deleted the key first.
+//! A [`Backend`] from outside this crate has to implement [`Backend::delete_cas`] for
+//! that. On one that doesn't, the key is read again right before a plain delete, and
+//! **what is written to it between those two requests is deleted instead**, a write that
+//! a retry has already reported as committed included.
 
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome, as_atomic};
 use crate::backend::{Backend, Cas, is_permanent, is_refused};
@@ -678,9 +678,8 @@ async fn apply_recorded(
 
 /// Deletes whichever of an attempt's `writes` landed and nobody has rewritten
 /// since. Idempotent, and safe to run from several places at once: the hash ties
-/// each key to this one attempt, and the conditional delete covers a write
-/// landing between the read and the delete. Without conditional deletes there is
-/// a window left, see this module's doc.
+/// each key to this one attempt, and [`delete_unchanged`] covers a write
+/// landing between the read and the delete.
 ///
 /// A failed delete is an error, not something to skip: the caller must keep
 /// the record, which is all a later sweep has to finish the job with.

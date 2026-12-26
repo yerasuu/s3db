@@ -414,8 +414,8 @@ impl SecondaryIndex {
     /// which is left alone; `true` once `holder` doesn't have it, also when
     /// nobody had claimed it.
     ///
-    /// On a backend without [`Backend::delete_cas`] the pointer is checked just
-    /// before a plain delete: a claim made between those two requests is lost.
+    /// On a [`Backend`] from outside this crate without [`Backend::delete_cas`] the pointer
+    /// is checked just before a plain delete: a claim made between those two requests is lost.
     ///
     /// A claim that failed and is still queued in a [`crate::SpooledBackend`]
     /// isn't there to be seen, so it stays queued; [`Self::release`] drops it.
@@ -556,7 +556,7 @@ impl SecondaryIndex {
     /// }
     /// ```
     ///
-    /// On a backend without [`Backend::delete_cas`] a release checks the claim just before a
+    /// On a [`Backend`] from outside this crate without [`Backend::delete_cas`] a release checks the claim just before a
     /// plain delete, and one that this confirms between those two requests is lost.
     ///
     /// # Errors

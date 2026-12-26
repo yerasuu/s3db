@@ -56,6 +56,9 @@ Creation times and deadlines of names too long for the usual key are under `.by-
 | `.conf/reencrypted/` | records of `reencrypt` |
 | `.conf/s3-delete-probe/` | probe objects of the `s3`/`r2` drivers: conditional deletes, and listings of nested keys |
 
+On stores without conditional deletes, an object holding just `s3db deleted object` and a newline is
+[a marker](configuration-and-backends.md#conditional-deletes): its key counts as absent.
+
 Your own collections may live under `.conf/` as long as they avoid those prefixes.
 
 ## Local directories

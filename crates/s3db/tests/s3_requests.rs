@@ -128,13 +128,15 @@ async fn the_read_confirming_a_write_is_not_retried_by_the_driver_too() {
     let (backend, seen) = server(|n| match n {
         0 => unavailable(n),
         1 => (412, "<Error><Code>PreconditionFailed</Code></Error>".to_string()),
+        // Whether it was a marker that the write met.
+        2 => (404, String::new()),
         _ => unavailable(n),
     })
     .await;
     let written = retrying(backend).put_cas("k", b"v".to_vec(), None).await;
     assert!(written.is_err(), "{written:?}");
-    // Two writes and three reads.
-    assert_eq!(seen.lock().unwrap().len(), 5);
+    // Two writes, a look at what the second one met and three reads.
+    assert_eq!(seen.lock().unwrap().len(), 6);
 }
 
 #[tokio::test]

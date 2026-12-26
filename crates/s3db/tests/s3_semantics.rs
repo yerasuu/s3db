@@ -23,6 +23,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 #[path = "s3_semantics/hidden_keys.rs"]
 mod hidden_keys;
+#[path = "s3_semantics/markers.rs"]
+mod markers;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Endpoint {
@@ -34,6 +36,8 @@ enum Endpoint {
     DeletesAnyway,
     /// `If-Match` on `DELETE` is a `501 NotImplemented`.
     RefusesConditionalDelete,
+    /// As `DeletesAnyway`, and a `403` for whatever the driver tries that out with.
+    DeniesProbes,
     /// The first request is a `403`, the rest are answered as AWS does.
     DeniesFirstRequest,
     /// Listings are cut short with no `NextContinuationToken`.
@@ -188,6 +192,7 @@ impl Fake {
             if matches!(mishap, Some(Mishap::LoseReply)) {
                 response = error(500, "InternalError");
             }
+            let content_length = response.body.len();
             if request.method == "HEAD" {
                 response.body.clear();
             }
@@ -196,7 +201,7 @@ impl Fake {
                 out.push_str(&format!("ETag: {etag}\r\n"));
             }
             if response.status != 204 {
-                out.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
+                out.push_str(&format!("Content-Length: {content_length}\r\n"));
             }
             out.push_str("\r\n");
             if socket
@@ -220,6 +225,7 @@ impl Fake {
             {
                 return error(status, code);
             }
+            Endpoint::DeniesProbes if request.key.contains("s3-delete-probe") => return error(403, "AccessDenied"),
             Endpoint::FailsOnce(status, code) if self.count("") == 1 => return error(status, code),
             _ => {}
         }
@@ -236,7 +242,7 @@ impl Fake {
         let stored = self.objects.lock().unwrap().get(&request.key).cloned();
         let current = stored.as_ref().map(|(_, version)| etag(*version));
         let if_match = match (self.endpoint, request.method.as_str()) {
-            (Endpoint::DeletesAnyway | Endpoint::HidesNested, "DELETE") => None,
+            (Endpoint::DeletesAnyway | Endpoint::DeniesProbes | Endpoint::HidesNested, "DELETE") => None,
             _ => request.headers.get("if-match"),
         };
         match request.method.as_str() {
@@ -320,7 +326,10 @@ impl Fake {
         let truncated = listed.len() < rest.len();
         let contents: String = listed
             .iter()
-            .map(|key| format!("<Contents><Key>{key}</Key><Size>1</Size></Contents>"))
+            .map(|key| {
+                let size = self.objects.lock().unwrap().get(*key).map_or(0, |(body, _)| body.len());
+                format!("<Contents><Key>{key}</Key><Size>{size}</Size></Contents>")
+            })
             .collect();
         let next = match self.endpoint {
             Endpoint::TruncatedWithoutToken | Endpoint::EmptyTruncatedWithoutToken => None,
@@ -588,7 +597,7 @@ async fn a_request_at_fault_is_not_retried() {
 #[tokio::test]
 async fn only_a_conditional_409_is_a_conflict() {
     for code in ["ConditionalRequestConflict", "PreconditionFailed"] {
-        let (_fake, s3) = Fake::start(Endpoint::Fails(409, code)).await;
+        let (_fake, s3) = Fake::start(Endpoint::FailsOnce(409, code)).await;
         assert_eq!(s3.put_cas("k", b"v".to_vec(), None).await.unwrap(), Cas::Conflict);
     }
     for code in ["OperationAborted", "InvalidBucketState"] {
