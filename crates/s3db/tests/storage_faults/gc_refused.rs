@@ -296,3 +296,40 @@ async fn a_tombstone_damaged_while_it_is_settled_is_reported() {
         (&tombstone, ErrorKind::Corrupt)
     );
 }
+
+/// The store gives it, so only opening it to finish the delete tells.
+#[tokio::test]
+async fn an_entry_that_cannot_be_opened_is_reported_by_the_retry_of_its_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    owe_a_delete(&backend, &cipher).await;
+    let (_, etag) = backend.get(ENTRY).await.unwrap();
+    let _ = backend
+        .put_cas(ENTRY, b"damaged".to_vec(), etag.as_deref())
+        .await
+        .unwrap();
+
+    let report = sweep_now(&backend, &cipher).await;
+
+    assert_eq!((report.tombstones_retried, report.tombstones_purged_now), (1, 0));
+    assert_eq!(report.unreadable.len(), 1, "{report:?}");
+    assert_eq!(
+        (report.unreadable[0].key.as_str(), report.unreadable[0].kind),
+        (ENTRY, ErrorKind::Corrupt)
+    );
+    assert_eq!(backend.get(ENTRY).await.unwrap().0, b"damaged");
+}
+
+/// Nothing is known of an entry that the store doesn't give this time.
+#[tokio::test]
+async fn an_entry_the_store_does_not_return_is_not_reported_as_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    owe_a_delete(&backend, &cipher).await;
+
+    backend.next(Op::Get, ENTRY, Fault::Fail);
+    let report = sweep_now(&backend, &cipher).await;
+
+    assert_eq!((report.tombstones_retried, report.tombstones_purged_now), (1, 0));
+    assert!(report.unreadable.is_empty(), "{report:?}");
+}

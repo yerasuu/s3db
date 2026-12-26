@@ -27,7 +27,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{Collection, HistoryTimestamp, Retried, StoredTimes};
-use crate::error::{UnreadableObject, is_corrupt};
+use crate::error::{ErrorKind, UnreadableObject, is_corrupt};
 use crate::history_times::{ForgottenTimes, TimeRecord};
 use crate::migrate::rewrites::prune;
 use crate::snapshot;
@@ -199,11 +199,16 @@ pub struct GcReport {
     /// be rid of one that it leaves, delete its object under `.conf/snapshots/`: the
     /// full key is in the log at debug level.
     pub snapshot_leases_unreadable_expired: usize,
-    /// Tombstones and entries that can't be read, each once and sorted by key. The sweep
-    /// pruned nothing of the history of those names: only the tombstone says which version
-    /// [`Collection::restore`] needs, and only the entry which one is live. Every sweep has
-    /// them again until they are repaired or deleted; the entries only show with
-    /// [`GcConfig::history_max_age`] set.
+    /// Tombstones and entries that can't be read, each once and sorted by key. Every sweep
+    /// has them again until they are repaired or deleted.
+    ///
+    /// The sweep pruned nothing of the history of a name if the tombstone of its last
+    /// delete is here, which alone says the version that [`Collection::restore`] needs, or
+    /// if the store couldn't tell which version of its entry is live.
+    ///
+    /// An entry shows if it kept a delete that was left unconfirmed from being finished,
+    /// also when it is only sealed under a key that the cipher doesn't have. Any other
+    /// shows only with [`GcConfig::history_max_age`] set, and if the store can't give it.
     ///
     /// A tombstone that a newer version of this crate wrote is here too, as
     /// [`crate::ErrorKind::Config`]: leave that one alone and sweep with that version.
@@ -270,10 +275,16 @@ pub async fn sweep(
     let mut first_failure = None;
     let mut unreadable = Unreadable::new();
     for filings in tombstones::load_all(backend, cipher, collection).await? {
-        let settled = sweep_tombstones(backend, cipher, collection, config, &filings, &mut report);
-        for (key, error) in settled.await? {
-            leave_tombstone(collection, key, &error, &mut unreadable);
-        }
+        sweep_tombstones(
+            backend,
+            cipher,
+            collection,
+            config,
+            &filings,
+            &mut report,
+            &mut unreadable,
+        )
+        .await?;
         // A restore or a delete is at them, and leaves one that can be read.
         if !filings.is_changing
             && let Err(error) = readable(collection, filings, &mut unreadable)
@@ -308,9 +319,7 @@ pub async fn sweep(
                 // Nothing tells which of its versions is the live one.
                 Err(error) if is_corrupt(&error) => {
                     tracing::warn!(target: "s3db::gc", collection = %collection.prefix, name = %crate::redact::name(&name), cause = %crate::redact::cause(error.as_ref()), "couldn't read an entry, its history is kept");
-                    let error = error.context(format!("reading the entry {name}"));
-                    let left = UnreadableObject::new(entry_key.clone(), &error);
-                    unreadable.insert(entry_key, left);
+                    leave_entry(&name, entry_key, error, &mut unreadable);
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -465,8 +474,29 @@ fn leave_tombstone(collection: &Collection, key: String, error: &anyhow::Error, 
     }
 }
 
-/// The part of [`sweep`] for the tombstones of one name. Returns the key of each that
-/// was found damaged while it was being settled, with the error.
+/// Adds the entry `name`, stored at `key`, to `unreadable`.
+fn leave_entry(name: &str, key: String, error: anyhow::Error, unreadable: &mut Unreadable) {
+    let error = error.context(format!("reading the entry {name}"));
+    let left = UnreadableObject::new(key.clone(), &error);
+    unreadable.insert(key, left);
+}
+
+/// Why the entry at `key` can't be read. `None` if it can, is gone, or the store failed to
+/// answer.
+async fn entry_damage(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Option<anyhow::Error> {
+    match backend.get_uncached(key).await {
+        Ok((sealed, Some(_))) => {
+            let error = cipher.open(key, &sealed).err()?;
+            Some(ErrorKind::Corrupt.context(error, format!("couldn't open {key}")))
+        }
+        Ok((_, None)) => None,
+        Err(error) => is_corrupt(&error).then_some(error),
+    }
+}
+
+/// The part of [`sweep`] for the tombstones of one name. Adds to `unreadable` what it
+/// leaves for not being readable, except the tombstone that decides if it already was so
+/// in `filings`.
 async fn sweep_tombstones(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -474,10 +504,10 @@ async fn sweep_tombstones(
     config: &GcConfig,
     filings: &Filings,
     report: &mut GcReport,
-) -> Result<Vec<(String, anyhow::Error)>> {
-    let mut damaged = Vec::new();
+    unreadable: &mut Unreadable,
+) -> Result<()> {
     let Some(name) = filings.name() else {
-        return Ok(damaged);
+        return Ok(());
     };
     let is_older = |deleted_at_ms: u64, age: Duration| now_ms().saturating_sub(deleted_at_ms) > age.as_millis() as u64;
     let mut is_last_settled = false;
@@ -493,7 +523,7 @@ async fn sweep_tombstones(
         let retried = match collection.retry_purge(backend, cipher, name, filings, filed).await {
             Err(error) if is_corrupt(&error) => {
                 report.tombstones_retried += 1;
-                damaged.push((filed.key.clone(), error));
+                leave_tombstone(collection, filed.key.clone(), &error, unreadable);
                 continue;
             }
             retried => retried?,
@@ -505,11 +535,18 @@ async fn sweep_tombstones(
                 is_last_settled |= filings.current().is_some_and(|(last, _)| last.key == filed.key);
             }
             Retried::InDoubt => report.tombstones_in_doubt += 1,
+            Retried::Unreadable => {
+                // It may be a record about the entry instead, so the entry is looked at.
+                let entry_key = collection.key(name)?;
+                if let Some(error) = entry_damage(backend, cipher, &entry_key).await {
+                    leave_entry(name, entry_key, error, unreadable);
+                }
+            }
             Retried::Owed => {}
         }
     }
     if filings.is_changing {
-        return Ok(damaged); // which one is the last can't be told
+        return Ok(()); // which one is the last can't be told
     }
     let mut is_alone = true;
     for filed in filings.others() {
@@ -552,7 +589,7 @@ async fn sweep_tombstones(
             None => report.tombstones_forget_failed += 1,
         }
     }
-    Ok(damaged)
+    Ok(())
 }
 
 /// Whether it was this call that removed a tombstone. `None` if it may still be there,

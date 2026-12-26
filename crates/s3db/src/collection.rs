@@ -355,6 +355,9 @@ pub(crate) enum Retried {
     /// Owed, and trying again won't change that: nothing tells whether what is there
     /// now is that version, rewritten.
     InDoubt,
+    /// Owed, and something stored that it takes to tell can't be read: the entry, or a
+    /// record about it.
+    Unreadable,
 }
 
 /// The body of an object whose etag the store can't give, empty if there is none.
@@ -1807,7 +1810,11 @@ impl Collection {
             Ok(retried) => retried,
             Err(e) => {
                 tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "couldn't retry a pending purge");
-                Retried::Owed
+                if is_corrupt(&e) {
+                    Retried::Unreadable
+                } else {
+                    Retried::Owed
+                }
             }
         };
         if retried == Retried::InDoubt {

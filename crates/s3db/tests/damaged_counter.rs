@@ -1057,3 +1057,34 @@ async fn an_orphan_sweep_reports_manifests_that_cannot_be_read_and_goes_on() {
     assert_eq!(unreadable_keys(&report.unreadable), [&long_manifest]);
     assert_eq!(keys(&backend, "docs/.parts/a/").await.len(), 1);
 }
+
+/// Without `history_max_age`, so that only the delete that is owed comes to the entry.
+#[tokio::test]
+async fn a_sweep_reports_the_entry_that_keeps_a_delete_unconfirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let cipher = cipher();
+    put(&backend, &cipher, &NOTES, "a", 1).await;
+    NOTES.delete(&backend, &cipher, "a").await.unwrap();
+    owe_delete(&backend, &cipher).await;
+    put(&backend, &cipher, &NOTES, "a", 2).await;
+    let was = damage(dir.path(), "notes/a.json");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let config = GcConfig::default().with_tombstone_retry_age(Duration::ZERO);
+
+    let report = sweep(&backend, &cipher, &NOTES, &config).await.unwrap();
+    assert_eq!((report.tombstones_retried, report.tombstones_purged_now), (1, 0));
+    assert_eq!(unreadable_keys(&report.unreadable), ["notes/a.json"]);
+    assert_eq!(report.unreadable[0].kind, ErrorKind::Corrupt);
+
+    // Once, although the history asks for it too.
+    let both = config.with_history_max_age(Some(Duration::ZERO));
+    let report = sweep(&backend, &cipher, &NOTES, &both).await.unwrap();
+    assert_eq!(unreadable_keys(&report.unreadable), ["notes/a.json"]);
+
+    std::fs::write(counter(dir.path(), "notes/a.json"), was).unwrap();
+    let report = sweep(&backend, &cipher, &NOTES, &config).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(report.tombstones_purged_now, 1);
+    assert_eq!(get(&backend, &cipher, "a").await, Some(2));
+}
