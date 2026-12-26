@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-Coming from 0.7.1? [Upgrading to 0.8.0](docs/upgrading/0.8.0.md) lists every breaking change, by area.
+Coming from 0.7.1? [Upgrading to 0.8.0](docs/upgrading/0.8.0.md) lists every breaking change, by area. From 0.6.x or
+0.7.0, start at [its section for you](docs/upgrading/0.8.0.md#coming-from-061-to-070).
 
 ### Licence
 
@@ -399,8 +400,11 @@ These compile and then do something else. Check each one that applies.
 - `key_rotation::forget_key` always refuses, with `ErrorKind::Refused`. Run
   `scan_key_usage`, look for hidden entries (point 9 of "Before you upgrade") and call
   `forget_key_unchecked`.
-- New entries, blobs and index members with a name such as `par.json/kid` are refused.
-  See Security for both.
+- New entries, blobs and index members with a name such as `par.json/kid` are refused, and
+  so is every new entry of a collection or blob whose prefix has a part, other than its
+  first, ending in `.json` or in the suffix of the collection (`packages/tsconfig.json`,
+  `users/bob.json`). See Security for both, and
+  [which names](docs/upgrading/0.8.0.md#names-and-prefixes-refused-on-minio).
 
 **Failed writes, sweeps and stores without conditional deletes**
 
@@ -600,7 +604,8 @@ These compile and then do something else. Check each one that applies.
   - Creating an entry whose name has a part before a `/` that ends in `.json`, or in the
     suffix of its collection, is `ErrorKind::Refused`, and writes nothing. So is a restore
     with such a name, a blob, a member of a `MultiIndex` and a transaction that creates
-    one, and any new entry of a collection whose prefix has such a part other than its first.
+    one, and any new entry of a collection or blob whose prefix has such a part other than
+    its first.
     Entries already stored can still be read, overwritten and deleted.
   - `forget_key` is `ErrorKind::Refused`, as nothing can tell whether the bucket has such
     entries from before. `forget_key_unchecked` is the way out, once you have looked.
