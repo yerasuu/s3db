@@ -52,15 +52,6 @@ pub struct S3Params {
     /// either way.
     #[serde(default)]
     pub allow_insecure_http: bool,
-    /// Has no effect, and is only accepted so that a config that sets it still loads.
-    ///
-    /// It let entries and blobs be deleted with a plain request on an endpoint that
-    /// ignores `If-Match` on `DELETE` (R2, MinIO), at the cost of losing a write that
-    /// landed right before. There the object is now replaced, with `If-Match`, by a marker
-    /// of 20 bytes that this driver takes for no object, which loses none and needs no
-    /// permission.
-    #[serde(default)]
-    pub allow_unconditional_delete: bool,
 }
 
 impl S3Params {
@@ -75,15 +66,7 @@ impl S3Params {
             secret_access_key,
             path_style: false,
             allow_insecure_http: false,
-            allow_unconditional_delete: false,
         }
-    }
-
-    /// Sets [`Self::allow_unconditional_delete`], which has no effect.
-    #[must_use]
-    pub fn with_allow_unconditional_delete(mut self, allow_unconditional_delete: bool) -> Self {
-        self.allow_unconditional_delete = allow_unconditional_delete;
-        self
     }
 }
 
@@ -97,7 +80,6 @@ impl std::fmt::Debug for S3Params {
             .field("secret_access_key", &"REDACTED")
             .field("path_style", &self.path_style)
             .field("allow_insecure_http", &self.allow_insecure_http)
-            .field("allow_unconditional_delete", &self.allow_unconditional_delete)
             .finish()
     }
 }
@@ -117,9 +99,6 @@ pub struct R2Params {
     pub account_id: String,
     pub access_key_id: String,
     pub secret_access_key: Secret,
-    /// Has no effect: see [`S3Params::allow_unconditional_delete`].
-    #[serde(default)]
-    pub allow_unconditional_delete: bool,
 }
 
 impl R2Params {
@@ -134,15 +113,7 @@ impl R2Params {
             account_id: account_id.into(),
             access_key_id: access_key_id.into(),
             secret_access_key,
-            allow_unconditional_delete: false,
         }
-    }
-
-    /// Sets [`Self::allow_unconditional_delete`], which has no effect.
-    #[must_use]
-    pub fn with_allow_unconditional_delete(mut self, allow_unconditional_delete: bool) -> Self {
-        self.allow_unconditional_delete = allow_unconditional_delete;
-        self
     }
 }
 
@@ -153,7 +124,6 @@ impl std::fmt::Debug for R2Params {
             .field("account_id", &self.account_id)
             .field("access_key_id", &self.access_key_id)
             .field("secret_access_key", &"REDACTED")
-            .field("allow_unconditional_delete", &self.allow_unconditional_delete)
             .finish()
     }
 }

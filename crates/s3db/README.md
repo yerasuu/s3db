@@ -47,8 +47,8 @@ the default encryption.
 
 | `driver` | Params |
 |---|---|
-| `s3` | `S3Params { bucket, region, endpoint_url, access_key_id, secret_access_key, path_style, allow_insecure_http, allow_unconditional_delete }`, the last one without effect |
-| `r2` | `R2Params { bucket, account_id, access_key_id, secret_access_key, allow_unconditional_delete }`, the last one without effect |
+| `s3` | `S3Params { bucket, region, endpoint_url, access_key_id, secret_access_key, path_style, allow_insecure_http }` |
+| `r2` | `R2Params { bucket, account_id, access_key_id, secret_access_key }` |
 | `local` | `LocalParams { bucket, engine }` — a filesystem directory, `engine = "redb"` (single file, real ACID CAS, shareable between processes) or `"files"`, deprecated but still the default when omitted |
 
 `s3` and `r2` check once per backend, on the first delete that needs it, that the endpoint honours `If-Match` on `DELETE`. They write, and then remove, one small object under `.conf/s3-delete-probe/`, so the credentials should have access to that prefix. AWS S3 general purpose buckets honour the condition, and so did RustFS 1.1.0 when tried. MinIO (RELEASE.2025-10-15) ignores it, and Cloudflare doesn't list it as supported on R2.

@@ -43,9 +43,8 @@ let r2 = R2Params::new("b", "account", "k", "s".to_string().into());
 | `endpoint_url` | none (AWS) | for another S3-compatible server |
 | `path_style` | `false` | path-style addressing |
 | `allow_insecure_http` | `false` | required for an `http://` endpoint |
-| `allow_unconditional_delete` | `false` | no effect; accepted so that a config that sets it loads |
 
-`r2` takes `bucket`, `account_id`, `access_key_id`, `secret_access_key` and `allow_unconditional_delete` (no effect).
+`r2` takes `bucket`, `account_id`, `access_key_id` and `secret_access_key`.
 
 ### `local` parameters and engines
 

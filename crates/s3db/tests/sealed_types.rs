@@ -23,7 +23,7 @@ fn parsed(text: &str) -> serde_json::Value {
 #[test]
 fn the_constructors_build_what_a_minimal_config_file_does() {
     let s3 = S3Params::new("b", "AKIA", "s3cret".to_string().into());
-    assert!(!s3.allow_insecure_http && !s3.path_style && !s3.allow_unconditional_delete);
+    assert!(!s3.allow_insecure_http && !s3.path_style);
     assert_eq!(
         as_json(BackendConfig::S3(s3)),
         parsed("driver = 's3'\nbucket = 'b'\naccess_key_id = 'AKIA'\nsecret_access_key = 's3cret'")
@@ -34,24 +34,6 @@ fn the_constructors_build_what_a_minimal_config_file_does() {
         as_json(BackendConfig::R2(r2)),
         parsed(
             "driver = 'r2'\nbucket = 'b'\naccount_id = 'account'\naccess_key_id = 'AKIA'\nsecret_access_key = 's3cret'"
-        )
-    );
-
-    let s3 = S3Params::new("b", "AKIA", "s3cret".to_string().into()).with_allow_unconditional_delete(true);
-    assert_eq!(
-        as_json(BackendConfig::S3(s3)),
-        parsed(
-            "driver = 's3'\nbucket = 'b'\naccess_key_id = 'AKIA'\nsecret_access_key = 's3cret'\n\
-             allow_unconditional_delete = true"
-        )
-    );
-    let r2 = R2Params::new("b", "account", "AKIA", "s3cret".to_string().into());
-    assert!(!r2.allow_unconditional_delete);
-    assert_eq!(
-        as_json(BackendConfig::R2(r2.with_allow_unconditional_delete(true))),
-        parsed(
-            "driver = 'r2'\nbucket = 'b'\naccount_id = 'account'\naccess_key_id = 'AKIA'\n\
-             secret_access_key = 's3cret'\nallow_unconditional_delete = true"
         )
     );
 

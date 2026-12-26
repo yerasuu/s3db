@@ -107,11 +107,6 @@ struct Fake {
 
 impl Fake {
     async fn start(endpoint: Endpoint) -> (Arc<Fake>, Arc<dyn Backend>) {
-        Self::start_with(endpoint, "").await
-    }
-
-    /// `settings` is what a config file adds to the connection's own keys.
-    async fn start_with(endpoint: Endpoint, settings: &str) -> (Arc<Fake>, Arc<dyn Backend>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let fake = Arc::new(Fake {
@@ -128,15 +123,15 @@ impl Fake {
                 tokio::spawn(Arc::clone(&accepting).serve(socket));
             }
         });
-        let backend = fake.connect(settings);
+        let backend = fake.connect();
         (fake, backend)
     }
 
-    fn connect(&self, settings: &str) -> Arc<dyn Backend> {
+    fn connect(&self) -> Arc<dyn Backend> {
         let addr = self.addr;
         let config: BackendConfig = toml::from_str(&format!(
             "driver = 's3'\nbucket = 'b'\naccess_key_id = 'AKIDEXAMPLE'\nsecret_access_key = 'secret'\n\
-             endpoint_url = 'http://{addr}'\npath_style = true\nallow_insecure_http = true\n{settings}"
+             endpoint_url = 'http://{addr}'\npath_style = true\nallow_insecure_http = true"
         ))
         .unwrap();
         build_backend(&config).unwrap()
@@ -1464,8 +1459,6 @@ async fn the_shell_leaves_nothing_of_its_own_in_the_spool() {
     assert!(ok, "{applied}");
 }
 
-/// Has no effect any more.
-const PLAIN_DELETES: &str = "allow_unconditional_delete = true";
 static USERS: Collection = Collection::new("users");
 const ENTRY: &str = "users/a.json";
 
@@ -1474,8 +1467,8 @@ fn test_cipher() -> Cipher {
 }
 
 /// `endpoint` with `users/a` holding 1.
-async fn one_user(endpoint: Endpoint, settings: &str) -> (Arc<Fake>, RetryBackend, Cipher) {
-    let (fake, s3) = Fake::start_with(endpoint, settings).await;
+async fn one_user(endpoint: Endpoint) -> (Arc<Fake>, RetryBackend, Cipher) {
+    let (fake, s3) = Fake::start(endpoint).await;
     let (s3, cipher) = (retrying(s3), test_cipher());
     assert_eq!(USERS.put(&s3, &cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
     (fake, s3, cipher)
@@ -1488,25 +1481,23 @@ async fn user(s3: &dyn Backend, cipher: &Cipher) -> Option<u32> {
 #[tokio::test]
 async fn an_entry_is_deleted_without_conditional_deletes() {
     for endpoint in [Endpoint::DeletesAnyway, Endpoint::RefusesConditionalDelete] {
-        for settings in ["", PLAIN_DELETES] {
-            let (fake, s3, cipher) = one_user(endpoint, settings).await;
-            let state = USERS.delete(&s3, &cipher, "a").await.unwrap();
-            assert_eq!(state, PurgeState::Purged);
-            assert_eq!(user(&s3, &cipher).await, None);
-            assert_eq!(USERS.list_names(&s3).await.unwrap(), Vec::<String>::new());
-            USERS.restore::<u32>(&s3, &cipher, "a").await.unwrap();
-            assert_eq!(user(&s3, &cipher).await, Some(1));
-            assert_eq!(
-                USERS.delete_without_archive(&s3, &cipher, "a").await.unwrap(),
-                PurgeState::Purged
-            );
-            assert_eq!(user(&s3, &cipher).await, None);
-            assert_eq!(
-                fake.count(&format!("DELETE {ENTRY}")),
-                0,
-                "a plain one can lose a write"
-            );
-        }
+        let (fake, s3, cipher) = one_user(endpoint).await;
+        let state = USERS.delete(&s3, &cipher, "a").await.unwrap();
+        assert_eq!(state, PurgeState::Purged);
+        assert_eq!(user(&s3, &cipher).await, None);
+        assert_eq!(USERS.list_names(&s3).await.unwrap(), Vec::<String>::new());
+        USERS.restore::<u32>(&s3, &cipher, "a").await.unwrap();
+        assert_eq!(user(&s3, &cipher).await, Some(1));
+        assert_eq!(
+            USERS.delete_without_archive(&s3, &cipher, "a").await.unwrap(),
+            PurgeState::Purged
+        );
+        assert_eq!(user(&s3, &cipher).await, None);
+        assert_eq!(
+            fake.count(&format!("DELETE {ENTRY}")),
+            0,
+            "a plain one can lose a write"
+        );
     }
 }
 
@@ -1515,17 +1506,15 @@ async fn an_entry_is_deleted_without_conditional_deletes() {
 #[tokio::test]
 async fn a_value_stored_right_before_its_entry_is_deleted_is_not_lost() {
     for (endpoint, request) in [(Endpoint::Aws, "DELETE"), (Endpoint::DeletesAnyway, "PUT")] {
-        for settings in ["", PLAIN_DELETES] {
-            let (fake, s3, cipher) = one_user(endpoint, settings).await;
-            let newer = cipher.seal(ENTRY, b"\x02", CompressionStrategy::None).unwrap();
-            fake.next(&format!("{request} {ENTRY}"), Mishap::Write(newer));
-            assert_eq!(USERS.delete(&s3, &cipher, "a").await.unwrap(), PurgeState::Purged);
-            assert_eq!(user(&s3, &cipher).await, None);
-            let versions = USERS.list_versions(&s3, "a").await.unwrap();
-            assert_eq!(versions.len(), 2, "both values were archived: {versions:?}");
-            USERS.restore::<u32>(&s3, &cipher, "a").await.unwrap();
-            assert_eq!(user(&s3, &cipher).await, Some(2));
-        }
+        let (fake, s3, cipher) = one_user(endpoint).await;
+        let newer = cipher.seal(ENTRY, b"\x02", CompressionStrategy::None).unwrap();
+        fake.next(&format!("{request} {ENTRY}"), Mishap::Write(newer));
+        assert_eq!(USERS.delete(&s3, &cipher, "a").await.unwrap(), PurgeState::Purged);
+        assert_eq!(user(&s3, &cipher).await, None);
+        let versions = USERS.list_versions(&s3, "a").await.unwrap();
+        assert_eq!(versions.len(), 2, "both values were archived: {versions:?}");
+        USERS.restore::<u32>(&s3, &cipher, "a").await.unwrap();
+        assert_eq!(user(&s3, &cipher).await, Some(2));
     }
 }
 
@@ -1552,7 +1541,7 @@ async fn a_blob_stored_right_before_the_older_one_is_deleted_leaves_no_parts() {
 /// Sent again after a lost reply, it finds its own marker.
 #[tokio::test]
 async fn a_delete_without_a_reply_is_settled_by_looking() {
-    let (fake, s3, cipher) = one_user(Endpoint::DeletesAnyway, "").await;
+    let (fake, s3, cipher) = one_user(Endpoint::DeletesAnyway).await;
     fake.next(&format!("PUT {ENTRY}"), Mishap::LoseReply);
     assert_eq!(USERS.delete(&s3, &cipher, "a").await.unwrap(), PurgeState::Purged);
     assert_eq!(user(&s3, &cipher).await, None);
@@ -1588,7 +1577,7 @@ async fn blobs_and_expired_entries_are_deleted_without_conditional_deletes() {
 /// An entry written again just as it expires isn't the one that was due.
 #[tokio::test]
 async fn an_entry_written_right_before_it_expires_is_not_deleted_unseen() {
-    let (fake, s3, cipher) = one_user(Endpoint::DeletesAnyway, "").await;
+    let (fake, s3, cipher) = one_user(Endpoint::DeletesAnyway).await;
     let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
     set_expiry(&s3, &cipher, &USERS, "a", past).await.unwrap();
     let newer = cipher.seal(ENTRY, b"\x02", CompressionStrategy::None).unwrap();
@@ -1609,7 +1598,7 @@ async fn an_entry_written_right_before_it_expires_is_not_deleted_unseen() {
 /// something stays there.
 #[tokio::test]
 async fn a_direct_conditional_delete_is_still_refused() {
-    let (fake, s3) = Fake::start_with(Endpoint::DeletesAnyway, PLAIN_DELETES).await;
+    let (fake, s3) = Fake::start(Endpoint::DeletesAnyway).await;
     let current = fake.store("k", b"v");
     assert!(s3.delete_cas("k", &current).await.is_err());
     assert_eq!(fake.count("DELETE k") + fake.count("PUT k"), 0);
@@ -1647,7 +1636,7 @@ async fn an_index_is_rebalanced_on_every_endpoint() {
 /// Refused by an older release, which left it owed.
 #[tokio::test]
 async fn a_delete_an_older_release_could_not_make_is_finished() {
-    let (fake, s3, cipher) = one_user(Endpoint::DeletesAnyway, "").await;
+    let (fake, s3, cipher) = one_user(Endpoint::DeletesAnyway).await;
     let etag = s3.get(ENTRY).await.unwrap().1.unwrap();
     let owed = serde_json::json!({"deleted_at_ms": 1, "purge_state": "Pending", "restore_etag": etag});
     let put = put_json(&s3, "users/.deleted/a.json", &owed, None, &cipher).await;

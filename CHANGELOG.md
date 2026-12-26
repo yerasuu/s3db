@@ -1500,9 +1500,6 @@ These compile and then do something else. Check each one that applies.
   something is missing: the file, the bytes, and how many acknowledged writes were
   there if the log says. It changes nothing in the log. A write lost in a gap may
   have replaced or deleted any of the rows returned.
-- `S3Params::allow_unconditional_delete` and `R2Params::allow_unconditional_delete` are
-  accepted and have no effect: nothing has to be allowed for entries and blobs to be deleted
-  on R2 and MinIO.
 - The REST browser answers 400, 404, 409 or 503 when the class of a failure
   (`ErrorKind`) says so, instead of 500 for every one. The body stays a fixed
   text that names nothing stored.
