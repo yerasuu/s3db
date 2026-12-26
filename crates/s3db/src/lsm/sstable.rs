@@ -92,6 +92,12 @@ pub(crate) fn uploaded_at_ms(root: &str, key: &str) -> Option<u64> {
     millis.parse().ok()
 }
 
+/// Whether `key` is one [`new_object_key`] could have made for `root`. Every
+/// release has named them the same way.
+pub(crate) fn is_object_key(root: &str, key: &str) -> bool {
+    uploaded_at_ms(root, key).is_some()
+}
+
 /// A block's AAD -- binds a sealed block to this exact SSTable key and its
 /// position among that key's blocks.
 fn block_aad(sstable_key: &str, block_idx: usize) -> String {

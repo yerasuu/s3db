@@ -20,9 +20,13 @@
 //! no object uploaded before the change and missing from it can ever become
 //! live -- which is what lets [`super::compactor`] delete such orphans without
 //! knowing whether whoever uploaded them is still running.
+//!
+//! What it lists gets read as rows of the table and deleted once merged, so
+//! `load`, the only way to read one, refuses keys that aren't this table's.
 
 use super::LsmKey;
 use super::secondary_index::prefix_successor;
+use super::sstable;
 use super::table::MAX_KEY_BYTES;
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
@@ -107,8 +111,27 @@ fn manifest_key(root: &str) -> String {
 
 /// Reads the current manifest (or an empty default plus `None` if a table
 /// has never flushed anything yet — a fresh table isn't an error).
+///
+/// Fails on one that lists anything but SSTables of this table. Without
+/// encryption anyone who can write to the bucket can store any manifest, and
+/// one naming the SSTables of another table would have a compaction of this one
+/// take their rows and delete them. The prefix alone doesn't tell: another
+/// table's root may be under `{root}/sst/`.
 pub(crate) async fn load(backend: &dyn Backend, cipher: &Cipher, root: &str) -> Result<(Manifest, Option<String>)> {
-    get_cached_record(backend, &manifest_key(root), cipher).await
+    let key = manifest_key(root);
+    let (manifest, etag) = get_cached_record::<Manifest>(backend, &key, cipher).await?;
+    if let Some(foreign) = manifest
+        .sstables
+        .iter()
+        .find(|entry| !sstable::is_object_key(root, &entry.key))
+    {
+        crate::error::fail!(
+            Corrupt,
+            "{key} lists {:?}, which can't be an SSTable of this table",
+            foreign.key
+        );
+    }
+    Ok((manifest, etag))
 }
 
 /// [`load`] for a writer that knows the table has had `flushes` of them: fails on

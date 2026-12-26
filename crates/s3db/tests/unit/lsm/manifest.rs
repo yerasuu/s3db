@@ -9,9 +9,13 @@ fn test_cipher() -> Cipher {
     Cipher::derive("test passphrase", &[6u8; crate::cipher::SALT_LEN]).unwrap()
 }
 
-fn entry(key: &str) -> ManifestEntry {
+fn sstable_key(root: &str, n: u64) -> String {
+    format!("{root}/sst/{n}-0123456789abcdef.sst")
+}
+
+fn entry(root: &str, n: u64) -> ManifestEntry {
     ManifestEntry {
-        key: key.to_string(),
+        key: sstable_key(root, n),
         min_key: b"a".to_vec(),
         max_key: b"z".to_vec(),
         byte_len: 100,
@@ -43,9 +47,9 @@ async fn load_of_a_table_that_never_flushed_is_empty_not_an_error() {
 async fn append_then_load_sees_the_new_entry() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = (test_backend(dir.path()), test_cipher());
-    append(&backend, &cipher, "t", entry("t/sst/1.sst")).await.unwrap();
+    append(&backend, &cipher, "t", entry("t", 1)).await.unwrap();
     let (manifest, etag) = load(&backend, &cipher, "t").await.unwrap();
-    assert_eq!(manifest.sstables, vec![entry("t/sst/1.sst")]);
+    assert_eq!(manifest.sstables, vec![entry("t", 1)]);
     assert!(etag.is_some());
 }
 
@@ -53,19 +57,19 @@ async fn append_then_load_sees_the_new_entry() {
 async fn appending_twice_keeps_both_entries_in_flush_order() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = (test_backend(dir.path()), test_cipher());
-    append(&backend, &cipher, "t", entry("t/sst/1.sst")).await.unwrap();
-    append(&backend, &cipher, "t", entry("t/sst/2.sst")).await.unwrap();
+    append(&backend, &cipher, "t", entry("t", 1)).await.unwrap();
+    append(&backend, &cipher, "t", entry("t", 2)).await.unwrap();
     let (manifest, _) = load(&backend, &cipher, "t").await.unwrap();
     assert_eq!(manifest.sstables.len(), 2);
-    assert_eq!(manifest.sstables[0].key, "t/sst/1.sst");
-    assert_eq!(manifest.sstables[1].key, "t/sst/2.sst");
+    assert_eq!(manifest.sstables[0].key, sstable_key("t", 1));
+    assert_eq!(manifest.sstables[1].key, sstable_key("t", 2));
 }
 
 #[tokio::test]
 async fn two_tables_with_different_roots_have_independent_manifests() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = (test_backend(dir.path()), test_cipher());
-    append(&backend, &cipher, "a", entry("a/sst/1.sst")).await.unwrap();
+    append(&backend, &cipher, "a", entry("a", 1)).await.unwrap();
     let (manifest_a, _) = load(&backend, &cipher, "a").await.unwrap();
     let (manifest_b, _) = load(&backend, &cipher, "b").await.unwrap();
     assert_eq!(manifest_a.sstables.len(), 1);

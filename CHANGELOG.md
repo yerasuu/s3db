@@ -457,6 +457,15 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   - A stray object right under `.parts/a/b/` no longer makes `put`, `delete` or an
     orphan sweep of `a` remove the parts of `a/b`.
 
+- LSM tables: a `{root}/MANIFEST.json` that lists anything but SSTables of its own table
+  is now `ErrorKind::Corrupt`, in `Table::open` and in every read, flush and compaction.
+  In a bucket without encryption, whoever can write to it could store one: reads of a
+  table then returned the rows of another, and its next compaction took them over and
+  deleted the SSTables of the other.
+  - Without encryption, a table copied to another root along with its manifest did open,
+    reading the SSTables of the original, and compacting the copy deleted them. Such a
+    copy is refused too: change the keys in its manifest to its own.
+
 ### Backups
 
 - `restore_collection` no longer reports a finished restore as failed when only the
