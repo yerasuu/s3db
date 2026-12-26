@@ -11,6 +11,7 @@ use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::index::Segment;
 use crate::payload::{get_record, put_json};
+use crate::spool::without_replay;
 use anyhow::Result;
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -126,7 +127,9 @@ pub async fn backup_blobs(
         entity_count: written.len(),
         ..BackupManifest::default()
     };
-    if put_json(dest_backend, &manifest_key, &manifest, None, dest_cipher).await? == Cas::Conflict {
+    // Late, it would finish a backup that failed.
+    let written = without_replay(put_json(dest_backend, &manifest_key, &manifest, None, dest_cipher));
+    if written.await? == Cas::Conflict {
         return Err(already_used(backup_id, blobs.prefix()));
     }
     Ok(manifest)

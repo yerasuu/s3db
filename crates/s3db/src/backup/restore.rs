@@ -17,6 +17,7 @@ use crate::collection::Tombstone;
 use crate::payload::{delete_confirmed, delete_unchanged, get_cached_record, get_record, list_all_keys, put_json};
 use crate::record_format::RecordFormat;
 use crate::record_keys::hashed_prefix;
+use crate::spool::without_replay;
 use crate::ttl;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -242,6 +243,17 @@ async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_i
 /// restore with that version. Also if it wrote the time of one of these versions in
 /// `collection`, which is only found halfway and is left as it is.
 pub async fn restore_collection(
+    source: Source<'_>,
+    destination: Destination<'_>,
+    collection: &Collection,
+    backup_id: &str,
+    options: RestoreOptions,
+) -> Result<RestoreReport> {
+    // All of it: an entry written late would come back after `abandon_restore`.
+    without_replay(copy_back(source, destination, collection, backup_id, options)).await
+}
+
+async fn copy_back(
     source: Source<'_>,
     destination: Destination<'_>,
     collection: &Collection,

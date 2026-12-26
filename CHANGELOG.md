@@ -548,6 +548,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   - `migrate::baseline`, `abandon_migration`, `migrate_entries` and `migrate_history`. After an
     `abandon_migration` that had failed, the next run transformed again the entries already
     migrated.
+  - `backup_collection`, `backup_blobs`, `restore_collection` and `restore_blobs`. A failed
+    backup became a finished one, and a restore that had never begun was found unfinished, so
+    the next one wrote over existing entries without `OnExisting::Overwrite`.
   - `Blob::put`: its manifest could land after `sweep_orphan_parts` had removed its parts, in
     place of a blob that was whole.
 
