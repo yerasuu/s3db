@@ -1311,6 +1311,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   deletes one that can be read, or whose snapshot may still be open. Call it with
   every key the bucket has: a lease of v0.7.1 or older that only lacks its key looks
   like a damaged one.
+- `Collection::update_existing` changes an entry only if it is there: `None` if it isn't,
+  or if it is deleted meanwhile. `Collection::update` creates it from the default, and so
+  brings back, nearly blank, one that somebody has just deleted.
 - `cas_backoff(attempt)` waits as `Collection::update` does between tries, for a
   compare-and-swap loop of your own.
 - `s3db::Entity`, the trait `#[derive(Entity)]` implements, for code generic over

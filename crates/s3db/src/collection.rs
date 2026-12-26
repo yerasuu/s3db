@@ -12,8 +12,8 @@ use crate::history_times::{TimeRecord, dated_version};
 use crate::migrate::rewrites::{Deleted, Lineage, lineage};
 use crate::naming::{ensure_creatable, validate_path};
 use crate::payload::{
-    decode, delete_confirmed, encode, get_cached_record, get_json, get_record_or_default, list_all_keys, open_json,
-    open_record, put_json,
+    decode, delete_confirmed, encode, get_cached_record, get_json, get_json_uncached, get_record_or_default,
+    list_all_keys, open_json, open_record, put_json,
 };
 use crate::record_format::{RecordFormat, decode_readable, ensure_known};
 use crate::record_keys::{self, Found};
@@ -307,9 +307,10 @@ pub(crate) const UPDATE_BASE_BACKOFF: std::time::Duration = std::time::Duration:
 /// that starts at 10 ms, doubles with each `attempt` (the first is 0) and stays at
 /// 1.28 s.
 ///
-/// For a loop of the caller's own, where [`Collection::update`] doesn't fit because
-/// deriving the next value takes more than the stored one. Writers that lost to the
-/// same write and go again at once collide again.
+/// For a loop of the caller's own, where [`Collection::update`] and
+/// [`Collection::update_existing`] don't fit because deriving the next value takes
+/// more than the stored one. Writers that lost to the same write and go again at once
+/// collide again.
 ///
 /// ```
 /// use s3db::{Backend, Cas, Cipher, Collection, MAX_UPDATE_ATTEMPTS, cas_backoff};
@@ -2039,7 +2040,8 @@ impl Collection {
     /// A missing entry is `T::default()`, and the first attempt writes with
     /// `expected_etag: None` ("must not exist yet"). So this is an upsert:
     /// `mutate` sees either the stored value or the default, and can tell
-    /// them apart by whatever field of `T` distinguishes them.
+    /// them apart by whatever field of `T` distinguishes them. For a change that
+    /// makes no sense without the entry there is [`Self::update_existing`].
     ///
     /// **`mutate` must be a pure function of the value it's handed.** It is
     /// called once per attempt, always against a freshly read value, and
@@ -2071,6 +2073,76 @@ impl Collection {
         F: FnMut(&mut T) -> Result<Update>,
     {
         update_at_key(backend, cipher, &self.key(name)?, Some((self, name)), mutate).await
+    }
+
+    /// [`Self::update`] for an entry that has to exist already: `None`, with nothing
+    /// written, if it doesn't, and `mutate` isn't called.
+    ///
+    /// [`Self::update`] takes a missing entry for the default and stores it, so a change
+    /// that races the delete of its entry brings back one that only has what was changed.
+    /// This one never creates: an entry deleted between its read and its write stays
+    /// deleted.
+    ///
+    /// ```
+    /// use s3db::{Backend, Cipher, Collection, Update};
+    ///
+    /// const MIRRORS: Collection = Collection::new("mirrors");
+    ///
+    /// #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+    /// struct Mirror {
+    ///     url: String,
+    ///     last_error: Option<String>,
+    /// }
+    ///
+    /// /// `false` if there is no such mirror.
+    /// async fn clear_error(backend: &dyn Backend, cipher: &Cipher, id: &str) -> anyhow::Result<bool> {
+    ///     let updated = MIRRORS
+    ///         .update_existing(backend, cipher, id, |mirror: &mut Mirror| {
+    ///             Ok(match mirror.last_error.take() {
+    ///                 Some(_) => Update::Write,
+    ///                 None => Update::Keep,
+    ///             })
+    ///         })
+    ///         .await?;
+    ///     Ok(updated.is_some())
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::update`]. What `mutate` returns comes back as it is.
+    pub async fn update_existing<T, F>(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+        mut mutate: F,
+    ) -> Result<Option<T>>
+    where
+        T: Clone + Serialize + DeserializeOwned + Default,
+        F: FnMut(&mut T) -> Result<Update>,
+    {
+        let key = self.key(name)?;
+        for attempt in 0..MAX_UPDATE_ATTEMPTS {
+            let (mut stored, mut etag) = get_json::<T>(backend, &key, cipher).await?;
+            if etag.is_none() {
+                // A cache may still remember as absent an entry created since.
+                (stored, etag) = get_json_uncached::<T>(backend, &key, cipher).await?;
+            }
+            let Some(etag) = etag else { return Ok(None) };
+            let mut next = stored.clone();
+            if mutate(&mut next)? == Update::Keep {
+                return Ok(Some(stored));
+            }
+            match self.put(backend, cipher, name, &next, Some(&etag)).await? {
+                Cas::Ok => return Ok(Some(next)),
+                Cas::Conflict => cas_backoff(attempt).await,
+            }
+        }
+        crate::error::fail!(
+            Conflict,
+            "update_existing: too many CAS conflicts on {key} (gave up after {MAX_UPDATE_ATTEMPTS} attempts)"
+        )
     }
 
     /// Every name currently stored, in ascending name order.
