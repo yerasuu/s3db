@@ -105,6 +105,8 @@ Neither engine is for a directory shared between machines (NFS and the like).
 - Path components are limited by the filesystem (usually 255 bytes).
 - Versions are kept in `<key>.s3dbrev`. A damaged one makes the object unreadable (`ErrorKind::Corrupt`) until
   repaired with `LocalBackend::repair_counters` or `s3db-inspect repair-counters --apply`.
+- A write whose future is dropped, or whose process dies, is stored whole or not at all. In the second case the old
+  value may have a new etag: a `put_cas` with the one from before is then a `Cas::Conflict`, so read again.
 
 ## Conditional deletes
 

@@ -17,20 +17,15 @@
 //! shared/clustered setup. Don't point two separate machines at the same
 //! NFS-mounted root and expect the same safety S3/R2 give.
 //!
-//! The version counter is also its own crash hazard: `put_cas` writes the
-//! body and the counter as two *separate* atomic files
-//! ([`FilesBackend::put_cas`], not one transaction). A concurrent `get`
-//! can no longer observe that tear *live* — every read now takes the same
-//! `<key>.s3dblock` in shared mode, so it waits out an in-flight `put_cas`
-//! rather than racing it (see [`lock_key`]'s own doc for exactly what this
-//! does and doesn't cover). What no lock can fix: a process that crashes
-//! between the two writes leaves the new body readable under the old etag
-//! until the next successful write on that key happens to resync them —
-//! there is no lock left to wait on once the holder is dead. `RedbBackend`
-//! doesn't have this window at all — body and version commit together, one
-//! transaction, always. See [`crate::local::redb_backend`] for the
-//! alternative that replaces all of this hand-rolled CAS with a real
-//! embedded transaction engine.
+//! `put_cas` writes the body and the counter as two *separate* files, not in one
+//! transaction. No read or write sees the state in between, since they all take the
+//! `<key>.s3dblock`. A process that dies there does leave it, and so the counter goes
+//! first: what is left is the old body under a version that nobody has seen, never a new
+//! body under the version of the old one (see [`FilesBackend::store`]). Releases up to
+//! 0.7.1 wrote the body first, and nothing tells an object that one of them left like that.
+//!
+//! No call is cut in the middle of a change by dropping its future either: see
+//! [`in_one_step`].
 //!
 //! Deleting a key removes its counter with it, so the version it had is
 //! first folded into one bucket-wide floor ([`FLOOR_KEY`]) that every later
@@ -38,12 +33,13 @@
 //! counter left behind per deleted key, because an older version reads such a
 //! leftover as "this key exists" and would refuse to create it ever again.
 //!
-//! An object can also be there without a counter: a process died between creating the
-//! one and the other, or the counter was lost, or not copied along with the directory.
-//! Its etag is then made from its body (see [`unnumbered_etag`]). With none it would
-//! read as absent, and be created over, left out of a backup or taken for deleted. The
-//! next write gives it a counter. After a crash that makes it what any store has when
-//! the answer to a create is lost: an object that whoever was creating it may not know of.
+//! An object can also be there without a counter: a process of a release up to 0.7.1 died
+//! between creating the one and the other, or the counter was lost, or not copied along
+//! with the directory. Its etag is then made from its body (see [`unnumbered_etag`]). With
+//! none it would read as absent, and be created over, left out of a backup or taken for
+//! deleted. The next write gives it a counter. After a crash that makes it what any store
+//! has when the answer to a create is lost: an object that whoever was creating it may not
+//! know of.
 //!
 //! Sharing one tree between objects and bookkeeping means not every string can
 //! be a key here: one that names a sidecar or a temporary file, or that spells
@@ -543,6 +539,42 @@ impl FilesBackend {
         }
     }
 
+    /// Stores what `fill` writes as the body of `key`, under `version`, and lets go of its
+    /// lock.
+    ///
+    /// The counter goes first. Whatever ends the process in between, or fails, then leaves
+    /// the old body under a new version, which only costs whoever read it a conflict. The
+    /// other way round it would be the new body under the old version, and a writer who
+    /// had read the old one would replace the new one without knowing.
+    async fn store(
+        &self,
+        key: &str,
+        fill: impl FnOnce(&mut File) -> std::io::Result<()> + Send + 'static,
+        version: u64,
+        lock_file: File,
+    ) -> Result<()> {
+        let data_path = self.data_path(key);
+        let rev_path = self.rev_path(key);
+        let staged = {
+            let data_path = data_path.clone();
+            // A step of its own, so that a dropped call stores nothing it was still copying:
+            // the caller may go on to change the file that comes from.
+            in_one_step(move || stage(&data_path, fill)).await?
+        };
+        let in_the_way = directory_in_the_way(key);
+        in_one_step(move || {
+            // Would only fail once the counter is there.
+            if data_path.is_dir() {
+                return Err(clash_for_good(in_the_way));
+            }
+            replace_file(&rev_path, version.to_string().as_bytes())?;
+            put_in_place(staged, &data_path)?;
+            drop(lock_file);
+            Ok(())
+        })
+        .await
+    }
+
     /// Removes a key's body and counter, body first (see [`Self::delete_cas`]), and lets go
     /// of its lock.
     async fn remove_files(&self, key: &str, lock_file: File) -> Result<()> {
@@ -939,55 +971,6 @@ fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
     put_in_place(stage(path, |file| file.write_all(bytes))?, path)
 }
 
-/// Writes `bytes` to `path` via a temp-file-then-rename so a reader never
-/// sees a half-written file.
-async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().context("local storage path has no parent directory")?;
-    create_dir_private(dir)?;
-    let tmp_path = create_temp(dir)?.into_temp_path();
-    fs::write(&tmp_path, bytes)
-        .await
-        .with_context(|| format!("writing {}", tmp_path.display()))?;
-    // fsync before the rename: a cut halfway through must not leave a valid
-    // name pointing at half-written content.
-    let file = fs::File::open(&tmp_path)
-        .await
-        .with_context(|| format!("reopening {}", tmp_path.display()))?;
-    file.sync_all()
-        .await
-        .with_context(|| format!("syncing {}", tmp_path.display()))?;
-    drop(file);
-    move_into_place(tmp_path, path)?;
-    fsync_dir(dir)
-}
-
-/// Same discipline as [`write_atomic`], but streams `source`'s bytes into
-/// `path` (via `tokio::io::copy`) instead of taking them as an in-memory
-/// buffer — bounded memory regardless of `source`'s size.
-#[cfg(feature = "streaming")]
-async fn write_atomic_from_file(path: &Path, source: &Path) -> Result<()> {
-    let dir = path.parent().context("local storage path has no parent directory")?;
-    create_dir_private(dir)?;
-    let tmp_path = create_temp(dir)?.into_temp_path();
-    {
-        let mut src = fs::File::open(source)
-            .await
-            .with_context(|| format!("opening {}", source.display()))?;
-        let mut dst = fs::File::create(&tmp_path)
-            .await
-            .with_context(|| format!("writing {}", tmp_path.display()))?;
-        tokio::io::copy(&mut src, &mut dst)
-            .await
-            .with_context(|| format!("copying to {}", tmp_path.display()))?;
-        // fsync before the rename, same reasoning as `write_atomic`.
-        dst.sync_all()
-            .await
-            .with_context(|| format!("syncing {}", tmp_path.display()))?;
-    }
-    move_into_place(tmp_path, path)?;
-    fsync_dir(dir)
-}
-
 /// Opens (creating if missing) and locks `<key>.s3dblock`, serializing
 /// access to this one key — across processes on this machine (see module
 /// doc), and across tasks within this one. `exclusive` picks the mode: a
@@ -996,16 +979,6 @@ async fn write_atomic_from_file(path: &Path, source: &Path) -> Result<()> {
 /// to keep a writer from being mid-way through its own two-file update —
 /// concurrent readers don't conflict with each other, so they take the
 /// shared lock instead and never wait on one another.
-///
-/// This closes the *live* half of the two-file tear
-/// [`FilesBackend::put_cas`]'s own doc describes (a `get` racing a `put_cas`
-/// on the same key can no longer observe the new body under the old
-/// version, since it now waits for that `put_cas` to release the exclusive
-/// lock first). It does **not** close the crash-only half: a process that
-/// dies between the two writes releases the lock along with everything
-/// else, so the *next* reader still finds whatever the crash left, body and
-/// version out of sync — there is no lock that survives the holder dying.
-/// Only `RedbBackend`'s real transaction removes that window entirely.
 ///
 /// `flock` is a blocking syscall, and `fs4`'s tokio support only forwards
 /// to it directly rather than offloading it, so waiting for a contended
@@ -1154,9 +1127,8 @@ impl Backend for FilesBackend {
                 None => return Ok(Cas::Conflict),
             }
         };
-        let rev_path = self.rev_path(key);
-        let counter = read_rev(&rev_path).await?;
-        // A delete that died halfway leaves a counter with no body. `get`
+        let counter = read_rev(&self.rev_path(key)).await?;
+        // A delete or a creation that died halfway leaves a counter with no body. `get`
         // reports that key as missing, so it has to be possible to create it.
         let current_etag = match counter {
             Some(version) => exists(&self.data_path(key)).await?.then(|| version.to_string()),
@@ -1169,9 +1141,8 @@ impl Backend for FilesBackend {
             self.reserve(&batch).await?;
         }
         let next = self.version_after(key, counter).await?;
-        write_atomic(&self.data_path(key), &body).await?;
-        write_atomic(&rev_path, next.to_string().as_bytes()).await?;
-        drop(lock_file); // releases the flock
+        self.store(key, move |file| file.write_all(&body), next, lock_file)
+            .await?;
         Ok(Cas::Ok)
     }
 
@@ -1276,12 +1247,10 @@ impl Backend for FilesBackend {
         ensure_creatable(key)?;
         self.create_parents(key, &[]).await?;
         let lock_file = lock_key(&self.lock_path(key), true).await?;
-        let rev_path = self.rev_path(key);
-        let next = self.version_after(key, read_rev(&rev_path).await?).await?;
-        write_atomic_from_file(&self.data_path(key), source).await?;
-        write_atomic(&rev_path, next.to_string().as_bytes()).await?;
-        drop(lock_file);
-        Ok(())
+        let next = self.version_after(key, read_rev(&self.rev_path(key)).await?).await?;
+        let mut source = File::open(source).with_context(|| format!("opening {}", source.display()))?;
+        let copy = move |file: &mut File| std::io::copy(&mut source, file).map(|_| ());
+        self.store(key, copy, next, lock_file).await
     }
 
     #[cfg(feature = "streaming")]

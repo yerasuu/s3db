@@ -545,6 +545,16 @@ These compile and then do something else. Check each one that applies.
   - Now a step that has begun ends under its lock, whatever becomes of the call. So a
     dropped call either did nothing or did all of it.
 
+- `files` engine: a value could be replaced by a writer that had never seen it, without a
+  `Cas::Conflict`. A `put_cas` or `put_stream` that was dropped halfway, failed (a full
+  disk) or died with its process could leave the new value under the etag of the old one.
+  The etag now changes before the value, so what such a write can leave is the old value
+  under a new etag. Whoever holds the old etag then gets a `Cas::Conflict` though nothing
+  was written, and has to read again.
+  - A creation cut off there leaves nothing to be read, where it could leave its value
+    without a version counter.
+  - An object that 0.7.x already left like that can't be told from the others.
+
 - MinIO: an entry could be lost for good, without a warning, by rotating the key. MinIO
   stores an object below another one's key (`par.json/kid.json` next to `par.json`,
   whichever came first) and leaves it out of every listing. `reencrypt` said it was

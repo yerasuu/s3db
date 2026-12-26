@@ -13,6 +13,7 @@ use s3db::{
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
@@ -159,6 +160,145 @@ fn a_dropped_delete_never_deletes_a_later_version() {
         })
     });
     assert!(lost.is_empty(), "an acknowledged v2 was gone after a drop at {lost:?}");
+}
+
+#[test]
+fn a_dropped_put_never_replaces_a_later_version() {
+    let lost = steps_losing_v2(|db, etag| {
+        Box::pin(async move {
+            let _ = db.put_cas(KEY, b"dropped".to_vec(), Some(&etag)).await.unwrap();
+        })
+    });
+    assert!(lost.is_empty(), "an acknowledged v2 was gone after a drop at {lost:?}");
+}
+
+#[cfg(feature = "streaming")]
+#[test]
+fn a_dropped_put_stream_never_replaces_a_later_version() {
+    let source = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(source.path(), b"dropped").unwrap();
+    let lost = steps_losing_v2(|db, _| {
+        let source = source.path().to_path_buf();
+        Box::pin(async move { db.put_stream(KEY, &source).await.unwrap() })
+    });
+    assert!(lost.is_empty(), "an acknowledged v2 was gone after a drop at {lost:?}");
+}
+
+/// Drops the write of `v2` that `call` is at every step. The etag is the version: one etag
+/// with two bodies lets a writer that read the first replace the second without a conflict.
+fn assert_v2_never_has_the_etag_of_v1(call: impl Fn(Arc<FilesBackend>, String) -> Call) {
+    let mut torn = Vec::new();
+    for step in 0..MAX_STEPS {
+        let dir = tempfile::tempdir().unwrap();
+        let (slow, other) = runtimes();
+        let etag = at_v1(&other, dir.path());
+        if !drop_at(&slow, call(open(dir.path()), etag.clone()), step, |abandoned| {
+            abandoned.let_it_run()
+        }) {
+            assert!(torn.is_empty(), "v2 has the etag of v1 after a drop at {torn:?}");
+            return;
+        }
+        let (body, now) = other.block_on(open(dir.path()).get(KEY)).unwrap();
+        if body == b"v2" && now.as_deref() == Some(etag.as_str()) {
+            torn.push(step);
+        }
+    }
+    panic!("the call never ended");
+}
+
+#[test]
+fn a_dropped_put_never_leaves_its_body_under_the_old_etag() {
+    assert_v2_never_has_the_etag_of_v1(|db, etag| {
+        Box::pin(async move {
+            let _ = db.put_cas(KEY, b"v2".to_vec(), Some(&etag)).await.unwrap();
+        })
+    });
+}
+
+#[cfg(feature = "streaming")]
+#[test]
+fn a_dropped_put_stream_never_leaves_its_body_under_the_old_etag() {
+    let source = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(source.path(), b"v2").unwrap();
+    assert_v2_never_has_the_etag_of_v1(|db, _| {
+        let source = source.path().to_path_buf();
+        Box::pin(async move { db.put_stream(KEY, &source).await.unwrap() })
+    });
+}
+
+/// Whoever drops a `put_stream` may go on to change its file: that mustn't get stored.
+#[cfg(feature = "streaming")]
+#[test]
+fn a_dropped_put_stream_never_stores_what_its_file_became() {
+    let mut stored = Vec::new();
+    for step in 0..MAX_STEPS {
+        let dir = tempfile::tempdir().unwrap();
+        let (slow, other) = runtimes();
+        at_v1(&other, dir.path());
+        let source = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(source.path(), b"v2").unwrap();
+        let (db, path) = (open(dir.path()), source.path().to_path_buf());
+        let call = Box::pin(async move { db.put_stream(KEY, &path).await.unwrap() });
+        if !drop_at(&slow, call, step, |abandoned| {
+            std::fs::write(source.path(), b"something else").unwrap();
+            abandoned.let_it_run();
+        }) {
+            assert!(stored.is_empty(), "the file was stored as it was later: {stored:?}");
+            return;
+        }
+        let (body, _) = other.block_on(open(dir.path()).get(KEY)).unwrap();
+        if body != b"v1" && body != b"v2" {
+            stored.push(step);
+        }
+    }
+    panic!("the call never ended");
+}
+
+/// What is on disk at any moment is what a process that dies then leaves behind. Seen from
+/// outside, without the lock that keeps reads from it.
+#[test]
+fn a_new_body_is_never_on_disk_with_the_counter_of_the_old_one() {
+    const WRITES: usize = 100;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, other) = runtimes();
+    let db = open(dir.path());
+    let mut versions: Vec<u64> = Vec::new();
+    let write = |at: usize, etag: Option<String>| {
+        other.block_on(async {
+            let stored = db.put_cas(KEY, at.to_string().into_bytes(), etag.as_deref()).await;
+            assert_eq!(stored.unwrap(), Cas::Ok);
+            db.get(KEY).await.unwrap().1.unwrap()
+        })
+    };
+    let mut etag = write(0, None);
+    versions.push(etag.parse().unwrap());
+
+    let body_path = dir.path().join(KEY);
+    let counter_path = dir.path().join(format!("{KEY}.s3dbrev"));
+    let number = |path: &Path| std::fs::read_to_string(path).unwrap().parse::<u64>().unwrap();
+    let done = AtomicBool::new(false);
+    let seen = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let mut seen = Vec::new();
+            while !done.load(Ordering::SeqCst) {
+                // The body first: by the time the counter is read it can only have gone up.
+                let body = number(&body_path);
+                seen.push((body, number(&counter_path)));
+            }
+            seen
+        });
+        for at in 1..=WRITES {
+            etag = write(at, Some(etag.clone()));
+            versions.push(etag.parse().unwrap());
+        }
+        done.store(true, Ordering::SeqCst);
+        watcher.join().unwrap()
+    });
+    let torn = seen
+        .iter()
+        .filter(|(body, counter)| versions[usize::try_from(*body).unwrap()] > *counter)
+        .count();
+    assert_eq!(torn, 0, "of {} looks", seen.len());
 }
 
 /// Lets the abandoned step run once a transaction has committed, right before it writes
