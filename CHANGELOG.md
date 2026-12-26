@@ -21,16 +21,18 @@ differently. The sections further down give the detail.
    find the new tombstones, ignores what `migrate` and `reencrypt` record about their
    rewrites (so it can record a pending delete as done) and takes the time this release
    gives an archived version that had none for 1970, pruning it at once. Its `expire_due`
-   doesn't see the new deadlines. A `recover_pending` of 0.7.x still delivers a queued
-   change of `.conf/encryption.json` that had returned an error. Its transactions don't see
+   doesn't see the new deadlines. A `recover_pending` of 0.7.x still delivers what had
+   returned an error, a change of `.conf/encryption.json` included. Its transactions don't see
    the locks of long keys, and its LSM writers don't notice this release's.
    - With `CipherAlgorithm::Aes256Gcm`, upgrade the read-only processes first: they can't
      read what this release writes until they are upgraded. Then stop all the old
      writers and start the new ones.
 2. Run `recover_stale_updates` with 0.7.x if you use `run_update` with keys longer than 187 bytes.
 3. Don't try to empty the spool with 0.7.x first. After upgrading, run
-   `SpooledBackend::recover_pending` with 0.8.0: it delivers what 0.7.x queued, drops a
-   failed change of `.conf/encryption.json` and sets aside what can never be stored.
+   `SpooledBackend::recover_pending` with 0.8.0, before `sweep_orphan_parts`,
+   `sweep_all_orphan_parts` or `abandon_migration`: it delivers what 0.7.x queued, drops
+   the failed changes of state it can tell apart (see Security) and sets aside what can
+   never be stored.
 4. Flush, with the old release, any LSM table whose local log was written by v0.4.0 or
    older: this release refuses such a log.
 5. Finish, with the release that began it, a migration of v0.6.3 or older that was left
