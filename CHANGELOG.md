@@ -521,6 +521,21 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   on, and each call returns the error until you delete that record, which its message
   names. `txn::recover_stale` never went by that id.
 
+- A change of `.conf/encryption.json` that returned an error is no longer applied later.
+  `key_rotation::rotate`, `forget_key` and `forget_key_unchecked`,
+  `bootstrap::change_passphrase` and `migrate_unwrapped_meta`, and the setup of a new
+  bucket left their write in the spool (`SpooledBackend`, part of
+  `build_resilient_backend` on `s3`/`r2`), and a later `recover_pending` delivered it. The
+  bucket then changed its key and passphrase under a caller who had been told that it
+  hadn't, who could be locked out, or lost a retired key that was still in use.
+  - `recover_pending` drops such a write if v0.7.1 or older left it queued, with a warning
+    in the log, and counts it in `resolved`. **Stop every process of those releases that
+    shares the spool directory**: they still deliver it. If you missed a rotation or a
+    passphrase change after an error, check which passphrase opens the bucket, and make
+    the change again if you still want it.
+  - After such an error the change may still have been stored, if only the store's answer
+    was lost: keep both passphrases until the bucket has opened with one of them.
+
 ### Backups
 
 - `restore_collection` no longer reports a finished restore as failed when only the

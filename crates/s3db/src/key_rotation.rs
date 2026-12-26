@@ -618,6 +618,11 @@ async fn load_keyring(
 /// store [`KeyRing::fingerprint`] again afterwards. Fails, changing nothing, if
 /// another process rotated since `ring` was loaded (reload it first) or if the
 /// stored config doesn't authenticate.
+///
+/// Any other error is of the store. A [`crate::SpooledBackend`] doesn't queue what failed,
+/// so it is never applied later, but it may have been stored already if only the answer was
+/// lost: keep both passphrases until [`get_or_create_keyring`] has opened the bucket with
+/// one of them.
 pub async fn rotate(backend: &dyn Backend, ring: &mut KeyRing, new_passphrase: &str) -> Result<String> {
     // One key for every attempt, so that whichever of them landed is
     // recognisable by its id.
@@ -864,6 +869,9 @@ pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec
 /// takes care of the former, [`forget_key_unchecked`] is for when the latter are
 /// known not to matter), when another process rotated since `ring` was loaded, or when the stored config
 /// doesn't authenticate.
+///
+/// Any other error is of the store. The removal isn't queued in the spool, so the key doesn't
+/// go later, but it may be gone already if only the answer was lost: call this again.
 pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> Result<()> {
     let (config, etag) = read_config(backend).await?;
     if etag.is_none() || without_key(ring, config, key_id)?.is_none() {
@@ -913,6 +921,8 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
 /// open can't be stopped. A write in them that was sealed under the key is still delivered
 /// later, as an object that nothing opens. To know what would be lost, run
 /// [`scan_key_usage`] first.
+///
+/// If the store fails, the key doesn't go later, as with [`forget_key`].
 pub async fn forget_key_unchecked(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> Result<()> {
     for _ in 0..MAX_BOOTSTRAP_RETRIES {
         let (config, etag) = read_config(backend).await?;

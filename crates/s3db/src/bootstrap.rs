@@ -366,6 +366,10 @@ async fn read_existing_meta(backend: &dyn Backend) -> Result<EncryptionMeta> {
 /// stored config doesn't authenticate against it, or if `new_passphrase` is
 /// empty. An empty `current_passphrase` is accepted, because it is the only
 /// way off one for a bucket created before they were refused.
+///
+/// Any other error is of the store. A [`crate::SpooledBackend`] doesn't queue what failed,
+/// so it is never applied later, but it may have been stored already if only the answer was
+/// lost: keep both passphrases until [`open_cipher`] has opened the bucket with one of them.
 pub async fn change_passphrase(backend: &dyn Backend, current_passphrase: &str, new_passphrase: &str) -> Result<()> {
     ensure_passphrase_not_empty(new_passphrase)?;
     // One salt for every attempt, so that whichever of them landed is
@@ -458,7 +462,8 @@ pub enum MigrationOutcome {
 ///
 /// The caller is expected to keep a copy of the old `.conf/encryption.json`
 /// first — this replaces it under CAS, so a concurrent writer can't be
-/// clobbered, but nothing here can undo the write afterwards.
+/// clobbered, but nothing here can undo the write afterwards. If the store fails, a
+/// [`crate::SpooledBackend`] doesn't write it later: run this again.
 pub async fn migrate_unwrapped_meta(
     backend: &dyn Backend,
     passphrase: &str,

@@ -94,6 +94,17 @@
 //! still get the read-back above. Neither does what [`crate::key_rotation::reencrypt`] and
 //! [`crate::compat::apply`] write: running them again does what is missing.
 //!
+//! Nor is a write of `.conf/encryption.json` ever queued, whoever makes it. A key rotation,
+//! a passphrase change or a [`crate::key_rotation::forget_key`] that returned an error and
+//! was applied days later would leave the caller with a passphrase that no longer opens the
+//! bucket, or without a key that is still in use. Up to v0.7.1 they were queued. A sweep
+//! that finds one drops it with a warning, without delivering it, and counts it in
+//! [`RecoveryReport::resolved`]: whoever asked for that change was told that it failed, or
+//! died before it had an answer. A process of one of those releases that shares the spool
+//! directory still delivers it. So does this one if a decorator over this backend renames
+//! keys (to add a prefix, say), as it can't recognise what was queued under another name;
+//! what it writes itself through such a decorator isn't queued.
+//!
 //! - A creation whose value the key's history already holds is not replayed: the
 //!   write landed, its reply was lost, and the value was overwritten or deleted
 //!   since. [`crate::Collection`] archives a value before replacing or deleting it,
@@ -172,6 +183,7 @@
 //! and for files written before owners were named, which any backend adopts.
 
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage};
+use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::collection::Collection;
 use anyhow::{Context, Result};
 use md5::{Digest, Md5};
@@ -191,6 +203,10 @@ pub(crate) use rejected::Rejected;
 
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_writes");
 const DB_EXTENSION: &str = "redb";
+
+/// What decides whether the bucket's data can be read at all. Written after its caller was
+/// told that it failed, it would lock out whoever goes on with what was there before.
+const NEVER_LATE: [&str; 1] = [ENCRYPTION_META_KEY];
 
 /// A sibling file younger than this is left alone by recovery even when it
 /// opens: `redb` creates the file before it takes the lock, so a brand-new
@@ -593,7 +609,8 @@ pub(crate) async fn without_replay<F: Future>(write: F) -> F::Output {
 #[must_use = "writes that couldn't be replayed are only reported here"]
 pub struct RecoveryReport {
     /// Pending writes that landed this sweep (or were already resolved and
-    /// just needed their intent record cleared).
+    /// just needed their intent record cleared). Includes those dropped because they
+    /// must not land late, which the log names: see the [module documentation](self).
     pub resolved: usize,
     /// Pending writes still unresolved after this sweep — a real error on
     /// retry, not a conflict. Left in place for the next sweep. Includes
@@ -759,6 +776,12 @@ impl SpooledBackend {
     }
 
     async fn redo(&self, pending: &PendingWrite) -> Result<()> {
+        // Queued by an earlier release. If it did land there is nothing to do either, so
+        // this doesn't wait for the store to answer. The key is this crate's own, so it is logged whole.
+        if NEVER_LATE.contains(&pending.key.as_str()) {
+            tracing::warn!(target: "s3db::spool", key = pending.key, "dropped a queued change of the bucket's configuration, never confirmed to whoever made it: applied now, it could lock them out. Make it again if it is missing");
+            return Ok(());
+        }
         let creates = pending.expected_etag.is_none();
         match self.holds(&pending.key, &pending.body).await {
             Ok(true) => return Ok(()),
@@ -890,9 +913,12 @@ impl Backend for SpooledBackend {
     /// not: a creation the store answered with a conflict, as the key already
     /// existed, a write that the store can never hold, and one that this crate gives up
     /// when it clashes with another key, see this module's doc comment.
-    /// Transaction state is never queued, see this module's doc comment.
+    /// Transaction state and the encryption config are never queued, see this module's
+    /// doc comment.
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        if NO_REPLAY.try_with(|()| ()).is_ok() {
+        // By key too, for an application that puts a copy back itself, and for a decorator
+        // that runs its writes in another task, where `NO_REPLAY` isn't set.
+        if NO_REPLAY.try_with(|()| ()).is_ok() || NEVER_LATE.contains(&key) {
             return self.put_unspooled(key, body, expected_etag).await;
         }
         let op_id = random_op_id()?;
