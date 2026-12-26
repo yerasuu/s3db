@@ -9,7 +9,7 @@ use crate::collection::{MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone, UPDATE_BASE_
 use crate::local::is_unnumbered;
 use crate::lsm::LeaseRecord;
 use crate::migrate::rewrites::prune::prune_reencrypted;
-use crate::migrate::rewrites::{OwedDelete, REWRITES_PER_OBJECT, all_made_of, store_reencrypted};
+use crate::migrate::rewrites::{OwedDelete, REWRITES_PER_OBJECT, RecordedAt, all_made_of, store_reencrypted};
 use crate::migrate::{PendingRewrite, digest};
 use crate::payload::{MAX_OBJECT_BYTES, StoredObject, damaged_body, read_object};
 use crate::record_format::{decode_readable, ensure_known};
@@ -169,10 +169,12 @@ impl ReencryptReport {
 /// - The process that was deleting stopped for more than a day before it could record
 ///   the delete, died right after that, and in between the entry was rewritten more
 ///   than once and the records of that were deleted.
-/// - A run stopped for more than a day between recording a rewrite and making it, the
-///   entry was rewritten once more after that, and the first record was deleted in the
-///   meantime. Only an entry that was itself rewritten can be in this doubt, and only
-///   if it holds the same as the one deleted or was migrated.
+/// - A run stopped for more than a day between recording a rewrite and making it, and died
+///   right after that, before it could record it again. The entry was rewritten once more
+///   later, and the first record was deleted in the meantime. Only an entry that was itself
+///   rewritten can be in this doubt, and only if it holds the same as the one deleted or
+///   was migrated. That is also so if somebody wrote that same value over it, and nothing
+///   stored tells the two apart.
 ///
 /// A fourth one leaves no trace: a sweep by v0.7.1 or older after a run was killed
 /// records such a delete as done, and the entry stays, to be deleted again.
@@ -362,7 +364,7 @@ async fn reencrypt_all(
                         .await?;
                 }
             }
-            Some(Look::Outdated(rewrite)) => run.write(rewrite, &mut report, rewrites).await?,
+            Some(Look::Outdated(rewrite)) => run.write(rewrite, None, &mut report, rewrites).await?,
         }
     }
     run.write_recorded(batch, &mut report, rewrites).await?;
@@ -465,21 +467,40 @@ impl Run<'_> {
         if batch.is_empty() {
             return Ok(());
         }
-        let records = batch.iter().map(Rewrite::record).collect();
-        store_reencrypted(self.backend, self.cipher, records).await?;
-        for rewrite in batch {
-            self.write(rewrite, report, rewrites).await?;
+        let records: Vec<_> = batch.iter().map(Rewrite::record).collect();
+        let mut recorded_at = store_reencrypted(self.backend, self.cipher, records.clone()).await?;
+        for (at, rewrite) in batch.into_iter().enumerate() {
+            if recorded_at.is_too_old() {
+                recorded_at = store_reencrypted(self.backend, self.cipher, records[at..].to_vec()).await?;
+            }
+            let recorded = (recorded_at, records[at].clone());
+            self.write(rewrite, Some(recorded), report, rewrites).await?;
         }
         Ok(())
     }
 
     /// Writes `rewrite`, or what takes its place if the object has changed since.
-    async fn write(&self, mut rewrite: Rewrite, report: &mut ReencryptReport, rewrites: &mut Rewrites) -> Result<()> {
+    /// `recorded` is its record, if it may be of an entry.
+    async fn write(
+        &self,
+        mut rewrite: Rewrite,
+        mut recorded: Option<(RecordedAt, PendingRewrite)>,
+        report: &mut ReencryptReport,
+        rewrites: &mut Rewrites,
+    ) -> Result<()> {
         let key = rewrite.key.clone();
         for attempt in 0..MAX_UPDATE_ATTEMPTS {
             rewrites.add(&key, rewrite.etag.clone(), &rewrite.resealed);
             let Rewrite { etag, resealed, .. } = rewrite;
-            if self.backend.put_cas(&key, resealed, Some(&etag)).await? == Cas::Ok {
+            let written = self.backend.put_cas(&key, resealed, Some(&etag)).await;
+            // Stopped for long in that call, the record may be gone by now. Also after an
+            // error, as the write may have landed.
+            if let Some((recorded_at, record)) = recorded.take()
+                && recorded_at.is_too_old()
+            {
+                store_reencrypted(self.backend, self.cipher, vec![record]).await?;
+            }
+            if written? == Cas::Ok {
                 report.count(key, Outcome::Rewritten);
                 return Ok(());
             }
@@ -494,7 +515,9 @@ impl Run<'_> {
                 Some(Look::Outdated(rewrite)) => rewrite,
             };
             if rewrite.may_be_of_entry() {
-                store_reencrypted(self.backend, self.cipher, vec![rewrite.record()]).await?;
+                let record = rewrite.record();
+                let recorded_at = store_reencrypted(self.backend, self.cipher, vec![record.clone()]).await?;
+                recorded = Some((recorded_at, record));
             }
         }
         report.count(key, Outcome::Skipped(SkipReason::Contended));

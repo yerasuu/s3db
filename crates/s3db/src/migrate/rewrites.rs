@@ -26,8 +26,9 @@
 //! a delete from before that is left owed instead of taken for done.
 //!
 //! Nor does the time of a record of `reencrypt` say when the rewrites in it were made: the
-//! run may have been stopped in between for longer than records are kept. [`lineage`]
-//! allows for that where it matters, which is an entry rewritten once more since.
+//! run may have been stopped in between for longer than records are kept. It records them
+//! again when it goes on, unless it dies right then. [`lineage`] allows for that where it
+//! matters, which is an entry rewritten once more since.
 
 pub(crate) mod prune;
 
@@ -54,6 +55,34 @@ pub(crate) const REWRITES_PER_OBJECT: usize = 50;
 /// rewrite may still be about to store its tombstone, and no process stays
 /// between those two requests this long.
 const KEEP_MS: u64 = 24 * 3600 * 1000;
+
+/// How long after recording a rewrite it may be made before it has to be recorded again.
+/// A small part of [`KEEP_MS`], which counts from the record: a delete may need it for
+/// that long since the rewrite.
+const RECORD_AGAIN_MS: u64 = KEEP_MS / 24;
+
+/// When a rewrite was recorded.
+#[derive(Clone, Copy)]
+pub(crate) struct RecordedAt {
+    ms: u64,
+    instant: tokio::time::Instant,
+}
+
+impl RecordedAt {
+    fn now() -> Self {
+        RecordedAt {
+            ms: now_ms(),
+            instant: tokio::time::Instant::now(),
+        }
+    }
+
+    /// Whether what is made now has to be recorded again. By both clocks: one may have been
+    /// set back since, and the other doesn't run while the machine is suspended.
+    pub(crate) fn is_too_old(self) -> bool {
+        let elapsed = u64::try_from(self.instant.elapsed().as_millis()).unwrap_or(u64::MAX);
+        now_ms().saturating_sub(self.ms).max(elapsed) > RECORD_AGAIN_MS
+    }
+}
 
 /// What is stored under `.rewrites/`.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -107,8 +136,11 @@ pub(crate) async fn store_reencrypted(
     backend: &dyn Backend,
     cipher: &Cipher,
     rewrites: Vec<PendingRewrite>,
-) -> Result<()> {
-    store(backend, cipher, REENCRYPTED_PREFIX, rewrites).await
+) -> Result<RecordedAt> {
+    // Before, as storing it may take long too.
+    let recorded_at = RecordedAt::now();
+    store(backend, cipher, REENCRYPTED_PREFIX, rewrites).await?;
+    Ok(recorded_at)
 }
 
 async fn store(backend: &dyn Backend, cipher: &Cipher, prefix: &str, rewrites: Vec<PendingRewrite>) -> Result<()> {

@@ -885,8 +885,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
     pruned. Up to when they were is now noted in `pruned.json` next to them. While they
     are there, a delete stopped for that long is finished.
   - A `reencrypt` was stopped for more than a day between recording a rewrite and making
-    it, the entry was rewritten again later, and the first record was pruned in the
-    meantime. While it is there, the delete is finished.
+    it, and died before it recorded it again, which it does as soon as it goes on. The
+    entry was rewritten again later, and the first record was pruned in the meantime. While
+    it is there, the delete is finished.
 
   To settle one, delete the entry again, or call `Collection::restore` if it still holds
   the deleted value.

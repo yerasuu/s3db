@@ -378,6 +378,63 @@ async fn a_delete_of_such_an_entry_is_not_taken_for_done_without_the_record() {
     }
 }
 
+/// So a run that was stopped like that records it again.
+#[tokio::test]
+async fn a_rewrite_made_long_after_its_record_is_recorded_again() {
+    const STOPPED: [&[Step]; 2] = [
+        &[Step::ReencryptStopped, Step::Reencrypt],
+        &[Step::ReencryptStopped, Step::Migrate],
+    ];
+    for steps in STOPPED {
+        let dir = tempfile::tempdir().unwrap();
+        let (bucket, _) = delete_during(dir.path(), steps).await;
+        // Unless the second run has done so already.
+        let _ = sweep_of(&bucket, &OTHER).await;
+        for key in records_at(bucket.b(), REENCRYPTED).await {
+            let stored_at: u64 = key[REENCRYPTED.len()..].strip_suffix(".json").unwrap().parse().unwrap();
+            assert!(now_ms() - stored_at < DAY_MS, "the first record is gone: {steps:?}");
+        }
+        let report = sweep_of(&bucket, &PLAIN).await;
+        assert_eq!((report.tombstones_purged_now, report.tombstones_in_doubt), (1, 0));
+        assert!(!exists(&bucket).await, "{steps:?}");
+    }
+}
+
+/// What was recorded along with it and wasn't written yet, all at once and not one by one.
+#[tokio::test]
+async fn the_rewrites_after_it_are_recorded_again_before_they_are_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bucket, _) = delete_during(dir.path(), &[Step::ReencryptStopped]).await;
+    let mut names = Vec::new();
+    for key in records_at(bucket.b(), REENCRYPTED).await {
+        let (record, _) = get_json::<Value>(bucket.b(), &key, &bucket.cipher).await.unwrap();
+        let rewrites = record["rewrites"].as_array().unwrap().iter();
+        names.push(
+            rewrites
+                .map(|rewrite| rewrite["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>(),
+        );
+    }
+    let [first, stopped_at, rest] = names.try_into().unwrap();
+    assert!(first.contains(&"people/a.json".to_string()) && first.contains(&"people/b.json".to_string()));
+    assert_eq!(stopped_at, ["people/a.json"]);
+    assert_eq!(rest, ["people/b.json"]);
+}
+
+/// Nothing stored tells an equal value from the entry rewritten without a record, so the
+/// delete stays in doubt rather than take somebody's value with it.
+#[tokio::test]
+async fn an_equal_value_encrypted_again_is_only_left_in_doubt() {
+    let dir = tempfile::tempdir().unwrap();
+    let steps = &[Step::Reencrypt, Step::WriteEqual, Step::Reencrypt];
+    let (bucket, _) = rewritten_long_after_its_record(dir.path(), steps).await;
+    let _ = sweep_of(&bucket, &OTHER).await;
+    assert_in_doubt(&bucket).await;
+    PLAIN.restore::<Old>(bucket.b(), &bucket.cipher, "a").await.unwrap();
+    assert_eq!(sweep_of(&bucket, &PLAIN).await.tombstones_retried, 0);
+    assert!(exists(&bucket).await);
+}
+
 /// That records are gone is no reason to doubt what clearly is another value.
 #[tokio::test]
 async fn another_value_encrypted_again_stays_and_settles_such_a_delete() {

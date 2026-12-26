@@ -786,6 +786,8 @@ pub(crate) enum Step {
     MigrateAgain,
     /// Under a new key.
     Reencrypt,
+    /// The same, stopped for two days when it is about to write `a`.
+    ReencryptStopped,
     /// Killed once `a` is rewritten, and run again.
     ReencryptTwice,
     /// Somebody writes the value `a` has.
@@ -803,8 +805,21 @@ pub(crate) async fn delete_during(dir: &Path, steps: &'static [Step]) -> (Bucket
             match step {
                 Step::Migrate => assert!(other.migrate().await.unwrap().is_clean()),
                 Step::MigrateAgain => assert!(other.migrate_again().await.unwrap().is_clean()),
-                Step::Reencrypt | Step::ReencryptTwice => {
+                Step::Reencrypt | Step::ReencryptTwice | Step::ReencryptStopped => {
                     rotate(other.b(), &mut ring, &format!("p{}", at + 2)).await.unwrap();
+                    if *step == Step::ReencryptStopped {
+                        let mut stopped = other.other_process();
+                        stopped.cipher = Arc::new(ring.cipher().unwrap());
+                        let two_days = async move {
+                            age_reencrypt_records(&stopped).await;
+                            // The only clock a test can move.
+                            tokio::time::pause();
+                            tokio::time::advance(Duration::from_secs(2 * 24 * 3600)).await;
+                            tokio::time::resume();
+                        };
+                        let fault = Fault::After(Box::pin(two_days));
+                        other.backend.next(Op::Put, "people/a.json", fault);
+                    }
                     if *step == Step::ReencryptTwice {
                         other.backend.next(Op::Put, "people/b.json", Fault::Fail);
                         assert!(reencrypt(other.b(), &ring, u64::MAX).await.is_err());
