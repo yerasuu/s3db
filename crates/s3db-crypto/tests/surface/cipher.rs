@@ -60,9 +60,7 @@ fn compression_none_roundtrips() {
 fn compression_auto_shrinks_and_roundtrips_compressible_data() {
     let c = test_cipher();
     let plaintext = b"repeat repeat repeat repeat repeat repeat ".repeat(200);
-    let sealed = c
-        .seal("k", &plaintext, CompressionStrategy::Auto { threshold_bytes: 16 })
-        .unwrap();
+    let sealed = c.seal("k", &plaintext, CompressionStrategy::auto(16)).unwrap();
     assert!(
         sealed.len() < plaintext.len(),
         "highly repetitive data should compress smaller"
@@ -74,9 +72,7 @@ fn compression_auto_shrinks_and_roundtrips_compressible_data() {
 fn disabled_still_compresses_when_asked() {
     let c = Cipher::disabled();
     let plaintext = b"repeat repeat repeat repeat ".repeat(200);
-    let sealed = c
-        .seal("k", &plaintext, CompressionStrategy::Auto { threshold_bytes: 16 })
-        .unwrap();
+    let sealed = c.seal("k", &plaintext, CompressionStrategy::auto(16)).unwrap();
     assert!(sealed.len() < plaintext.len());
     assert_eq!(c.open("k", &sealed).unwrap(), plaintext);
 }
@@ -106,9 +102,7 @@ fn a_disabled_cipher_refuses_an_encrypted_object() {
 fn the_default_mode_is_encryption_on() {
     assert_eq!(
         EncryptionMode::default(),
-        EncryptionMode::Enabled {
-            algorithm: CipherAlgorithm::XChaCha20Poly1305
-        }
+        EncryptionMode::enabled(CipherAlgorithm::XChaCha20Poly1305)
     );
 }
 

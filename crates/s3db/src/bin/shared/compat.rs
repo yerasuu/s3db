@@ -85,7 +85,7 @@ pub async fn run(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &
             }
             let cipher = super::cipher_with(store, encryption, args.algorithm.unwrap_or_default()).await?;
             if let Some(algorithm) = args.algorithm
-                && cipher.mode() != (EncryptionMode::Enabled { algorithm })
+                && cipher.mode() != EncryptionMode::enabled(algorithm)
             {
                 bail!(
                     "--algorithm can't be chosen for this bucket: one with key rotation is always sealed with \
@@ -334,12 +334,9 @@ async fn apply_steps(store: &dyn Backend, backend: &dyn Backend, cipher: &Cipher
                 report.unmigrated.extend(hashed.unmigrated);
             }
             // What the steps before it did still has to be printed.
-            Err(error) => report.steps.push((
-                Step::HashIndexes,
-                StepOutcome::Failed {
-                    error: format!("{error:#}"),
-                },
-            )),
+            Err(error) => report
+                .steps
+                .push((Step::HashIndexes, StepOutcome::failed(format!("{error:#}")))),
         }
     }
     print_applied(&report)
@@ -372,16 +369,8 @@ async fn hash_indexes(
     let options = options
         .with_steps([Step::HashIndexes])
         .with_hashed_indexes(indexes.iter().map(|index| match index {
-            Index::Secondary(index, from, known) => HashedIndex::Secondary {
-                index,
-                from: from.clone(),
-                known,
-            },
-            Index::Multi(index, from, known) => HashedIndex::Multi {
-                index,
-                from: from.clone(),
-                known,
-            },
+            Index::Secondary(index, from, known) => HashedIndex::secondary(index, from.clone(), known),
+            Index::Multi(index, from, known) => HashedIndex::multi(index, from.clone(), known),
         }));
     apply(backend, cipher, &options).await
 }
@@ -403,9 +392,9 @@ fn in_flags(text: &str) -> String {
 fn print_applied(report: &ApplyReport) -> Result<()> {
     for (step, outcome) in &report.steps {
         match outcome {
-            StepOutcome::Done { changed } => println!("{:<22} done, {changed} changed", step.name()),
-            StepOutcome::Refused { reason } => println!("{:<22} REFUSED: {}", step.name(), in_flags(reason)),
-            StepOutcome::Failed { error } => println!("{:<22} FAILED: {}", step.name(), in_flags(error)),
+            StepOutcome::Done { changed, .. } => println!("{:<22} done, {changed} changed", step.name()),
+            StepOutcome::Refused { reason, .. } => println!("{:<22} REFUSED: {}", step.name(), in_flags(reason)),
+            StepOutcome::Failed { error, .. } => println!("{:<22} FAILED: {}", step.name(), in_flags(error)),
             _ => println!("{:<22} {outcome:?}", step.name()),
         }
     }

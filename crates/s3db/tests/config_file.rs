@@ -78,12 +78,7 @@ max_buffer_bytes = 1048576
         }
         other => panic!("expected the s3 driver, got {other:?}"),
     }
-    assert_eq!(
-        config.encryption,
-        EncryptionMode::Enabled {
-            algorithm: CipherAlgorithm::Aes256Gcm
-        }
-    );
+    assert_eq!(config.encryption, EncryptionMode::enabled(CipherAlgorithm::Aes256Gcm));
     assert_eq!(config.resilience.max_concurrent_get, 128);
     assert_eq!(
         config.resilience.base_backoff,
@@ -127,9 +122,7 @@ max_retries = 9
     assert_eq!(config.lsm, LsmMaintenanceConfig::default());
     assert_eq!(
         config.encryption,
-        EncryptionMode::Enabled {
-            algorithm: CipherAlgorithm::default()
-        },
+        EncryptionMode::enabled(CipherAlgorithm::default()),
         "an omitted algorithm is the default one, not an error"
     );
 }
@@ -148,10 +141,7 @@ mode = "disabled"
     let config: AppConfig = toml::from_str(text).unwrap();
     assert_eq!(config.encryption, EncryptionMode::Disabled);
 
-    let rendered = toml::to_string(&EncryptionMode::Enabled {
-        algorithm: CipherAlgorithm::XChaCha20Poly1305,
-    })
-    .unwrap();
+    let rendered = toml::to_string(&EncryptionMode::enabled(CipherAlgorithm::XChaCha20Poly1305)).unwrap();
     assert!(rendered.contains("mode = \"enabled\""), "{rendered}");
     assert!(rendered.contains("algorithm = \"x_cha_cha20_poly1305\""), "{rendered}");
 }
@@ -250,11 +240,7 @@ fn an_unknown_key_is_rejected_in_every_config_type() {
 /// agree with what is written out.
 #[test]
 fn every_tagged_policy_reads_back_what_it_writes() {
-    for backing in [
-        CacheBacking::Memory,
-        CacheBacking::Disk { dir: "/c".into() },
-        CacheBacking::Redb { dir: "/c".into() },
-    ] {
+    for backing in [CacheBacking::Memory, CacheBacking::disk("/c"), CacheBacking::redb("/c")] {
         let rendered = toml::to_string(&backing).unwrap();
         assert_eq!(
             toml::from_str::<CacheBacking>(&rendered).unwrap(),
@@ -262,10 +248,7 @@ fn every_tagged_policy_reads_back_what_it_writes() {
             "{rendered}"
         );
     }
-    for compression in [
-        CompressionStrategy::None,
-        CompressionStrategy::Auto { threshold_bytes: 7 },
-    ] {
+    for compression in [CompressionStrategy::None, CompressionStrategy::auto(7)] {
         let rendered = toml::to_string(&compression).unwrap();
         assert_eq!(
             toml::from_str::<CompressionStrategy>(&rendered).unwrap(),

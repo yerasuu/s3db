@@ -24,6 +24,10 @@ use anyhow::Result;
 use serde::Serialize;
 
 /// One op inside a [`AtomicBackend::commit_batch`] call.
+///
+/// Built with [`BatchOp::put`] and [`BatchOp::delete`]: a later release can then
+/// add a field to either without breaking the callers. An [`AtomicBackend`]
+/// matches them with `..`.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum BatchOp {
@@ -33,6 +37,7 @@ pub enum BatchOp {
     /// already-sealed ciphertext, same as what [`Backend::put_cas`] takes;
     /// this trait doesn't know about [`crate::cipher::Cipher`] any more than
     /// [`Backend`] itself does.
+    #[non_exhaustive]
     Put {
         key: String,
         body: Vec<u8>,
@@ -41,10 +46,25 @@ pub enum BatchOp {
     /// Unconditional, like [`Backend::delete`]: the batch has no conditional
     /// delete (outside a batch there is [`Backend::delete_cas`]). A caller that
     /// needs a conditional outcome puts the condition on a `Put`.
+    #[non_exhaustive]
     Delete { key: String },
 }
 
 impl BatchOp {
+    /// A [`BatchOp::Put`]. `expected_etag: None` means "must not exist yet".
+    pub fn put(key: String, body: Vec<u8>, expected_etag: Option<String>) -> Self {
+        BatchOp::Put {
+            key,
+            body,
+            expected_etag,
+        }
+    }
+
+    /// A [`BatchOp::Delete`], unconditional.
+    pub fn delete(key: String) -> Self {
+        BatchOp::Delete { key }
+    }
+
     /// The key this op touches -- what a decorator needs in order to
     /// invalidate its own view of it (see [`Backend::as_atomic`]).
     pub fn key(&self) -> &str {

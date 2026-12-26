@@ -40,6 +40,9 @@ differently. The sections further down give the detail.
 6. Rename the keys of your config files (table below), and decide on the new defaults:
    history is kept and grows without bound, expired entries are kept (`soft`), and the
    cache is bounded.
+7. If your code builds or matches enum variants with named fields (`EncryptionMode::Enabled`,
+   `CacheBacking::Disk`, `BatchOp::Put` and others), change it to their constructors and to
+   patterns with `..`: the table is in Compile errors, under "Types and attributes".
 
 `compat::check` (`s3db-inspect compat check`) reads a bucket, writes nothing and says what
 older releases left in it and what that asks for.
@@ -297,7 +300,31 @@ to the struct, with its visibility and named after it: `UserIndexes` for `User`.
     `CipherAlgorithm`, `EncryptionMode`, `CompressionStrategy`, `CacheBacking`,
     `BootstrapPolicy`, `MigrationOutcome`, `Value`, `ValueKind`, `Predicate`, `MemValue`,
     `Update`, `PurgeState`, `KeyEntropy`, `Segment`, `BatchOp`, `BatchOutcome`,
-    `BackupConsistency`, `RestorePhase`, `LocalBackend`, `Rewrite` and `WriterAccess`. Building their variants doesn't change. `Cas` stays closed.
+    `BackupConsistency`, `RestorePhase`, `LocalBackend`, `Rewrite` and `WriterAccess`. `Cas` stays closed.
+    Building their variants doesn't change, except those with named fields:
+  - The variants with named fields can no longer be written as literals, and a pattern on
+    one needs `..`. Their fields can still be read. Build them with:
+
+    | Variant | Build it with |
+    |---|---|
+    | `BatchOp::Put`, `BatchOp::Delete` | `BatchOp::put(key, body, expected_etag)`, `BatchOp::delete(key)` |
+    | `EncryptionMode::Enabled` | `EncryptionMode::enabled(algorithm)` |
+    | `CompressionStrategy::Auto` | `CompressionStrategy::auto(threshold_bytes)` |
+    | `CacheBacking::Disk`, `CacheBacking::Redb` | `CacheBacking::disk(dir)`, `CacheBacking::redb(dir)` |
+    | `KeyEntropy::HashPrefix` | `KeyEntropy::hash_prefix(buckets)`, or `Collection::with_hash_prefix(buckets)` |
+    | `HashedIndex::Secondary`, `HashedIndex::Multi` | `HashedIndex::secondary(index, from, known)`, `HashedIndex::multi(index, from, known)` |
+    | `StepOutcome::Done`, `Refused`, `Failed` (to compare with what `compat::apply` reports) | `StepOutcome::done(changed)`, `StepOutcome::refused(reason)`, `StepOutcome::failed(error)` |
+
+    ```rust
+    // Before
+    let mode = EncryptionMode::Enabled { algorithm };
+    if let BatchOp::Delete { key } = op { remove(key) }
+    // Now
+    let mode = EncryptionMode::enabled(algorithm);
+    if let BatchOp::Delete { key, .. } = op { remove(key) }
+    ```
+
+    Reading them from a config file is unchanged.
   - The types you build can no longer be written as struct literals, `..` included. Their
     fields are still public. Use the constructor and set what differs:
 

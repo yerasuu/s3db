@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 const ALGORITHMS: [CipherAlgorithm; 2] = [CipherAlgorithm::XChaCha20Poly1305, CipherAlgorithm::Aes256Gcm];
 const NONCE_FIELD: usize = 24;
-const PACKED: CompressionStrategy = CompressionStrategy::Auto { threshold_bytes: 0 };
+const PACKED: CompressionStrategy = CompressionStrategy::auto(0);
 
 fn cipher(key: u8, algorithm: CipherAlgorithm) -> Cipher {
     Cipher::from_key(&[key; 32], algorithm)

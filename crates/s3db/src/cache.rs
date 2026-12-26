@@ -67,6 +67,10 @@ const CACHE_DB_FILENAME: &str = "s3db-cache.redb";
 /// copy, up to its own `max_bytes` -- and other files in it are left alone.
 /// What a killed process leaves behind is removed by the next cache to start
 /// on the same `dir`.
+///
+/// Those with a `dir` are built with [`CacheBacking::disk`] and
+/// [`CacheBacking::redb`]: a later release can then add a field without breaking
+/// the callers.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", from = "CacheBackingKeys")]
 #[non_exhaustive]
@@ -83,6 +87,7 @@ pub enum CacheBacking {
     /// Versions up to 0.6.3 wrote `dir/<key>` directly and wiped `dir` on
     /// start. Those files can't be told apart from anyone else's, so they are
     /// not removed: delete them by hand once after upgrading.
+    #[non_exhaustive]
     Disk { dir: PathBuf },
     /// Same eviction/TTL bookkeeping as `Disk`, but the bytes live as rows in
     /// one `s3db-cache.redb` file instead of one file each. The option once a
@@ -90,7 +95,20 @@ pub enum CacheBacking {
     /// (and removing them all at the end) stops being free. No CAS/version
     /// logic -- a cache has nothing to compare-and-swap against, unlike
     /// [`crate::RedbBackend`].
+    #[non_exhaustive]
     Redb { dir: PathBuf },
+}
+
+impl CacheBacking {
+    /// A [`CacheBacking::Disk`] in `dir`.
+    pub fn disk(dir: impl Into<PathBuf>) -> Self {
+        CacheBacking::Disk { dir: dir.into() }
+    }
+
+    /// A [`CacheBacking::Redb`] in `dir`.
+    pub fn redb(dir: impl Into<PathBuf>) -> Self {
+        CacheBacking::Redb { dir: dir.into() }
+    }
 }
 
 /// What [`CacheBacking`] is read through: serde lets a unit variant of a tagged

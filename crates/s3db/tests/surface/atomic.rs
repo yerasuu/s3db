@@ -204,16 +204,8 @@ async fn the_transaction_survives_the_whole_resilience_stack() {
         .expect("redb's transaction must be reachable through Metered -> Retry -> Throttled -> Cached");
     let outcome = atomic
         .commit_batch(vec![
-            BatchOp::Put {
-                key: "a".to_string(),
-                body: b"1".to_vec(),
-                expected_etag: None,
-            },
-            BatchOp::Put {
-                key: "b".to_string(),
-                body: b"2".to_vec(),
-                expected_etag: None,
-            },
+            BatchOp::put("a".to_string(), b"1".to_vec(), None),
+            BatchOp::put("b".to_string(), b"2".to_vec(), None),
         ])
         .await
         .unwrap();
@@ -244,11 +236,7 @@ async fn a_batch_through_a_cache_invalidates_what_it_touched() {
     cached
         .as_atomic()
         .expect("a cache over an atomic driver must still offer the capability")
-        .commit_batch(vec![BatchOp::Put {
-            key: "k".to_string(),
-            body: b"new".to_vec(),
-            expected_etag: etag,
-        }])
+        .commit_batch(vec![BatchOp::put("k".to_string(), b"new".to_vec(), etag)])
         .await
         .unwrap();
 

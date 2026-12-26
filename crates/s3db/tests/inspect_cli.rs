@@ -999,7 +999,7 @@ async fn rebind_keeps_the_algorithm_of_the_object() {
         (s3db::CipherAlgorithm::Aes256Gcm, SealedWith::Aes256Gcm),
         (s3db::CipherAlgorithm::XChaCha20Poly1305, SealedWith::XChaCha20Poly1305),
     ] {
-        let mode = s3db::EncryptionMode::Enabled { algorithm };
+        let mode = s3db::EncryptionMode::enabled(algorithm);
         let cipher = s3db::bootstrap::get_or_create_cipher_for(&backend, mode, PASSPHRASE)
             .await
             .unwrap();

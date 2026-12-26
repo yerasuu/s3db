@@ -137,13 +137,9 @@ async fn an_atomic_batch_never_reissues_a_deleted_version() {
     assert_eq!(backend.put_cas("k", b"first".to_vec(), None).await.unwrap(), Cas::Ok);
     let stale = etag(&backend, "k").await;
     let atomic = backend.as_atomic().unwrap();
-    let delete = BatchOp::Delete { key: "k".to_string() };
+    let delete = BatchOp::delete("k".to_string());
     atomic.commit_batch(vec![delete]).await.unwrap();
-    let create = BatchOp::Put {
-        key: "k".to_string(),
-        body: b"second".to_vec(),
-        expected_etag: None,
-    };
+    let create = BatchOp::put("k".to_string(), b"second".to_vec(), None);
     atomic.commit_batch(vec![create]).await.unwrap();
     assert_refused(&backend, "k", &stale, b"second", "commit_batch").await;
 }

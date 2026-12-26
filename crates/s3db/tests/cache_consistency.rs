@@ -142,12 +142,8 @@ fn cache(driver: &Arc<Driver>, backing: CacheBacking) -> Arc<CachedBackend> {
 fn backings(root: &Path) -> [CacheBacking; 3] {
     [
         CacheBacking::Memory,
-        CacheBacking::Disk {
-            dir: root.join("disk-cache"),
-        },
-        CacheBacking::Redb {
-            dir: root.join("redb-cache"),
-        },
+        CacheBacking::disk(root.join("disk-cache")),
+        CacheBacking::redb(root.join("redb-cache")),
     ]
 }
 
@@ -256,11 +252,7 @@ impl Write {
             }
             Write::DeleteCas => backend.delete_cas("k", etag).await.is_ok(),
             Write::Batch => {
-                let put = BatchOp::Put {
-                    key: "k".into(),
-                    body: b"v2".to_vec(),
-                    expected_etag: Some(etag.to_string()),
-                };
+                let put = BatchOp::put("k".into(), b"v2".to_vec(), Some(etag.to_string()));
                 backend.as_atomic().unwrap().commit_batch(vec![put]).await.is_ok()
             }
             #[cfg(feature = "streaming")]
@@ -393,7 +385,7 @@ async fn starting_a_cache_leaves_other_files_in_its_directory_alone() {
     let root = tempfile::tempdir().unwrap();
     let driver = Driver::new(root.path());
     for backing in backings(root.path()) {
-        let (CacheBacking::Disk { dir } | CacheBacking::Redb { dir }) = &backing else {
+        let (CacheBacking::Disk { dir, .. } | CacheBacking::Redb { dir, .. }) = &backing else {
             continue;
         };
         std::fs::create_dir_all(dir.join("photos")).unwrap();
@@ -418,7 +410,7 @@ fn subdirectories(dir: &Path) -> Vec<PathBuf> {
 async fn an_abandoned_cache_is_removed_by_the_next_start() {
     let root = tempfile::tempdir().unwrap();
     for (n, backing) in backings(root.path()).into_iter().enumerate() {
-        let (CacheBacking::Disk { dir } | CacheBacking::Redb { dir }) = &backing else {
+        let (CacheBacking::Disk { dir, .. } | CacheBacking::Redb { dir, .. }) = &backing else {
             continue;
         };
         let driver = Driver::new(&root.path().join(n.to_string()));

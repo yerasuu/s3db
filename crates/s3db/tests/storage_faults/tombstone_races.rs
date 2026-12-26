@@ -463,5 +463,5 @@ async fn settling_deletes_next_to_a_sweep_leaves_nothing() {
     assert!(!backend.has_faults());
     assert!(report.is_complete(), "{report:?}");
     let outcome = report.outcome(Step::SettleDeletes);
-    assert_eq!(outcome, Some(&StepOutcome::Done { changed: 0 }));
+    assert_eq!(outcome, Some(&StepOutcome::done(0)));
 }

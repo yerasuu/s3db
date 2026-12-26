@@ -121,10 +121,7 @@ fn nothing_unauthenticated_is_recovered() {
 /// A sweep over a bucket needn't tell the affected objects from the rest.
 #[test]
 fn an_object_open_can_read_is_read_too() {
-    for compression in [
-        CompressionStrategy::None,
-        CompressionStrategy::Auto { threshold_bytes: 0 },
-    ] {
+    for compression in [CompressionStrategy::None, CompressionStrategy::auto(0)] {
         let sealed = cipher().seal("k", &[7; 5000], compression).unwrap();
         assert_eq!(cipher().open_oversized("k", &sealed, 5000).unwrap(), [7; 5000]);
     }

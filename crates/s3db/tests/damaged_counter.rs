@@ -271,9 +271,7 @@ async fn an_upgrade_goes_on_past_it_and_is_not_complete() {
         let (body, _) = redb.get(&key).await.unwrap();
         assert_eq!(backend.put_cas(&key, body, None).await.unwrap(), Cas::Ok);
     }
-    let aes = s3db::EncryptionMode::Enabled {
-        algorithm: s3db::CipherAlgorithm::Aes256Gcm,
-    };
+    let aes = s3db::EncryptionMode::enabled(s3db::CipherAlgorithm::Aes256Gcm);
     let cipher = s3db::bootstrap::get_or_create_cipher_for(&backend, aes, "compat fixture passphrase")
         .await
         .unwrap();
@@ -297,10 +295,10 @@ async fn an_upgrade_goes_on_past_it_and_is_not_complete() {
     let applied = apply(&backend, &cipher, &ApplyOptions::default().with_steps(steps))
         .await
         .unwrap();
-    let moved = StepOutcome::Done { changed: shared - 1 };
+    let moved = StepOutcome::done(shared - 1);
     assert_eq!(applied.outcome(Step::MoveTombstones), Some(&moved), "{applied:?}");
     assert!(
-        matches!(applied.outcome(Step::ResealOlderFormats), Some(StepOutcome::Done { changed }) if *changed > 0),
+        matches!(applied.outcome(Step::ResealOlderFormats), Some(StepOutcome::Done { changed, .. }) if *changed > 0),
         "{applied:?}"
     );
     assert!(!applied.is_complete());
@@ -350,10 +348,7 @@ async fn deletes_of_the_other_collections_are_settled() {
         .with_collections([&NOTES, &OTHERS]);
     let applied = apply(&backend, &cipher, &options).await.unwrap();
     assert!(!applied.is_complete());
-    assert_eq!(
-        applied.outcome(Step::SettleDeletes),
-        Some(&StepOutcome::Done { changed: 1 })
-    );
+    assert_eq!(applied.outcome(Step::SettleDeletes), Some(&StepOutcome::done(1)));
     assert_eq!(applied.unmigrated.len(), 1, "{applied:?}");
     assert_eq!(
         (applied.unmigrated[0].step, applied.unmigrated[0].key.as_str()),
@@ -375,18 +370,14 @@ async fn an_index_copy_reports_an_entry_it_cannot_read() {
     damage(dir.path(), "idx/email/ana@x.json");
     let hasher = IndexHasher::get_or_create(&backend, &cipher).await.unwrap();
     let hashed = SecondaryIndex::new("idx", "email", Segment::Hashed(hasher));
-    let index = HashedIndex::Secondary {
-        index: &hashed,
-        from: Segment::Raw,
-        known: b"bo@x",
-    };
+    let index = HashedIndex::secondary(&hashed, Segment::Raw, b"bo@x");
     let options = ApplyOptions::default()
         .with_steps([Step::HashIndexes])
         .with_hashed_indexes([index]);
     let applied = apply(&backend, &cipher, &options).await.unwrap();
     assert_eq!(
         applied.outcome(Step::HashIndexes),
-        Some(&StepOutcome::Done { changed: 1 }),
+        Some(&StepOutcome::done(1)),
         "{applied:?}"
     );
     assert_eq!(applied.unmigrated[0].key, "idx/email/ana@x.json");
@@ -1007,18 +998,14 @@ async fn an_upgrade_through_the_whole_stack_goes_on_past_it() {
     }
     let hasher = IndexHasher::get_or_create(backend, &cipher).await.unwrap();
     let hashed = SecondaryIndex::new("idx", "email", Segment::Hashed(hasher));
-    let index = HashedIndex::Secondary {
-        index: &hashed,
-        from: Segment::Raw,
-        known: values[19].as_bytes(),
-    };
+    let index = HashedIndex::secondary(&hashed, Segment::Raw, values[19].as_bytes());
     let options = ApplyOptions::default()
         .with_steps([Step::HashIndexes])
         .with_hashed_indexes([index]);
     let applied = apply(backend, &cipher, &options).await.unwrap();
     assert_eq!(
         applied.outcome(Step::HashIndexes),
-        Some(&StepOutcome::Done { changed: 10 }),
+        Some(&StepOutcome::done(10)),
         "{applied:?}"
     );
     let mut left: Vec<_> = applied.unmigrated.iter().map(|left| left.key.clone()).collect();

@@ -219,7 +219,7 @@ pub async fn get_or_create_cipher_with_policy(
     policy: BootstrapPolicy,
 ) -> Result<Cipher> {
     let algorithm = match mode {
-        EncryptionMode::Enabled { algorithm } => algorithm,
+        EncryptionMode::Enabled { algorithm, .. } => algorithm,
         EncryptionMode::Disabled => {
             let (_, etag) = get_json_plain::<EncryptionMeta>(backend, ENCRYPTION_META_KEY).await?;
             if etag.is_some() {

@@ -106,11 +106,7 @@ async fn a_read_overtaken_by_a_write_is_not_remembered() {
 
     let after_batch = read_after(|cache, etag, _| {
         Box::pin(async move {
-            let put = BatchOp::Put {
-                key: "k".into(),
-                body: b"new".to_vec(),
-                expected_etag: Some(etag.to_string()),
-            };
+            let put = BatchOp::put("k".into(), b"new".to_vec(), Some(etag.to_string()));
             cache.as_atomic().unwrap().commit_batch(vec![put]).await.unwrap();
         })
     });
@@ -332,11 +328,7 @@ async fn an_unanswered_write_leaves_no_old_value_behind() {
     };
     let batch: Write = |cache, etag, _| {
         Box::pin(async move {
-            let put = BatchOp::Put {
-                key: "k".into(),
-                body: b"new".to_vec(),
-                expected_etag: Some(etag.to_string()),
-            };
+            let put = BatchOp::put("k".into(), b"new".to_vec(), Some(etag.to_string()));
             drop(cache.as_atomic().unwrap().commit_batch(vec![put]).await);
         })
     };

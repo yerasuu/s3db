@@ -69,7 +69,18 @@ pub enum CompressionStrategy {
     /// 1 MiB and more than 1024 times its compressed size) --
     /// [`crate::Cipher::open`] doesn't need to know or care which happened,
     /// the header says.
+    ///
+    /// Built with [`CompressionStrategy::auto`], so that a later release can add
+    /// a field without breaking the callers.
+    #[non_exhaustive]
     Auto { threshold_bytes: usize },
+}
+
+impl CompressionStrategy {
+    /// A [`CompressionStrategy::Auto`] that tries from `threshold_bytes` up.
+    pub const fn auto(threshold_bytes: usize) -> Self {
+        CompressionStrategy::Auto { threshold_bytes }
+    }
 }
 
 /// What [`CompressionStrategy`] is read through: serde lets a unit variant of a

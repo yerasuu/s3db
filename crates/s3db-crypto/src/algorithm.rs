@@ -282,9 +282,10 @@ impl Sealer {
 #[serde(tag = "mode", rename_all = "snake_case", from = "EncryptionModeKeys")]
 #[non_exhaustive]
 pub enum EncryptionMode {
-    Enabled {
-        algorithm: CipherAlgorithm,
-    },
+    /// Built with [`EncryptionMode::enabled`], so that a later release can add a
+    /// field without breaking the callers.
+    #[non_exhaustive]
+    Enabled { algorithm: CipherAlgorithm },
     /// No AEAD, no key derivation, no passphrase required — objects are
     /// stored as-is, marked unencrypted in their header so a reader never
     /// has to guess. Nothing sealed this way is confidential *or*
@@ -317,9 +318,14 @@ impl From<EncryptionModeKeys> for EncryptionMode {
 
 impl Default for EncryptionMode {
     fn default() -> Self {
-        EncryptionMode::Enabled {
-            algorithm: CipherAlgorithm::default(),
-        }
+        EncryptionMode::enabled(CipherAlgorithm::default())
+    }
+}
+
+impl EncryptionMode {
+    /// An [`EncryptionMode::Enabled`] that seals with `algorithm`.
+    pub const fn enabled(algorithm: CipherAlgorithm) -> Self {
+        EncryptionMode::Enabled { algorithm }
     }
 }
 

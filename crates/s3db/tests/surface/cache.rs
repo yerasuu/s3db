@@ -147,9 +147,7 @@ async fn disk_backing_survives_the_memory_cache_never_seeing_it() {
         built.max_entries = 10;
         built.max_bytes = None;
         built.ttl = Duration::from_secs(60);
-        built.backing = CacheBacking::Disk {
-            dir: cache_dir.path().to_path_buf(),
-        };
+        built.backing = CacheBacking::disk(cache_dir.path().to_path_buf());
         built
     });
 
@@ -181,9 +179,7 @@ async fn redb_backing_survives_the_memory_cache_never_seeing_it() {
         built.max_entries = 10;
         built.max_bytes = None;
         built.ttl = Duration::from_secs(60);
-        built.backing = CacheBacking::Redb {
-            dir: cache_dir.path().to_path_buf(),
-        };
+        built.backing = CacheBacking::redb(cache_dir.path().to_path_buf());
         built
     });
 
@@ -219,9 +215,7 @@ async fn redb_backing_evicts_the_least_recently_used() {
         built.max_entries = 1;
         built.max_bytes = None;
         built.ttl = Duration::from_secs(60);
-        built.backing = CacheBacking::Redb {
-            dir: cache_dir.path().to_path_buf(),
-        };
+        built.backing = CacheBacking::redb(cache_dir.path().to_path_buf());
         built
     });
 

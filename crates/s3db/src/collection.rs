@@ -285,7 +285,18 @@ pub enum KeyEntropy {
     /// switch (not provided by this crate today), so this only helps a
     /// collection that adopts it from the start, or one deliberately
     /// migrated.
+    ///
+    /// Built with [`KeyEntropy::hash_prefix`], so that a later release can add a
+    /// field without breaking the callers.
+    #[non_exhaustive]
     HashPrefix { buckets: u32 },
+}
+
+impl KeyEntropy {
+    /// A [`KeyEntropy::HashPrefix`], what [`Collection::with_hash_prefix`] sets.
+    pub const fn hash_prefix(buckets: u32) -> Self {
+        KeyEntropy::HashPrefix { buckets }
+    }
 }
 
 /// How many CAS attempts [`Collection::update`] makes before giving up.
@@ -533,7 +544,7 @@ impl Collection {
     /// Opt-in [`KeyEntropy::HashPrefix`] -- chainable at the same `const`
     /// definition site as [`Self::new`]: `Collection::new("...").with_hash_prefix(256)`.
     pub const fn with_hash_prefix(mut self, buckets: u32) -> Self {
-        self.entropy = KeyEntropy::HashPrefix { buckets };
+        self.entropy = KeyEntropy::hash_prefix(buckets);
         self
     }
 

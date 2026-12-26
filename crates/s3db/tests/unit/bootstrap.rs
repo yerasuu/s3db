@@ -34,9 +34,7 @@ fn a_verifier_sealed_by_one_algorithm_validates_under_another() {
     let derived = open_meta("pw", CipherAlgorithm::XChaCha20Poly1305, &meta).unwrap();
     assert_eq!(
         derived.mode(),
-        EncryptionMode::Enabled {
-            algorithm: CipherAlgorithm::XChaCha20Poly1305
-        }
+        EncryptionMode::enabled(CipherAlgorithm::XChaCha20Poly1305)
     );
 }
 

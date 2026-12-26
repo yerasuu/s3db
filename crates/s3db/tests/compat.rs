@@ -57,12 +57,8 @@ const BY_AGE: MultiIndex = MultiIndex::new("idx", "age", Segment::Base64);
 const SETTINGS: Singleton = Singleton::new("settings.json");
 const FILES: Blob = Blob::new("files");
 
-const XCHACHA: EncryptionMode = EncryptionMode::Enabled {
-    algorithm: CipherAlgorithm::XChaCha20Poly1305,
-};
-const AES: EncryptionMode = EncryptionMode::Enabled {
-    algorithm: CipherAlgorithm::Aes256Gcm,
-};
+const XCHACHA: EncryptionMode = EncryptionMode::enabled(CipherAlgorithm::XChaCha20Poly1305);
+const AES: EncryptionMode = EncryptionMode::enabled(CipherAlgorithm::Aes256Gcm);
 
 /// Buckets of releases that wrapped the data key and recorded no format number.
 const V0_4_TO_V0_6: [(&str, EncryptionMode); 11] = [
@@ -485,14 +481,8 @@ async fn apply_refuses_to_rewrite_over_an_unfinished_migration() {
     let options = ApplyOptions::default().with_transaction_max_age(Duration::ZERO);
     let report = apply(bucket.db.as_ref(), &cipher, &options).await.unwrap();
 
-    assert_eq!(
-        report.outcome(Step::RecoverTransactions),
-        Some(&StepOutcome::Done { changed: 1 })
-    );
-    assert_eq!(
-        report.outcome(Step::RecoverUpdates),
-        Some(&StepOutcome::Done { changed: 1 })
-    );
+    assert_eq!(report.outcome(Step::RecoverTransactions), Some(&StepOutcome::done(1)));
+    assert_eq!(report.outcome(Step::RecoverUpdates), Some(&StepOutcome::done(1)));
     for step in [Step::SettleDeletes, Step::ResealOlderFormats] {
         assert!(
             matches!(report.outcome(step), Some(StepOutcome::Refused { .. })),
@@ -518,10 +508,7 @@ async fn apply_leaves_young_transactions_and_says_what_blocks_it() {
     // No transaction of the fixture is this old.
     let options = ApplyOptions::default().with_transaction_max_age(Duration::from_secs(3600 * 24 * 365 * 100));
     let report = apply(bucket.db.as_ref(), &cipher, &options).await.unwrap();
-    assert_eq!(
-        report.outcome(Step::RecoverTransactions),
-        Some(&StepOutcome::Done { changed: 0 })
-    );
+    assert_eq!(report.outcome(Step::RecoverTransactions), Some(&StepOutcome::done(0)));
     let mut blockers: Vec<_> = report.blocked_by.iter().map(|finding| finding.issue).collect();
     blockers.sort_by_key(|issue| format!("{issue:?}"));
     assert_eq!(blockers, [Issue::UnfinishedTransactions, Issue::UnfinishedUpdates]);
@@ -549,17 +536,11 @@ async fn apply_brings_a_v0_7_1_bucket_up_to_date() {
         );
         assert!(left.reason.contains("expire_due"), "{left:?}");
     }
-    assert_eq!(
-        report.outcome(Step::SettleDeletes),
-        Some(&StepOutcome::Done { changed: 1 })
-    );
-    assert_eq!(
-        report.outcome(Step::MoveTombstones),
-        Some(&StepOutcome::Done { changed: 2 })
-    );
+    assert_eq!(report.outcome(Step::SettleDeletes), Some(&StepOutcome::done(1)));
+    assert_eq!(report.outcome(Step::MoveTombstones), Some(&StepOutcome::done(2)));
     assert_eq!(report.outcome(Step::RemoveWalRecords), None);
     assert_eq!(report.outcome(Step::HashIndexes), None);
-    let Some(StepOutcome::Done { changed: resealed }) = report.outcome(Step::ResealOlderFormats) else {
+    let Some(StepOutcome::Done { changed: resealed, .. }) = report.outcome(Step::ResealOlderFormats) else {
         panic!("{report:?}");
     };
     assert!(*resealed > 40, "{resealed}");
@@ -621,10 +602,7 @@ async fn apply_brings_a_v0_7_1_bucket_up_to_date() {
     // Running it again finds nothing to do.
     let again = apply(db, &cipher, &options).await.unwrap();
     assert!(again.is_complete());
-    assert_eq!(
-        again.outcome(Step::ResealOlderFormats),
-        Some(&StepOutcome::Done { changed: 0 })
-    );
+    assert_eq!(again.outcome(Step::ResealOlderFormats), Some(&StepOutcome::done(0)));
 }
 
 /// It may hold the only copy of a value and wait for long, so it needs the current
@@ -828,7 +806,7 @@ async fn a_write_delivered_while_the_others_are_sealed_again_is_too() {
     let report = apply(&db, &cipher, &options).await.unwrap();
     assert!(report.is_complete(), "{report:?}");
     // Of both times.
-    let done = StepOutcome::Done { changed: 1 };
+    let done = StepOutcome::done(1);
     assert_eq!(report.outcome(Step::ResealOlderFormats), Some(&done));
     let (sealed, _) = bucket.db.get(LATE_KEY).await.unwrap();
     assert!(Cipher::sealed_format(&sealed).unwrap().is_current());
@@ -981,10 +959,7 @@ async fn moving_the_tombstones_of_v0_7_1_can_be_interrupted() {
     for changed in [2, 1, 0] {
         let applied = apply(db, &cipher, &options).await.unwrap();
         assert!(applied.is_complete(), "{applied:?}");
-        assert_eq!(
-            applied.outcome(Step::MoveTombstones),
-            Some(&StepOutcome::Done { changed })
-        );
+        assert_eq!(applied.outcome(Step::MoveTombstones), Some(&StepOutcome::done(changed)));
         let moved = tombstone_keys(db).await;
         assert_eq!(moved.len(), 2, "{moved:?}");
         assert!(moved.iter().all(|key| !shared.contains(&key.as_str())), "{moved:?}");
@@ -1079,14 +1054,8 @@ async fn collections_under_conf_are_checked_and_upgraded() {
 
     abandon_migration(db, &cipher, &PARTS, 2).await.unwrap();
     let applied = apply(db, &cipher, &options).await.unwrap();
-    assert_eq!(
-        applied.outcome(Step::SettleDeletes),
-        Some(&StepOutcome::Done { changed: 2 })
-    );
-    assert_eq!(
-        applied.outcome(Step::MoveTombstones),
-        Some(&StepOutcome::Done { changed: 4 })
-    );
+    assert_eq!(applied.outcome(Step::SettleDeletes), Some(&StepOutcome::done(2)));
+    assert_eq!(applied.outcome(Step::MoveTombstones), Some(&StepOutcome::done(4)));
     let after = full_check(&bucket, &cipher).await;
     assert_eq!(after.of(Issue::SharedTombstones).count(), 0);
     assert_eq!(after.of(Issue::PendingDeletes).count(), 0);
@@ -1142,10 +1111,7 @@ async fn wal_records_are_only_deleted_when_allowed() {
     let allowed = apply(db, &cipher, &options.clone().with_allow_delete(true))
         .await
         .unwrap();
-    assert_eq!(
-        allowed.outcome(Step::RemoveWalRecords),
-        Some(&StepOutcome::Done { changed: 1 })
-    );
+    assert_eq!(allowed.outcome(Step::RemoveWalRecords), Some(&StepOutcome::done(1)));
     assert!(db.list_prefix(".conf/wal/").await.unwrap().is_empty());
     assert!(db.get(".conf/encryption.json").await.unwrap().1.is_some());
 }
@@ -1715,23 +1681,12 @@ async fn hashed_copies_of_an_index_of_v0_7_1_are_made_only_when_asked() {
     ));
 
     let options = refused.clone().with_hashed_indexes([
-        HashedIndex::Secondary {
-            index: &by_email,
-            from: Segment::Base64,
-            known: b"carl@x.org",
-        },
-        HashedIndex::Multi {
-            index: &by_age,
-            from: Segment::Base64,
-            known: b"52",
-        },
+        HashedIndex::secondary(&by_email, Segment::Base64, b"carl@x.org"),
+        HashedIndex::multi(&by_age, Segment::Base64, b"52"),
     ]);
     let report = apply(db, &cipher, &options).await.unwrap();
     // Four addresses and four ages.
-    assert_eq!(
-        report.outcome(Step::HashIndexes),
-        Some(&StepOutcome::Done { changed: 8 })
-    );
+    assert_eq!(report.outcome(Step::HashIndexes), Some(&StepOutcome::done(8)));
     assert!(report.is_complete(), "{report:?}");
 
     let (name, _) = by_email.resolve::<String>(db, &cipher, "carl@x.org").await.unwrap();
@@ -1745,10 +1700,7 @@ async fn hashed_copies_of_an_index_of_v0_7_1_are_made_only_when_asked() {
     let hashed = after.detection.of(Family::IndexEntries).next().expect("hashed entries");
     assert_eq!((hashed.count, hashed.era.is_current()), (8, true));
     let again = apply(db, &cipher, &options).await.unwrap();
-    assert_eq!(
-        again.outcome(Step::HashIndexes),
-        Some(&StepOutcome::Done { changed: 0 })
-    );
+    assert_eq!(again.outcome(Step::HashIndexes), Some(&StepOutcome::done(0)));
 }
 
 /// Whatever release named them, and also when they can't be read.

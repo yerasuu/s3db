@@ -17,7 +17,7 @@ fn temp_backend() -> (tempfile::TempDir, LocalBackend) {
 async fn a_new_bucket_is_bootstrapped_with_the_configured_algorithm() {
     for algorithm in [CipherAlgorithm::XChaCha20Poly1305, CipherAlgorithm::Aes256Gcm] {
         let (_dir, backend) = temp_backend();
-        let mode = EncryptionMode::Enabled { algorithm };
+        let mode = EncryptionMode::enabled(algorithm);
         let created = get_or_create_cipher_for(&backend, mode, "pw").await.unwrap();
         assert_eq!(created.mode(), mode);
         // Second call reads the salt back instead of creating a new one.

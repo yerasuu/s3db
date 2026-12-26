@@ -81,19 +81,36 @@ pub enum Step {
 /// [`IndexKey::key_bytes`](crate::IndexKey::key_bytes) of a typed one), without
 /// which nothing would tell that the rest is right: see
 /// [`SecondaryIndex::copy_to_hashed`].
+///
+/// Built with [`HashedIndex::secondary`] and [`HashedIndex::multi`]: a later
+/// release can then add a field without breaking the callers.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum HashedIndex<'a> {
+    #[non_exhaustive]
     Secondary {
         index: &'a SecondaryIndex,
         from: Segment,
         known: &'a [u8],
     },
+    #[non_exhaustive]
     Multi {
         index: &'a MultiIndex,
         from: Segment,
         known: &'a [u8],
     },
+}
+
+impl<'a> HashedIndex<'a> {
+    /// A [`HashedIndex::Secondary`].
+    pub fn secondary(index: &'a SecondaryIndex, from: Segment, known: &'a [u8]) -> Self {
+        HashedIndex::Secondary { index, from, known }
+    }
+
+    /// A [`HashedIndex::Multi`].
+    pub fn multi(index: &'a MultiIndex, from: Segment, known: &'a [u8]) -> Self {
+        HashedIndex::Multi { index, from, known }
+    }
 }
 
 impl Step {
@@ -226,17 +243,41 @@ impl<'a> ApplyOptions<'a> {
 }
 
 /// How a [`Step`] ended.
+///
+/// Matched with `..`, since a later release can add a field to any of them. The
+/// constructors are for comparing with one, or for reporting a step of the
+/// caller's own next to those of [`apply`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StepOutcome {
     /// It ran to its end. `changed` counts what it finished, settled, rewrote
     /// or removed; what it had to leave is in [`ApplyReport::unmigrated`].
+    #[non_exhaustive]
     Done { changed: u64 },
     /// It didn't run, and nothing was written by it.
+    #[non_exhaustive]
     Refused { reason: String },
     /// It stopped at an error. What it had done stays done, and running it
     /// again goes on from there.
+    #[non_exhaustive]
     Failed { error: String },
+}
+
+impl StepOutcome {
+    /// A [`StepOutcome::Done`].
+    pub const fn done(changed: u64) -> Self {
+        StepOutcome::Done { changed }
+    }
+
+    /// A [`StepOutcome::Refused`].
+    pub fn refused(reason: impl Into<String>) -> Self {
+        StepOutcome::Refused { reason: reason.into() }
+    }
+
+    /// A [`StepOutcome::Failed`].
+    pub fn failed(error: impl Into<String>) -> Self {
+        StepOutcome::Failed { error: error.into() }
+    }
 }
 
 /// Something [`apply`] couldn't bring up to date.

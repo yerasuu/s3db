@@ -8,7 +8,7 @@ use s3db_crypto::{Cipher, CipherAlgorithm, CompressionStrategy};
 
 const KEY: [u8; 32] = [1; 32];
 const ALGORITHMS: [CipherAlgorithm; 2] = [CipherAlgorithm::XChaCha20Poly1305, CipherAlgorithm::Aes256Gcm];
-const PACKED: CompressionStrategy = CompressionStrategy::Auto { threshold_bytes: 0 };
+const PACKED: CompressionStrategy = CompressionStrategy::auto(0);
 const NONCE: usize = 12;
 const NONCE_FIELD: usize = 24;
 /// Where a stream's magic says how it was sealed.

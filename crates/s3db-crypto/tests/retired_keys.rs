@@ -59,10 +59,7 @@ fn encryption_disabled_does_not_combine_with_keys() {
 fn reseal_moves_an_object_to_the_current_key() {
     let (old, new) = (cipher(1), cipher(2));
     let both = new.with_retired_keys([&old]).unwrap();
-    for compression in [
-        CompressionStrategy::None,
-        CompressionStrategy::Auto { threshold_bytes: 0 },
-    ] {
+    for compression in [CompressionStrategy::None, CompressionStrategy::auto(0)] {
         let sealed = old.seal("k", &[7; 5000], compression).unwrap();
         let resealed = both.reseal("k", &sealed).unwrap();
         assert_eq!(resealed.len(), sealed.len());

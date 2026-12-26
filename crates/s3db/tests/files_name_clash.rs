@@ -484,7 +484,7 @@ async fn misplaced(backend: &dyn Backend) -> u64 {
     found.iter().map(|found| found.count).sum()
 }
 
-const ALL_MOVED: StepOutcome = StepOutcome::Done { changed: 2 };
+const ALL_MOVED: StepOutcome = StepOutcome::done(2);
 
 #[tokio::test]
 async fn a_copy_in_another_store_gets_the_times_back() {
@@ -523,7 +523,7 @@ async fn a_copy_in_another_store_gets_the_times_back() {
                 assert_eq!(deadline(&remote, name).await, Some(at(6)), "{name}");
             }
             let again = move_times(&remote).await;
-            assert_eq!(again.outcome(Step::MoveTimes), Some(&StepOutcome::Done { changed: 0 }));
+            assert_eq!(again.outcome(Step::MoveTimes), Some(&StepOutcome::done(0)));
             let report = expire(&remote).await;
             assert_eq!((report.expired, report.stale_markers), (2, 0), "{report:?}");
             assert_eq!(value(&remote, second).await, None);
@@ -591,11 +591,7 @@ async fn the_files_engine_keeps_the_times_it_has_no_place_for() {
 
         let left = move_times(&live).await;
 
-        assert_eq!(
-            left.outcome(Step::MoveTimes),
-            Some(&StepOutcome::Done { changed: 0 }),
-            "{left:?}"
-        );
+        assert_eq!(left.outcome(Step::MoveTimes), Some(&StepOutcome::done(0)), "{left:?}");
         assert!(!left.is_complete());
         let mut named: Vec<_> = left.unmigrated.iter().map(|left| left.key.clone()).collect();
         named.sort();
@@ -624,11 +620,7 @@ async fn the_files_engine_goes_on_with_what_was_moved() {
 
     let moved = move_times(&live).await;
 
-    assert_eq!(
-        moved.outcome(Step::MoveTimes),
-        Some(&StepOutcome::Done { changed: 1 }),
-        "{moved:?}"
-    );
+    assert_eq!(moved.outcome(Step::MoveTimes), Some(&StepOutcome::done(1)), "{moved:?}");
     assert_eq!(moved.unmigrated.len(), 1);
     assert!(moved.unmigrated[0].key.starts_with("repos/.created/.by-hash/"));
     assert_eq!(live.recover_pending().await.unwrap().resolved, 0, "nothing is owed");
@@ -684,7 +676,7 @@ async fn the_times_of_a_long_name_stay_where_they_are() {
 
     let moved = move_times(&remote).await;
 
-    assert_eq!(moved.outcome(Step::MoveTimes), Some(&StepOutcome::Done { changed: 0 }));
+    assert_eq!(moved.outcome(Step::MoveTimes), Some(&StepOutcome::done(0)));
     assert!(moved.is_complete());
     assert_eq!(keys(&remote, "").await, before);
     assert_entry(&remote, &name, false, created).await;
@@ -718,7 +710,7 @@ async fn a_damaged_record_is_left_and_named() {
 
     let moved = move_times(&remote).await;
 
-    assert_eq!(moved.outcome(Step::MoveTimes), Some(&StepOutcome::Done { changed: 1 }));
+    assert_eq!(moved.outcome(Step::MoveTimes), Some(&StepOutcome::done(1)));
     assert_eq!(moved.unmigrated.len(), 1);
     assert_eq!(moved.unmigrated[0].key, damaged);
     assert_eq!(deadline(&remote, "a.json/b").await, Some(at(FAR)));

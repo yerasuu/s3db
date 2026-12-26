@@ -4,7 +4,7 @@
 use s3db_crypto::{Cipher, CompressionStrategy};
 
 const MIB: usize = 1024 * 1024;
-const AUTO: CompressionStrategy = CompressionStrategy::Auto { threshold_bytes: 1024 };
+const AUTO: CompressionStrategy = CompressionStrategy::auto(1024);
 
 /// Compressible at a ratio well under `open`'s, so only its absolute cap
 /// can be what stops it from being compressed.

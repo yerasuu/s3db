@@ -219,19 +219,9 @@ async fn commit_batch_applies_creates_updates_and_deletes_together() {
 
     let outcome = b
         .commit_batch(vec![
-            BatchOp::Put {
-                key: "to_create".to_string(),
-                body: b"new".to_vec(),
-                expected_etag: None,
-            },
-            BatchOp::Put {
-                key: "to_update".to_string(),
-                body: b"updated".to_vec(),
-                expected_etag: update_etag,
-            },
-            BatchOp::Delete {
-                key: "to_delete".to_string(),
-            },
+            BatchOp::put("to_create".to_string(), b"new".to_vec(), None),
+            BatchOp::put("to_update".to_string(), b"updated".to_vec(), update_etag),
+            BatchOp::delete("to_delete".to_string()),
         ])
         .await
         .unwrap();
@@ -252,16 +242,8 @@ async fn commit_batch_applies_nothing_if_any_put_condition_fails() {
 
     let outcome = b
         .commit_batch(vec![
-            BatchOp::Put {
-                key: "fresh".to_string(),
-                body: b"would succeed alone".to_vec(),
-                expected_etag: None, // condition holds on its own
-            },
-            BatchOp::Put {
-                key: "existing".to_string(),
-                body: b"v2".to_vec(),
-                expected_etag: Some("stale".to_string()), // condition fails
-            },
+            BatchOp::put("fresh".to_string(), b"would succeed alone".to_vec(), None), // condition holds on its own
+            BatchOp::put("existing".to_string(), b"v2".to_vec(), Some("stale".to_string())), // condition fails
         ])
         .await
         .unwrap();
@@ -280,16 +262,8 @@ async fn commit_batch_of_only_creates_matches_bulk_load_shape() {
     let b = backend(dir.path());
     let outcome = b
         .commit_batch(vec![
-            BatchOp::Put {
-                key: "a".to_string(),
-                body: b"1".to_vec(),
-                expected_etag: None,
-            },
-            BatchOp::Put {
-                key: "b".to_string(),
-                body: b"2".to_vec(),
-                expected_etag: None,
-            },
+            BatchOp::put("a".to_string(), b"1".to_vec(), None),
+            BatchOp::put("b".to_string(), b"2".to_vec(), None),
         ])
         .await
         .unwrap();

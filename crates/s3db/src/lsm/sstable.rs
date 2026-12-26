@@ -211,11 +211,7 @@ pub(crate) fn build(
     footer_plain.extend_from_slice(&(bloom_bytes.len() as u32).to_le_bytes());
     footer_plain.extend_from_slice(&bloom_bytes);
     footer_plain.extend_from_slice(&block_index_bytes);
-    let sealed_footer = cipher.seal(
-        &footer_aad(sstable_key),
-        &footer_plain,
-        CompressionStrategy::Auto { threshold_bytes: 4096 },
-    )?;
+    let sealed_footer = cipher.seal(&footer_aad(sstable_key), &footer_plain, CompressionStrategy::auto(4096))?;
 
     object.extend_from_slice(&sealed_footer);
     object.extend_from_slice(&(sealed_footer.len() as u64).to_le_bytes());
@@ -255,7 +251,7 @@ fn write_block(
     let sealed = cipher.seal(
         &block_aad(sstable_key, block_idx),
         &plain,
-        CompressionStrategy::Auto { threshold_bytes: 4096 },
+        CompressionStrategy::auto(4096),
     )?;
     anyhow::ensure!(
         sealed.len() <= u32::MAX as usize,
