@@ -71,7 +71,7 @@ use crate::ordinal;
 use crate::payload::{
     delete_best_effort, delete_confirmed, get_record_or_default, list_all_keys, open_record, put_json,
 };
-use crate::record_format::{RecordFormat, decode_readable};
+use crate::record_format::{RecordFormat, decode_readable, open_readable};
 use crate::record_keys::{self, Found, Layout, Read, RecordKey, Whose, needs_hashed};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -678,15 +678,11 @@ pub(crate) async fn restore_expiry(
     // good, and it is being replaced anyway. A `Conflict` is another one's, read
     // again below. One of a later format is not damage, and stays. It is written
     // over, not deleted, because that is conditional on every store.
-    if let Some(etag) = etag {
-        let readable = match cipher.open(&at.key, &sealed) {
-            Ok(plain) => decode_readable::<ReverseMarker>(&at.key, &plain)?.is_some(),
-            Err(_) => false,
-        };
-        if !readable {
-            tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(name), "replacing a deadline that can't be read with the backup's");
-            let _ = put_cleared(backend, cipher, &at, &etag, (false, None)).await?;
-        }
+    if let Some(etag) = etag
+        && let Err(error) = open_readable::<ReverseMarker>(&at.key, &sealed, cipher)?
+    {
+        tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "replacing a deadline that can't be read with the backup's");
+        let _ = put_cleared(backend, cipher, &at, &etag, (false, None)).await?;
     }
     match backed_up {
         Some(expires_at_ms) => set_expiry_ms(backend, cipher, collection, name, expires_at_ms).await,

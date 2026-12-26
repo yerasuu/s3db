@@ -7,6 +7,7 @@
 //! means stores a higher number, and this one then refuses the record instead of
 //! reading the fields it knows and writing it back without the rest.
 
+use crate::cipher::Cipher;
 use anyhow::Result;
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -73,6 +74,26 @@ pub(crate) fn decode_readable<T: DeserializeOwned>(key: &str, plain: &[u8]) -> R
     }
     ensure_known(key, plain)?;
     Ok(None)
+}
+
+/// [`decode_readable`] of a sealed record, for a caller that reports why it can't be read: the inner error is that
+/// reason. It quotes the key, so it only reaches a log through [`crate::redact::cause`].
+///
+/// # Errors
+///
+/// As [`decode_readable`].
+pub(crate) fn open_readable<T: DeserializeOwned>(key: &str, sealed: &[u8], cipher: &Cipher) -> Result<Result<T>> {
+    let plain = match cipher.open(key, sealed) {
+        Ok(plain) => plain,
+        Err(error) => return Ok(Err(error.context(format!("couldn't open {key}")))),
+    };
+    match crate::msgpack::from_slice::<T>(&plain) {
+        Ok(record) => Ok(Ok(record)),
+        Err(error) => {
+            ensure_known(key, &plain)?;
+            Ok(Err(anyhow::Error::from(error).context(format!("{key} is invalid"))))
+        }
+    }
 }
 
 /// Whether `T`, which `plain` couldn't be decoded as, is a record that a later version

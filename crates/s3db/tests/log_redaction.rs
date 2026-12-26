@@ -4,6 +4,9 @@
 #![allow(deprecated)]
 
 use anyhow::Result;
+use s3db::backup::{
+    BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
+};
 use s3db::{
     Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, SpooledBackend, WriteCoalescer,
 };
@@ -353,4 +356,76 @@ async fn a_value_set_aside_is_a_warning_naming_its_object() {
     assert!(logged(".conf/txn-update-aborted/00-0.json"), "{events:?}");
     assert!(logged("people/#"), "{events:?}");
     assert!(!logged("alice"), "{events:?}");
+}
+
+/// Each goes on over a record it can't read, so the warning is all that says why: the
+/// cause has to be in it, and the name still not.
+#[tokio::test]
+async fn going_on_over_an_unreadable_record_says_why() {
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let backend = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().into_owned(),
+        LocalEngine::Files,
+    ));
+    let cipher = Cipher::from_key(&[7; 32], s3db::CipherAlgorithm::default());
+    let people = s3db::Collection::new("people");
+    let _ = people.put(&backend, &cipher, "alice", &1u32, None).await.unwrap();
+    let _ = backup_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &people,
+        "daily",
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    // A deadline, and the tombstone of a delete made since the backup, both damaged.
+    people.delete(&backend, &cipher, "alice").await.unwrap();
+    let (tombstone, _) = backend.list_prefix("people/.deleted/").await.unwrap().remove(0);
+    for key in [&tombstone, "people/.expiry-at/alice.json", "files/alice.json"] {
+        let (_, etag) = backend.get(key).await.unwrap();
+        let damaged = backend.put_cas(key, b"damaged".to_vec(), etag.as_deref()).await;
+        assert_eq!(damaged.unwrap(), Cas::Ok);
+    }
+    capture.0.lock().unwrap().clear();
+
+    let _ = restore_collection(
+        Source::new(&backend, &cipher),
+        Destination::new(&backend, &cipher),
+        &people,
+        "daily",
+        RestoreOptions::default().on_existing(OnExisting::Overwrite),
+    )
+    .await
+    .unwrap();
+    let _ = s3db::Blob::new("files")
+        .delete(&backend, &cipher, "alice")
+        .await
+        .unwrap();
+
+    let events = capture.0.lock().unwrap();
+    for message in [
+        "replacing a deadline that can't be read",
+        "couldn't read the tombstone of a restored entry",
+        "deleting a blob whose manifest can't be read",
+    ] {
+        let warnings: Vec<_> = events
+            .iter()
+            .filter(|(level, line)| *level == Level::WARN && line.contains(message))
+            .collect();
+        assert!(!warnings.is_empty(), "{message}: {events:?}");
+        for (_, line) in warnings {
+            assert!(line.contains("cause=see the debug log"), "{line}");
+            assert!(!line.contains("alice"), "{line}");
+        }
+    }
+    for key in [&tombstone, "people/.expiry-at/alice.json", "files/alice.json"] {
+        let explained = |(level, line): &(Level, String)| {
+            *level == Level::DEBUG && line.contains("full error") && line.contains(key)
+        };
+        assert!(events.iter().any(explained), "{key}: {events:?}");
+    }
 }

@@ -52,7 +52,7 @@ use crate::payload::{
     MAX_OBJECT_BYTES, SweepReport, get_cached_record, get_record_or_default, list_all_keys, open_record, put_json,
     sweep_matching,
 };
-use crate::record_format::{RecordFormat, decode_readable};
+use crate::record_format::{RecordFormat, open_readable};
 use crate::record_keys::stored_as;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -570,14 +570,17 @@ impl Blob {
             let Some(etag) = etag else {
                 return self.sweep_generations(backend, name, retired).await;
             };
-            let manifest = match cipher.open(&manifest_key, &sealed) {
-                Ok(plain) => decode_readable::<BlobManifest>(&manifest_key, &plain)?,
-                Err(_) => None,
-            };
+            let manifest = open_readable::<BlobManifest>(&manifest_key, &sealed, cipher)?.and_then(|manifest| {
+                if Self::is_generation(&manifest.generation) {
+                    Ok(manifest)
+                } else {
+                    Err(anyhow::anyhow!("{manifest_key} names no generation of parts"))
+                }
+            });
             let generation = match manifest {
-                Some(manifest) if Self::is_generation(&manifest.generation) => Some(manifest.generation),
-                _ => {
-                    tracing::warn!(target: "s3db::blob", prefix = %self.prefix, name = %crate::redact::name(name), "deleting a blob whose manifest can't be read, its parts are left for the orphan sweep");
+                Ok(manifest) => Some(manifest.generation),
+                Err(error) => {
+                    tracing::warn!(target: "s3db::blob", prefix = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "deleting a blob whose manifest can't be read, its parts are left for the orphan sweep");
                     None
                 }
             };

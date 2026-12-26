@@ -104,8 +104,8 @@ async fn later_tombstones(ctx: &RestoreCtx<'_>, name: &str) -> Result<Vec<Filed>
             }
             // Nothing says when that delete was. Failing would leave the restore
             // unfinished for good, over an object it doesn't need.
-            Err(_) => {
-                tracing::warn!(target: "s3db::backup", key = %crate::redact::key(&filed.key), "couldn't read the tombstone of a restored entry, leaving it");
+            Err(error) => {
+                tracing::warn!(target: "s3db::backup", key = %crate::redact::key(&filed.key), cause = %crate::redact::cause(error.as_ref()), "couldn't read the tombstone of a restored entry, leaving it");
             }
         }
     }
