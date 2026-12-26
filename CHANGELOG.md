@@ -1335,6 +1335,12 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   entities. `Entity::entity_key` is the `#[entity(key)]` field.
 - `SecondaryIndex::release_if_held_by`: releases a value only while it points at
   the given holder.
+- `SecondaryIndex::confirm_claim`: settles a claim once the entry it points to is written.
+  Until then `claim_self_healing` of somebody else may take it for a stale one: this says
+  so with `false`, and stops whoever is about to.
+- `SecondaryIndex::release_if_unused`: `release_if_held_by` that first asks whether the
+  holder still has a use for the value, without taking away a claim that is confirmed
+  meanwhile.
 - `s3db-crypto`: `Cipher::reseal_version` and `Cipher::is_reseal_of_version`.
 - `s3db::ErrorKind` and `ErrorKind::of(&error)`: the class of an error, read from
   anywhere in its chain, so a caller no longer matches on the message. The

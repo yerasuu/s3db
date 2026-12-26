@@ -4,6 +4,7 @@
 mod backed_up_times;
 mod blob;
 mod blob_generation;
+mod claims;
 mod coalescer;
 mod collection_delete;
 mod deleted_history;

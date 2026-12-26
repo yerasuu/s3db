@@ -12,13 +12,13 @@
 //! ([`crate::range::RangeBackend`]) underneath, which today only
 //! [`crate::local::RedbBackend`] gives.
 
-use crate::backend::{Backend, Cas, is_permanent};
+use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
+use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, cas_backoff};
 use crate::error::ErrorKind;
 use crate::index_hash::{HashedEntry, IndexHasher};
 use crate::naming::validate_segment;
-use crate::payload::{decode, delete_confirmed, encode, get_json, get_json_uncached};
+use crate::payload::{decode, delete_confirmed, delete_unchanged, encode, get_json, get_json_uncached};
 use crate::range::as_range;
 use crate::reindex::{Entities, ReindexReport};
 use crate::txn::TxnOp;
@@ -362,6 +362,9 @@ impl SecondaryIndex {
     /// refers to, and check it still actually holds this claim) decides
     /// whether to refuse (still genuinely held) or reclaim a stale pointer
     /// with one more CAS attempt using the etag just read.
+    ///
+    /// Until what `value` refers to holds the claim, somebody else may reclaim it in
+    /// turn: settle it with [`Self::confirm_claim`] once it does.
     pub async fn claim_self_healing<T, F, Fut>(
         &self,
         backend: &dyn Backend,
@@ -429,28 +432,152 @@ impl SecondaryIndex {
     where
         T: DeserializeOwned + Default + PartialEq,
     {
+        self.release_if_unused(backend, cipher, raw, holder, || async { Ok(false) })
+            .await
+    }
+
+    /// [`Self::release_if_held_by`], unless `holder` has a use for `raw`: `false` too if
+    /// `is_used` says so, with the claim left alone.
+    ///
+    /// For what an index and the entries it points to say at different moments: a claim
+    /// left by a crash, the old value of an entry just changed, one that somebody else
+    /// may be giving the same holder right now. `is_used` typically reads the holder's
+    /// entry and looks for `raw` in it. It has to go by what is stored now
+    /// ([`crate::get_json_uncached`]), and may be called again if the claim changes
+    /// meanwhile.
+    ///
+    /// The claim is read before `is_used` is called and deleted only if it hasn't been
+    /// written since. So whoever stores the value in the entry and then calls
+    /// [`Self::confirm_claim`] doesn't lose it to this: either `is_used` sees the entry,
+    /// or the confirmation comes later, and stops this delete or makes the claim again.
+    ///
+    /// ```
+    /// use s3db::{Backend, Cipher, Collection, SecondaryIndex, Segment, get_json_uncached};
+    ///
+    /// const USERS: Collection = Collection::new("users");
+    /// const BY_EMAIL: SecondaryIndex = SecondaryIndex::new("index", "email", Segment::Base64);
+    ///
+    /// #[derive(Default, serde::Deserialize)]
+    /// struct User {
+    ///     emails: Vec<String>,
+    /// }
+    ///
+    /// /// Once `email` is off the user's entry.
+    /// async fn give_up(backend: &dyn Backend, cipher: &Cipher, user: &str, email: &str) -> anyhow::Result<bool> {
+    ///     let has_it = || async {
+    ///         let (entry, _) = get_json_uncached::<User>(backend, &USERS.key(user)?, cipher).await?;
+    ///         Ok(entry.emails.iter().any(|kept| kept == email))
+    ///     };
+    ///     BY_EMAIL
+    ///         .release_if_unused(backend, cipher, email, &user.to_string(), has_it)
+    ///         .await
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::release_if_held_by`], and what `is_used` returns, with the claim
+    /// left alone.
+    pub async fn release_if_unused<T, F, Fut>(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        raw: &str,
+        holder: &T,
+        mut is_used: F,
+    ) -> Result<bool>
+    where
+        T: DeserializeOwned + Default + PartialEq,
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<bool>>,
+    {
         let key = self.key(raw)?;
         for _ in 0..MAX_UPDATE_ATTEMPTS {
             let (held, etag) = get_json_uncached::<T>(backend, &key, cipher).await?;
             let Some(etag) = etag else { return Ok(true) };
-            if held != *holder {
+            if held != *holder || is_used().await? {
                 return Ok(false);
             }
-            match backend.delete_cas(&key, &etag).await {
-                Ok(Cas::Ok) => return Ok(true),
-                // Released, or rewritten by `reencrypt` with the same pointer.
-                Ok(Cas::Conflict) => {}
-                // Refusing would leave every claim on such a backend unreleasable.
-                Err(error) if is_permanent(&error) => {
-                    if backend.get_uncached(&key).await?.1 == Some(etag) {
-                        delete_confirmed(backend, &key).await?;
-                        return Ok(true);
-                    }
-                }
-                Err(error) => return Err(error),
+            // Refusing where there is no conditional delete would leave every claim on
+            // such a backend unreleasable. A conflict: released, confirmed, or rewritten
+            // by `reencrypt` with the same pointer.
+            if delete_unchanged(backend, &key, &etag).await? == Cas::Ok {
+                return Ok(true);
             }
         }
         crate::error::fail!(Conflict, "{key}: kept changing while it was being released")
+    }
+
+    /// Settles a claim once the entry it points to holds `raw`. `false` if somebody else
+    /// has it by now: `raw` then has to leave the entry.
+    ///
+    /// [`Self::claim_self_healing`] comes before the entry is written, and until then its
+    /// claim looks like one that a crash left behind: another one may take it over. This
+    /// finds that out, and keeps it from happening afterwards: the claim is written again
+    /// even if it is right, because whoever found it stale before the entry was written may
+    /// be about to replace it, and only a claim that changed stops them. If it was released
+    /// meanwhile it is made again.
+    ///
+    /// ```
+    /// use s3db::{Backend, Cas, Cipher, Collection, SecondaryIndex, Segment, Update};
+    ///
+    /// const USERS: Collection = Collection::new("users");
+    /// const BY_EMAIL: SecondaryIndex = SecondaryIndex::new("index", "email", Segment::Base64);
+    ///
+    /// #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+    /// struct User {
+    ///     emails: Vec<String>,
+    /// }
+    ///
+    /// async fn add_email(backend: &dyn Backend, cipher: &Cipher, user: &str, email: &str) -> anyhow::Result<bool> {
+    ///     let holder = user.to_string();
+    ///     let still_has_it = |other: String| async move {
+    ///         let (other, _) = USERS.get::<User>(backend, cipher, &other).await?;
+    ///         Ok(other.is_some_and(|other| other.emails.iter().any(|kept| kept == email)))
+    ///     };
+    ///     if !BY_EMAIL.claim_self_healing(backend, cipher, email, &holder, still_has_it).await? {
+    ///         return Ok(false);
+    ///     }
+    ///     let add = |entry: &mut User| {
+    ///         entry.emails.push(email.to_string());
+    ///         Ok(Update::Write)
+    ///     };
+    ///     USERS.update_existing(backend, cipher, user, add).await?;
+    ///     if BY_EMAIL.confirm_claim(backend, cipher, email, &holder).await? {
+    ///         return Ok(true);
+    ///     }
+    ///     let remove = |entry: &mut User| {
+    ///         entry.emails.retain(|kept| kept != email);
+    ///         Ok(Update::Write)
+    ///     };
+    ///     USERS.update_existing(backend, cipher, user, remove).await?;
+    ///     Ok(false)
+    /// }
+    /// ```
+    ///
+    /// On a backend without [`Backend::delete_cas`] a release checks the claim just before a
+    /// plain delete, and one that this confirms between those two requests is lost.
+    ///
+    /// # Errors
+    ///
+    /// When the claim can't be read or written: whose it is isn't known then, so call this
+    /// again. [`ErrorKind::Conflict`] when it kept changing.
+    pub async fn confirm_claim<T>(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str, holder: &T) -> Result<bool>
+    where
+        T: Serialize + DeserializeOwned + Default + PartialEq,
+    {
+        let key = self.key(raw)?;
+        for attempt in 0..MAX_UPDATE_ATTEMPTS {
+            let (held, etag) = get_json_uncached::<T>(backend, &key, cipher).await?;
+            if etag.is_some() && held != *holder {
+                return Ok(false);
+            }
+            match self.put_raw(backend, cipher, raw, holder, etag.as_deref()).await? {
+                Cas::Ok => return Ok(true),
+                Cas::Conflict => cas_backoff(attempt).await,
+            }
+        }
+        crate::error::fail!(Conflict, "{key}: kept changing while it was being confirmed")
     }
 
     /// Claims what every entry of `collection` should have here, for an index that
