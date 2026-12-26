@@ -64,14 +64,24 @@ const AES: EncryptionMode = EncryptionMode::Enabled {
 };
 
 /// Buckets of releases that wrapped the data key and recorded no format number.
-const V0_4_TO_V0_6: [&str; 7] = [
-    "v0.4.0/redb-aes",
-    "v0.4.11/redb-aes",
-    "v0.5.0/redb-aes",
-    "v0.6.0/redb-aes",
-    "v0.6.1/redb-aes",
-    "v0.6.2/redb-aes",
-    "v0.6.3/redb-aes",
+const V0_4_TO_V0_6: [(&str, EncryptionMode); 11] = [
+    ("v0.4.0/redb-aes", AES),
+    ("v0.4.0/files-xchacha", XCHACHA),
+    ("v0.4.11/redb-aes", AES),
+    ("v0.4.11/files-xchacha", XCHACHA),
+    ("v0.5.0/redb-aes", AES),
+    ("v0.6.0/redb-aes", AES),
+    ("v0.6.0/files-xchacha", XCHACHA),
+    ("v0.6.1/redb-aes", AES),
+    ("v0.6.2/redb-aes", AES),
+    ("v0.6.3/redb-aes", AES),
+    ("v0.6.3/files-xchacha", XCHACHA),
+];
+
+const V0_7_0: [(&str, EncryptionMode); 3] = [
+    ("v0.7.0/files-xchacha", XCHACHA),
+    ("v0.7.0/redb-aes", AES),
+    ("v0.7.0/redb-plain", EncryptionMode::Disabled),
 ];
 
 /// Every step but the one that is a choice, not an upgrade.
@@ -254,15 +264,15 @@ async fn v0_7_1_data_is_read_as_it_is() {
 
 #[tokio::test]
 async fn data_of_v0_4_to_v0_6_is_read_as_it_is() {
-    for fixture in V0_4_TO_V0_6 {
-        let (bucket, cipher) = open(fixture, AES).await;
+    for (fixture, mode) in V0_4_TO_V0_6 {
+        let (bucket, cipher) = open(fixture, mode).await;
         assert_data_reads(&bucket, &cipher).await;
     }
 }
 
 #[tokio::test]
 async fn data_of_v0_7_0_is_read_as_it_is() {
-    for (fixture, mode) in [("v0.7.0/files-xchacha", XCHACHA), ("v0.7.0/redb-aes", AES)] {
+    for (fixture, mode) in V0_7_0 {
         let (bucket, cipher) = open(fixture, mode).await;
         assert_data_reads(&bucket, &cipher).await;
     }
@@ -272,15 +282,17 @@ async fn data_of_v0_7_0_is_read_as_it_is() {
 /// the same way.
 #[tokio::test]
 async fn buckets_of_v0_7_0_are_told_apart_and_brought_up_to_date() {
-    for (fixture, mode) in [("v0.7.0/files-xchacha", XCHACHA), ("v0.7.0/redb-aes", AES)] {
+    for (fixture, mode) in V0_7_0 {
         let (bucket, cipher) = open(fixture, mode).await;
         let db = bucket.db.as_ref();
         let report = full_check(&bucket, &cipher).await;
 
-        assert_eq!(
-            eras(&report, Family::EncryptionConfig),
-            [Era::new(Release::new(7, 0), None)]
-        );
+        // A bucket without encryption has no config to date it by.
+        let config = match mode {
+            EncryptionMode::Disabled => vec![],
+            _ => vec![Era::new(Release::new(7, 0), None)],
+        };
+        assert_eq!(eras(&report, Family::EncryptionConfig), config, "{fixture}");
         assert_eq!(eras(&report, Family::Transactions), [between((7, 0), (7, 1))]);
         assert_eq!(eras(&report, Family::SchemaState), [between((7, 0), (7, 1))]);
         assert_eq!(eras(&report, Family::LsmManifests), [between((7, 0), (7, 1))]);
@@ -1023,14 +1035,21 @@ async fn a_v0_7_1_backup_is_restored_after_the_upgrade() {
 
 #[tokio::test]
 async fn buckets_of_v0_4_to_v0_6_are_told_apart_and_brought_up_to_date() {
-    for fixture in V0_4_TO_V0_6 {
-        let (bucket, cipher) = open(fixture, AES).await;
+    for (fixture, mode) in V0_4_TO_V0_6 {
+        let (bucket, cipher) = open(fixture, mode).await;
         let db = bucket.db.as_ref();
         let report = full_check(&bucket, &cipher).await;
 
         assert_eq!(eras(&report, Family::EncryptionConfig), [between((4, 0), (6, 3))]);
-        assert_eq!(eras(&report, Family::SealedObjects), [between((2, 1), (7, 1))]);
-        assert_eq!(eras(&report, Family::Streams), [between((2, 1), (6, 3))]);
+        // XChaCha20 objects are still sealed that way: only the streams, whose
+        // chunks weren't bound yet, date them.
+        let (objects, streams) = if mode == AES {
+            (between((2, 1), (7, 1)), between((2, 1), (6, 3)))
+        } else {
+            (Era::new(Release::new(1, 0), None), between((1, 0), (6, 3)))
+        };
+        assert_eq!(eras(&report, Family::SealedObjects), [objects], "{fixture}");
+        assert_eq!(eras(&report, Family::Streams), [streams], "{fixture}");
         assert_eq!(eras(&report, Family::Transactions), [between((1, 0), (6, 3))]);
         assert_eq!(eras(&report, Family::SchemaState), [between((4, 0), (6, 3))]);
         assert_eq!(eras(&report, Family::LsmManifests), [between((3, 0), (6, 3))]);

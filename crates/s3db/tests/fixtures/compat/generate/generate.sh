@@ -4,8 +4,10 @@
 # all). Everything it builds stays under target/tmp. Older tags have no
 # Cargo.lock, so their dependencies are whatever the local cargo cache has.
 #
-# Of v0.4.x, which stored the same formats throughout, there is the first
-# release and the last, the first one with a spool.
+# Of v0.4.x, which stored the same formats in the bucket throughout, there is the
+# first release and the last, the first one with a spool. `git diff v0.4.0
+# v0.4.11 -- crates/*/src` shows what did change: what is accepted as a name,
+# paging, permissions of `files`, and the sealing of the local log of LSM tables.
 #
 # The fixtures are committed: run this only to add a tag or a case, since every
 # run gives other nonces, etags and ids.
@@ -26,14 +28,14 @@ cases=(
   "v0.1.0|old_backend no_engine no_modes no_get_range no_delete_cas no_as_any no_v04 no_lsm no_spool|files-xchacha"
   "v0.2.1|old_backend no_engine no_get_range no_delete_cas no_as_any no_v04 no_lsm no_spool|files-aes"
   "v0.3.0|old_backend no_delete_cas no_v04 no_spool|redb-aes"
-  "v0.4.0|no_delete_cas no_spool|redb-aes+wal"
-  "v0.4.11|no_delete_cas|redb-aes+spool"
+  "v0.4.0|no_delete_cas no_spool|redb-aes+wal files-xchacha"
+  "v0.4.11|no_delete_cas|redb-aes+spool files-xchacha"
   "v0.5.0|no_delete_cas|redb-aes"
-  "v0.6.0|no_delete_cas|redb-aes+spool"
+  "v0.6.0|no_delete_cas|redb-aes+spool files-xchacha"
   "v0.6.1|no_delete_cas|redb-aes+spool"
   "v0.6.2|no_delete_cas|redb-aes+spool"
-  "v0.6.3||redb-aes"
-  "v0.7.0||redb-aes+spool files-xchacha"
+  "v0.6.3||redb-aes files-xchacha"
+  "v0.7.0||redb-aes+spool files-xchacha redb-plain"
   "v0.7.1||files-xchacha redb-aes redb-plain"
 )
 

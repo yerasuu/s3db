@@ -1,0 +1,7 @@
+{
+  "kdf_version": 1,
+  "salt": "fYuvogNZ8mBVTvw/IvLupg==",
+  "wrapped_key": "QN7RbxuhFe9XjJEl5Q96xugJ2Hq4LZvFACzR2W23OsYnJT/yySLRetjqibO1UyKZOQ/JE0LQzFdHXGFDsfI8Yl2X9yLT+Z3ohQ==",
+  "verifier": "5jZhrwlEL/10ZDNrgWRlMliZE04c909tAGxNcjiNPTU5dWuJSF2lTVtPyODdCkSkh4hBGZNueSPxlq+uedEgdQ==",
+  "mac": "fbjIV5syk1KPKws1RDflFHb+LJyEmgQmAMMLjBU4t9PN6EfnRdmswVc="
+}
