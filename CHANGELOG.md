@@ -651,6 +651,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   over the bucket a second time if a spool file that was in use at first, or less than a
   minute old, was let go of meanwhile, and then encrypts that write too; one that is
   still queued by then counts in `queued`. `scan_key_usage` goes over it again as well.
+- `reencrypt` no longer leaves in the spool a rewrite that it failed to store. It returns
+  the error, as before, and the next run does it. Delivered days later, that rewrite could
+  leave a pending delete in doubt.
 - A sweep that adopted a spool file and couldn't deliver all of it made the file
   look new, so sweeps in the following minute left it out. They now count and
   retry it.
@@ -1425,6 +1428,8 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
     `Issue::UnseenSpoolFiles` in `check` and is in `ApplyReport::unmigrated` too, so `is_clean` and `is_complete`
     are `false`. `s3db-inspect compat` prints both, and never delivers what is queued. If the application lets go of
     one while `check` or that step runs, the bucket is gone over once more, so that what it delivered is found too.
+  - What `apply` fails to write is in its report and isn't queued in the spool: running it again does it. In the
+    shell it would stay in a file of the user who ran it, which the application may not be able to read.
   - `HashIndexes` is a choice, not an upgrade (every release stored indexes the same way): it runs
     `copy_to_hashed` on the indexes given in `ApplyOptions::hashed_indexes`, and never deletes the old entries.
   - `compat::config::upgrade_tree` and `upgrade_section` rename the configuration keys that changed, on the parsed

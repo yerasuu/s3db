@@ -91,7 +91,8 @@
 //! write afterwards would bring back half a transaction, or a lock nobody
 //! holds. So its records, its locks, the keys [`crate::txn::run`] creates and
 //! those [`crate::recover_stale_updates`] finishes leave no intent here; they
-//! still get the read-back above.
+//! still get the read-back above. Neither does what [`crate::key_rotation::reencrypt`] and
+//! [`crate::compat::apply`] write: running them again does what is missing.
 //!
 //! - A creation whose value the key's history already holds is not replayed: the
 //!   write landed, its reply was lost, and the value was overwritten or deleted

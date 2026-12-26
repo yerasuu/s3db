@@ -7,8 +7,8 @@ use s3db::key_rotation::{
 };
 use s3db::{
     Backend, CacheConfig, CachedBackend, Cas, Cipher, CompressionStrategy, DeleteOutcome, LocalBackend, LocalEngine,
-    LocalParams, MeteredBackend, NoopMetrics, RequestCache, ResilienceConfig, RetryBackend, SpooledBackend,
-    ThrottledBackend, build_resilient_backend,
+    LocalParams, MeteredBackend, NoopMetrics, RecoveryReport, RequestCache, ResilienceConfig, RetryBackend,
+    SpooledBackend, ThrottledBackend, build_resilient_backend,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -694,6 +694,25 @@ async fn a_write_that_shows_up_in_the_queue_during_a_reencrypt_counts() {
     let report = report.unwrap();
     assert!(!report.is_complete(), "{report:?}");
     assert_eq!((report.queued, report.queued_files), (1, vec![file]));
+}
+
+/// The run failed and says so, and the next one does what is left. Queued, the rewrite
+/// would land whenever the spool is swept, long after the record of it is gone.
+#[tokio::test]
+async fn a_rewrite_that_fails_is_not_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, _, old_cipher) = rotated(dir.path()).await;
+    let before = sealed(&old_cipher);
+    assert_eq!(store.put_cas(KEY, before.clone(), None).await.unwrap(), Cas::Ok);
+    let root = dir.path().join("spool");
+    let backend = SpooledBackend::new(store.clone(), &root);
+
+    store.down.store(true, Ordering::SeqCst);
+    assert!(reencrypt(&backend, &ring, NO_LIMIT).await.is_err());
+    store.down.store(false, Ordering::SeqCst);
+    assert_eq!(backend.recover_pending().await.unwrap(), RecoveryReport::default());
+    assert_eq!(store.get(KEY).await.unwrap().0, before);
+    assert!(reencrypt(&backend, &ring, NO_LIMIT).await.unwrap().is_complete());
 }
 
 /// Whoever renames one keeps the start of its name, and what is left of the contents may

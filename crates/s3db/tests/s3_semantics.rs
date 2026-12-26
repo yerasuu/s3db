@@ -1387,6 +1387,25 @@ async fn the_shell_finds_the_spool_of_an_s3_bucket() {
     assert!(of_other.exists());
 }
 
+/// Queued, it would be in a file of whoever ran the command, which the application may not
+/// even be allowed to read.
+#[tokio::test]
+async fn the_shell_leaves_nothing_of_its_own_in_the_spool() {
+    let (fake, _, entry) = older_bucket().await;
+    fake.store(OLD_ENTRY, &entry);
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool");
+    std::fs::create_dir(&spool).unwrap();
+    fake.next(&format!("PUT {OLD_ENTRY}"), Mishap::Fail);
+
+    let (applied, ok) = compat(&fake, &RESEAL, &spool).await;
+    assert!(!ok && applied.contains("reseal                 FAILED"), "{applied}");
+    let left: Vec<_> = std::fs::read_dir(&spool).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+    let (applied, ok) = compat(&fake, &RESEAL, &spool).await;
+    assert!(ok, "{applied}");
+}
+
 const PLAIN_DELETES: &str = "allow_unconditional_delete = true";
 static USERS: Collection = Collection::new("users");
 const ENTRY: &str = "users/a.json";

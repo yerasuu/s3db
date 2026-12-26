@@ -60,13 +60,16 @@ pub async fn run(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &
     };
     // Before the key is derived, so that a mistake costs nothing.
     let args = parse(command, flags)?;
-    let backend = &over_spool(backend, args.spool.as_deref())?;
+    // What is written outside `apply` goes to `store` itself: the spool would keep what
+    // fails in a file of whoever runs this, which the application may not be able to read.
+    let store = backend;
+    let backend = over_spool(store, args.spool.as_deref())?;
     let has_key = encryption == Encryption::Disabled || std::env::var_os("S3DB_PASSPHRASE").is_some();
     match command {
         // It also works without the key, on what needs none.
         Command::Check => {
             let cipher = match has_key {
-                true => Some(super::cipher_for(backend, encryption).await?),
+                true => Some(super::cipher_for(store, encryption).await?),
                 false => None,
             };
             let options = CheckOptions::default()
@@ -80,7 +83,7 @@ pub async fn run(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &
             if !has_key {
                 bail!("S3DB_PASSPHRASE is not set: compat apply needs the bucket's key");
             }
-            let cipher = super::cipher_with(backend, encryption, args.algorithm.unwrap_or_default()).await?;
+            let cipher = super::cipher_with(store, encryption, args.algorithm.unwrap_or_default()).await?;
             if let Some(algorithm) = args.algorithm
                 && cipher.mode() != (EncryptionMode::Enabled { algorithm })
             {
@@ -90,9 +93,9 @@ pub async fn run(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &
                 );
             }
             if cipher.mode() == EncryptionMode::Disabled {
-                ensure_nothing_encrypted(backend.as_ref()).await?;
+                ensure_nothing_encrypted(store.as_ref()).await?;
             }
-            apply_steps(backend.as_ref(), &cipher, args).await
+            apply_steps(store.as_ref(), backend.as_ref(), &cipher, args).await
         }
     }
 }
@@ -295,7 +298,7 @@ fn hex_bytes(digits: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-async fn apply_steps(backend: &dyn Backend, cipher: &Cipher, args: Args) -> Result<()> {
+async fn apply_steps(store: &dyn Backend, backend: &dyn Backend, cipher: &Cipher, args: Args) -> Result<()> {
     let mut options = ApplyOptions::default()
         .with_collections(&args.collections)
         .with_allow_delete(args.delete);
@@ -325,7 +328,7 @@ async fn apply_steps(backend: &dyn Backend, cipher: &Cipher, args: Args) -> Resu
     // hash secret is only created once nothing blocks using it.
     if hashes_indexes && report.blocked_by.is_empty() {
         report.steps.retain(|(step, _)| *step != Step::HashIndexes);
-        match hash_indexes(backend, cipher, options, args.indexes).await {
+        match hash_indexes(store, cipher, options, args.indexes).await {
             Ok(hashed) => {
                 report.steps.extend(hashed.steps);
                 report.unmigrated.extend(hashed.unmigrated);

@@ -470,6 +470,7 @@ formats that are still read but weaker than the current ones, and leftovers noth
    Without it, what it holds isn't looked at. Stop the application over a minute before and use its user: a spool file
    that is in use, or changed less than a minute ago, can't be looked into. `check` reports it as
    `UnseenSpoolFiles`, and `apply` as left by `reseal`. The shell never delivers what is queued: the application does.
+   Nor does it queue there what `apply` fails to write: run it again.
 5. Config files: `compat::config::upgrade_tree` renames the duration keys v0.8.0 named after their unit, on the
    parsed tree of any format. `s3db-inspect compat config file.json` prints a JSON file converted.
 

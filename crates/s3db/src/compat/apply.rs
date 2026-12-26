@@ -9,6 +9,7 @@ use crate::gc::GcConfig;
 use crate::index::{SecondaryIndex, Segment};
 use crate::key_rotation::{ReencryptReport, SkipReason, reseal_older_formats};
 use crate::multi_index::MultiIndex;
+use crate::spool::without_replay;
 use crate::tombstones::{Moved, move_shared};
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -293,7 +294,8 @@ impl ApplyReport {
 /// at the bucket and does what is still missing, so a run that was killed, or
 /// that failed, is resumed by calling this again. A step that fails doesn't
 /// stop the ones after it, unless it is a recovery step, whose failure the
-/// preflight then finds.
+/// preflight then finds. What it failed to write isn't queued in a
+/// [`crate::SpooledBackend`].
 ///
 /// **Nothing is deleted** except by [`Step::RemoveWalRecords`], and that only
 /// with [`ApplyOptions::allow_delete`]. Finishing a delete that a caller asked
@@ -310,6 +312,12 @@ impl ApplyReport {
 /// Only if the preflight can't read the bucket. What goes wrong inside a step
 /// is in the report.
 pub async fn apply(backend: &dyn Backend, cipher: &Cipher, options: &ApplyOptions<'_>) -> Result<ApplyReport> {
+    // The next run does what this one couldn't, so nothing is owed. And who runs this may
+    // not be the user whose spool it is, which then couldn't read the file left there.
+    without_replay(run_steps(backend, cipher, options)).await
+}
+
+async fn run_steps(backend: &dyn Backend, cipher: &Cipher, options: &ApplyOptions<'_>) -> Result<ApplyReport> {
     let mut report = ApplyReport::default();
     let wanted = |step: &Step| options.steps.contains(step);
 

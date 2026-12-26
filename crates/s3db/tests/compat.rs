@@ -20,8 +20,8 @@ use s3db::index::Segment;
 use s3db::migrate::{abandon_migration, baseline, migrate_entries, schema_state};
 use s3db::{
     Backend, BackendConfig, Blob, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy, DeleteOutcome,
-    EncryptionMode, ErrorKind, ExpiryConfig, LocalEngine, LocalParams, MultiIndex, ReadSnapshot, Rewrite,
-    SecondaryIndex, Singleton, SpooledBackend, Table, TableConfig, WriterAccess, build_backend,
+    EncryptionMode, ErrorKind, ExpiryConfig, LocalEngine, LocalParams, MultiIndex, ReadSnapshot, RecoveryReport,
+    Rewrite, SecondaryIndex, Singleton, SpooledBackend, Table, TableConfig, WriterAccess, build_backend,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -833,6 +833,33 @@ async fn a_write_delivered_while_the_others_are_sealed_again_is_too() {
     let (sealed, _) = bucket.db.get(LATE_KEY).await.unwrap();
     assert!(Cipher::sealed_format(&sealed).unwrap().is_current());
     assert!(cipher.open(LATE_KEY, &sealed).is_ok());
+}
+
+/// It says that it failed and is run again. Queued, what it couldn't write would land
+/// whenever the spool is swept, maybe under what a later run has done.
+#[tokio::test]
+async fn what_apply_fails_to_write_is_not_queued() {
+    let (bucket, cipher) = open("v0.7.1/redb-aes", AES).await;
+    abandon_migration(bucket.db.as_ref(), &cipher, &ITEMS, 2).await.unwrap();
+    let recovery = ApplyOptions::default()
+        .with_transaction_max_age(Duration::ZERO)
+        .with_steps([Step::RecoverTransactions, Step::RecoverUpdates]);
+    assert!(
+        apply(bucket.db.as_ref(), &cipher, &recovery)
+            .await
+            .unwrap()
+            .is_complete()
+    );
+    let spool = bucket.dir.path().join("spool");
+    let db = SpooledBackend::new(Arc::new(Unreachable(bucket.db.clone())), &spool);
+    let options = ApplyOptions::default().with_collections([&USERS, &ITEMS]);
+    let report = apply(&db, &cipher, &options).await.unwrap();
+    assert_eq!(report.blocked_by, []);
+    for step in [Step::MoveTombstones, Step::ResealOlderFormats] {
+        let outcome = report.outcome(step);
+        assert!(matches!(outcome, Some(StepOutcome::Failed { .. })), "{outcome:?}");
+    }
+    assert_eq!(db.recover_pending().await.unwrap(), RecoveryReport::default());
 }
 
 /// Once delivered it is an object in the older format, after `apply` said that there

@@ -14,7 +14,7 @@ use crate::migrate::{PendingRewrite, digest};
 use crate::payload::{MAX_OBJECT_BYTES, StoredObject, damaged_body, read_object};
 use crate::record_format::{decode_readable, ensure_known};
 use crate::record_keys::{self, Whose};
-use crate::spool::Counts;
+use crate::spool::{Counts, without_replay};
 use crate::tombstones;
 use crate::txn::{ABORTED_PREFIX, AbortedAttempt, aborted_key, sealed_hash};
 use anyhow::Result;
@@ -152,7 +152,8 @@ impl ReencryptReport {
 ///
 /// **Resumable by running it again.** No progress is recorded: an object already
 /// under the active key is only read. An error means that the run stopped
-/// there, and what it had rewritten stays rewritten.
+/// there, and what it had rewritten stays rewritten. What it failed to write isn't
+/// queued in a [`crate::SpooledBackend`].
 ///
 /// A delete that isn't confirmed while this runs is still owed afterwards, also
 /// if its entry was rewritten and even if this is killed: the next
@@ -220,7 +221,10 @@ impl ReencryptReport {
 pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: u64) -> Result<ReencryptReport> {
     let cipher = ring.cipher()?;
     let target = Target::ActiveKey(ring.active_only());
-    go_over_and_queue(backend, target, &cipher, max_object_bytes, &|_key, _body| true).await
+    let run = go_over_and_queue(backend, target, &cipher, max_object_bytes, &|_key, _body| true);
+    // Delivered days later, a rewrite would land with its record already gone. The next run
+    // finds what is missing by itself.
+    without_replay(run).await
 }
 
 /// [`reencrypt`] for the objects in a format this release reads but no longer
