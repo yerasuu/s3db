@@ -1,3 +1,5 @@
+#![allow(deprecated)] // `write` still has to keep what it promises
+
 use crate::common;
 use anyhow::Result;
 use s3db::backend::{Backend, Cas};
@@ -218,4 +220,22 @@ async fn write_schedules_exactly_one_flush_task_per_debounce_window() {
         bytes, b"v3",
         "the auto-scheduled flush must have applied only the latest value"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirmed_writes_within_a_window_take_one_put_and_are_all_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(Counting {
+        inner: backend(dir.path()),
+        gets: Default::default(),
+        puts: Default::default(),
+    });
+    let coalescer = WriteCoalescer::new(storage.clone(), Duration::from_millis(20));
+    let calls = (0..10u8).map(|n| coalescer.write_confirmed("k".to_string(), vec![n]));
+    let outcomes = futures::future::join_all(calls).await;
+
+    assert!(outcomes.into_iter().all(|outcome| outcome.unwrap() == Cas::Ok));
+    assert_eq!(storage.gets.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(storage.puts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(storage.inner.get("k").await.unwrap().0, [9]);
 }

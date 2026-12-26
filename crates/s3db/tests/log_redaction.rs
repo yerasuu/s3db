@@ -87,6 +87,7 @@ impl Backend for Refusing {
 }
 
 #[tokio::test(start_paused = true)]
+#[allow(deprecated)] // `WriteCoalescer::write` is what logs a failure nobody is told of
 async fn warnings_name_the_area_of_a_key_but_never_the_key() {
     let capture = Capture::default();
     let _guard = tracing::subscriber::set_default(capture.clone());

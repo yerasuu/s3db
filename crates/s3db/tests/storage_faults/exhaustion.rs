@@ -203,6 +203,7 @@ async fn a_collection_backup_that_is_overtaken_is_a_conflict() {
 }
 
 #[tokio::test]
+#[allow(deprecated)] // `write` still has to keep what it promises
 async fn a_coalesced_write_that_loses_every_flush_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, _) = busy(dir.path());

@@ -577,7 +577,7 @@ can still read.
 
 ## Everything else
 
-`Collection::get_many` (bounded concurrent reads, with a result per name), `BatchLoader` (the same by key), `HealthProbe` (real round-trip readiness), `WriteCoalescer` (debounced writes), `RequestCache` (per-request cache), `s3db-inspect` (CLI for looking at a bucket by hand), `rest::serve` (read-only HTTP browser, behind the `rest` feature; it has no authentication and serves decrypted data, so keep it on loopback).
+`Collection::get_many` (bounded concurrent reads, with a result per name), `BatchLoader` (the same by key), `HealthProbe` (real round-trip readiness), `WriteCoalescer` (joined writes; `write_confirmed` returns once stored, the deprecated `write` before), `RequestCache` (per-request cache), `s3db-inspect` (CLI for looking at a bucket by hand), `rest::serve` (read-only HTTP browser, behind the `rest` feature; it has no authentication and serves decrypted data, so keep it on loopback).
 
 ## Raw primitive
 
