@@ -554,6 +554,8 @@ can still read.
 
 ## Raw primitive
 
+`get_json`/`put_json` read and write one typed object by its key. `get_json_uncached` and `object_exists` ask the store itself, past every cache.
+
 `Backend::list_page(prefix, after, limit)` — a portable, stateless cursor (a key, not an opaque token) that `payload::delete_prefix`/`count_prefix` and everything above builds on. Wire format is MessagePack, always encrypted except `.conf/encryption.json` itself.
 
 ## License

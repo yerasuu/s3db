@@ -1321,6 +1321,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   `rmp_serde::decode::Error` in the chain, which takes the same `rmp-serde` as s3db's.
 - `Collection::get_many` reads many names at once and answers for each in its place, with
   its etag or its own error, where `list_all` fails for one damaged entry.
+- `get_json_uncached` is public: `get_json` answered by the store, not by a cache.
+- `object_exists(backend, key)`: whether something is stored at a key, asked with a
+  listing, so without reading the object and never answered by a cache.
 - `cas_backoff(attempt)` waits as `Collection::update` does between tries, for a
   compare-and-swap loop of your own.
 - `s3db::Entity`, the trait `#[derive(Entity)]` implements, for code generic over

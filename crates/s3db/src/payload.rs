@@ -50,8 +50,30 @@ pub async fn get_json<T: DeserializeOwned + Default>(
     open_json(key, backend.get(key).await?, cipher)
 }
 
-/// [`get_json`] through [`Backend::get_uncached`].
-pub(crate) async fn get_json_uncached<T: DeserializeOwned + Default>(
+/// [`get_json`] answered by the store itself, through [`Backend::get_uncached`]: for a
+/// decision that must not rest on what a cache remembers of an object that another
+/// process may have replaced since. The etag is good for [`put_json`].
+///
+/// ```
+/// use s3db::{Backend, Cipher, Collection, get_json_uncached};
+///
+/// const REPOS: Collection = Collection::new("repos");
+///
+/// #[derive(Default, serde::Deserialize)]
+/// struct Repo {
+///     archived: bool,
+/// }
+///
+/// async fn may_delete(backend: &dyn Backend, cipher: &Cipher, repo: &str) -> anyhow::Result<bool> {
+///     let (repo, etag) = get_json_uncached::<Repo>(backend, &REPOS.key(repo)?, cipher).await?;
+///     Ok(etag.is_some() && repo.archived)
+/// }
+/// ```
+///
+/// # Errors
+///
+/// As [`get_json`].
+pub async fn get_json_uncached<T: DeserializeOwned + Default>(
     backend: &dyn Backend,
     key: &str,
     cipher: &Cipher,
@@ -352,6 +374,29 @@ pub(crate) async fn delete_unchanged(backend: &dyn Backend, key: &str, etag: &st
         }
         outcome => outcome,
     }
+}
+
+/// Whether something is stored at `key`, without reading it, which for a large object
+/// is all of it. It asks with a listing, so no cache answers and what another process
+/// has just written or deleted is seen.
+///
+/// ```
+/// use s3db::{Backend, Collection, object_exists};
+///
+/// const USERS: Collection = Collection::new("users");
+///
+/// async fn is_taken(backend: &dyn Backend, username: &str) -> anyhow::Result<bool> {
+///     object_exists(backend, &USERS.key(username)?).await
+/// }
+/// ```
+///
+/// # Errors
+///
+/// When the store can't be listed: whether there is an object isn't known.
+pub async fn object_exists(backend: &dyn Backend, key: &str) -> Result<bool> {
+    // A key sorts before every other that starts with it.
+    let found = backend.list_page(key, None, 1).await?;
+    Ok(found.entries.first().is_some_and(|(first, _size)| first == key))
 }
 
 /// [`Backend::list_prefix`], keys only — what most prefix-scans need.

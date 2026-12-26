@@ -13,7 +13,7 @@ use crate::migrate::rewrites::{Deleted, Lineage, lineage};
 use crate::naming::{ensure_creatable, validate_path};
 use crate::payload::{
     decode, delete_confirmed, encode, get_cached_record, get_json, get_json_uncached, get_record_or_default,
-    list_all_keys, open_json, open_record, put_json,
+    list_all_keys, object_exists, open_json, open_record, put_json,
 };
 use crate::record_format::{RecordFormat, decode_readable, ensure_known};
 use crate::record_keys::{self, Found};
@@ -2017,12 +2017,11 @@ impl Collection {
         let key = self.history_key(name, version)?;
         // A delete is confirmed for an absent key too. Listed instead of read, so
         // as not to download a value only to delete it.
-        let found = backend
-            .list_page(&key, None, 1)
+        let was_there = object_exists(backend, &key)
             .await
             .with_context(|| format!("looking for {key} before deleting it"))?;
         delete_confirmed(backend, &key).await?;
-        Ok(found.entries.first().is_some_and(|(first, _)| *first == key))
+        Ok(was_there)
     }
 
     /// Read-modify-write of one entry under CAS, retrying the read when it
