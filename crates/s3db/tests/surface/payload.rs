@@ -394,3 +394,15 @@ async fn delete_object_tells_a_delete_that_landed_from_one_that_did_not() {
     };
     assert_eq!(delete_object(&refusing, "k").await.unwrap(), outcome(0));
 }
+
+#[test]
+fn a_delete_that_left_something_is_an_error() {
+    for (attempted, confirmed) in [(0, 0), (1, 1), (3, 3)] {
+        s3db::DeleteOutcome::new(attempted, confirmed)
+            .ensure_complete()
+            .unwrap();
+    }
+    let error = s3db::DeleteOutcome::new(5, 3).ensure_complete().unwrap_err();
+    assert_eq!(s3db::ErrorKind::of(&error), s3db::ErrorKind::Unconfirmed);
+    assert!(error.to_string().contains("2 of 5"), "{error:#}");
+}

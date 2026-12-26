@@ -1329,6 +1329,8 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   collection `without_history`: call it after deleting a secret, which otherwise stays in
   the bucket. The entries it goes over can't be restored afterwards.
   `Collection::list_deleted_names` says which they are.
+- `DeleteOutcome::ensure_complete` makes a delete that the backend didn't confirm an
+  `ErrorKind::Unconfirmed`: `delete_object(backend, key).await?.ensure_complete()?`.
 - `cas_backoff(attempt)` waits as `Collection::update` does between tries, for a
   compare-and-swap loop of your own.
 - `s3db::Entity`, the trait `#[derive(Entity)]` implements, for code generic over

@@ -325,7 +325,8 @@ pub(crate) async fn put_json_plain<T: Serialize>(
 /// scope. Deleting a key that isn't there counts as confirmed.
 ///
 /// `Ok` alone doesn't mean that `key` is gone: a driver can say that a delete
-/// didn't land in the [`DeleteOutcome`], with `confirmed < attempted`.
+/// didn't land in the [`DeleteOutcome`], with `confirmed < attempted`, which
+/// [`DeleteOutcome::ensure_complete`] makes an error.
 ///
 /// # Errors
 ///
@@ -344,16 +345,10 @@ pub(crate) async fn delete_best_effort(backend: &dyn Backend, key: &str) {
 /// [`delete_object`] for a caller about to report that `key` is gone, which
 /// takes an unconfirmed delete for a failed one.
 pub(crate) async fn delete_confirmed(backend: &dyn Backend, key: &str) -> Result<()> {
-    let outcome = delete_object(backend, key)
+    delete_object(backend, key)
         .await
-        .with_context(|| format!("deleting {key}"))?;
-    if outcome.confirmed < outcome.attempted {
-        crate::error::fail!(
-            Unconfirmed,
-            "{key}: the backend didn't confirm its delete, it may still be there"
-        );
-    }
-    Ok(())
+        .and_then(DeleteOutcome::ensure_complete)
+        .with_context(|| format!("deleting {key}"))
 }
 
 /// Deletes `key` as it was when `etag` was read. [`Cas::Conflict`] if it has changed

@@ -410,6 +410,31 @@ impl DeleteOutcome {
         self.confirmed >= self.attempted
     }
 
+    /// An error if some of the keys may still be there, for a caller that is about to say
+    /// that they are gone.
+    ///
+    /// ```
+    /// use s3db::{Backend, delete_object};
+    ///
+    /// async fn forget(backend: &dyn Backend, key: &str) -> anyhow::Result<()> {
+    ///     delete_object(backend, key).await?.ensure_complete()
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unconfirmed`], saying how many.
+    pub fn ensure_complete(self) -> Result<()> {
+        crate::error::check!(
+            Unconfirmed,
+            self.all_confirmed(),
+            "the backend didn't confirm {} of {} deletes, those objects may still be there",
+            self.attempted - self.confirmed,
+            self.attempted
+        );
+        Ok(())
+    }
+
     /// Sums a batch of per-key outcomes into one — every driver's
     /// `delete_many` fans out to individual deletes and needs to fold the
     /// results back into a single [`DeleteOutcome`].
