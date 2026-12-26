@@ -9,7 +9,12 @@ The rules that differ from collections:
 
 - **One writer per table.** Whoever opens it to write shuts out the writer before.
 - A `put` returns when the **local** log is durable. Rows are in the bucket, and visible to others, only after
-  `flush`.
+  `flush`. **Losing the machine or its disk loses the rows not flushed**, though their `put` returned `Ok`. If a row
+  can't be lost, don't report it as done until a `flush` called after its `put` returns `Ok` (`Ok(None)` too: an
+  earlier flush had taken it). After an error, the row is still in the local log and a later flush may publish it.
+  Write many rows for each flush: every one uploads an SSTable and rewrites the manifest, several requests one after
+  another, and the manifest has room for some 1,600 SSTables with short keys before a compaction, which rewrites the
+  whole table.
 - No history, no TTL, not part of backups.
 
 ## Write and read
