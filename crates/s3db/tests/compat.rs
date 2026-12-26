@@ -819,6 +819,22 @@ async fn a_write_delivered_during_a_check_is_found() {
     assert_eq!(report.of(Issue::UnseenSpoolFiles).count(), 0);
 }
 
+/// The step goes over the bucket after the preflight has: what lands behind it there takes
+/// a second time.
+#[tokio::test]
+async fn a_write_delivered_while_the_others_are_sealed_again_is_too() {
+    let (bucket, cipher, db) = with_a_late_delivery(2).await;
+    let options = ApplyOptions::default().with_steps([Step::ResealOlderFormats]);
+    let report = apply(&db, &cipher, &options).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    // Of both times.
+    let done = StepOutcome::Done { changed: 1 };
+    assert_eq!(report.outcome(Step::ResealOlderFormats), Some(&done));
+    let (sealed, _) = bucket.db.get(LATE_KEY).await.unwrap();
+    assert!(Cipher::sealed_format(&sealed).unwrap().is_current());
+    assert!(cipher.open(LATE_KEY, &sealed).is_ok());
+}
+
 /// Once delivered it is an object in the older format, after `apply` said that there
 /// was none left.
 #[tokio::test]
