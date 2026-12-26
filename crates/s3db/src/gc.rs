@@ -171,9 +171,10 @@ pub struct GcReport {
     /// wasn't confirmed. The next sweep tries again those still there.
     pub history_versions_prune_failed: usize,
     /// Archived versions found without the record of when they were archived. Their
-    /// age counts from this sweep on.
+    /// age counts from this sweep on. One that is removed meanwhile isn't here.
     pub history_versions_dated: usize,
-    /// Those for which that couldn't be recorded. The next sweep tries again.
+    /// Those for which that couldn't be recorded, or not be confirmed. The next sweep
+    /// tries again.
     pub history_versions_date_failed: usize,
     /// Records of when a version was archived that can't be read because they are
     /// damaged or sealed under another key. They stay as they are, and so does the
@@ -325,8 +326,7 @@ pub async fn sweep(
                     StoredTimes::Found { times, record } => (times, record),
                     StoredTimes::Missing => {
                         match date_version(backend, cipher, collection, &name, &version).await {
-                            Ok(Cas::Ok) => report.history_versions_dated += 1,
-                            Ok(Cas::Conflict) => {} // it has a time by now
+                            Ok(is_dated) => report.history_versions_dated += usize::from(is_dated),
                             Err(error) => {
                                 report.history_versions_date_failed += 1;
                                 tracing::warn!(target: "s3db::gc", collection = %collection.prefix, name = %crate::redact::name(&name), cause = %crate::redact::cause(error.as_ref()), "couldn't date an archived version that has no time");
@@ -597,7 +597,8 @@ async fn forget_orphan_time(
         .await)
 }
 
-/// Starts the age of a `version` that has no time. `Conflict` if it has one by now.
+/// Starts the age of a `version` that has no time. `false` if it has one by now, or is
+/// gone.
 ///
 /// The version may be one that a writer has just archived and is about to date.
 /// That writer goes over this record then, as over that of an earlier attempt.
@@ -607,11 +608,36 @@ async fn date_version(
     collection: &Collection,
     name: &str,
     version: &str,
-) -> Result<Cas> {
+) -> Result<bool> {
+    // Another sweep may have pruned it since it was listed. That one deletes the version
+    // and then its time, so with no time found it is gone by now.
+    if !collection.is_archived(backend, name, version).await? {
+        return Ok(false);
+    }
     let first_seen = HistoryTimestamp::first_seen(now_ms());
-    collection
+    let stored = collection
         .store_times(backend, cipher, (name, version), &first_seen, None)
-        .await
+        .await?;
+    if stored == Cas::Conflict {
+        return Ok(false);
+    }
+    // Whoever removes the version from here on finds this time, and takes it along. One
+    // who looked for it before the write didn't, and nobody else would.
+    if collection.is_archived(backend, name, version).await? {
+        return Ok(true);
+    }
+    if let StoredTimes::Found { times, record } = collection.stored_times(backend, cipher, name, version).await?
+        && times == first_seen
+    {
+        // Not counted here: that is for whoever removed the version.
+        let forgotten = collection
+            .forget_times(backend, cipher, (name, version), (&times, record), false)
+            .await;
+        if let Err(error) = forgotten.left {
+            warn_time_left(collection, name, &error);
+        }
+    }
+    Ok(false)
 }
 
 /// Doesn't say which version: that takes the full key, which `error` quotes and

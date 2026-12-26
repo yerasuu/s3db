@@ -451,6 +451,26 @@ async fn a_sweep_counts_a_time_it_cannot_read_and_keeps_its_version() {
     assert!(keys(&backend, "notes/.history/").await.is_empty());
 }
 
+/// The version is there, though the store can't give it.
+#[tokio::test]
+async fn an_archived_version_the_store_cannot_give_is_dated() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let cipher = cipher();
+    let history = with_history(&backend, &cipher).await;
+    assert_eq!(backend.delete(&history[1]).await.unwrap().confirmed, 1);
+    assert!(history[1].ends_with(".meta.json"), "{history:?}");
+    damage(dir.path(), &history[0]);
+
+    let config = GcConfig::default().with_history_max_age(Some(Duration::from_secs(3600)));
+    let report = sweep(&backend, &cipher, &NOTES, &config).await.unwrap();
+
+    assert_eq!(
+        (report.history_versions_dated, report.history_versions_date_failed),
+        (1, 0)
+    );
+}
+
 #[tokio::test]
 async fn a_tombstone_that_cannot_be_read_only_stops_what_needs_it() {
     let dir = tempfile::tempdir().unwrap();

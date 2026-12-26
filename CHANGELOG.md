@@ -850,6 +850,10 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   of when it was archived, as an interrupted sweep or `Collection::forget_history_version`
   may leave it. That version was in no count. If its record is at both of the keys that it
   can have, both go in one sweep.
+- `gc::sweep` no longer dates a version that another sweep has pruned since it was listed.
+  It wrote a record for it and counted it in `GcReport::history_versions_dated`, and on a
+  store without conditional deletes that record stayed for good, with a warning in every
+  sweep. Each version without a record costs two more reads, once.
 - Old tombstones are removed on stores without conditional deletes too (R2, MinIO), by
   `gc::sweep` and `Collection::forget_tombstone`. Every delete of a name wrote the same
   key there, so none could be removed safely, and each stayed for good with a warning in

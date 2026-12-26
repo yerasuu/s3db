@@ -470,9 +470,13 @@ impl Collection {
         deleted
     }
 
-    /// Whether the value of that `version` of `name` is there now.
+    /// Whether the value of that `version` of `name` is there now, also if the store
+    /// can't give it.
     pub(crate) async fn is_archived(&self, backend: &dyn Backend, name: &str, version: &str) -> Result<bool> {
         let key = self.history_key(name, version)?;
-        Ok(backend.get_uncached(&key).await?.1.is_some())
+        match backend.get_uncached(&key).await {
+            Err(error) if is_corrupt(&error) => Ok(true),
+            read => Ok(read?.1.is_some()),
+        }
     }
 }

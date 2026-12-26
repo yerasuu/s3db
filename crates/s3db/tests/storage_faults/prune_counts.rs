@@ -1,9 +1,9 @@
 //! That each archived version is counted by one `gc::sweep`, whatever other sweeps,
-//! failures and restores there are meanwhile.
+//! failures and restores there are meanwhile, and dated by none once it is gone.
 
 use crate::faulty::{Fault, Faulty, Op};
 use crate::history_undated::{
-    HOUR, back_up, exists, overwrite, overwritten, remove, sweep_older_than, time_key, time_of, value_key,
+    HOUR, WIDGETS, back_up, exists, overwrite, overwritten, remove, sweep_older_than, time_key, time_of, value_key,
 };
 use crate::tombstone_forgets::store;
 use crate::tombstone_races::dies;
@@ -62,6 +62,47 @@ fn steps(conditional: bool, version: &str) -> Vec<(Op, String)> {
         vec![(Op::Delete, value), (Op::DeleteCas, time)]
     } else {
         vec![(Op::Delete, value), (Op::Put, time.clone()), (Op::Delete, time)]
+    }
+}
+
+#[tokio::test]
+async fn a_version_pruned_by_another_sweep_since_it_was_listed_is_not_dated() {
+    for conditional in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher, version) = archived(dir.path()).await;
+        let (whole, told) = other_sweep(&backend, &cipher, conditional);
+        backend.next(Op::Get, &time_key(&version), whole);
+
+        let ours = prune(&backend, &cipher, conditional).await;
+
+        assert_eq!(ours, GcReport::default(), "{conditional}");
+        assert_eq!(told.await.unwrap().history_versions_pruned, 1, "{conditional}");
+        assert_over(&backend, &cipher, conditional, &format!("{conditional}")).await;
+    }
+}
+
+/// The call that removes it found no time to take along.
+#[tokio::test]
+async fn a_version_removed_while_it_is_dated_is_not_counted_as_dated() {
+    for conditional in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher, version) = archived(dir.path()).await;
+        remove(backend.as_ref(), &time_key(&version)).await;
+        let (other, gone) = (backend.sibling(), version.clone());
+        let forgets = async move {
+            let removed = WIDGETS.forget_history_version(other.as_ref(), "a", &gone).await;
+            assert!(removed.unwrap());
+        };
+        backend.next(Op::Put, &time_key(&version), Fault::After(Box::pin(forgets)));
+
+        let report = prune(&backend, &cipher, conditional).await;
+
+        assert_eq!(report, GcReport::default(), "{conditional}");
+        assert!(!backend.has_faults(), "{conditional}: the race was never set up");
+        // Without conditional deletes it stays, as any other that a sweep made up.
+        assert_eq!(exists(backend.as_ref(), &time_key(&version)).await, !conditional);
+        let next = prune(&backend, &cipher, conditional).await;
+        assert_eq!(next, GcReport::default(), "{conditional}");
     }
 }
 
