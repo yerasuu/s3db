@@ -538,6 +538,14 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   - Nor is a change of the index hash secret (`.conf/index-hash.json`, new in this
     release) that failed. Completing a rehash late would hide the entries made since.
 
+- Nor is anything else that would harm a caller who was told that it had failed. The spool
+  delivered these too, days later if need be. They are no longer queued, so call them again
+  after an error:
+  - `Collection::delete` and `delete_without_archive`. The tombstone of a delete that said that
+    nothing was deleted landed later, and the next `gc::sweep` deleted the entry.
+  - `set_expiry`, `set_ttl`, `clear_expiry` and `expire_due`: an entry was deleted at a
+    deadline that had failed to be set.
+
 ### Backups
 
 - `restore_collection` no longer reports a finished restore as failed when only the

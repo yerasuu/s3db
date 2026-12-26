@@ -72,6 +72,7 @@ use crate::migrate::digest;
 use crate::naming::validate_path;
 use crate::payload::{delete_confirmed, delete_unchanged, encode, list_all_keys, put_json};
 use crate::record_format::decode_readable;
+use crate::spool::without_replay;
 use anyhow::{Result, anyhow};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -413,7 +414,7 @@ async fn claim(
         removed_by: Some(us.to_string()),
         ..record.clone()
     };
-    put_json(backend, key, &claimed, Some(etag), cipher).await
+    without_replay(put_json(backend, key, &claimed, Some(etag), cipher)).await
 }
 
 /// Tells a call that removes a record from any other.
@@ -813,7 +814,8 @@ async fn file_at(
         let key = own_key(collection, name, Order { at, unique });
         // A conflict is the same number twice, or this very write sent twice by a
         // client: then there are two for one delete, which say the same.
-        if put_json(backend, &key, &tombstone, None, cipher).await? == Cas::Ok {
+        // Late, it would have a sweep delete the entry of a delete that said it hadn't.
+        if without_replay(put_json(backend, &key, &tombstone, None, cipher)).await? == Cas::Ok {
             return Ok((key, tombstone));
         }
     }
@@ -927,7 +929,7 @@ async fn copy_shared(
     };
     let seal = |record: &Tombstone| cipher.seal(own_key, &encode(own_key, record)?, CompressionStrategy::None);
     let mut sealed = seal(&provisional)?;
-    if backend.put_cas(own_key, sealed.clone(), None).await? == Cas::Conflict {
+    if without_replay(backend.put_cas(own_key, sealed.clone(), None)).await? == Cas::Conflict {
         // A sweep or a restore may have got to the copy first.
         let Some(copy) = read(backend, cipher, own_key).await? else {
             return Ok(Copied::Changed);
@@ -940,7 +942,7 @@ async fn copy_shared(
         // Written again, so that a run that stored it and is still going doesn't take it
         // for its own, and because what it is of may have been settled since.
         sealed = seal(&provisional)?;
-        if backend.put_cas(own_key, sealed.clone(), copy.etag()).await? == Cas::Conflict {
+        if without_replay(backend.put_cas(own_key, sealed.clone(), copy.etag())).await? == Cas::Conflict {
             return Ok(Copied::Changed);
         }
     }
@@ -966,8 +968,10 @@ async fn copy_shared(
     };
     // Whoever undoes the delete from here on removes the tombstone and then looks for
     // the copy: either they find it confirmed, or this finds that they changed it.
-    Ok(match backend.put_cas(own_key, seal(own)?, Some(&etag)).await? {
-        Cas::Ok => Copied::Done,
-        Cas::Conflict => Copied::Changed,
-    })
+    Ok(
+        match without_replay(backend.put_cas(own_key, seal(own)?, Some(&etag))).await? {
+            Cas::Ok => Copied::Done,
+            Cas::Conflict => Copied::Changed,
+        },
+    )
 }

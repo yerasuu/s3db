@@ -2,189 +2,19 @@
 //! must not be applied by a later sweep of the spool: the caller goes on with the old
 //! passphrase, which would then no longer open the bucket.
 
-use anyhow::{Result, bail};
+use crate::bucket::{Bucket, Renamed, Store};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use s3db::bootstrap::{change_passphrase, get_or_create_cipher, migrate_unwrapped_meta, open_cipher};
 use s3db::key_rotation::{KeyRing, forget_key, forget_key_unchecked, get_or_create_keyring, rotate};
-use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, CompressionStrategy, DeleteOutcome, IndexHasher, LocalBackend, LocalEngine,
-    LocalParams, ReadSnapshot, RecoveryReport, SpooledBackend,
-};
-use serde::Serialize;
+use s3db::{Backend, Cas, Cipher, CipherAlgorithm, CompressionStrategy, IndexHasher, ReadSnapshot, RecoveryReport};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 const CONFIG_KEY: &str = ".conf/encryption.json";
 const SECRET_KEY: &str = ".conf/index-hash.json";
-
-/// A store whose writes, and only those, can be made to fail.
-#[derive(Debug)]
-struct Store {
-    inner: LocalBackend,
-    down: AtomicBool,
-    /// While set, writes land and their answer is lost.
-    mute: AtomicBool,
-}
-
-#[async_trait::async_trait]
-impl Backend for Store {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
-        self.inner.get(key).await
-    }
-    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        if self.down.load(Ordering::SeqCst) {
-            bail!("remote unreachable");
-        }
-        let written = self.inner.put_cas(key, body, expected_etag).await;
-        if self.mute.load(Ordering::SeqCst) {
-            bail!("connection reset after the request was sent");
-        }
-        written
-    }
-    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        self.inner.delete(key).await
-    }
-    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
-        self.inner.delete_many(keys).await
-    }
-    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
-        self.inner.delete_cas(key, expected_etag).await
-    }
-    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
-        self.inner.list_prefix(prefix).await
-    }
-    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
-        self.inner.get_range(key, offset, len).await
-    }
-}
-
-/// An application's decorator that keeps everything under a prefix of its own.
-#[derive(Debug)]
-struct Prefixed(Arc<dyn Backend>);
-
-impl Prefixed {
-    fn key(key: &str) -> String {
-        format!("tenant/{key}")
-    }
-}
-
-#[async_trait::async_trait]
-impl Backend for Prefixed {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
-        self.0.get(&Self::key(key)).await
-    }
-    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        self.0.put_cas(&Self::key(key), body, expected_etag).await
-    }
-    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        self.0.delete(&Self::key(key)).await
-    }
-    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
-        let keys: Vec<_> = keys.iter().map(|key| Self::key(key)).collect();
-        self.0.delete_many(&keys).await
-    }
-    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
-        self.0.delete_cas(&Self::key(key), expected_etag).await
-    }
-    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
-        let listed = self.0.list_prefix(&Self::key(prefix)).await?;
-        let own = |(key, size): (String, u64)| Some((key.strip_prefix("tenant/")?.to_string(), size));
-        Ok(listed.into_iter().filter_map(own).collect())
-    }
-    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
-        self.0.get_range(&Self::key(key), offset, len).await
-    }
-}
-
-struct Bucket {
-    dir: tempfile::TempDir,
-    store: Arc<Store>,
-    db: Arc<SpooledBackend>,
-}
-
-impl Bucket {
-    fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let params = LocalParams::new(
-            dir.path().join("bucket").to_string_lossy().into_owned(),
-            LocalEngine::Redb,
-        );
-        let store = Arc::new(Store {
-            inner: LocalBackend::new(&params),
-            down: AtomicBool::new(false),
-            mute: AtomicBool::new(false),
-        });
-        let db = Arc::new(SpooledBackend::new(store.clone(), dir.path().join("spool")));
-        Bucket { dir, store, db }
-    }
-
-    fn down(&self, down: bool) {
-        self.store.down.store(down, Ordering::SeqCst);
-    }
-
-    async fn everything(&self) -> Vec<(String, Vec<u8>)> {
-        let mut all = Vec::new();
-        for (key, _) in self.store.list_prefix("").await.unwrap() {
-            let body = self.store.get(&key).await.unwrap().0;
-            all.push((key, body));
-        }
-        all
-    }
-
-    /// Runs `change` with the store refusing writes, and then the sweep that comes once it
-    /// takes them again: the bucket has to be as it was.
-    async fn assert_fails_for_good<T>(&self, change: impl Future<Output = Result<T>>) {
-        let before = self.everything().await;
-        self.down(true);
-        let failed = change.await;
-        self.down(false);
-        assert!(failed.is_err());
-        assert_eq!(self.db.recover_pending().await.unwrap(), RecoveryReport::default());
-        assert!(self.everything().await == before, "applied after it had failed");
-    }
-
-    /// Leaves in the spool what a process of an earlier release, gone by now, had queued.
-    fn queue_as_before(&self, key: &str, body: &[u8], expected_etag: Option<&str>) -> PathBuf {
-        #[derive(Serialize)]
-        struct PendingWrite<'a> {
-            key: &'a str,
-            expected_etag: Option<&'a str>,
-            body: &'a [u8],
-        }
-        let spool = self.dir.path().join("spool");
-        std::fs::create_dir_all(&spool).unwrap();
-        let file = spool.join("00112233445566778899aabbccddeeff.redb");
-        let write = rmp_serde::to_vec_named(&PendingWrite {
-            key,
-            expected_etag,
-            body,
-        });
-        let table: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("pending_writes");
-        let db = redb::Database::create(&file).unwrap();
-        let txn = db.begin_write().unwrap();
-        txn.open_table(table)
-            .unwrap()
-            .insert("0a", write.unwrap().as_slice())
-            .unwrap();
-        txn.commit().unwrap();
-        drop(db);
-        let handle = std::fs::File::options().write(true).open(&file).unwrap();
-        handle
-            .set_modified(SystemTime::now() - Duration::from_secs(120))
-            .unwrap();
-        file
-    }
-}
 
 fn none() -> HashMap<String, String> {
     HashMap::new()
@@ -219,7 +49,7 @@ async fn a_rotation_that_failed_is_not_applied_later() {
 #[tokio::test]
 async fn nor_under_a_decorator_that_renames_keys() {
     let bucket = Bucket::new();
-    let db = Prefixed(bucket.db.clone());
+    let db = Renamed(bucket.db.clone());
     let mut ring = get_or_create_keyring(&db, "p1", &none()).await.unwrap();
     bucket.assert_fails_for_good(rotate(&db, &mut ring, "p2")).await;
     get_or_create_keyring(&db, "p1", &none()).await.unwrap();
