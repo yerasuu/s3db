@@ -64,8 +64,9 @@ pub enum ErrorKind {
     /// been failing (an open circuit breaker). Retry later.
     Unconfirmed,
     /// Stored data can't be authenticated or decoded: damaged, truncated,
-    /// replaced, or sealed under another key. A wrong passphrase on an object
-    /// read looks the same as a damaged object.
+    /// replaced, sealed under another key, or a table row that doesn't match the
+    /// schema. A wrong passphrase on an object read looks the same as a damaged
+    /// object.
     Corrupt,
     /// Not classified. See the [module documentation](self).
     Other,

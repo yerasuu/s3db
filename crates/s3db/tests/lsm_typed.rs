@@ -61,7 +61,7 @@ async fn a_bad_row_already_in_the_log_is_named_and_can_be_deleted() {
         .await
         .unwrap();
     let error = table.flush().await.unwrap_err();
-    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{:#}", error);
     let error = format!("{error:#}");
     assert!(error.contains(&format!("{:?}", b"bad")), "which row? {error}");
     table.delete(b"bad".to_vec()).await.unwrap();

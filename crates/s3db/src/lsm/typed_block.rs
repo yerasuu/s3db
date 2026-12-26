@@ -257,12 +257,14 @@ const BLOCK_EXTRA_DEPTH: usize = 2;
 /// The row `bytes` hold, checked against `schema`. [`super::Table::put`] runs
 /// it too: a row [`encode`] can't take would fail every flush from then on.
 ///
-/// `undecodable` is the class of bytes that aren't a row at all: the caller's in
-/// a write, stored data in a read.
+/// `undecodable` is the class of bytes that aren't a row of `schema`: the
+/// caller's fault in a write, stored data's in a read or a flush.
 pub(crate) fn decode_row(schema: &Schema, key: &[u8], bytes: &[u8], undecodable: ErrorKind) -> Result<Vec<Value>> {
     let invalid = || format!("row at key {key:?} isn't valid for a typed table");
     let row: Vec<Value> = crate::msgpack::from_slice(bytes).map_err(|e| undecodable.context(e, invalid()))?;
-    schema.validate(&row).with_context(invalid)?;
+    // Over the class `validate` gives, which is the one for a row a caller
+    // passed in.
+    schema.validate(&row).map_err(|e| undecodable.context(e, invalid()))?;
     Ok(row)
 }
 

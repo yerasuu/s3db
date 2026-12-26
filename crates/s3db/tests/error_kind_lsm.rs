@@ -99,3 +99,37 @@ async fn typed_calls_tell_the_callers_bytes_from_the_stored_ones() {
     let error = table.get_typed(b"a").await.unwrap_err();
     assert_kind(&error, ErrorKind::Corrupt);
 }
+
+/// A row the log or a table holds that the schema can't take: `flush` and the
+/// reads were passed nothing wrong, the stored data is what doesn't fit.
+#[tokio::test]
+async fn a_stored_row_that_doesnt_match_the_schema_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = bucket(dir.path());
+    let text = Schema::new(vec![ColumnDef::new("n", ValueKind::Text)]);
+    let table = open(config(&backend, dir.path(), 7).with_schema(text)).await;
+    let row = vec![Value::Text("one".to_string())];
+    table.put_typed(b"a".to_vec(), row).await.unwrap();
+    drop(table);
+
+    let table = open(config(&backend, dir.path(), 7).with_schema(numbers())).await;
+    for error in [
+        table.get_typed(b"a").await.map(drop).unwrap_err(),
+        table.scan_typed(None, None).await.map(drop).unwrap_err(),
+        table.flush().await.map(drop).unwrap_err(),
+    ] {
+        assert_kind(&error, ErrorKind::Corrupt);
+    }
+}
+
+#[tokio::test]
+async fn flushing_logged_bytes_that_are_no_row_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = bucket(dir.path());
+    let table = open(config(&backend, dir.path(), 7)).await;
+    table.put(b"a".to_vec(), b"not a row".to_vec()).await.unwrap();
+    drop(table);
+    let table = open(config(&backend, dir.path(), 7).with_schema(numbers())).await;
+    let error = table.flush().await.map(drop).unwrap_err();
+    assert_kind(&error, ErrorKind::Corrupt);
+}

@@ -1227,6 +1227,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
 - Opening a local directory with the engine it doesn't belong to is
   `ErrorKind::Config`: the setting is what has to change. `is_permanent` still says
   `true`.
+- A row already logged or stored that the table's schema can't take is
+  `ErrorKind::Corrupt` for `flush` and the typed reads, also when it decodes and
+  only its columns differ, instead of `ErrorKind::InvalidInput`.
 
 ### New APIs
 
