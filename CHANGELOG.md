@@ -302,6 +302,12 @@ to the struct, with its visibility and named after it: `UserIndexes` for `User`.
     other process can ever write that table. Otherwise acquire a `WriterLease`, a different
     one for each table and index, and renew it on a timer with `Table::renew_lease`.
   - `open_read_only` doesn't change.
+- `Table::open` and `SecondaryLsmIndex::open` take a third argument, `Acknowledge`, that
+  says what the `Ok` of a `put`, `put_typed` or `delete` promises. There is no default:
+  - `Acknowledge::InLocalLog` is what 0.7.x does. The write is on the local disk, and
+    losing the machine before the next flush loses it.
+  - `Acknowledge::InBucket` returns once the write is published in the bucket (see New
+    APIs for what it costs).
 - `WriterLease` is no longer `Clone`: renew the lease of an open table with
   `Table::renew_lease`. If `Table::open` fails, acquire the lease again: the same holder id
   gets it at once.
@@ -1475,6 +1481,18 @@ These compile and then do something else. Check each one that applies.
 
 ### New APIs
 
+- LSM tables: with `Acknowledge::InBucket`, given to `Table::open` or
+  `SecondaryLsmIndex::open`, an `Ok` from `put`, `put_typed` or `delete` means that the
+  write is in the bucket and listed in the manifest, so losing the machine doesn't lose it.
+  - Writes under way at the same time share a flush. Write concurrently: one after another,
+    each costs three or four requests in a row, two or three writes per second at 100 ms.
+  - An error of kind `ErrorKind::Unconfirmed` means that the write may be published
+    already, or later: it is in the local log and the next write or flush takes it along.
+    With any other kind it won't be.
+  - Each flush adds an SSTable to the manifest, which has room for some 1,600 with short
+    keys and about fifteen with 4 KiB ones. Run `lsm::tick` all the time: compaction is due
+    every four, and rewrites the whole table. With the manifest full, every write fails,
+    saying so, until a compaction makes room.
 - `Backend::hides_nested_keys` says whether the store leaves an object below another one's
   key out of its listings, as MinIO does. A backend of your own needs no change: the
   provided body finds out by trying, on every call. Forward it in a decorator, so that it

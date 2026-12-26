@@ -79,6 +79,7 @@ async fn two_locations_with_the_same_root_on_different_backends_never_collide() 
             )
             .unwrap(),
         WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
     )
     .await
     .unwrap();
@@ -91,6 +92,7 @@ async fn two_locations_with_the_same_root_on_different_backends_never_collide() 
             )
             .unwrap(),
         WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
     )
     .await
     .unwrap();
@@ -115,7 +117,9 @@ async fn table_config_is_usable_to_open_and_round_trip_a_table() {
             dir.path().join("t.wal"),
         )
         .unwrap();
-    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
     assert_eq!(table.get(b"a").await.unwrap(), Some(b"1".to_vec()));
 }

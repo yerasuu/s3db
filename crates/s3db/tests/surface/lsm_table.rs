@@ -23,7 +23,9 @@ fn test_cipher() -> Cipher {
 async fn open_table(dir: &std::path::Path) -> Table {
     let backend = test_backend(dir);
     let config = TableConfig::new(backend, test_cipher(), "audit_log", dir.join("table.wal"));
-    Table::open(config, WriterAccess::SingleProcess).await.unwrap()
+    Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap()
 }
 
 /// Parks every `put_cas` until the test opens the gate, so "while the flush is
@@ -133,7 +135,9 @@ async fn flush_writes_exactly_one_object_and_clears_the_memtable() {
         "audit_log",
         dir.path().join("table.wal"),
     );
-    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
 
     table.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
@@ -162,7 +166,9 @@ async fn should_flush_reports_true_once_past_the_configured_threshold() {
     let backend = test_backend(dir.path());
     let config =
         TableConfig::new(backend, test_cipher(), "t", dir.path().join("table.wal")).with_flush_threshold_bytes(10);
-    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     assert!(!table.should_flush().await);
     table
         .put(b"key".to_vec(), b"value-longer-than-ten-bytes".to_vec())
@@ -181,14 +187,18 @@ async fn reopening_a_table_replays_unflushed_writes() {
     let wal_path = dir.path().join("table.wal");
     {
         let config = TableConfig::new(backend.clone(), test_cipher(), "audit_log", wal_path.clone());
-        let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+        let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+            .await
+            .unwrap();
         table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
         table.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
         // Table dropped here without ever flushing -- simulates a crash.
     }
 
     let config = TableConfig::new(backend, test_cipher(), "audit_log", wal_path);
-    let reopened = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let reopened = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     assert_eq!(reopened.get_unflushed(b"a").await, Some(MemValue::Put(b"1".to_vec())));
     assert_eq!(reopened.get_unflushed(b"b").await, Some(MemValue::Put(b"2".to_vec())));
 }
@@ -202,13 +212,17 @@ async fn reopening_after_a_flush_starts_with_an_empty_memtable() {
     let wal_path = dir.path().join("table.wal");
     {
         let config = TableConfig::new(backend.clone(), test_cipher(), "audit_log", wal_path.clone());
-        let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+        let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+            .await
+            .unwrap();
         table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
         table.flush().await.unwrap();
     }
 
     let config = TableConfig::new(backend, test_cipher(), "audit_log", wal_path);
-    let reopened = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let reopened = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     assert_eq!(reopened.get_unflushed(b"a").await, None);
 }
 
@@ -221,12 +235,14 @@ async fn two_tables_with_different_roots_never_collide_in_the_same_bucket() {
     let table_a = Table::open(
         TableConfig::new(backend.clone(), cipher.clone(), "table_a", dir.path().join("a.wal")),
         WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
     )
     .await
     .unwrap();
     let table_b = Table::open(
         TableConfig::new(backend.clone(), cipher, "table_b", dir.path().join("b.wal")),
         WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
     )
     .await
     .unwrap();
@@ -331,7 +347,9 @@ async fn get_finds_rows_across_many_blocks_in_one_sstable() {
     let backend = test_backend(dir.path());
     let config =
         TableConfig::new(backend, test_cipher(), "audit_log", dir.path().join("table.wal")).with_rows_per_block(3);
-    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
 
     for i in 0..50u32 {
         table
@@ -376,7 +394,9 @@ fn people_schema() -> Schema {
 async fn open_typed_table(dir: &std::path::Path) -> Table {
     let backend = test_backend(dir);
     let config = TableConfig::new(backend, test_cipher(), "people", dir.join("table.wal")).with_schema(people_schema());
-    Table::open(config, WriterAccess::SingleProcess).await.unwrap()
+    Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -542,7 +562,9 @@ async fn scan_finds_rows_across_many_blocks_and_skips_sstables_outside_the_range
     let backend = test_backend(dir.path());
     let config =
         TableConfig::new(backend, test_cipher(), "audit_log", dir.path().join("table.wal")).with_rows_per_block(3);
-    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
 
     for i in 0..30u32 {
         table
@@ -612,7 +634,9 @@ async fn scan_typed_where_prunes_whole_blocks_but_still_returns_the_right_rows()
     let config = TableConfig::new(backend, test_cipher(), "people", dir.path().join("table.wal"))
         .with_schema(people_schema())
         .with_rows_per_block(2);
-    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
 
     // Block 0: ages 0..2 (both < 100). Block 1: ages 2..4 (both >= 100).
     for i in 0..4u32 {
@@ -708,7 +732,11 @@ async fn flush_does_not_block_a_concurrent_put() {
         gate: Some(Arc::clone(&gate)),
     });
     let config = TableConfig::new(backend, test_cipher(), "audit_log", dir.path().join("table.wal"));
-    let table = Arc::new(Table::open(config, WriterAccess::SingleProcess).await.unwrap());
+    let table = Arc::new(
+        Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+            .await
+            .unwrap(),
+    );
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
 
     let flush_table = Arc::clone(&table);
@@ -737,7 +765,9 @@ async fn flush_failure_restores_the_row_into_the_live_memtable() {
         gate: None,
     });
     let config = TableConfig::new(backend, test_cipher(), "audit_log", dir.path().join("table.wal"));
-    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
 
     assert!(
@@ -766,7 +796,11 @@ async fn flush_failure_does_not_clobber_a_write_that_landed_during_it() {
         gate: Some(Arc::clone(&gate)),
     });
     let config = TableConfig::new(backend, test_cipher(), "audit_log", dir.path().join("table.wal"));
-    let table = Arc::new(Table::open(config, WriterAccess::SingleProcess).await.unwrap());
+    let table = Arc::new(
+        Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+            .await
+            .unwrap(),
+    );
     table.put(b"a".to_vec(), b"old".to_vec()).await.unwrap();
 
     let flush_table = Arc::clone(&table);
@@ -877,6 +911,7 @@ async fn a_table_holding_a_lease_writes_normally_and_reports_its_holder() {
     let table = Table::open(
         TableConfig::new(backend, test_cipher(), "audit_log", dir.path().join("t.wal")),
         WriterAccess::Leased(lease),
+        Acknowledge::InLocalLog,
     )
     .await
     .unwrap();

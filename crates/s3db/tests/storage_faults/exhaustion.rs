@@ -9,8 +9,8 @@ use s3db::key_rotation::{get_or_create_keyring, rotate};
 use s3db::migrate::{Rewrite, abandon_migration, migrate_entries};
 use s3db::ttl::{clear_expiry, set_expiry};
 use s3db::{
-    Backend, Blob, Cas, Cipher, Collection, DeleteOutcome, ErrorKind, IndexHasher, MultiIndex, SecondaryIndex, Segment,
-    ShardedIndex, Table, TableConfig, Update, WriterAccess,
+    Acknowledge, Backend, Blob, Cas, Cipher, Collection, DeleteOutcome, ErrorKind, IndexHasher, MultiIndex,
+    SecondaryIndex, Segment, ShardedIndex, Table, TableConfig, Update, WriterAccess,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -324,7 +324,9 @@ async fn a_table_whose_manifest_keeps_changing_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = busy(&dir.path().join("store"));
     let config = TableConfig::new(backend.clone(), cipher.as_ref().clone(), "t", dir.path().join("t.wal"));
-    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     for key in ["a", "b"] {
         table.put(key.into(), b"v".to_vec()).await.unwrap();
         table.flush().await.unwrap().unwrap();

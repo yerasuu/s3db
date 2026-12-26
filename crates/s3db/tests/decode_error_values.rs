@@ -6,9 +6,9 @@ use s3db::bootstrap::get_or_create_cipher;
 use s3db::key_rotation::get_or_create_keyring;
 use s3db::migrate::{migrate_entries, migrate_history};
 use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, Collection, ColumnDef, CompressionStrategy, ErrorKind, LocalBackend,
-    LocalEngine, LocalParams, Rewrite, Schema, SecondaryIndex, SecondaryLsmIndex, Segment, ShardedIndex, Table,
-    TableConfig, ValueKind, WriterAccess, get_json, put_json,
+    Acknowledge, Backend, Cas, Cipher, CipherAlgorithm, Collection, ColumnDef, CompressionStrategy, ErrorKind,
+    LocalBackend, LocalEngine, LocalParams, Rewrite, Schema, SecondaryIndex, SecondaryLsmIndex, Segment, ShardedIndex,
+    Table, TableConfig, ValueKind, WriterAccess, get_json, put_json,
 };
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -258,9 +258,13 @@ fn table(bucket: &Arc<dyn Backend>, dir: &Path, wal: &str) -> TableConfig {
 async fn an_lsm_index_does_not_quote_a_key_it_cannot_split() {
     let dir = tempfile::tempdir().unwrap();
     let bucket: Arc<dyn Backend> = Arc::new(backend(&dir.path().join("bucket")));
-    let rows = Table::open(table(&bucket, dir.path(), "a.wal"), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let rows = Table::open(
+        table(&bucket, dir.path(), "a.wal"),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     rows.put(b"hunter2".to_vec(), Vec::new()).await.unwrap();
     rows.flush().await.unwrap().unwrap();
 
@@ -278,15 +282,21 @@ async fn a_typed_row_is_not_quoted() {
     let dir = tempfile::tempdir().unwrap();
     let bucket: Arc<dyn Backend> = Arc::new(backend(&dir.path().join("bucket")));
     let schema = Schema::new(vec![ColumnDef::new("n", ValueKind::Int64)]);
-    let rows = Table::open(table(&bucket, dir.path(), "a.wal"), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let rows = Table::open(
+        table(&bucket, dir.path(), "a.wal"),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     let row = rmp_serde::to_vec_named(&["hunter2"]).unwrap();
     rows.put(b"row".to_vec(), row).await.unwrap();
     drop(rows);
 
     let config = table(&bucket, dir.path(), "a.wal").with_schema(schema);
-    let typed = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let typed = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     let error = typed.get_typed(b"row").await.unwrap_err();
     assert_hides(&error, "hunter2");
     assert!(format!("{error:#}").contains("unknown variant"), "{error:#}");

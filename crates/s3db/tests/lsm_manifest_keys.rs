@@ -3,7 +3,10 @@
 
 use s3db::lsm::WriterLease;
 use s3db::payload::{get_json, put_json};
-use s3db::{Backend, Cas, Cipher, ErrorKind, LocalBackend, LocalEngine, LocalParams, Table, TableConfig, WriterAccess};
+use s3db::{
+    Acknowledge, Backend, Cas, Cipher, ErrorKind, LocalBackend, LocalEngine, LocalParams, Table, TableConfig,
+    WriterAccess,
+};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,9 +44,13 @@ fn config(backend: &Arc<dyn Backend>, dir: &Path, root: &str) -> TableConfig {
 }
 
 async fn open(backend: &Arc<dyn Backend>, dir: &Path, root: &str) -> Table {
-    Table::open(config(backend, dir, root), WriterAccess::SingleProcess)
-        .await
-        .unwrap()
+    Table::open(
+        config(backend, dir, root),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap()
 }
 
 /// One SSTable per key, each with its own key as the value.
@@ -101,7 +108,12 @@ async fn a_table_leaves_the_sstables_of_another_that_its_manifest_lists() {
         let compacted = s3db::lsm::compactor::compact(backend.as_ref(), &cipher, "t", None, 500).await;
         assert_eq!(every_key(backend.as_ref()).await, before, "{other_root}");
         assert_corrupt("compact", compacted);
-        let opened = Table::open(config(&backend, dir.path(), "t"), WriterAccess::SingleProcess).await;
+        let opened = Table::open(
+            config(&backend, dir.path(), "t"),
+            WriterAccess::SingleProcess,
+            Acknowledge::InLocalLog,
+        )
+        .await;
         assert_corrupt("open", opened);
         let reader = Table::open_read_only(config(&backend, dir.path(), "t")).await.unwrap();
         assert_corrupt("scan", reader.scan(None, None).await);
@@ -126,9 +138,13 @@ async fn an_open_table_checks_every_manifest_it_reads() {
     )
     .await
     .unwrap();
-    let table = Table::open(config(&backend, dir.path(), "t"), WriterAccess::Leased(lease))
-        .await
-        .unwrap();
+    let table = Table::open(
+        config(&backend, dir.path(), "t"),
+        WriterAccess::Leased(lease),
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     let reader = Table::open_read_only(config(&backend, dir.path(), "t")).await.unwrap();
     table.put(b"a".to_vec(), b"a".to_vec()).await.unwrap();
     let (theirs, _) = manifest_of(backend.as_ref(), "other").await;

@@ -1,6 +1,7 @@
 //! Which process is allowed to write a [`Table`](super::Table).
 //!
-//! A `Table` acknowledges a write as soon as its **local** WAL is durable and
+//! A `Table` logs a write in its **local** WAL, which may be all it takes to
+//! acknowledge it (see [`Acknowledge`](super::Acknowledge)), and
 //! holds it in an **in-process** memtable. Both words matter: they are what
 //! make a write cheap, and they are also why a second process writing the same
 //! table is not a supported configuration.

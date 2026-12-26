@@ -1,5 +1,5 @@
 use super::*;
-use crate::lsm::{Table, TableConfig, WriterAccess};
+use crate::lsm::{Acknowledge, Table, TableConfig, WriterAccess};
 use std::sync::Arc;
 
 fn test_backend(root: &std::path::Path) -> Arc<dyn Backend> {
@@ -25,6 +25,7 @@ async fn compact_drops_tombstones_for_keys_fully_covered_by_the_merge() {
     let table = Table::open(
         TableConfig::new(backend.clone(), cipher.clone(), "t", dir.path().join("t.wal")),
         WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
     )
     .await
     .unwrap();
@@ -54,6 +55,7 @@ async fn compact_deletes_the_old_sstable_objects() {
     let table = Table::open(
         TableConfig::new(backend.clone(), cipher.clone(), "t", dir.path().join("t.wal")),
         WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
     )
     .await
     .unwrap();

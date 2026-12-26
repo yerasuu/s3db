@@ -15,7 +15,9 @@ fn test_cipher() -> Cipher {
 async fn open_table(dir: &std::path::Path) -> Table {
     let backend = test_backend(dir);
     let config = TableConfig::new(backend, test_cipher(), "audit_log", dir.join("table.wal"));
-    Table::open(config, WriterAccess::SingleProcess).await.unwrap()
+    Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap()
 }
 
 /// Parks every `put_cas` until the test opens the gate, so "while the flush is
@@ -102,7 +104,9 @@ async fn flush_records_the_sstable_in_the_manifest() {
         "audit_log",
         dir.path().join("table.wal"),
     );
-    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
     let flushed = table.flush().await.unwrap().unwrap();
 
@@ -131,7 +135,9 @@ async fn a_flushed_object_is_encrypted_and_decodes_back_to_the_same_rows() {
         "audit_log",
         dir.path().join("table.wal"),
     );
-    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     table.put(b"a".to_vec(), b"secret value".to_vec()).await.unwrap();
     let flushed = table.flush().await.unwrap().unwrap();
 
@@ -170,7 +176,9 @@ async fn a_flushed_typed_blocks_column_stats_reflect_its_rows() {
     let cipher = test_cipher();
     let config = TableConfig::new(backend.clone(), cipher.clone(), "people", dir.path().join("table.wal"))
         .with_schema(people_schema());
-    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     table
         .put_typed(b"a".to_vec(), vec![Value::Int64(30), Value::Text("charlie".into())])
         .await
@@ -245,7 +253,11 @@ async fn two_concurrent_flushes_do_not_clobber_each_others_wal_rotation() {
         "audit_log",
         dir.path().join("table.wal"),
     );
-    let table = Arc::new(Table::open(config, WriterAccess::SingleProcess).await.unwrap());
+    let table = Arc::new(
+        Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+            .await
+            .unwrap(),
+    );
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
 
     let table_1 = Arc::clone(&table);

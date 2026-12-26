@@ -4,7 +4,7 @@
 use anyhow::{Result, bail};
 mod forged_log;
 
-use s3db::lsm::{WriterAccess, WriterLease};
+use s3db::lsm::{Acknowledge, WriterAccess, WriterLease};
 use s3db::{
     Backend, Cas, Cipher, DeleteOutcome, ErrorKind, LocalBackend, LocalEngine, LocalParams, Table, TableConfig,
 };
@@ -122,11 +122,15 @@ impl Host {
     }
 
     async fn open(&self) -> Table {
-        Table::open(self.config(), WriterAccess::SingleProcess).await.unwrap()
+        Table::open(self.config(), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+            .await
+            .unwrap()
     }
 
     async fn refusal(&self) -> String {
-        let refused = Table::open(self.config(), WriterAccess::SingleProcess).await.err();
+        let refused = Table::open(self.config(), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+            .await
+            .err();
         format!("{:#}", refused.expect("replayed the log"))
     }
 }
@@ -156,7 +160,7 @@ async fn a_log_restored_from_before_a_flush_is_refused_and_left_alone() {
     drop(table);
 
     std::fs::write(&host.wal, &snapshot).unwrap();
-    assert_replaced(Table::open(host.config(), WriterAccess::SingleProcess).await);
+    assert_replaced(Table::open(host.config(), WriterAccess::SingleProcess, Acknowledge::InLocalLog).await);
     let error = host.refusal().await;
     assert!(error.contains("a.wal"), "{error}");
     assert_eq!(std::fs::read(&host.wal).unwrap(), snapshot);
@@ -374,7 +378,7 @@ async fn an_older_manifest_is_refused_with_an_empty_log_too() {
     drop(table);
 
     put_back(&bucket, old).await;
-    let refused = Table::open(host.config(), WriterAccess::SingleProcess).await;
+    let refused = Table::open(host.config(), WriterAccess::SingleProcess, Acknowledge::InLocalLog).await;
     let error = refused.err().expect("replayed over an older manifest");
     assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
     assert!(host.refusal().await.contains("older manifest"));
@@ -393,7 +397,12 @@ impl Host {
     }
 
     async fn open_as(&self, holder: &str) -> Result<Table> {
-        Table::open(self.config(), WriterAccess::Leased(self.lease(holder).await)).await
+        Table::open(
+            self.config(),
+            WriterAccess::Leased(self.lease(holder).await),
+            Acknowledge::InLocalLog,
+        )
+        .await
     }
 }
 
@@ -613,7 +622,7 @@ async fn a_refused_log_keeps_its_incomplete_end() {
     std::fs::write(&a.wal, &log).unwrap();
 
     drop(b.open().await);
-    let refused = Table::open(a.config(), WriterAccess::SingleProcess).await;
+    let refused = Table::open(a.config(), WriterAccess::SingleProcess, Acknowledge::InLocalLog).await;
     assert_replaced(refused);
     assert_eq!(std::fs::read(&a.wal).unwrap(), log);
 }

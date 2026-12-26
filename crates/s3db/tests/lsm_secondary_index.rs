@@ -1,7 +1,7 @@
 //! A `SecondaryLsmIndex` reaches the bucket, and the processes that read it.
 
 use s3db::ErrorKind;
-use s3db::lsm::{WriterAccess, WriterLease, tick};
+use s3db::lsm::{Acknowledge, WriterAccess, WriterLease, tick};
 use s3db::{
     Backend, Cas, Cipher, LocalBackend, LocalEngine, LocalParams, LsmMaintenanceConfig, MemValue, SecondaryLsmIndex,
     Table, TableConfig,
@@ -29,9 +29,13 @@ fn config(dir: &Path, wal: &str) -> TableConfig {
 #[tokio::test]
 async fn an_index_is_published_and_read_from_another_handle() {
     let dir = tempfile::tempdir().unwrap();
-    let writer = SecondaryLsmIndex::open(config(dir.path(), "writer.wal"), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let writer = SecondaryLsmIndex::open(
+        config(dir.path(), "writer.wal"),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     let reader = SecondaryLsmIndex::open_read_only(config(dir.path(), "reader.wal"))
         .await
         .unwrap();
@@ -60,9 +64,13 @@ async fn an_index_is_published_and_read_from_another_handle() {
     // What was flushed is in the bucket, so the next start has nothing to
     // replay.
     drop(writer);
-    let writer = SecondaryLsmIndex::open(config(dir.path(), "writer.wal"), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let writer = SecondaryLsmIndex::open(
+        config(dir.path(), "writer.wal"),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     assert!(writer.table().is_empty().await);
     assert_eq!(writer.lookup(b"closed").await.unwrap(), [b"row0".to_vec()]);
 }
@@ -87,9 +95,13 @@ async fn an_index_can_renew_and_release_its_writer_lease() {
     let lease = WriterLease::acquire(bucket(dir.path()).as_ref(), &cipher(), "rows/by_status", "me", ttl)
         .await
         .unwrap();
-    let index = SecondaryLsmIndex::open(config(dir.path(), "writer.wal"), WriterAccess::Leased(lease))
-        .await
-        .unwrap();
+    let index = SecondaryLsmIndex::open(
+        config(dir.path(), "writer.wal"),
+        WriterAccess::Leased(lease),
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     index.table().renew_lease().await.unwrap();
     index.put(b"open", b"row0").await.unwrap();
     assert_eq!(index.table().lease_holder().await.unwrap().as_deref(), Some("me"));
@@ -141,9 +153,13 @@ async fn assert_holds(index: &SecondaryLsmIndex, expected: &Pairs, keys: &[Vec<u
 #[tokio::test]
 async fn any_bytes_can_be_a_secondary_and_a_primary_key() {
     let dir = tempfile::tempdir().unwrap();
-    let index = SecondaryLsmIndex::open(config(dir.path(), "writer.wal"), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let index = SecondaryLsmIndex::open(
+        config(dir.path(), "writer.wal"),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     let keys = keys_up_to(2);
     let mut expected = Pairs::new();
     // Out of order, and half of them left in the log.
@@ -168,9 +184,13 @@ async fn any_bytes_can_be_a_secondary_and_a_primary_key() {
         (position - 1) % 3 != 0
     });
     drop(index);
-    let index = SecondaryLsmIndex::open(config(dir.path(), "writer.wal"), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let index = SecondaryLsmIndex::open(
+        config(dir.path(), "writer.wal"),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     assert_holds(&index, &expected, &keys).await;
     index.table().flush().await.unwrap().unwrap();
     index.table().compact().await.unwrap();
@@ -183,9 +203,13 @@ async fn any_bytes_can_be_a_secondary_and_a_primary_key() {
 #[tokio::test]
 async fn a_window_of_big_endian_integers_reads_nothing_before_it() {
     let dir = tempfile::tempdir().unwrap();
-    let index = SecondaryLsmIndex::open(config(dir.path(), "writer.wal"), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let index = SecondaryLsmIndex::open(
+        config(dir.path(), "writer.wal"),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     let numbers = [0u64, 1, 2, 255, 256, 257, 65_535, 65_536, 1 << 32, u64::MAX];
     for n in numbers.iter().rev() {
         index.put(&n.to_be_bytes(), n.to_string().as_bytes()).await.unwrap();
@@ -222,9 +246,13 @@ async fn a_stored_key_the_index_never_writes_fails_the_scan() {
     ];
     for key in foreign {
         let dir = tempfile::tempdir().unwrap();
-        let index = SecondaryLsmIndex::open(config(dir.path(), "writer.wal"), WriterAccess::SingleProcess)
-            .await
-            .unwrap();
+        let index = SecondaryLsmIndex::open(
+            config(dir.path(), "writer.wal"),
+            WriterAccess::SingleProcess,
+            Acknowledge::InLocalLog,
+        )
+        .await
+        .unwrap();
         index.table().put(key.to_vec(), Vec::new()).await.unwrap();
         assert!(index.scan(None, None).await.is_err(), "{key:?}");
     }
@@ -233,9 +261,13 @@ async fn a_stored_key_the_index_never_writes_fails_the_scan() {
 #[tokio::test]
 async fn escaped_bytes_count_for_the_key_limit() {
     let dir = tempfile::tempdir().unwrap();
-    let index = SecondaryLsmIndex::open(config(dir.path(), "writer.wal"), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let index = SecondaryLsmIndex::open(
+        config(dir.path(), "writer.wal"),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     let longest = vec![0; 2047];
     index.put(&longest, b"").await.unwrap();
     assert_eq!(index.lookup(&longest).await.unwrap(), [b"".to_vec()]);
@@ -247,17 +279,25 @@ async fn escaped_bytes_count_for_the_key_limit() {
 #[tokio::test]
 async fn the_rows_of_a_log_go_back_through_the_table() {
     let dir = tempfile::tempdir().unwrap();
-    let writer = SecondaryLsmIndex::open(config(dir.path(), "writer.wal"), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let writer = SecondaryLsmIndex::open(
+        config(dir.path(), "writer.wal"),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     writer.put(b"a", b"\0p").await.unwrap();
     writer.put(b"a\0", b"\0p").await.unwrap();
     drop(writer);
 
     let log = Table::read_log(&config(dir.path(), "writer.wal")).await.unwrap();
-    let other = SecondaryLsmIndex::open(config(dir.path(), "other.wal"), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let other = SecondaryLsmIndex::open(
+        config(dir.path(), "other.wal"),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     for (key, value) in log.rows {
         let MemValue::Put(value) = value else {
             panic!("nothing was deleted");
@@ -295,7 +335,7 @@ async fn an_index_of_v0_7_1_is_read_and_goes_on_unchanged() {
     }
     let cipher = Cipher::derive("secondary index passphrase", &[5u8; 16]).unwrap();
     let config = TableConfig::new(backend, cipher, "idx", dir.path().join("index.wal"));
-    let index = SecondaryLsmIndex::open(config, WriterAccess::SingleProcess)
+    let index = SecondaryLsmIndex::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
         .await
         .unwrap();
 

@@ -3,9 +3,9 @@
 use s3db::config::{LocalEngine, LocalParams, S3Params};
 use s3db::lsm::TableLocation;
 use s3db::{
-    Backend, BackendRegistry, Cas, Cipher, CipherAlgorithm, Collection, ErrorKind, INDEX_HASH_KEY, IndexHasher,
-    LocalBackend, PointerPut, RecordFormat, RedbBackend, RowPut, S3Backend, SecondaryIndex, Segment, ShardedIndex,
-    Table, TableConfig, WriterAccess, WriterLease, put_json, put_with_index,
+    Acknowledge, Backend, BackendRegistry, Cas, Cipher, CipherAlgorithm, Collection, ErrorKind, INDEX_HASH_KEY,
+    IndexHasher, LocalBackend, PointerPut, RecordFormat, RedbBackend, RowPut, S3Backend, SecondaryIndex, Segment,
+    ShardedIndex, Table, TableConfig, WriterAccess, WriterLease, put_json, put_with_index,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -91,7 +91,7 @@ async fn a_lease_of_another_table_is_invalid_input() {
         .await
         .unwrap();
     let config = TableConfig::new(Arc::new(backend), cipher, "events", dir.path().join("events.wal"));
-    let Err(error) = Table::open(config, WriterAccess::Leased(lease)).await else {
+    let Err(error) = Table::open(config, WriterAccess::Leased(lease), Acknowledge::InLocalLog).await else {
         panic!("opened with another table's lease");
     };
     assert_kind(&error, ErrorKind::InvalidInput);

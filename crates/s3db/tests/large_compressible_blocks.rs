@@ -2,7 +2,7 @@
 //! `flush` and `compact`, which drop the WAL and the source SSTables on the
 //! strength of having written them.
 
-use s3db::{Backend, Cipher, LocalBackend, LocalEngine, LocalParams, Table, TableConfig, WriterAccess};
+use s3db::{Acknowledge, Backend, Cipher, LocalBackend, LocalEngine, LocalParams, Table, TableConfig, WriterAccess};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -15,6 +15,7 @@ async fn open_table(root: &Path) -> Table {
     Table::open(
         TableConfig::new(backend, cipher, "t", root.join("wal/t.wal")),
         WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
     )
     .await
     .unwrap()

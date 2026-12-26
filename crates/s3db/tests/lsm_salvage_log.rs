@@ -5,8 +5,8 @@ mod forged_log;
 
 use anyhow::Result;
 use s3db::{
-    Backend, Cipher, CompressionStrategy, ErrorKind, LocalBackend, LocalEngine, LocalParams, LogGap, MemValue,
-    SalvagedLog, Table, TableConfig, WriterAccess,
+    Acknowledge, Backend, Cipher, CompressionStrategy, ErrorKind, LocalBackend, LocalEngine, LocalParams, LogGap,
+    MemValue, SalvagedLog, Table, TableConfig, WriterAccess,
 };
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -28,7 +28,9 @@ fn rotating(dir: &Path) -> PathBuf {
 }
 
 async fn open(dir: &Path) -> Table {
-    Table::open(config(dir), WriterAccess::SingleProcess).await.unwrap()
+    Table::open(config(dir), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap()
 }
 
 async fn put(table: &Table, key: &str, value: &str) {
@@ -110,7 +112,7 @@ async fn assert_refused_elsewhere(log: &[u8], what: &str) {
     std::fs::write(dir.path().join("t.wal"), log).unwrap();
     let read = Table::read_log(&config(dir.path())).await.unwrap_err();
     assert_eq!(ErrorKind::of(&read), ErrorKind::Corrupt, "{what}: {read:#}");
-    let opened = Table::open(config(dir.path()), WriterAccess::SingleProcess).await;
+    let opened = Table::open(config(dir.path()), WriterAccess::SingleProcess, Acknowledge::InLocalLog).await;
     let opened = opened.err().unwrap_or_else(|| panic!("opened: {what}"));
     assert_eq!(ErrorKind::of(&opened), ErrorKind::Corrupt, "{what}: {opened:#}");
     assert!(
@@ -413,6 +415,10 @@ async fn a_damaged_log_without_encryption_is_salvaged() {
         let salvaged = Table::salvage_log(&config).await.unwrap();
         assert_eq!(salvaged.rows, rows(&[("k", None)]), "{records:?}");
         assert!(!salvaged.gaps.is_empty(), "{records:?}");
-        assert!(Table::open(config, WriterAccess::SingleProcess).await.is_err());
+        assert!(
+            Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+                .await
+                .is_err()
+        );
     }
 }

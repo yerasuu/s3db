@@ -2,8 +2,8 @@
 
 use crate::store::{Op, Store};
 use s3db::{
-    Cipher, ColumnDef, ErrorKind, Predicate, Schema, SecondaryLsmIndex, Table, TableConfig, Value, ValueKind,
-    WriterAccess,
+    Acknowledge, Cipher, ColumnDef, ErrorKind, Predicate, Schema, SecondaryLsmIndex, Table, TableConfig, Value,
+    ValueKind, WriterAccess,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ fn config(store: &Arc<Store>, dir: &Path) -> TableConfig {
 
 /// With one row in the bucket, so that there is a manifest to read.
 async fn seeded(store: &Arc<Store>, dir: &Path) -> Table {
-    let table = Table::open(config(store, dir), WriterAccess::SingleProcess)
+    let table = Table::open(config(store, dir), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
         .await
         .unwrap();
     put(&table, "seed", "1").await;
@@ -86,9 +86,13 @@ async fn a_scan_never_shows_a_moved_row_twice() {
 async fn an_index_scan_never_shows_a_moved_entry_twice() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::default());
-    let index = SecondaryLsmIndex::open(config(&store, dir.path()), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let index = SecondaryLsmIndex::open(
+        config(&store, dir.path()),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     index.put(b"seed", b"0").await.unwrap();
     index.table().flush().await.unwrap();
     index.put(b"open", b"job").await.unwrap();
@@ -115,7 +119,9 @@ async fn typed_scans_are_one_point_in_time_too() {
         let store = Arc::new(Store::default());
         let schema = Schema::new(vec![ColumnDef::new("n", ValueKind::Int64)]);
         let config = config(&store, dir.path()).with_schema(schema);
-        let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+        let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+            .await
+            .unwrap();
         table.put_typed(b"seed".to_vec(), row(0)).await.unwrap();
         table.flush().await.unwrap();
         table.put_typed(b"k".to_vec(), row(1)).await.unwrap();
@@ -261,9 +267,13 @@ async fn a_replaced_writer_does_not_mix_its_rows_with_the_next_ones() {
     let store = Arc::new(Store::default());
     let replaced = seeded(&store, dir.path()).await;
     put(&replaced, "k", "old").await;
-    let next = Table::open(config(&store, other.path()), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let next = Table::open(
+        config(&store, other.path()),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     put(&next, "k", "new").await;
     next.flush().await.unwrap();
 

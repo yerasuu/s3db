@@ -8,25 +8,21 @@ bucket, and compaction. A flush of thousands of rows is one upload. Keys and val
 The rules that differ from collections:
 
 - **One writer per table.** Whoever opens it to write shuts out the writer before.
-- A `put` returns when the **local** log is durable. Rows are in the bucket, and visible to others, only after
-  `flush`. **Losing the machine or its disk loses the rows not flushed**, though their `put` returned `Ok`. If a row
-  can't be lost, don't report it as done until a `flush` called after its `put` returns `Ok` (`Ok(None)` too: an
-  earlier flush had taken it). After an error, the row is still in the local log and a later flush may publish it.
-  Write many rows for each flush: every one uploads an SSTable and rewrites the manifest, several requests one after
-  another, and the manifest has room for some 1,600 SSTables with short keys before a compaction, which rewrites the
-  whole table.
+- **You choose what the `Ok` of a write means** when you open the table: that it is on the local disk, or that it is in
+  the bucket. See [Where a write is acknowledged](#where-a-write-is-acknowledged).
+- Rows are visible to other processes once they are flushed, never before.
 - No history, no TTL, not part of backups.
 
 ## Write and read
 
 ```rust
-use s3db::lsm::{Table, TableConfig, WriterAccess, WriterLease, maintenance};
+use s3db::lsm::{Acknowledge, Table, TableConfig, WriterAccess, WriterLease, maintenance};
 use s3db::LsmMaintenanceConfig;
 use std::time::Duration;
 
 let config = TableConfig::new(backend.clone(), cipher.clone(), "tables/events", "data/events.wal".into());
 let lease = WriterLease::acquire(backend.as_ref(), &cipher, "tables/events", "host-1", Duration::from_secs(60)).await?;
-let table = Table::open(config, WriterAccess::Leased(lease)).await?;
+let table = Table::open(config, WriterAccess::Leased(lease), Acknowledge::InLocalLog).await?;
 
 table.put(b"k1".to_vec(), b"v1".to_vec()).await?;
 table.delete(b"k2".to_vec()).await?;
@@ -65,11 +61,44 @@ let reader = Table::open_read_only(TableConfig::new(
 let value = reader.get(b"k1").await?;
 ```
 
+## Where a write is acknowledged
+
+`Table::open` and `SecondaryLsmIndex::open` ask for an `Acknowledge`. It applies to `put`, `put_typed` and `delete`,
+isn't stored, and can be another one the next time.
+
+**`Acknowledge::InLocalLog`**: `Ok` means that the write is in the log on this machine's disk. It makes no request.
+**Losing the machine or its disk loses every row not flushed yet**, though its write returned `Ok`. For rows you can
+produce again, or can afford to lose since the last flush.
+
+**`Acknowledge::InBucket`**: `Ok` means that the write is in the bucket and every reader sees it. What it asks of you:
+
+- **Write concurrently.** Writes under way at the same time share one flush. A flush is three or four requests one
+  after another, so a caller that waits for each write gets two or three per second at 100 ms per request. R2 also
+  limits the writes to one key to about one per second, and each flush writes the manifest.
+- **Run `maintenance::tick` all the time.** Each flush adds an SSTable to the manifest, one object of at most 256 KiB:
+  room for some 1,600 with short keys, about fifteen with 4 KiB ones. Compaction is due every four and **rewrites the
+  whole table**, so this doesn't suit a large table with a steady trickle of writes.
+- **Handle a full manifest.** Every write then fails, saying so, until a compaction makes room. `tick` compacts and
+  publishes what those writes left.
+- **Look at the kind of an error**, because the write may have been kept:
+
+  | `ErrorKind::of(&error)` | The write |
+  |---|---|
+  | `Unconfirmed` | May be in the bucket already, or get there later: it is in the local log, this handle reads it, and the next write, `flush` or `tick` that works publishes it. Writing it again is safe if nobody has written that key since |
+  | Any other | Won't be published. Refused before it was logged, or (`Conflict`) another writer has the table and it is only in this one's log, for `Table::read_log` |
+
+- A write dropped halfway, by a timeout say, is like an `Unconfirmed` one.
+- A handle reads its own writes from the moment they are logged, before they are published.
+
+With `InLocalLog` you can still make sure of a batch: once a `flush` called after the writes returns `Ok` (`Ok(None)`
+too: an earlier one had taken them), they are in the bucket.
+
 ## Maintenance
 
 `maintenance::tick` runs what is due. `LsmMaintenanceConfig` has `flush` (true), `compact` (true) and
 `flush_even_if_small` (false; turn it on so readers aren't left behind a quiet table). `flush`, `compact`,
-`should_flush` and `should_compact` can also be called directly.
+`should_flush` and `should_compact` can also be called directly. With `Acknowledge::InBucket` a flush is due as soon as
+there is anything to publish.
 
 ## Typed tables
 
@@ -84,7 +113,7 @@ let schema = Schema::new(vec![
 ]);
 let config = TableConfig::new(backend.clone(), cipher.clone(), "tables/jobs", "data/jobs.wal".into())
     .with_schema(schema);
-let jobs = Table::open(config, WriterAccess::SingleProcess).await?;
+let jobs = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog).await?;
 jobs.put_typed(b"j1".to_vec(), vec![Value::Text("done".into()), Value::Int64(10)]).await?;
 jobs.flush().await?;
 let row = jobs.get_typed(b"j1").await?;
@@ -96,13 +125,14 @@ Kinds: `Int64`, `Float64`, `Text`, `Bytes`, `Timestamp`, `Bool`, `Array`, `Json`
 ## Secondary index
 
 A second table mapping a field to primary keys. It is not kept in sync for you: pair every write. It needs its own
-root, log and writer access.
+root, log, writer access and `Acknowledge`. Even with `InBucket` in both, a crash between the two writes leaves one
+without the other: write both again.
 
 ```rust
 use s3db::SecondaryLsmIndex;
 
 let config = TableConfig::new(backend.clone(), cipher.clone(), "tables/jobs-by-status", "data/jobs-idx.wal".into());
-let by_status = SecondaryLsmIndex::open(config, WriterAccess::SingleProcess).await?;
+let by_status = SecondaryLsmIndex::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog).await?;
 by_status.put(b"done", b"j1").await?;
 let keys = by_status.lookup(b"done").await?;
 by_status.table().flush().await?;

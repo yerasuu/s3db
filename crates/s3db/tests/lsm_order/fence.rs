@@ -3,7 +3,10 @@
 use crate::store::{Answer, Op, Store};
 use anyhow::Result;
 use s3db::lsm::{LeaseRecord, WriterLease};
-use s3db::{Backend, Cas, Cipher, ErrorKind, MemValue, Table, TableConfig, WriterAccess, get_json_uncached, put_json};
+use s3db::{
+    Acknowledge, Backend, Cas, Cipher, ErrorKind, MemValue, Table, TableConfig, WriterAccess, get_json_uncached,
+    put_json,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,7 +42,12 @@ impl Hosts {
     }
 
     async fn open(&self, host: &str) -> Result<Table> {
-        Table::open(self.config(host), WriterAccess::Leased(self.lease(host).await?)).await
+        Table::open(
+            self.config(host),
+            WriterAccess::Leased(self.lease(host).await?),
+            Acknowledge::InLocalLog,
+        )
+        .await
     }
 
     /// Dates the stored lease a day back. That is what a host whose clock is ahead sees,

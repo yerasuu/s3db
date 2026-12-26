@@ -2,7 +2,7 @@ use crate::common;
 use s3db::backend::Backend;
 use s3db::cipher::Cipher;
 use s3db::lsm::compactor::*;
-use s3db::lsm::{Table, TableConfig, WriterAccess};
+use s3db::lsm::{Acknowledge, Table, TableConfig, WriterAccess};
 use std::sync::Arc;
 
 fn test_backend(root: &std::path::Path) -> Arc<dyn Backend> {
@@ -24,6 +24,7 @@ async fn compact_of_zero_or_one_sstable_is_a_no_op() {
     let table = Table::open(
         TableConfig::new(backend.clone(), cipher.clone(), "t", dir.path().join("t.wal")),
         WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
     )
     .await
     .unwrap();
@@ -42,6 +43,7 @@ async fn compact_merges_several_sstables_into_one_keeping_the_newest_value() {
     let table = Table::open(
         TableConfig::new(backend.clone(), cipher.clone(), "t", dir.path().join("t.wal")),
         WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
     )
     .await
     .unwrap();
@@ -73,6 +75,7 @@ async fn table_compact_and_should_compact_delegate_correctly() {
     let table = Table::open(
         TableConfig::new(backend, cipher, "t", dir.path().join("t.wal")),
         WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
     )
     .await
     .unwrap();

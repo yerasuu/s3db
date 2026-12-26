@@ -6,7 +6,7 @@ mod forged_log;
 use anyhow::Result;
 use s3db::lsm::tick;
 use s3db::{
-    Backend, Cas, Cipher, ColumnDef, DeleteOutcome, ErrorKind, LocalBackend, LocalEngine, LocalParams,
+    Acknowledge, Backend, Cas, Cipher, ColumnDef, DeleteOutcome, ErrorKind, LocalBackend, LocalEngine, LocalParams,
     LsmMaintenanceConfig, Schema, SecondaryLsmIndex, Table, TableConfig, Value, ValueKind, WriterAccess, get_json,
     put_json,
 };
@@ -43,9 +43,13 @@ fn config(backend: Arc<dyn Backend>, dir: &Path) -> TableConfig {
 }
 
 async fn open(dir: &Path) -> Table {
-    Table::open(config(bucket(dir), dir), WriterAccess::SingleProcess)
-        .await
-        .unwrap()
+    Table::open(
+        config(bucket(dir), dir),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap()
 }
 
 /// Holds chosen requests at the bucket until the test lets them go.
@@ -84,7 +88,9 @@ impl Gated {
     async fn open(&self, config: TableConfig) -> Table {
         let held = usize::from(self.held_write == "MANIFEST");
         self.let_go.add_permits(held);
-        let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+        let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+            .await
+            .unwrap();
         for _ in 0..held {
             self.arrival().await;
         }
@@ -176,9 +182,13 @@ async fn writes_after_a_torn_wal_tail_survive_the_next_open() {
         table.put(b"d".to_vec(), vec![4; 64]).await.unwrap();
         drop(table);
 
-        let table = Table::open(config(bucket(dir.path()), dir.path()), WriterAccess::SingleProcess)
-            .await
-            .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        let table = Table::open(
+            config(bucket(dir.path()), dir.path()),
+            WriterAccess::SingleProcess,
+            Acknowledge::InLocalLog,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{name}: {e:#}"));
         assert_eq!(table.get(b"a").await.unwrap(), Some(vec![1; 64]), "{name}");
         assert_eq!(table.get(b"c").await.unwrap(), Some(vec![3; 64]), "{name}");
         assert_eq!(table.get(b"d").await.unwrap(), Some(vec![4; 64]), "{name}");
@@ -197,7 +207,12 @@ async fn a_damaged_length_before_acknowledged_rows_is_refused_and_the_log_left_a
         raw[..4].copy_from_slice(&u32::to_le_bytes(length));
         std::fs::write(wal_path(dir.path()), &raw).unwrap();
 
-        let opened = Table::open(config(bucket(dir.path()), dir.path()), WriterAccess::SingleProcess).await;
+        let opened = Table::open(
+            config(bucket(dir.path()), dir.path()),
+            WriterAccess::SingleProcess,
+            Acknowledge::InLocalLog,
+        )
+        .await;
         assert!(opened.is_err(), "{name}: opened without the row after the damage");
         assert_eq!(std::fs::read(wal_path(dir.path())).unwrap(), raw, "{name}");
     }
@@ -232,9 +247,13 @@ async fn a_last_write_only_partly_on_disk_does_not_keep_the_table_from_opening()
         raw[missing].fill(0);
         std::fs::write(wal_path(dir.path()), &raw).unwrap();
 
-        let table = Table::open(config(bucket(dir.path()), dir.path()), WriterAccess::SingleProcess)
-            .await
-            .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        let table = Table::open(
+            config(bucket(dir.path()), dir.path()),
+            WriterAccess::SingleProcess,
+            Acknowledge::InLocalLog,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{name}: {e:#}"));
         assert_eq!(table.get(b"b").await.unwrap(), None, "{name}");
         table.put(b"c".to_vec(), vec![3; 64]).await.unwrap();
         drop(table);
@@ -263,7 +282,12 @@ async fn damage_no_interrupted_write_explains_is_refused_and_the_log_left_alone(
         }
         std::fs::write(wal_path(dir.path()), &raw).unwrap();
 
-        let opened = Table::open(config(bucket(dir.path()), dir.path()), WriterAccess::SingleProcess).await;
+        let opened = Table::open(
+            config(bucket(dir.path()), dir.path()),
+            WriterAccess::SingleProcess,
+            Acknowledge::InLocalLog,
+        )
+        .await;
         let error = opened.err().expect("opened without an acknowledged row");
         assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{name}: {error:#}");
         assert_eq!(std::fs::read(wal_path(dir.path())).unwrap(), raw, "{name}");
@@ -279,12 +303,19 @@ async fn an_unencrypted_log_opened_with_a_key_is_refused_and_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         let mut unencrypted = config(bucket(dir.path()), dir.path());
         unencrypted.cipher = Cipher::disabled();
-        let table = Table::open(unencrypted, WriterAccess::SingleProcess).await.unwrap();
+        let table = Table::open(unencrypted, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+            .await
+            .unwrap();
         table.put(b"a".to_vec(), value).await.unwrap();
         drop(table);
         let raw = std::fs::read(wal_path(dir.path())).unwrap();
 
-        let opened = Table::open(config(bucket(dir.path()), dir.path()), WriterAccess::SingleProcess).await;
+        let opened = Table::open(
+            config(bucket(dir.path()), dir.path()),
+            WriterAccess::SingleProcess,
+            Acknowledge::InLocalLog,
+        )
+        .await;
         let error = opened.err().expect("opened without an acknowledged row");
         assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{name}: {error:#}");
         assert_eq!(std::fs::read(wal_path(dir.path())).unwrap(), raw, "{name}");
@@ -506,9 +537,13 @@ fn longest_key(i: usize) -> Vec<u8> {
 async fn a_full_manifest_is_reported_and_costs_no_row() {
     let dir = tempfile::tempdir().unwrap();
     let backend = bucket(dir.path());
-    let table = Table::open(config(backend.clone(), dir.path()), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let table = Table::open(
+        config(backend.clone(), dir.path()),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     let mut written = 0;
     let error = loop {
         assert!(written < 20, "the manifest never filled up");
@@ -548,6 +583,7 @@ async fn a_tick_makes_room_in_a_full_manifest() {
     let table = Table::open(
         config(bucket(dir.path()), dir.path()).with_flush_threshold_bytes(1),
         WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
     )
     .await
     .unwrap();
@@ -586,15 +622,19 @@ async fn a_key_over_the_limit_is_refused_and_leaves_no_trace() {
 
     let schema = Schema::new(vec![ColumnDef::new("at", ValueKind::Timestamp)]);
     let typed = TableConfig::new(bucket(dir.path()), cipher(), "typed", dir.path().join("typed.wal"));
-    let typed = Table::open(typed.with_schema(schema), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let typed = Table::open(
+        typed.with_schema(schema),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     let row = vec![Value::Timestamp(1)];
     assert!(typed.put_typed(vec![b'k'; KEY_LIMIT + 1], row.clone()).await.is_err());
     typed.put_typed(vec![b'k'; KEY_LIMIT], row).await.unwrap();
 
     let index = TableConfig::new(bucket(dir.path()), cipher(), "by", dir.path().join("by.wal"));
-    let index = SecondaryLsmIndex::open(index, WriterAccess::SingleProcess)
+    let index = SecondaryLsmIndex::open(index, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
         .await
         .unwrap();
     // The separator between the two counts as well.
@@ -691,6 +731,7 @@ async fn a_table_with_no_rows_per_block_is_refused_before_it_takes_any() {
     let opened = Table::open(
         config(bucket(dir.path()), dir.path()).with_rows_per_block(0),
         WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
     )
     .await;
     let error = opened.err().expect("opened a table that can never flush");
@@ -704,9 +745,13 @@ async fn a_table_with_no_rows_per_block_is_refused_before_it_takes_any() {
 async fn compacting_into_empty_blocks_is_an_error_not_a_panic() {
     let dir = tempfile::tempdir().unwrap();
     let backend = bucket(dir.path());
-    let table = Table::open(config(backend.clone(), dir.path()), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let table = Table::open(
+        config(backend.clone(), dir.path()),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     for key in [b"a", b"b"] {
         table.put(key.to_vec(), b"1".to_vec()).await.unwrap();
         table.flush().await.unwrap();
@@ -722,7 +767,12 @@ async fn a_second_handle_on_the_same_log_is_refused_until_the_first_is_gone() {
     first.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
 
     // The lock is per open file, so another process gets the same answer.
-    let second = Table::open(config(bucket(dir.path()), dir.path()), WriterAccess::SingleProcess).await;
+    let second = Table::open(
+        config(bucket(dir.path()), dir.path()),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await;
     let error = second.err().expect("two handles on one log").to_string();
     assert!(error.contains("t.wal"), "{error}");
     assert!(error.contains("already open"), "{error}");
@@ -734,16 +784,22 @@ async fn a_second_handle_on_the_same_log_is_refused_until_the_first_is_gone() {
     let mut other = config(bucket(dir.path()), dir.path());
     other.root = "other".to_string();
     other.wal_path = dir.path().join("other.wal");
-    Table::open(other, WriterAccess::SingleProcess).await.unwrap();
+    Table::open(other, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
 
     // Refusing the second one took nothing from the first, before or after it
     // swaps its log for a new file.
     first.flush().await.unwrap().unwrap();
     first.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
     assert!(
-        Table::open(config(bucket(dir.path()), dir.path()), WriterAccess::SingleProcess)
-            .await
-            .is_err()
+        Table::open(
+            config(bucket(dir.path()), dir.path()),
+            WriterAccess::SingleProcess,
+            Acknowledge::InLocalLog
+        )
+        .await
+        .is_err()
     );
     drop(first);
     let reopened = open(dir.path()).await;
@@ -764,7 +820,9 @@ async fn nothing_is_acknowledged_while_the_name_of_its_log_is_not_durable() {
         config.wal_path = log_dir.join("t.wal");
         config
     };
-    let table = Table::open(config(), WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config(), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
 
     allow(0o300);
@@ -779,12 +837,16 @@ async fn nothing_is_acknowledged_while_the_name_of_its_log_is_not_durable() {
     assert_eq!(table.scan(None, None).await.unwrap().len(), 1);
     drop(table);
     assert!(
-        Table::open(config(), WriterAccess::SingleProcess).await.is_err(),
+        Table::open(config(), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+            .await
+            .is_err(),
         "opened without syncing"
     );
 
     allow(0o700);
-    let table = Table::open(config(), WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config(), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     assert_eq!(table.get(b"a").await.unwrap(), Some(b"1".to_vec()));
     allow(0o300);
     assert!(table.flush().await.is_err());
@@ -792,7 +854,9 @@ async fn nothing_is_acknowledged_while_the_name_of_its_log_is_not_durable() {
     table.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
     assert_eq!(table.flush().await.unwrap().unwrap().row_count, 2);
     drop(table);
-    let table = Table::open(config(), WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config(), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     assert!(table.is_empty().await);
     assert_eq!(table.scan(None, None).await.unwrap().len(), 2);
 }
@@ -816,7 +880,9 @@ async fn a_log_in_the_current_directory_works() {
     let gate = Gated::new(&dir, "/sst/");
     let mut config = config(gate.clone(), &dir);
     config.wal_path = PathBuf::from("t.wal");
-    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
     cancel_flush(&table, &gate).await;
     gate.let_go.add_permits(1);
@@ -899,7 +965,12 @@ async fn a_large_row_after_damage_is_not_taken_for_part_of_a_torn_tail() {
         }
         std::fs::write(wal_path(dir.path()), &raw).unwrap();
 
-        let opened = Table::open(config(bucket(dir.path()), dir.path()), WriterAccess::SingleProcess).await;
+        let opened = Table::open(
+            config(bucket(dir.path()), dir.path()),
+            WriterAccess::SingleProcess,
+            Acknowledge::InLocalLog,
+        )
+        .await;
         assert!(opened.is_err(), "last: {last}: opened without acknowledged rows");
         assert_eq!(std::fs::read(wal_path(dir.path())).unwrap(), raw, "last: {last}");
     }
@@ -922,7 +993,9 @@ async fn a_root_no_flush_can_store_under_is_refused_before_it_takes_rows() {
         "../esc",
         "a/../../esc",
     ] {
-        let error = Table::open(at(root), WriterAccess::SingleProcess).await.err();
+        let error = Table::open(at(root), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+            .await
+            .err();
         let error = error.unwrap_or_else(|| panic!("opened at {root:?}"));
         assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{:#}", error);
         let error = error.to_string();
@@ -930,7 +1003,9 @@ async fn a_root_no_flush_can_store_under_is_refused_before_it_takes_rows() {
         assert!(!wal_path(dir.path()).exists(), "{root:?}");
     }
     for root in ["t", "a/b", ".tables/t", "a..b"] {
-        let table = Table::open(at(root), WriterAccess::SingleProcess).await.unwrap();
+        let table = Table::open(at(root), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+            .await
+            .unwrap();
         table.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
         table.flush().await.unwrap().unwrap();
         drop(table);

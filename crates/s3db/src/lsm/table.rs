@@ -8,6 +8,7 @@
 //! [`crate::backend::Backend::get_range`] calls rather than the whole
 //! object.
 
+use super::acknowledge::{Acknowledge, Progress, Ticket};
 use super::compactor::{self, CompactionReport};
 use super::lease::{WriterAccess, WriterLease, stored_last_opened};
 use super::manifest::{self, Generation, Manifest, ManifestEntry};
@@ -184,9 +185,7 @@ struct State {
     /// read looks. Older than anything in `memtable`. A flush that fails or is
     /// cancelled leaves them here for the next one to take along.
     flushing: Option<Arc<Memtable>>,
-    /// How many flushes have taken rows out of `memtable`. While it stays the same, no
-    /// manifest has a row that wasn't here already.
-    drains: u64,
+    progress: Progress,
 }
 
 /// What a scan merges, all of it from one moment.
@@ -229,6 +228,7 @@ pub struct Table {
     state: Mutex<State>,
     /// Set by [`Table::open_read_only`]. Every write path checks it.
     read_only: bool,
+    acknowledge: Acknowledge,
     /// Behind a `Mutex` rather than plain, so [`Table::release_lease`] and
     /// [`Table::renew_lease`] can move the lease through a `&self` — which is
     /// how every other method here is called.
@@ -288,6 +288,10 @@ impl Table {
     /// it expires. `SingleProcess` fails, before touching the log, while the bucket
     /// holds a live lease or one that can't be read.
     ///
+    /// `acknowledge` is what the `Ok` of a write promises: that it is on this machine's
+    /// disk, or in the bucket. See [`Acknowledge`] for what each one costs. It isn't
+    /// stored, and can be another one the next time.
+    ///
     /// Fails if another handle, in this process or another, has the same
     /// [`TableConfig::wal_path`] open; dropping that one is what frees it. Also
     /// fails, before touching the log, if [`TableConfig::root`] is invalid or
@@ -317,7 +321,7 @@ impl Table {
     ///
     /// A lease given to an `open` that fails isn't released, so other holders have
     /// to wait until it expires; its own can acquire it again at once.
-    pub async fn open(config: TableConfig, access: WriterAccess) -> Result<Self> {
+    pub async fn open(config: TableConfig, access: WriterAccess, acknowledge: Acknowledge) -> Result<Self> {
         // Here and not at the first flush, which would fail with rows already
         // acknowledged.
         crate::error::check!(
@@ -386,9 +390,10 @@ impl Table {
                 wal: Some(recovered.wal),
                 memtable,
                 flushing: None,
-                drains: 0,
+                progress: Progress::default(),
             }),
             read_only: false,
+            acknowledge,
             lease: Mutex::new(if leased {
                 LeaseState::Held(lease)
             } else {
@@ -490,9 +495,11 @@ impl Table {
                 wal: None,
                 memtable: Memtable::default(),
                 flushing: None,
-                drains: 0,
+                progress: Progress::default(),
             }),
             read_only: true,
+            // Of no write: there are none.
+            acknowledge: Acknowledge::InLocalLog,
             lease: Mutex::new(LeaseState::Unleased),
             flush_lock: Mutex::new(()),
             drain_gate: RwLock::new(()),
@@ -629,13 +636,15 @@ impl Table {
             .map(|record| record.holder_id))
     }
 
-    /// Acks once the WAL append is durable on local disk — no request to
-    /// `backend` on this path at all, which is the entire reason a WAL
-    /// exists here (see the module doc).
+    /// Returns once the row is where the table was opened to acknowledge it.
     ///
-    /// Until a flush, the row exists only in that local log: losing the disk
-    /// loses it, and a table opened with another `wal_path`, on another host
-    /// say, doesn't have it.
+    /// With [`Acknowledge::InLocalLog`], that is the local log, with no request to the
+    /// bucket. Until a flush, the row exists only there: losing the disk loses it, and a
+    /// table opened with another `wal_path`, on another host say, doesn't have it.
+    ///
+    /// With [`Acknowledge::InBucket`], the row is published: the manifest in the bucket
+    /// lists it. [`Self::get`] and the scans of this handle find it from the moment it is
+    /// in the log, before that and also if publishing it fails.
     ///
     /// On a table with a declared [`TableConfig::schema`], `value` has to be
     /// an encoded row that matches it; [`Self::put_typed`] does the encoding.
@@ -645,12 +654,16 @@ impl Table {
     /// Besides a failed append, when `key` is longer than 4 KiB, whether or not
     /// it is already stored: an older version took those, and they can still be
     /// read and deleted.
+    ///
+    /// With [`Acknowledge::InBucket`], also whenever the row couldn't be published. An
+    /// [`ErrorKind::Unconfirmed`](crate::ErrorKind::Unconfirmed) means that it may still
+    /// be later, and any other kind that it won't.
     pub async fn put(&self, key: LsmKey, value: Vec<u8>) -> Result<()> {
         self.ensure_key_fits(&key)?;
         if let Some(schema) = &self.schema {
             typed_block::decode_row(schema, &key, &value, ErrorKind::InvalidInput)?;
         }
-        self.append_put(key, value).await
+        self.write(key, MemValue::Put(value)).await
     }
 
     fn ensure_key_fits(&self, key: &[u8]) -> Result<()> {
@@ -664,23 +677,77 @@ impl Table {
         Ok(())
     }
 
-    /// [`Self::put`] once `value` is known to be something a flush can encode.
-    async fn append_put(&self, key: LsmKey, value: Vec<u8>) -> Result<()> {
-        self.ensure_writable().await?;
-        let mut state = self.state.lock().await;
-        let wal = state.wal.as_mut().expect("a writable table always has a WAL");
-        wal.append_put(&key, &value).await?;
-        state.memtable.put(key, value);
-        Ok(())
+    /// Deletes `key`, which needn't be stored. Returns when [`Self::put`] would, and its
+    /// errors mean the same.
+    pub async fn delete(&self, key: LsmKey) -> Result<()> {
+        self.write(key, MemValue::Tombstone).await
     }
 
-    pub async fn delete(&self, key: LsmKey) -> Result<()> {
+    /// [`Self::put`] and [`Self::delete`], once the row is known to be something a flush
+    /// can encode.
+    async fn write(&self, key: LsmKey, value: MemValue) -> Result<()> {
         self.ensure_writable().await?;
-        let mut state = self.state.lock().await;
-        let wal = state.wal.as_mut().expect("a writable table always has a WAL");
-        wal.append_delete(&key).await?;
-        state.memtable.delete(key);
-        Ok(())
+        let ticket = {
+            let mut state = self.state.lock().await;
+            let wal = state.wal.as_mut().expect("a writable table always has a WAL");
+            let logged = match &value {
+                MemValue::Put(bytes) => wal.append_put(&key, bytes).await,
+                MemValue::Tombstone => wal.append_delete(&key).await,
+            };
+            logged.map_err(|error| self.unlogged(error))?;
+            match value {
+                MemValue::Put(bytes) => state.memtable.put(key, bytes),
+                MemValue::Tombstone => state.memtable.delete(key),
+            }
+            state.progress.ticket()
+        };
+        match self.acknowledge {
+            Acknowledge::InLocalLog => Ok(()),
+            Acknowledge::InBucket => self.wait_published(ticket).await,
+        }
+    }
+
+    /// The error of a write that didn't get into the log, for all this process knows: a
+    /// failed append can leave a whole record behind, which the next one cuts off and a
+    /// crash before that brings back.
+    fn unlogged(&self, error: anyhow::Error) -> anyhow::Error {
+        if self.acknowledge == Acknowledge::InLocalLog || ErrorKind::of(&error) == ErrorKind::InvalidInput {
+            return error;
+        }
+        ErrorKind::Unconfirmed.context(
+            error,
+            format!(
+                "{}: the write failed in the local log; if the process dies before another write, it may still be \
+                 published when the table is next opened",
+                self.root
+            ),
+        )
+    }
+
+    /// Returns once the manifest lists the write that got `ticket`, or a newer one of the
+    /// same key.
+    ///
+    /// Whoever gets the lock first flushes for all the writes logged by then, and the
+    /// others find theirs published. Nobody is appointed to do it, so that a call dropped
+    /// halfway leaves nobody waiting for it.
+    async fn wait_published(&self, ticket: Ticket) -> Result<()> {
+        let _flush_guard = self.flush_lock.lock().await;
+        {
+            let state = self.state.lock().await;
+            if state.progress.is_published(ticket) {
+                return Ok(());
+            }
+            if let Some(cause) = state.progress.failure_of(ticket) {
+                return Err(state.progress.unpublished(&self.root, ticket, cause));
+            }
+        }
+        match self.flush_alone().await {
+            Ok(_) => Ok(()),
+            Err(cause) => {
+                let state = self.state.lock().await;
+                Err(state.progress.unpublished(&self.root, ticket, cause))
+            }
+        }
     }
 
     /// Reads back a key's state among the *unflushed* rows only (the memtable,
@@ -708,7 +775,7 @@ impl Table {
         })?;
         self.ensure_key_fits(&key)?;
         let bytes = typed_block::encode_row(schema, &key, &row)?;
-        self.append_put(key, bytes).await
+        self.write(key, MemValue::Put(bytes)).await
     }
 
     /// [`Self::get`] for a table with a declared [`TableConfig::schema`].
@@ -927,7 +994,7 @@ impl Table {
         for _ in 0..FREE_SNAPSHOT_ATTEMPTS {
             let (unflushed, drains) = self.unflushed(ranges).await;
             let (manifest, _) = self.load_manifest().await?;
-            if self.state.lock().await.drains == drains {
+            if self.state.lock().await.progress.drains == drains {
                 return self.snapshot_of(manifest, unflushed).await;
             }
         }
@@ -942,7 +1009,7 @@ impl Table {
     async fn unflushed(&self, ranges: &[KeyRange<'_>]) -> (Vec<(LsmKey, MemValue)>, u64) {
         let state = self.state.lock().await;
         let rows = ranges.iter().flat_map(|&(start, end)| state.range(start, end));
-        (rows.collect(), state.drains)
+        (rows.collect(), state.progress.drains)
     }
 
     async fn snapshot_of(&self, manifest: Manifest, unflushed: Vec<(LsmKey, MemValue)>) -> Result<Snapshot> {
@@ -1014,7 +1081,13 @@ impl Table {
         state.memtable.is_empty() && self.left_unpublished(&state).is_none()
     }
 
+    /// `true` once the unflushed rows reach [`TableConfig::flush_threshold_bytes`]. With
+    /// [`Acknowledge::InBucket`], as soon as there is any: all there can be is what a
+    /// failed write or an earlier process left, or writes under way that share the flush.
     pub async fn should_flush(&self) -> bool {
+        if self.acknowledge == Acknowledge::InBucket {
+            return !self.is_empty().await;
+        }
         let state = self.state.lock().await;
         let left_unpublished = self.left_unpublished(&state).map_or(0, Memtable::approx_bytes);
         state.memtable.approx_bytes() + left_unpublished >= self.flush_threshold_bytes
@@ -1065,12 +1138,30 @@ impl Table {
     /// 256 KiB, has no room for one more SSTable: [`Self::compact`], then flush
     /// again. It holds over a thousand with short keys, about fifteen with the
     /// longest ones.
+    ///
+    /// With [`Acknowledge::InBucket`] every write does this by itself.
     pub async fn flush(&self) -> Result<Option<FlushedSSTable>> {
         self.ensure_writable().await?;
         // Held for this whole call, including the network I/O below --
         // see the field doc on `flush_lock` for why a second concurrent
         // flush racing this one is the actual bug being closed here.
         let _flush_guard = self.flush_lock.lock().await;
+        self.flush_alone().await
+    }
+
+    /// [`Self::flush`] for whoever holds `flush_lock`, leaving a failure for the writes
+    /// that were waiting for it.
+    async fn flush_alone(&self) -> Result<Option<FlushedSSTable>> {
+        self.state.lock().await.progress.begin();
+        let flushed = self.drain_and_publish().await;
+        if let Err(error) = &flushed {
+            self.state.lock().await.progress.fail(error);
+        }
+        flushed
+    }
+
+    async fn drain_and_publish(&self) -> Result<Option<FlushedSSTable>> {
+        self.ensure_writable().await?;
         let generation = Generation::next(self.flushes.load(Ordering::Relaxed), self.writer)?;
         let (flushing, rotating_path) = {
             let _drain = self.drain_gate.write().await;
@@ -1090,13 +1181,17 @@ impl Table {
             state.restore_flushing();
             let flushing = Arc::new(std::mem::take(&mut state.memtable));
             state.flushing = Some(Arc::clone(&flushing));
-            state.drains += 1;
+            state.progress.drains += 1;
             (flushing, rotating_path)
         };
 
         let (entry, row_count) = self.publish(&flushing, generation).await?;
 
-        self.state.lock().await.flushing = None;
+        {
+            let mut state = self.state.lock().await;
+            state.flushing = None;
+            state.progress.publish();
+        }
         // Durable: this rotated file's records are now redundant with the
         // new manifest entry -- best-effort cleanup, same tolerance as
         // every other "leaked file, not a correctness problem" path in this
@@ -1152,6 +1247,7 @@ impl Table {
             let flushes = manifest.generation.flushes + 1;
             if let Err(replaced) = manifest::ensure_not_replaced(&self.root, &manifest, self.writer) {
                 self.stop_writing().await;
+                self.state.lock().await.progress.shut_out();
                 return Err(replaced);
             }
             manifest.generation = Generation { flushes, ..generation };
@@ -1175,6 +1271,7 @@ impl Table {
             // the table in the lease only.
             self.ensure_writable().await?;
             self.ensure_not_replaced().await?;
+            self.state.lock().await.progress.offer();
             // If this fails, the object stays in the bucket unreferenced
             // until a compaction sweeps it. Not deleted here: an error leaves
             // open whether the manifest was written after all.

@@ -44,7 +44,7 @@ async fn lookup_finds_entries_after_a_flush() {
     let dir = tempfile::tempdir().unwrap();
     let backend = test_backend(dir.path());
     let config = TableConfig::new(backend, test_cipher(), "by_status", dir.path().join("index.wal"));
-    let index = SecondaryLsmIndex::open(config, WriterAccess::SingleProcess)
+    let index = SecondaryLsmIndex::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
         .await
         .unwrap();
     index.put(b"active", b"row-1").await.unwrap();

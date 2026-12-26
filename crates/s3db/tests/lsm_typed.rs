@@ -2,8 +2,8 @@
 
 use s3db::ErrorKind;
 use s3db::{
-    Backend, Cipher, ColumnDef, LocalBackend, LocalEngine, LocalParams, Predicate, Schema, Table, TableConfig, Value,
-    ValueKind, WriterAccess,
+    Acknowledge, Backend, Cipher, ColumnDef, LocalBackend, LocalEngine, LocalParams, Predicate, Schema, Table,
+    TableConfig, Value, ValueKind, WriterAccess,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -25,9 +25,13 @@ fn numbers() -> Schema {
 #[tokio::test]
 async fn bytes_that_are_not_a_row_are_refused_and_never_block_a_flush() {
     let dir = tempfile::tempdir().unwrap();
-    let table = Table::open(config(dir.path()).with_schema(numbers()), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let table = Table::open(
+        config(dir.path()).with_schema(numbers()),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     table.put_typed(b"typed".to_vec(), vec![Value::Int64(1)]).await.unwrap();
 
     let wrong_kind = rmp_serde::to_vec_named(&[Value::Bool(true)]).unwrap();
@@ -50,16 +54,20 @@ async fn bytes_that_are_not_a_row_are_refused_and_never_block_a_flush() {
 #[tokio::test]
 async fn a_bad_row_already_in_the_log_is_named_and_can_be_deleted() {
     let dir = tempfile::tempdir().unwrap();
-    let untyped = Table::open(config(dir.path()), WriterAccess::SingleProcess)
+    let untyped = Table::open(config(dir.path()), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
         .await
         .unwrap();
     let wrong_kind = rmp_serde::to_vec_named(&[Value::Bool(true)]).unwrap();
     untyped.put(b"bad".to_vec(), wrong_kind).await.unwrap();
     drop(untyped);
 
-    let table = Table::open(config(dir.path()).with_schema(numbers()), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let table = Table::open(
+        config(dir.path()).with_schema(numbers()),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     let error = table.flush().await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{:#}", error);
     let error = format!("{error:#}");
@@ -78,9 +86,13 @@ async fn a_json_null_reads_back_and_does_not_hide_the_rest_of_its_block() {
     ]);
     let row = |n, extra| vec![Value::Int64(n), Value::Json(extra)];
     let dir = tempfile::tempdir().unwrap();
-    let table = Table::open(config(dir.path()).with_schema(schema), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let table = Table::open(
+        config(dir.path()).with_schema(schema),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     let null = row(1, serde_json::Value::Null);
     let full = row(2, serde_json::json!({"a": null}));
     table.put_typed(b"null".to_vec(), null.clone()).await.unwrap();
@@ -130,9 +142,13 @@ async fn nested_rows() {
     for (kind, nested) in cases {
         let dir = tempfile::tempdir().unwrap();
         let schema = Schema::new(vec![ColumnDef::new("v", kind)]);
-        let table = Table::open(config(dir.path()).with_schema(schema), WriterAccess::SingleProcess)
-            .await
-            .unwrap();
+        let table = Table::open(
+            config(dir.path()).with_schema(schema),
+            WriterAccess::SingleProcess,
+            Acknowledge::InLocalLog,
+        )
+        .await
+        .unwrap();
         let (mut accepted, mut refused) = (0, 0);
         for depth in 1010..1030usize {
             let key = depth.to_be_bytes().to_vec();
@@ -173,18 +189,26 @@ async fn nested_rows() {
 async fn a_column_of_another_kind_than_the_schema_is_refused() {
     let of = |kind| Schema::new(vec![ColumnDef::new("n", kind)]);
     let dir = tempfile::tempdir().unwrap();
-    let table = Table::open(config(dir.path()).with_schema(numbers()), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let table = Table::open(
+        config(dir.path()).with_schema(numbers()),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     table.put_typed(b"a".to_vec(), vec![Value::Int64(5)]).await.unwrap();
     table.flush().await.unwrap().unwrap();
     drop(table);
 
     // A timestamp is stored as the same integer, so only the kind differs.
     for kind in [ValueKind::Text, ValueKind::Timestamp] {
-        let table = Table::open(config(dir.path()).with_schema(of(kind)), WriterAccess::SingleProcess)
-            .await
-            .unwrap();
+        let table = Table::open(
+            config(dir.path()).with_schema(of(kind)),
+            WriterAccess::SingleProcess,
+            Acknowledge::InLocalLog,
+        )
+        .await
+        .unwrap();
         let error = table.get_typed(b"a").await.expect_err("not of the declared kind");
         assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{:#}", error);
         let error = format!("{error:#}");
@@ -194,9 +218,13 @@ async fn a_column_of_another_kind_than_the_schema_is_refused() {
         );
         assert!(table.scan_typed(None, None).await.is_err(), "{kind:?}");
     }
-    let table = Table::open(config(dir.path()).with_schema(numbers()), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let table = Table::open(
+        config(dir.path()).with_schema(numbers()),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     assert_eq!(table.get_typed(b"a").await.unwrap(), Some(vec![Value::Int64(5)]));
 }
 
@@ -212,7 +240,7 @@ async fn an_unflushed_row_of_another_type_is_refused_by_every_typed_read() {
     ];
     for wrong in wrong_rows {
         let dir = tempfile::tempdir().unwrap();
-        let untyped = Table::open(config(dir.path()), WriterAccess::SingleProcess)
+        let untyped = Table::open(config(dir.path()), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
             .await
             .unwrap();
         for (key, row) in [(b"bad", &wrong), (b"new", &vec![Value::Int64(7)])] {
@@ -221,9 +249,13 @@ async fn an_unflushed_row_of_another_type_is_refused_by_every_typed_read() {
         }
         drop(untyped);
 
-        let table = Table::open(config(dir.path()).with_schema(numbers()), WriterAccess::SingleProcess)
-            .await
-            .unwrap();
+        let table = Table::open(
+            config(dir.path()).with_schema(numbers()),
+            WriterAccess::SingleProcess,
+            Acknowledge::InLocalLog,
+        )
+        .await
+        .unwrap();
         let error = table.get_typed(b"bad").await.expect_err("not of the declared type");
         let error = format!("{error:#}");
         assert!(error.contains(&format!("{:?}", b"bad")), "which row? {error}");

@@ -9,8 +9,9 @@ use s3db::backup::{
 use s3db::bootstrap::migrate_unwrapped_meta;
 use s3db::key_rotation::get_or_create_keyring;
 use s3db::{
-    Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection, ColumnDef, CompressionStrategy, ErrorKind, LocalBackend,
-    LocalEngine, LocalParams, Schema, SecondaryIndex, Segment, Table, TableConfig, Value, ValueKind, WriterAccess,
+    Acknowledge, Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection, ColumnDef, CompressionStrategy, ErrorKind,
+    LocalBackend, LocalEngine, LocalParams, Schema, SecondaryIndex, Segment, Table, TableConfig, Value, ValueKind,
+    WriterAccess,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -219,9 +220,13 @@ impl Sstable {
         let backend = Arc::new(backend(&dir.join("store")));
         let cipher = Cipher::disabled();
         let typed = schema.is_some();
-        let table = Table::open(Self::config(&backend, dir, schema), WriterAccess::SingleProcess)
-            .await
-            .unwrap();
+        let table = Table::open(
+            Self::config(&backend, dir, schema),
+            WriterAccess::SingleProcess,
+            Acknowledge::InLocalLog,
+        )
+        .await
+        .unwrap();
         for key in [b"a", b"b"] {
             if typed {
                 table.put_typed(key.to_vec(), vec![Value::Int64(1)]).await.unwrap();
@@ -347,7 +352,9 @@ async fn a_manifest_that_does_not_fit_its_sstable_is_corrupt() {
     sstable.edit_manifest("footer_len", u64::MAX / 2).await;
     // A new handle, so that nothing is remembered of the manifest.
     let config = Sstable::config(&sstable.backend, dir.path(), None);
-    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     assert_kind(&table.get(b"a").await.unwrap_err(), ErrorKind::Corrupt);
     assert_kind(&table.scan(None, None).await.unwrap_err(), ErrorKind::Corrupt);
 
@@ -377,7 +384,9 @@ async fn a_record_too_large_for_a_log_frame_is_invalid_input() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(backend(&dir.path().join("store")));
     let config = TableConfig::new(store, Cipher::disabled(), "t", dir.path().join("t.wal"));
-    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     let written = table.put(b"a".to_vec(), vec![0; 64 * 1024 * 1024]).await;
     assert_kind(&written.unwrap_err(), ErrorKind::InvalidInput);
 }

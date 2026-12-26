@@ -1,8 +1,8 @@
 //! What goes wrong in an LSM table, told apart by `ErrorKind`.
 
 use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, ColumnDef, ErrorKind, LocalBackend, LocalEngine, LocalParams, Schema, Table,
-    TableConfig, Value, ValueKind, WriterAccess,
+    Acknowledge, Backend, Cas, Cipher, CipherAlgorithm, ColumnDef, ErrorKind, LocalBackend, LocalEngine, LocalParams,
+    Schema, Table, TableConfig, Value, ValueKind, WriterAccess,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -21,7 +21,9 @@ fn config(backend: &Arc<dyn Backend>, dir: &Path, key: u8) -> TableConfig {
 }
 
 async fn open(config: TableConfig) -> Table {
-    Table::open(config, WriterAccess::SingleProcess).await.unwrap()
+    Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap()
 }
 
 fn numbers() -> Schema {
@@ -70,7 +72,13 @@ async fn a_log_under_another_key_is_corrupt() {
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
     table.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
     drop(table);
-    let Err(error) = Table::open(config(&backend, dir.path(), 8), WriterAccess::SingleProcess).await else {
+    let Err(error) = Table::open(
+        config(&backend, dir.path(), 8),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    else {
         panic!("replayed with another key");
     };
     assert_kind(&error, ErrorKind::Corrupt);

@@ -25,6 +25,7 @@
 //! [`SecondaryLsmIndex::scan`].
 
 use super::LsmKey;
+use super::acknowledge::Acknowledge;
 use super::lease::WriterAccess;
 use super::table::{KeyRange, Table, TableConfig};
 use anyhow::Result;
@@ -177,8 +178,12 @@ pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
 /// nothing here keeps the two in sync automatically, same as
 /// [`crate::index::SecondaryIndex`] never auto-syncs either.
 ///
-/// Like any [`Table`], it only publishes to the bucket when somebody flushes
-/// it: drive it through [`Self::table`] as well as the base table.
+/// Not even with [`Acknowledge::InBucket`] do the two get published at once: a crash, or
+/// an error of the second one, leaves a row without its entry or an entry without its
+/// row, for the caller to write again.
+///
+/// Like any [`Table`], it needs somebody to flush and compact it: drive it through
+/// [`Self::table`] as well as the base table.
 pub struct SecondaryLsmIndex {
     table: Table,
 }
@@ -188,9 +193,11 @@ impl SecondaryLsmIndex {
     /// distinct from the base table's own -- they're two independent
     /// [`Table`]s, sharing a bucket but nothing else. So `access`, as in
     /// [`Table::open`], can't be the base table's lease: this one needs its own.
-    pub async fn open(config: TableConfig, access: WriterAccess) -> Result<Self> {
+    /// `acknowledge` is what the `Ok` of [`Self::put`] and [`Self::delete`] promises,
+    /// whatever the base table was opened with.
+    pub async fn open(config: TableConfig, access: WriterAccess, acknowledge: Acknowledge) -> Result<Self> {
         Ok(SecondaryLsmIndex {
-            table: Table::open(config, access).await?,
+            table: Table::open(config, access, acknowledge).await?,
         })
     }
 
@@ -218,10 +225,13 @@ impl SecondaryLsmIndex {
     ///
     /// v0.7.x can't read an entry whose `secondary` contains a `0x00`: its `scan`
     /// fails if there is one in the range. Its `lookup` isn't affected by them.
+    ///
+    /// Returns when [`Table::put`] would, with the same errors.
     pub async fn put(&self, secondary: &[u8], primary: &[u8]) -> Result<()> {
         self.table.put(compose_key(secondary, primary), Vec::new()).await
     }
 
+    /// Removes what [`Self::put`] recorded, with the same promise and errors.
     pub async fn delete(&self, secondary: &[u8], primary: &[u8]) -> Result<()> {
         self.table.delete(compose_key(secondary, primary)).await
     }

@@ -6,8 +6,8 @@ use s3db::gc::sweep;
 use s3db::key_rotation::{KeyRing, ReencryptReport, SkipReason, get_or_create_keyring, reencrypt, rotate};
 use s3db::lsm::WriterLease;
 use s3db::{
-    Backend, Cas, Cipher, Collection, ErrorKind, GcConfig, LocalEngine, LocalParams, PurgeState, RedbBackend, Table,
-    TableConfig, Tombstone, WriterAccess, get_json, list_all_keys, put_json,
+    Acknowledge, Backend, Cas, Cipher, Collection, ErrorKind, GcConfig, LocalEngine, LocalParams, PurgeState,
+    RedbBackend, Table, TableConfig, Tombstone, WriterAccess, get_json, list_all_keys, put_json,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -494,7 +494,12 @@ async fn closed_table(dir: &Path) -> (Arc<Faulty>, KeyRing) {
     let mut ring = get_or_create_keyring(backend.as_ref(), "p1", &HashMap::new())
         .await
         .unwrap();
-    let table = Table::open(table_config(&backend, &ring, dir), WriterAccess::SingleProcess).await;
+    let table = Table::open(
+        table_config(&backend, &ring, dir),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await;
     table.unwrap().put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
     rotate(backend.as_ref(), &mut ring, "p2").await.unwrap();
     (backend, ring)
@@ -525,9 +530,13 @@ async fn a_table_opens_while_its_lease_is_rewritten() {
             ),
             false => WriterAccess::SingleProcess,
         };
-        let table = Table::open(table_config(&backend, &ring, dir.path()), access)
-            .await
-            .unwrap_or_else(|e| panic!("leased: {leased}: {e:#}"));
+        let table = Table::open(
+            table_config(&backend, &ring, dir.path()),
+            access,
+            Acknowledge::InLocalLog,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("leased: {leased}: {e:#}"));
         assert!(!backend.has_faults());
         table.flush().await.unwrap().unwrap();
         table.renew_lease().await.unwrap();

@@ -16,7 +16,7 @@ fn test_cipher() -> Cipher {
 async fn open_index(dir: &std::path::Path) -> SecondaryLsmIndex {
     let backend = test_backend(dir);
     let config = TableConfig::new(backend, test_cipher(), "by_status", dir.join("index.wal"));
-    SecondaryLsmIndex::open(config, WriterAccess::SingleProcess)
+    SecondaryLsmIndex::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
         .await
         .unwrap()
 }

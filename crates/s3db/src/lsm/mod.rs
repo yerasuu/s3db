@@ -6,8 +6,8 @@
 //! "one entity = one S3 object = one request" hits the partition-request
 //! ceiling `docs/s3db.md` documents no matter how the keys are spread.
 //!
-//! The parts: `wal` (local durability so [`Table::put`]
-//! acks without touching the bucket), `memtable` (in-memory order, no
+//! The parts: `wal` (local durability, so that [`Table::put`]
+//! can ack without touching the bucket if [`Acknowledge`] says so), `memtable` (in-memory order, no
 //! network round trip), [`sstable`] (serializing a full memtable into one
 //! immutable, per-block-encrypted object per flush — the move that turns
 //! "N requests for N rows" into "one request per flush"), `manifest` (the
@@ -39,6 +39,7 @@
 //! ([`Table::put_typed`]/[`Table::get_typed`]) instead — a per-table choice
 //! fixed at creation, not something that varies block to block.
 
+mod acknowledge;
 mod bloom;
 pub mod compactor;
 pub mod lease;
@@ -54,6 +55,7 @@ mod typed_block;
 pub mod value;
 mod wal;
 
+pub use acknowledge::Acknowledge;
 pub use compactor::{CompactionReport, compact, should_compact};
 pub use lease::{LeaseRecord, WriterAccess, WriterLease};
 pub use location::{BackendRegistry, DEFAULT_BACKEND_ID, TableLocation};

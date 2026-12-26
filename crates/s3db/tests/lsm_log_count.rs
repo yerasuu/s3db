@@ -5,8 +5,8 @@
 mod forged_log;
 
 use s3db::{
-    Backend, Cipher, CipherAlgorithm, CompressionStrategy, ErrorKind, LocalBackend, LocalEngine, LocalParams, Table,
-    TableConfig, WriterAccess,
+    Acknowledge, Backend, Cipher, CipherAlgorithm, CompressionStrategy, ErrorKind, LocalBackend, LocalEngine,
+    LocalParams, Table, TableConfig, WriterAccess,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,7 +38,7 @@ impl Host {
     }
 
     async fn try_open(&self) -> anyhow::Result<Table> {
-        Table::open(self.config(), WriterAccess::SingleProcess).await
+        Table::open(self.config(), WriterAccess::SingleProcess, Acknowledge::InLocalLog).await
     }
 
     async fn open(&self) -> Table {
@@ -305,7 +305,9 @@ async fn the_count_goes_on_under_another_algorithm() {
         for algorithm in [CipherAlgorithm::XChaCha20Poly1305, CipherAlgorithm::Aes256Gcm] {
             let mut config = host.config();
             config.cipher = Cipher::from_key(&[7; 32], algorithm);
-            let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+            let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+                .await
+                .unwrap();
             assert_eq!(table.scan(None, None).await.unwrap().len(), rows);
             put(&table, &format!("k{rows}")).await;
             rows += 1;
@@ -324,7 +326,9 @@ async fn a_log_without_encryption_counts_too() {
         config.cipher = Cipher::disabled();
         config
     };
-    let table = Table::open(config(), WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config(), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     put(&table, "a").await;
     put(&table, "b").await;
     drop(table);
@@ -332,7 +336,7 @@ async fn a_log_without_encryption_counts_too() {
     let ends = ends(&log);
     host.set_log(&log[..ends[ends.len() - 2]]);
     assert_eq!(Table::read_log(&config()).await.unwrap().missing_records, 1);
-    let refused = Table::open(config(), WriterAccess::SingleProcess).await;
+    let refused = Table::open(config(), WriterAccess::SingleProcess, Acknowledge::InLocalLog).await;
     assert_eq!(ErrorKind::of(&refused.err().unwrap()), ErrorKind::Corrupt);
 
     // Nothing vouches for the header either, and a count of anything at all is
@@ -341,10 +345,18 @@ async fn a_log_without_encryption_counts_too() {
         let mut damaged = log.clone();
         damaged[from..ends[0]].fill(0xFF);
         host.set_log(&damaged);
-        assert!(Table::open(config(), WriterAccess::SingleProcess).await.is_err());
+        assert!(
+            Table::open(config(), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+                .await
+                .is_err()
+        );
         std::fs::write(host.rotating(), &damaged).unwrap();
         assert!(Table::read_log(&config()).await.unwrap().missing_records > 0);
-        assert!(Table::open(config(), WriterAccess::SingleProcess).await.is_err());
+        assert!(
+            Table::open(config(), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+                .await
+                .is_err()
+        );
         let _ = std::fs::remove_file(host.rotating());
     }
 }
@@ -392,7 +404,9 @@ async fn a_table_told_to_accept_the_loss_opens_and_goes_on() {
         host.refuses(&whole[..cut], "a lost record").await;
 
         let config = host.config().accepting_lost_records();
-        let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+        let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+            .await
+            .unwrap();
         assert_eq!(table.get(b"a").await.unwrap(), Some(b"a".to_vec()), "{cut}");
         assert_eq!(table.get(b"b").await.unwrap(), None, "{cut}");
         put(&table, "c").await;

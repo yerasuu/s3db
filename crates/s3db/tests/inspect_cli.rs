@@ -307,7 +307,7 @@ async fn flushed_table(bucket: &std::path::Path, wal: &std::path::Path) -> Strin
     let store: std::sync::Arc<dyn Backend> = std::sync::Arc::new(backend(bucket));
     let cipher = s3db::bootstrap::open_cipher(store.as_ref(), PASSPHRASE).await.unwrap();
     let config = s3db::TableConfig::new(store, cipher, "events", wal.to_path_buf()).with_rows_per_block(2);
-    let table = s3db::Table::open(config, s3db::WriterAccess::SingleProcess)
+    let table = s3db::Table::open(config, s3db::WriterAccess::SingleProcess, s3db::Acknowledge::InLocalLog)
         .await
         .unwrap();
     for n in 0..7u8 {

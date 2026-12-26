@@ -2,8 +2,8 @@
 //! compressed better than opening one allows for.
 
 use s3db::{
-    Backend, Cas, Cipher, ColumnDef, CompactionReport, LocalBackend, LocalEngine, LocalParams, Schema, Table,
-    TableConfig, Value, ValueKind, WriterAccess,
+    Acknowledge, Backend, Cas, Cipher, ColumnDef, CompactionReport, LocalBackend, LocalEngine, LocalParams, Schema,
+    Table, TableConfig, Value, ValueKind, WriterAccess,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -61,9 +61,13 @@ async fn stored(backend: &dyn Backend) -> Vec<(String, Vec<u8>)> {
 async fn a_table_v0_6_3_could_not_read_back_is_recovered() {
     let dir = tempfile::tempdir().unwrap();
     let backend = bucket_of("untyped", dir.path()).await;
-    let table = Table::open(config(&backend, "untyped", dir.path()), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let table = Table::open(
+        config(&backend, "untyped", dir.path()),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     let error = format!("{:#}", table.get(b"row00").await.unwrap_err());
     assert!(error.contains("decompression limit"), "{error}");
     assert!(table.compact().await.is_err());
@@ -111,7 +115,9 @@ async fn a_table_of_one_unreadable_sstable_is_recovered_once() {
     let column = |name: &str, kind| ColumnDef::new(name, kind);
     let schema = Schema::new(vec![column("n", ValueKind::Int64), column("note", ValueKind::Text)]);
     let config = config(&backend, "typed", dir.path()).with_schema(schema);
-    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     assert!(table.get_typed(b"row05").await.is_err());
 
     let report = table.recover_oversized(4 * MIB).await.unwrap();
@@ -138,9 +144,13 @@ async fn a_table_of_one_unreadable_sstable_is_recovered_once() {
 async fn a_damaged_sstable_is_not_recovered() {
     let dir = tempfile::tempdir().unwrap();
     let backend = bucket_of("untyped", dir.path()).await;
-    let table = Table::open(config(&backend, "untyped", dir.path()), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let table = Table::open(
+        config(&backend, "untyped", dir.path()),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
     let (key, _size) = backend.list_prefix("untyped/sst/").await.unwrap().remove(0);
     let (mut body, etag) = backend.get(&key).await.unwrap();
     body[100] ^= 1;

@@ -19,9 +19,10 @@ use s3db::compat::{
 use s3db::index::Segment;
 use s3db::migrate::{abandon_migration, baseline, migrate_entries, schema_state};
 use s3db::{
-    Backend, BackendConfig, Blob, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy, DeleteOutcome,
-    EncryptionMode, ErrorKind, ExpiryConfig, LocalEngine, LocalParams, MultiIndex, ReadSnapshot, RecoveryReport,
-    Rewrite, SecondaryIndex, Singleton, SpooledBackend, Table, TableConfig, WriterAccess, build_backend,
+    Acknowledge, Backend, BackendConfig, Blob, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy,
+    DeleteOutcome, EncryptionMode, ErrorKind, ExpiryConfig, LocalEngine, LocalParams, MultiIndex, ReadSnapshot,
+    RecoveryReport, Rewrite, SecondaryIndex, Singleton, SpooledBackend, Table, TableConfig, WriterAccess,
+    build_backend,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -230,7 +231,9 @@ async fn assert_stream_and_table_read(bucket: &Bucket, cipher: &Cipher) {
             "tables/events",
             bucket.dir.path().join("events.wal"),
         );
-        let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+        let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+            .await
+            .unwrap();
         assert_eq!(table.get(b"row-07").await.unwrap(), Some(7u32.to_le_bytes().to_vec()));
     }
 }
@@ -1231,7 +1234,9 @@ async fn a_log_v0_4_0_left_in_the_clear_is_refused_and_kept() {
             )
         };
         let refused = [
-            Table::open(config(), WriterAccess::SingleProcess).await.map(drop),
+            Table::open(config(), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+                .await
+                .map(drop),
             Table::read_log(&config()).await.map(drop),
         ];
         for result in refused {

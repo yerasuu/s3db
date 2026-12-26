@@ -12,7 +12,9 @@
 //! fifteen with the longest ones a put takes (4 KiB). Longer keys, which older
 //! versions accepted, are recorded shortened (see [`ManifestEntry::min_key`]),
 //! so they can't fill it on their own. At the limit a flush fails before it uploads anything and its rows stay in the table's
-//! log; compacting makes room again.
+//! log; compacting makes room again. A table opened with
+//! [`super::Acknowledge::InBucket`] gets there soonest: each write that no other shares
+//! a flush with is an entry.
 //!
 //! An SSTable is uploaded only *after* loading the manifest that is going to
 //! list it, and gets listed by a CAS against that same version or not at all

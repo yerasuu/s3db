@@ -5,8 +5,8 @@ use anyhow::{Result, bail};
 use s3db::ErrorKind;
 use s3db::lsm::WriterLease;
 use s3db::{
-    Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, RequestCache, Table, TableConfig,
-    WriterAccess,
+    Acknowledge, Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, RequestCache, Table,
+    TableConfig, WriterAccess,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -352,14 +352,16 @@ async fn a_lease_for_another_table_is_refused_when_opening() {
     let config = |root: &str| TableConfig::new(backend.clone(), cipher(), root, wal.clone());
 
     let lease = backend.acquire(TTL).await.unwrap();
-    let opened = Table::open(config("other"), WriterAccess::Leased(lease)).await;
+    let opened = Table::open(config("other"), WriterAccess::Leased(lease), Acknowledge::InLocalLog).await;
     let error = opened.err().expect("opened with a lease for another table").to_string();
     assert!(error.contains("another table"), "{error}");
     assert!(!wal.exists());
 
     // Refusing it took the lease with it, and its holder is given it again.
     let lease = backend.acquire(TTL).await.unwrap();
-    let table = Table::open(config("t"), WriterAccess::Leased(lease)).await.unwrap();
+    let table = Table::open(config("t"), WriterAccess::Leased(lease), Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     table.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
 }
 
@@ -385,7 +387,9 @@ async fn renewing_a_lease_keeps_the_time_it_was_acquired_at() {
 async fn leased_table(backend: &Arc<Overtaken>, dir: &Path) -> Table {
     let lease = backend.acquire(TTL).await.unwrap();
     let config = TableConfig::new(backend.clone(), cipher(), "t", dir.join("t.wal"));
-    Table::open(config, WriterAccess::Leased(lease)).await.unwrap()
+    Table::open(config, WriterAccess::Leased(lease), Acknowledge::InLocalLog)
+        .await
+        .unwrap()
 }
 
 /// Its last renewal is still recent by its own clock, which is no reason to go
@@ -478,7 +482,12 @@ fn unleased(backend: Arc<dyn Backend>, dir: &Path) -> TableConfig {
 }
 
 async fn refusal(backend: Arc<dyn Backend>, dir: &Path) -> anyhow::Error {
-    let opened = Table::open(unleased(backend, dir), WriterAccess::SingleProcess).await;
+    let opened = Table::open(
+        unleased(backend, dir),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await;
     opened.err().expect("opened as the only writer")
 }
 
@@ -523,9 +532,13 @@ async fn a_single_process_writer_opens_once_no_lease_is_live() {
             // Past the millisecond the lease was written in, which still counts.
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let table = Table::open(unleased(backend, dir.path()), WriterAccess::SingleProcess)
-            .await
-            .unwrap_or_else(|e| panic!("released: {released}: {e:#}"));
+        let table = Table::open(
+            unleased(backend, dir.path()),
+            WriterAccess::SingleProcess,
+            Acknowledge::InLocalLog,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("released: {released}: {e:#}"));
         table.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
     }
 }

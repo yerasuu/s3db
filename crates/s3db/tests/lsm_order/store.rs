@@ -49,6 +49,9 @@ pub struct Store {
     /// overtake it.
     pub uneven_reads: AtomicBool,
     reads: AtomicUsize,
+    /// Whether every write fails, without landing.
+    pub refuses_writes: AtomicBool,
+    pub writes: AtomicUsize,
 }
 
 impl Default for Store {
@@ -61,6 +64,8 @@ impl Default for Store {
             let_go: Semaphore::new(0),
             uneven_reads: AtomicBool::new(false),
             reads: AtomicUsize::new(0),
+            refuses_writes: AtomicBool::new(false),
+            writes: AtomicUsize::new(0),
         }
     }
 }
@@ -115,6 +120,10 @@ impl Backend for Store {
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         self.pass(Op::Put, key).await;
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        if self.refuses_writes.load(Ordering::Relaxed) {
+            bail!("the store is down");
+        }
         {
             let mut objects = self.objects.lock().unwrap();
             let current = objects.stored.get(key).map(|(etag, _)| etag.to_string());

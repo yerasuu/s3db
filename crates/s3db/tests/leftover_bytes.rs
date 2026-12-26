@@ -8,8 +8,8 @@
 use s3db::ErrorKind;
 use s3db::migrate::migrate_entries;
 use s3db::{
-    Backend, Cas, Cipher, Collection, CompressionStrategy, LocalBackend, LocalEngine, LocalParams, Rewrite, Table,
-    TableConfig, WriterAccess, get_json, put_json,
+    Acknowledge, Backend, Cas, Cipher, Collection, CompressionStrategy, LocalBackend, LocalEngine, LocalParams,
+    Rewrite, Table, TableConfig, WriterAccess, get_json, put_json,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -63,7 +63,9 @@ async fn flip_list(backend: &dyn Backend, key: &str, at: usize) {
 /// its SSTable.
 async fn old_table(backend: &Arc<dyn Backend>, cipher: &Cipher, dir: &Path) -> String {
     let config = TableConfig::new(backend.clone(), cipher.clone(), "t", dir.join("old.wal"));
-    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     table.put(b"a".to_vec(), vec![1]).await.unwrap();
     let flushed = table.flush().await.unwrap().unwrap();
     store_as_old(backend.as_ref(), cipher).await;
@@ -83,7 +85,9 @@ async fn one_flipped_bit_does_not_empty_a_manifest() {
     let (backend, cipher) = (bucket(dir.path()), Cipher::disabled());
     old_table(&backend, &cipher, dir.path()).await;
     let config = || TableConfig::new(backend.clone(), cipher.clone(), "t", dir.path().join("t.wal"));
-    let table = Table::open(config(), WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config(), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     store_as_old(backend.as_ref(), &cipher).await;
     assert_eq!(table.get(b"a").await.unwrap(), Some(vec![1]));
 
@@ -95,10 +99,16 @@ async fn one_flipped_bit_does_not_empty_a_manifest() {
     table.put(b"b".to_vec(), vec![2]).await.unwrap();
     assert!(table.flush().await.is_err(), "would drop the first SSTable for good");
     drop(table);
-    assert!(Table::open(config(), WriterAccess::SingleProcess).await.is_err());
+    assert!(
+        Table::open(config(), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+            .await
+            .is_err()
+    );
 
     flip_list(backend.as_ref(), MANIFEST, list).await;
-    let table = Table::open(config(), WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config(), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     table.flush().await.unwrap().unwrap();
     assert_eq!(table.scan(None, None).await.unwrap().len(), 2);
 }
@@ -112,7 +122,9 @@ async fn one_flipped_bit_does_not_empty_a_block() {
     flip_list(backend.as_ref(), &sstable, 4 + SEALED_PREFIX).await;
 
     let config = TableConfig::new(backend.clone(), cipher.clone(), "t", dir.path().join("t.wal"));
-    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     let error = table.get(b"a").await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
     assert!(table.scan(None, None).await.is_err());

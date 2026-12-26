@@ -1,7 +1,7 @@
 //! The periodic work an [`super::Table`] needs somebody to drive.
 //!
-//! A `Table` acknowledges a write as soon as its local WAL is durable, which
-//! is the entire point of having one — but nothing is visible to another
+//! A `Table` opened with [`Acknowledge::InLocalLog`](super::Acknowledge::InLocalLog)
+//! acknowledges a write as soon as its local WAL is durable — but nothing is visible to another
 //! process, and nothing is durable in the bucket, until a flush turns the
 //! memtable into an SSTable. And every flush adds an SSTable that later reads
 //! have to consult, so without compaction read amplification grows without
@@ -9,6 +9,10 @@
 //! [`super::Table::compact`], with `should_*` predicates to decide); what was
 //! missing was anything that ran them, so a caller that forgot left a table
 //! that acked writes and never published them.
+//!
+//! With [`Acknowledge::InBucket`](super::Acknowledge::InBucket) every write flushes, and
+//! what is left for a `tick` is to compact, much more often: without it the manifest
+//! fills up and the writes start to fail. It also publishes what a failed write left.
 //!
 //! [`crate::MaintenanceScanner`] covers the `Collection` side of the same
 //! problem. This is deliberately the narrow half of it: a `tick` a caller

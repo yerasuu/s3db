@@ -2,8 +2,8 @@
 
 use anyhow::Result;
 use s3db::{
-    Backend, Cas, Cipher, ColumnDef, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, Predicate, Schema, Table,
-    TableConfig, Value, ValueKind, WriterAccess,
+    Acknowledge, Backend, Cas, Cipher, ColumnDef, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, Predicate,
+    Schema, Table, TableConfig, Value, ValueKind, WriterAccess,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -81,7 +81,9 @@ async fn numbers(backend: Arc<Counting>, dir: &Path) -> Table {
     let config = TableConfig::new(backend, cipher, "t", dir.join("t.wal"))
         .with_schema(schema)
         .with_rows_per_block(2);
-    Table::open(config, WriterAccess::SingleProcess).await.unwrap()
+    Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap()
 }
 
 async fn flush_rows(table: &Table, rows: &[(&str, i64)]) {
@@ -178,7 +180,9 @@ async fn reading_one_large_row_does_not_fetch_all_the_others() {
     let backend = Counting::new(dir.path());
     let cipher = Cipher::derive("lsm scan passphrase", &[7u8; 16]).unwrap();
     let config = TableConfig::new(backend.clone(), cipher, "t", dir.path().join("t.wal"));
-    let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+    let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap();
     // The third one is over any budget by itself, between two that aren't.
     let sizes = [
         300 * KIB,

@@ -6,8 +6,8 @@ mod forged_log;
 use anyhow::Result;
 use s3db::key_rotation::{get_or_create_keyring, rotate};
 use s3db::{
-    Backend, Cipher, ColumnDef, ErrorKind, LocalBackend, LocalEngine, LocalParams, LogContents, MemValue, Schema,
-    Table, TableConfig, Value, ValueKind, WriterAccess, WriterLease,
+    Acknowledge, Backend, Cipher, ColumnDef, ErrorKind, LocalBackend, LocalEngine, LocalParams, LogContents, MemValue,
+    Schema, Table, TableConfig, Value, ValueKind, WriterAccess, WriterLease,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -29,7 +29,9 @@ fn config(bucket: &Arc<dyn Backend>, dir: &Path, host: &str) -> TableConfig {
 }
 
 async fn open(config: TableConfig) -> Table {
-    Table::open(config, WriterAccess::SingleProcess).await.unwrap()
+    Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+        .await
+        .unwrap()
 }
 
 async fn put(table: &Table, key: &str, value: &str) {
@@ -85,7 +87,7 @@ async fn the_rows_of_a_replaced_writer_can_be_written_again() {
             ),
             false => WriterAccess::SingleProcess,
         };
-        let later = Table::open(b(), access).await.unwrap();
+        let later = Table::open(b(), access, Acknowledge::InLocalLog).await.unwrap();
         put(&later, "taken", "newer").await;
         let refused = earlier.flush().await.unwrap_err();
         assert_eq!(ErrorKind::of(&refused), ErrorKind::Conflict, "{refused:#}");
@@ -104,7 +106,10 @@ async fn the_rows_of_a_replaced_writer_can_be_written_again() {
         assert_eq!(log_files(dir.path()), files);
 
         // The refusal puts both files together, and says what to call.
-        let refusal = Table::open(a(), WriterAccess::SingleProcess).await.err().unwrap();
+        let refusal = Table::open(a(), WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+            .await
+            .err()
+            .unwrap();
         if !leased {
             assert!(format!("{refusal:#}").contains("Table::read_log"), "{refusal:#}");
         }

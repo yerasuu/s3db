@@ -5,7 +5,7 @@
 
 mod forged_log;
 
-use s3db::{Backend, Cipher, LocalBackend, LocalEngine, LocalParams, Table, TableConfig, WriterAccess};
+use s3db::{Acknowledge, Backend, Cipher, LocalBackend, LocalEngine, LocalParams, Table, TableConfig, WriterAccess};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -65,6 +65,7 @@ async fn rows_and_warnings(dir: &Path) -> (usize, Vec<String>) {
     let table = Table::open(
         TableConfig::new(backend, cipher(), "t", dir.join("t.wal")),
         WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
     )
     .await
     .unwrap();

@@ -26,7 +26,7 @@ async fn a_locally_expired_lease_stops_the_writes() {
         .unwrap();
     lease.renewed_at_ms -= u64::try_from(ttl.as_millis()).unwrap() + 1;
     let config = crate::lsm::TableConfig::new(backend, cipher, "rows", dir.path().join("t.wal"));
-    let table = crate::lsm::Table::open(config, WriterAccess::Leased(lease))
+    let table = crate::lsm::Table::open(config, WriterAccess::Leased(lease), crate::lsm::Acknowledge::InLocalLog)
         .await
         .unwrap();
 

@@ -2,7 +2,7 @@
 
 use crate::bucket::Bucket;
 use crate::helpers::{ALL, Db, HOUR, assert_never_late, cipher};
-use s3db::{Segment, ShardedIndex, Table, TableConfig, WriterAccess, WriterLease};
+use s3db::{Acknowledge, Segment, ShardedIndex, Table, TableConfig, WriterAccess, WriterLease};
 
 fn by_owner() -> ShardedIndex {
     ShardedIndex::new("index", "owner", Segment::Base64)
@@ -38,7 +38,12 @@ async fn no_step_of_a_table() {
     let lease = async |db: &Db| WriterLease::acquire(db.as_ref(), cipher(), "rows", "a", HOUR).await;
     let leased = async |db: &Db| {
         let dir = tempfile::tempdir()?;
-        let table = Table::open(rows(db, &dir), WriterAccess::Leased(lease(db).await?)).await?;
+        let table = Table::open(
+            rows(db, &dir),
+            WriterAccess::Leased(lease(db).await?),
+            Acknowledge::InLocalLog,
+        )
+        .await?;
         for key in [b"a", b"b"] {
             table.put(key.to_vec(), b"1".to_vec()).await?;
             table.flush().await?;
@@ -51,7 +56,7 @@ async fn no_step_of_a_table() {
     assert_never_late(ALL, nothing, leased).await;
     let alone = async |db: &Db| {
         let dir = tempfile::tempdir()?;
-        let table = Table::open(rows(db, &dir), WriterAccess::SingleProcess).await?;
+        let table = Table::open(rows(db, &dir), WriterAccess::SingleProcess, Acknowledge::InLocalLog).await?;
         table.put(b"a".to_vec(), b"1".to_vec()).await?;
         table.flush().await?;
         Ok(())
