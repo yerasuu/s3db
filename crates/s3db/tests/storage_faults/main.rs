@@ -17,6 +17,7 @@ mod history_undated;
 mod listings;
 mod migrate_deletes;
 mod migrate_runners;
+mod move_times;
 mod names;
 mod prune_counts;
 mod reencrypt;

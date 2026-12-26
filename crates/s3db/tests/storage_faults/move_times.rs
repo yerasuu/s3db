@@ -1,0 +1,365 @@
+//! [`Step::MoveTimes`] cut off at each of its writes, and with other calls in between.
+#![allow(deprecated)]
+
+use crate::faulty::{Fault, Faulty, Op, Unconditional};
+use anyhow::{Result, bail};
+use s3db::compat::{ApplyOptions, ApplyReport, CheckOptions, Issue, Step, StepOutcome, apply, check};
+use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry};
+use s3db::{
+    Backend, Cas, Cipher, Collection, DeleteOutcome, ExpiryConfig, LocalBackend, LocalEngine, LocalParams, get_json,
+    list_all_keys, put_json,
+};
+use serde_json::{Map, Value};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const REPOS: Collection = Collection::new_with_suffix("repos", "/.conf/config.json");
+/// Its records are at their hashed keys, since those of `a` were in the way.
+const NAME: &str = "a.json/b";
+const USUAL_DEADLINE: &str = "repos/.expiry-at/a.json/b.json";
+
+fn at(seconds: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(seconds)
+}
+
+async fn set(backend: &dyn Backend, cipher: &Cipher, seconds: u64) {
+    let set = set_expiry(backend, cipher, &REPOS, NAME, at(seconds)).await;
+    set.unwrap();
+}
+
+async fn deadline(backend: &dyn Backend, cipher: &Cipher) -> Option<SystemTime> {
+    expiry_of(backend, cipher, &REPOS, NAME).await.unwrap()
+}
+
+/// A bucket copied from the `files` engine, and when the entry was created.
+async fn copied(root: &Path) -> (Arc<Faulty>, Arc<Cipher>, Option<u64>) {
+    let (backend, cipher) = Faulty::new(&root.join("copy"));
+    let path = root.join("live").to_string_lossy().into_owned();
+    let live = LocalBackend::new(&LocalParams::new(path, LocalEngine::Files));
+    for name in ["a", NAME] {
+        let put = REPOS.put(&live, &cipher, name, &1, None).await;
+        assert_eq!(put.unwrap(), Cas::Ok);
+        set_expiry(&live, &cipher, &REPOS, name, at(5)).await.unwrap();
+    }
+    for key in list_all_keys(&live, "").await.unwrap() {
+        let (body, _) = live.get(&key).await.unwrap();
+        assert_eq!(backend.put_cas(&key, body, None).await.unwrap(), Cas::Ok);
+    }
+    let created = REPOS.created_at(&live, &cipher, NAME).await.unwrap();
+    assert!(created.is_some());
+    (backend, cipher, created)
+}
+
+async fn move_times(backend: &dyn Backend, cipher: &Cipher) -> ApplyReport {
+    let options = ApplyOptions::default().with_steps([Step::MoveTimes]);
+    apply(backend, cipher, &options).await.unwrap()
+}
+
+/// Every record of the entry is at its usual key, and says what it should.
+async fn assert_moved(backend: &dyn Backend, cipher: &Cipher, created: Option<u64>, expected: Option<u64>) {
+    let report = check(backend, Some(cipher), &CheckOptions::default()).await.unwrap();
+    assert_eq!(report.of(Issue::TimesAtHashedKeys).count(), 0, "{report:?}");
+    assert_eq!(REPOS.created_at(backend, cipher, NAME).await.unwrap(), created);
+    assert_eq!(deadline(backend, cipher).await, expected.map(at));
+    let config = ExpiryConfig::default();
+    let swept = expire_due(backend, cipher, &REPOS, at(1_000), &config).await.unwrap();
+    assert!(swept.is_complete(), "{swept:?}");
+    let is_there = REPOS.get::<u32>(backend, cipher, NAME).await.unwrap().0.is_some();
+    assert_eq!(is_there, expected.is_none());
+}
+
+/// A process that dies at its write number `after`: that one lands or not, and none
+/// after it does.
+#[derive(Debug)]
+struct Dying {
+    inner: Arc<dyn Backend>,
+    left: AtomicUsize,
+    lands: bool,
+}
+
+impl Dying {
+    fn new(inner: Arc<dyn Backend>, after: usize, lands: bool) -> Self {
+        let left = AtomicUsize::new(after);
+        Dying { inner, left, lands }
+    }
+
+    fn is_dead(&self) -> bool {
+        self.left.load(Ordering::SeqCst) == 0
+    }
+
+    async fn write<T>(&self, write: impl Future<Output = Result<T>>) -> Result<T> {
+        if self.is_dead() {
+            bail!("injected: it is dead");
+        }
+        if self.left.fetch_sub(1, Ordering::SeqCst) > 1 {
+            return write.await;
+        }
+        if self.lands {
+            write.await?;
+        }
+        bail!("injected: it died here")
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for Dying {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.inner.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        self.write(self.inner.put_cas(key, body, expected_etag)).await
+    }
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.write(self.inner.delete(key)).await
+    }
+    async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        // Not a write where the store doesn't have it.
+        match self.inner.delete_cas("no-such-key", expected_etag).await {
+            Ok(_) => self.write(self.inner.delete_cas(key, expected_etag)).await,
+            unsupported => unsupported,
+        }
+    }
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.write(self.inner.delete_many(keys)).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.inner.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    /// Cancelled, and once more, which finds that it is.
+    Cancelled,
+    Renewed,
+    RenewedAndCancelled,
+}
+
+/// The bucket through another process, on a store that has conditional deletes or not.
+fn on_store(faulty: &Faulty, is_conditional: bool) -> Arc<dyn Backend> {
+    let sibling = faulty.sibling();
+    if is_conditional {
+        sibling
+    } else {
+        Arc::new(Unconditional(sibling))
+    }
+}
+
+/// Returns whether it got to its end without dying.
+async fn dies_and_is_run_again(
+    (bucket, cipher, created): (&Path, &Cipher, Option<u64>),
+    is_conditional: bool,
+    lands: bool,
+    meanwhile: Meanwhile,
+    after: usize,
+) -> bool {
+    use Meanwhile::{Cancelled, Nothing, Renewed, RenewedAndCancelled};
+    let case = format!("conditional: {is_conditional}, lands: {lands}, {meanwhile:?}, write {after}");
+    let dir = tempfile::tempdir().unwrap();
+    for file in std::fs::read_dir(bucket).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), dir.path().join(file.file_name())).unwrap();
+    }
+    let faulty = Faulty::open(dir.path());
+    let store = on_store(&faulty, is_conditional);
+    let store = store.as_ref();
+    let dying = Dying::new(on_store(&faulty, is_conditional), after, lands);
+    let report = move_times(&dying, cipher).await;
+    if !dying.is_dead() {
+        assert!(report.is_complete(), "{case}: {report:?}");
+        return true;
+    }
+    assert_eq!(deadline(store, cipher).await, Some(at(5)), "{case}");
+    assert_eq!(REPOS.created_at(store, cipher, NAME).await.unwrap(), created, "{case}");
+
+    if [Renewed, RenewedAndCancelled].contains(&meanwhile) {
+        set(store, cipher, 6).await;
+    }
+    if [Cancelled, RenewedAndCancelled].contains(&meanwhile) {
+        for _ in 0..2 {
+            clear_expiry(store, cipher, &REPOS, NAME).await.unwrap();
+            assert_eq!(deadline(store, cipher).await, None, "{case}");
+        }
+    }
+    let resumed = move_times(store, cipher).await;
+
+    assert!(resumed.is_complete(), "{case}: {resumed:?}");
+    let expected = match meanwhile {
+        Nothing => Some(5),
+        Renewed => Some(6),
+        Cancelled | RenewedAndCancelled => None,
+    };
+    // Sweeps, which there only delete an entry on a store that can do it conditionally.
+    assert_moved(faulty.as_ref(), cipher, created, expected).await;
+    false
+}
+
+#[tokio::test]
+async fn a_move_that_died_anywhere_is_finished_by_running_it_again() {
+    use Meanwhile::{Cancelled, Nothing, Renewed, RenewedAndCancelled};
+    let dir = tempfile::tempdir().unwrap();
+    let (_, cipher, created) = copied(dir.path()).await;
+    let bucket = &dir.path().join("copy");
+    let cipher = cipher.as_ref();
+    let mut runs = Vec::new();
+    for is_conditional in [true, false] {
+        for lands in [true, false] {
+            for meanwhile in [Nothing, Cancelled, Renewed, RenewedAndCancelled] {
+                runs.push(async move {
+                    let mut after = 1;
+                    while !dies_and_is_run_again((bucket, cipher, created), is_conditional, lands, meanwhile, after)
+                        .await
+                    {
+                        after += 1;
+                    }
+                    assert!(after > 5, "it has more writes than that");
+                });
+            }
+        }
+    }
+    futures::future::join_all(runs).await;
+}
+
+/// By a call that found it where it was, right before the copy is there.
+#[tokio::test]
+async fn a_deadline_changed_while_it_is_copied_stays_changed() {
+    for expected in [Some(6), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher, created) = copied(dir.path()).await;
+        let (other, other_cipher) = (backend.sibling(), cipher.clone());
+        let change = async move {
+            match expected {
+                Some(seconds) => set(other.as_ref(), &other_cipher, seconds).await,
+                None => clear_expiry(other.as_ref(), &other_cipher, &REPOS, NAME).await.unwrap(),
+            }
+        };
+        backend.next(Op::Put, USUAL_DEADLINE, Fault::After(Box::pin(change)));
+
+        let moved = move_times(backend.as_ref(), &cipher).await;
+
+        assert!(moved.is_complete(), "{moved:?}");
+        assert!(!backend.has_faults());
+        assert_moved(backend.as_ref(), &cipher, created, expected).await;
+    }
+}
+
+/// By a call that found the copy, before the original is out of the way.
+#[tokio::test]
+async fn a_deadline_changed_after_it_is_copied_stays_changed() {
+    for expected in [Some(6), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher, created) = copied(dir.path()).await;
+        let (other, other_cipher) = (backend.sibling(), cipher.clone());
+        let change = async move {
+            match expected {
+                Some(seconds) => set(other.as_ref(), &other_cipher, seconds).await,
+                None => clear_expiry(other.as_ref(), &other_cipher, &REPOS, NAME).await.unwrap(),
+            }
+        };
+        backend.next(Op::Put, "repos/.expiry-at/.by-hash/*", Fault::After(Box::pin(change)));
+
+        let moved = move_times(backend.as_ref(), &cipher).await;
+
+        assert!(moved.is_complete(), "{moved:?}");
+        assert!(!backend.has_faults());
+        assert_moved(backend.as_ref(), &cipher, created, expected).await;
+    }
+}
+
+#[tokio::test]
+async fn two_runs_at_once_move_it_once() {
+    let hashed = "repos/.expiry-at/.by-hash/*";
+    for (op, key) in [
+        (Op::Put, USUAL_DEADLINE),
+        (Op::Put, hashed),
+        (Op::DeleteCas, hashed),
+        (Op::Put, "repos/.created/a.json/b.json"),
+        (Op::DeleteCas, "repos/.created/.by-hash/*"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher, created) = copied(dir.path()).await;
+        let (other, other_cipher) = (backend.sibling(), cipher.clone());
+        let whole_run = async move {
+            let report = move_times(other.as_ref(), &other_cipher).await;
+            assert!(report.is_complete(), "{report:?}");
+        };
+        backend.next(op, key, Fault::After(Box::pin(whole_run)));
+
+        let moved = move_times(backend.as_ref(), &cipher).await;
+
+        assert!(
+            matches!(moved.outcome(Step::MoveTimes), Some(StepOutcome::Done { .. })),
+            "{op:?} {key}: {moved:?}"
+        );
+        assert!(!backend.has_faults());
+        assert_moved(backend.as_ref(), &cipher, created, Some(5)).await;
+    }
+}
+
+/// Changes the record of the deadline that is at its hashed key. Returns it.
+async fn rewrite(backend: &dyn Backend, cipher: &Cipher, change: impl FnOnce(&mut Map<String, Value>)) -> Value {
+    let key = list_all_keys(backend, "repos/.expiry-at/.by-hash/").await.unwrap();
+    let (mut record, etag) = get_json::<Value>(backend, &key[0], cipher).await.unwrap();
+    change(record.as_object_mut().unwrap());
+    let put = put_json(backend, &key[0], &record, etag.as_deref(), cipher).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+    record
+}
+
+#[tokio::test]
+async fn a_deadline_keeps_its_marker_and_its_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher, created) = copied(dir.path()).await;
+    let backend = backend.as_ref();
+    let mut before = rewrite(backend, &cipher, |record| {
+        record.insert("fenced".into(), true.into());
+    })
+    .await;
+    let markers = list_all_keys(backend, "repos/.expiry/").await.unwrap();
+
+    assert!(move_times(backend, &cipher).await.is_complete());
+
+    let (after, _) = get_json::<Value>(backend, USUAL_DEADLINE, &cipher).await.unwrap();
+    before.as_object_mut().unwrap().remove("name");
+    assert!(before["due_id"].is_u64());
+    assert_eq!(after, before);
+    assert_eq!(list_all_keys(backend, "repos/.expiry/").await.unwrap(), markers);
+    assert_moved(backend, &cipher, created, Some(5)).await;
+}
+
+/// As builds from before each marker had its own key stored them.
+#[tokio::test]
+async fn a_deadline_that_names_no_marker_gets_one() {
+    for is_never in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher, created) = copied(dir.path()).await;
+        let backend = backend.as_ref();
+        rewrite(backend, &cipher, |record| {
+            record.remove("due_id").unwrap();
+            if is_never {
+                record.insert("expires_at_ms".into(), u64::MAX.into());
+            }
+        })
+        .await;
+
+        assert!(move_times(backend, &cipher).await.is_complete());
+
+        if is_never {
+            assert_eq!(
+                deadline(backend, &cipher).await,
+                UNIX_EPOCH.checked_add(Duration::from_millis(u64::MAX))
+            );
+            clear_expiry(backend, &cipher, &REPOS, NAME).await.unwrap();
+        }
+        assert_moved(backend, &cipher, created, (!is_never).then_some(5)).await;
+    }
+}

@@ -1,6 +1,7 @@
 //! [`apply`]: brings a bucket to what this release writes, one step at a time.
 
 use super::check::{CheckReport, Finding, Kind, WAL_PREFIX, check_records};
+use super::move_times::move_times;
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::collection::Collection;
@@ -40,6 +41,16 @@ pub enum Step {
     /// On a store without [`Backend::delete_cas`] (R2, MinIO), one that a call had begun to
     /// remove when it died is removed, not moved.
     MoveTombstones,
+    /// Moves to their usual keys the creation times and deadlines that the `files` engine
+    /// put elsewhere because the record of another name was in the way, as with `a` and
+    /// `a.json/b`. For a bucket copied to S3, R2 or any other store, which doesn't look
+    /// for them there: **run it on the copy before anything uses it**, see the
+    /// [module documentation](super#before-copying-a-bucket-of-the-files-engine-to-another-store).
+    /// It never runs unless asked for, since the local engines need none of it.
+    ///
+    /// On the `files` engine those that still have no place are left where they are, and
+    /// work there as before. Each is in [`ApplyReport::unmigrated`].
+    MoveTimes,
     /// Writes again, in the current format, each object sealed in one this
     /// release only reads. Afterwards the releases that wrote them can't open
     /// them. So too the writes that the spool under the backend set aside (see
@@ -86,11 +97,12 @@ pub enum HashedIndex<'a> {
 
 impl Step {
     /// In the order [`apply`] runs them.
-    pub const ALL: [Step; 7] = [
+    pub const ALL: [Step; 8] = [
         Step::RecoverTransactions,
         Step::RecoverUpdates,
         Step::SettleDeletes,
         Step::MoveTombstones,
+        Step::MoveTimes,
         Step::ResealOlderFormats,
         Step::RemoveWalRecords,
         Step::HashIndexes,
@@ -103,6 +115,7 @@ impl Step {
             Step::RecoverUpdates => "recover-updates",
             Step::SettleDeletes => "settle-deletes",
             Step::MoveTombstones => "move-tombstones",
+            Step::MoveTimes => "move-times",
             Step::ResealOlderFormats => "reseal",
             Step::RemoveWalRecords => "remove-wal",
             Step::HashIndexes => "hash-indexes",
@@ -132,7 +145,8 @@ impl std::str::FromStr for Step {
 #[non_exhaustive]
 pub struct ApplyOptions<'a> {
     /// The steps to run. They always run in the order of [`Step::ALL`].
-    /// By default all but [`Step::RemoveWalRecords`] and [`Step::HashIndexes`].
+    /// By default all but [`Step::MoveTimes`], [`Step::RemoveWalRecords`] and
+    /// [`Step::HashIndexes`].
     pub steps: Vec<Step>,
     /// How old a transaction has to be before a recovery step takes it for
     /// abandoned. A younger one may belong to a process still running: it is
@@ -161,7 +175,7 @@ impl Default for ApplyOptions<'_> {
         ApplyOptions {
             steps: Step::ALL
                 .into_iter()
-                .filter(|step| !matches!(step, Step::RemoveWalRecords | Step::HashIndexes))
+                .filter(|step| !matches!(step, Step::MoveTimes | Step::RemoveWalRecords | Step::HashIndexes))
                 .collect(),
             transaction_max_age: Duration::from_secs(300),
             collections: Vec::new(),
@@ -283,7 +297,7 @@ impl ApplyReport {
 ///
 /// **Nothing is deleted** except by [`Step::RemoveWalRecords`], and that only
 /// with [`ApplyOptions::allow_delete`]. Finishing a delete that a caller asked
-/// for, moving a tombstone to another key, and rolling back a transaction that never
+/// for, moving a tombstone or a time to another key, and rolling back a transaction that never
 /// committed, are not counted as deleting.
 ///
 /// **Stop the writers of older releases first.** They can't read what
@@ -377,6 +391,10 @@ async fn run_rewriting(
     match step {
         Step::SettleDeletes => settle_deletes(backend, cipher, &options.collections, unmigrated).await,
         Step::MoveTombstones => match move_tombstones(backend, cipher, unmigrated).await {
+            Ok(changed) => StepOutcome::Done { changed },
+            Err(error) => failed(&error),
+        },
+        Step::MoveTimes => match move_times(backend, cipher, unmigrated).await {
             Ok(changed) => StepOutcome::Done { changed },
             Err(error) => failed(&error),
         },

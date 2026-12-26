@@ -958,8 +958,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   too long, and older releases don't read them. The `redb` engine finds them after
   `s3db-local-migrate`. S3 and R2 are not asked twice for a name because of this, so in a
   bucket copied to them from a `files` directory such an entry has no creation time and
-  doesn't expire: set its deadline again there. An entry created before this release still
-  has no creation time.
+  doesn't expire until `compat::apply` with `Step::MoveTimes` has run on the copy, see
+  Compatibility with older releases. An entry created before this release still has no
+  creation time.
 - The `files` engine answers `ErrorKind::Refused` to a write at a key that is a directory
   of others, or below one that is stored. It was `ErrorKind::Other`, which
   `ResilientBackend` retried and `SpooledBackend` queued for good.
@@ -1395,11 +1396,16 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   - A migration that v0.6.3 or older left with its cursor is `Issue::LegacyUnfinishedMigration`, a blocker: this
     release finishes it only if no entry is left after the cursor, and refuses otherwise.
   - `compat::apply` runs the steps chosen, most of them operations the crate already had: `RecoverTransactions`,
-    `RecoverUpdates`, `SettleDeletes`, `MoveTombstones`, `ResealOlderFormats`, `RemoveWalRecords` and `HashIndexes`. It rewrites nothing while a
+    `RecoverUpdates`, `SettleDeletes`, `MoveTombstones`, `MoveTimes`, `ResealOlderFormats`, `RemoveWalRecords` and `HashIndexes`. It rewrites nothing while a
     transaction, a migration or a restore is unfinished, deletes only with `allow_delete`, lists what it couldn't
     bring up to date, and is resumed by running it again.
   - `MoveTombstones` gives a key of its own to each tombstone of v0.7.1 and older, which `check` reports as
     `Issue::SharedTombstones`.
+  - `MoveTimes` (`move-times`) is for copying a bucket of the `files` engine to S3, R2 or another store. That engine
+    has the creation time and the deadline of one of two names such as `a` and `a.json/b` at a hashed key, where only
+    the local engines look: in the copy that entry had neither, and never expired. The step moves them to their usual
+    keys. Run it on the copy before anything uses it, or on the source, where those that still have no place are
+    left and reported. `check` finds them as `Issue::TimesAtHashedKeys`. It only runs when asked for.
   - `ResealOlderFormats` is new: it seals again, in the current format, what v0.7.1 and older wrote with
     AES-256-GCM and the streams of v0.6.3 and older. Until now they only got the current protection when
     something happened to write them again. It includes the writes that the spool of the backend you pass set

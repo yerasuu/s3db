@@ -56,6 +56,10 @@
 //! **Deadlines are stored in whole milliseconds.** One in between is rounded up,
 //! so an entry never expires before the time it was given.
 
+mod move_deadline;
+
+pub(crate) use move_deadline::move_deadline;
+
 use crate::backend::{Backend, Cas, delete_entry, is_permanent};
 use crate::cipher::Cipher;
 use crate::clock;
@@ -148,9 +152,34 @@ struct ReverseMarker {
     /// deleted, only cleared, and every write keeps the flag.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     fenced: bool,
+    /// Only while [`move_deadline`] is at it, or if it died there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    twin: Option<Twin>,
+}
+
+/// What a record says of the one at the other key of its name, see [`move_deadline`].
+///
+/// One at the usual key with a twin is written over with [`CLEARED_MS`] and never deleted,
+/// on any store: the one at the hashed key would count again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum Twin {
+    /// At the usual key: as copied from the one at the hashed key, which had this etag.
+    CopyOf(String),
+    /// At the usual key: written after it was copied, so the other one doesn't count.
+    Superseded,
+    /// At the hashed key: what it said is at the usual one.
+    Moved,
 }
 
 impl ReverseMarker {
+    /// The [`Self::twin`] of another deadline, a claim or the end of this one, written over it.
+    fn next_twin(&self) -> Option<Twin> {
+        match self.twin {
+            Some(Twin::CopyOf(_) | Twin::Superseded) => Some(Twin::Superseded),
+            Some(Twin::Moved) | None => None,
+        }
+    }
+
     /// "Never expires" as v0.7.1 stores it, or a claim of v0.6.3: see [`is_claimed`].
     fn is_old_never_or_claim(&self) -> bool {
         self.claim.is_none() && self.due_id.is_none() && self.expires_at_ms == CLAIMED_FOR_PURGE_MS
@@ -427,6 +456,7 @@ async fn set_found(
         claim: None,
         due_id,
         fenced: previous.fenced,
+        twin: previous.next_twin(),
     };
     let stored = reverse.put(backend, cipher, &marker, reverse_etag.as_deref()).await?;
     if stored == Cas::Ok {
@@ -655,7 +685,7 @@ pub(crate) async fn restore_expiry(
         };
         if !readable {
             tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(name), "replacing a deadline that can't be read with the backup's");
-            let _ = put_cleared(backend, cipher, &at, &etag, false).await?;
+            let _ = put_cleared(backend, cipher, &at, &etag, (false, None)).await?;
         }
     }
     match backed_up {
@@ -690,7 +720,7 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
         let Some(etag) = etag else { return Ok(()) };
         if current.expires_at_ms == CLEARED_MS {
             // Only where that is conditional, see `CLEARED_MS`.
-            if !current.fenced {
+            if !current.fenced && current.twin.is_none() {
                 let _ = backend.delete_cas(&reverse.key, &etag).await;
             }
             return Ok(());
@@ -708,7 +738,7 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
         // Conditional, so that a sweep claiming the entry since that read is
         // noticed. Only this marker decides: without it, a due marker left
         // behind is stale and the sweep drops it.
-        if remove_reverse(backend, cipher, &reverse, &etag, current.fenced).await? == Cas::Ok {
+        if remove_reverse(backend, cipher, &reverse, &etag, (current.fenced, current.next_twin())).await? == Cas::Ok {
             drop_replaced_due(backend, collection, name, &current).await;
             return Ok(());
         }
@@ -720,21 +750,22 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
 }
 
 /// Ends the deadline whose record is the one `etag` names. Of several that try, one gets
-/// [`Cas::Ok`].
+/// [`Cas::Ok`]. `fenced` and `twin` are for what is written in its place, if either keeps it
+/// from being deleted.
 async fn remove_reverse(
     backend: &dyn Backend,
     cipher: &Cipher,
     reverse: &RecordKey<'_>,
     etag: &str,
-    fenced: bool,
+    (fenced, twin): (bool, Option<Twin>),
 ) -> Result<Cas> {
-    if !fenced {
+    if !fenced && twin.is_none() {
         match backend.delete_cas(&reverse.key, etag).await {
             Err(e) if is_permanent(&e) => {}
             outcome => return outcome,
         }
     }
-    put_cleared(backend, cipher, reverse, etag, fenced).await
+    put_cleared(backend, cipher, reverse, etag, (fenced, twin)).await
 }
 
 /// Writes that there is no deadline over the record `etag` names.
@@ -748,12 +779,13 @@ async fn put_cleared(
     cipher: &Cipher,
     reverse: &RecordKey<'_>,
     etag: &str,
-    fenced: bool,
+    (fenced, twin): (bool, Option<Twin>),
 ) -> Result<Cas> {
     let cleared = ReverseMarker {
         format: RecordFormat::CURRENT,
         expires_at_ms: CLEARED_MS,
         fenced,
+        twin,
         ..Default::default()
     };
     reverse.put(backend, cipher, &cleared, Some(etag)).await
@@ -1151,6 +1183,7 @@ async fn expire_one(
         // A marker with an id that leads to a record without one: whoever wrote it may
         // still be about to name it, and it goes when this is done.
         fenced: current.fenced || (current.due_id.is_none() && due.id.is_some()),
+        twin: current.next_twin(),
     };
     if let Some(earlier) = current.claim {
         if purge.claim.entry_etag.is_some() && purge.claim.entry_etag != earlier.entry_etag {
@@ -1192,6 +1225,8 @@ struct Purge<'a> {
     due_id: Option<u64>,
     /// See [`ReverseMarker::fenced`].
     fenced: bool,
+    /// For what this sweep writes at `reverse`.
+    twin: Option<Twin>,
 }
 
 impl Purge<'_> {
@@ -1202,6 +1237,7 @@ impl Purge<'_> {
             claim: Some(self.claim.clone()),
             due_id: self.due_id,
             fenced: self.fenced,
+            twin: self.twin.clone(),
         };
         self.reverse
             .put(self.backend, self.cipher, &marker, Some(marker_etag))
@@ -1332,6 +1368,7 @@ impl Purge<'_> {
             claim: None,
             due_id: Some(due_id),
             fenced: self.fenced,
+            twin: self.twin.clone(),
         };
         // `create_due` comes after the read that gave `claim_etag`, as in `set_expiry`.
         let cas = self.reverse.put(backend, cipher, &marker, Some(claim_etag)).await?;
@@ -1369,6 +1406,7 @@ impl Purge<'_> {
     /// Without conditional deletes the claim is ended as [`clear_expiry`] cancels a
     /// deadline. Left there, every later sweep would take it over and fail again.
     async fn end_claim(&self, claim_etag: &str) -> Result<Cas> {
-        remove_reverse(self.backend, self.cipher, &self.reverse, claim_etag, self.fenced).await
+        let kept = (self.fenced, self.twin.clone());
+        remove_reverse(self.backend, self.cipher, &self.reverse, claim_etag, kept).await
     }
 }

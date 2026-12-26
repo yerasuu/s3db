@@ -4,7 +4,8 @@
 
 use anyhow::{Result, anyhow};
 use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_collection, restore_collection};
-use s3db::ttl::{ExpiryReport, clear_expiry, expire_due, expiry_of, set_expiry};
+use s3db::compat::{ApplyOptions, ApplyReport, CheckOptions, Issue, Severity, Step, StepOutcome, apply, check};
+use s3db::ttl::{ExpiryReport, clear_expiry, expire_due, expiry_of, set_expiry, set_ttl};
 use s3db::{
     Backend, BackupManifest, CacheConfig, CachedBackend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome,
     ExpiryConfig, LocalBackend, LocalEngine, LocalParams, SpooledBackend, list_all_keys,
@@ -457,4 +458,263 @@ async fn another_store_is_not_asked_for_the_second_key() {
         .iter()
         .filter(|key| key.contains("/.by-hash/") && !has_no_other_key(key));
     assert_eq!(second.collect::<Vec<_>>(), Vec::<&String>::new());
+}
+
+async fn move_times(backend: &dyn Backend) -> ApplyReport {
+    let options = ApplyOptions::default().with_steps([Step::MoveTimes]);
+    apply(backend, &cipher(), &options).await.unwrap()
+}
+
+/// How many records `check` says are where only a local engine looks.
+async fn misplaced(backend: &dyn Backend) -> u64 {
+    let report = check(backend, Some(&cipher()), &CheckOptions::default()).await.unwrap();
+    let found: Vec<_> = report.of(Issue::TimesAtHashedKeys).collect();
+    for found in &found {
+        assert_eq!((found.scope.as_str(), found.severity), ("repos", Severity::Optional));
+        assert_eq!(found.fixed_by, Some(Step::MoveTimes));
+        assert!(found.examples.iter().all(|key| key.contains("/.by-hash/")), "{found:?}");
+    }
+    assert_eq!(report.plan().contains(&Step::MoveTimes), !found.is_empty());
+    assert_eq!(report.of(Issue::UnreadableRecords).count(), 0);
+    found.iter().map(|found| found.count).sum()
+}
+
+const ALL_MOVED: StepOutcome = StepOutcome::Done { changed: 2 };
+
+#[tokio::test]
+async fn a_copy_in_another_store_gets_the_times_back() {
+    for [first, second] in ORDERS {
+        for is_swept in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let live = open(&dir.path().join("live"), LocalEngine::Files);
+            put(&live, first, 1).await;
+            put(&live, second, 1).await;
+            set(&live, first, 6).await;
+            set(&live, second, 6).await;
+            let created = created_at(&live, second).await;
+            back_up(&live, &live).await.unwrap();
+            let remote = Remote::new(open(&dir.path().join("copy"), LocalEngine::Redb));
+            copy(&live, &remote).await;
+            let backup = keys(&remote, ".conf/backups/").await;
+            assert_eq!(created_at(&remote, second).await, None);
+            assert_eq!(deadline(&remote, second).await, None);
+            assert_eq!(misplaced(&remote).await, 2);
+            if is_swept {
+                // It drops the marker of the second one, for which it finds no deadline.
+                assert_eq!(expire(&remote).await.expired, 1);
+                assert_eq!(keys(&remote, "repos/.expiry/").await.len(), 0);
+                put(&remote, first, 1).await;
+                set(&remote, first, 6).await;
+            }
+
+            let moved = move_times(&remote).await;
+
+            assert!(moved.is_complete(), "{moved:?}");
+            assert_eq!(misplaced(&remote).await, 0);
+            assert_eq!(keys(&remote, ".conf/backups/").await, backup);
+            assert_eq!(created_at(&remote, second).await, created);
+            assert!(created_at(&remote, first).await.is_some());
+            for name in [first, second] {
+                assert_eq!(deadline(&remote, name).await, Some(at(6)), "{name}");
+            }
+            let again = move_times(&remote).await;
+            assert_eq!(again.outcome(Step::MoveTimes), Some(&StepOutcome::Done { changed: 0 }));
+            let report = expire(&remote).await;
+            assert_eq!((report.expired, report.stale_markers), (2, 0), "{report:?}");
+            assert_eq!(value(&remote, second).await, None);
+            assert_eq!(keys(&remote, "repos/.expiry/").await.len(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_copy_gets_a_deadline_that_never_comes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = open(&dir.path().join("live"), LocalEngine::Files);
+    for name in ["a", "a.json/b"] {
+        put(&live, name, 1).await;
+        set_ttl(&live, &cipher(), &REPOS, name, Duration::MAX).await.unwrap();
+    }
+    let remote = Remote::new(open(&dir.path().join("copy"), LocalEngine::Redb));
+    copy(&live, &remote).await;
+
+    assert!(move_times(&remote).await.is_complete());
+
+    let never = deadline(&live, "a").await;
+    assert_eq!(deadline(&remote, "a.json/b").await, never);
+    set(&remote, "a.json/b", 5).await;
+    assert_eq!(expire(&remote).await.expired, 1);
+}
+
+#[tokio::test]
+async fn what_the_copy_got_before_its_times_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = open(&dir.path().join("live"), LocalEngine::Files);
+    for name in ["a", "a.json/b"] {
+        entry(&live, name, false).await;
+    }
+    let created = created_at(&live, "a.json/b").await;
+    let remote = Remote::new(open(&dir.path().join("copy"), LocalEngine::Redb));
+    copy(&live, &remote).await;
+    tick().await;
+    REPOS.delete(&remote, &cipher(), "a.json/b").await.unwrap();
+    put(&remote, "a.json/b", 2).await;
+    assert!(created_at(&remote, "a.json/b").await > created);
+    set(&remote, "a.json/b", 7).await;
+
+    assert!(move_times(&remote).await.is_complete());
+
+    assert_eq!(created_at(&remote, "a.json/b").await, created);
+    assert_eq!(deadline(&remote, "a.json/b").await, Some(at(7)));
+    assert_eq!(expire(&remote).await.expired, 1);
+    assert_eq!(value(&remote, "a.json/b").await, None);
+}
+
+/// Where they came from, the other name is still in the way.
+#[tokio::test]
+async fn the_files_engine_keeps_the_times_it_has_no_place_for() {
+    for [first, second] in ORDERS {
+        let dir = tempfile::tempdir().unwrap();
+        let live = open(dir.path(), LocalEngine::Files);
+        put(&live, first, 1).await;
+        put(&live, second, 1).await;
+        set(&live, first, 5).await;
+        set(&live, second, 5).await;
+        let created = created_at(&live, second).await;
+        let before = keys(&live, "").await;
+        assert_eq!(misplaced(&live).await, 2);
+
+        let left = move_times(&live).await;
+
+        assert_eq!(
+            left.outcome(Step::MoveTimes),
+            Some(&StepOutcome::Done { changed: 0 }),
+            "{left:?}"
+        );
+        assert!(!left.is_complete());
+        let mut named: Vec<_> = left.unmigrated.iter().map(|left| left.key.clone()).collect();
+        named.sort();
+        let hashed = before
+            .iter()
+            .filter(|key| key.contains("/.by-hash/") && !has_no_other_key(key));
+        assert_eq!(named, hashed.cloned().collect::<Vec<_>>());
+        assert_eq!(keys(&live, "").await, before);
+        assert_eq!(created_at(&live, second).await, created);
+        assert_eq!(deadline(&live, second).await, Some(at(5)));
+        assert_eq!(expire(&live).await.expired, 2);
+    }
+}
+
+/// The deadline that was in the way is gone, and the bucket stays in use.
+#[tokio::test]
+async fn the_files_engine_goes_on_with_what_was_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn Backend> = Arc::new(open(&dir.path().join("bucket"), LocalEngine::Files));
+    let live = SpooledBackend::new(store, dir.path().join("spool"));
+    for name in ["a", "a.json/b"] {
+        put(&live, name, 1).await;
+        set(&live, name, 5).await;
+    }
+    clear_expiry(&live, &cipher(), &REPOS, "a").await.unwrap();
+
+    let moved = move_times(&live).await;
+
+    assert_eq!(
+        moved.outcome(Step::MoveTimes),
+        Some(&StepOutcome::Done { changed: 1 }),
+        "{moved:?}"
+    );
+    assert_eq!(moved.unmigrated.len(), 1);
+    assert!(moved.unmigrated[0].key.starts_with("repos/.created/.by-hash/"));
+    assert_eq!(live.recover_pending().await.unwrap().resolved, 0, "nothing is owed");
+    assert!(keys(&live, "repos/.expiry-at/").await == ["repos/.expiry-at/a.json/b.json"]);
+    assert_eq!(deadline(&live, "a.json/b").await, Some(at(5)));
+    set(&live, "a.json/b", FAR).await;
+    clear_expiry(&live, &cipher(), &REPOS, "a.json/b").await.unwrap();
+    assert_eq!(deadline(&live, "a.json/b").await, None);
+    assert_eq!(keys(&live, "repos/.expiry/").await.len(), 0);
+    set(&live, "a.json/b", 5).await;
+    set(&live, "a", 5).await;
+    assert_eq!(deadline(&live, "a").await, Some(at(5)));
+    assert_eq!(expire(&live).await.expired, 2);
+}
+
+/// There both have a place, so nothing is left to do in what is copied from it.
+#[tokio::test]
+async fn the_redb_engine_has_room_for_all_of_them() {
+    for [first, second] in ORDERS {
+        let dir = tempfile::tempdir().unwrap();
+        let live = open(&dir.path().join("live"), LocalEngine::Files);
+        let created = [entry(&live, first, false).await, entry(&live, second, false).await];
+        let redb = open(&dir.path().join("redb"), LocalEngine::Redb);
+        copy(&live, &redb).await;
+
+        let moved = move_times(&redb).await;
+
+        assert_eq!(moved.outcome(Step::MoveTimes), Some(&ALL_MOVED), "{moved:?}");
+        assert!(moved.is_complete());
+        let remote = Remote::new(open(&dir.path().join("copy"), LocalEngine::Redb));
+        copy(&redb, &remote).await;
+        for (name, created) in [(first, created[0]), (second, created[1])] {
+            assert_entry(&redb, name, false, created).await;
+            assert_entry(&remote, name, false, created).await;
+        }
+        set(&redb, second, 5).await;
+        assert_eq!(expire(&redb).await.expired, 1);
+        assert_eq!(deadline(&redb, second).await, None);
+    }
+}
+
+/// Every store looks for those at both keys.
+#[tokio::test]
+async fn the_times_of_a_long_name_stay_where_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = open(&dir.path().join("live"), LocalEngine::Files);
+    let name = "n".repeat(245);
+    let created = entry(&live, &name, false).await;
+    let remote = Remote::new(open(&dir.path().join("copy"), LocalEngine::Redb));
+    copy(&live, &remote).await;
+    let before = keys(&remote, "").await;
+    assert_eq!(misplaced(&remote).await, 0);
+
+    let moved = move_times(&remote).await;
+
+    assert_eq!(moved.outcome(Step::MoveTimes), Some(&StepOutcome::Done { changed: 0 }));
+    assert!(moved.is_complete());
+    assert_eq!(keys(&remote, "").await, before);
+    assert_entry(&remote, &name, false, created).await;
+}
+
+/// A bucket that stays in a local engine needs nothing of it, and couldn't finish it.
+#[tokio::test]
+async fn times_are_only_moved_when_asked_for() {
+    assert!(!ApplyOptions::default().steps.contains(&Step::MoveTimes));
+    assert_eq!("move-times".parse::<Step>().unwrap(), Step::MoveTimes);
+}
+
+#[tokio::test]
+async fn a_damaged_record_is_left_and_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = open(&dir.path().join("live"), LocalEngine::Files);
+    for name in ["a", "a.json/b"] {
+        entry(&live, name, false).await;
+    }
+    let remote = Remote::new(open(&dir.path().join("copy"), LocalEngine::Redb));
+    copy(&live, &remote).await;
+    let damaged = keys(&remote, "repos/.created/.by-hash/").await.remove(0);
+    let (_, etag) = remote.get(&damaged).await.unwrap();
+    assert_eq!(
+        remote.put_cas(&damaged, vec![0], etag.as_deref()).await.unwrap(),
+        Cas::Ok
+    );
+    let report = check(&remote, Some(&cipher()), &CheckOptions::default()).await.unwrap();
+    let unreadable: Vec<_> = report.of(Issue::UnreadableRecords).collect();
+    assert_eq!(unreadable[0].examples, [damaged.as_str()]);
+
+    let moved = move_times(&remote).await;
+
+    assert_eq!(moved.outcome(Step::MoveTimes), Some(&StepOutcome::Done { changed: 1 }));
+    assert_eq!(moved.unmigrated.len(), 1);
+    assert_eq!(moved.unmigrated[0].key, damaged);
+    assert_eq!(deadline(&remote, "a.json/b").await, Some(at(FAR)));
 }

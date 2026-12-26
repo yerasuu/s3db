@@ -76,10 +76,13 @@ commands:
   compat apply [--steps a,b] [--collections p,q] [--collection <spec>]...
                [--index <index>]... [--algorithm <name>] [--max-age-secs N]
                [--max-object-bytes N] [--spool <dir>] [--delete]
-                          run the steps (default: all but remove-wal and
-                          hash-indexes): recover-transactions, recover-updates,
-                          settle-deletes (on the collections given),
-                          move-tombstones, reseal, remove-wal (needs --delete),
+                          run the steps (default: all but move-times, remove-wal
+                          and hash-indexes): recover-transactions,
+                          recover-updates, settle-deletes (on the collections
+                          given), move-tombstones, move-times (for a bucket of
+                          the `files` engine copied to another store: run it on
+                          the copy before using that), reseal, remove-wal (needs
+                          --delete),
                           hash-indexes (copies the --index ones to names made
                           with a keyed hash, deletes nothing, and creates
                           .conf/index-hash.json if the bucket has none and

@@ -244,6 +244,18 @@ impl CreatedAt {
     fn last(&self) -> u64 {
         self.last_created_at_ms.unwrap_or(self.created_at_ms)
     }
+
+    /// What two records of one entry say together. Whatever happened to either since they
+    /// were one is in it, and doing it again changes nothing.
+    pub(crate) fn merged(self, other: CreatedAt) -> CreatedAt {
+        let created_at_ms = self.created_at_ms.min(other.created_at_ms);
+        let last = self.last().max(other.last());
+        CreatedAt {
+            format: RecordFormat::CURRENT,
+            created_at_ms,
+            last_created_at_ms: (last > created_at_ms).then_some(last),
+        }
+    }
 }
 
 /// Whether a [`Collection`]'s keys spread across a hash-prefixed set of

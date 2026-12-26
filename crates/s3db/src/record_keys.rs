@@ -103,15 +103,23 @@ impl<'a> RecordKey<'a> {
         record: &T,
         expected_etag: Option<&str>,
     ) -> Result<Cas> {
-        let stored = self.stored(record);
-        let put = self
-            .run(put_json(backend, &self.key, &stored, expected_etag, cipher))
-            .await;
+        let put = self.run(self.put_here(backend, cipher, record, expected_etag)).await;
         if self.layout == Layout::Hashed {
             // A cache may remember that nothing was there, which was the whole answer then.
             backend.evict(&self.other);
         }
         put
+    }
+
+    /// [`Self::put`] whatever is at the other key, for whoever moves the record from there.
+    pub(crate) async fn put_here<T: Serialize>(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        record: &T,
+        expected_etag: Option<&str>,
+    ) -> Result<Cas> {
+        put_json(backend, &self.key, &self.stored(record), expected_etag, cipher).await
     }
 }
 

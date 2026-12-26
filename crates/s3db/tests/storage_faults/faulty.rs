@@ -60,16 +60,20 @@ impl std::fmt::Debug for Faulty {
 
 impl Faulty {
     pub fn new(root: &Path) -> (Arc<Self>, Arc<Cipher>) {
+        let cipher = Cipher::derive("test passphrase", &[29u8; SALT_LEN]).unwrap();
+        (Self::open(root), Arc::new(cipher))
+    }
+
+    /// The bucket that [`Self::new`] left at `root`, or a copy of it.
+    pub fn open(root: &Path) -> Arc<Self> {
         let inner = LocalBackend::new(&LocalParams::new(
             root.to_string_lossy().into_owned(),
             LocalEngine::Redb,
         ));
-        let backend = Faulty {
+        Arc::new(Faulty {
             inner: Arc::new(inner),
             faults: Mutex::new(Vec::new()),
-        };
-        let cipher = Cipher::derive("test passphrase", &[29u8; SALT_LEN]).unwrap();
-        (Arc::new(backend), Arc::new(cipher))
+        })
     }
 
     /// Another process on the same storage, with faults of its own.

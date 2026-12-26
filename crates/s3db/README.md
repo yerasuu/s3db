@@ -449,6 +449,7 @@ formats that are still read but weaker than the current ones, and leftovers noth
    | `RecoverUpdates` | Finishes or rolls back each `run_update`, also under the lock names of v0.7.x | `recover_stale_updates` |
    | `SettleDeletes` | Finishes the deletes that weren't confirmed, on the collections you give | `gc::sweep` |
    | `MoveTombstones` | Gives a key of its own to each tombstone at the one all the deletes of a name shared up to v0.7.1. Optional: they are read, swept and restored from where they are | |
+   | `MoveTimes` | Not an upgrade, and only when asked: for a bucket of the `files` engine copied to another store, see [Copying a bucket of the `files` engine to another store](#copying-a-bucket-of-the-files-engine-to-another-store) | |
    | `ResealOlderFormats` | Seals again what v0.7.1 and older wrote with AES-256-GCM, and the streams of v0.6.3 and older. Also the writes set aside by the spool of the backend you pass (in the shell, the one in `--spool <dir>`). Those still queued there, and the spool files that can't be looked into, are only reported: `SpooledBackend::recover_pending` delivers them | the sweep of `key_rotation::reencrypt` |
    | `RemoveWalRecords` | Deletes `.conf/wal/`. Needs `allow_delete` | |
    | `HashIndexes` | Not an upgrade, and only when asked: copies the indexes you give to names made with a keyed hash. Deletes nothing | `copy_to_hashed` |
@@ -471,6 +472,27 @@ formats that are still read but weaker than the current ones, and leftovers noth
    `UnseenSpoolFiles`, and `apply` as left by `reseal`. The shell never delivers what is queued: the application does.
 5. Config files: `compat::config::upgrade_tree` renames the duration keys v0.8.0 named after their unit, on the
    parsed tree of any format. `s3db-inspect compat config file.json` prints a JSON file converted.
+
+### Copying a bucket of the `files` engine to another store
+
+On the `files` engine two entries named, for example, `a` and `a.json/b` can't both have the record of when they were
+created, or of when they expire, at the usual key. The second one's is at a hashed key instead, where only the local
+engines look. Copied object by object to S3, R2 or any other store, that entry would have no creation time and **never
+expire**. So, once the bucket is copied and **before anything uses the copy**, run on the copy:
+
+```sh
+s3db-inspect --config copy.json compat check                       # TimesAtHashedKeys, if there are any
+s3db-inspect --config copy.json compat apply --steps move-times
+```
+
+(`Step::MoveTimes` in `compat::apply`.) The step also runs on the source before copying, but on the `files` engine it
+can only move those whose place is free by then. The rest stay as they were, still work there, and are listed as left,
+each with its key: for them run it on the copy. A bucket moved to the `redb` engine first (`s3db-local-migrate`) has
+room for all. The source can go on being used after the step; new pairs of such names go to hashed keys again. Cut off
+halfway, run it again.
+
+If the copy was used before the step, a deadline set there stays. One cancelled there comes back, since nothing in the
+copy tells it from one that `expire_due` found missing. Names with a last part over 100 bytes need none of this: every store looks for them at both keys.
 
 A migration that v0.6.3 or older left halfway is finished by this release only if no entry is left after its cursor.
 Otherwise it is refused, because those entries may be rewritten already: check them, then finish it with that release

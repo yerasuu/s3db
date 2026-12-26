@@ -2,6 +2,7 @@
 
 use super::apply::Step;
 use super::detect::{Detection, Family, MAX_EXAMPLES};
+use super::move_times::HashedTimes;
 use super::release::{Era, Release, V0_1_0, V0_2_1, V0_3_0, V0_4_0, V0_6_3, V0_7_0, V0_7_1};
 use super::shapes::first_entries;
 use crate::backend::Backend;
@@ -12,6 +13,7 @@ use crate::key_rotation::{queue, set_aside};
 use crate::migrate::{BASELINE_NAME, SchemaState};
 use crate::payload::{StoredObject, damaged_body, read_object};
 use crate::record_format::{decode_readable, ensure_known};
+use crate::record_keys::{may_lack_room, name_in};
 use crate::sharded_index::open_claim;
 use crate::snapshot;
 use crate::spool::Queued;
@@ -110,6 +112,11 @@ pub enum Issue {
     PendingDeletes,
     /// Tombstones at the key that, up to v0.7.1, all the deletes of a name shared.
     SharedTombstones,
+    /// Creation times and deadlines at the key where the `files`
+    /// engine puts them if the record of another name is in the way (`a` and `a.json/b`).
+    /// Only the local engines look for them there: in any other store those entries have
+    /// no creation time and don't expire. Not found without a cipher.
+    TimesAtHashedKeys,
     /// Objects sealed in a format this release reads and no longer writes, and
     /// writes that the spool under the backend set aside or still has queued in one (see
     /// [`crate::spool`]). The examples of the latter are the paths of their files. A
@@ -622,6 +629,14 @@ impl Scan {
             self.find_unreadable(key);
             return Ok(());
         };
+        if let Some(times) = HashedTimes::of(key) {
+            match name_in(&plain, times.name_hash) {
+                Some(name) if !may_lack_room(&name) => self.find(Issue::TimesAtHashedKeys, times.prefix, key),
+                // Looked for at both keys by every store.
+                Some(_) => {}
+                None => self.find_unreadable(key),
+            }
+        }
         let current = fields.contains_key("format");
         let era_of = |since: Release, marked: Option<(&str, Release)>| -> (Era, &'static str) {
             if current {
@@ -701,6 +716,7 @@ impl Scan {
                     self.find(Issue::ClaimedExpiries, prefix, key);
                 }
             }
+            Kind::CreationAtHash => {}
             Kind::Schema { prefix } => {
                 let (era, mark) = era_of(V0_4_0, Some(("history_applied", V0_7_0)));
                 self.detection.add(Family::SchemaState, era, mark, key);
@@ -883,6 +899,13 @@ fn triage(issue: Issue) -> (Severity, Option<Step>, &'static str) {
             "still read and swept. Moved, each can be removed without a conditional delete, and the \
              releases that wrote them can't restore those entries",
         ),
+        Issue::TimesAtHashedKeys => (
+            Optional,
+            Some(Step::MoveTimes),
+            "nothing to do while the bucket stays in a local engine, which finds them. In any other store \
+             they aren't looked at: run the step on the copy of the bucket before using it. On the `files` \
+             engine it leaves those whose place another name's record still takes",
+        ),
         Issue::OlderSealedFormats => (
             Optional,
             Some(Step::ResealOlderFormats),
@@ -979,6 +1002,7 @@ pub(super) enum Kind<'a> {
     UnreadableLease,
     BackupManifest,
     LsmManifest,
+    CreationAtHash,
     Schema { prefix: &'a str },
     Tombstone { prefix: &'a str, is_shared: bool },
     ExpiryMark { prefix: &'a str },
@@ -1026,6 +1050,10 @@ impl<'a> Kind<'a> {
         }
         if let Some((prefix, _name)) = key.split_once("/.expiry-at/") {
             return Some(Kind::ExpiryMark { prefix });
+        }
+        // A deadline is an `ExpiryMark` at either key.
+        if HashedTimes::of(key).is_some() {
+            return Some(Kind::CreationAtHash);
         }
         let (prefix, rest) = key.split_once("/.history/")?;
         Some(match dated_version(rest) {

@@ -44,8 +44,8 @@
 //! | Archived versions under `<prefix>/.history/` | every release | Read. `put` keeps them since v0.8.0, so a migrated collection may need `migrate_history` |
 //! | Times of archived versions at `<version>.meta.json` | v0.1.0 on | Read, and written there still |
 //! | Times of archived versions at `<version>.time`, where the store refuses the usual key for its length | v0.8.0 on | Read. Older releases take those versions for ones without a time |
-//! | Creation times at `<prefix>/.created/.by-hash/<SHA-256 of the name>.json`, where the store refuses `<name>.json` for its length, or the `files` engine has another name's in its way (`a` and `a.json/b`) | v0.8.0 on | Read; the latter only by the local engines. To older releases those entries have no creation time, and with a name too long they can neither delete nor overwrite them there |
-//! | Deadlines at `<prefix>/.expiry-at/.by-hash/<SHA-256 of the name>.json`, where the store refuses `<name>.json` for its length, or the `files` engine has another name's in its way | v0.8.0 on | Read; the latter only by the local engines. Older releases don't see them |
+//! | Creation times at `<prefix>/.created/.by-hash/<SHA-256 of the name>.json`, where the store refuses `<name>.json` for its length, or the `files` engine has another name's in its way (`a` and `a.json/b`) | v0.8.0 on | Read; the latter only by the local engines, so [`Step::MoveTimes`] moves those of a bucket copied to another store. To older releases those entries have no creation time, and with a name too long they can neither delete nor overwrite them there |
+//! | Deadlines at `<prefix>/.expiry-at/.by-hash/<SHA-256 of the name>.json`, where the store refuses `<name>.json` for its length, or the `files` engine has another name's in its way | v0.8.0 on | Read; the latter only by the local engines, so [`Step::MoveTimes`] moves those of a bucket copied to another store. Older releases don't see them |
 //! | Markers of deadlines at `<prefix>/.expiry/<deadline>/<name>.json` | v0.4.0 to v0.7.1 | Read. One goes when its deadline is met or replaced |
 //! | Markers of deadlines at `<prefix>/.expiry/<deadline>/.by-hash/<SHA-256 of the name>.json` | builds of v0.8.0 from before its release | Read likewise |
 //! | Markers of deadlines at `<prefix>/.expiry/<deadline>/.by-hash/<SHA-256 of the name>-<id>.json`, each at a key of its own, which the deadline names in `due_id` | v0.8.0 on | Read. Older releases don't expire those entries, builds of v0.8.0 from before its release included |
@@ -72,6 +72,31 @@
 //! Every release stored indexes the same way, so none needs migrating.
 //! Naming their entries by a keyed hash is new in v0.8.0 and a choice:
 //! [`Step::HashIndexes`] makes the copies for it when asked.
+//!
+//! # Before copying a bucket of the `files` engine to another store
+//!
+//! That engine can't have the record of when an entry was created, or of when it
+//! expires, for both of two names such as `a` and `a.json/b` next to each other. It has
+//! the second one at another key, which only the local engines look at. A bucket copied
+//! from there object by object to S3, R2 or any other store has it there too, where that
+//! entry seems to have no creation time nor deadline, and never expires.
+//!
+//! [`check`] reports them as [`Issue::TimesAtHashedKeys`], and [`Step::MoveTimes`] moves
+//! them to their usual keys. It never runs unless asked for:
+//!
+//! 1. **On the copy, before anything uses it.** Every one of them has room there. This is
+//!    the run that counts, and the only one needed.
+//! 2. On the source, if the copy has to be right from the start. Where the record of the
+//!    other name is still in the way, or an empty directory that it left, it stays, works
+//!    there as before, and is in [`ApplyReport::unmigrated`]. If that happens, run it on
+//!    the copy too. Moving the bucket to the `redb` engine first (`s3db-local-migrate`)
+//!    avoids it.
+//!
+//! The source can go on being used, and new pairs of names go to those keys again.
+//!
+//! In a copy used before that, a name may have been given another deadline, which stays.
+//! One whose deadline was cancelled there gets the old one back: nothing tells it from
+//! one that an `expire_due` on the copy found no deadline for.
 //!
 //! # Before the first write of this release
 //!
@@ -127,6 +152,7 @@ mod apply;
 mod check;
 pub mod config;
 mod detect;
+mod move_times;
 mod release;
 mod shapes;
 

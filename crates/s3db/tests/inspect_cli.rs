@@ -1238,3 +1238,40 @@ async fn an_encrypted_bucket_is_not_opened_as_unencrypted() {
     assert!(!out.success && out.stderr.contains("is encrypted"), "{}", out.stderr);
     assert_eq!(contents(&backend).await, before, "{}{}", out.stdout, out.stderr);
 }
+
+/// The files engine can't have the usual keys of both, and the step says which stay.
+#[tokio::test]
+async fn compat_moves_the_times_that_have_a_place() {
+    const REPOS: Collection = Collection::new_with_suffix("repos", "/.conf/config.json");
+    let dir = tempfile::tempdir().unwrap();
+    let db = backend(dir.path());
+    let cipher = s3db::bootstrap::get_or_create_cipher(&db, PASSPHRASE).await.unwrap();
+    let far = std::time::Duration::from_secs(1 << 32);
+    for name in ["a", "a.json/b"] {
+        let put = REPOS.put(&db, &cipher, name, &Widget { count: 1 }, None).await;
+        assert_eq!(put.unwrap(), s3db::Cas::Ok);
+        s3db::ttl::set_ttl(&db, &cipher, &REPOS, name, far).await.unwrap();
+    }
+    s3db::ttl::clear_expiry(&db, &cipher, &REPOS, "a").await.unwrap();
+
+    let checked = run(dir.path(), Some(PASSPHRASE), &["compat", "check"]);
+    let text = &checked.stdout;
+    assert!(
+        text.contains("TimesAtHashedKeys in repos, 2 [compat apply --steps move-times]"),
+        "{text}"
+    );
+    let untouched = run(dir.path(), Some(PASSPHRASE), &["compat", "apply"]);
+    assert!(!untouched.stdout.contains("move-times"), "{}", untouched.stdout);
+
+    let moved = run(
+        dir.path(),
+        Some(PASSPHRASE),
+        &["compat", "apply", "--steps", "move-times"],
+    );
+    let text = &moved.stdout;
+    assert!(text.contains("move-times             done, 1 changed"), "{text}");
+    assert!(text.contains("left by move-times: repos/.created/.by-hash/"), "{text}");
+    assert!(!moved.success, "one is left");
+    let deadline = s3db::ttl::expiry_of(&db, &cipher, &REPOS, "a.json/b").await.unwrap();
+    assert!(deadline.is_some());
+}
