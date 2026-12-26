@@ -505,10 +505,9 @@ async fn a_lease_that_starts_over_does_not_lock_the_table() {
     assert!(b.open_as("b").await.is_err(), "its v3 is older than v4");
 }
 
-/// The one flush of a replaced holder that nothing can stop is older than every
-/// row of the new one, whose log is not to blame for it.
+/// It finds the table taken before publishing anything, so the log of the next one goes on.
 #[tokio::test]
-async fn a_late_flush_of_the_previous_leaseholder_does_not_condemn_the_next_ones_log() {
+async fn a_late_flush_of_the_previous_leaseholder_does_not_land() {
     let dir = tempfile::tempdir().unwrap();
     let bucket = Bucket::new(dir.path());
     let (a, b) = (Host::new(&bucket, dir.path(), "a"), Host::new(&bucket, dir.path(), "b"));
@@ -516,7 +515,7 @@ async fn a_late_flush_of_the_previous_leaseholder_does_not_condemn_the_next_ones
     put(&first, "k", "old").await;
     let second = b.open_as("same").await.unwrap();
     put(&second, "k", "new").await;
-    first.flush().await.unwrap().unwrap();
+    assert_replaced(first.flush().await);
     drop(second);
 
     let second = b.open_as("same").await.unwrap();

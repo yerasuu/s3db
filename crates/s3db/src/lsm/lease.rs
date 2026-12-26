@@ -5,11 +5,11 @@
 //! make a write cheap, and they are also why a second process writing the same
 //! table is not a supported configuration.
 //!
-//! Two writers do not merely see stale data. They corrupt the table's history:
-//! a row's age is decided by the order its SSTable was appended to the
-//! manifest, so if A writes `k=1` and B later writes `k=2` but A flushes
-//! second, A's older value permanently wins. Nothing in the format records
-//! when a row was written, so nothing downstream can resolve it.
+//! Two writers at once would not merely see stale data. A row's age is decided by
+//! the order its SSTable was appended to the manifest, so if A wrote `k=1` and B
+//! later `k=2` but A flushed second, A's older value would permanently win. Nothing
+//! in the format records when a row was written, so nothing downstream could
+//! resolve it.
 //!
 //! Making that safe for real (concurrent writers, last-write-wins per row)
 //! means a timestamp or sequence number on every row, carried through the
@@ -45,13 +45,22 @@
 //! judged by each host's own clock, so clocks that disagree shorten or stretch
 //! the TTL.
 //!
-//! It is **not a fence**. Between the moment a lease expires and the moment
-//! its holder notices, that holder can still write, and S3 has no way to
-//! reject the write on the lease's behalf — a real fence needs the storage
-//! layer to check a token, which would mean a CAS against the lease on every
-//! single write. So `ttl` should be comfortably longer than a flush takes, and
-//! a taken-over lease should be treated as "the old writer may still be
-//! finishing", not "the old writer is definitely gone".
+//! What keeps the rows in order is therefore not the lease, but opening the table:
+//! that stores the new writer in the manifest by CAS, before it acknowledges
+//! anything, and every flush and compaction is a CAS of that same manifest. From
+//! then on nothing of an earlier writer gets published, however wrong the clocks
+//! are, a holder's own set back included. What an earlier one published before is
+//! under everything the new one writes.
+//!
+//! The earlier writer isn't told at once. Until its next flush, compaction or
+//! renewal it goes on acknowledging rows into its local log, and then gets an
+//! [`ErrorKind::Conflict`](crate::ErrorKind::Conflict). Those rows are in that log
+//! and nowhere else. So `ttl` should be comfortably longer than the renewal
+//! interval, and a `Conflict` is to be handled, not only logged.
+//!
+//! A process of v0.7.x takes no part in this: it shuts nobody out when it opens a table,
+//! and without a lease nothing shuts it out. Stop them all before opening one with this
+//! version.
 //!
 //! # What a writer that comes back finds
 //!
@@ -64,22 +73,14 @@
 //!   table again, whether the other one flushed or not: they would replace newer
 //!   ones. Flush before releasing. [`Table::read_log`](super::Table::read_log)
 //!   returns them.
-//! - an earlier one that is still running, unaware, can't publish on top of a
-//!   flush of the later one. That much is a fence, since the manifest is written
-//!   by CAS; only a flush that lands before the later one's first is not caught.
-//!   A `SingleProcess` one, with no renewal to learn it from, also reads the
-//!   stored lease before publishing, so that one is caught as well.
+//! - an earlier one that is still running, unaware, can't publish any more.
 //!
-//! Generations follow the wall clock, so that they don't start over if the stored
-//! lease is deleted by hand. There is no need to: one whose holder is gone can be
-//! taken over once it expires. Deleting it still loses something:
-//!
-//! - which writer last opened the table, unless that one flushed. Until another
-//!   one opens it, an earlier one's log is accepted again.
-//! - the order of two writers whose clocks disagree by more than the time between
-//!   their opens, if the first never flushed.
-//! - the `SingleProcess` handle there is, which takes it for having been replaced
-//!   and stops at its next flush.
+//! A generation is the time it was taken at, or one more than the highest that the
+//! lease, the log and the manifest remember if that isn't later. So their order is
+//! that of the openings, also if the stored lease is deleted by hand. There is no need
+//! to: one whose holder is gone can be taken over once it expires. And a
+//! `SingleProcess` handle takes it for having been replaced, and stops at its next
+//! flush.
 
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};

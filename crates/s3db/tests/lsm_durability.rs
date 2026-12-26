@@ -79,6 +79,17 @@ impl Gated {
     async fn arrival(&self) {
         self.arrived.acquire().await.unwrap().forget();
     }
+
+    /// Opening a table writes its manifest, which isn't one of the writes to hold.
+    async fn open(&self, config: TableConfig) -> Table {
+        let held = usize::from(self.held_write == "MANIFEST");
+        self.let_go.add_permits(held);
+        let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
+        for _ in 0..held {
+            self.arrival().await;
+        }
+        table
+    }
 }
 
 #[async_trait::async_trait]
@@ -339,9 +350,7 @@ async fn reads_during_a_flush_see_the_rows_it_is_publishing() {
     for held_write in ["/sst/", "MANIFEST"] {
         let dir = tempfile::tempdir().unwrap();
         let gate = Gated::new(dir.path(), held_write);
-        let table = Table::open(config(gate.clone(), dir.path()), WriterAccess::SingleProcess)
-            .await
-            .unwrap();
+        let table = gate.open(config(gate.clone(), dir.path())).await;
         gate.let_go.add_permits(1);
         table.put(b"changed".to_vec(), b"old".to_vec()).await.unwrap();
         table.put(b"deleted".to_vec(), b"old".to_vec()).await.unwrap();
@@ -381,9 +390,7 @@ async fn reads_during_a_flush_see_the_rows_it_is_publishing() {
 async fn a_scan_overtaken_by_a_whole_flush_still_sees_its_rows() {
     let dir = tempfile::tempdir().unwrap();
     let gate = Gated::new(dir.path(), "no write is held");
-    let table = Table::open(config(gate.clone(), dir.path()), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let table = gate.open(config(gate.clone(), dir.path())).await;
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
 
     gate.hold_next_manifest_read.store(true, Ordering::SeqCst);
@@ -409,12 +416,9 @@ async fn a_cancelled_flush_loses_nothing() {
     for held_write in ["/sst/", "MANIFEST"] {
         let dir = tempfile::tempdir().unwrap();
         let gate = Gated::new(dir.path(), held_write);
-        let table = Table::open(
-            config(gate.clone(), dir.path()).with_flush_threshold_bytes(1),
-            WriterAccess::SingleProcess,
-        )
-        .await
-        .unwrap();
+        let table = gate
+            .open(config(gate.clone(), dir.path()).with_flush_threshold_bytes(1))
+            .await;
         table.put(b"kept".to_vec(), b"1".to_vec()).await.unwrap();
         table.put(b"changed".to_vec(), b"old".to_vec()).await.unwrap();
         cancel_flush(&table, &gate).await;
@@ -478,9 +482,7 @@ async fn a_flush_that_cannot_rotate_the_log_loses_nothing() {
 async fn writes_after_a_failed_flush_is_retried_reach_the_log() {
     let dir = tempfile::tempdir().unwrap();
     let gate = Gated::new(dir.path(), "/sst/");
-    let table = Table::open(config(gate.clone(), dir.path()), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let table = gate.open(config(gate.clone(), dir.path())).await;
     for key in [b"a", b"b", b"c"] {
         table.put(key.to_vec(), b"1".to_vec()).await.unwrap();
         cancel_flush(&table, &gate).await;
@@ -830,9 +832,7 @@ async fn every_file_of_the_log_is_only_for_its_owner() {
     let dir = tempfile::tempdir().unwrap();
     let mode = |name| std::fs::metadata(dir.path().join(name)).unwrap().permissions().mode() & 0o777;
     let gate = Gated::new(dir.path(), "/sst/");
-    let table = Table::open(config(gate.clone(), dir.path()), WriterAccess::SingleProcess)
-        .await
-        .unwrap();
+    let table = gate.open(config(gate.clone(), dir.path())).await;
     table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
     assert_eq!(mode("t.wal"), 0o600, "as created");
 

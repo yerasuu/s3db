@@ -519,8 +519,14 @@ These compile and then do something else. Check each one that applies.
   opens the table after it: its next `flush` or `renew_lease` fails with `Conflict` and
   publishes nothing, the handle refuses writes from then on, and its log is refused at
   `Table::open` (`Table::read_log` returns its rows). Flush before moving a table to
-  another host or `wal_path`. Opening writes `{root}/WRITER-LEASE.json` twice and each
-  flush and `renew_lease` reads it once.
+  another host or `wal_path`. Opening writes `{root}/WRITER-LEASE.json` twice and
+  `{root}/MANIFEST.json` once, and each flush and `renew_lease` reads the first once.
+- LSM tables, `WriterAccess::Leased`: the same goes for a holder whose lease was taken over.
+  Its next `flush`, `compact` or `renew_lease` fails with `Conflict`, where a flush or a
+  compaction could go through until it noticed (see Security). Handle that error: the rows it
+  acknowledged since its last flush are only in its log, and `Table::read_log` returns them.
+- LSM tables: opening one to write stores `{root}/MANIFEST.json` even if it was never
+  flushed, listing nothing.
 - LSM tables: `Table::open` fails with `ErrorKind::Corrupt` if acknowledged writes are
   missing at the end of the local log, where it used to open without them (a log cut in the
   middle of an acknowledged record included; a write interrupted by a crash is still
@@ -599,6 +605,21 @@ These compile and then do something else. Check each one that applies.
     the calls that only warn go on. Other stores aren't affected, apart from those requests.
   - Not covered: keys written directly with `Backend::put_cas`, `put_json` or a
     `WriteCoalescer`. See "Keys on MinIO and RustFS" in the README.
+
+- LSM tables: with two hosts whose clocks disagreed, or a lease holder whose clock was set
+  back, an older row could end up over a newer one for good, with both flushes returning
+  `Ok`. The other host took the lease for expired and opened the table, the first went on
+  writing, and whoever flushed last won. What decides now is the store: opening a table to
+  write stores the new writer in the manifest, with a conditional write, before it
+  acknowledges anything, and from then on no flush or compaction of an earlier writer is
+  accepted. It fails with `ErrorKind::Conflict`, its rows stay in its log
+  (`Table::read_log`), and `Table::open` refuses that log, also if
+  `{root}/WRITER-LEASE.json` was deleted meanwhile.
+  - Costs one more write each time a table is opened to write. A flush costs the same.
+  - The storage format is the same. Processes of v0.7.x don't shut anyone out when they
+    open a table, so stop them all first, as "Before you upgrade" says.
+  - A log with rows from v0.7.x is refused if a writer replaced before it flushed after it,
+    which used to put the log's rows on top. Nothing says which are newer.
 
 - AES-256-GCM: every stored byte is now authenticated. 12 of the 24 bytes stored as
   nonce were neither used nor checked, so whoever controls the storage could change

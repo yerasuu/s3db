@@ -66,12 +66,15 @@ async fn old_table(backend: &Arc<dyn Backend>, cipher: &Cipher, dir: &Path) -> S
     let table = Table::open(config, WriterAccess::SingleProcess).await.unwrap();
     table.put(b"a".to_vec(), vec![1]).await.unwrap();
     let flushed = table.flush().await.unwrap().unwrap();
-    let (manifest, etag) = get_json::<OldManifest>(backend.as_ref(), MANIFEST, cipher)
-        .await
-        .unwrap();
-    let written = put_json(backend.as_ref(), MANIFEST, &manifest, etag.as_deref(), cipher).await;
-    assert_eq!(written.unwrap(), Cas::Ok);
+    store_as_old(backend.as_ref(), cipher).await;
     flushed.key
+}
+
+/// Opening a table to write stores the manifest as this version does.
+async fn store_as_old(backend: &dyn Backend, cipher: &Cipher) {
+    let (manifest, etag) = get_json::<OldManifest>(backend, MANIFEST, cipher).await.unwrap();
+    let written = put_json(backend, MANIFEST, &manifest, etag.as_deref(), cipher).await;
+    assert_eq!(written.unwrap(), Cas::Ok);
 }
 
 #[tokio::test]
@@ -81,6 +84,7 @@ async fn one_flipped_bit_does_not_empty_a_manifest() {
     old_table(&backend, &cipher, dir.path()).await;
     let config = || TableConfig::new(backend.clone(), cipher.clone(), "t", dir.path().join("t.wal"));
     let table = Table::open(config(), WriterAccess::SingleProcess).await.unwrap();
+    store_as_old(backend.as_ref(), &cipher).await;
     assert_eq!(table.get(b"a").await.unwrap(), Some(vec![1]));
 
     let list = SEALED_PREFIX + 1 + 1 + "sstables".len();

@@ -89,34 +89,35 @@ pub async fn compact(
     schema: Option<&Schema>,
     rows_per_block: usize,
 ) -> Result<CompactionReport> {
-    compact_since(backend, cipher, root, schema, rows_per_block, 0).await
+    merge(backend, cipher, root, schema, rows_per_block, None, Purpose::Compact).await
 }
 
-/// [`compact`] for a writer that knows the table has had `flushes` of them, and
-/// so can tell an older manifest put back (see [`manifest::load_since`]).
-pub(super) async fn compact_since(
+/// [`compact`] for a writer, which can tell an older manifest put back (see
+/// [`manifest::load_since`]) and has to stop once another one has the table.
+pub(super) async fn compact_as(
     backend: &dyn Backend,
     cipher: &Cipher,
     root: &str,
     schema: Option<&Schema>,
     rows_per_block: usize,
-    flushes: u64,
+    writer: manifest::Writer,
 ) -> Result<CompactionReport> {
-    merge(backend, cipher, root, schema, rows_per_block, flushes, Purpose::Compact).await
+    let purpose = Purpose::Compact;
+    merge(backend, cipher, root, schema, rows_per_block, Some(writer), purpose).await
 }
 
-/// [`super::Table::recover_oversized`], given what [`compact_since`] is.
+/// [`super::Table::recover_oversized`], given what [`compact_as`] is.
 pub(super) async fn recover_oversized(
     backend: &dyn Backend,
     cipher: &Cipher,
     root: &str,
     schema: Option<&Schema>,
     rows_per_block: usize,
-    flushes: u64,
+    writer: manifest::Writer,
     max_block_bytes: usize,
 ) -> Result<CompactionReport> {
     let purpose = Purpose::Recover { max_block_bytes };
-    merge(backend, cipher, root, schema, rows_per_block, flushes, purpose).await
+    merge(backend, cipher, root, schema, rows_per_block, Some(writer), purpose).await
 }
 
 #[derive(Clone, Copy)]
@@ -135,13 +136,17 @@ async fn merge(
     root: &str,
     schema: Option<&Schema>,
     rows_per_block: usize,
-    flushes: u64,
+    writer: Option<manifest::Writer>,
     purpose: Purpose,
 ) -> Result<CompactionReport> {
     // With a cached one, every compaction would fail on the SSTables another
     // process's compaction deleted, until the cache expired.
     manifest::evict(backend, root);
+    let flushes = writer.map_or(0, |writer| writer.flushes);
     let (manifest, etag) = manifest::load_since(backend, cipher, root, flushes).await?;
+    if let Some(writer) = writer {
+        manifest::ensure_not_replaced(root, &manifest, writer.generation)?;
+    }
     let sstables_before = manifest.sstables.len();
     let fewest = match purpose {
         Purpose::Compact => 2,

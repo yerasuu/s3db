@@ -7,7 +7,7 @@ bucket, and compaction. A flush of thousands of rows is one upload. Keys and val
 
 The rules that differ from collections:
 
-- **One writer per table.** Two writers silently corrupt it.
+- **One writer per table.** Whoever opens it to write shuts out the writer before.
 - A `put` returns when the **local** log is durable. Rows are in the bucket, and visible to others, only after
   `flush`.
 - No history, no TTL, not part of backups.
@@ -34,9 +34,13 @@ table.flush().await?;
 table.release_lease().await;
 ```
 
-- `WriterAccess::Leased` takes a lease in the bucket, which keeps a second writer out across machines. It is not a
-  fence: a holder whose lease expired can still write until it notices. Give each process its own holder id.
+- `WriterAccess::Leased` takes a lease in the bucket, which keeps a second writer out across machines. Give each
+  process its own holder id. Expiry goes by each machine's clock, so a wrong one can let a second writer in early.
 - `WriterAccess::SingleProcess` is for a table no other process ever writes.
+- Clocks never decide which row is newer. Opening a table stores its writer in the manifest, with a conditional write,
+  and from then on the store accepts no flush or compaction of an earlier one. That writer keeps acknowledging rows
+  into its own log until its next `flush`, `compact` or `renew_lease`, which fails with `ErrorKind::Conflict`. The rows
+  it had not flushed are not in the table: get them with `Table::read_log` (see [The local log](#the-local-log)).
 - Keys are at most 4 KiB and ordered as bytes. Defaults: flush threshold 4 MiB (`with_flush_threshold_bytes`); a
   table is due for compaction at 4 SSTables.
 - `TableConfig::new` takes a `Cipher` by value (clone it).

@@ -63,8 +63,8 @@ impl Backend for FaultyPutCas {
         self.inner.get(key).await
     }
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        // Opening the table writes too, to its lease.
-        if key.ends_with("/WRITER-LEASE.json") {
+        // Opening the table writes too, to its lease and its manifest.
+        if !key.ends_with(".sst") {
             return self.inner.put_cas(key, body, expected_etag).await;
         }
         if let Some(gate) = &self.gate {

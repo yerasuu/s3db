@@ -442,7 +442,9 @@ async fn a_flush_does_not_publish_once_its_lease_is_lost() {
     };
     let (flushed, ()) = tokio::join!(table.flush(), losing_the_lease);
     assert!(flushed.is_err(), "published after losing the lease");
-    assert!(backend.get("t/MANIFEST.json").await.unwrap().1.is_none());
+    let reader = TableConfig::new(backend.clone(), cipher(), "t", dir.path().join("none.wal"));
+    let reader = Table::open_read_only(reader).await.unwrap();
+    assert_eq!(reader.get(b"k").await.unwrap(), None);
     // The row is still where the next writer of this log can find it.
     assert_eq!(table.get(b"k").await.unwrap(), Some(b"v".to_vec()));
 }

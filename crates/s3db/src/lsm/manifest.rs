@@ -21,6 +21,13 @@
 //! live -- which is what lets [`super::compactor`] delete such orphans without
 //! knowing whether whoever uploaded them is still running.
 //!
+//! It is also what shuts out an earlier writer. Opening a table to write stores the
+//! new writer's generation here before it acknowledges anything ([`Generation::writer`]),
+//! and every flush and compaction of a table is a CAS against a manifest whose writer it
+//! checked ([`ensure_not_replaced`]). So whatever an earlier one has under way when the
+//! table changes hands either landed before, under all the rows of the new one, or fails.
+//! No clock takes part in that.
+//!
 //! What it lists gets read as rows of the table and deleted once merged, so
 //! `load`, the only way to read one, refuses keys that aren't this table's.
 
@@ -71,7 +78,8 @@ pub struct Generation {
     /// count theirs as the next one. All zeros in the default.
     pub flush_id: [u8; 16],
     /// [`super::LeaseRecord::generation`] of whoever wrote it, zero if it
-    /// was v0.7.x or older, or had no lease then. In a manifest, the highest there has been.
+    /// was v0.7.x or older, or had no lease then. In a manifest, the last writer to open
+    /// the table, which is the highest there has been, whether it flushed or not.
     pub writer: u64,
 }
 
@@ -101,7 +109,8 @@ pub struct Manifest {
     #[serde(default)]
     pub format: RecordFormat,
     pub sstables: Vec<ManifestEntry>,
-    /// Of the last flush. A compaction keeps it: the rows are the same.
+    /// Of the last flush, except for its writer. A compaction keeps it: the rows are
+    /// the same.
     #[serde(default)]
     pub generation: Generation,
 }
@@ -160,6 +169,27 @@ pub(crate) async fn load_since(
         manifest_key(root)
     );
     Ok(loaded)
+}
+
+/// What a [`super::Table`] open to write knows about the manifest it changes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Writer {
+    /// How many flushes the table has had, see [`load_since`].
+    pub flushes: u64,
+    /// Its own [`Generation::writer`].
+    pub generation: u64,
+}
+
+/// Fails if `manifest` says that another writer opened the table after `writer`. Only
+/// means anything if what follows is a [`replace`] of that same manifest.
+pub(crate) fn ensure_not_replaced(root: &str, manifest: &Manifest, writer: u64) -> Result<()> {
+    crate::error::check!(
+        Conflict,
+        manifest.generation.writer <= writer,
+        "{root}: writer lease lost, another writer has opened this table since -- nothing was published. The rows \
+         this one hasn't flushed are still in its log: Table::read_log returns them"
+    );
+    Ok(())
 }
 
 /// Has the next [`load`] ask the bucket, however fresh a cached manifest is.

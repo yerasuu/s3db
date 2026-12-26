@@ -290,9 +290,13 @@ impl Table {
     /// what was flushed since. Telling takes reading the manifest, so opening needs
     /// the bucket to be reachable.
     ///
-    /// A write to the stored lease records that the table was opened, and rows
-    /// logged by an earlier writer are refused too once another one has opened it
-    /// (see [`super::lease`]). Fails if someone took the lease meanwhile.
+    /// A write to the manifest shuts out every earlier writer: from then on their
+    /// flushes and compactions fail, whatever their clocks say of their leases (see
+    /// [`super::lease`]). One to the stored lease records that the table was opened,
+    /// and rows logged by an earlier writer are refused too once another one has
+    /// opened it. Fails if someone took the lease meanwhile, and if the manifest is so
+    /// full that it has no room for this writer's generation, which takes less than a
+    /// hundred bytes: [`super::compact`] makes room without opening the table.
     ///
     /// A lease given to an `open` that fails isn't released, so other holders have
     /// to wait until it expires; its own can acquire it again at once.
@@ -334,8 +338,6 @@ impl Table {
                 false,
             ),
         };
-        manifest::evict(config.backend.as_ref(), &config.root);
-        let (manifest, _) = manifest::load(config.backend.as_ref(), &config.cipher, &config.root).await?;
         super::wal::heal_rotating_wal(&config.wal_path, &config.cipher, &aad).await?;
         let mut recovered = Wal::recover(
             lock,
@@ -345,13 +347,10 @@ impl Table {
             config.accept_lost_records,
         )
         .await?;
-        settle_generation(&mut recovered, &manifest.generation, &mut lease)
-            .await
-            .with_context(|| format!("{}: opening the log {}", config.root, config.wal_path.display()))?;
+        let generation = take_over(&config, &mut recovered, &mut lease).await?;
         // After the log says it: dying in between, the other way round, would
         // leave this writer's own rows looking like someone else's leftovers.
         lease.record_opened(config.backend.as_ref(), &config.cipher).await?;
-        let writer = lease.last_opened();
         let mut memtable = Memtable::default();
         for (key, value) in recovered.rows {
             match value {
@@ -378,8 +377,8 @@ impl Table {
                 LeaseState::Unleased
             }),
             flush_lock: Mutex::new(()),
-            flushes: AtomicU64::new(manifest.generation.flushes),
-            writer,
+            flushes: AtomicU64::new(generation.flushes),
+            writer: generation.writer,
         })
     }
 
@@ -491,9 +490,9 @@ impl Table {
     ///
     /// The lease check is deliberately local — asking the bucket whether the
     /// lease still holds, on every write, would cost exactly the round trip
-    /// that acking into a local WAL exists to avoid. See [`super::lease`] on
-    /// why that makes this a guard against the accidental second writer rather
-    /// than a fence.
+    /// that acking into a local WAL exists to avoid. So it proves nothing about
+    /// other writers: what does is the manifest that a flush replaces (see
+    /// [`super::manifest`]).
     async fn ensure_writable(&self) -> Result<()> {
         if self.read_only {
             crate::error::fail!(InvalidInput, "{}: this table was opened read-only", self.root);
@@ -1084,20 +1083,11 @@ impl Table {
             // Another writer's flush may have come in between, or one of this
             // handle's own that it was told had failed.
             let flushes = manifest.generation.flushes + 1;
-            let last_writer = manifest.generation.writer;
-            if last_writer > self.writer {
+            if let Err(replaced) = manifest::ensure_not_replaced(&self.root, &manifest, self.writer) {
                 self.stop_writing().await;
-                crate::error::fail!(
-                    Conflict,
-                    "{}: writer lease lost -- a later writer has already published, and these rows are older",
-                    self.root
-                );
+                return Err(replaced);
             }
-            manifest.generation = Generation {
-                flushes,
-                writer: self.writer.max(last_writer),
-                ..generation
-            };
+            manifest.generation = Generation { flushes, ..generation };
             manifest::shorten_bounds(&mut manifest.sstables);
             manifest::ensure_fits(&self.root, &manifest)?;
 
@@ -1112,11 +1102,11 @@ impl Table {
                 Cas::Conflict => anyhow::bail!("SSTable key collision at {key} (should never happen)"),
             }
 
-            // The upload may have outlasted the lease, and whoever took it over
-            // may have published newer rows since.
+            // Neither is what keeps the order, which the CAS below does: whoever opens
+            // the table changes the manifest first. The handle may have been told
+            // meanwhile that its lease is gone, and a writer of v0.7.x says that it has
+            // the table in the lease only.
             self.ensure_writable().await?;
-            // These rows were all acknowledged before asking, so whoever opens the
-            // table after the answer only writes newer ones, and publishes on top.
             self.ensure_not_replaced().await?;
             // If this fails, the object stays in the bucket unreferenced
             // until a compaction sweeps it. Not deleted here: an error leaves
@@ -1144,6 +1134,13 @@ impl Table {
         )
     }
 
+    fn as_writer(&self) -> manifest::Writer {
+        manifest::Writer {
+            flushes: self.flushes.load(Ordering::Relaxed),
+            generation: self.writer,
+        }
+    }
+
     /// `true` once this table's manifest has accumulated enough SSTables
     /// that [`Self::compact`] is worth its write amplification — see
     /// [`compactor::should_compact`] for the threshold. A caller (a
@@ -1161,16 +1158,19 @@ impl Table {
     /// `Table`'s own WAL or memtable at all: compaction only ever operates
     /// on what's already durable in the manifest, so it's equally valid to
     /// run from a separate maintenance process that never writes through
-    /// this `Table` handle at all.
+    /// this `Table` handle at all, with [`super::compact`].
+    ///
+    /// Fails with an [`ErrorKind::Conflict`](crate::ErrorKind::Conflict), changing
+    /// nothing, once another writer has opened the table.
     pub async fn compact(&self) -> Result<CompactionReport> {
         self.ensure_writable().await?;
-        compactor::compact_since(
+        compactor::compact_as(
             self.backend.as_ref(),
             &self.cipher,
             &self.root,
             self.schema.as_ref(),
             self.rows_per_block,
-            self.flushes.load(Ordering::Relaxed),
+            self.as_writer(),
         )
         .await
     }
@@ -1204,18 +1204,54 @@ impl Table {
             &self.root,
             self.schema.as_ref(),
             self.rows_per_block,
-            self.flushes.load(Ordering::Relaxed),
+            self.as_writer(),
             max_block_bytes,
         )
         .await
     }
 }
 
+/// Makes this the writer of the table: accepts `log` against the manifest there is, and
+/// stores a manifest that names this writer in place of that same one. Returns its
+/// generation.
+///
+/// The rows acknowledged afterwards are newer than everything an earlier writer
+/// published, because it can't publish any more: its next CAS finds another manifest,
+/// and that one says why. If one of its flushes comes first, this is the CAS that fails,
+/// and the log has to be accepted again, against what that flush published.
+async fn take_over(config: &TableConfig, log: &mut RecoveredWal, lease: &mut WriterLease) -> Result<Generation> {
+    let backend = config.backend.as_ref();
+    for _ in 0..MAX_PUBLISH_ATTEMPTS {
+        // A cached one is what another process may have replaced.
+        manifest::evict(backend, &config.root);
+        let (mut manifest, etag) = manifest::load(backend, &config.cipher, &config.root).await?;
+        manifest.generation = settle_generation(log, &manifest.generation, lease)
+            .await
+            .with_context(|| format!("{}: opening the log {}", config.root, config.wal_path.display()))?;
+        let generation = manifest.generation;
+        let taken = manifest::replace(backend, &config.cipher, &config.root, manifest, etag.as_deref())
+            .await
+            .with_context(|| format!("{}: shutting out earlier writers", config.root))?;
+        if taken == Cas::Ok {
+            return Ok(generation);
+        }
+    }
+    crate::error::fail!(
+        Conflict,
+        "{}: the manifest kept changing while the table was being opened ({MAX_PUBLISH_ATTEMPTS} attempts)",
+        config.root
+    )
+}
+
 /// Refuses a log with rows the table has moved past, given the `published`
 /// generation its manifest is at, and leaves one it accepts saying what its next
-/// rows follow. Gives `lease` its generation, which goes into the log first and
-/// is for the caller to record in the bucket.
-async fn settle_generation(log: &mut RecoveredWal, published: &Generation, lease: &mut WriterLease) -> Result<()> {
+/// rows follow, which it returns. Gives `lease` its generation, which goes into the
+/// log first and is for the caller to record in the bucket.
+async fn settle_generation(
+    log: &mut RecoveredWal,
+    published: &Generation,
+    lease: &mut WriterLease,
+) -> Result<Generation> {
     if log.follows.is_empty() {
         // What a log without marks follows anyway.
         log.follows.push(Generation::default());
@@ -1223,11 +1259,23 @@ async fn settle_generation(log: &mut RecoveredWal, published: &Generation, lease
         ensure_current(log, published, lease)?;
     }
     let last_writer = log.follows.last().map_or(0, |generation| generation.writer);
-    let writer = lease.outrank(last_writer.max(published.writer));
+    let latest = last_writer.max(published.writer);
+    let writer = lease.outrank(latest);
+    // Two writers under one generation wouldn't shut each other out.
+    crate::error::check!(
+        Corrupt,
+        writer > latest,
+        "the writer generation {latest} leaves none after it: no clock gives that, so the stored one is damaged"
+    );
     if log.rows.is_empty() {
         log.wal.reset().await?;
     }
-    log.wal.append_mark(&Generation { writer, ..*published }).await
+    let mark = Generation { writer, ..*published };
+    log.wal.append_mark(&mark).await?;
+    // Settled again, the log has to pass for its own what this writer stored if it was
+    // told otherwise.
+    log.follows.push(mark);
+    Ok(mark)
 }
 
 fn ensure_current(log: &RecoveredWal, published: &Generation, lease: &WriterLease) -> Result<()> {
@@ -1245,12 +1293,11 @@ fn ensure_current(log: &RecoveredWal, published: &Generation, lease: &WriterLeas
             oldest.flushes,
             published.flushes
         );
-        // By a holder this log's writer had already replaced: a flush that was
-        // under way then, or before that one noticed. Its rows are the older ones.
-        let by_an_earlier_writer = published.writer != 0 && published.writer < last_writer;
+        // Whoever that writer is: in v0.7.x one replaced already could still publish,
+        // rows newer than these included.
         crate::error::check!(
             Conflict,
-            log.rows.is_empty() || by_an_earlier_writer,
+            log.rows.is_empty(),
             "it holds {} row(s) written before a flush that didn't come from it (the table is at flush {}): another \
              writer has published since, or this is an old copy of the log. Replaying it would put them over newer \
              rows. Table::read_log returns them; move the file away to open the table without them",
@@ -1261,14 +1308,17 @@ fn ensure_current(log: &RecoveredWal, published: &Generation, lease: &WriterLeas
     // Zero is a log from a version that didn't say, or didn't without a lease:
     // nothing to compare.
     if last_writer != 0 && !log.rows.is_empty() {
+        // Both say it. The lease is what v0.7.x writes, and the manifest is what is left
+        // if somebody deletes the lease.
+        let last_opened = lease.last_opened().max(published.writer);
         crate::error::check!(
             Conflict,
-            lease.last_opened() <= last_writer,
+            last_opened <= last_writer,
             "it holds {} row(s) written under writer generation {last_writer}, and another writer has had the table \
              since, under {}. Replaying it would put them over that one's rows. Table::read_log returns them; \
              move the file away to open the table without them",
             log.rows.len(),
-            lease.last_opened()
+            last_opened
         );
     }
     Ok(())

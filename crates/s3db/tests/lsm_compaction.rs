@@ -261,7 +261,10 @@ async fn a_table_behind_a_cache_survives_a_compaction_made_elsewhere() {
         assert_eq!(table.scan(None, None).await.unwrap().len(), 2);
     }
 
-    writer.compact().await.unwrap();
+    let elsewhere = bucket(dir.path());
+    s3db::compact(elsewhere.as_ref(), &cipher(), "t", None, 500)
+        .await
+        .unwrap();
     assert_eq!(gets.get(b"a").await.unwrap(), Some(b"v".to_vec()));
     assert_eq!(scans.scan(None, None).await.unwrap().len(), 2);
     assert_eq!(compacts.compact().await.unwrap().sstables_before, 1);
