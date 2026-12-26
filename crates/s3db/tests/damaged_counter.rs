@@ -1088,3 +1088,53 @@ async fn a_sweep_reports_the_entry_that_keeps_a_delete_unconfirmed() {
     assert_eq!(report.tombstones_purged_now, 1);
     assert_eq!(get(&backend, &cipher, "a").await, Some(2));
 }
+
+/// The last delete decides, and nothing is wrong with that one.
+#[tokio::test]
+async fn a_sweep_reports_the_damaged_tombstone_of_an_earlier_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let cipher = cipher();
+    put(&backend, &cipher, &NOTES, "a", 1).await;
+    NOTES.delete(&backend, &cipher, "a").await.unwrap();
+    let earlier = keys(&backend, "notes/.deleted/").await.remove(0);
+    let (body, _) = backend.get(&earlier).await.unwrap();
+    put(&backend, &cipher, &NOTES, "a", 2).await;
+    NOTES.delete(&backend, &cipher, "a").await.unwrap();
+    // The later delete removed it once it was done, unless it died right before.
+    let _ = backend.put_cas(&earlier, body, None).await.unwrap();
+    assert_eq!(keys(&backend, "notes/.deleted/").await.len(), 2);
+    let was = damage(dir.path(), &earlier);
+
+    let report = sweep(&backend, &cipher, &NOTES, &GcConfig::default()).await.unwrap();
+    assert!(!report.is_complete());
+    assert_eq!(unreadable_keys(&report.unreadable), [earlier.as_str()]);
+    assert_eq!(report.unreadable[0].kind, ErrorKind::Corrupt);
+    let error = &report.unreadable[0].error;
+    assert!(error.contains("an earlier delete of a:"), "{error}");
+
+    std::fs::write(counter(dir.path(), &earlier), was).unwrap();
+    let report = sweep(&backend, &cipher, &NOTES, &GcConfig::default()).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(report.tombstones_replaced, 1);
+}
+
+/// Then nothing says whose they are.
+#[tokio::test]
+async fn a_sweep_reports_every_tombstone_of_a_name_that_none_of_them_tells() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = files(dir.path());
+    let cipher = cipher();
+    put(&backend, &cipher, &NOTES, "a", 1).await;
+    NOTES.delete(&backend, &cipher, "a").await.unwrap();
+    let last = keys(&backend, "notes/.deleted/").await.remove(0);
+    let (dir_key, _) = last.rsplit_once('/').unwrap();
+    let earlier = format!("{dir_key}/{:016x}-{:016x}.json", 1, 1);
+    let (body, _) = backend.get(&last).await.unwrap();
+    assert_eq!(backend.put_cas(&earlier, body, None).await.unwrap(), Cas::Ok);
+    damage(dir.path(), &earlier);
+    damage(dir.path(), &last);
+
+    let report = sweep(&backend, &cipher, &NOTES, &GcConfig::default()).await.unwrap();
+    assert_eq!(unreadable_keys(&report.unreadable), [&earlier, &last]);
+}

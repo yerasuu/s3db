@@ -21,8 +21,9 @@
   objects, no longer the error of the first one, so what they did isn't lost. The
   tombstones and entries they couldn't read are in the new `GcReport::unreadable`,
   tombstones written by a newer version of this crate included, with
-  `ErrorKind::Config`. So is an entry that can't be read when a delete of it that
-  wasn't confirmed is tried again, also without `history_max_age`. **Check the new `is_complete` of `GcReport` or
+  `ErrorKind::Config`. So are an entry that can't be read when a delete of it that
+  wasn't confirmed is tried again, also without `history_max_age`, and the tombstone of
+  an earlier delete that can't be read and is still there. **Check the new `is_complete` of `GcReport` or
   `MaintenanceReport` where you only had `?`**: it is `false` if anything couldn't be
   read or finished. `ExpiryReport` has one too. The store failing is still an error.
   `GcReport` is no longer `Copy`.

@@ -31,7 +31,7 @@ use crate::error::{ErrorKind, UnreadableObject, is_corrupt};
 use crate::history_times::{ForgottenTimes, TimeRecord};
 use crate::migrate::rewrites::prune;
 use crate::snapshot;
-use crate::tombstones::{self, Filings};
+use crate::tombstones::{self, Filed, Filings};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -209,6 +209,10 @@ pub struct GcReport {
     /// An entry shows if it kept a delete that was left unconfirmed from being finished,
     /// also when it is only sealed under a key that the cipher doesn't have. Any other
     /// shows only with [`GcConfig::history_max_age`] set, and if the store can't give it.
+    ///
+    /// The tombstone of an earlier delete is here only if it is still there. A sweep
+    /// removes it by itself once the last delete is finished, unless a newer version of
+    /// this crate wrote it or the store can't give it.
     ///
     /// A tombstone that a newer version of this crate wrote is here too, as
     /// [`crate::ErrorKind::Config`]: leave that one alone and sweep with that version.
@@ -474,6 +478,26 @@ fn leave_tombstone(collection: &Collection, key: String, error: &anyhow::Error, 
     }
 }
 
+/// Adds `filed` to `unreadable` if it can't be read, for one that stays and isn't the one
+/// that decides: [`readable`] has that.
+fn leave_earlier(collection: &Collection, filings: &Filings, filed: &Filed, unreadable: &mut Unreadable) {
+    let Some(error) = filed.unreadable() else {
+        return;
+    };
+    if filings.unreadable().is_some_and(|deciding| deciding.key == filed.key) {
+        return;
+    }
+    if let Entry::Vacant(place) = unreadable.entry(filed.key.clone()) {
+        collection.warn_unreadable_tombstone(error);
+        let mut left = UnreadableObject::new(filed.key.clone(), error);
+        // Its key only has the hash of the name.
+        if let Some(name) = filings.name() {
+            left.error = format!("reading the tombstone of an earlier delete of {name}: {}", left.error);
+        }
+        place.insert(left);
+    }
+}
+
 /// Adds the entry `name`, stored at `key`, to `unreadable`.
 fn leave_entry(name: &str, key: String, error: anyhow::Error, unreadable: &mut Unreadable) {
     let error = error.context(format!("reading the entry {name}"));
@@ -507,6 +531,12 @@ async fn sweep_tombstones(
     unreadable: &mut Unreadable,
 ) -> Result<()> {
     let Some(name) = filings.name() else {
+        // None of them can be read, or one would say it.
+        if !filings.is_changing {
+            for filed in filings.iter() {
+                leave_earlier(collection, filings, filed, unreadable);
+            }
+        }
         return Ok(());
     };
     let is_older = |deleted_at_ms: u64, age: Duration| now_ms().saturating_sub(deleted_at_ms) > age.as_millis() as u64;
@@ -554,6 +584,7 @@ async fn sweep_tombstones(
             continue;
         }
         if !filings.is_superseded(filed) {
+            leave_earlier(collection, filings, filed, unreadable);
             is_alone = false;
             continue;
         }
@@ -568,6 +599,7 @@ async fn sweep_tombstones(
             Some(was_removed) => report.tombstones_replaced += usize::from(was_removed && !is_moved),
             None => {
                 report.tombstones_forget_failed += 1;
+                leave_earlier(collection, filings, filed, unreadable);
                 is_alone = false;
             }
         }

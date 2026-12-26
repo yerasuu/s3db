@@ -199,6 +199,13 @@ impl Filed {
         matches!(&self.record, Ok(record) if record.is_provisional)
     }
 
+    /// Why it can't be read, if it is stored and can't be. Not when the backend failed to
+    /// give it, which says nothing of it.
+    pub(crate) fn unreadable(&self) -> Option<&anyhow::Error> {
+        let error = self.record.as_ref().err()?;
+        (self.is_newer || is_corrupt(error)).then_some(error)
+    }
+
     /// Whether `later`, the next in order, is of a delete that didn't find this one,
     /// and of another version. Then either may be the last.
     fn is_unseen_by(&self, later: &Filed) -> bool {
@@ -607,11 +614,9 @@ impl Filings {
             .any(|filed| matches!(&filed.record, Ok(record) if record.restore_etag.as_deref() == Some(version)))
     }
 
-    /// What decides, if it is stored and can't be read. Not one that the backend failed to
-    /// give, which says nothing of it.
+    /// What decides, if it is [`Filed::unreadable`].
     pub(crate) fn unreadable(&self) -> Option<&Filed> {
-        self.deciding()
-            .filter(|filed| filed.is_newer || filed.record.as_ref().is_err_and(is_corrupt))
+        self.deciding().filter(|filed| filed.unreadable().is_some())
     }
 
     /// Fails if what decides can't be read.

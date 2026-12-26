@@ -333,3 +333,25 @@ async fn an_entry_the_store_does_not_return_is_not_reported_as_unreadable() {
     assert_eq!((report.tombstones_retried, report.tombstones_purged_now), (1, 0));
     assert!(report.unreadable.is_empty(), "{report:?}");
 }
+
+#[tokio::test]
+async fn a_damaged_tombstone_of_an_earlier_delete_is_reported_until_it_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    create(&backend, &cipher, 1).await;
+    WIDGETS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+    let (last, _) = backend.list_prefix("widgets/.deleted/").await.unwrap().remove(0);
+    let (dir_key, _) = last.rsplit_once('/').unwrap();
+    let earlier = format!("{dir_key}/{:016x}-{:016x}.json", 1, 1);
+    let _ = backend.put_cas(&earlier, b"damaged".to_vec(), None).await.unwrap();
+
+    backend.next(Op::DeleteCas, &earlier, Fault::Fail);
+    let refused = sweep_now(&backend, &cipher).await;
+    assert_eq!(refused.tombstones_forget_failed, 1);
+    let keys: Vec<_> = refused.unreadable.iter().map(|left| &left.key).collect();
+    assert_eq!(keys, [&earlier]);
+
+    let removed = sweep_now(&backend, &cipher).await;
+    assert_eq!(removed.tombstones_replaced, 1);
+    assert!(removed.is_complete(), "{removed:?}");
+}
