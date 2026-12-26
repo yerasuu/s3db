@@ -67,6 +67,7 @@ use crate::backend::{
 };
 use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::config::LocalParams;
+use crate::error::ErrorKind;
 use crate::error::is_corrupt;
 use anyhow::{Context, Result};
 use redb::{DatabaseError, ReadOnlyDatabase};
@@ -223,11 +224,13 @@ fn refuse_redb_data(root: &Path) -> Result<()> {
     };
     // Not `refused`: changing the configuration fixes it, so what is queued or
     // half done for these keys must be kept.
-    Err(permanent(anyhow::anyhow!(
+    // `Config`: the store turned nothing down, the engine setting is what
+    // doesn't match the directory.
+    Err(ErrorKind::Config.tag(permanent(anyhow::anyhow!(
         "{} {why}: engine = \"files\" would miss what is in it. Set engine = \"redb\", or move the file out of \
          the directory to go back to the files as they were before migrating",
         path.display()
-    )))
+    ))))
 }
 
 fn is_redb_file(path: &Path) -> Result<bool> {

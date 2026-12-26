@@ -2,7 +2,8 @@
 //! instead of showing an empty or stale bucket.
 #![allow(deprecated)]
 
-use s3db::{Backend, FilesBackend, LocalEngine, LocalParams, RedbBackend};
+use s3db::backend::is_permanent;
+use s3db::{Backend, ErrorKind, FilesBackend, LocalEngine, LocalParams, RedbBackend};
 use std::path::Path;
 
 fn params(root: &Path, engine: LocalEngine) -> LocalParams {
@@ -138,4 +139,27 @@ async fn redb_opens_a_directory_with_nothing_of_the_files_engine() {
 
     let database = redb(dir.path());
     assert!(database.list_prefix("").await.unwrap().is_empty());
+}
+
+/// The directory and the configured engine don't match: the caller's setting is
+/// what has to change, and the store turned nothing down.
+#[tokio::test]
+async fn the_wrong_engine_is_a_configuration_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let _ = files(dir.path()).put_cas("a", b"one".to_vec(), None).await.unwrap();
+    let error = redb(dir.path()).get("a").await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{error:#}");
+    assert!(is_permanent(&error), "{error:#}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let database = redb(dir.path());
+    let _ = database.put_cas("a", b"one".to_vec(), None).await.unwrap();
+    // Open by its owner, then closed.
+    let open = files(dir.path()).get("a").await.unwrap_err();
+    drop(database);
+    let closed = files(dir.path()).get("a").await.unwrap_err();
+    for error in [open, closed] {
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{error:#}");
+        assert!(is_permanent(&error), "{error:#}");
+    }
 }

@@ -43,7 +43,8 @@ pub enum ErrorKind {
     /// What the caller configured doesn't match the bucket: the passphrase or
     /// encryption mode, a bucket never initialized or another one than the
     /// pinned one, the wrong family of open functions, data written by a newer
-    /// version, or settings that are refused as given.
+    /// version, a local directory that belongs to the other engine, or settings
+    /// that are refused as given.
     Config,
     /// What was asked for isn't stored. Reads that have an in-band answer for
     /// an absent key (`None`, a default) don't fail with this.

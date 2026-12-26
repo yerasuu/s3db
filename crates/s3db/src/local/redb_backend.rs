@@ -43,6 +43,7 @@ use super::{DB_FILENAME, MAX_VERSION, clock_version, files, next_version};
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use crate::backend::{Backend, Cas, DeleteOutcome, at_second_key, permanent, second_key_of};
 use crate::config::LocalParams;
+use crate::error::ErrorKind;
 use crate::range::RangeBackend;
 use anyhow::{Context, Result};
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, Table, TableDefinition};
@@ -64,11 +65,11 @@ enum FilesData {
 }
 
 fn refusal(root: &std::path::Path) -> anyhow::Error {
-    permanent(anyhow::anyhow!(
+    ErrorKind::Config.tag(permanent(anyhow::anyhow!(
         "{} holds `files` engine data and no `redb` data: opening it with engine = \"redb\" would show an empty \
          bucket. Migrate it with s3db-local-migrate, or set engine = \"files\"",
         root.display()
-    ))
+    )))
 }
 
 /// The version the next write of `key` gets. A row can have one above [`MAX_VERSION`] from

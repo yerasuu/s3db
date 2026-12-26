@@ -1219,6 +1219,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   `ErrorKind::InvalidInput`, and an S3 upload the endpoint acknowledged but didn't
   store whole is `ErrorKind::Unconfirmed`.
 - A value whose `Serialize` fails is `ErrorKind::InvalidInput`.
+- Opening a local directory with the engine it doesn't belong to is
+  `ErrorKind::Config`: the setting is what has to change. `is_permanent` still says
+  `true`.
 
 ### New APIs
 
