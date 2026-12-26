@@ -19,6 +19,7 @@ use crate::clock::now_ms;
 use crate::collection::Collection;
 use crate::index::SecondaryIndex;
 use crate::naming::ensure_creatable;
+use crate::nesting::may_create;
 use crate::payload::encode;
 use anyhow::Result;
 use serde::Serialize;
@@ -200,6 +201,9 @@ pub async fn put_with_index<T: Serialize, P: Serialize>(
     let row_key = row.collection.key(row.name)?;
     if row.expected_etag.is_none() {
         ensure_creatable(backend, &row_key, row.name, "entity name").await?;
+        if row.collection.may_nest(row.name) && may_create(backend, &row_key).await? == Cas::Conflict {
+            return Ok(BatchOutcome::Conflict);
+        }
     }
     let row_sealed = cipher.seal(&row_key, &encode(&row_key, row.value)?, CompressionStrategy::None)?;
 

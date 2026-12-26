@@ -147,6 +147,10 @@ impl Backend for RequestCache {
         self.inner.as_spool()
     }
 
+    async fn hides_nested_keys(&self) -> Result<bool> {
+        self.inner.hides_nested_keys().await
+    }
+
     fn evict(&self, key: &str) {
         // Below first, or a `get` in between would memoize the old entry again.
         self.inner.evict(key);

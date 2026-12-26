@@ -9,6 +9,7 @@ use crate::collection::{Archived, Collection, CreatedAt, StoredTimes, Tombstone}
 use crate::error::ErrorKind;
 use crate::history_times::TimeRecord;
 use crate::naming::validate_path;
+use crate::nesting::may_create;
 use crate::payload::{get_record, open_record};
 use crate::record_keys::{self, Layout, Read, RecordKey, Whose, hashed_prefix};
 use crate::tombstones::{self, Filed};
@@ -58,6 +59,7 @@ pub(super) fn hashed_times(view: &Collection, keys: Vec<String>) -> HashSet<Stri
 /// there when the backup was taken, next to the live entry, and stays.
 pub(super) async fn restore_one_entity(ctx: &RestoreCtx<'_>, name: &str, plain: &[u8]) -> Result<()> {
     let dest_key = ctx.collection.key(name)?;
+    refuse_unlisted(ctx, name).await?;
     let resealed = ctx.dest_cipher.seal(&dest_key, plain, CompressionStrategy::None)?;
     let mut creation = None;
     if ctx.includes_times {
@@ -85,6 +87,16 @@ pub(super) async fn restore_one_entity(ctx: &RestoreCtx<'_>, name: &str, plain: 
         removed
             .await
             .with_context(|| format!("removing {}, whose entry was restored", filed.key))?;
+    }
+    Ok(())
+}
+
+/// Fails if restoring `name` would create an entry that the destination leaves out of its
+/// listings, see [`crate::nesting`].
+pub(super) async fn refuse_unlisted(ctx: &RestoreCtx<'_>, name: &str) -> Result<()> {
+    if ctx.collection.may_nest(name) {
+        // One that is there already is only written over.
+        let _ = may_create(ctx.dest_backend, &ctx.collection.key(name)?).await?;
     }
     Ok(())
 }

@@ -8,6 +8,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{Collection, CreatedAt, HistoryTimestamp, StoredTimes, Tombstone};
 use crate::naming::validate_segment;
+use crate::nesting::{ENTRY_SUFFIX, ensure_listed, may_nest, warn_if_hidden};
 use crate::payload::{list_all_keys, open_record, put_json};
 use crate::record_format::RecordFormat;
 use crate::record_keys::{self, Layout, RecordKey, needs_hashed};
@@ -54,11 +55,24 @@ async fn copy_object(
     Ok(true)
 }
 
+/// Fails, as an engine does that has no room for `key` next to others, if the store may
+/// not list what the backup has of `name` there: a backup is only read by listing it.
+async fn refuse_unlisted(backend: &dyn Backend, key: &str, name: &str) -> Result<()> {
+    if may_nest("", name, ENTRY_SUFFIX) {
+        ensure_listed(backend, key).await?;
+    }
+    Ok(())
+}
+
 /// Writes `plain`, the value of the live entry `name`, to the backup. Returns the key it
 /// is at.
 async fn write_entry(dest: (&dyn Backend, &Cipher), view: &Collection, name: &str, plain: Vec<u8>) -> Result<String> {
     let usual = RecordKey::new(&format!("{}/", view.prefix), name, Layout::Usual);
-    match usual.run(write_plain(dest, &usual.key, &plain)).await {
+    let written = async {
+        refuse_unlisted(dest.0, &usual.key, name).await?;
+        write_plain(dest, &usual.key, &plain).await
+    };
+    match usual.run(written).await {
         Err(error) if needs_hashed(name, &error) => write_long_entry(dest, view, name, plain).await,
         written => written.map(|()| usual.key),
     }
@@ -80,7 +94,11 @@ async fn write_about<T: Serialize>(
 ) -> Result<String> {
     let usual = RecordKey::new(prefix, name, Layout::Usual);
     let stored = usual.stored(value);
-    match usual.run(write_record(dest, &usual.key, &stored)).await {
+    let written = async {
+        refuse_unlisted(dest.0, &usual.key, name).await?;
+        write_record(dest, &usual.key, &stored).await
+    };
+    match usual.run(written).await {
         Err(error) if needs_hashed(name, &error) => {
             let hashed = RecordKey::new(prefix, name, Layout::Hashed);
             write_record(dest, &hashed.key, &hashed.stored(value)).await?;
@@ -115,7 +133,10 @@ async fn write_tombstone(
     };
     let usual = format!("{}/.deleted/{name}.json", view.prefix);
     let hashed = tombstones::long_name_backup_key(view, &name);
-    let written = write_record(dest, &usual, &tombstone);
+    let written = async {
+        refuse_unlisted(dest.0, &usual, &name).await?;
+        write_record(dest, &usual, &tombstone).await
+    };
     match or_at_second_key(usual.clone(), hashed.clone(), written).await {
         Err(error) if needs_hashed(&name, &error) => {
             write_record(dest, &hashed, &Tombstone { name, ..tombstone }).await?;
@@ -254,6 +275,8 @@ async fn copy_collection(
     {
         return Err(already_used(backup_id, &collection.prefix));
     }
+
+    warn_if_hidden(src_backend, "this backup").await;
 
     let src = (src_backend, src_cipher);
     let dest = (dest_backend, dest_cipher);

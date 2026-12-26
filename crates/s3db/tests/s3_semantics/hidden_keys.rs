@@ -1,0 +1,485 @@
+//! A store that leaves an object below another one's key out of its listings. An entry
+//! nothing lists is one that no backup has and whose key `forget_key` would let go of.
+
+use super::*;
+use s3db::backup::{
+    BackupOptions, BlobSource, Destination, RestoreOptions, Source, backup_blobs, backup_collection, restore_blobs,
+    restore_collection,
+};
+use s3db::{DeleteOutcome, LocalBackend, MultiIndex, Update};
+
+const NOTES: Collection = Collection::new("notes");
+/// `a` and `a.json/b` have separate directories here, but not the records about them.
+const REPOS: Collection = Collection::new_with_suffix("repos", "/.conf/config.json");
+const PLAIN: Collection = Collection::new_with_suffix("plain", ".cfg");
+const BARE: Collection = Collection::new_with_suffix("some/bare", "");
+const FILES: Blob = Blob::new("files");
+const BY_FILE: MultiIndex = MultiIndex::new("idx", "file", Segment::Raw);
+
+fn cipher() -> Cipher {
+    Cipher::from_key(&[7; 32], CipherAlgorithm::default())
+}
+
+fn add_one(value: &mut u32) -> anyhow::Result<Update> {
+    *value += 1;
+    Ok(Update::Write)
+}
+
+fn probes(fake: &Fake) -> usize {
+    fake.count("PUT .conf/s3-delete-probe/")
+}
+
+/// Refused because the store can't list it, and not for anything else.
+#[track_caller]
+fn assert_refused<T: std::fmt::Debug>(result: anyhow::Result<T>) {
+    let error = result.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
+    assert!(format!("{error:#}").contains("out of its listings"), "{error:#}");
+}
+
+/// The fake against what MinIO `RELEASE.2025-09-07T16-13-09Z` answered.
+#[tokio::test]
+async fn the_fake_hides_what_minio_does() {
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    for key in ["r/a", "r/a/b", "r/a/x/y", "r/a/x/y/z", "s/a/b"] {
+        fake.store(key, b"v");
+    }
+    for (prefix, listed) in [
+        ("r/", vec!["r/a"]),
+        ("r/a", vec!["r/a"]),
+        ("r/a/", vec![]),
+        ("r/a/b", vec![]),
+        ("r/a/x", vec![]),
+        ("r/a/x/", vec!["r/a/x/y"]),
+        ("r/a/x/y/", vec![]),
+        ("s/", vec!["s/a/b"]),
+    ] {
+        let keys: Vec<String> = s3.list_prefix(prefix).await.unwrap().into_iter().map(|e| e.0).collect();
+        assert_eq!(keys, listed, "{prefix}");
+    }
+}
+
+#[tokio::test]
+async fn an_entry_that_would_not_be_listed_is_not_created() {
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let (s3, cipher) = (s3.as_ref(), &cipher());
+    assert_eq!(NOTES.put(s3, cipher, "par", &1u32, None).await.unwrap(), Cas::Ok);
+    assert_eq!(probes(&fake), 0, "no name asked for it");
+    let before = fake.keys();
+
+    // Whether the other entry exists or not: it may be created at the same time.
+    for name in ["par.json/kid", "none.json/kid", "a/none.json/b/c"] {
+        assert_refused(NOTES.put(s3, cipher, name, &1u32, None).await);
+        assert_refused(NOTES.update(s3, cipher, name, add_one).await);
+        assert_refused(FILES.put(s3, cipher, name, b"body", None).await);
+        assert_refused(BY_FILE.add_member(s3, cipher, "v", name).await);
+        assert_refused(REPOS.put(s3, cipher, name, &1u32, None).await);
+    }
+    assert_refused(PLAIN.put(s3, cipher, "par.cfg/kid", &1u32, None).await);
+    // Without a suffix, any entry can be above another.
+    assert_refused(BARE.put(s3, cipher, "a/b", &1u32, None).await);
+    let below = Collection::new_owned("notes/par.json".to_string());
+    assert_refused(below.put(s3, cipher, "kid", &1u32, None).await);
+
+    assert_eq!(fake.keys(), before);
+    assert_eq!(probes(&fake), 2, "one probe, of two objects, for all of them");
+}
+
+#[tokio::test]
+async fn a_transaction_that_would_create_one_writes_nothing() {
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let (s3, cipher) = (s3.as_ref(), &cipher());
+    let accounts = Collection::new(".conf/accounts");
+    let entries = [
+        NOTES.key("par.json/kid").unwrap(),
+        accounts.key("par.json/kid").unwrap(),
+    ];
+    for key in entries {
+        let ops = vec![
+            TxnOp::create("notes/a.json".to_string(), &1u32).unwrap(),
+            TxnOp::create(key.clone(), &1u32).unwrap(),
+        ];
+        assert_refused(txn::run(s3, cipher, ops).await);
+        assert_refused(run_update(s3, cipher, vec![UpdateOp::create(key, &1u32).unwrap()]).await);
+    }
+    let member = BY_FILE.add_op("v", "par.json/kid", &()).unwrap();
+    assert_refused(txn::run(s3, cipher, vec![member]).await);
+    let member = BY_FILE.put_op("v", "par.json/kid", &(), None).unwrap();
+    assert_refused(run_update(s3, cipher, vec![member]).await);
+    assert!(fake.keys().is_empty(), "{:?}", fake.keys());
+}
+
+/// None of these can be below an entry, though parts of their keys end in `.json`.
+#[tokio::test]
+async fn other_names_with_json_in_them_are_as_good_as_ever() {
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let (s3, cipher) = (s3.as_ref(), &cipher());
+    for collection in [NOTES, REPOS, Collection::new("data.json")] {
+        for name in ["a.json", "b/a.json", "a.jsonl/b"] {
+            assert_eq!(collection.put(s3, cipher, name, &1u32, None).await.unwrap(), Cas::Ok);
+            let (_, etag) = collection.get::<u32>(s3, cipher, name).await.unwrap();
+            let put = collection.put(s3, cipher, name, &2u32, etag.as_deref()).await;
+            assert_eq!(put.unwrap(), Cas::Ok);
+        }
+        assert_eq!(collection.list_names(s3).await.unwrap().len(), 3);
+    }
+    assert_eq!(BARE.put(s3, cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
+    BY_FILE.add_member(s3, cipher, "a.json", "ana").await.unwrap();
+    let ops = vec![
+        BY_FILE.add_op("a.json", "bo", &()).unwrap(),
+        TxnOp::create(REPOS.key("c.json").unwrap(), &1u32).unwrap(),
+    ];
+    assert_eq!(txn::run(s3, cipher, ops).await.unwrap(), Cas::Ok);
+    assert_eq!(BY_FILE.members(s3, cipher, "a.json").await.unwrap(), ["ana", "bo"]);
+    assert_eq!(probes(&fake), 0);
+}
+
+#[tokio::test]
+async fn a_store_that_lists_everything_takes_them_all() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    let (s3, cipher) = (s3.as_ref(), &cipher());
+    for name in ["par.json/kid", "par", "par.json/kid.json/x"] {
+        assert_eq!(NOTES.put(s3, cipher, name, &1u32, None).await.unwrap(), Cas::Ok);
+    }
+    let listed = NOTES.list_names(s3).await.unwrap();
+    assert_eq!(listed, ["par", "par.json/kid", "par.json/kid.json/x"]);
+    assert_eq!(probes(&fake), 2);
+    assert!(
+        !fake.keys().iter().any(|key| key.contains("probe")),
+        "{:?}",
+        fake.keys()
+    );
+}
+
+/// Stores the entry as an earlier version did.
+async fn store_nested(s3: &dyn Backend, cipher: &Cipher, value: u32) {
+    let key = NOTES.key("par.json/kid").unwrap();
+    assert_eq!(put_json(s3, &key, &value, None, cipher).await.unwrap(), Cas::Ok);
+}
+
+#[tokio::test]
+async fn one_already_stored_can_still_be_written_and_deleted() {
+    let (_fake, s3) = Fake::start_with(Endpoint::HidesNested, "allow_unconditional_delete = true").await;
+    let (s3, cipher) = (s3.as_ref(), &cipher());
+    store_nested(s3, cipher, 1).await;
+    let name = "par.json/kid";
+    assert_eq!(NOTES.put(s3, cipher, name, &9u32, None).await.unwrap(), Cas::Conflict);
+    let (value, etag) = NOTES.get::<u32>(s3, cipher, name).await.unwrap();
+    assert_eq!(value, Some(1));
+    let put = NOTES.put(s3, cipher, name, &2u32, etag.as_deref()).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+    assert_eq!(NOTES.update(s3, cipher, name, add_one).await.unwrap(), 3);
+
+    assert_eq!(NOTES.delete(s3, cipher, name).await.unwrap(), PurgeState::Purged);
+    // It would be a new one, as hidden as the first.
+    assert_refused(NOTES.restore::<u32>(s3, cipher, name).await);
+}
+
+#[tokio::test]
+async fn a_key_is_not_forgotten_where_an_entry_may_be_hidden() {
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let s3 = s3.as_ref();
+    let mut ring = get_or_create_keyring(s3, "p1", &HashMap::new()).await.unwrap();
+    let old = ring.active_key_id().to_string();
+    let cipher = ring.cipher().unwrap();
+    assert_eq!(NOTES.put(s3, &cipher, "par", &1u32, None).await.unwrap(), Cas::Ok);
+    store_nested(s3, &cipher, 7).await;
+    rotate(s3, &mut ring, "p2").await.unwrap();
+    // Neither of them sees the hidden one.
+    assert!(reencrypt(s3, &ring, u64::MAX).await.unwrap().is_complete());
+
+    let error = forget_key(s3, &ring, &old).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Refused);
+    let message = format!("{error:#}");
+    for part in ["listings", "scan_key_usage", "forget_key_unchecked"] {
+        assert!(message.contains(part), "{message}");
+    }
+    let ring = get_or_create_keyring(s3, "p2", &HashMap::from([(old, "p1".to_string())]))
+        .await
+        .unwrap();
+    let hidden = NOTES.get::<u32>(s3, &ring.cipher().unwrap(), "par.json/kid").await;
+    assert_eq!(hidden.unwrap().0, Some(7));
+    assert!(
+        !fake.keys().iter().any(|key| key.contains("probe")),
+        "{:?}",
+        fake.keys()
+    );
+}
+
+/// What isn't known is neither taken for safe nor remembered.
+#[tokio::test]
+async fn an_answer_that_did_not_come_is_not_taken_for_a_good_one() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    let s3 = s3.as_ref();
+    let mut ring = get_or_create_keyring(s3, "p1", &HashMap::new()).await.unwrap();
+    let old = ring.active_key_id().to_string();
+    rotate(s3, &mut ring, "p2").await.unwrap();
+    let cipher = ring.cipher().unwrap();
+    let before = fake.keys();
+    let fail_the_listing = || {
+        // Every attempt of the SDK's.
+        for _ in 0..4 {
+            fake.next("GET ", Mishap::Fail);
+        }
+    };
+
+    fail_the_listing();
+    let error = NOTES.put(s3, &cipher, "a.json/b", &1u32, None).await.unwrap_err();
+    assert!(format!("{error:#}").contains("couldn't tell"), "{error:#}");
+    fail_the_listing();
+    let error = forget_key(s3, &ring, &old).await.unwrap_err();
+    assert!(format!("{error:#}").contains("not forgetting"), "{error:#}");
+    assert_eq!(fake.keys(), before);
+
+    assert_eq!(NOTES.put(s3, &cipher, "a.json/b", &1u32, None).await.unwrap(), Cas::Ok);
+    reencrypt(s3, &ring, u64::MAX).await.unwrap();
+    forget_key(s3, &ring, &old).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_listing_without_either_object_tells_nothing() {
+    let (_fake, s3) = Fake::start(Endpoint::ListsNothing).await;
+    assert!(s3.hides_nested_keys().await.is_err());
+    assert!(
+        NOTES
+            .put(s3.as_ref(), &cipher(), "a.json/b", &1u32, None)
+            .await
+            .is_err()
+    );
+}
+
+/// A decorator from before `hides_nested_keys`, which it doesn't forward.
+#[derive(Debug)]
+struct External(Arc<dyn Backend>);
+
+#[async_trait::async_trait]
+impl Backend for External {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    async fn get(&self, key: &str) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+        self.0.get(key).await
+    }
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> anyhow::Result<Cas> {
+        self.0.put_cas(key, body, expected_etag).await
+    }
+    async fn delete(&self, key: &str) -> anyhow::Result<DeleteOutcome> {
+        self.0.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> anyhow::Result<DeleteOutcome> {
+        self.0.delete_many(keys).await
+    }
+    async fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        self.0.list_prefix(prefix).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> anyhow::Result<Vec<u8>> {
+        self.0.get_range(key, offset, len).await
+    }
+}
+
+fn local(root: &Path, engine: LocalEngine) -> Arc<dyn Backend> {
+    let params = LocalParams::new(root.to_string_lossy().into_owned(), engine);
+    Arc::new(LocalBackend::new(&params))
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn a_decorator_that_does_not_forward_the_question_gets_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    for (inner, hides) in [
+        (Fake::start(Endpoint::HidesNested).await.1, true),
+        (Fake::start(Endpoint::Aws).await.1, false),
+        (local(&dir.path().join("redb"), LocalEngine::Redb), false),
+        // Which can't have both.
+        (local(&dir.path().join("files"), LocalEngine::Files), false),
+    ] {
+        let external = External(inner);
+        assert_eq!(external.hides_nested_keys().await.unwrap(), hides);
+        let left = external.list_prefix(".conf/s3-delete-probe/").await.unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        let stacked = retrying(Arc::new(external));
+        let put = NOTES.put(&stacked, &cipher(), "a.json/b", &1u32, None).await;
+        if hides {
+            assert_refused(put);
+        } else {
+            assert_eq!(put.unwrap(), Cas::Ok);
+        }
+    }
+}
+
+/// The whole stack an application gets, spool and caches included: one probe for all.
+#[tokio::test]
+async fn the_resilience_stack_asks_the_driver_once() {
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let dir = tempfile::tempdir().unwrap();
+    let stack = spooling(s3, dir.path());
+    for name in ["a.json/b", "a.json/c"] {
+        assert_refused(NOTES.put(stack.backend.as_ref(), &cipher(), name, &1u32, None).await);
+    }
+    assert_eq!(probes(&fake), 2);
+    assert!(fake.keys().is_empty(), "{:?}", fake.keys());
+}
+
+/// Both entries, with their creation times and a tombstone of such a name.
+async fn fill(backend: &dyn Backend, cipher: &Cipher) {
+    for (name, value) in [("par", 1u32), ("par.json/kid", 2), ("gone", 3), ("gone.json/kid", 4)] {
+        assert_eq!(NOTES.put(backend, cipher, name, &value, None).await.unwrap(), Cas::Ok);
+        let put = FILES.put(backend, cipher, name, name.as_bytes(), None).await;
+        assert_eq!(put.unwrap(), Cas::Ok);
+    }
+    for name in ["gone", "gone.json/kid"] {
+        assert_eq!(NOTES.delete(backend, cipher, name).await.unwrap(), PurgeState::Purged);
+    }
+}
+
+#[tokio::test]
+async fn a_backup_kept_in_such_a_store_has_every_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = local(&dir.path().join("from"), LocalEngine::Redb);
+    let to = local(&dir.path().join("to"), LocalEngine::Redb);
+    let (_fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let cipher = Arc::new(cipher());
+    fill(from.as_ref(), &cipher).await;
+
+    let source = Source::new(from.as_ref(), &cipher);
+    let kept = Destination::new(s3.as_ref(), &cipher);
+    // An id that ends in `.json` is no reason to refuse.
+    let id = "day.json";
+    let manifest = backup_collection(source, kept, &NOTES, id, BackupOptions::default())
+        .await
+        .unwrap();
+    assert_eq!((manifest.entity_count, manifest.tombstone_count), (2, 2));
+    let blobs = backup_blobs(BlobSource::new(&from, &cipher), kept, &FILES, id)
+        .await
+        .unwrap();
+    assert_eq!(blobs.entity_count, 4);
+
+    let kept = Source::new(s3.as_ref(), &cipher);
+    let back = Destination::new(to.as_ref(), &cipher);
+    restore_collection(kept, back, &NOTES, id, RestoreOptions::default())
+        .await
+        .unwrap();
+    restore_blobs(
+        BlobSource::new(&s3, &cipher),
+        back,
+        &FILES,
+        id,
+        RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
+    for (name, value) in [("par", 1), ("par.json/kid", 2)] {
+        assert_eq!(
+            NOTES.get::<u32>(to.as_ref(), &cipher, name).await.unwrap().0,
+            Some(value)
+        );
+        assert!(
+            NOTES.created_at(to.as_ref(), &cipher, name).await.unwrap().is_some(),
+            "{name}"
+        );
+        assert_eq!(FILES.get(&to, &cipher, name).await.unwrap().0.unwrap(), name.as_bytes());
+    }
+    NOTES
+        .restore::<u32>(to.as_ref(), &cipher, "gone.json/kid")
+        .await
+        .unwrap();
+    assert_eq!(
+        NOTES.get::<u32>(to.as_ref(), &cipher, "gone.json/kid").await.unwrap().0,
+        Some(4)
+    );
+}
+
+#[tokio::test]
+async fn a_restore_that_would_hide_an_entry_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = local(dir.path(), LocalEngine::Redb);
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let cipher = Arc::new(cipher());
+    fill(from.as_ref(), &cipher).await;
+    let (source, here) = (
+        Source::new(from.as_ref(), &cipher),
+        Destination::new(from.as_ref(), &cipher),
+    );
+    backup_collection(source, here, &NOTES, "one", BackupOptions::default())
+        .await
+        .unwrap();
+    backup_blobs(BlobSource::new(&from, &cipher), here, &FILES, "one")
+        .await
+        .unwrap();
+
+    let to = Destination::new(s3.as_ref(), &cipher);
+    assert_refused(restore_collection(source, to, &NOTES, "one", RestoreOptions::default()).await);
+    let blobs = BlobSource::new(&from, &cipher);
+    assert_refused(restore_blobs(blobs, to, &FILES, "one", RestoreOptions::default()).await);
+    assert!(fake.keys().is_empty(), "{:?}", fake.keys());
+}
+
+/// The message of every warning about listings.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<String>>>);
+
+struct Message(String);
+
+impl tracing::field::Visit for Message {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "s3db::nesting" && *metadata.level() == tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        self.0.lock().unwrap().push(message.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// They do what they can, and say that it may not be everything, also when that isn't known.
+#[tokio::test]
+async fn whatever_goes_by_a_listing_warns_that_it_may_not_be_whole() {
+    for (endpoint, said) in [
+        (Endpoint::HidesNested, Some("leaves objects below")),
+        (Endpoint::ListsNothing, Some("couldn't tell")),
+        (Endpoint::Aws, None),
+    ] {
+        let warnings = Warnings::default();
+        let _guard = tracing::subscriber::set_default(warnings.clone());
+        let (_fake, s3) = Fake::start(endpoint).await;
+        let ring = get_or_create_keyring(s3.as_ref(), "p1", &HashMap::new()).await.unwrap();
+        let cipher = Arc::new(ring.cipher().unwrap());
+        let here = Destination::new(s3.as_ref(), &cipher);
+
+        reencrypt(s3.as_ref(), &ring, u64::MAX).await.unwrap();
+        let source = Source::new(s3.as_ref(), &cipher);
+        backup_collection(source, here, &NOTES, "one", BackupOptions::default())
+            .await
+            .unwrap();
+        backup_blobs(BlobSource::new(&s3, &cipher), here, &FILES, "one")
+            .await
+            .unwrap();
+        let keep = |value: u32| Ok(s3db::Rewrite::Write(value));
+        let _ = s3db::migrate::migrate_entries(s3.as_ref(), &cipher, &NOTES, 1, "one", keep)
+            .await
+            .unwrap();
+        let _ = s3db::migrate::migrate_history(s3.as_ref(), &cipher, &NOTES, 1, "one", keep)
+            .await
+            .unwrap();
+
+        let warnings = warnings.0.lock().unwrap();
+        assert_eq!(warnings.len(), if said.is_some() { 5 } else { 0 }, "{warnings:?}");
+        let said = said.unwrap_or_default();
+        assert!(warnings.iter().all(|warning| warning.contains(said)), "{warnings:?}");
+    }
+}

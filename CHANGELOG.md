@@ -45,6 +45,20 @@ differently. The sections further down give the detail.
 7. If your code builds or matches enum variants with named fields (`EncryptionMode::Enabled`,
    `CacheBacking::Disk`, `BatchOp::Put` and others), change it to their constructors and to
    patterns with `..`: the table is in Compile errors, under "Types and attributes".
+8. On MinIO, look for hidden entries before you next forget a key: those with a name such
+   as `par.json/kid`, that is, with a part before a `/` that ends in `.json` or in the
+   suffix of the collection. MinIO stops listing them once `par` exists, so no backup,
+   migration or `reencrypt` has seen them. If a key was forgotten already, they can only
+   be opened with a copy of `.conf/encryption.json` from before. Only MinIO's disks tell
+   which there are. Give this the directory of the bucket on every drive:
+
+   ```sh
+   find /mnt/drive*/my-bucket -name xl.meta -printf '%P\n' | sed 's|/xl.meta$||' | sort -u |
+     awk '{ seen[$0] } END { for (key in seen) { above = key
+       while (sub("/[^/]*$", "", above)) if (above in seen) { print key; break } } }'
+   ```
+
+   Read each entry with its name, write it under another and delete it.
 
 `compat::check` (`s3db-inspect compat check`) reads a bucket, writes nothing and says what
 older releases left in it and what that asks for.
@@ -364,6 +378,14 @@ to the struct, with its visibility and named after it: `UserIndexes` for `User`.
 
 These compile and then do something else. Check each one that applies.
 
+**On MinIO**
+
+- `key_rotation::forget_key` always refuses, with `ErrorKind::Refused`. Run
+  `scan_key_usage`, look for hidden entries (point 8 of "Before you upgrade") and call
+  `forget_key_unchecked`.
+- New entries, blobs and index members with a name such as `par.json/kid` are refused.
+  See Security for both.
+
 **Configuration and defaults**
 
 - The duration keys are named after their unit, and the config types reject keys they
@@ -498,6 +520,26 @@ These compile and then do something else. Check each one that applies.
 - `s3db-local-migrate --dry-run` reads every object and fails if one can't be read.
 
 ### Security
+
+- MinIO: an entry could be lost for good, without a warning, by rotating the key. MinIO
+  stores an object below another one's key (`par.json/kid.json` next to `par.json`,
+  whichever came first) and leaves it out of every listing. `reencrypt` said it was
+  complete, `forget_key` dropped the key that entry needed, and backups and migrations
+  were without it. Whoever can choose names could bring it about. On a store that does this:
+  - Creating an entry whose name has a part before a `/` that ends in `.json`, or in the
+    suffix of its collection, is `ErrorKind::Refused`, and writes nothing. So is a restore
+    with such a name, a blob, a member of a `MultiIndex` and a transaction that creates
+    one, and any new entry of a collection whose prefix has such a part other than its first.
+    Entries already stored can still be read, overwritten and deleted.
+  - `forget_key` is `ErrorKind::Refused`, as nothing can tell whether the bucket has such
+    entries from before. `forget_key_unchecked` is the way out, once you have looked.
+  - `reencrypt`, `backup_collection`, `backup_blobs`, `migrate_entries` and
+    `migrate_history` log a warning. A backup kept there has such names at `.by-hash/` keys.
+  - Whether a store does this is found out by trying, once per backend, with five requests
+    under `.conf/s3-delete-probe/`. If that fails, so does what needed to know, except that
+    the calls that only warn go on. Other stores aren't affected, apart from those requests.
+  - Not covered: keys written directly with `Backend::put_cas`, `put_json` or a
+    `WriteCoalescer`. See "Keys on MinIO and RustFS" in the README.
 
 - AES-256-GCM: every stored byte is now authenticated. 12 of the 24 bytes stored as
   nonce were neither used nor checked, so whoever controls the storage could change
@@ -1271,6 +1313,10 @@ These compile and then do something else. Check each one that applies.
 
 ### New APIs
 
+- `Backend::hides_nested_keys` says whether the store leaves an object below another one's
+  key out of its listings, as MinIO does. A backend of your own needs no change: the
+  provided body finds out by trying, on every call. Forward it in a decorator, so that it
+  is only tried once.
 - `LocalBackend::repair_counters` (and `FilesBackend`'s), `files` engine: gives a new
   version, one that no etag from before has, to every object whose version counter
   (`.s3dbrev`) is damaged or missing, and repairs `.s3db-etag-floor.s3dbrev`. It changes

@@ -1008,6 +1008,11 @@ impl Backend for FilesBackend {
         self
     }
 
+    /// It refuses the second of them.
+    async fn hides_nested_keys(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
         validate_key(key)?;
         self.check_directory().await?;

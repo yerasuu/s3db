@@ -93,9 +93,11 @@ Neither engine is for a directory shared between machines (NFS and the like).
 - RustFS also refuses empty, `.` and `..` parts and some control characters.
 - MinIO ignores `If-Match` on `DELETE` (seen on RELEASE.2025-10-15); RustFS 1.1.0 honoured it when tried.
 - **MinIO does not list a key that lies below another object's key.** With entries `par` and `par.json/kid` in one
-  collection, listings leave out the second, and so do backups, migrations and `reencrypt`; `forget_key` can then drop
-  a key that entry still needs, and it becomes unreadable. The driver does not check for this: on MinIO, never use a
-  name or prefix that goes through `<another name>.json/` (with a custom suffix, `<name><suffix>/`).
+  collection, listings leave out the second, and so do backups, migrations and `reencrypt`. On a store that does this
+  a new name with a part before a `/` that ends in `.json`, or in the suffix of the collection, is refused
+  (`ErrorKind::Refused`), and `forget_key` always refuses, since an earlier version may have stored one. The drivers
+  find out once, by trying. How to look for hidden entries and what isn't covered:
+  [the README](../../crates/s3db/README.md#keys-on-minio-and-rustfs).
 
 ### `files` engine
 

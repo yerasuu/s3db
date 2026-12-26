@@ -325,6 +325,11 @@ impl Backend for RedbBackend {
         self
     }
 
+    /// A key is only text here.
+    async fn hides_nested_keys(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     fn as_atomic(&self) -> Option<&dyn crate::atomic::AtomicBackend> {
         Some(self)
     }

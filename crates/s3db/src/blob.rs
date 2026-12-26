@@ -48,6 +48,7 @@ use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, UPDATE_BASE_BACKOFF};
 use crate::error::{ErrorKind, UnreadableObject, is_corrupt};
 use crate::naming::{ensure_creatable, validate_path, validate_segment};
+use crate::nesting::{ENTRY_SUFFIX, may_create, may_nest};
 use crate::payload::{
     MAX_OBJECT_BYTES, SweepReport, get_cached_record, get_record_or_default, list_all_keys, open_record, put_json,
     sweep_matching,
@@ -286,6 +287,8 @@ impl Blob {
     /// this would create a blob whose name is longer than 512 bytes. One already
     /// stored under such a name can still be read, overwritten and deleted. Also
     /// when the manifest now stored is damaged: [`Self::delete`] removes that one.
+    /// [`crate::ErrorKind::Refused`] for a new name that the store may leave out of its
+    /// listings, as in a [`crate::Collection`].
     pub async fn put(
         &self,
         backend: &dyn Backend,
@@ -321,6 +324,12 @@ impl Blob {
                 body.len(),
                 self.max_total_bytes
             );
+        }
+        if expected_etag.is_none()
+            && may_nest(&self.prefix, name, ENTRY_SUFFIX)
+            && may_create(backend, &self.manifest_key(name)?).await? == Cas::Conflict
+        {
+            return Ok(Cas::Conflict);
         }
         let part_bytes = self.effective_part_bytes();
         let generation = Self::new_generation()?;

@@ -80,6 +80,7 @@ use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome, as_atomic};
 use crate::backend::{Backend, Cas, is_permanent, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
+use crate::nesting::{key_may_nest, may_create};
 use crate::payload::{
     delete_best_effort, delete_unchanged, ensure_storable, get_record_or_default, list_all_keys, put_json,
 };
@@ -119,18 +120,42 @@ pub struct TxnOp {
     /// Private, so that ops are built with a constructor, which fills it in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     packed: Option<Packed>,
+    /// Whether the key may be below that of another entry, see [`crate::nesting`]. `None`
+    /// if whoever built the op only knew the key. Of no use once the batch is recorded.
+    #[serde(skip)]
+    may_nest: Option<bool>,
 }
 
 impl TxnOp {
     pub fn create<T: Serialize>(key: String, value: &T) -> Result<Self> {
         let (value, packed) = typed_value::split(value)?;
-        Ok(TxnOp { key, value, packed })
+        Ok(TxnOp {
+            key,
+            value,
+            packed,
+            may_nest: None,
+        })
     }
 
     /// The entry of the value `indexed` in a hashed index.
     pub(crate) fn create_entry<T: Serialize>(key: String, indexed: &[u8], value: &T) -> Result<Self> {
         let (value, packed) = typed_value::split_entry(&key, indexed, value)?;
-        Ok(TxnOp { key, value, packed })
+        Ok(TxnOp {
+            key,
+            value,
+            packed,
+            may_nest: None,
+        })
+    }
+
+    /// Says of the key what can't be told from it alone, see [`crate::nesting`].
+    pub(crate) fn with_may_nest(mut self, may_nest: bool) -> Self {
+        self.may_nest = Some(may_nest);
+        self
+    }
+
+    fn may_nest(&self) -> bool {
+        self.may_nest.unwrap_or_else(|| key_may_nest(&self.key))
     }
 }
 
@@ -490,6 +515,12 @@ pub async fn run_with_publisher(
     // nothing could ever roll that record back.
     if ops.iter().any(|op| op.key.is_empty()) {
         crate::error::fail!(InvalidInput, "txn::run: an op has an empty key");
+    }
+
+    for op in &ops {
+        if op.may_nest() && may_create(backend, &op.key).await? == Cas::Conflict {
+            return Ok(Cas::Conflict);
+        }
     }
 
     // A native transaction makes everything below unnecessary -- see

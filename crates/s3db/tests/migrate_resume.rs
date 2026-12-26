@@ -103,6 +103,10 @@ impl Faulty {
 
 #[async_trait::async_trait]
 impl Backend for Faulty {
+    /// So that what it tries isn't counted among the writes.
+    async fn hides_nested_keys(&self) -> Result<bool> {
+        self.inner.hides_nested_keys().await
+    }
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

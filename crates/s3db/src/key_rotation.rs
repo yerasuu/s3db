@@ -54,6 +54,8 @@
 //!    another backend has open or that changed less than a minute ago. If several
 //!    processes share its directory, stop the others over a minute before. Up to here,
 //!    whoever holds the old key can still forge objects that the ring accepts.
+//!    On a store that leaves objects out of its listings, as MinIO does (see
+//!    [`Backend::hides_nested_keys`]), it always refuses.
 //!
 //! What this module deliberately does NOT solve: surviving a process
 //! restart during a rotation's grace window still requires the caller to
@@ -726,7 +728,8 @@ impl KeyUsageReport {
 
 /// Scans every object under `prefix` (`""` for the whole bucket), reporting how
 /// many still need the retired key `key_id`. [`forget_key`] does this itself;
-/// it is for finding out beforehand, or how far along [`reencrypt`] is.
+/// it is for finding out beforehand, or how far along [`reencrypt`] is. It goes by
+/// what the store lists, which isn't everything where [`Backend::hides_nested_keys`].
 ///
 /// Each object is opened with its own key as AAD, the way everything in this
 /// crate is sealed: entries and all the records around them, indexes, blobs,
@@ -870,6 +873,12 @@ pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec
 /// known not to matter), when another process rotated since `ring` was loaded, or when the stored config
 /// doesn't authenticate.
 ///
+/// [`ErrorKind::Refused`], changing nothing, where [`Backend::hides_nested_keys`], as on
+/// MinIO. An entry that an earlier version stored under a name such as `a.json/b` may need
+/// the key there without any listing showing it. Run [`scan_key_usage`], make sure that
+/// the bucket has no such names, which only the disks of the store can tell, and call
+/// [`forget_key_unchecked`]. If the store can't be asked, the error is that one.
+///
 /// Any other error is of the store. The removal isn't queued in the spool, so the key doesn't
 /// go later, but it may be gone already if only the answer was lost: call this again.
 pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> Result<()> {
@@ -878,6 +887,20 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
         return Ok(());
     }
     queue::ensure_empty(backend, key_id).await?;
+    // What goes by a listing can't answer for what the listing leaves out.
+    let hides = backend.hides_nested_keys().await.with_context(|| {
+        format!("not forgetting {key_id}: couldn't tell whether the store lists every object that may need it")
+    })?;
+    if hides {
+        crate::error::fail!(
+            Refused,
+            "refusing to forget {key_id}: this store, as MinIO does, leaves an object below another one's key out of \
+             its listings (`a.json/b.json` next to `a.json`), so an entry stored by an earlier version under a name \
+             such as `a.json/b` may still need the key and nothing here can tell. Run scan_key_usage, check that no \
+             name in the bucket has a part before a \"/\" that ends in \".json\" or in the suffix of its collection, \
+             and then call forget_key_unchecked"
+        );
+    }
     let report = usage_of_stored(backend, ring, key_id, "").await?;
     // Going over the bucket may take long, and a file may have turned up since.
     queue::ensure_empty(backend, key_id).await?;

@@ -21,6 +21,9 @@ use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "s3_semantics/hidden_keys.rs"]
+mod hidden_keys;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Endpoint {
     /// Answers as AWS documents it.
@@ -49,6 +52,12 @@ enum Endpoint {
     /// Requests for a key with more than 255 bytes between slashes, as on
     /// RustFS and MinIO, or with "rejected" in it, fail with this status and code.
     RejectsKeys(u16, &'static str),
+    /// As MinIO `RELEASE.2025-09-07T16-13-09Z` was seen to do: it stores a key below
+    /// another object's and reads it back, but leaves it out of every listing, unless the
+    /// prefix goes through a directory below that object. `If-Match` on `DELETE` is ignored.
+    HidesNested,
+    /// Listings are empty, whatever is stored.
+    ListsNothing,
     /// Every key of a batch delete fails with this code.
     KeyErrors(&'static str),
 }
@@ -227,7 +236,7 @@ impl Fake {
         let stored = self.objects.lock().unwrap().get(&request.key).cloned();
         let current = stored.as_ref().map(|(_, version)| etag(*version));
         let if_match = match (self.endpoint, request.method.as_str()) {
-            (Endpoint::DeletesAnyway, "DELETE") => None,
+            (Endpoint::DeletesAnyway | Endpoint::HidesNested, "DELETE") => None,
             _ => request.headers.get("if-match"),
         };
         match request.method.as_str() {
@@ -301,6 +310,11 @@ impl Fake {
         let rest: Vec<&String> = keys
             .iter()
             .filter(|key| key.as_str() > after && key.starts_with(prefix))
+            .filter(|key| match self.endpoint {
+                Endpoint::HidesNested => !is_hidden(&keys, key, prefix),
+                Endpoint::ListsNothing => false,
+                _ => true,
+            })
             .collect();
         let listed = &rest[..page.min(rest.len())];
         let truncated = listed.len() < rest.len();
@@ -325,6 +339,15 @@ impl Fake {
             body: body.into_bytes(),
         }
     }
+}
+
+/// MinIO walks the directory `prefix` ends in and doesn't go into the ones of objects,
+/// itself included.
+fn is_hidden(keys: &[String], key: &str, prefix: &str) -> bool {
+    let walked = prefix.rfind('/').map_or("", |end| &prefix[..end]);
+    key.match_indices('/')
+        .map(|(end, _)| &key[..end])
+        .any(|above| above.len() >= walked.len() && keys.iter().any(|key| key == above))
 }
 
 fn etag(version: usize) -> String {

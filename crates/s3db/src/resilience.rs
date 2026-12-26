@@ -347,6 +347,10 @@ impl Backend for MeteredBackend {
         self.inner.as_spool()
     }
 
+    async fn hides_nested_keys(&self) -> Result<bool> {
+        self.inner.hides_nested_keys().await
+    }
+
     fn evict(&self, key: &str) {
         self.inner.evict(key);
     }
@@ -714,6 +718,10 @@ impl Backend for RetryBackend {
 
     fn as_spool(&self) -> Option<&crate::spool::SpooledBackend> {
         self.inner.as_spool()
+    }
+
+    async fn hides_nested_keys(&self) -> Result<bool> {
+        self.run(|| self.inner.hides_nested_keys()).await
     }
 
     fn evict(&self, key: &str) {
@@ -1099,6 +1107,10 @@ impl Backend for ThrottledBackend {
 
     fn as_spool(&self) -> Option<&crate::spool::SpooledBackend> {
         self.inner.as_spool()
+    }
+
+    async fn hides_nested_keys(&self) -> Result<bool> {
+        self.guarded(&self.writes, self.inner.hides_nested_keys()).await
     }
 
     fn evict(&self, key: &str) {

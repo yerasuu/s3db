@@ -78,11 +78,40 @@ bytes, since `.json` follows it. The same goes for an index value that ends its 
 the server couldn't be reached is later set aside in `rejected` (see `spool` below). RustFS also turns down empty, `.`
 and `..` parts and some control characters.
 
-**MinIO doesn't list a key that lies below another object's key**, although it stores it and reads it back. With the
-entries `par` and `par.json/kid` in one collection, whichever is written first, `list_names` leaves out the second.
-So does everything that goes by listings, backups, `migrate` and `reencrypt` among them: `forget_key` can then drop
-the key that entry still needs, and it can't be opened any more. s3db doesn't check for this on the `s3` driver, so
-don't use a name, or a collection prefix, that goes through `<another name>.json/`. RustFS lists both.
+**MinIO doesn't list a key that lies below another object's key**, although it stores it and reads it back
+(RELEASE.2025-09-07, with one drive and with four). With `par.json` and `par.json/kid.json` in a bucket, whichever is
+written first, every listing leaves out the second. Whatever goes by listings then misses that entry: backups,
+migrations and `reencrypt`, after which `forget_key` used to drop the key it still needs. So on a store that does this:
+
+- **Creating such an entry is refused** (`ErrorKind::Refused`, nothing written): one whose name has a part before a `/`
+  that ends in `.json`, or in the suffix of its collection, such as `par.json/kid`, whether `par` exists or not. That
+  covers `Collection`, `Entity`, `Blob`, the members of a `MultiIndex`, `txn::run`, `run_update` and restores, and also
+  a collection or blob prefix with such a part other than its first, such as `notes/par.json`. Entries already stored
+  can be read, overwritten and deleted, but not restored after that. A backup kept there has such names under the hash
+  of the name.
+- **`forget_key` always refuses**, since nothing can tell whether there is a hidden entry from before. `reencrypt`,
+  backups and migrations log a warning. To drop a key: run `scan_key_usage`, look for hidden entries as below, and call
+  `forget_key_unchecked`.
+
+`s3` and `r2` find out once per backend, the first time such a name is created, or one of those calls is made: they
+write two small objects under `.conf/s3-delete-probe/`, list them and remove them, five requests in all. If that fails,
+so does the creation or `forget_key`. AWS S3 and RustFS list both keys, and nothing changes there.
+
+Only MinIO's disks tell which entries are hidden. This prints their keys; give it the directory of the bucket on every
+drive:
+
+```sh
+find /mnt/drive*/my-bucket -name xl.meta -printf '%P\n' | sed 's|/xl.meta$||' | sort -u |
+  awk '{ seen[$0] } END { for (key in seen) { above = key
+    while (sub("/[^/]*$", "", above)) if (above in seen) { print key; break } } }'
+```
+
+Read each one with the name it has, write it under another, and delete it, all before a key is forgotten.
+
+**Not covered**: keys you write yourself with `Backend::put_cas`, `put_json` or a `WriteCoalescer`, prefixes under
+`.json/` for an index or a `Table`, and a key given to `TxnOp::create` or `UpdateOp::create` for a collection whose
+suffix isn't `.json`. Nor is an entry `par` refused where a `par.json/kid` from an earlier version is, which it hides.
+Don't put a key below `<another key>/`.
 
 Each engine refuses a directory holding the other's data, so switching needs `s3db-local-migrate`. Stop every writer before running it, or writes made meanwhile can be left behind. With `engine = "redb"` several processes, and several backends in one process, can have the directory open and write to it; write transactions take turns. A process running v0.6.3 or older has it to itself: whichever comes second, it or this version, gets an error. That also holds between processes of this version where the filesystem has no byte-range locks or the directory isn't writable. Reads through a cache can miss another process's writes for its TTL.
 

@@ -96,7 +96,8 @@ The steps, in order:
 4. `reencrypt`, again until `is_complete()`, once from every machine that has a spool (pass the backend that
    `build_resilient_backend` returned).
 5. `forget_key`. It refuses while an object, a queued or set-aside write, or an unreadable spool file may still need
-   the key.
+   the key. On MinIO it always refuses, because its listings can leave out an entry that needs the key: see
+   [MinIO and RustFS](configuration-and-backends.md#minio-and-rustfs-through-s3).
 
 Losing a key that something still needs loses that data for good; `forget_key_unchecked` skips every check.
 

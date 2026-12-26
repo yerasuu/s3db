@@ -11,6 +11,7 @@ use crate::lsm::LeaseRecord;
 use crate::migrate::rewrites::prune::prune_reencrypted;
 use crate::migrate::rewrites::{OwedDelete, REWRITES_PER_OBJECT, RecordedAt, all_made_of, store_reencrypted};
 use crate::migrate::{PendingRewrite, digest};
+use crate::nesting::warn_if_hidden;
 use crate::payload::{MAX_OBJECT_BYTES, StoredObject, damaged_body, read_object};
 use crate::record_format::{decode_readable, ensure_known};
 use crate::record_keys::{self, Whose};
@@ -150,6 +151,9 @@ impl ReencryptReport {
 /// replaces a newer one. To them it is one more writer, and an operation that
 /// was in the middle of a read-modify-write may see a conflict.
 ///
+/// An object that the store leaves out of its listings isn't seen, nor in the report. On
+/// a store that does that ([`Backend::hides_nested_keys`]) a warning is logged.
+///
 /// **Resumable by running it again.** No progress is recorded: an object already
 /// under the active key is only read. An error means that the run stopped
 /// there, and what it had rewritten stays rewritten. What it failed to write isn't
@@ -255,6 +259,7 @@ async fn go_over_and_queue(
     max_object_bytes: u64,
     counts: Counts<'_>,
 ) -> Result<ReencryptReport> {
+    warn_if_hidden(backend, "this rewrite").await;
     // Before listing: one delivered from then on isn't in the list.
     let mut queued = queue::look_for(backend, counts).await?;
     let mut report = go_over(backend, target, cipher, max_object_bytes).await?;

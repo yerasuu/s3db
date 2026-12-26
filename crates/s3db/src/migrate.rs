@@ -542,6 +542,7 @@ where
         return Ok(MigrationReport::default());
     }
     stored.ensure_resumable(backend, collection).await?;
+    crate::nesting::warn_if_hidden(backend, "this migration").await;
     let Stored {
         mut state,
         etag: state_etag,
@@ -664,6 +665,7 @@ where
         return Ok(MigrationReport::default());
     }
     stored.ensure_resumable(backend, collection).await?;
+    crate::nesting::warn_if_hidden(backend, "this migration").await;
     let Stored {
         mut state,
         etag: state_etag,

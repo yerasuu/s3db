@@ -59,9 +59,10 @@
 //!
 //! MinIO also leaves out of its listings a key below another object's key
 //! (`p/par.json/kid.json` next to `p/par.json`), though it stores it and reads it
-//! back. This driver doesn't check for that, so an application on MinIO has to
-//! avoid such names: whatever goes by listings misses them, and
-//! [`crate::key_rotation::forget_key`] can then drop a key they still need.
+//! back. [`Backend::hides_nested_keys`] finds that out, once for each [`S3Backend`],
+//! with two objects under `.conf/s3-delete-probe/`, and where it is so this crate
+//! refuses to create an entry with such a name, and [`crate::key_rotation::forget_key`]
+//! refuses too. [`Backend::put_cas`] doesn't look: don't write such keys with it.
 
 #[cfg(feature = "streaming")]
 mod upload;
@@ -139,6 +140,8 @@ pub struct S3Backend {
     spool_owner: String,
     /// Whether `DELETE` honours `If-Match` here, once a probe has told.
     conditional_delete: OnceLock<bool>,
+    /// [`Backend::hides_nested_keys`], once a probe has told.
+    hides_nested_keys: OnceLock<bool>,
     /// [`S3Params::allow_unconditional_delete`].
     allow_unconditional_delete: bool,
 }
@@ -154,6 +157,7 @@ impl std::fmt::Debug for S3Backend {
             .field("request_checksum_calculation", &config.request_checksum_calculation())
             .field("response_checksum_validation", &config.response_checksum_validation())
             .field("conditional_delete", &self.conditional_delete)
+            .field("hides_nested_keys", &self.hides_nested_keys)
             .field("allow_unconditional_delete", &self.allow_unconditional_delete)
             .finish_non_exhaustive()
     }
@@ -343,6 +347,7 @@ impl S3Backend {
             bucket: bucket.to_string(),
             spool_owner: spool_owner(endpoint_url, bucket),
             conditional_delete: OnceLock::new(),
+            hides_nested_keys: OnceLock::new(),
             allow_unconditional_delete: false,
         })
     }
@@ -789,6 +794,22 @@ impl Backend for S3Backend {
             // listing is exhausted.
             continuation = Some(self.next_token(prefix, &out, continuation.as_deref())?);
         }
+    }
+
+    /// Asked of the endpoint once. A probe that fails is an error and isn't remembered.
+    async fn hides_nested_keys(&self) -> Result<bool> {
+        if let Some(&known) = self.hides_nested_keys.get() {
+            return Ok(known);
+        }
+        let hides = crate::nesting::probe(self).await?;
+        if self.hides_nested_keys.set(hides).is_ok() && hides {
+            tracing::warn!(
+                target: "s3db::s3",
+                "this S3 endpoint leaves objects below another one's key out of its listings, so names such as \
+                 `a.json/b` are refused and so is forget_key"
+            );
+        }
+        Ok(hides)
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {

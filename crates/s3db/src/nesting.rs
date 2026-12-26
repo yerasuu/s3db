@@ -1,0 +1,149 @@
+//! Stores that hold an object below another one's key and leave it out of their listings,
+//! as MinIO does with `p/par.json/kid.json` next to `p/par.json`, whichever came first and
+//! with any prefix that would match it.
+//!
+//! Everything here that goes over a bucket goes by listings. So
+//! [`crate::key_rotation::forget_key`] would drop the key such an entry still needs, and a
+//! backup would be without it, neither with a sign that anything is missing. Nothing can
+//! ask the store which ones it leaves out.
+//!
+//! Hence the entry is refused, there and nowhere else, and by its name alone. Looking at
+//! what is stored instead would let through two entries created at once, and once the
+//! upper one is there the lower one can't be found any more.
+
+use crate::backend::{Backend, Cas, clash, is_clash};
+use crate::spool::without_replay;
+use anyhow::{Context, Result};
+
+/// What the keys of entries end in unless their collection says otherwise, and those of
+/// the records about them always.
+pub(crate) const ENTRY_SUFFIX: &str = ".json";
+
+/// Below here so that credentials limited to some prefixes need no other for this probe,
+/// and [`crate::compat`] of any release knows what one that was cut short left behind.
+const PROBE_PREFIX: &str = ".conf/s3-delete-probe";
+
+/// Whether an entry of `name` under `prefix` would be below the key another entry can have,
+/// with `suffix` being what the collection ends its keys in.
+pub(crate) fn may_nest(prefix: &str, name: &str, suffix: &str) -> bool {
+    // Nobody's entries are at the root, nor among the backups, where one whose id ends in
+    // `.json` is a directory like any other.
+    let prefix = match prefix.split_once('/') {
+        Some((_, rest)) if !prefix.starts_with(".conf/backups/") => rest,
+        _ => "",
+    };
+    let is_key = |above: &str| above.ends_with(ENTRY_SUFFIX) || above.ends_with(suffix);
+    // Without a suffix any name is a key, but a prefix is what the application chose, and
+    // refusing every entry under it would help nobody.
+    let in_prefix = prefix
+        .split('/')
+        .any(|part| part.ends_with(ENTRY_SUFFIX) || (!suffix.is_empty() && part.ends_with(suffix)));
+    in_prefix || name.match_indices('/').any(|(end, _)| is_key(&name[..end]))
+}
+
+/// [`may_nest`] for a key whose collection isn't known.
+pub(crate) fn key_may_nest(key: &str) -> bool {
+    // Applications have collections there too.
+    let key = key.strip_prefix(".conf/").unwrap_or(key);
+    key.match_indices('/').any(|(end, _)| {
+        let above = &key[..end];
+        above.ends_with(ENTRY_SUFFIX)
+            // No name has a component starting with a dot: `.history/a.json/` is of the entry
+            // `a.json`, and `a.json/.conf/config.json` is that entry under another suffix.
+            && !key[end + 1..].starts_with('.')
+            && !above.split('/').any(|component| component.starts_with('.'))
+    })
+}
+
+/// Call it before creating `key`, for which one of the above is `true`. [`Cas::Conflict`]
+/// if it is there already, and then it must not be written: were it deleted meanwhile,
+/// that would create it.
+///
+/// # Errors
+///
+/// A [`clash`] if the store would leave it out of its listings. Also when that can't be
+/// told.
+pub(crate) async fn may_create(backend: &dyn Backend, key: &str) -> Result<Cas> {
+    let Err(refused) = ensure_listed(backend, key).await else {
+        return Ok(Cas::Ok);
+    };
+    if is_clash(&refused) && backend.get_uncached(key).await?.1.is_some() {
+        return Ok(Cas::Conflict);
+    }
+    Err(refused)
+}
+
+/// [`may_create`] for a key that is of no use where it isn't listed, there already or not.
+pub(crate) async fn ensure_listed(backend: &dyn Backend, key: &str) -> Result<()> {
+    let hides = backend.hides_nested_keys().await;
+    if hides.with_context(|| format!("couldn't tell whether the store would list {key:?}, so it wasn't written"))? {
+        return Err(clash(anyhow::anyhow!(
+            "can't create {key:?}: a part of it before a \"/\" ends as the key of an entry does, and this store, as \
+             MinIO does, leaves an object below another one's key out of its listings, so backups, reencrypt and \
+             forget_key would never see it. Use another name"
+        )));
+    }
+    Ok(())
+}
+
+/// Warns that `what`, about to go by the listings of `backend`, may miss some objects.
+pub(crate) async fn warn_if_hidden(backend: &dyn Backend, what: &'static str) {
+    match backend.hides_nested_keys().await {
+        Ok(false) => {}
+        Ok(true) => tracing::warn!(
+            target: "s3db::nesting",
+            "this store leaves objects below another one's key out of its listings: {what} doesn't see entries \
+             stored by earlier versions under a name such as `a.json/b`"
+        ),
+        Err(error) => {
+            tracing::debug!(target: "s3db::detail", error = %format!("{error:#}"), "full error of the next report");
+            tracing::warn!(
+                target: "s3db::nesting",
+                cause = %crate::redact::cause(error.as_ref()),
+                "couldn't tell whether this store leaves objects below another one's key out of its listings; if it \
+                 does, {what} doesn't see them"
+            );
+        }
+    }
+}
+
+/// [`Backend::hides_nested_keys`] by trying it: stores an object and one below it, and
+/// lists them.
+pub(crate) async fn probe<B: Backend + ?Sized>(backend: &B) -> Result<bool> {
+    let mut id = [0u8; 16];
+    getrandom::fill(&mut id).context("generating a probe id")?;
+    let above = format!("{PROBE_PREFIX}/{:032x}", u128::from_be_bytes(id));
+    let below = format!("{above}/below");
+    let hides = try_both(backend, &above, &below).await;
+    // Also after an error, which may come from a write that did land. Best-effort: one
+    // left behind is harmless, and safe to delete.
+    for key in [&below, &above] {
+        if let Err(error) = backend.delete(key).await {
+            tracing::warn!(target: "s3db::nesting", key = %crate::redact::key(key), cause = %crate::redact::cause(error.as_ref()), "couldn't delete a probe object");
+        }
+    }
+    hides
+}
+
+async fn try_both<B: Backend + ?Sized>(backend: &B, above: &str, below: &str) -> Result<bool> {
+    for key in [above, below] {
+        let body = b"s3db listing probe".to_vec();
+        // A conflict can only be with this write itself, sent again by something underneath.
+        match without_replay(backend.put_cas(key, body, None)).await {
+            Ok(Cas::Ok | Cas::Conflict) => {}
+            // It can't hold both, so it has none to hide.
+            Err(error) if key == below && is_clash(&error) => return Ok(false),
+            Err(error) => return Err(error.context("couldn't write an object to check the listings with")),
+        }
+    }
+    let listed = backend.list_prefix(above).await?;
+    let has = |key: &str| listed.iter().any(|(listed, _)| listed == key);
+    match (has(above), has(below)) {
+        (true, true) => Ok(false),
+        (false, false) => crate::error::fail!(
+            Unconfirmed,
+            "the store listed neither of the two objects just written to check its listings with"
+        ),
+        _ => Ok(true),
+    }
+}

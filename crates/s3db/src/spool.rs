@@ -931,6 +931,10 @@ impl Backend for SpooledBackend {
         Some(self)
     }
 
+    async fn hides_nested_keys(&self) -> Result<bool> {
+        self.inner.hides_nested_keys().await
+    }
+
     fn evict(&self, key: &str) {
         self.inner.evict(key);
     }

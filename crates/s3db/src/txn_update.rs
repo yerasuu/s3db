@@ -128,6 +128,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::index::Segment;
 use crate::naming::validate_segment;
+use crate::nesting::{key_may_nest, may_create};
 use crate::payload::{
     delete_best_effort, delete_unchanged, encode, ensure_storable, get_record_or_default, list_all_keys,
 };
@@ -180,6 +181,10 @@ pub struct UpdateOp {
     /// Private, so that ops are built with a constructor, which fills it in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     packed: Option<Packed>,
+    /// Whether the key may be below that of another entry, see [`crate::nesting`]. `None`
+    /// if whoever built the op only knew the key. Of no use once the batch is recorded.
+    #[serde(skip)]
+    may_nest: Option<bool>,
 }
 
 impl UpdateOp {
@@ -191,6 +196,7 @@ impl UpdateOp {
             value,
             expected_etag: None,
             packed,
+            may_nest: None,
         })
     }
 
@@ -203,6 +209,7 @@ impl UpdateOp {
             value,
             expected_etag: Some(expected_etag.to_string()),
             packed,
+            may_nest: None,
         })
     }
 
@@ -222,7 +229,18 @@ impl UpdateOp {
             value,
             expected_etag: expected_etag.map(str::to_string),
             packed,
+            may_nest: None,
         })
+    }
+
+    /// Says of the key what can't be told from it alone, see [`crate::nesting`].
+    pub(crate) fn with_may_nest(mut self, may_nest: bool) -> Self {
+        self.may_nest = Some(may_nest);
+        self
+    }
+
+    fn may_nest(&self) -> bool {
+        self.may_nest.unwrap_or_else(|| key_may_nest(&self.key))
     }
 }
 
@@ -404,6 +422,11 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
     // refusing one of those would leave it half applied for good.
     for op in &ops {
         ensure_storable(&op.key, &typed_value::plaintext(&op.value, op.packed.as_ref())?)?;
+    }
+    for op in &ops {
+        if op.expected_etag.is_none() && op.may_nest() && may_create(backend, &op.key).await? == Cas::Conflict {
+            return Ok(UpdateReport::default());
+        }
     }
     if let Some(atomic) = as_atomic(backend) {
         let mut batch = Vec::with_capacity(ops.len());

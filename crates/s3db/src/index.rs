@@ -311,7 +311,8 @@ impl SecondaryIndex {
     pub fn claim_op<T: Serialize>(&self, raw: &str, value: &T) -> Result<TxnOp> {
         let key = self.key(raw)?;
         match self.segment {
-            Segment::Raw | Segment::Base64 => TxnOp::create(key, value),
+            // A value is a single part, and the rest of the key is the application's own.
+            Segment::Raw | Segment::Base64 => Ok(TxnOp::create(key, value)?.with_may_nest(false)),
             Segment::Hashed(_) => TxnOp::create_entry(key, raw.as_bytes(), value),
         }
     }
@@ -324,7 +325,7 @@ impl SecondaryIndex {
     pub fn put_op<T: Serialize>(&self, raw: &str, value: &T, expected_etag: Option<&str>) -> Result<UpdateOp> {
         let key = self.key(raw)?;
         let indexed = matches!(self.segment, Segment::Hashed(_)).then_some(raw.as_bytes());
-        UpdateOp::of_entry(key, indexed, value, expected_etag)
+        Ok(UpdateOp::of_entry(key, indexed, value, expected_etag)?.with_may_nest(false))
     }
 
     pub async fn resolve<T: DeserializeOwned + Default>(

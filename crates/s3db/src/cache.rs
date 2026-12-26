@@ -839,6 +839,10 @@ impl Backend for CachedBackend {
         self.inner.as_spool()
     }
 
+    async fn hides_nested_keys(&self) -> Result<bool> {
+        self.inner.hides_nested_keys().await
+    }
+
     /// Below first: refilling from a cache under this one that still held
     /// the old entry would undo the eviction.
     fn evict(&self, key: &str) {

@@ -55,7 +55,9 @@ pub trait Entity: Serialize + DeserializeOwned + Default + Send + Sync {
     /// [`crate::txn::run`] batch. The generated `<field>_claim_op` is the same
     /// for the claim of an index.
     fn create_op(&self) -> Result<TxnOp> {
-        TxnOp::create(Self::COLLECTION.key(self.entity_key())?, self)
+        let name = self.entity_key();
+        let op = TxnOp::create(Self::COLLECTION.key(name)?, self)?;
+        Ok(op.with_may_nest(Self::COLLECTION.may_nest(name)))
     }
 
     /// Soft-delete by key -- see [`Collection::delete`]. Releases no index.

@@ -11,6 +11,7 @@ use crate::error::{ErrorKind, is_corrupt};
 use crate::history_times::{TimeRecord, dated_version};
 use crate::migrate::rewrites::{Deleted, Lineage, lineage};
 use crate::naming::{ensure_creatable, validate_path};
+use crate::nesting::may_create;
 use crate::payload::{
     decode, delete_confirmed, encode, get_cached_record, get_json, get_json_uncached, get_record_or_default,
     list_all_keys, object_exists, open_json, open_record, put_json,
@@ -490,6 +491,13 @@ async fn purge_generation(
 /// key with the hash of its name, where the `redb` engine finds them after a migration, but
 /// S3 and R2 don't if the bucket is copied there.
 ///
+/// MinIO takes both and stops listing the second, so everything that goes by listings
+/// misses it. There, a name with a part before a `/` that ends in `.json`, or in the
+/// suffix of the collection, can't be created, whether the other entry exists or not. The
+/// same goes for a prefix with such a part, other than its first. The first one costs five
+/// requests, to find out whether the store does that ([`Backend::hides_nested_keys`]); no
+/// other name costs anything.
+///
 /// The clocks of the machines that write to a bucket have to agree to within the time
 /// between the writes they date. [`Self::version_timestamp`],
 /// [`crate::snapshot::ReadSnapshot`], [`crate::ttl`] and the ages of
@@ -603,6 +611,11 @@ impl Collection {
         Ok(())
     }
 
+    /// Whether the key of `name` may be below that of another entry, see [`crate::nesting`].
+    pub(crate) fn may_nest(&self, name: &str) -> bool {
+        crate::nesting::may_nest(&self.prefix, name, self.suffix)
+    }
+
     /// Namespace for `name`'s archived versions — parallel to (not nested
     /// inside) `name`'s own [`Self::key`], so it's independent of whatever
     /// `suffix` this collection uses for its main entries.
@@ -660,6 +673,10 @@ impl Collection {
     /// longer than 512 bytes. One already stored under such a name can still be
     /// read, overwritten, deleted and restored.
     ///
+    /// [`ErrorKind::Refused`] when it would create one that the store may leave out of its
+    /// listings, see the limits of [`Collection`]. One already stored can still be read,
+    /// overwritten and deleted, but not restored.
+    ///
     /// Also when the value to be replaced can't be archived, one that can't be
     /// decrypted among them: nothing was overwritten then.
     pub async fn put<T: Serialize>(
@@ -673,6 +690,9 @@ impl Collection {
         let key = self.key(name)?;
         if expected_etag.is_none() {
             ensure_creatable(backend, &key, name, "entity name").await?;
+            if self.may_nest(name) && may_create(backend, &key).await? == Cas::Conflict {
+                return Ok(Cas::Conflict);
+            }
         }
         // Before the archive: a value that can't be stored replaces nothing.
         let sealed = cipher.seal(&key, &encode(&key, value)?, CompressionStrategy::None)?;
@@ -1715,6 +1735,10 @@ impl Collection {
                          after the delete; it was left as it is"
                     ),
                 }
+            }
+            // A conflict is one stored since the read above, to be judged like any other.
+            if live_etag.is_none() && self.may_nest(name) && may_create(backend, &key).await? == Cas::Conflict {
+                continue;
             }
             let resealed = cipher.seal(&key, deleted, CompressionStrategy::None)?;
             let written_at_ms = now_ms();

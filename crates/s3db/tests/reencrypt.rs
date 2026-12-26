@@ -37,6 +37,10 @@ struct Bucket {
 
 #[async_trait::async_trait]
 impl Backend for Bucket {
+    /// So that what it tries isn't counted among the writes.
+    async fn hides_nested_keys(&self) -> Result<bool> {
+        self.inner.hides_nested_keys().await
+    }
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
         self.inner.get(key).await
     }

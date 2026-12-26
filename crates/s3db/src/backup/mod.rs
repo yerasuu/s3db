@@ -57,6 +57,12 @@
 //! the `files` engine, and there one of `a` and `a.json/b`. [`restore_blobs`] reads those
 //! whole before it writes anything. It needs a destination that has room for the names
 //! themselves, which are those the blobs came from: S3, R2 or the `redb` engine.
+//!
+//! **Stores that don't list everything**, as MinIO with `a.json/b` next to `a`, see
+//! [`crate::Backend::hides_nested_keys`]. A backup kept in one has every name with a part
+//! before a `/` that ends in `.json` under its hash too. Restoring such a name into one is
+//! refused before anything is written. A backup *of* one lacks the entries it doesn't list,
+//! and logs a warning.
 
 mod blobs;
 mod create;

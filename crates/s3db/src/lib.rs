@@ -63,6 +63,7 @@ pub mod migrate;
 mod msgpack;
 pub mod multi_index;
 mod naming;
+mod nesting;
 pub mod ordinal;
 pub mod payload;
 pub mod range;

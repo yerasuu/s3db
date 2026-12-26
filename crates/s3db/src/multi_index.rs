@@ -47,6 +47,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::Collection;
 use crate::index::Segment;
 use crate::naming::validate_path;
+use crate::nesting::{ENTRY_SUFFIX, may_create, may_nest};
 use crate::payload::{SweepReport, delete_confirmed, encode, get_json, sweep_prefix};
 use crate::reindex::{Entities, ReindexReport};
 use crate::txn::TxnOp;
@@ -144,10 +145,16 @@ impl MultiIndex {
         let plain = self.segment.entry(raw.as_bytes(), encode(&key, payload)?)?;
         let mut expected: Option<String> = None;
         for attempt in 0..MAX_ADD_ATTEMPTS {
-            let sealed = cipher.seal(&key, &plain, CompressionStrategy::None)?;
-            let cas = backend.put_cas(&key, sealed, expected.as_deref()).await?;
+            let cas = if expected.is_none() && may_nest("", member, ENTRY_SUFFIX) {
+                may_create(backend, &key).await?
+            } else {
+                Cas::Ok
+            };
             if cas == Cas::Ok {
-                return Ok(());
+                let sealed = cipher.seal(&key, &plain, CompressionStrategy::None)?;
+                if backend.put_cas(&key, sealed, expected.as_deref()).await? == Cas::Ok {
+                    return Ok(());
+                }
             }
             // Someone else wrote this exact membership. Take its etag and
             // overwrite: both writers want the entry to exist, and the last
@@ -178,10 +185,11 @@ impl MultiIndex {
     /// can't be serialized.
     pub fn add_op<T: Serialize>(&self, raw: &str, member: &str, payload: &T) -> Result<TxnOp> {
         let key = self.entry_key(raw, member)?;
-        match self.segment {
+        let op = match self.segment {
             Segment::Raw | Segment::Base64 => TxnOp::create(key, payload),
             Segment::Hashed(_) => TxnOp::create_entry(key, raw.as_bytes(), payload),
-        }
+        }?;
+        Ok(op.with_may_nest(may_nest("", member, ENTRY_SUFFIX)))
     }
 
     /// The write of a membership for a [`crate::run_update`] batch, over the one
@@ -199,7 +207,8 @@ impl MultiIndex {
     ) -> Result<UpdateOp> {
         let key = self.entry_key(raw, member)?;
         let indexed = matches!(self.segment, Segment::Hashed(_)).then_some(raw.as_bytes());
-        UpdateOp::of_entry(key, indexed, payload, expected_etag)
+        let op = UpdateOp::of_entry(key, indexed, payload, expected_etag)?;
+        Ok(op.with_may_nest(may_nest("", member, ENTRY_SUFFIX)))
     }
 
     /// Adds every membership the entries of `collection` have, for an index that was

@@ -2,7 +2,7 @@ use super::BackupManifest;
 use super::long_entries::{list_long_entries, read_long_entry};
 use super::objects::{
     RestoreCtx, backed_up_creation, backed_up_expiry, check_history_time, hashed_times, history_prefix, read_object,
-    read_tombstone, tombstones_prefix, vanished, whose_record,
+    read_tombstone, refuse_unlisted, tombstones_prefix, vanished, whose_record,
 };
 use crate::payload::list_all_keys;
 use crate::record_keys::recorded;
@@ -47,6 +47,8 @@ pub(super) fn expected_times(manifest: &BackupManifest) -> u64 {
 /// backup, by a restore that can never finish. The times of archived versions may be
 /// damaged, since it finishes without them.
 ///
+/// An entry that the destination can't have is found out here too.
+///
 /// Fills in [`RestoreCtx::hashed_times`], from what it lists anyway.
 pub(super) async fn check_backup(ctx: &mut RestoreCtx<'_>, manifest: &BackupManifest) -> Result<()> {
     let view = ctx.backup_view;
@@ -85,9 +87,11 @@ pub(super) async fn check_backup(ctx: &mut RestoreCtx<'_>, manifest: &BackupMani
     let ctx = &*ctx;
     for name in &names {
         read_object(ctx, &view.key(name)?).await?;
+        refuse_unlisted(ctx, name).await?;
     }
     for key in &long_entries {
         let (name, _) = read_long_entry(ctx, key).await?;
+        refuse_unlisted(ctx, &name).await?;
         // Whichever came last would win, and one of them isn't what was backed up.
         if names.binary_search(&name).is_ok() {
             crate::error::fail!(Corrupt, "{key}: the backup has another value of the same entry");

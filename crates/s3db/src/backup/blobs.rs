@@ -10,6 +10,7 @@ use crate::blob::Blob;
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::index::Segment;
+use crate::nesting::{ENTRY_SUFFIX, may_create, may_nest, warn_if_hidden};
 use crate::payload::{get_record, put_json};
 use crate::spool::without_replay;
 use anyhow::Result;
@@ -97,6 +98,8 @@ pub async fn backup_blobs(
         return Err(already_used(backup_id, blobs.prefix()));
     }
 
+    warn_if_hidden(source.backend.as_ref(), "this backup").await;
+
     let mut written = HashSet::new();
     for name in blobs.list_names(source.backend.as_ref()).await? {
         let Some(body) = read_blob(blobs, source, &name).await? else {
@@ -182,6 +185,10 @@ pub async fn restore_blobs(
     }
     let held = HeldBlobs::check(source, &view, backup_id, listed).await?;
     let (backend, cipher) = (destination.backend, destination.cipher);
+    for name in held.names().filter(|name| may_nest(blobs.prefix(), name, ENTRY_SUFFIX)) {
+        // Found out halfway, some of them would be there already. One that is there stays.
+        let _ = may_create(backend, &blobs.manifest_key(name)?).await?;
+    }
     match options.on_existing {
         OnExisting::Overwrite => {
             for name in held.names() {

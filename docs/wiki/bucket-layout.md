@@ -53,7 +53,7 @@ Creation times and deadlines of names too long for the usual key are under `.by-
 | `.conf/snapshots/`, `.conf/snapshots-unreadable/` | read snapshot leases |
 | `.conf/backups/<id>/` | backups |
 | `.conf/reencrypted/` | records of `reencrypt` |
-| `.conf/s3-delete-probe/` | probe object of the `s3`/`r2` drivers |
+| `.conf/s3-delete-probe/` | probe objects of the `s3`/`r2` drivers: conditional deletes, and listings of nested keys |
 
 Your own collections may live under `.conf/` as long as they avoid those prefixes.
 

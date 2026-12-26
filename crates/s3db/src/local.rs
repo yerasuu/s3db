@@ -144,6 +144,10 @@ impl Backend for LocalBackend {
         self
     }
 
+    async fn hides_nested_keys(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Forwards to the selected engine, so the answer depends on which one
     /// this directory uses rather than on `local` being in play at all --
     /// only [`RedbBackend`] has a native transaction, [`FilesBackend`] has

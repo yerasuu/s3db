@@ -532,6 +532,25 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     }
     /// Every `(key, size)` under `prefix`, fully paginated internally.
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>>;
+    /// Whether this store takes an object below another one's key (`a/b` next to `a`)
+    /// and leaves one of them out of [`Self::list_prefix`], as MinIO does.
+    ///
+    /// Where it does, this crate refuses to create entries that could end up like that,
+    /// and [`crate::key_rotation::forget_key`] refuses too: a key that such an entry
+    /// still needs would be lost with it.
+    ///
+    /// The provided body finds out, on every call: it writes two small objects under
+    /// `.conf/s3-delete-probe/`, lists them and removes them. That is right for any
+    /// backend. A driver that knows the answer gives it, and a decorator does well to
+    /// forward this, so that a driver that remembers it, as `s3` and `r2` do, is asked
+    /// only once.
+    ///
+    /// # Errors
+    ///
+    /// When it couldn't be told. Never take that for `false`.
+    async fn hides_nested_keys(&self) -> Result<bool> {
+        crate::nesting::probe(self).await
+    }
     /// Fetches exactly `len` bytes starting at `offset` in `key`'s stored
     /// object — the primitive `crate::lsm`'s read path is built on
     /// (`docs/s3db-fulldb-roadmap.md` phase 2): a point lookup or range scan
