@@ -8,9 +8,9 @@ use s3db::ttl::{expire_due, set_expiry};
 use s3db::txn::{self, TxnOp};
 use s3db::{
     Backend, BackendConfig, Blob, Cas, Cipher, CipherAlgorithm, CircuitBreakerConfig, Collection, CompressionStrategy,
-    ErrorKind, ExpiryConfig, GcConfig, InMemoryMetrics, NoopMetrics, PurgeState, RecoveryReport, ResilienceConfig,
-    ResilientBackend, RetryBackend, Segment, ShardedIndex, UpdateOp, build_backend, build_resilient_backend, get_json,
-    put_json, recover_stale_updates, run_update,
+    ErrorKind, ExpiryConfig, GcConfig, InMemoryMetrics, LocalEngine, LocalParams, NoopMetrics, PurgeState,
+    RecoveryReport, ResilienceConfig, ResilientBackend, RetryBackend, Segment, ShardedIndex, UpdateOp, build_backend,
+    build_resilient_backend, get_json, put_json, recover_stale_updates, run_update,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -76,6 +76,8 @@ enum Mishap {
     Write(Vec<u8>),
     /// It is carried out and answered with a `500`.
     LoseReply,
+    /// It is answered with a `500` and not carried out.
+    Fail,
 }
 
 struct Fake {
@@ -170,7 +172,10 @@ impl Fake {
             if let Some(Mishap::Write(body)) = &mishap {
                 self.store(&request.key, body);
             }
-            let mut response = self.answer(&request);
+            let mut response = match mishap {
+                Some(Mishap::Fail) => error(500, "InternalError"),
+                _ => self.answer(&request),
+            };
             if matches!(mishap, Some(Mishap::LoseReply)) {
                 response = error(500, "InternalError");
             }
@@ -1281,6 +1286,105 @@ async fn a_rejected_write_that_can_not_be_set_aside_stays_queued() {
         assert_eq!((report.still_pending, report.set_aside), (1, 0));
     }
     assert!(queued.exists());
+}
+
+const OLD_ENTRY: &str = "users/ana.json";
+const RESEAL: [&str; 6] = [
+    "apply",
+    "--max-age-secs",
+    "0",
+    "--steps",
+    "recover-transactions,recover-updates,reseal",
+    "--spool",
+];
+
+/// The fake with the config of a bucket of v0.7.1, and an entry of that one, sealed in an
+/// older format.
+async fn older_bucket() -> (Arc<Fake>, Arc<dyn Backend>, Vec<u8>) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compat/v0.7.1/redb-aes");
+    let copy = tempfile::tempdir().unwrap();
+    for file in std::fs::read_dir(fixture).unwrap().map(|entry| entry.unwrap().path()) {
+        if file.is_file() {
+            std::fs::copy(&file, copy.path().join(file.file_name().unwrap())).unwrap();
+        }
+    }
+    let params = LocalParams::new(copy.path().to_str().unwrap(), LocalEngine::Redb);
+    let local = build_backend(&BackendConfig::Local(params)).unwrap();
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    let config = s3db::bootstrap::ENCRYPTION_META_KEY;
+    fake.store(config, &local.get(config).await.unwrap().0);
+    let (entry, _) = local.get(OLD_ENTRY).await.unwrap();
+    (fake, s3, entry)
+}
+
+/// Runs `s3db-inspect compat` on the bucket of `fake`: its output, and whether it succeeded.
+async fn compat(fake: &Fake, args: &[&str], spool: &Path) -> (String, bool) {
+    let config = spool.with_file_name("s3.json");
+    let settings = serde_json::json!({
+        "driver": "s3", "bucket": "b", "access_key_id": "AKIDEXAMPLE", "secret_access_key": "secret",
+        "endpoint_url": format!("http://{}", fake.addr), "path_style": true, "allow_insecure_http": true,
+    });
+    std::fs::write(&config, settings.to_string()).unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_s3db-inspect"));
+    command.env("S3DB_PASSPHRASE", "compat fixture passphrase");
+    command.env_remove("S3DB_RETIRED_PASSPHRASES");
+    command.arg("--config").arg(&config).arg("compat").args(args).arg(spool);
+    // Elsewhere, as the fake answers from this thread.
+    let output = tokio::task::spawn_blocking(move || command.output().unwrap());
+    let output = output.await.unwrap();
+    let text = [output.stdout, output.stderr].concat();
+    (String::from_utf8(text).unwrap(), output.status.success())
+}
+
+/// On `s3` and `r2` the files of a spool say which store they are for, so the command has to
+/// be taken for the application's own, and to leave the others' alone.
+#[tokio::test]
+async fn the_shell_finds_the_spool_of_an_s3_bucket() {
+    let (fake, s3, entry) = older_bucket().await;
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool");
+    fake.next(&format!("PUT {OLD_ENTRY}"), Mishap::Fail);
+    let queued = leave_a_pending_body(s3.clone(), dir.path(), OLD_ENTRY, entry.clone()).await;
+    let name = queued.file_name().unwrap().to_str().unwrap();
+    let (store, id) = name.rsplit_once('-').unwrap();
+    let other = "s3-0123456789abcdef";
+    assert_ne!(store, other);
+    let of_other = spool.join(format!("{other}-{id}"));
+    std::fs::copy(&queued, &of_other).unwrap();
+    let rejected = spool.join("rejected");
+    std::fs::create_dir(&rejected).unwrap();
+    let body = base64::engine::general_purpose::STANDARD.encode(&entry);
+    let [own, others] = [store, other].map(|store| {
+        let write = serde_json::json!({ "store": store, "key": OLD_ENTRY, "expected_etag": null, "body": body });
+        let write = write.to_string();
+        let file = rejected.join(format!("{store}-0a.json"));
+        std::fs::write(&file, &write).unwrap();
+        (file, write)
+    });
+
+    let (checked, ok) = compat(&fake, &["check", "--spool"], &spool).await;
+    assert!(ok && checked.contains("OlderSealedFormats, 2 "), "{checked}");
+    for (file, is_own) in [(&queued, true), (&own.0, true), (&of_other, false), (&others.0, false)] {
+        assert_eq!(checked.contains(&file.display().to_string()), is_own, "{checked}");
+    }
+
+    let (applied, ok) = compat(&fake, &RESEAL, &spool).await;
+    assert!(
+        !ok && applied.contains(&format!("left by reseal: {}", queued.display())),
+        "{applied}"
+    );
+    assert_ne!(std::fs::read_to_string(&own.0).unwrap(), own.1);
+    assert_eq!(std::fs::read_to_string(&others.0).unwrap(), others.1);
+
+    assert_eq!(recover(s3, dir.path()).await, (1, 0));
+    let (applied, ok) = compat(&fake, &RESEAL, &spool).await;
+    assert!(
+        ok && applied.contains("reseal                 done, 1 changed"),
+        "{applied}"
+    );
+    let (checked, ok) = compat(&fake, &["check", "--spool"], &spool).await;
+    assert!(ok && checked.contains("nothing to do"), "{checked}");
+    assert!(of_other.exists());
 }
 
 const PLAIN_DELETES: &str = "allow_unconditional_delete = true";
