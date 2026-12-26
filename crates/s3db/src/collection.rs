@@ -19,6 +19,7 @@ use crate::record_format::{RecordFormat, decode_readable, ensure_known};
 use crate::record_keys::{self, Found};
 use crate::tombstones::{self, Filed, Filings};
 use anyhow::{Context, Result};
+use futures::StreamExt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -2369,6 +2370,71 @@ impl Collection {
         Ok(found_etag.is_some().then_some(value))
     }
 
+    /// What [`Self::get`] answers for each of `names`, in their order: the value and its
+    /// etag, `None` for a name with nothing stored. As many are read at once as `budget`
+    /// allows.
+    ///
+    /// One entry that can't be read is an error in its own place and doesn't hide the
+    /// others, which [`Self::list_all`] fails for. To show what there is of a listing,
+    /// leave out the ones [`crate::error::is_undecodable`] says it of, and count them;
+    /// before deciding a write on it, fail on any error.
+    ///
+    /// All the values are in memory at the end: for more than fits, call this with some of
+    /// the names at a time, as [`Self::list_names_page`] gives them.
+    ///
+    /// ```
+    /// use anyhow::Context;
+    /// use s3db::{Backend, Cipher, Collection, MemoryBudget};
+    ///
+    /// const NOTES: Collection = Collection::new("notes");
+    ///
+    /// /// Every note with its name, by name.
+    /// async fn notes(backend: &dyn Backend, cipher: &Cipher) -> anyhow::Result<Vec<(String, String)>> {
+    ///     let names = NOTES.list_names(backend).await?;
+    ///     let read = NOTES.get_many(backend, cipher, &names, MemoryBudget::default()).await;
+    ///     let mut notes = Vec::new();
+    ///     for (name, read) in names.into_iter().zip(read) {
+    ///         let (note, _etag) = read.with_context(|| format!("reading the note {name}"))?;
+    ///         // `None`: deleted since it was listed.
+    ///         notes.extend(note.map(|note| (name, note)));
+    ///     }
+    ///     Ok(notes)
+    /// }
+    /// ```
+    pub async fn get_many<T: DeserializeOwned + Default + Send>(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        names: &[String],
+        budget: MemoryBudget,
+    ) -> Vec<Result<(Option<T>, Option<String>)>> {
+        // Gathered first: borrowed lazily, the futures leave this one's not `Send`.
+        let reads: Vec<_> = names
+            .iter()
+            .map(|name| self.get_listed(backend, cipher, name))
+            .collect();
+        futures::stream::iter(reads)
+            .buffered(budget.max_concurrency())
+            .collect()
+            .await
+    }
+
+    /// [`Self::get`] for a name that was probably listed: only the store can say that it
+    /// is gone, since a cache may still remember as absent an entry created since.
+    async fn get_listed<T: DeserializeOwned + Default>(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        name: &str,
+    ) -> Result<(Option<T>, Option<String>)> {
+        let found = self.get(backend, cipher, name).await?;
+        if found.1.is_some() {
+            return Ok(found);
+        }
+        let (value, etag) = get_json_uncached::<T>(backend, &self.key(name)?, cipher).await?;
+        Ok((etag.is_some().then_some(value), etag))
+    }
+
     /// Every stored value, fetched concurrently; unordered — sort by whatever
     /// field matters to the caller. An entry deleted between the list and its
     /// get is left out.
@@ -2377,8 +2443,8 @@ impl Collection {
     ///
     /// When any other entry can't be read, opened or parsed: without it the
     /// answer would look complete, down to an empty collection under the wrong
-    /// key. To get at the rest, load [`Self::list_names`] one by one, or with
-    /// [`BatchLoader`], which gives a result per key.
+    /// key. To get at the rest, load [`Self::list_names`] with [`Self::get_many`],
+    /// which gives a result per name.
     ///
     /// Concurrency is bounded by [`MemoryBudget::default`]. Use
     /// [`Self::list_all_with_budget`] to size it for the memory the calling

@@ -12,6 +12,7 @@ mod faulty;
 mod forged_txn_ids;
 mod gc_race;
 mod gc_refused;
+mod get_many;
 mod history;
 mod history_undated;
 mod listings;
