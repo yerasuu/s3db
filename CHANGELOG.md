@@ -511,6 +511,14 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
     reading the SSTables of the original, and compacting the copy deleted them. Such a
     copy is refused too: change the keys in its manifest to its own.
 
+- `recover_stale_updates`: a record under `.conf/txn-update/` that says it is of another
+  transaction than its key does is now `ErrorKind::Corrupt`, and stays where it is. In a
+  bucket without encryption, whoever can write to it could store one: the sweep then
+  released the locks of the transaction it named, or deleted its record, and with it
+  the values of a committed `run_update` still to be written. The rest of the sweep goes
+  on, and each call returns the error until you delete that record, which its message
+  names. `txn::recover_stale` never went by that id.
+
 ### Backups
 
 - `restore_collection` no longer reports a finished restore as failed when only the

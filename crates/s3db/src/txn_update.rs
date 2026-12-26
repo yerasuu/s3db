@@ -856,6 +856,10 @@ fn first_duplicate_key(sorted: &[UpdateOp]) -> Option<&str> {
 /// keeps its lock, and its value in the record, until a later call writes it.
 /// A value that no call could ever write is set aside instead, see the module
 /// doc, and is no failure.
+///
+/// [`crate::ErrorKind::Corrupt`] for a record that says it is of another
+/// transaction than its key does. Nothing is done with one, in any call: delete it
+/// once you know where it came from.
 pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_age: Duration) -> Result<usize> {
     let cutoff_ms = max_age.as_millis() as u64;
     let mut recovered = 0;
@@ -896,6 +900,12 @@ pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_a
 async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_age_ms: u64) -> Result<bool> {
     let (record, etag) = get_record_or_default::<UpdateRecord>(backend, key, cipher).await?;
     let Some(etag) = etag else { return Ok(false) };
+    // What follows releases locks and deletes a record by this id. In a bucket without
+    // encryption anyone who can write to it can store one with the id of another
+    // transaction, or a path such as `.locks/<name>`.
+    if record_key(&record.txn_id) != key {
+        crate::error::fail!(Corrupt, "{key} is not the record its key says");
+    }
     if now_ms().saturating_sub(record.started_at_ms) <= max_age_ms {
         return Ok(false);
     }

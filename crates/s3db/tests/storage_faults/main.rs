@@ -9,6 +9,7 @@ mod collection_delete;
 mod error_kinds;
 mod exhaustion;
 mod faulty;
+mod forged_txn_ids;
 mod gc_race;
 mod gc_refused;
 mod history;
