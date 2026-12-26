@@ -10,255 +10,204 @@
 
 ### Breaking changes
 
-- `reindex`, on every kind of index, returns `Ok` when it finds damaged objects, no
-  longer the error of the first one. What was indexed stays in the counts, and the
-  damaged objects are in the new `ReindexReport::unreadable`, each an
-  `UnreadableObject` with its `key`, the `kind` of its error and the error as text.
-  **Check the new `ReindexReport::is_complete` where you only had `?`**: until it is
-  `true`, somebody else can claim a value that an entry has. The store failing is
-  still an error, and so is a `ShardedIndex` whose layout record is damaged.
-- `gc::sweep` and `MaintenanceScanner::run` return `Ok` when they find damaged
-  objects, no longer the error of the first one, so what they did isn't lost. The
-  tombstones and entries they couldn't read are in the new `GcReport::unreadable`,
-  tombstones written by a newer version of this crate included, with
-  `ErrorKind::Config`. So are an entry that can't be read when a delete of it that
-  wasn't confirmed is tried again, also without `history_max_age`, and the tombstone of
-  an earlier delete that can't be read and is still there. **Check the new `is_complete` of `GcReport` or
-  `MaintenanceReport` where you only had `?`**: it is `false` if anything couldn't be
-  read or finished. `ExpiryReport` has one too. The store failing is still an error.
-  `GcReport` is no longer `Copy`.
-- `Blob::sweep_all_orphan_parts` returns `Ok` when it finds a blob whose manifest can't
-  be read, or an object among the parts under a name no blob can have. It used to stop
-  there with an error, in every sweep, so the blobs after it were never swept. It now
-  goes on and has them in the new `SweepReport::unreadable`, with `ErrorKind::Config`
-  for a manifest written by a newer version of this crate and `ErrorKind::Refused` for
-  one whose key the store can't hold; no part of those blobs is deleted. **Check
-  `SweepReport::is_complete` where you only had `?`**: it is also `false` with any of
-  them. The store failing is still an error, and so is a manifest that can't be read in
-  `Blob::sweep_orphan_parts`, which sweeps one blob. `SweepReport` is no longer `Copy`.
-- `compat::apply`: a damaged tombstone no longer makes `Step::SettleDeletes`
-  `StepOutcome::Failed`. The step is `Done` with its count, and the tombstone is in
-  `ApplyReport::unmigrated`, so the report still isn't complete.
-- `restore_collection` returns a `RestoreReport` instead of the `BackupManifest`,
-  which is its `manifest` field. `undated_versions` counts the archived versions
-  whose time the backup has lost to damage, until now only said in the log.
+For whoever comes from 0.7.1, in this order: what to do before upgrading, what changes in
+the bucket and how to go back, what no longer compiles, and what compiles but behaves
+differently. The sections further down give the detail.
 
-- `CacheConfig::max_bytes` defaults to 256 MiB instead of no limit, which let a
-  full cache take about 2.5 GiB. Set it to keep more, or to `None` (`null` in
-  JSON) for no limit.
-- `ttl::now_ms` and `ExpiryAt` are no longer public: the TTL calls take
-  `SystemTime` and `Duration`, and `expiry_of` reads a deadline.
-- The duration keys of the configuration are named after their unit, and the
-  config types reject keys they don't know instead of ignoring them. The values
-  are still milliseconds and the Rust fields keep their names; nothing stored in
-  the bucket changes. To upgrade, rename in your config files:
+#### Before you upgrade
 
-  | Section | Old key | New key |
-  |---|---|---|
-  | `GcConfig` | `tombstone_retry_age` | `tombstone_retry_age_ms` |
-  | `GcConfig` | `tombstone_purge_age` | `tombstone_purge_age_ms` |
-  | `GcConfig` | `history_max_age` | `history_max_age_ms` |
-  | `ResilienceConfig` | `base_backoff` | `base_backoff_ms` |
-  | `CircuitBreakerConfig` | `open_duration` | `open_duration_ms` |
-  | `CacheConfig` | `ttl` | `ttl_ms` |
+1. **Stop every process of 0.7.x before the first write of this release**, sweeps
+   included, and every one that shares a spool directory. A `gc::sweep` of 0.7.x doesn't
+   find the new tombstones, ignores what `migrate` and `reencrypt` record about their
+   rewrites (so it can record a pending delete as done) and takes the time this release
+   gives an archived version that had none for 1970, pruning it at once. Its `expire_due`
+   doesn't see the new deadlines. A `recover_pending` of 0.7.x still delivers a queued
+   change of `.conf/encryption.json` that had returned an error. Its transactions don't see
+   the locks of long keys, and its LSM writers don't notice this release's.
+   - With `CipherAlgorithm::Aes256Gcm`, upgrade the read-only processes first: they can't
+     read what this release writes until they are upgraded. Then stop all the old
+     writers and start the new ones.
+2. Run `recover_stale_updates` with 0.7.x if you use `run_update` with keys longer than 187 bytes.
+3. Don't try to empty the spool with 0.7.x first. After upgrading, run
+   `SpooledBackend::recover_pending` with 0.8.0: it delivers what 0.7.x queued, drops a
+   failed change of `.conf/encryption.json` and sets aside what can never be stored.
+4. Flush, with the old release, any LSM table whose local log was written by v0.4.0 or
+   older: this release refuses such a log.
+5. Finish, with the release that began it, a migration of v0.6.3 or older that was left
+   unfinished.
+6. Rename the keys of your config files (table below), and decide on the new defaults:
+   history is kept and grows without bound, expired entries are kept (`soft`), and the
+   cache is bounded.
 
-  An old name is now an error, as is any other unknown key, in `GcConfig`,
-  `ExpiryConfig`, `ResilienceConfig`, `CircuitBreakerConfig`, `CacheConfig`,
-  `CacheBacking`, `LsmMaintenanceConfig`, `MemoryBudget`, `BackendConfig` (and so
-  the `--config` file of `s3db-inspect`), `S3Params`, `R2Params`, `LocalParams`,
-  `EncryptionMode` and `CompressionStrategy`. A `BackendConfig` flattened into
-  your own struct gets every key that struct doesn't name, so it now refuses
-  them; don't flatten a second catch-all next to it.
-- `Blob::sweep_orphan_parts` and `sweep_all_orphan_parts` take the minimum age as
-  a `Duration` and return an error below `MIN_ORPHAN_PART_AGE` (60 s): a smaller
-  one could remove the parts of an upload in flight, leaving a blob that can't be
-  read. To upgrade, `60_000` becomes `Duration::from_secs(60)`.
-- `Blob`'s fields are private. Set them with `Blob::new`, `with_part_bytes` and
-  `with_max_total_bytes`, and read them with `prefix()`, `part_bytes()` and
-  `max_total_bytes()`.
+`compat::check` (`s3db-inspect compat check`) reads a bucket, writes nothing and says what
+older releases left in it and what that asks for.
 
-- `Segment` and `SecondaryIndex` are no longer `Copy`, because the new
-  `Segment::Hashed` holds the bucket's hash secret. Clone them where they were
-  copied (`segment.clone()`, cheap), and add an arm for `Segment::Hashed(_)` to
-  any `match` on a `Segment`. Constants such as
-  `const BY_EMAIL: SecondaryIndex = SecondaryIndex::new(..)` work as before.
+#### Storage format changes, and going back to 0.7.x
 
-- `run_update` names the lock of a key longer than 187 bytes by its SHA-256, so
-  that it fits the 255 bytes a path segment may take. Don't run 0.7.x and 0.8.0
-  writers over such keys at the same time: neither sees the other's lock. Run
-  `recover_stale_updates` before upgrading.
+This release reads buckets, tables, logs, history and deadlines of 0.7.x as they are.
+**0.7.x does not read everything this release writes, and there is no tool to convert it
+back**:
 
-- `#[derive(Entity)]` generates trait methods instead of inherent ones, so they no
-  longer collide with the struct's own. `get`, `put`, `create_op`, `delete`,
-  `list_keys`, `write_key` and `COLLECTION` are in the new trait `s3db::Entity`;
-  the methods of the `#[entity(index)]` fields and their `<FIELD>_INDEX` constants
-  are in a trait generated next to the struct, with its visibility and named after
-  it: `UserIndexes` for `User`. To upgrade:
-  - Calls stay the same, except `release_<field>` below. Where they are made, add
-    `use s3db::Entity;` (the same import as the macro's) and, for index methods
-    outside the struct's module, `use crate::model::{User, UserIndexes};`.
-  - A struct with a method of its own of the same name, which didn't compile,
-    now does, and `user.put(...)` is its own: `Entity::put(&user, ...)` is the
-    trait's.
-  - The struct has to be `Send` and `Sync`.
-  - The crate has to depend on `s3db` under that name: the generated code says
-    `::s3db`, no longer whatever `s3db` is in scope. It no longer needs `anyhow`.
-- The generated `release_<field>` takes the cipher, as in
-  `user.release_email(&backend, &cipher)`, and returns `bool`. It used to free the
-  claim without looking at whose it was, so an entity whose `claim_<field>` had
-  returned `false` freed the real owner's. It now leaves another entity's claim
-  alone and returns `false`. `User::EMAIL_INDEX.release(&backend, raw)` still
-  frees it whoever holds it.
-- `spool::RecoveryReport` has a new field, `skipped_files`, and is now
-  `#[non_exhaustive]`: it can no longer be built or matched field by field
-  outside the crate. Read its fields, or start from `RecoveryReport::default()`.
+- **Tombstones**: every delete stores its own, at
+  `<prefix>/.deleted/.by-hash/<SHA-256 of the name>/<order>-<random>.json`, instead of all
+  those of a name sharing `<prefix>/.deleted/<name>.json`. So a plain delete can't take the
+  tombstone of another one, and stores without conditional deletes can remove old ones.
+  0.7.x doesn't find them: its `restore` says there is nothing to restore and its
+  `gc::sweep` fails when it gets to one that is due. One that it writes after this release
+  did counts as older than any new one. Those already there are read as before;
+  `compat::apply` moves them with `Step::MoveTombstones` (`move-tombstones`), run by
+  default, and there is no way back to the old keys. Backups keep the layout they had. If
+  you read `.deleted/` yourself, use `Collection::list_tombstones`.
+  Of two deletes of different values of a name that ran at once and both died before
+  finishing, `restore` brings back the later one by the clocks of the two machines; both
+  values stay in the history.
+- **Deadlines**: due markers are at
+  `<prefix>/.expiry/<deadline>/.by-hash/<SHA-256 of the name>-<id>.json` instead of
+  `<prefix>/.expiry/<deadline>/<name>.json`, with the name in them, and
+  `<prefix>/.expiry-at/<name>.json` says which is its own in `due_id`. Those already there
+  need no migration. Older releases don't expire an entry whose deadline this one set, and
+  their `expire_due` fails once it is due, after expiring what they set themselves. **If
+  you go back, stop their sweeps until you have set those deadlines again.** The mark of a
+  sweep that is deleting an entry has a new `deadline_ms` in its `claim`. To 0.7.x, the
+  record of a cancelled deadline on a store without conditional deletes is a deadline that
+  never comes.
+- **AES-256-GCM** (only with `CipherAlgorithm::Aes256Gcm`): objects and streams have a new
+  format that 0.7.1 and older refuse to open ("unknown cipher algorithm"), never returning
+  wrong data. There is no setting to keep writing the old one. A bucket created by this
+  release with AES-256-GCM can't be opened by older ones, and after going back they can't
+  read what was written meanwhile. What was written before stays readable and is protected
+  when it is next written, or by `compat::apply` with `Step::ResealOlderFormats`.
+  XChaCha20-Poly1305 and unencrypted buckets keep their formats. Any upgraded process that
+  writes, `gc::sweep` and other maintenance included, counts as a writer.
+- **Format numbers**: the crate's own records (transaction records and locks, tombstones,
+  migration state, leases, deadlines, creation and archive times, backup and blob
+  manifests, restore progress, migration rewrites, shard epochs and LSM manifests) store
+  `format: 1` (the new `format: RecordFormat` field of their types); your values don't
+  change. Records without a number are read as they were, and 0.7.x ignores the field. A higher number is an error ("written by a newer version of
+  s3db") from this release on, never taken for a damaged record to step over, replace or
+  delete; 0.7.x has no such check.
+- **Migrations**: don't resume with 0.7.1 a migration this release began: it writes the
+  cursor back without its new fields.
+- **Long transaction keys**: the lock of a `run_update` key longer than 187 bytes is named
+  by its SHA-256, to fit the 255 bytes of a path segment. 0.7.x and 0.8.0 don't see each
+  other's lock on such keys.
+- **LSM local log**: it counts its records. 0.7.x (and any release from v0.4.1 on) refuses
+  a log begun by this one ("holds a sealed frame that isn't a valid record"). Before going
+  back, flush and close every table and move its log away. A log begun by an older release
+  is read as before and stays readable by it until the next flush, or until the table is
+  opened with no rows in it.
+- **LSM secondary keys with `0x00`**, newly accepted, are stored in a form 0.7.x can't
+  read: its `scan` fails over a range holding one.
+- **Entries with very long names** can have their creation time, deadline or archive times
+  at `.by-hash/` keys or `<version>.time`, and backups can hold long or clashing names at
+  `.by-hash/` keys. Older releases don't read them and can't restore such a backup.
+- **Hashed indexes** (`Segment::Hashed`, opt-in) live in `<root>/<kind>/.h1/` (`.h1-2/`
+  after a rehash), where 0.7.x doesn't look. Once `clear_unhashed` has deleted the old
+  entries, going back means building the indexes again.
+- **Spool**: writes set aside as impossible go to its `rejected` directory, which 0.7.x
+  doesn't look at.
 
-- LSM tables: `Table::open` and `SecondaryLsmIndex::open` take a second argument,
-  `WriterAccess`, that says what keeps a second writer off the table, since two of
-  them silently corrupt it. `TableConfig::lease` and
-  `TableConfig::with_writer_lease` are gone. To upgrade:
-  - `Table::open(config.with_writer_lease(lease))` becomes
-    `Table::open(config, WriterAccess::Leased(lease))`.
-  - `Table::open(config)` becomes `Table::open(config, WriterAccess::SingleProcess)`
-    if no other process can ever write that table. Otherwise acquire a
-    `WriterLease`, a different one for each table and index, and renew it on a
-    timer with `Table::renew_lease`.
-  - `open_read_only` doesn't change.
-- LSM tables: opening with `WriterAccess::SingleProcess` fails while another
-  writer holds a live lease on the table, or if the lease can't be read. An
-  expired, released or absent lease opens as before. A process that stops using a
-  lease has to release it (`Table::release_lease`) or wait out its TTL.
-- LSM tables: a `WriterAccess::SingleProcess` writer is replaced by whoever opens
-  the table after it, with a lease or without. It stores no lease that would have
-  to be renewed or that a crash would leave behind, so it doesn't keep the next
-  writer out; but two of them no longer mix their rows unnoticed:
-  - The next `flush` or `renew_lease` of the earlier handle fails with
-    `ErrorKind::Conflict` and publishes nothing, and the handle refuses writes from
-    then on. Rows it acknowledged since its last flush stay in its log.
-  - That log is refused at `Table::open`, even if the later writer never flushed.
-    `Table::read_log` returns its rows.
-    Flush before moving a table to another host or `wal_path`.
-  - Opening writes `{root}/WRITER-LEASE.json` twice, and each flush reads it once.
-    `renew_lease`, which did nothing on such a table, reads it too.
-  - Processes on v0.7.x don't look at any of this: stop them first.
-- LSM tables: the local log counts its records, so that one cut short exactly
-  between two of them is noticed.
-  - v0.7.x and older can't read a log begun by this version: from v0.4.1 on they
-    refuse it with "holds a sealed frame that isn't a valid record". Before going
-    back, flush and close every table and move its log away.
-  - A log begun by an older version is read as before, and goes on without a count
-    until the next flush, or until the table is opened with no rows left in it. Until
-    then the older version can read it too.
-  - `Table::open` fails with `ErrorKind::Corrupt` if acknowledged writes are missing
-    at the end of the log, where it used to open without them. That includes a log cut
-    in the middle of an acknowledged one, which passed for a write interrupted by a
-    crash. One that was interrupted is still dropped, as before. If the disk or a
-    virtual machine confirms writes that it doesn't keep, a power loss can now
-    stop a table from opening. `Table::salvage_log` returns the rows still there,
-    and `TableConfig::accept_lost_records` (off by default) opens the table without
-    what is missing at the end.
-  - An open that refuses the log no longer takes the table first. Before, every
-    later open of that log was refused too, as older than another writer's.
-  - What it can't tell: the loss of only the very last write, if the power also went
-    right after it; a log emptied, deleted or cut within its first bytes; and an older
-    copy of the whole file.
-- `WriterLease` is no longer `Clone`. Renew the lease of an open table with
-  `Table::renew_lease` instead of through a copy, which left the table with a stale
-  one. If `Table::open` fails, acquire the lease again: the same holder id gets it at
-  once.
-- The `wal` module is gone: `put_cas_with_wal`, deprecated since v0.6.0, and
-  `recover_stale`. Use `SpooledBackend`, which `build_resilient_backend` already
-  adds, or plain `Backend::put_cas`. If you ever called `put_cas_with_wal`, its
-  leftover records are under `.conf/wal/` and nothing reads them any more:
-  `compat::apply` with `Step::RemoveWalRecords` removes them, and no data with them.
-- LSM internals are no longer exported: `Manifest`, `ManifestEntry`, `Generation`
-  and the `lsm::manifest` module, `Memtable`, `lsm::Wal`, `lsm::sstable::build` and
-  `SSTableMeta`. `Table` is the way to read and write a table;
-  `lsm::sstable::BlockIndexEntry` stays.
-- `TableLocation::backend_id` is a `String`. `TableLocation::with_backend_id` and
-  `BackendRegistry::register` take anything that converts into one, so ids can come
-  from a config file. Compare the field with `==` as before, or borrow it where you
-  need a `&str`.
-- `Collection::put` and `Collection::update` (and with them `Entity::put`) and
-  `put_with_index` always keep history: the value they replace is archived first,
-  so that `ReadSnapshot`, `list_versions` and `get_version` see it, and creations
-  record their time. `Collection::put_versioned`, which did this, is gone.
-  Transactions (`txn::run`, `run_update`, `commit_batch`) and `Singleton` keep
-  none, as before. To upgrade:
-  - Replace `put_versioned` with `put`: the arguments are the same.
-  - **History grows without bound by default**: one object with the whole old
-    value, plus a small record, for each overwrite. `GcConfig::history_max_age` is
-    still `None`: set it and run `gc::sweep`, or add `.without_history()` to the
-    collection, `#[entity(collection = "…", without_history)]` with the derive.
-  - Each overwrite makes two more reads and two more writes, and each creation one
-    more write. For counters and other values rewritten all the time use
-    `without_history()`, which keeps `put` and `update` as they were in v0.7.x.
-    Every process writing to the collection has to use it.
-  - An overwrite is now an error, with nothing written, if the old value can't be
-    archived. That includes one that can't be decrypted: overwrite it through
-    `without_history()`. During an outage it also means that `SpooledBackend`
-    queues creations but no longer overwrites, which fail before they are sent:
-    retry them.
-  - Values replaced by `put` and `update` now outlive the entry, also after
-    `delete_without_archive` or an expiry that isn't `soft`. Where they must not,
-    use `without_history()`, or remove them with `forget_history_version`.
-  - `migrate_entries` leaves archives in the old shape, so collections that had
-    none may now need `migrate_history` too.
-  - `Collection` has a private field: build it with `new`, `new_with_suffix` or
-    `new_owned`, not with a literal.
-- `ttl` takes and returns times as `SystemTime` and `Duration` instead of numbers of
-  milliseconds: a TTL given to `set_expiry` was a deadline in 1970, and the entry was
-  deleted. To upgrade:
+To go back: stop every process of this release, deliver its queued writes with
+`recover_pending`, finish its transactions, migrations and restores, flush and close LSM
+tables and move their logs, and then keep the points above in mind. Deletes and deadlines
+made by this release stay invisible to 0.7.x.
+
+#### Compile errors
+
+**`#[derive(Entity)]`** generates trait methods instead of inherent ones, so that they no
+longer collide with the struct's own. `get`, `put`, `create_op`, `delete`, `list_keys`,
+`write_key` and `COLLECTION` are in the new trait `s3db::Entity`; the methods of the
+`#[entity(index)]` fields and their `<FIELD>_INDEX` constants are in a trait generated next
+to the struct, with its visibility and named after it: `UserIndexes` for `User`.
+
+- Calls stay the same, except `release_<field>`. Where they are made, add
+  `use s3db::Entity;` (the same import as the macro's) and, for index methods outside the
+  struct's module, `use crate::model::{User, UserIndexes};`.
+- **A type named `<Struct>Indexes` already in the same module is now a compile error**
+  (for a struct with index fields): rename it. Another imported trait with a `get`, `put`
+  or `delete` implemented by the struct can make `User::get` ambiguous: write
+  `<User as Entity>::get`.
+- The struct has to be `Send` and `Sync`.
+- A struct with a method of its own of the same name, which didn't compile, now does, and
+  `user.put(...)` is its own: `Entity::put(&user, ...)` is the trait's.
+- The crate has to depend on `s3db` under that name: the generated code says `::s3db`. It
+  no longer needs `anyhow`, nor `serde` for what is generated.
+- `release_<field>` takes the cipher, as in `user.release_email(&backend, &cipher)`, and
+  returns `bool`. It used to free the claim without looking at whose it was, so an entity
+  whose `claim_<field>` had returned `false` freed the real owner's. It now leaves another
+  entity's claim alone and returns `false`. `User::EMAIL_INDEX.release(&backend, raw)`
+  still frees it whoever holds it.
+
+**Collections and deletes**
+
+- `Collection::put_versioned` is gone: use `put`, with the same arguments (it keeps
+  history, see below). `Collection` has a private field: build it with `new`,
+  `new_with_suffix` or `new_owned`, not with a literal.
+- `Collection::delete`, `delete_without_archive` and `Entity::delete` return a `PurgeState`
+  instead of nothing. A function returning `Result<()>` that ended in
+  `USERS.delete(&db, &cipher, "ana").await` now ends in `.await?;` and `Ok(())`. `Purged`
+  means no delete is owed; `Pending`, that the entry is gone but the record of its delete
+  couldn't be settled, which `gc::sweep` or another call finishes. A delete the backend
+  doesn't confirm is still an error.
+- `Collection::forget_tombstone` and `forget_history_version` return `bool`, whether they
+  removed something, and an error if the delete was refused or not confirmed; they used to
+  answer `Ok(())` whatever happened.
+- `delete_object` returns `Result<DeleteOutcome>`. After `delete_object(...).await?` the
+  key can still be there: it is gone if the outcome's `confirmed` equals its `attempted`
+  (`.ensure_complete()?` turns the other case into an error).
+
+**Indexes and atomic writes**
+
+- `SecondaryIndex::release_typed` and `MultiIndex::remove` return `Result<()>`, an error
+  meaning that the claim or member may still be there. `try_release_typed` and
+  `try_remove` are gone: rename them to the short names, same arguments. To go on ignoring
+  a failure, `let _ = index.remove(...).await;`.
+- `Segment` and `SecondaryIndex` are no longer `Copy`, because the new `Segment::Hashed`
+  holds a secret: use `.clone()` (cheap) and add an arm for `Segment::Hashed(_)` to any
+  `match`; a `Segment` can no longer be cast to a number either. `const BY_EMAIL: SecondaryIndex = SecondaryIndex::new(..)` still works.
+- `put_with_index` takes what it writes as a `RowPut` and a `PointerPut`:
+
+  ```rust
+  // 0.7
+  put_with_index(&db, &cipher, &USERS, "ana", &ana, None, &BY_EMAIL, "ana@x.org", &"ana", None).await?;
+  // Now
+  put_with_index(
+      &db,
+      &cipher,
+      RowPut::new(&USERS, "ana", &ana, None),
+      PointerPut::new(&BY_EMAIL, "ana@x.org", &"ana", None),
+  )
+  .await?;
+  ```
+
+**TTL**
+
+- Times and durations are `SystemTime` and `Duration` instead of milliseconds (a TTL given
+  to `set_expiry` was a deadline in 1970, and the entry was deleted). `ttl::now_ms` and
+  `ExpiryAt` are no longer public.
   - `set_expiry(…, now_ms() + 60_000)` becomes
-    `set_expiry(…, SystemTime::now() + Duration::from_secs(60))`, and
-    `set_ttl(…, 60_000)` becomes `set_ttl(…, Duration::from_secs(60))`. A deadline
-    you keep in milliseconds is `UNIX_EPOCH + Duration::from_millis(ms)`. One before
-    1970 is an error, and one between two milliseconds is rounded up.
-  - `expire_due(…, now_ms(), &config)` becomes
-    `expire_due(…, SystemTime::now(), &config)`, and `expiry_of` returns
-    `Option<SystemTime>`.
-  - For a deadline that never comes, `u64::MAX` until now, use
-    `set_ttl(…, Duration::MAX)`, or none at all.
-- `expire_due` returns its report also when some entries couldn't be expired: they
-  are in the new `ExpiryReport::failures`, each with its name and error. It used to
-  return the first error and drop the report. **A `?` on it no longer notices them:
-  check `failures`.** `Err` is left for due markers that can't be listed. The same goes
-  for `MaintenanceScanner::run`, which now goes on with garbage collection and the
-  other collections. `ExpiryReport` is `#[non_exhaustive]`, and it and
-  `MaintenanceReport` are no longer `Copy`.
-- `ExpiryConfig::soft` is `true` by default, also where a config file leaves it out:
-  an expired entry can be brought back with `Collection::restore`, as a deleted one
-  can. The value stays in the bucket until `GcConfig::history_max_age` prunes it,
-  which is never unless you set it. To delete expired values for good, as before,
-  pass `ExpiryConfig { soft: false }` (`soft = false` under your `ExpiryConfig`
-  section), above all if they must not outlive their deadline.
-- Deletes no longer hide that they failed: `SecondaryIndex::release_typed` and
-  `MultiIndex::remove` return `Result<()>`, an error meaning that the claim or the
-  member may still be there. `SecondaryIndex::try_release_typed` and
-  `MultiIndex::try_remove`, which did this, are gone. `delete_object` returns
-  `Result<DeleteOutcome>` instead of nothing. To upgrade:
-  - Rename `try_release_typed` to `release_typed` and `try_remove` to `remove`: the
-    arguments are the same.
-  - Where you called the short names or `delete_object`, handle the result, or
-    write `let _ = index.remove(...).await;` to go on ignoring it.
-  - After `delete_object(...).await?` the key can still be there: it is gone if
-    the outcome's `confirmed` equals its `attempted`.
+    `set_expiry(…, SystemTime::now() + Duration::from_secs(60))`, and `set_ttl(…, 60_000)`
+    becomes `set_ttl(…, Duration::from_secs(60))`. A deadline you keep in milliseconds is
+    `UNIX_EPOCH + Duration::from_millis(ms)`. One before 1970 is an error, and one between
+    two milliseconds is rounded up.
+  - `expire_due(…, now_ms(), &config)` becomes `expire_due(…, SystemTime::now(), &config)`,
+    and `expiry_of` returns `Option<SystemTime>`.
+  - For a deadline that never comes, `u64::MAX` until now, use `set_ttl(…, Duration::MAX)`,
+    or none at all.
 
-- `Collection::forget_tombstone` returns `bool`, whether it removed the tombstone,
-  and an error if the delete was refused or not confirmed. It used to answer `Ok(())`
-  whatever happened. `GcReport` has two new public fields, `tombstones_forget_failed` and
-  `tombstones_replaced`: code that builds or destructures one has to name them.
+**Blobs**
 
-- `Collection::forget_history_version` returns `bool`, whether there was such a version
-  to remove, and an error if its delete was refused or not confirmed: the version may
-  still be there. It used to answer `Ok(())` whatever happened. `GcReport` has another
-  new public field, `history_versions_prune_failed`.
+- `Blob::sweep_orphan_parts` and `sweep_all_orphan_parts` take the minimum age as a
+  `Duration` (`60_000` becomes `Duration::from_secs(60)`) and return an error below
+  `MIN_ORPHAN_PART_AGE` (60 s), which could remove the parts of an upload in flight.
+- `Blob`'s fields are private: set them with `Blob::new`, `with_part_bytes` and
+  `with_max_total_bytes`, read them with `prefix()`, `part_bytes()` and `max_total_bytes()`.
 
-Tables, logs, history and deadlines of v0.7.x open as they are.
+**Backups**
 
-- `backup`: `backup_collection`, `restore_collection`, `backup_blobs` and
-  `restore_blobs` take a source and a destination of different types instead of two
-  pairs of backend and cipher, and options instead of the `bool`. To upgrade:
+- `backup_collection`, `restore_collection`, `backup_blobs` and `restore_blobs` take a
+  source and a destination of different types instead of two pairs of backend and cipher,
+  and options instead of the `bool`:
 
   ```rust
   // 0.7
@@ -283,81 +232,72 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   .await?;
   ```
 
-  `include_tombstones: false` is now `BackupOptions::default().without_tombstones()`.
-  The two for blobs take a `BlobSource`, made from the same `&Arc`s as before;
-  `backup_blobs` takes no options.
-- `BackupManifest` has a new public field, `kind`: `Some(BackupKind::Collection)` or
-  `Some(BackupKind::Blobs)`, and `None` in a backup taken by 0.7.x or earlier. Code
-  that builds a `BackupManifest` has to set it. Old backups are restored as before.
-- `put_with_index` takes what it writes as a `RowPut` and a `PointerPut` instead of
-  eight arguments in a row, where two strings or two etags could be swapped and
-  still compile. To upgrade:
+  `include_tombstones: false` is `BackupOptions::default().without_tombstones()`. The two
+  for blobs take a `BlobSource`, made from the same `&Arc`s as before; `restore_blobs` takes
+  `RestoreOptions` too and `backup_blobs` takes no options.
+- `restore_collection` returns a `RestoreReport` instead of the `BackupManifest`, which is
+  its `manifest` field. `undated_versions` counts the archived versions whose time the
+  backup has lost to damage.
+- `BackupManifest` has a new field, `kind`: `Some(BackupKind::Collection)` or
+  `Some(BackupKind::Blobs)`, and `None` in a backup of 0.7.x or earlier.
 
-  ```rust
-  // 0.7
-  put_with_index(&db, &cipher, &USERS, "ana", &ana, None, &BY_EMAIL, "ana@x.org", &"ana", None).await?;
-  // Now
-  put_with_index(
-      &db,
-      &cipher,
-      RowPut::new(&USERS, "ana", &ana, None),
-      PointerPut::new(&BY_EMAIL, "ana@x.org", &"ana", None),
-  )
-  .await?;
-  ```
-- `count_prefix` returns a `PrefixUsage { objects, bytes }` instead of a pair of
-  `u64`. To upgrade, `let (objects, bytes) = count_prefix(..).await?` becomes
-  `let PrefixUsage { objects, bytes } = count_prefix(..).await?`, and `.0` and `.1`
-  become `.objects` and `.bytes`.
-- `migrate_entries` and `migrate_history` take `&dyn Backend` and `&Cipher`, like
-  `baseline`, instead of `&Arc`s, and `migrate_entries` no longer asks for an `Old`
-  that is `Send + 'static`. To upgrade, pass `backend.as_ref()` for an
-  `Arc<dyn Backend>`; `&cipher` stays as it was.
-- `ReadSnapshot::get` is an error once the snapshot's `max_duration` is over, also if
-  that happens during the read. `gc::sweep` may have pruned the version by then, and
-  the newer value came back as the snapshot's. To upgrade, open snapshots for as
-  long as they are read, and open another one when the read fails for this.
-- `ReadSnapshot::close` takes the snapshot by value, so it can't be read afterwards,
-  and returns `Result<()>`: an error if the lease's delete failed or wasn't
-  confirmed. To upgrade, handle it, or write `let _ = snapshot.close(&backend).await;`
-  to leave the lease to expire on its own.
-- `Collection::delete`, `delete_without_archive` and the `delete` of
-  `#[derive(Entity)]` return a `PurgeState` instead of nothing. `Purged` means that
-  no delete is owed; `Pending`, that the entry is gone but the record of its delete
-  couldn't be settled, which used to look the same. `gc::sweep` or another call
-  finishes it. A delete the backend doesn't confirm is still an error. To upgrade,
-  a function returning `Result<()>` that ended in
-  `USERS.delete(&db, &cipher, "ana").await` now ends in `.await?;` and `Ok(())`.
-- `Backend::put_stream` and `get_stream` always have a body, which fails with an error
-  that isn't retried. A backend of your own that doesn't stream no longer needs them
-  when some crate of the build enables the `streaming` feature. One that wraps
-  another has to forward them: leaving them out compiles now, and hides that the
-  inner one can stream. Upgrading takes no change.
-- The public types are `#[non_exhaustive]`, so that a later release can add a field
-  or a variant without breaking yours. What changes for you:
-  - A `match` on one of these enums needs a `_ =>` arm: `BackendConfig`,
-    `LocalEngine`, `CipherAlgorithm`, `EncryptionMode`, `CompressionStrategy`,
-    `CacheBacking`, `BootstrapPolicy`, `MigrationOutcome`, `Value`, `ValueKind`,
-    `Predicate`, `MemValue`, `Update`, `PurgeState`, `KeyEntropy`, `Segment`,
-    `BatchOp`, `BatchOutcome`, `BackupConsistency`, `RestorePhase`,
-    `LocalBackend`, `Rewrite` and `WriterAccess`. Building their variants doesn't
-    change. `Cas` stays closed: `Ok` and `Conflict` are all there is.
+**Maintenance, migrations and snapshots**
 
-    ```rust
-    // Before
-    match rewrite {
-        Rewrite::Write(new) => store(new),
-        Rewrite::Keep => skip(),
-    }
-    // Now
-    match rewrite {
-        Rewrite::Write(new) => store(new),
-        Rewrite::Keep => skip(),
-        _ => unexpected(),
-    }
-    ```
-  - The types you build can no longer be written as struct literals, `..` included.
-    Their fields are still public. Use the constructor and set what differs:
+- `run_update`'s `UpdateReport` has `state: UpdateState` (`NotApplied`, `Applied`,
+  `Unfinished`) in place of `applied: bool`: use `is_committed()` where `applied` was read.
+  A transaction that committed and couldn't write every key returns `Unfinished` instead of
+  an error, which invited running it again.
+- `count_prefix` returns `PrefixUsage { objects, bytes }` instead of a pair:
+  `let PrefixUsage { objects, bytes } = count_prefix(..).await?;`, and `.0`, `.1` become
+  `.objects`, `.bytes`.
+- `migrate_entries` and `migrate_history` take `&dyn Backend` and `&Cipher` instead of
+  `&Arc`s (pass `backend.as_ref()` for an `Arc<dyn Backend>`), and `migrate_entries` no
+  longer asks for an `Old` that is `Send + 'static`.
+- `ReadSnapshot::close` takes the snapshot by value and returns `Result<()>`, an error if
+  the lease's delete failed or wasn't confirmed. `let _ = snapshot.close(&backend).await;`
+  leaves the lease to expire.
+- `GcReport`, `SweepReport`, `ExpiryReport` and `MaintenanceReport` are no longer `Copy`.
+  `spool::RecoveryReport` has new fields and is `#[non_exhaustive]`.
+
+**LSM tables**
+
+- `Table::open` and `SecondaryLsmIndex::open` take a second argument, `WriterAccess`, that
+  says what keeps a second writer off the table, since two of them silently corrupt it.
+  `TableConfig::lease` and `TableConfig::with_writer_lease` are gone.
+  - `Table::open(config.with_writer_lease(lease))` becomes
+    `Table::open(config, WriterAccess::Leased(lease))`.
+  - `Table::open(config)` becomes `Table::open(config, WriterAccess::SingleProcess)` if no
+    other process can ever write that table. Otherwise acquire a `WriterLease`, a different
+    one for each table and index, and renew it on a timer with `Table::renew_lease`.
+  - `open_read_only` doesn't change.
+- `WriterLease` is no longer `Clone`: renew the lease of an open table with
+  `Table::renew_lease`. If `Table::open` fails, acquire the lease again: the same holder id
+  gets it at once.
+- The `wal` module is gone (`put_cas_with_wal`, deprecated since v0.6.0, and
+  `recover_stale`): use `SpooledBackend`, which `build_resilient_backend` already adds, or
+  `Backend::put_cas`. If you ever called `put_cas_with_wal`, its leftover records are under
+  `.conf/wal/`, nothing reads them, and `compat::apply` with `Step::RemoveWalRecords`
+  removes them (`delete_prefix` refuses anything under `.conf/`).
+- `Manifest`, `ManifestEntry`, `Generation`, the `lsm::manifest` module, `Memtable`,
+  `lsm::Wal`, `lsm::sstable::build` and `SSTableMeta` are no longer exported: `Table` is
+  the way to read and write a table. `lsm::sstable::BlockIndexEntry` stays.
+- `TableLocation::backend_id` is a `String`; `TableLocation::with_backend_id` and
+  `BackendRegistry::register` take anything that converts into one. Borrow the field where
+  you need a `&str`.
+
+**Types and attributes**
+
+- `EncryptionConfig`, `KeyMaterial` and `ShardEpoch` are no longer exported: they are the
+  stored form of `.conf/encryption.json` and `.shard-epoch.json`, and no public function
+  took or returned them.
+- The public types are `#[non_exhaustive]`:
+  - A `match` on one of these enums needs a `_ =>` arm: `BackendConfig`, `LocalEngine`,
+    `CipherAlgorithm`, `EncryptionMode`, `CompressionStrategy`, `CacheBacking`,
+    `BootstrapPolicy`, `MigrationOutcome`, `Value`, `ValueKind`, `Predicate`, `MemValue`,
+    `Update`, `PurgeState`, `KeyEntropy`, `Segment`, `BatchOp`, `BatchOutcome`,
+    `BackupConsistency`, `RestorePhase`, `LocalBackend`, `Rewrite` and `WriterAccess`. Building their variants doesn't change. `Cas` stays closed.
+  - The types you build can no longer be written as struct literals, `..` included. Their
+    fields are still public. Use the constructor and set what differs:
 
     | Type | Build it with |
     |---|---|
@@ -375,94 +315,156 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
     | `TableConfig`, `TableLocation`, `Schema`, `Singleton`, `SecondaryIndex`, `MultiIndex` | their `new`, as before |
 
     So `GcConfig { history_max_age: Some(age), ..Default::default() }` becomes
-    `let mut gc = GcConfig::default(); gc.history_max_age = Some(age);`. Reading
-    them from a config file is unchanged. And for a `ChangeEvent`:
-
-    ```rust
-    // Before
-    let event = ChangeEvent { key, value };
-    // Now
-    let event = ChangeEvent::new(key, value);
-    ```
-  - The types the crate hands back can't be built or destructured without `..`
-    either: every `*Report`, `ReindexConflict`, `PrefixUsage`, `Tombstone`,
-    `AppliedMigration`, `PendingRewrite`, `InProgress`, `SchemaState`,
-    `BlobManifest`, `BackupManifest`, `RestoreProgress`, `SnapshotLease`,
-    `LeaseRecord`, `FlushedSSTable`, `ColumnStats`, `BlockIndexEntry` and
-    `ResilientBackend`. Read their fields; a test that needs one starts from
-    `Default::default()`, which `BlockIndexEntry` doesn't have.
-- `EncryptionConfig`, `KeyMaterial` and `ShardEpoch` are no longer exported. They are
-  the stored form of `.conf/encryption.json` and of an index's `.shard-epoch.json`,
-  and no public function took or returned them. To upgrade, read those objects
-  with a struct of your own if you did.
+    `let mut gc = GcConfig::default(); gc.history_max_age = Some(age);` (or
+    `GcConfig::default().with_history_max_age(Some(age))`). Reading them from a config
+    file is unchanged.
+  - The types the crate hands back can't be built or destructured without `..` either:
+    every `*Report`, `ReindexConflict`, `PrefixUsage`, `Tombstone`, `AppliedMigration`,
+    `PendingRewrite`, `InProgress`, `SchemaState`, `BlobManifest`, `BackupManifest`,
+    `RestoreProgress`, `SnapshotLease`, `LeaseRecord`, `FlushedSSTable`, `ColumnStats`,
+    `BlockIndexEntry` and `ResilientBackend`. Read their fields; a test that needs one
+    starts from `Default::default()`, which `BlockIndexEntry` doesn't have.
 - Dropping a `Cas`, a `DeleteOutcome`, an `UpdateReport`, a `MigrationReport`, a
-  `RecoveryReport` or a `SweepReport` is a compiler warning (`#[must_use]`), an
-  error under `-D warnings`: `put_cas(..).await?;` hid a `Conflict`, a write that
-  didn't happen. To upgrade, look at the value, or write `let _ = ...;` where it
-  really doesn't matter.
-- The records this crate keeps in the bucket have a new public field,
-  `format: RecordFormat`: `Tombstone`, `SchemaState`, `SnapshotLease`,
-  `LeaseRecord`, `BackupManifest`, `RestoreProgress` and `BlobManifest`. See
-  Upgrading and compatibility for what it stores.
-- `key_rotation::forget_key` returns `ErrorKind::Conflict` while the spool of the backend
-  it gets has writes queued, or files it can't look into because another backend has them
-  open or they changed less than a minute ago. To upgrade, deliver the writes and stop the
-  other processes that share the directory of the spool before calling it: see Backends.
+  `RecoveryReport` or a `SweepReport` is a warning (`#[must_use]`), an error under
+  `-D warnings`: `put_cas(..).await?;` hid a `Conflict`. Look at the value, or write
+  `let _ = ...;` where it really doesn't matter.
 
-### Upgrading and compatibility
+#### Behaviour changes
 
-- **Storage format:** every delete stores its tombstone under a key of its own,
-  `<prefix>/.deleted/.by-hash/<SHA-256 of the name>/<order>-<random>.json`, instead of
-  all those of a name sharing `<prefix>/.deleted/<name>.json`. So a plain delete can't
-  take the tombstone of another delete, and stores without conditional deletes can
-  remove old ones. To upgrade:
-  - Stop every process of v0.7.x first. It doesn't find the new tombstones: its
-    `restore` says there is nothing to restore, and its `gc::sweep` fails when it gets
-    to one that is due. One that it writes afterwards counts as older than any new one.
-  - Nothing else is needed. The tombstones already there are read as before by every
-    call, and `compat::apply` moves them to keys of their own with
-    `Step::MoveTombstones` (`move-tombstones` in `s3db-inspect`), run by default.
-    There is no way back to the old keys.
-  - Backups keep the layout they had. Those of older releases are restored as before.
-  - If you read `.deleted/` yourself, use `Collection::list_tombstones`: the key no
-    longer says the name, which is in the record.
-- The crate's own records now store a format number, `format: 1`: transaction
-  records and their locks, tombstones, migration state, writer and snapshot leases,
-  deadlines, creation and archive times, backup and blob manifests, restore
-  progress, rewrites of a migration, shard epochs and LSM manifests. Your values are stored as before.
-  Records written by v0.7.x and older have no number and are read as they were;
-  v0.7.x reads the new ones too, ignoring the field. A record with a higher number, from a later version that
-  changed its meaning, is an error ("written by a newer version of s3db") in every
-  call that reads it, and is left as it is: sweeps, recovery, restores and
-  `reencrypt` no longer take one they can't read for a damaged record to step
-  over, replace or delete. That only protects from this version on: v0.7.x has no
-  such check.
-- **Breaking, only with `CipherAlgorithm::Aes256Gcm`:** upgrade readers before
-  writers. Everything written with AES-256-GCM, objects and streams, now has a
-  format that v0.7.1 and older refuse to open ("unknown cipher algorithm"), never
-  returning wrong data. There is no setting to keep writing the old one, so any
-  upgraded process that writes counts as a writer: upgrade the read-only ones
-  first, then stop the old writers, `gc::sweep` and other maintenance included,
-  and start the new ones. A bucket created by this version with AES-256-GCM can't
-  be opened at all by older ones, and rolling back leaves them unable to read what
-  was written meanwhile.
-- What AES-256-GCM wrote before stays readable, and nothing has to be encrypted
-  again. It gets the new protection (see Security) when it is next written.
-- The default XChaCha20-Poly1305 and unencrypted buckets keep their formats.
-- The mark an expiry sweep leaves while it deletes an entry
-  (`<prefix>/.expiry-at/<name>.json`) has a new `deadline_ms` field in its `claim`.
-  Marks without it are read as before, and v0.7.x ignores it. To v0.7.x, the record
-  left by a cancelled deadline on a store without conditional deletes is a deadline
-  that never comes.
-- **Older releases don't expire an entry whose deadline this one set, and their
-  `expire_due` fails once it is due**, after expiring what they set themselves: stop
-  their sweeps before the first write of this version, and after going back to one set
-  those deadlines again. The due markers have new keys, each its own:
-  `<prefix>/.expiry/<deadline>/.by-hash/<SHA-256 of the name>-<id>.json` instead of
-  `<prefix>/.expiry/<deadline>/<name>.json`, with the name in them, and the deadline
-  (`<prefix>/.expiry-at/<name>.json`) says which is its own in the new field `due_id`.
-  Those already there are met as before, with nothing to migrate. If you read `.expiry/`
-  yourself, the key no longer says the name.
+These compile and then do something else. Check each one that applies.
+
+**Configuration and defaults**
+
+- The duration keys are named after their unit, and the config types reject keys they
+  don't know instead of ignoring them. The values are still milliseconds, the Rust fields
+  keep their names and nothing stored in the bucket changes.
+
+  | Section | Old key | New key |
+  |---|---|---|
+  | `GcConfig` | `tombstone_retry_age` | `tombstone_retry_age_ms` |
+  | `GcConfig` | `tombstone_purge_age` | `tombstone_purge_age_ms` |
+  | `GcConfig` | `history_max_age` | `history_max_age_ms` |
+  | `ResilienceConfig` | `base_backoff` | `base_backoff_ms` |
+  | `CircuitBreakerConfig` | `open_duration` | `open_duration_ms` |
+  | `CacheConfig` | `ttl` | `ttl_ms` |
+
+  An old name is now an error, as is any other unknown key, in `GcConfig`, `ExpiryConfig`,
+  `ResilienceConfig`, `CircuitBreakerConfig`, `CacheConfig`, `CacheBacking`,
+  `LsmMaintenanceConfig`, `MemoryBudget`, `BackendConfig` (and so the `--config` file of
+  `s3db-inspect`), `S3Params`, `R2Params`, `LocalParams`, `EncryptionMode` and
+  `CompressionStrategy`. A `BackendConfig` flattened into your own struct gets every key
+  that struct doesn't name, so it now refuses them; don't flatten a second catch-all next
+  to it. `compat::config::upgrade_tree` and `s3db-inspect compat config` rename them.
+- `CacheConfig::max_bytes` defaults to 256 MiB instead of no limit, which let a full cache
+  take about 2.5 GiB. Set it to keep more, or to `None` (`null`) for no limit.
+
+**History and expiry**
+
+- `Collection::put` and `update` (and `Entity::put`) and `put_with_index` always keep
+  history: the value they replace is archived first, for `ReadSnapshot`, `list_versions`
+  and `get_version`, and creations record their time. Transactions (`txn::run`,
+  `run_update`, `commit_batch`) and `Singleton` keep none, as before.
+  - **History grows without bound by default**: one object with the whole old value, plus a
+    small record, per overwrite. `GcConfig::history_max_age` is still `None`: set it and
+    run `gc::sweep`, or add `.without_history()` to the collection
+    (`#[entity(collection = "…", without_history)]`).
+  - Each overwrite makes two more reads and two more writes, and each creation one more
+    write. For counters and other values rewritten all the time use `without_history()`,
+    which keeps `put` and `update` as in 0.7.x. Every process writing to the collection
+    has to use it.
+  - An overwrite is now an error, with nothing written, if the old value can't be archived,
+    one that can't be decrypted included: overwrite it through `without_history()`. During
+    an outage `SpooledBackend` queues creations but no longer overwrites, which fail
+    before they are sent: retry them.
+  - Replaced values now outlive the entry, also after `delete_without_archive` or an
+    expiry that isn't `soft`. Where they must not, use `without_history()`, or remove them
+    with `forget_history_version` or `forget_deleted_history`.
+  - `migrate_entries` leaves archives in the old shape, so collections that had none may
+    now need `migrate_history` too.
+- `ExpiryConfig::soft` is `true` by default, also where a config file leaves it out: an
+  expired entry can be brought back with `Collection::restore`. The value stays in the
+  bucket until `GcConfig::history_max_age` prunes it, never unless you set it. To delete
+  expired values for good, as before, pass `ExpiryConfig { soft: false }` as
+  `ExpiryConfig::default().with_soft(false)` (`soft = false` in a config file), above all
+  if they must not outlive their deadline.
+
+**Errors that are now in a report: a `?` no longer notices them**
+
+- `reindex`, on every kind of index, returns `Ok` when it finds damaged objects. What was
+  indexed stays in the counts and the damaged objects are in `ReindexReport::unreadable`,
+  each an `UnreadableObject` with its `key`, `kind` and the error as text. **Check
+  `is_complete`**: until it is `true`, somebody else can claim a value that an entry has.
+  The store failing is still an error, and so is a `ShardedIndex` whose layout record is
+  damaged.
+- `gc::sweep` and `MaintenanceScanner::run` return `Ok` when they find damaged objects, so
+  what they did isn't lost. The tombstones and entries they couldn't read are in
+  `GcReport::unreadable` (those of a newer version with `ErrorKind::Config`). **Check
+  `is_complete` of `GcReport` or `MaintenanceReport`**: it is `false` if anything couldn't
+  be read or finished. The store failing is still an error.
+- `expire_due` returns its report also when some entries couldn't be expired, in
+  `ExpiryReport::failures`, each with its name and error, and `MaintenanceScanner::run`
+  goes on with garbage collection and the other collections. **Check `failures`**: `Err`
+  is left for due markers that can't be listed.
+- `Blob::sweep_all_orphan_parts` returns `Ok` when it finds a manifest that can't be read,
+  or an object among the parts under a name no blob can have; it used to stop there, in
+  every sweep. They are in `SweepReport::unreadable` (`Config` for a newer version,
+  `Refused` for a key the store can't hold) and no part of those blobs is deleted.
+  **Check `SweepReport::is_complete`.** `sweep_orphan_parts`, of one blob, still fails.
+- `compat::apply`: a damaged tombstone no longer makes `Step::SettleDeletes` `Failed`; it is
+  `Done` and the tombstone is in `ApplyReport::unmigrated`.
+
+**Calls that now fail or do less**
+
+- `restore_collection` and `restore_blobs` refuse a destination that already holds entries,
+  before writing anything; they used to write over them. To keep doing that, pass
+  `RestoreOptions::default().on_existing(OnExisting::Overwrite)`. An interrupted restore,
+  one begun by 0.7.x included, is still finished by running it again, whatever the options.
+  `restore_blobs` has no cursor: it goes on if the blobs already there are the same as in
+  the backup. After `abandon_restore`, restoring another backup needs `Overwrite`.
+- `ReadSnapshot::get` is an error (`Conflict`) once the snapshot's `max_duration` is over,
+  also if that happens during the read; a newer value could come back as the snapshot's.
+  Open a new snapshot.
+- `key_rotation::forget_key` returns `ErrorKind::Conflict` while the spool of the backend it
+  gets has writes queued, or files it can't look into (open elsewhere, or changed less than
+  a minute ago). Run `recover_pending` first, and stop the other processes that share the
+  spool directory. `forget_key_unchecked` checks nothing.
+- **A `Backend` of your own that wraps another** should forward the new
+  `Backend::as_spool` (`self.inner.as_spool()`): the provided `None` hides the spool, and
+  `forget_key` can then drop a key that a queued file needs. `put_stream` and `get_stream`
+  now have a body that fails: a wrapper has to forward them too, since leaving them out
+  compiles and hides that the inner one can stream.
+- LSM tables, `WriterAccess::SingleProcess`: opening fails while another writer holds a
+  live lease on the table, or if the lease can't be read (release it with
+  `Table::release_lease` or wait out its TTL). And such a writer is replaced by whoever
+  opens the table after it: its next `flush` or `renew_lease` fails with `Conflict` and
+  publishes nothing, the handle refuses writes from then on, and its log is refused at
+  `Table::open` (`Table::read_log` returns its rows). Flush before moving a table to
+  another host or `wal_path`. Opening writes `{root}/WRITER-LEASE.json` twice and each
+  flush and `renew_lease` reads it once.
+- LSM tables: `Table::open` fails with `ErrorKind::Corrupt` if acknowledged writes are
+  missing at the end of the local log, where it used to open without them (a log cut in the
+  middle of an acknowledged record included; a write interrupted by a crash is still
+  dropped). A disk or virtual machine that confirms writes it doesn't keep can now stop a
+  table from opening after a power loss. `Table::salvage_log` returns the rows still
+  there, and `TableConfig::accept_lost_records` (off) opens without what is missing. Not
+  detected: the loss of only the last write if the power went right after it, a log
+  emptied, deleted or cut within its first bytes, and an older copy of the whole file.
+- Errors and logs no longer quote stored values (see Security): anything that matched on
+  that text stops matching. Many errors also have a more precise `ErrorKind` than before.
+
+**Smaller changes**
+
+- Data that another could have planted is now `ErrorKind::Corrupt` (see Security): a blob
+  manifest naming the parts of another blob, an LSM manifest listing anything but its own
+  SSTables (a table copied to another root without encryption needs the keys in its
+  manifest changed to its own) and a `.conf/txn-update/` record of another transaction.
+- `Backend::get_range` of length zero is an empty result on `s3`/`r2` too, and the `redb`
+  engine answers `NotFound` for a missing key. The `files` engine answers `Refused` to a
+  write over a directory or below a stored object.
+- `RetryBackend`: a retried `delete_cas` whose outcome can't be read back is an error, no
+  longer `Cas::Conflict`.
+- The REST browser answers 400, 404, 409 or 503 where it answered 500.
+- `s3db-local-migrate --dry-run` reads every object and fails if one can't be read.
 
 ### Security
 
@@ -472,15 +474,6 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   couldn't be read or altered that way, but code that compares stored bytes to
   recognise its own write (the `WriterLease` of an LSM table, withdrawing a
   `ShardedIndex` claim, transaction rollback) could be misled.
-
-- `backup`: `restore_collection` and `restore_blobs` refuse a destination that
-  already holds entries, before writing anything. They used to write over them. To
-  keep doing that, pass
-  `RestoreOptions::default().on_existing(OnExisting::Overwrite)`. An interrupted
-  restore, one begun by 0.7.x included, is still finished by running it again,
-  whatever the options. `restore_blobs` has no cursor: it goes on if the blobs
-  already there are the same as in the backup, and doesn't write those again.
-  After `abandon_restore`, restoring another backup needs `Overwrite`.
 
 - Errors and logs no longer quote the stored value that couldn't be decoded, nor a
   field name found in it (`invalid type: string "…", expected struct User`,
@@ -535,8 +528,6 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
     the change again if you still want it.
   - After such an error the change may still have been stored, if only the store's answer
     was lost: keep both passphrases until the bucket has opened with one of them.
-  - Nor is a change of the index hash secret (`.conf/index-hash.json`, new in this
-    release) that failed. Completing a rehash late would hide the entries made since.
 
 - Nor is anything else that would harm a caller who was told that it had failed. The spool
   delivered these too, days later if need be. They are no longer queued, so call them again
@@ -592,9 +583,6 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   backup was restored. Delete the damaged object the error names; leave the newer one,
   and take the backup with that version. Of two such records of a version, only the one
   that counts is copied.
-- `backup_collection` finishes a backup that an older release left interrupted with both
-  records of when a version was archived. Run again under the same id, it failed with
-  `ErrorKind::Conflict` over the one it doesn't copy any more.
 - A backup to a store that leaves a name no room for `.json` (242 bytes or more in the
   last part of it on the `files` engine) holds the entry with such a name, live or
   deleted, with its creation time and its deadline. It failed. The value goes to
@@ -671,10 +659,8 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   fields in it (`"body"`, `"expected_etag"`), as one that was renamed and then damaged
   does; otherwise the log warns of it.
 - New `Backend::as_spool`, through which a key rotation finds that spool under the
-  layers around it. **If you wrap the stack in a `Backend` of your own, forward it**
-  (`self.inner.as_spool()`). The provided body returns `None`, right for a driver;
-  in a decorator it hides the spool, and `forget_key` can drop a key that a file
-  there still needs.
+  layers around it. A `Backend` of your own that wraps the stack has to forward it, see
+  Behaviour changes.
 - `key_rotation::forget_key` refuses while writes are queued in that spool, its own or
   left by a process that is gone, since they may be sealed under the key. Run
   `SpooledBackend::recover_pending` first. It also refuses while another backend has a
@@ -732,11 +718,6 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
 - `ReadSnapshot::open` checks that its lease is there when the store answers the
   write with a conflict, and fails if it isn't, instead of returning a snapshot
   that nothing protects from a sweep.
-- **Breaking:** `UpdateReport` has `state: UpdateState` (`NotApplied`, `Applied`,
-  `Unfinished`) in place of `applied: bool`, and is `#[non_exhaustive]`; use
-  `is_committed()` where `applied` was read. A `run_update` that committed and then
-  couldn't write every key returns `Unfinished` instead of an error, which looked
-  like nothing had happened and invited running it again.
 
 - `txn::run` and `txn::recover_stale` now undo a batch on endpoints that don't
   honour `If-Match` on `DELETE`, such as MinIO and R2. There, a batch that lost
@@ -774,7 +755,7 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
 - `files` engine: a `run_update` creating `a` while something else creates `a/b`,
   or the other way round, no longer commits a value it can't write, which stayed
   locked or was set aside. One of the two wins. A `run_update` that loses writes
-  nothing and returns `applied: false`, or the error that names the other key;
+  nothing and returns `UpdateState::NotApplied`, or the error that names the other key;
   any other write that loses fails. That includes creating `a/b` while a
   transaction holds the lock of `a`: a lock left by a crash has to be released by
   `recover_stale_updates` first.
@@ -971,10 +952,6 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   of when it was archived, as an interrupted sweep or `Collection::forget_history_version`
   may leave it. That version was in no count. If its record is at both of the keys that it
   can have, both go in one sweep.
-- `gc::sweep` no longer dates a version that another sweep has pruned since it was listed.
-  It wrote a record for it and counted it in `GcReport::history_versions_dated`, and on a
-  store without conditional deletes that record stayed for good, with a warning in every
-  sweep. Each version without a record costs two more reads, once.
 - Old tombstones are removed on stores without conditional deletes too (R2, MinIO), by
   `gc::sweep` and `Collection::forget_tombstone`. Every delete of a name wrote the same
   key there, so none could be removed safely, and each stayed for good with a warning in
@@ -1017,34 +994,13 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
 - The `files` engine answers `ErrorKind::Refused` to a write at a key that is a directory
   of others, or below one that is stored. It was `ErrorKind::Other`, which
   `ResilientBackend` retried and `SpooledBackend` queued for good.
-- Of two deletes of different values of a name that ran at once and both died before
-  recording theirs as done, `restore` brings back the later value and `gc::sweep` keeps
-  its tombstone, by when each delete last found its value there. If the clocks of the two
-  machines disagree by more than the time between those moments, it may still be the
-  other one; both values stay in the history.
-- `compat::apply` moving the tombstone of a name while `Collection::restore`,
-  `forget_tombstone` or a backup restore removes it no longer leaves a copy, which called
-  the entry deleted. Those calls take one more read for a tombstone of v0.7.1 or older.
-  Nor does it if the move dies halfway: the copy counts for nothing until it has been
-  checked, and the next `gc::sweep` removes one left behind. Moving a tombstone takes three
-  writes.
-- Of several `Collection::forget_tombstone` at a tombstone that `compat::apply` is moving,
-  only one answers `true`. Two could, each for one of the two objects there are meanwhile.
-  It takes two more reads for a tombstone of v0.7.1 or older. On a store without
-  conditional deletes (R2, MinIO), one that a call had begun to remove when it died is
-  removed by `compat::apply`, not moved.
-- `gc::sweep` counts once a tombstone that `compat::apply` is moving, in
-  `tombstones_forgotten` or `tombstones_replaced`: the next sweep found its copy and
-  counted it again. One whose move died goes when it is old enough. Each one of v0.7.1 or
-  older that a sweep removes takes two more reads.
-- `Collection::list_tombstones` says in its error the name of the deleted entry whose
-  tombstone can't be read, and not only its key, which has a hash of it. When there is
-  such a tombstone it lists the creation times for that, and the history if needed.
 - Requests: `delete` lists the tombstones of the name where it read one, and sends one
   more request if there were any. `restore`, `forget_tombstone` and
   `retry_pending_purge` need one read and one listing more. So does each archived version that a sweep prunes, and
   each entry that a backup is restored over; a migration needs one listing more per
-  entry it rewrites. `gc::sweep` and `list_tombstones` cost the same as before.
+  entry it rewrites. A tombstone of v0.7.1 or older that `compat::apply` hasn't moved costs
+  one or two more reads to `restore`, `forget_tombstone`, a backup restore and the sweep
+  that removes it. `gc::sweep` and `list_tombstones` cost the same as before.
 
 - `gc::sweep` and `Collection::forget_history_version`: an archived version whose delete
   fails keeps the record of when it was archived, so the next sweep tries again. That
@@ -1061,7 +1017,8 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   it and a `ReadSnapshot` still passes over it. If that can't be written, it is counted
   in `history_versions_date_failed`, with a warning in the log, and the next sweep tries
   again. It costs one write per such version, once. Stop the sweeps of older versions
-  first: they would prune at once what this one has just dated.
+  first: they would prune at once what this one has just dated. Each version
+  without a record costs two more reads, once.
 - `gc::sweep` with `history_max_age` set also deletes the record of when a version was
   archived if the version itself is gone and the record is older than that. It takes
   three reads and a conditional delete for each one. On a store without conditional
@@ -1075,13 +1032,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   deleted. It is now deleted conditionally, and put back if the version is there again.
   On a store without conditional deletes (R2, MinIO) `gc::sweep` leaves a time that a
   sweep wrote for a version that had none, as above. Each version removed costs one
-  more read, and `forget_history_version` three.
-- `Collection::forget_history_version` on a store without conditional deletes (R2,
-  MinIO): a backup restore that brings the version back at that moment no longer loses
-  the version's time to one that a sweep had written for want of any. The version is
-  now looked for once more right before deleting the time, which costs one more read
-  there. Only a restore of the whole version while that one delete is on its way can
-  still leave it with the sweep's.
+  more read, and `forget_history_version` three. On those stores, only a restore
+  of the whole version while the delete of its time is on its way can still leave it with
+  the time a sweep wrote.
 
 - An archived version whose key only just fits in the store is dated and pruned like
   any other. The key of the record of when it was archived is five bytes longer, and
@@ -1096,10 +1049,6 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   has a record at both keys, as after moving a bucket, the usual one counts unless it
   is damaged and the other can be read.
 - A backup no longer fails because its longer keys leave no room for those records.
-- A damaged record of when a version was archived goes with its version when that one is
-  pruned by the other record it has, at `<version>.time`. It stayed for good, counted by
-  every `gc::sweep` in `GcReport::history_times_unreadable`.
-  `Collection::forget_history_version` removes both records too.
 
 - `gc::sweep` with `history_max_age` set no longer stops with an error at a record of
   when a version was archived that can't be read: damaged, sealed under another key or
@@ -1485,7 +1434,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
     transaction, a migration or a restore is unfinished, deletes only with `allow_delete`, lists what it couldn't
     bring up to date, and is resumed by running it again.
   - `MoveTombstones` gives a key of its own to each tombstone of v0.7.1 and older, which `check` reports as
-    `Issue::SharedTombstones`.
+    `Issue::SharedTombstones`. A move takes three writes; a sweep removes
+    the copy left by one that died, and a tombstone that a removal had begun on when it
+    died is removed, not moved.
   - `MoveTimes` (`move-times`) is for copying a bucket of the `files` engine to S3, R2 or another store. That engine
     has the creation time and the deadline of one of two names such as `a` and `a.json/b` at a hashed key, where only
     the local engines look: in the copy that entry had neither, and never expired. The step moves them to their usual
@@ -1525,19 +1476,12 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
     `hash-indexes`, and what is missing is said as the flag that gives it.
 - `s3db-crypto`: `Cipher::sealed_format` names the format a sealed object is in from its first bytes, without a
   key, with `SealedFormat`, `SealedWith` and `SealedLayout`.
-- Before the first write of this release to a bucket, stop every process of an older one, sweeps included. A
-  `gc::sweep` of v0.7.x takes the time this release gives an archived version that had none for 1970 and prunes
-  the version at once, and one of v0.7.1 ignores what migrations and `reencrypt` record about their rewrites,
-  so it can record a pending delete as done. None of them finds the tombstones of this release. Don't resume with v0.7.1 a migration this release began: it writes
-  the cursor back without its new fields.
 - `key_rotation::reencrypt` leaves an entry that an expiry sweep claimed and didn't finish deleting, with the
   new `SkipReason::ExpiryClaimed`. Sealed again, the entry looked like a new one with no deadline and never
   expired. The next `ttl::expire_due` finishes it.
 - `key_rotation::reencrypt` no longer waits for the copy of a pending delete that a backup holds under
   `.conf/backups/`. In a local bucket written by v0.6.3 or older, whose etags repeat, that copy kept it from
   ever completing.
-- The records under `.conf/wal/` can't be removed with `delete_prefix`, as the notes of the `wal` module said:
-  it refuses every prefix under `.conf/`. `compat::apply` with `Step::RemoveWalRecords` removes them.
 
 ### Encryption
 
