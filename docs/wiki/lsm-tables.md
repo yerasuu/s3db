@@ -1,0 +1,113 @@
+# LSM tables
+
+[Wiki index](README.md)
+
+`lsm::Table` stores many small rows: a local write-ahead log, an in-memory table, immutable encrypted SSTables in the
+bucket, and compaction. A flush of thousands of rows is one upload. Keys and values are bytes (or typed rows).
+
+The rules that differ from collections:
+
+- **One writer per table.** Two writers silently corrupt it.
+- A `put` returns when the **local** log is durable. Rows are in the bucket, and visible to others, only after
+  `flush`.
+- No history, no TTL, not part of backups.
+
+## Write and read
+
+```rust
+use s3db::lsm::{Table, TableConfig, WriterAccess, WriterLease, maintenance};
+use s3db::LsmMaintenanceConfig;
+use std::time::Duration;
+
+let config = TableConfig::new(backend.clone(), cipher.clone(), "tables/events", "data/events.wal".into());
+let lease = WriterLease::acquire(backend.as_ref(), &cipher, "tables/events", "host-1", Duration::from_secs(60)).await?;
+let table = Table::open(config, WriterAccess::Leased(lease)).await?;
+
+table.put(b"k1".to_vec(), b"v1".to_vec()).await?;
+table.delete(b"k2".to_vec()).await?;
+let value = table.get(b"k1").await?;
+let rows = table.scan(Some(b"k"), None).await?;   // start <= key < end
+
+table.renew_lease().await?;                       // on a timer, well within the TTL
+maintenance::tick(&table, &LsmMaintenanceConfig::default()).await?; // flush and compact when due
+table.flush().await?;
+table.release_lease().await;
+```
+
+- `WriterAccess::Leased` takes a lease in the bucket, which keeps a second writer out across machines. It is not a
+  fence: a holder whose lease expired can still write until it notices. Give each process its own holder id.
+- `WriterAccess::SingleProcess` is for a table no other process ever writes.
+- Keys are at most 4 KiB and ordered as bytes. Defaults: flush threshold 4 MiB (`with_flush_threshold_bytes`); a
+  table is due for compaction at 4 SSTables.
+- `TableConfig::new` takes a `Cipher` by value (clone it).
+
+Readers in other processes:
+
+```rust
+let reader = Table::open_read_only(TableConfig::new(
+    backend.clone(),
+    cipher.clone(),
+    "tables/events",
+    "data/unused.wal".into(), // never created
+))
+.await?;
+let value = reader.get(b"k1").await?;
+```
+
+## Maintenance
+
+`maintenance::tick` runs what is due. `LsmMaintenanceConfig` has `flush` (true), `compact` (true) and
+`flush_even_if_small` (false; turn it on so readers aren't left behind a quiet table). `flush`, `compact`,
+`should_flush` and `should_compact` can also be called directly.
+
+## Typed tables
+
+A schema, fixed for the table's life, stores columns with per-block min/max that predicates use to skip blocks.
+
+```rust
+use s3db::{ColumnDef, Predicate, Schema, Value, ValueKind};
+
+let schema = Schema::new(vec![
+    ColumnDef::new("status", ValueKind::Text),
+    ColumnDef::new("size", ValueKind::Int64),
+]);
+let config = TableConfig::new(backend.clone(), cipher.clone(), "tables/jobs", "data/jobs.wal".into())
+    .with_schema(schema);
+let jobs = Table::open(config, WriterAccess::SingleProcess).await?;
+jobs.put_typed(b"j1".to_vec(), vec![Value::Text("done".into()), Value::Int64(10)]).await?;
+jobs.flush().await?;
+let row = jobs.get_typed(b"j1").await?;
+let big = jobs.scan_typed_where(None, None, &[Predicate::Gt(1, Value::Int64(5))]).await?; // column by position
+```
+
+Kinds: `Int64`, `Float64`, `Text`, `Bytes`, `Timestamp`, `Bool`, `Array`, `Json`. There are no nulls.
+
+## Secondary index
+
+A second table mapping a field to primary keys. It is not kept in sync for you: pair every write. It needs its own
+root, log and writer access.
+
+```rust
+use s3db::SecondaryLsmIndex;
+
+let config = TableConfig::new(backend.clone(), cipher.clone(), "tables/jobs-by-status", "data/jobs-idx.wal".into());
+let by_status = SecondaryLsmIndex::open(config, WriterAccess::SingleProcess).await?;
+by_status.put(b"done", b"j1").await?;
+let keys = by_status.lookup(b"done").await?;
+by_status.table().flush().await?;
+```
+
+`scan(start, end)` ranges over the secondary field.
+
+## The local log
+
+- Flush before moving a table to another machine. Once another writer has opened the table, `Table::open` refuses a
+  log with unflushed rows. `Table::read_log(&config)` returns them; compare before writing them again, then delete
+  the log files yourself.
+- A log that lost acknowledged records is refused. `TableConfig::accepting_lost_records` opens one that lost them at
+  its end; `Table::salvage_log` recovers around damage in the middle. Treat salvaged rows as possibly stale.
+- The log takes one handle at a time (advisory lock `<wal_path>.lock`; keep it). Filesystems without file locks have
+  no such protection.
+- Before [forgetting an encryption key](encryption-and-key-rotation.md#key-rotation), flush every table.
+
+`BackendRegistry` and `TableLocation` route tables to different backends; see the `lsm` rustdoc.

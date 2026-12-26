@@ -1,0 +1,67 @@
+# Bucket layout
+
+[Wiki index](README.md)
+
+What the crate stores, by key. Useful for permissions, lifecycle rules, and knowing what a listing reveals. The
+formats are internal: read and write them through the API. **Don't add lifecycle rules that delete objects**, and
+don't copy a `files`-engine bucket elsewhere without reading the note at the end.
+
+Everything is sealed except `.conf/encryption.json`, which holds salts and wrapped keys and is authenticated. In the
+table, `<hash>` is a plain SHA-256 of an entry name.
+
+## Collections (`<prefix>/`)
+
+| Key | Content |
+|---|---|
+| `<prefix>/<name><suffix>` | the entry (suffix `.json` by default) |
+| `<prefix>/<hhhh>/<name><suffix>` | the entry, with a hash prefix |
+| `<prefix>/.history/<name>/<etag>.json` | archived version |
+| `<prefix>/.history/<name>/<etag>.meta.json` (or `.time`) | when it was archived |
+| `<prefix>/.created/<name>.json` | creation time |
+| `<prefix>/.deleted/.by-hash/<hash>/<order>-<random>.json` | tombstone, one per delete |
+| `<prefix>/.expiry/<deadline>/.by-hash/<hash>-<id>.json` | due marker of a deadline |
+| `<prefix>/.expiry-at/<name>.json` | the entry's current deadline |
+| `<prefix>/.schema.json` | migration state |
+| `<prefix>/.rewrites/` | records of migration rewrites |
+| `<prefix>/.restore.json` | cursor of an unfinished restore |
+
+Creation times and deadlines of names too long for the usual key are under `.by-hash/`.
+
+## Blobs, indexes, tables
+
+| Key | Content |
+|---|---|
+| `<prefix>/<name>.json` | blob manifest |
+| `<prefix>/.parts/<name>/<generation>/<nnnn>` | blob part |
+| `<root>/<kind>/<value>.json` | unique index entry |
+| `<root>/<kind>/<value>/<member>.json` | multi index entry |
+| `<root>/<kind>/.h1/<hash-of-value>...` (`.h1-<n>/` after a rehash) | hashed index entries |
+| `<root>/<kind>/<shard>/<value>.json`, `.shard-epoch.json` | sharded index and its layout |
+| `<table>/MANIFEST.json` | the table's live SSTables |
+| `<table>/sst/<time>-<random>.sst` | SSTable |
+| `<table>/WRITER-LEASE.json` | writer lease |
+
+## The bucket's own records (`.conf/`)
+
+| Key | Content |
+|---|---|
+| `.conf/encryption.json` | salts and wrapped data keys (not encrypted) |
+| `.conf/index-hash.json` | secret of hashed indexes |
+| `.conf/txn/`, `.conf/txn-aborted/` | `txn::run` records |
+| `.conf/txn-update/` | `run_update` records and locks |
+| `.conf/txn-update-aborted/` | committed values that couldn't be written; resolve by hand |
+| `.conf/snapshots/`, `.conf/snapshots-unreadable/` | read snapshot leases |
+| `.conf/backups/<id>/` | backups |
+| `.conf/reencrypted/` | records of `reencrypt` |
+| `.conf/s3-delete-probe/` | probe object of the `s3`/`r2` drivers |
+
+Your own collections may live under `.conf/` as long as they avoid those prefixes.
+
+## Local directories
+
+The `redb` engine keeps everything in `s3db.redb`. The `files` engine uses one file per key, with `<key>.s3dbrev`
+(version) and `<key>.s3dblock` (lock).
+
+On the `files` engine, two names such as `a` and `a.json/b` can't both keep their creation time and deadline at the
+usual key; one goes to a hashed key that only local engines read. After copying such a bucket to another store, and
+before using the copy, run `s3db-inspect compat apply --steps move-times` on it, or those entries never expire.

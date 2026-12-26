@@ -1,0 +1,57 @@
+# Errors
+
+[Wiki index](README.md)
+
+Fallible calls return `anyhow::Error`. The text is for people and changes between versions; branch on
+`ErrorKind::of`, which reads the class from anywhere in the error chain.
+
+```rust
+use s3db::ErrorKind;
+
+fn status(err: &anyhow::Error) -> u16 {
+    match ErrorKind::of(err) {
+        ErrorKind::InvalidInput => 400,
+        ErrorKind::NotFound => 404,
+        ErrorKind::Conflict => 409,
+        ErrorKind::Unconfirmed => 503,
+        _ => 500,
+    }
+}
+```
+
+| `ErrorKind` | Meaning |
+|---|---|
+| `InvalidInput` | the call is at fault (bad name, value, argument, write through a read-only handle); nothing written |
+| `Config` | passphrase, mode, bucket or settings don't match; data from a newer version; wrong local engine |
+| `NotFound` | what was asked for isn't stored (reads that can answer `None` don't use it) |
+| `Conflict` | a lease, a snapshot, a run or a value held by someone else; reading again and retrying may work |
+| `Refused` | the store will turn this request down again: key too long, unsupported operation, bad credential |
+| `Unconfirmed` | no answer or no confirmation: the write or delete may or may not have happened. Retry later |
+| `Corrupt` | stored data can't be authenticated or decoded (damaged, replaced, other key, wrong schema) |
+| `Other` | not classified, e.g. a plain I/O or network error |
+
+The enum is `#[non_exhaustive]`.
+
+## Things that are not errors
+
+- `Cas::Conflict` from a conditional write, and `false` from a claim.
+- Incomplete passes. `gc::sweep`, `MaintenanceScanner::run`, `expire_due`, `reindex`, `reencrypt`,
+  `Blob::sweep_*`, `delete_prefix`, `migrate_entries`, `recover_pending` and `compat::apply` return `Ok` with a report
+  that says what was left. **Check `is_complete()`** (`is_clean()` for migrations; the pending counts of
+  `RecoveryReport`; `failures` of `ExpiryReport`). Their `unreadable` fields hold `UnreadableObject { key, kind,
+  error }`.
+- `DeleteOutcome` from `Backend::delete`: `confirmed < attempted` means keys may still be there.
+  `.ensure_complete()?` turns that into an error.
+
+## Helpers
+
+- `s3db::backend::is_permanent(&err)`: retrying this request can't succeed. `false` promises nothing.
+- `s3db::error::is_undecodable(&err)`: the object opened but isn't a value of the requested type, so a listing can
+  skip just that one. Don't skip other `Corrupt` errors: under a wrong key every object looks like that.
+- `ErrorKind::tag(err)`: classify errors of your own layer or backend.
+
+## Error text is sensitive
+
+Errors and reports quote entry names and object keys, and under `Segment::Raw` or `Base64` an index key holds the
+indexed value. Don't log them or show them to clients if those are private. The library's own log lines (through
+`tracing`) leave names out above debug level; the `s3db::detail` target has the whole error at debug level.

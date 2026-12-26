@@ -1,0 +1,119 @@
+# History, expiry and garbage collection
+
+[Wiki index](README.md)
+
+## History
+
+`Collection::put`, `update` and `put_with_index` archive the value they replace under
+`<prefix>/.history/<name>/`, keyed by the etag it had. That costs two extra reads and two extra writes per overwrite,
+and one extra write per creation. `without_history()` turns it off. Transactions, `Singleton`, `Blob` and
+[LSM tables](lsm-tables.md) keep none.
+
+```rust
+for version in NOTES.list_versions(b, "h").await? {
+    let value: Option<Note> = NOTES.get_version(b, &cipher, "h", &version).await?;
+    let at_ms = NOTES.version_timestamp(b, &cipher, "h", &version).await?;
+}
+let created: Option<u64> = NOTES.created_at(b, &cipher, "h").await?;
+```
+
+There is no rollback call: `get_version`, then `put`.
+
+While the store can't be reached, an overwrite fails before it is sent (there is nothing to archive), so the
+[spool](cache-and-spool.md#write-spool) holds nothing of it; creations are still spooled.
+
+## Soft delete
+
+```rust
+let state: PurgeState = NOTES.delete(b, &cipher, "h").await?;
+for (name, tombstone) in NOTES.list_tombstones(b, &cipher).await? {
+    println!("{name} deleted at {}", tombstone.deleted_at_ms);
+}
+NOTES.restore::<Note>(b, &cipher, "h").await?;
+```
+
+`restore` undoes the last delete and fails if the name has been created again with another value. It works until the
+tombstone is purged (`GcConfig::tombstone_purge_age`).
+
+**A delete is not erasure.** Archived versions stay, also after `delete_without_archive` or a hard expiry. To remove
+them: `list_deleted_names`, `forget_deleted_history` (all deleted entries), `forget_history_version` (one version),
+`forget_tombstone`.
+
+## Point-in-time reads
+
+```rust
+use s3db::{ReadSnapshot, Update};
+
+let snapshot = ReadSnapshot::open(b, &cipher, Duration::from_secs(60)).await?;
+NOTES
+    .update(b, &cipher, "h", |n: &mut Note| {
+        n.text = "v2".into();
+        Ok(Update::Write)
+    })
+    .await?;
+let old: Option<Note> = snapshot.get(b, &cipher, &NOTES, "h").await?; // the value before the update
+snapshot.close(b).await?;
+```
+
+This is per entry, not a consistent view across entries. It sees only what history recorded; after a transaction, or
+in a collection `without_history`, it returns the newer value. Past `max_duration` reads fail. The snapshot's lease
+keeps GC from pruning the versions it needs.
+
+## Expiry (TTL)
+
+```rust
+use s3db::{ExpiryConfig, ttl};
+use std::time::{Duration, SystemTime};
+
+ttl::set_ttl(b, &cipher, &NOTES, "h", Duration::from_secs(3600)).await?;
+let deadline: Option<SystemTime> = ttl::expiry_of(b, &cipher, &NOTES, "h").await?;
+ttl::clear_expiry(b, &cipher, &NOTES, "h").await?;
+ttl::set_expiry(b, &cipher, &NOTES, "h", SystemTime::now()).await?;
+
+let report = ttl::expire_due(b, &cipher, &NOTES, SystemTime::now(), &ExpiryConfig::default()).await?;
+```
+
+- **Nothing expires until `expire_due` (or `MaintenanceScanner`) runs.** `get` doesn't check deadlines; call
+  `expiry_of` if you need the exact instant.
+- `ExpiryConfig { soft }` is `true` by default: expiry behaves like `delete` and can be restored.
+  `ExpiryConfig::default().with_soft(false)` removes entries for good (their older history stays).
+- **A deadline belongs to the name**, not to the value: deleting or recreating an entry doesn't clear it.
+- Failures are in `report.failures`, not in the `Result`.
+
+## Garbage collection
+
+```rust
+use s3db::{GcConfig, gc};
+
+let config = GcConfig::default().with_history_max_age(Some(Duration::from_secs(90 * 24 * 3600)));
+let report = gc::sweep(b, &cipher, &NOTES, &config).await?;
+assert!(report.is_complete());
+```
+
+`sweep` retries pending deletes, removes old tombstones, prunes history past `history_max_age`, and deletes expired
+snapshot leases.
+
+| `GcConfig` field | Default |
+|---|---|
+| `tombstone_retry_age` | 60 s |
+| `tombstone_purge_age` | 30 days |
+| `history_max_age` | `None`: history is never pruned |
+| `unreadable_lease_max_age` | 24 h |
+
+If you also use the [spool](cache-and-spool.md#write-spool), keep `history_max_age` longer than writes can stay queued.
+
+## Maintenance
+
+One call for both passes over every collection you register:
+
+```rust
+use s3db::{ExpiryConfig, MaintenanceScanner};
+
+let scanner = MaintenanceScanner::new(config).with_expiry_config(ExpiryConfig::default());
+for report in scanner.run(b, &cipher, &[&NOTES]).await? {
+    assert!(report.is_complete());
+}
+```
+
+Call it from your own timer. It doesn't run migrations, key rotation, LSM maintenance, transaction recovery, blob
+orphan sweeps or spool delivery.

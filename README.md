@@ -41,6 +41,11 @@ cargo add s3db
 
 The [`s3db` README](crates/s3db/README.md) has a quickstart and a tour of the API.
 
+## Documentation
+
+The [wiki](docs/wiki/README.md) covers each topic in turn: backends and their limits, collections, indexes,
+transactions, encryption, backups, the command-line tools and more.
+
 ## Security
 
 Read [what encryption does not protect](crates/s3db/README.md#what-encryption-does-not-protect) before choosing

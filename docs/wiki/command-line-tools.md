@@ -1,0 +1,75 @@
+# Command-line tools
+
+[Wiki index](README.md)
+
+The `s3db` crate ships two binaries: `cargo install s3db`, or from a checkout `cargo run -p s3db --bin <name> --`.
+
+## `s3db-inspect`
+
+```text
+s3db-inspect (--local <dir> | --config <file.json>) [--unencrypted] <command> [args]
+```
+
+`--local` opens a `local` directory of either engine. `--config` takes a JSON `BackendConfig`. `--unencrypted` is for
+a bucket written with encryption disabled.
+
+Passphrases come only from the environment: `S3DB_PASSPHRASE` (for a keyring bucket, the active key's) and
+`S3DB_RETIRED_PASSPHRASES` (JSON object, key id to passphrase).
+
+| Command | Does | Writes |
+|---|---|---|
+| `ls <prefix> [limit]` | keys and sizes | no |
+| `count <prefix>` | number of objects and bytes | no |
+| `get <key>` | decrypt one object, print as JSON | no |
+| `names <collection>` | entry names | no |
+| `schema <collection>` | migration state | no |
+| `verify <prefix>` | try to decrypt everything, report failures (large streams are only listed) | no |
+| `rm <key> --yes` | delete one object | yes |
+| `rebind <key> --from <old-key> [--apply]` | re-seal an object that was moved without re-sealing | with `--apply` |
+| `migrate-bootstrap [--apply]` | rewrap the key of a very old bucket | with `--apply` |
+| `repair-counters [--apply]` | `files` engine: fix damaged or missing version counters | with `--apply` |
+| `compat check`, `compat apply`, `compat config` | see below | `apply` only |
+
+`rm` removes the raw object: it leaves no tombstone and no archive. Use `Collection::delete` from your application
+for entries.
+
+```sh
+S3DB_PASSPHRASE=... s3db-inspect --local ./data names users
+S3DB_PASSPHRASE=... s3db-inspect --config s3.json get users/alice.json
+```
+
+### `compat`
+
+```text
+compat check [--quick] [--collections p,q] [--collection <spec>]... [--spool <dir>]
+compat apply [--steps a,b] [--collections p,q] [--collection <spec>]... [--index <index>]...
+             [--algorithm <name>] [--max-age-secs N] [--max-object-bytes N] [--spool <dir>] [--delete]
+compat config <file.json>
+```
+
+- `check` writes nothing. `--quick` skips reading the start of every object.
+- `apply` steps: `recover-transactions`, `recover-updates`, `settle-deletes`, `move-tombstones`, `move-times`,
+  `reseal`, `remove-wal`, `hash-indexes`. Without `--steps`, all of them except `move-times`, `remove-wal` and
+  `hash-indexes`. `remove-wal` also needs `--delete`.
+- `--algorithm` must be what your application seals with: `x_cha_cha20_poly1305` (default) or `aes256_gcm`.
+- `--collection <prefix>[,suffix=..][,hash-buckets=N]` describes a collection with a non-default layout.
+- `--index secondary:<root>/<kind>,from=<raw|base64>,known=<value>` (or `multi:`) for `hash-indexes`.
+- `config` prints a JSON config with old key names renamed; the file is not changed.
+
+Run `s3db-inspect` without arguments for the full text. See also
+[upgrading to 0.8.0](../upgrading/0.8.0.md).
+
+## `s3db-local-migrate`
+
+```text
+s3db-local-migrate <bucket-directory> [--dry-run]
+```
+
+Copies a `files`-engine directory into `s3db.redb` in the same directory, verifies it byte for byte, and leaves the
+old files untouched.
+
+1. **Stop every writer** and keep them stopped: writes made during the run can be missed.
+2. Run with `--dry-run`: it reads everything and writes nothing.
+3. Run it, set `engine = "redb"`, check the application, then remove the old files yourself.
+
+It holds two copies of the bucket in memory. Going back to `files` loses what was written through `redb`.

@@ -1,0 +1,124 @@
+# Backup, restore and migration
+
+[Wiki index](README.md)
+
+## Backup
+
+A logical copy of one `Collection` (or `Blob`), entry by entry, into the same or another backend. Entries are
+decrypted with the source cipher and sealed again with the destination's.
+
+```rust
+use s3db::backup::{BackupOptions, Destination, Source, backup_collection};
+
+let manifest = backup_collection(
+    Source::new(b, &cipher),
+    Destination::new(dest.as_ref(), &dest_cipher),
+    &NOTES,
+    "2026-01-01",
+    BackupOptions::default(), // .without_tombstones() to leave them out
+)
+.await?;
+println!("{} entries", manifest.entity_count);
+```
+
+Included: live entries, archived versions, creation times, expiry deadlines, tombstones.
+
+**Not included:** indexes, LSM tables, singletons and other raw objects, `.conf/encryption.json`,
+`.conf/index-hash.json`. It is not a point-in-time backup: entries may be from different instants of the run. A
+finished backup id is never written again; several collections may share one.
+
+## Restore
+
+```rust
+use s3db::backup::{OnExisting, RestoreOptions, restore_collection};
+
+let report = restore_collection(
+    Source::new(dest.as_ref(), &dest_cipher),      // where the backup is
+    Destination::new(target.as_ref(), &target_cipher),
+    &NOTES,
+    "2026-01-01",
+    RestoreOptions::default().on_existing(OnExisting::Refuse), // the default
+)
+.await?;
+```
+
+- A destination that has entries is refused unless `OnExisting::Overwrite`, which writes over same-named entries
+  without archiving them and leaves the others.
+- **Keep writers out until it returns.** An interrupted restore continues when run again;
+  `abandon_restore` gives it up, leaving the collection half restored.
+- Then [rebuild the indexes](queries-and-indexes.md#rebuilding-indexes) before letting writers back.
+
+## Blobs
+
+```rust
+use s3db::Blob;
+use s3db::backup::{BlobSource, backup_blobs, restore_blobs};
+
+let pages = Blob::new("pages");
+backup_blobs(
+    BlobSource::new(&backend, &cipher),            // `&Arc`s
+    Destination::new(dest.as_ref(), &dest_cipher),
+    &pages,
+    "2026-01-01",
+)
+.await?;
+let dest_cipher = Arc::new(dest_cipher);
+restore_blobs(
+    BlobSource::new(&dest, &dest_cipher),
+    Destination::new(target.as_ref(), &target_cipher),
+    &pages,
+    "2026-01-01",
+    RestoreOptions::default(),
+)
+.await?;
+```
+
+`delete_backup(backend, id)` deletes everything stored under a backup id.
+
+## Schema migrations
+
+A versioned, resumable rewrite of every entry of a collection. State is in `<prefix>/.schema.json`.
+
+```rust
+use s3db::migrate::{Rewrite, migrate_entries, migrate_history, require_max_known_version, schema_state};
+
+// Refuse to run old code against newer data.
+require_max_known_version(b, &cipher, &PEOPLE, 1).await?;
+
+let split = |old: OldUser| {
+    let (first, last) = old.name.split_once(' ').unwrap_or((&old.name, ""));
+    Ok(Rewrite::Write(NewUser { first: first.into(), last: last.into() })) // or Rewrite::Keep
+};
+let report = migrate_entries(b, &cipher, &PEOPLE, 1, "split name", split).await?;
+assert!(report.is_clean());
+assert_eq!(schema_state(b, &cipher, &PEOPLE).await?.version, 1);
+
+// Optional: also rewrite archived versions, so `get_version` and `restore` work. Destroys the originals.
+let report = migrate_history(b, &cipher, &PEOPLE, 1, "split name", split).await?;
+```
+
+- **Stop writers while it runs.** A lost race leaves the entry in `report.conflicted` and the migration unfinished;
+  run it again.
+- `baseline(.., version, note)` marks a collection as already at a version without rewriting.
+  `abandon_migration` gives up an unfinished one, leaving the collection half rewritten.
+
+## Buckets and configs from older releases
+
+`s3db::compat` reports what older releases left in a bucket and brings it up to date. For what changed between
+versions and what to do, read [upgrading to 0.8.0](../upgrading/0.8.0.md).
+
+```rust
+use s3db::compat::{self, ApplyOptions, CheckOptions};
+
+let report = compat::check(b, Some(&cipher), &CheckOptions::default()).await?; // writes nothing
+for finding in &report.findings {
+    println!("{:?} {:?}: {}", finding.severity, finding.issue, finding.advice);
+}
+let applied = compat::apply(b, &cipher, &ApplyOptions::default().with_steps(report.plan())).await?;
+println!("complete: {}", applied.is_complete());
+
+let mut config = serde_json::json!({ "gc": { "history_max_age": 1 } });
+let upgrade = compat::config::upgrade_tree(&mut config); // renames old keys
+```
+
+The same is available from the shell: [`s3db-inspect compat`](command-line-tools.md#compat).
