@@ -674,9 +674,11 @@ These compile and then do something else. Check each one that applies.
   been written or deleted since through any backend that shares the spool directory. It
   brought back a key that another process had deleted, or one that the caller had written
   again and somebody then deleted. `recover_pending` drops it and counts it in `resolved`.
-  - Between machines, or processes with other spool directories, a queued creation can still
-    bring back a key deleted in the meantime, in the cases that the documentation of `spool`
-    lists. A queued update can't: it needs the version it was to replace.
+  - **Known limit, left for 0.9.0:** a creation that was left queued can still bring back a
+    key that was deleted meanwhile from another machine, or by a process with another spool
+    directory. The store can't tell it from a creation that never arrived. The documentation
+    of `spool` lists the cases. A queued update can't do that: it needs the version it was to
+    replace.
 
 - A change of `.conf/encryption.json` that returned an error is no longer applied later.
   `key_rotation::rotate`, `forget_key` and `forget_key_unchecked`,

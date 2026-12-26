@@ -86,8 +86,10 @@ let report: RecoveryReport = spool.recover_pending().await?;
 ```
 
 - **An error doesn't mean that the write won't land**: a later `recover_pending` may still deliver it.
-- It is dropped if the key has been written or deleted since through any backend that shares the spool directory. If
-  that was done from elsewhere, an update is still safe, but a queued creation can bring back a key deleted meanwhile.
+- It is dropped if the key has been written or deleted since through any backend that shares the spool directory.
+- **Known limit, left for 0.9.0:** a queued creation can bring back a key that was deleted meanwhile from another
+  machine, or by a process with another spool directory. The store can't tell it from a creation that never arrived.
+  Queued updates are safe: they need the version they were to replace.
 - A queued creation never replaces a value, so unique index claims hold. If its key is taken by then, whoever took it,
   the creation is set aside in the `rejected` directory, with a warning.
 - Of several updates queued for one key, the last one asked for stays, also between processes that share the directory

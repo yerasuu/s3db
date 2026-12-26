@@ -171,7 +171,12 @@
 //!   the history can't be read for a reason that may pass, the creation stays
 //!   queued.
 //!
-//! What it can't rule out, if whoever deletes the key doesn't share the spool directory: a
+//! **Known limit, left for 0.9.0**: a queued creation can bring back a key that was deleted
+//! from another machine, or through another spool directory, because the store looks the
+//! same as if the creation had never arrived. Where that matters, share one spool directory,
+//! or don't put the spool under what creates those keys.
+//!
+//! In detail, what it can't rule out, if whoever deletes the key doesn't share the spool directory: a
 //! creation whose outcome stayed unknown (every attempt
 //! at the remote call failed without an answer and so did the read-back, or the
 //! process died or the call was cancelled mid-request) that did land, and whose
