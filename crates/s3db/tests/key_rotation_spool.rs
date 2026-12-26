@@ -695,3 +695,44 @@ async fn a_write_that_shows_up_in_the_queue_during_a_reencrypt_counts() {
     assert!(!report.is_complete(), "{report:?}");
     assert_eq!((report.queued, report.queued_files), (1, vec![file]));
 }
+
+/// Whoever renames one keeps the start of its name, and what is left of the contents may
+/// be too little to tell. Only a warning in the log would let the key go.
+#[tokio::test]
+async fn a_damaged_write_is_known_by_its_name_or_its_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, old, _) = rotated(dir.path()).await;
+    let root = dir.path().join("spool");
+    let rejected = root.join("rejected");
+    std::fs::create_dir_all(&rejected).unwrap();
+    let backend = SpooledBackend::new(store, &root);
+    let id = "0123456789abcdef0123456789abcdef";
+    let damaged = [
+        (format!("{id}.json.bak"), ""),
+        (format!("for-ana {id}"), "\0\0\0\0"),
+        ("cut".to_string(), r#"{"key":"notes/a.json","expec"#),
+        ("cut-of-s3".to_string(), r#"{"store":"s3-0123456789abcdef","key":"no"#),
+    ];
+    for (name, text) in damaged {
+        let file = rejected.join(&name);
+        std::fs::write(&file, text).unwrap();
+        let usage = scan_key_usage(&backend, &ring, &old, "").await.unwrap();
+        assert_eq!(usage.set_aside_unreadable, std::slice::from_ref(&file), "{name}");
+        let report = reencrypt(&backend, &ring, NO_LIMIT).await.unwrap();
+        assert_eq!(report.set_aside_unreadable, std::slice::from_ref(&file), "{name}");
+        let refused = forget_key(&backend, &ring, &old).await.unwrap_err();
+        assert!(format!("{refused:#}").contains(&name), "{refused:#}");
+        std::fs::remove_file(file).unwrap();
+    }
+
+    // Named for another store, or with an id that isn't one of these: not its business.
+    let theirs = [
+        format!("s3-0123456789abcdef-{id}.bak"),
+        format!("{id}0"),
+        id[1..].to_string(),
+    ];
+    for name in theirs {
+        std::fs::write(rejected.join(name), "").unwrap();
+    }
+    forget_key(&backend, &ring, &old).await.unwrap();
+}

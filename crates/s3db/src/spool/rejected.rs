@@ -1,7 +1,7 @@
 //! The `rejected` directory of a spool: writes that the store can never hold, each
 //! in a JSON file of its own, waiting for a person. See the notes of [`super`].
 
-use super::{MIN_ORPHAN_AGE, SpooledBackend, WriteSpool};
+use super::{MIN_ORPHAN_AGE, OP_ID_LEN, SpooledBackend, WriteSpool};
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -234,7 +234,8 @@ impl SpooledBackend {
             let looked = async {
                 // Not the entry's own, which is the link's if it is one.
                 let metadata = tokio::fs::metadata(&path).await?;
-                let may_be_one = metadata.is_file() && (has_extension(&path) || starts_as_write(&path).await?);
+                let may_be_one =
+                    metadata.is_file() && (has_extension(&path) || has_op_id(&path) || starts_as_write(&path).await?);
                 std::io::Result::Ok(may_be_one.then_some(metadata.len()))
             };
             match looked.await {
@@ -260,7 +261,7 @@ impl SpooledBackend {
             .ok()
             .and_then(|write| Some((BASE64.decode(&write.body).ok()?, write)));
         let Some((body, write)) = decoded else {
-            if has_extension(path) || holds_part_of_write(&raw) {
+            if has_extension(path) || has_op_id(path) || holds_part_of_write(&raw) {
                 return Ok(Rejected::Damaged);
             }
             not_a_write(path);
@@ -299,14 +300,24 @@ async fn starts_as_write(path: &Path) -> std::io::Result<bool> {
     Ok(start.trim_ascii_start().starts_with(b"{") || holds_part_of_write(&start))
 }
 
-/// Whether a file that can't be read as a write has the names of one's fields. A
-/// value is at stake only if there is some of the body, and the other one comes before
-/// it in what this crate writes.
+/// Whether a file that can't be read as a write starts as one does, or has the names of
+/// the last fields of one. Somebody else's may have the other names, but not at the start
+/// and written like this.
 fn holds_part_of_write(contents: &[u8]) -> bool {
+    let starts: [&[u8]; 2] = [b"{\"store\":\"", b"{\"key\":\""];
     let fields: [&[u8]; 2] = [b"\"body\"", b"\"expected_etag\""];
-    fields
-        .iter()
-        .any(|field| contents.windows(field.len()).any(|window| window == *field))
+    starts.iter().any(|start| contents.starts_with(start))
+        || fields
+            .iter()
+            .any(|field| contents.windows(field.len()).any(|window| window == *field))
+}
+
+/// Whether the name still has the id that [`WriteSpool::set_aside`] gave it, whatever has
+/// been put around it: the contents may be too damaged to tell.
+fn has_op_id(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part.len() == OP_ID_LEN && part.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// A person may keep anything there, so it stops nothing, but if it was a write once,

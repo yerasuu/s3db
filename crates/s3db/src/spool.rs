@@ -36,9 +36,10 @@
 //! can't be looked into. Both only see the spool
 //! that the backend they get answers with ([`Backend::as_spool`]). They go by what a
 //! file of that directory holds, so it can be renamed. One that can't be read as a write
-//! counts as unreadable if its name ends in `.json` or it has the name of a write's
-//! fields in it (`"body"`, `"expected_etag"`), as a damaged one does; any other is left
-//! out with a warning.
+//! counts as unreadable if its name ends in `.json` or still has the 32 hexadecimal digits
+//! it was given, or if it starts as a write does or has the name of its fields in it
+//! (`"body"`, `"expected_etag"`), as a damaged one does; any other is left out with a
+//! warning.
 //! Store its value under another key, or call `put_cas` with it again if the server
 //! takes the key by now, and then delete the file.
 //!
@@ -202,8 +203,11 @@ struct PendingWrite {
     body: Vec<u8>,
 }
 
+/// Digits of [`random_op_id`].
+const OP_ID_LEN: usize = 32;
+
 fn random_op_id() -> Result<String> {
-    let mut bytes = [0u8; 16];
+    let mut bytes = [0u8; OP_ID_LEN / 2];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("generating spool op id: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
