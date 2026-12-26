@@ -2,4 +2,5 @@
 //! writers, nor who got to publish first.
 
 mod fence;
+mod scan;
 mod store;

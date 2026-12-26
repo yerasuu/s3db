@@ -4,6 +4,7 @@ use anyhow::{Result, bail};
 use s3db::{Backend, Cas, DeleteOutcome};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
@@ -18,6 +19,7 @@ async fn take(permits: &Semaphore, what: &str) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
     Get,
+    Range,
     Put,
 }
 
@@ -43,6 +45,10 @@ pub struct Store {
     answer: Mutex<Option<(String, Answer)>>,
     arrived: Semaphore,
     let_go: Semaphore,
+    /// Whether every third read is slow to reach the objects, so that whole flushes
+    /// overtake it.
+    pub uneven_reads: AtomicBool,
+    reads: AtomicUsize,
 }
 
 impl Default for Store {
@@ -53,6 +59,8 @@ impl Default for Store {
             answer: Mutex::default(),
             arrived: Semaphore::new(0),
             let_go: Semaphore::new(0),
+            uneven_reads: AtomicBool::new(false),
+            reads: AtomicUsize::new(0),
         }
     }
 }
@@ -76,6 +84,12 @@ impl Store {
 
     /// Before the request takes effect, as if it were slow to arrive.
     async fn pass(&self, op: Op, key: &str) {
+        if op != Op::Put
+            && self.uneven_reads.load(Ordering::Relaxed)
+            && self.reads.fetch_add(1, Ordering::Relaxed).is_multiple_of(3)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let held = {
             let mut hold = self.hold.lock().unwrap();
             hold.take_if(|(held, ending)| *held == op && key.ends_with(ending.as_str()))
@@ -149,6 +163,7 @@ impl Backend for Store {
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.pass(Op::Range, key).await;
         let body = self
             .objects
             .lock()

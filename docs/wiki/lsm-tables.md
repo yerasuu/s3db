@@ -44,6 +44,8 @@ table.release_lease().await;
 - Keys are at most 4 KiB and ordered as bytes. Defaults: flush threshold 4 MiB (`with_flush_threshold_bytes`); a
   table is due for compaction at 4 SSTables.
 - `TableConfig::new` takes a `Cipher` by value (clone it).
+- One scan is one point in time, whatever is written or flushed meanwhile. Two calls are two moments, and so are a
+  table and its secondary index.
 
 Readers in other processes:
 

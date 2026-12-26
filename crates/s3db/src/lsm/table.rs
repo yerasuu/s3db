@@ -26,7 +26,7 @@ use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 /// 4 MiB — big enough that flushing doesn't dominate write cost, small
 /// enough that a crash's un-flushed tail (bounded by this, since the WAL
@@ -47,6 +47,10 @@ pub(super) const MAX_KEY_BYTES: usize = 4 * 1024;
 /// would mean something is fundamentally wrong (two writers on a table meant
 /// to have one), not a transient blip worth retrying forever.
 const MAX_PUBLISH_ATTEMPTS: u32 = 10;
+/// How often a scan reads the manifest again because a flush began meanwhile, before it
+/// has the next one wait. A flush takes longer than that read, so the first retry nearly
+/// always does.
+const FREE_SNAPSHOT_ATTEMPTS: u32 = 3;
 
 #[non_exhaustive]
 pub struct TableConfig {
@@ -180,6 +184,16 @@ struct State {
     /// read looks. Older than anything in `memtable`. A flush that fails or is
     /// cancelled leaves them here for the next one to take along.
     flushing: Option<Arc<Memtable>>,
+    /// How many flushes have taken rows out of `memtable`. While it stays the same, no
+    /// manifest has a row that wasn't here already.
+    drains: u64,
+}
+
+/// What a scan merges, all of it from one moment.
+struct Snapshot {
+    manifest: Manifest,
+    /// Newer than anything the manifest lists.
+    unflushed: Vec<(LsmKey, MemValue)>,
 }
 
 impl State {
@@ -232,6 +246,9 @@ pub struct Table {
     /// write — permanently, since [`super::wal::heal_rotating_wal`] only
     /// ever finds the survivor. This mutex makes the assumption real.
     flush_lock: Mutex<()>,
+    /// Held to write by a flush while it takes the rows out of the memtable, and to read
+    /// by a scan that needs none to do so while it reads the manifest.
+    drain_gate: RwLock<()>,
     /// [`Generation::flushes`] of the manifest as this handle last left it, or
     /// found it when it opened.
     flushes: AtomicU64,
@@ -369,6 +386,7 @@ impl Table {
                 wal: Some(recovered.wal),
                 memtable,
                 flushing: None,
+                drains: 0,
             }),
             read_only: false,
             lease: Mutex::new(if leased {
@@ -377,6 +395,7 @@ impl Table {
                 LeaseState::Unleased
             }),
             flush_lock: Mutex::new(()),
+            drain_gate: RwLock::new(()),
             flushes: AtomicU64::new(generation.flushes),
             writer: generation.writer,
         })
@@ -471,10 +490,12 @@ impl Table {
                 wal: None,
                 memtable: Memtable::default(),
                 flushing: None,
+                drains: 0,
             }),
             read_only: true,
             lease: Mutex::new(LeaseState::Unleased),
             flush_lock: Mutex::new(()),
+            drain_gate: RwLock::new(()),
             flushes: AtomicU64::new(0),
             writer: 0,
         })
@@ -781,6 +802,14 @@ impl Table {
     /// Merge order is oldest SSTable to newest, then the memtable last (so
     /// it always wins) -- the same rule [`crate::lsm::compactor`] uses,
     /// just scoped to a key range and read-only.
+    ///
+    /// The rows are those of one point in time, whatever is written or flushed
+    /// meanwhile: a write is only there with all those acknowledged before it. In a
+    /// process that isn't the writer, it is that of the last flush.
+    ///
+    /// Fails with an [`ErrorKind::Conflict`](crate::ErrorKind::Conflict) if another
+    /// writer has opened the table and this handle still has rows in the range that it
+    /// couldn't flush: the table never had both.
     pub async fn scan(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Result<Vec<(LsmKey, Vec<u8>)>> {
         self.scan_ranges(&[(start, end)]).await
     }
@@ -861,45 +890,81 @@ impl Table {
         ranges: &[KeyRange<'_>],
         predicates: &[query::Predicate],
     ) -> Result<BTreeMap<LsmKey, MemValue>> {
-        // Taken before the manifest is read: a flush that finishes in between
-        // moves its rows from here to an SSTable, and in the other order this
-        // scan would look in each place while they are in the other.
-        let unflushed: Vec<_> = {
-            let state = self.state.lock().await;
-            ranges
-                .iter()
-                .flat_map(|&(start, end)| state.range(start, end))
-                .collect()
-        };
-
-        // Same one-retry reasoning as `Self::get_from_sstables`: a
-        // concurrent `compact()` can delete an SSTable this scan just
-        // started reading, right after this call's own manifest load --
-        // reload (each attempt calls `scan_sstables_merged` fresh) and try
-        // once more before treating it as a real failure.
-        let mut merged = match self.scan_sstables_merged(ranges, predicates).await {
-            Ok(merged) => merged,
+        // Same one-retry reasoning as `Self::get`: a concurrent `compact()` can
+        // delete an SSTable this scan just started reading, right after this
+        // call's own manifest load. All of it over again, because the manifest
+        // reloaded may have rows newer than the unflushed ones of the first time.
+        match self.scan_once(ranges, predicates).await {
+            Ok(merged) => Ok(merged),
             Err(_) => {
                 manifest::evict(self.backend.as_ref(), &self.root);
-                self.scan_sstables_merged(ranges, predicates).await?
+                self.scan_once(ranges, predicates).await
             }
-        };
+        }
+    }
 
+    async fn scan_once(
+        &self,
+        ranges: &[KeyRange<'_>],
+        predicates: &[query::Predicate],
+    ) -> Result<BTreeMap<LsmKey, MemValue>> {
+        let Snapshot { manifest, unflushed } = self.snapshot(ranges).await?;
+        let mut merged = self.scan_sstables_merged(&manifest, ranges, predicates).await?;
         // Applied last so it overrides whatever any older SSTable had for the
         // same key, tombstones included.
         merged.extend(unflushed);
-
         Ok(merged)
+    }
+
+    /// The unflushed rows in `ranges`, and the manifest from the same moment.
+    ///
+    /// Reading the manifest takes a request, and rows written during it can be in the
+    /// manifest it returns if a flush took them that quickly. Next to the unflushed rows
+    /// from before it, they would be there without the writes that came before them, or
+    /// under a value they replaced. The other way round, with the manifest first, a flush
+    /// could take rows out of both. So it only counts if no flush began in between.
+    async fn snapshot(&self, ranges: &[KeyRange<'_>]) -> Result<Snapshot> {
+        for _ in 0..FREE_SNAPSHOT_ATTEMPTS {
+            let (unflushed, drains) = self.unflushed(ranges).await;
+            let (manifest, _) = self.load_manifest().await?;
+            if self.state.lock().await.drains == drains {
+                return self.snapshot_of(manifest, unflushed).await;
+            }
+        }
+        // Not from the start: a bucket that is slow to answer a scan would hold up every
+        // flush.
+        let _no_drain = self.drain_gate.read().await;
+        let (unflushed, _) = self.unflushed(ranges).await;
+        let (manifest, _) = self.load_manifest().await?;
+        self.snapshot_of(manifest, unflushed).await
+    }
+
+    async fn unflushed(&self, ranges: &[KeyRange<'_>]) -> (Vec<(LsmKey, MemValue)>, u64) {
+        let state = self.state.lock().await;
+        let rows = ranges.iter().flat_map(|&(start, end)| state.range(start, end));
+        (rows.collect(), state.drains)
+    }
+
+    async fn snapshot_of(&self, manifest: Manifest, unflushed: Vec<(LsmKey, MemValue)>) -> Result<Snapshot> {
+        // Those of a replaced writer never get into the table, and may be older than what
+        // the later one put in it.
+        if !unflushed.is_empty()
+            && let Err(replaced) = manifest::ensure_not_replaced(&self.root, &manifest, self.writer)
+        {
+            self.stop_writing().await;
+            return Err(replaced);
+        }
+        Ok(Snapshot { manifest, unflushed })
     }
 
     async fn scan_sstables_merged(
         &self,
+        manifest: &Manifest,
         ranges: &[KeyRange<'_>],
         predicates: &[query::Predicate],
     ) -> Result<BTreeMap<LsmKey, MemValue>> {
         let mut merged: BTreeMap<LsmKey, MemValue> = BTreeMap::new();
 
-        let (manifest, _) = self.load_manifest().await?;
         for entry in &manifest.sstables {
             for &(start, end) in ranges {
                 if let Some(end) = end
@@ -1008,6 +1073,7 @@ impl Table {
         let _flush_guard = self.flush_lock.lock().await;
         let generation = Generation::next(self.flushes.load(Ordering::Relaxed), self.writer)?;
         let (flushing, rotating_path) = {
+            let _drain = self.drain_gate.write().await;
             let mut state = self.state.lock().await;
             if state.memtable.is_empty() && state.flushing.is_none() {
                 return Ok(None);
@@ -1024,6 +1090,7 @@ impl Table {
             state.restore_flushing();
             let flushing = Arc::new(std::mem::take(&mut state.memtable));
             state.flushing = Some(Arc::clone(&flushing));
+            state.drains += 1;
             (flushing, rotating_path)
         };
 

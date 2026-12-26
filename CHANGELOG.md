@@ -621,6 +621,14 @@ These compile and then do something else. Check each one that applies.
   - A log with rows from v0.7.x is refused if a writer replaced before it flushed after it,
     which used to put the log's rows on top. Nothing says which are newer.
 
+- LSM tables: `Table::scan`, `scan_typed`, `scan_typed_where`, and the `scan` and `lookup`
+  of a `SecondaryLsmIndex`, could mix two moments if a flush ran while they read: a write
+  without an earlier one, or a row that was moved to another key at both. They now return
+  the rows of one point in time. A flush that begins while a scan reads the manifest costs
+  the scan one more read of it, and after three in a row the next flush waits for that read.
+  In a handle that another writer has replaced, a scan over rows it couldn't flush fails
+  with `ErrorKind::Conflict` instead of putting them over the later writer's.
+
 - AES-256-GCM: every stored byte is now authenticated. 12 of the 24 bytes stored as
   nonce were neither used nor checked, so whoever controls the storage could change
   them, in objects and in each chunk of a stream, without an error. The contents
