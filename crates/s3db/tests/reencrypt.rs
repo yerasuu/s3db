@@ -6,7 +6,7 @@ use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_co
 use s3db::key_rotation::{
     KeyRing, SkipReason, forget_key, forget_key_unchecked, get_or_create_keyring, reencrypt, rotate, scan_key_usage,
 };
-use s3db::ttl::{expire_due, expiry_of, set_expiry};
+use s3db::ttl::{expire_due, expiry_of, set_expiry, set_ttl};
 use s3db::{
     Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy, DeleteOutcome, ExpiryConfig,
     LocalBackend, LocalEngine, LocalParams, MultiIndex, PurgeState, RequestCache, SecondaryIndex, Segment,
@@ -585,6 +585,23 @@ async fn an_entry_claimed_by_an_expiry_sweep_is_left_for_it() {
     assert_eq!(get(b, &cipher, "due").await, None);
     let again = reencrypt(b, &ring, NO_LIMIT).await.unwrap();
     assert!(again.is_complete(), "{again:?}");
+}
+
+/// It is stored as the mark of a sweep was, so it stayed under the old key for good.
+#[tokio::test]
+async fn an_entry_that_never_expires_moves_to_the_new_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bucket, mut ring) = bucket(dir.path()).await;
+    let b: &dyn Backend = bucket.as_ref();
+    let old = ring.cipher().unwrap();
+    put(b, &old, &NOTES, "kept", 1).await;
+    set_ttl(b, &old, &NOTES, "kept", Duration::MAX).await.unwrap();
+
+    rotate(b, &mut ring, "p2").await.unwrap();
+    let report = reencrypt(b, &ring, NO_LIMIT).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    let never = expiry_of(b, &ring.cipher().unwrap(), &NOTES, "kept").await.unwrap();
+    assert!(never.is_some_and(|due| due > SystemTime::now()));
 }
 
 /// Leaves `write` in `spool` as a sweep does a write that the store can never hold.

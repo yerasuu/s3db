@@ -420,6 +420,22 @@ async fn due_marker(backend: &Faulty) -> String {
     list_all_keys(backend, "sessions/.expiry/").await.unwrap().remove(0)
 }
 
+/// Moves the deadline of `a` to 9000 and leaves the due marker it had, as a `set_expiry`
+/// that dies at the end.
+async fn replace_deadline_only(backend: &Faulty, cipher: &Cipher) -> String {
+    let marker = due_marker(backend).await;
+    let (body, _) = backend.get(&marker).await.unwrap();
+    set_expiry(backend, cipher, &SESSIONS, "a", at(9_000)).await.unwrap();
+    assert_eq!(backend.put_cas(&marker, body, None).await.unwrap(), Cas::Ok);
+    marker
+}
+
+/// A due marker as v0.7.1 stores it.
+async fn put_old_marker(backend: &Faulty, cipher: &Cipher, name: &str, ms: u64) {
+    let key = format!("sessions/.expiry/{ms:020}/{name}.json");
+    assert_eq!(put_json(backend, &key, &7u64, None, cipher).await.unwrap(), Cas::Ok);
+}
+
 #[tokio::test]
 async fn a_deadline_set_again_while_it_is_being_replaced_is_met() {
     let dir = tempfile::tempdir().unwrap();
@@ -455,14 +471,11 @@ async fn a_deadline_set_again_as_a_sweep_drops_its_marker_is_met() {
         for config in [hard(), soft()] {
             let dir = tempfile::tempdir().unwrap();
             let (backend, cipher) = due_entry(dir.path()).await;
-            let due_marker = due_marker(&backend).await;
-            if stale {
-                let (body, _) = backend.get(&due_marker).await.unwrap();
-                set_expiry(backend.as_ref(), &cipher, &SESSIONS, "a", at(9_000))
-                    .await
-                    .unwrap();
-                let _ = backend.put_cas(&due_marker, body, None).await.unwrap();
-            }
+            let due_marker = if stale {
+                replace_deadline_only(&backend, &cipher).await
+            } else {
+                due_marker(&backend).await
+            };
             set_again_before_its_marker_goes(&backend, &cipher, &due_marker);
             let report = sweep(&backend, &cipher, &config).await.unwrap();
             assert_eq!(report.expired, u64::from(!stale));
@@ -841,7 +854,7 @@ async fn an_entry_whose_expiry_was_cancelled_outlives_a_sweep_in_between() {
     }
 }
 
-/// They used to stay for good, counted again by every sweep.
+/// Older releases leave them there. They used to stay for good, counted again by every sweep.
 #[tokio::test]
 async fn markers_of_old_deadlines_go_without_conditional_deletes() {
     let dir = tempfile::tempdir().unwrap();
@@ -854,6 +867,9 @@ async fn markers_of_old_deadlines_go_without_conditional_deletes() {
         set_expiry(&refusing, &cipher, &SESSIONS, "a", at(deadline))
             .await
             .unwrap();
+    }
+    for (name, deadline) in [("a", 1_000), ("a", 1_500), ("b", 1_000)] {
+        put_old_marker(&backend, &cipher, name, deadline).await;
     }
 
     for stale in [3, 0] {
@@ -877,37 +893,29 @@ async fn markers_of_old_deadlines_go_without_conditional_deletes() {
 /// been set again included.
 #[tokio::test]
 async fn a_deadline_set_again_is_met_without_conditional_deletes() {
-    for by in ["set", "clear", "sweep", "sweep that can't look again"] {
+    for by in ["set", "clear", "sweep"] {
         let dir = tempfile::tempdir().unwrap();
         let (backend, cipher) = due_entry(dir.path()).await;
         let refusing = NoConditionalDelete(Arc::clone(&backend));
-        let due_marker = due_marker(&backend).await;
-        if by.starts_with("sweep") {
-            set_expiry(&refusing, &cipher, &SESSIONS, "a", at(9_000)).await.unwrap();
-        }
+        let due_marker = if by == "sweep" {
+            replace_deadline_only(&backend, &cipher).await
+        } else {
+            due_marker(&backend).await
+        };
         set_again_before_its_marker_goes(&backend, &cipher, &due_marker);
         match by {
             "set" => set_expiry(&refusing, &cipher, &SESSIONS, "a", at(9_000)).await.unwrap(),
             "clear" => clear_expiry(&refusing, &cipher, &SESSIONS, "a").await.unwrap(),
             _ => {
-                if by != "sweep" {
-                    backend.next(Op::Get, DEADLINE, Fault::After(Box::pin(async {})));
-                    backend.next(Op::Get, DEADLINE, Fault::Fail);
-                }
                 let report = expire_due(&refusing, &cipher, &SESSIONS, at(2_000), &hard())
                     .await
                     .unwrap();
-                assert_eq!(report, ExpiryReport::default(), "{by}");
+                assert_eq!((report.stale_markers, report.expired), (1, 0), "{report:?}");
+                assert!(report.failures.is_empty(), "{report:?}");
             }
         }
 
-        // Where that marker was left alone, nobody has set the deadline again yet.
         let other = backend.sibling();
-        if !by.starts_with("sweep") {
-            set_expiry(other.as_ref(), &cipher, &SESSIONS, "a", at(1_000))
-                .await
-                .unwrap();
-        }
         assert_expires_now(&other, &cipher, &hard()).await;
     }
 }
@@ -1009,10 +1017,7 @@ async fn an_entry_that_two_sweeps_expire_at_once_counts_once() {
 async fn a_stale_marker_that_two_sweeps_drop_at_once_counts_once() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = due_entry(dir.path()).await;
-    let marker = due_marker(&backend).await;
-    // Which leaves the marker of the earlier deadline behind.
-    let refusing = NoConditionalDelete(Arc::clone(&backend));
-    set_expiry(&refusing, &cipher, &SESSIONS, "a", at(9_000)).await.unwrap();
+    let marker = replace_deadline_only(&backend, &cipher).await;
     let (whole_sweep, told) = other_sweep(&backend, &cipher, true, hard());
     backend.next(Op::DeleteCas, &marker, whole_sweep);
 
@@ -1217,21 +1222,25 @@ async fn an_entry_keeps_its_deadline_during_a_sweep_without_conditional_deletes(
 }
 
 /// The marker of a replaced deadline can be what brings the next sweep to the
-/// claim, and the entry used to be left with that deadline.
+/// claim of an older release, and the entry used to be left with that deadline.
 #[tokio::test]
 async fn an_entry_that_could_not_expire_gets_back_the_deadline_it_had() {
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = due_entry(dir.path()).await;
     let refusing = NoConditionalDelete(Arc::clone(&backend));
-    // The marker of 1000 stays there.
     set_expiry(&refusing, &cipher, &SESSIONS, "a", at(1_500)).await.unwrap();
-    let markers = list_all_keys(&refusing, "sessions/.expiry/").await.unwrap();
-    assert_eq!(markers.len(), 2);
-    let (stale, etag) = backend.get(&markers[0]).await.unwrap();
-    let _ = backend.delete_cas(&markers[0], &etag.unwrap()).await.unwrap();
     backend.next(Op::DeleteCas, ENTRY, Fault::Fail);
     fails_on_a(backend.as_ref(), &cipher, &hard()).await;
-    let _ = backend.put_cas(&markers[0], stale, None).await.unwrap();
+    let claim = get_json::<serde_json::Value>(backend.as_ref(), DEADLINE, &cipher).await;
+    let (mut claim, etag) = claim.unwrap();
+    assert!(claim.as_object_mut().unwrap().remove("due_id").is_some());
+    let cas = put_json(backend.as_ref(), DEADLINE, &claim, etag.as_deref(), &cipher).await;
+    assert_eq!(cas.unwrap(), Cas::Ok);
+    let marker = due_marker(&backend).await;
+    let _ = backend.delete(&marker).await.unwrap();
+    for deadline in [1_000, 1_500] {
+        put_old_marker(&backend, &cipher, "a", deadline).await;
+    }
 
     let report = expire_due(&refusing, &cipher, &SESSIONS, at(1_200), &hard()).await;
     assert_eq!(report.unwrap().failures.len(), 1);
@@ -1288,21 +1297,17 @@ fn hashed_key(prefix: &str, name: &str) -> String {
 }
 
 /// The deadline of a long name as in a bucket that was moved from a store with no room
-/// for the usual keys.
+/// for the usual key.
 async fn moved_deadline(backend: &Faulty, cipher: &Cipher, name: &str, ms: u64) {
     put(backend, cipher, name, 1).await;
     set_expiry(backend, cipher, &SESSIONS, name, at(ms)).await.unwrap();
-    for prefix in ["sessions/.expiry-at/", "sessions/.expiry/"] {
-        let usual = list_all_keys(backend, prefix).await.unwrap().remove(0);
-        let (mut record, _) = get_json::<serde_json::Value>(backend, &usual, cipher).await.unwrap();
-        record["name"] = serde_json::Value::from(name);
-        let own_prefix = usual.strip_suffix(&format!("{name}.json")).unwrap();
-        let moved = put_json(backend, &hashed_key(own_prefix, name), &record, None, cipher)
-            .await
-            .unwrap();
-        assert_eq!(moved, Cas::Ok);
-        let _ = backend.delete(&usual).await.unwrap();
-    }
+    let prefix = "sessions/.expiry-at/";
+    let usual = format!("{prefix}{name}.json");
+    let (mut record, _) = get_json::<serde_json::Value>(backend, &usual, cipher).await.unwrap();
+    record["name"] = serde_json::Value::from(name);
+    let moved = put_json(backend, &hashed_key(prefix, name), &record, None, cipher).await;
+    assert_eq!(moved.unwrap(), Cas::Ok);
+    let _ = backend.delete(&usual).await.unwrap();
 }
 
 /// With one at each key, clearing the deadline would bring back the other.

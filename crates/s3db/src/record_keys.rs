@@ -23,7 +23,7 @@ use crate::backend::{Backend, Cas, is_clash, is_refused, or_at_second_key};
 use crate::cipher::Cipher;
 use crate::migrate::digest;
 use crate::naming::validate_path;
-use crate::payload::{get_record, list_all_keys, put_json};
+use crate::payload::{list_all_keys, open_record, put_json};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -131,6 +131,28 @@ pub(crate) fn hashed_key(prefix: &str, name_hash: &str) -> String {
     format!("{}{name_hash}{SUFFIX}", hashed_prefix(prefix))
 }
 
+/// The key of one of several records under `prefix` of the name with that hash.
+pub(crate) fn unique_key(prefix: &str, name_hash: &str, id: u64) -> String {
+    hashed_key(prefix, &format!("{name_hash}-{id:016x}"))
+}
+
+/// The hash of the name and the id in `rest`, the key of a record without its prefix.
+/// `None` if [`unique_key`] doesn't give that key.
+pub(crate) fn unique(rest: &str) -> Option<(&str, u64)> {
+    let (hash, id) = rest.strip_prefix(BY_HASH)?.strip_suffix(SUFFIX)?.split_once('-')?;
+    let id = (id.len() == 16 && is_hex(id)).then(|| u64::from_str_radix(id, 16).ok())??;
+    is_name_hash(hash).then_some((hash, id))
+}
+
+fn is_name_hash(hash: &str) -> bool {
+    hash.len() == 64 && is_hex(hash)
+}
+
+/// As this crate writes it.
+fn is_hex(text: &str) -> bool {
+    text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// A record with the name it is of, if its key doesn't tell.
 #[derive(Serialize)]
 struct Stored<'a, T> {
@@ -141,7 +163,7 @@ struct Stored<'a, T> {
 }
 
 /// The one field that every record at a hashed key has.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Named {
     name: String,
 }
@@ -162,8 +184,7 @@ pub(crate) fn whose(rest: &str) -> Option<Whose<'_>> {
     let Some(hash) = file.strip_prefix(BY_HASH) else {
         return Some(Whose::Name(file));
     };
-    let is_ours = hash.len() == 64 && hash.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-    is_ours.then_some(Whose::Hash(hash))
+    is_name_hash(hash).then_some(Whose::Hash(hash))
 }
 
 /// [`whose`] of `key`, one of those under `prefix`, and only with a valid name.
@@ -198,13 +219,19 @@ pub(crate) async fn name_at(
     key: &str,
     name_hash: &str,
 ) -> Result<Option<String>> {
-    let Some((Named { name }, _)) = get_record(backend, key, cipher).await? else {
+    let (sealed, Some(_)) = backend.get_uncached(key).await? else {
         return Ok(None);
     };
+    name_of(key, &sealed, name_hash, cipher).map(Some)
+}
+
+/// [`name_at`] with the record at hand.
+pub(crate) fn name_of(key: &str, sealed: &[u8], name_hash: &str, cipher: &Cipher) -> Result<String> {
+    let (Named { name }, _) = open_record(key, (sealed.to_vec(), None), cipher)?;
     if !is_named(&name, name_hash) {
         crate::error::fail!(Corrupt, "{key} is not the record its key says");
     }
-    Ok(Some(name))
+    Ok(name)
 }
 
 /// Every name with a record under some prefix.

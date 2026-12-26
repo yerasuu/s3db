@@ -443,6 +443,15 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   Marks without it are read as before, and v0.7.x ignores it. To v0.7.x, the record
   left by a cancelled deadline on a store without conditional deletes is a deadline
   that never comes.
+- **Older releases don't expire an entry whose deadline this one set, and their
+  `expire_due` fails once it is due**, after expiring what they set themselves: stop
+  their sweeps before the first write of this version, and after going back to one set
+  those deadlines again. The due markers have new keys, each its own:
+  `<prefix>/.expiry/<deadline>/.by-hash/<SHA-256 of the name>-<id>.json` instead of
+  `<prefix>/.expiry/<deadline>/<name>.json`, with the name in them, and the deadline
+  (`<prefix>/.expiry-at/<name>.json`) says which is its own in the new field `due_id`.
+  Those already there are met as before, with nothing to migrate. If you read `.expiry/`
+  yourself, the key no longer says the name.
 
 ### Security
 
@@ -901,14 +910,12 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   creating an entry with one up to two. Older releases don't read the new key: to them
   such an entry has no creation time.
 - `ttl::set_expiry`, `set_ttl`, `clear_expiry` and `expiry_of` work on those names too,
-  which they refused. Where the store refuses the usual keys, the deadline is at
-  `<prefix>/.expiry-at/.by-hash/<SHA-256 of the name>.json` and its due marker at
-  `<prefix>/.expiry/<deadline>/.by-hash/<SHA-256>.json`, both with the name in them. Older
-  releases don't see those, so there such an entry doesn't expire. With more than 100 bytes
-  after the last `/`, looking for a deadline that isn't there costs one more read, and
-  `expire_due` reads each due marker at such a key once more. If a marker there is damaged
-  and so is the deadline, nothing tells whose it is: `ExpiryFailure::name` is then the key
-  of the marker. In a bucket moved from such a store,
+  which they refused. Where the store refuses the usual key, the deadline is at
+  `<prefix>/.expiry-at/.by-hash/<SHA-256 of the name>.json`, with the name in it. Older
+  releases don't see it. With more than 100 bytes after the last `/`, looking for a
+  deadline that isn't there costs one more read. If a due
+  marker is damaged and so is that deadline, nothing tells whose it is:
+  `ExpiryFailure::name` is then the key of the marker. In a bucket moved from such a store,
   setting a deadline while another call clears it and sets it again doesn't leave one at
   each key.
 - On the `files` engine, a name of 237 to 241 bytes and the same one with `.json` after it
@@ -1065,9 +1072,22 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   every attempt to finish it.
 - TTL: on a store without conditional deletes, `expire_due` removes the due markers
   (`<prefix>/.expiry/`) of deadlines that were replaced or cancelled. They were never
-  removed, and every sweep counted them again in `ExpiryReport::stale_markers`. Each
-  one stays until the first sweep after its deadline, which also clears those left by
-  older versions.
+  removed, and every sweep counted them again in `ExpiryReport::stale_markers`. Now
+  `set_expiry` and `clear_expiry` drop the marker of the deadline they replace, and the
+  first sweep after its deadline clears one left by an older version.
+- TTL: an entry with a deadline always expires, also if a sweep died while somebody was
+  setting that same deadline, already past. On a store without conditional deletes (R2,
+  MinIO), one cut between two of its requests took the new marker with the old one, and
+  the entry stayed until the deadline was set again. `set_expiry` sends at least two
+  requests fewer. If it is cut halfway, or `clear_expiry` is, and a sweep has to clean up
+  its marker, the name keeps a small object under `<prefix>/.expiry-at/` from then on, on
+  every store.
+- TTL: a deadline of "never" (`set_ttl` with `Duration::MAX`) has no due marker any more.
+  No sweep ever got to it, so on a store without conditional deletes it stayed for good
+  once the deadline was replaced. The next `expire_due` clears those that are there. It
+  costs one more listing per sweep only in a collection with over 500 pending deadlines.
+- `reencrypt` no longer skips an entry that never expires as `SkipReason::ExpiryClaimed`.
+  One whose deadline an older version stored needs an `expire_due` first.
 - TTL: on a store without conditional deletes, `expire_due` finishes with a due name
   whose entry is already gone. It reported the name in `ExpiryReport::failures` on
   every sweep, also after an entry had been created again under it. As with

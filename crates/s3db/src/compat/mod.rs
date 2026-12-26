@@ -45,7 +45,11 @@
 //! | Times of archived versions at `<version>.meta.json` | v0.1.0 on | Read, and written there still |
 //! | Times of archived versions at `<version>.time`, where the store refuses the usual key for its length | v0.8.0 on | Read. Older releases take those versions for ones without a time |
 //! | Creation times at `<prefix>/.created/.by-hash/<SHA-256 of the name>.json`, where the store refuses `<name>.json` for its length, or the `files` engine has another name's in its way (`a` and `a.json/b`) | v0.8.0 on | Read; the latter only by the local engines. To older releases those entries have no creation time, and with a name too long they can neither delete nor overwrite them there |
-//! | Deadlines and their markers at `.by-hash/<SHA-256 of the name>.json` under `<prefix>/.expiry-at/` and `<prefix>/.expiry/<deadline>/`, where the store refuses `<name>.json` for its length, or the `files` engine has another name's in its way | v0.8.0 on | Read; the latter only by the local engines. Older releases don't see them, so those entries don't expire there |
+//! | Deadlines at `<prefix>/.expiry-at/.by-hash/<SHA-256 of the name>.json`, where the store refuses `<name>.json` for its length, or the `files` engine has another name's in its way | v0.8.0 on | Read; the latter only by the local engines. Older releases don't see them |
+//! | Markers of deadlines at `<prefix>/.expiry/<deadline>/<name>.json` | v0.4.0 to v0.7.1 | Read. One goes when its deadline is met or replaced |
+//! | Markers of deadlines at `<prefix>/.expiry/<deadline>/.by-hash/<SHA-256 of the name>.json` | builds of v0.8.0 from before its release | Read likewise |
+//! | Markers of deadlines at `<prefix>/.expiry/<deadline>/.by-hash/<SHA-256 of the name>-<id>.json`, each at a key of its own, which the deadline names in `due_id` | v0.8.0 on | Read. Older releases don't expire those entries, builds of v0.8.0 from before its release included |
+//! | A deadline of "never" with a marker of its own | v0.4.0 to v0.7.1 | Read; the next `expire_due` stores it anew and drops the marker |
 //! | Archived versions that lost the record of their time | up to v0.7.1 | Read; `gc::sweep` dates them when it first sees them and prunes them later |
 //! | `.conf/snapshots/<random>.json`, a lease named by a random id alone | v0.1.0 to v0.7.1 | Read. One that can't be holds back all history pruning for [`crate::GcConfig::unreadable_lease_max_age`], from the first sweep that finds it. That is recorded under `.conf/snapshots-unreadable/` |
 //! | `.conf/snapshots/<opened>-<duration>-<random>.json` | v0.8.0 on | Read. One that can't be only holds back what its name says |
@@ -106,9 +110,10 @@
 //! | Snapshot leases, named after their time and duration | Read by every release, which goes by what they hold. `.conf/snapshots-unreadable/` is ignored and can be deleted |
 //! | Tombstones, each under `<prefix>/.deleted/.by-hash/` | **Not found** by older releases: `restore` has nothing to restore, and a `gc::sweep` fails on one that is due |
 //! | `SecondaryLsmIndex` entries whose secondary key contains a `0x00` | **Not read** by any older release: a `scan` with one in its range fails ("not a composite secondary-index key"). `lookup` of other keys, writes, flushes and compactions work, and keep them. Delete them with this release first |
-//! | Deadlines, backups, other LSM tables | Read by v0.7.x. A backup's `kind` and `.rewrites/` are ignored |
+//! | Deadlines | v0.7.x reads and replaces them, but **doesn't expire** the entries: it fails on each marker once it is due, after expiring what it set itself. Set them again there |
+//! | Backups, other LSM tables | Read by v0.7.x. A backup's `kind` and `.rewrites/` are ignored |
 //! | Local logs of LSM tables | **Refused** by v0.7.x ("isn't a valid record"), which changes nothing in them; one whose first bytes are damaged too it takes for an empty log, and overwrites. Flush and close every table, then move its log away |
-//! | The record left by a deadline that was cancelled or carried out where deletes can't be conditional | v0.7.x takes it for a deadline that never comes, and replaces it with the next one set |
+//! | The record left by a deadline that was cancelled or carried out where deletes can't be conditional, or whose marker a sweep had to clean up | v0.7.x takes it for a deadline that never comes, and replaces it with the next one set |
 //! | `.conf/encryption.json` of a bucket created by v0.7.0 or later | **Not opened** by v0.6.3 or older, by design |
 //! | SSTables, logs and streams | Not read by v0.6.3 or older |
 //!

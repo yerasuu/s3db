@@ -14,8 +14,8 @@
 //! exact reads [`expiry_of`] itself and decides.
 //!
 //! **The deadline lives in the key.** A due marker is
-//! `<prefix>/.expiry/<expires-at as an ordinal>/<name>.json`, so
-//! [`Backend::list_page`]'s ascending key order *is* time order:
+//! `<prefix>/.expiry/<expires-at as an ordinal>/.by-hash/<SHA-256 of the name>-<id>.json`,
+//! so [`Backend::list_page`]'s ascending key order *is* time order:
 //! [`expire_due`] pages until the first deadline in the future and stops,
 //! having read no object at all to find out which entries were due. Storing
 //! the deadline inside the marker instead would mean fetching every pending
@@ -25,6 +25,20 @@
 //! entry's current deadline, so [`expiry_of`] and [`clear_expiry`] are
 //! single-key operations rather than a scan, and so a re-scheduled expiry can
 //! find and drop the deadline it replaces.
+//!
+//! **No two due markers share a key**, not even those of one deadline set twice:
+//! each has a random id, and the reverse marker says which one is its own. So a
+//! marker that the reverse one has stopped naming is never needed again, and a
+//! plain delete of it, whenever it lands, takes nothing else with it. One that the
+//! reverse marker doesn't name may still be about to be named, by a
+//! [`set_expiry`] that has written it and not yet the other. Whoever finds one
+//! rewrites the reverse marker before deleting it, which makes that call start
+//! again: see `ReverseMarker::fenced`.
+//!
+//! Up to v0.7.1, and in builds of v0.8.0 from before its release, a due marker was
+//! at `<deadline>/<name>.json`, or at the `<deadline>/.by-hash/<SHA-256>.json` of a
+//! name with no room for that. A reverse marker without an id is met by any of
+//! those of its deadline. Nothing writes them any more.
 //!
 //! **A deadline belongs to the name, not to one value stored under it.**
 //! Neither deleting an entry nor creating it again moves or clears its
@@ -47,17 +61,20 @@ use crate::cipher::Cipher;
 use crate::clock;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, SoftPurge, UPDATE_BASE_BACKOFF};
 use crate::error::is_corrupt;
+use crate::migrate::digest;
 use crate::naming::validate_path;
 use crate::ordinal;
-use crate::payload::{delete_confirmed, get_record_or_default, open_record};
+use crate::payload::{
+    delete_best_effort, delete_confirmed, get_record_or_default, list_all_keys, open_record, put_json,
+};
 use crate::record_format::{RecordFormat, decode_readable};
 use crate::record_keys::{self, Found, Layout, Read, RecordKey, Whose, needs_hashed};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Due markers examined per page. They carry no body, so a page is pure key
-/// listing.
+/// Due markers examined per page.
 const EXPIRY_PAGE: usize = 500;
 
 /// Reserved `expires_at_ms` no real deadline is ever set to (see
@@ -91,6 +108,12 @@ const CLAIMED_FOR_PURGE_MS: u64 = u64::MAX;
 /// since: nothing [`set_expiry`] could check before its `Ok` rules that out.
 const CLEARED_MS: u64 = u64::MAX - 1;
 
+/// How "never expires" is stored. Up to v0.7.1 it was [`u64::MAX`], which is also what
+/// v0.6.3 stores for a claim: what told them apart was a due marker of that deadline,
+/// which no sweep ever reached. This has none. To older releases it is a deadline that
+/// never comes.
+const NEVER_MS: u64 = u64::MAX - 2;
+
 /// One entry's current deadline as it is stored, at
 /// `<prefix>/.expiry-at/<name>.json`, or where [`crate::record_keys`] says if that
 /// key is refused. [`expiry_of`] reads it.
@@ -111,6 +134,36 @@ struct ReverseMarker {
     /// one covers, so it is finished on whatever the name holds, as it was then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claim: Option<Claim>,
+    /// The id of the due marker that leads here, which exists for as long as this
+    /// names it. It is written before, and deleted once this doesn't. `None` for
+    /// [`NEVER_MS`], [`CLEARED_MS`], and one that an older release wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    due_id: Option<u64>,
+    /// A sweep has deleted a due marker that this didn't name, or was about to. The [`set_expiry`]
+    /// that wrote it may still be running, and must not get to name it: its write
+    /// here is conditional on what it read before writing the marker, and that was
+    /// before the sweep rewrote this.
+    ///
+    /// It may have read that there was nothing here, so from then on this is never
+    /// deleted, only cleared, and every write keeps the flag.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fenced: bool,
+}
+
+impl ReverseMarker {
+    /// "Never expires" as v0.7.1 stores it, or a claim of v0.6.3: see [`is_claimed`].
+    fn is_old_never_or_claim(&self) -> bool {
+        self.claim.is_none() && self.due_id.is_none() && self.expires_at_ms == CLAIMED_FOR_PURGE_MS
+    }
+
+    /// Whether `due` is what brings a sweep to the entry this belongs to. `claimed`
+    /// says that a sweep has claimed it and may never finish.
+    ///
+    /// Without an id any marker of the deadline does, and for a claim any of the
+    /// name: those of older releases don't say what they replaced.
+    fn is_led_to_by(&self, due: &DueMarker, claimed: bool) -> bool {
+        self.due_id.is_none_or(|id| due.id == Some(id)) && (claimed || self.expires_at_ms == due.deadline)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,14 +265,16 @@ fn due_prefix(collection: &Collection) -> String {
     format!("{}/.expiry/", collection.prefix)
 }
 
-/// The due marker is in the same [`Layout`] as the deadline, since what refuses the usual
-/// key of one for its length refuses the other's, which ends the same way. Only on the
-/// `files` engine may it be at its hashed key with the deadline at its usual one: another
-/// name can be in the way of the marker alone.
-fn due_key<'a>(collection: &Collection, name: &'a str, layout: Layout, expires_at_ms: u64) -> Result<RecordKey<'a>> {
-    validate_path(name, "entity name")?;
-    let prefix = format!("{}{}/", due_prefix(collection), ordinal::encode_u64(expires_at_ms));
-    Ok(RecordKey::new(&prefix, name, layout))
+/// Where the due markers of one deadline are.
+fn deadline_prefix(collection: &Collection, expires_at_ms: u64) -> String {
+    format!("{}{}/", due_prefix(collection), ordinal::encode_u64(expires_at_ms))
+}
+
+/// Its length doesn't depend on that of `name`, and no other name's can be in its way,
+/// so every store takes it.
+fn due_key(collection: &Collection, name: &str, expires_at_ms: u64, id: u64) -> String {
+    let prefix = deadline_prefix(collection, expires_at_ms);
+    record_keys::unique_key(&prefix, &digest(name.as_bytes()), id)
 }
 
 /// Where every entry's deadline is.
@@ -240,11 +295,10 @@ async fn find_deadline<'a>(
 
 /// Schedules `name` for removal at or after `expires_at`.
 ///
-/// Re-scheduling is supported: the deadline this replaces no longer counts. Its
-/// due marker is dropped too, except on a backend without [`Backend::delete_cas`]
-/// (R2, MinIO), where it stays until [`expire_due`] comes to it. Nothing here
-/// changes the entry itself, so scheduling an expiry for a name that doesn't
-/// exist yet is allowed — [`expire_due`] will simply find nothing to remove.
+/// Re-scheduling is supported: the deadline this replaces no longer counts, and its
+/// due marker is dropped. Nothing here changes the entry itself, so scheduling an
+/// expiry for a name that doesn't exist yet is allowed — [`expire_due`] will simply
+/// find nothing to remove.
 ///
 /// # Errors
 ///
@@ -276,8 +330,17 @@ pub(crate) async fn set_expiry_ms(
     name: &str,
     expires_at_ms: u64,
 ) -> Result<()> {
+    // `CLEARED_MS` means something else, and nobody can tell it from this.
+    let expires_at_ms = if expires_at_ms >= NEVER_MS {
+        NEVER_MS
+    } else {
+        expires_at_ms
+    };
     let mut is_hashed = false;
     let mut attempts = 0;
+    // The markers of the attempts before the one that succeeds. Not deleted until then: a
+    // `Cas::Conflict` can be the answer to a write that did land.
+    let mut unused = Vec::new();
     // CAS-with-reread, not a single blind attempt: a `Cas::Conflict` means a
     // concurrent `set_expiry`/`clear_expiry` (or `expire_due`'s own claim,
     // see `CLAIMED_FOR_PURGE_MS`) changed this name's reverse marker since
@@ -293,19 +356,16 @@ pub(crate) async fn set_expiry_ms(
             found.at = RecordKey::new(&expiry_at_prefix(collection), name, Layout::Hashed);
         }
         let is_new = found.etag.is_none() && found.at.layout == Layout::Usual;
-        match set_found(backend, cipher, collection, expires_at_ms, found).await {
-            Ok(Cas::Ok) => return Ok(()),
+        match set_found(backend, cipher, collection, expires_at_ms, found, &mut unused).await {
+            Ok(Cas::Ok) => {
+                for key in &unused {
+                    delete_best_effort(backend, key).await;
+                }
+                return Ok(());
+            }
             Ok(Cas::Conflict) => attempts += 1,
             // Not every store refuses to read a key that it refuses to write.
-            Err(error) if is_new && needs_hashed(name, &error) => {
-                is_hashed = true;
-                // Written before it was known that the deadline can't be there too. A sweep
-                // would only find it stale.
-                let due = due_key(collection, name, Layout::Usual, expires_at_ms)?;
-                if let Ok(due) = DueMarkerSeen::read(backend, due).await {
-                    due.drop(backend).await;
-                }
-            }
+            Err(error) if is_new && needs_hashed(name, &error) => is_hashed = true,
             Err(error) => return Err(error),
         }
     }
@@ -315,22 +375,24 @@ pub(crate) async fn set_expiry_ms(
     )
 }
 
-/// One attempt of [`set_expiry_ms`], over what was found stored.
+/// One attempt of [`set_expiry_ms`], over what was found stored. Adds the due marker it
+/// writes to `unused` unless it is the one that counts from now on.
 async fn set_found(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,
     expires_at_ms: u64,
     found: Found<'_>,
+    unused: &mut Vec<String>,
 ) -> Result<Cas> {
     let Found {
         at: reverse,
         sealed,
         etag,
     } = found;
-    let (name, layout) = (reverse.name, reverse.layout);
+    let name = reverse.name;
     let entry_key = collection.key(name)?;
-    let (previous_value, reverse_etag) = open_record::<ReverseMarker>(&reverse.key, (sealed, etag), cipher)?;
+    let (previous, reverse_etag) = open_record::<ReverseMarker>(&reverse.key, (sealed, etag), cipher)?;
     // `expire_due` has already committed to deleting this entry and is
     // partway through doing so -- writing over the sentinel (whether
     // that's this call's very first attempt, or a retry after losing a
@@ -342,8 +404,8 @@ async fn set_found(
     // this "success".
     // Unless what it is deleting is gone already: every delete of that
     // sweep is bound to the old entry, and it stops when its claim is.
-    if is_claimed(backend, collection, name, &previous_value).await?
-        && !is_over(backend, &entry_key, previous_value.claim.as_ref()).await?
+    if is_claimed(backend, cipher, collection, name, &previous).await?
+        && !is_over(backend, &entry_key, previous.claim.as_ref()).await?
     {
         crate::error::fail!(
             Conflict,
@@ -351,194 +413,113 @@ async fn set_found(
         );
     }
     // Due marker before the reverse one: if this process dies in between, the
-    // worst case is a superseded marker that the sweep recognizes as stale,
-    // never an entry whose expiry was forgotten. A `Cas::Conflict` just means
-    // that an earlier attempt at the same deadline already created it. Not
-    // before the check above, which tells a claim of v0.6.3 from a deadline of
-    // `u64::MAX` by the marker this would create.
-    let mut new_due = due_key(collection, name, layout, expires_at_ms)?;
-    match put_due(backend, cipher, &new_due, None).await {
-        Err(error) if layout == Layout::Usual && needs_hashed(name, &error) => {
-            new_due = due_key(collection, name, Layout::Hashed, expires_at_ms)?;
-            let _ = put_due(backend, cipher, &new_due, None).await?;
-        }
-        created => {
-            let _ = created?;
-        }
-    }
-    // A claim doesn't say which due marker is its own; the next sweep finds
-    // that one stale.
-    let old_due =
-        if reverse_etag.is_some() && previous_value.claim.is_none() && previous_value.expires_at_ms != expires_at_ms {
-            let old_due = due_key(collection, name, layout, previous_value.expires_at_ms)?;
-            Some(DueMarkerSeen::find(backend, collection, old_due, previous_value.expires_at_ms).await?)
-        } else {
-            None
-        };
+    // worst case is a marker that the sweep recognizes as stale, never an entry
+    // whose expiry was forgotten. And after reading the reverse one, which is what
+    // `ReverseMarker::fenced` relies on.
+    let due_id = if expires_at_ms == NEVER_MS {
+        None
+    } else {
+        Some(create_due(backend, cipher, collection, name, expires_at_ms, unused).await?)
+    };
     let marker = ReverseMarker {
         format: RecordFormat::CURRENT,
         expires_at_ms,
         claim: None,
+        due_id,
+        fenced: previous.fenced,
     };
     let stored = reverse.put(backend, cipher, &marker, reverse_etag.as_deref()).await?;
     if stored == Cas::Ok {
-        renew_due(backend, cipher, &new_due).await?;
-        if let Some(old_due) = old_due {
-            old_due.drop(backend).await;
+        if due_id.is_some() {
+            unused.pop();
         }
+        drop_replaced_due(backend, collection, name, &previous).await;
     }
     Ok(stored)
 }
 
-/// What a due marker holds, besides the name if its key doesn't tell. It means nothing: it
-/// only has to differ from any other's, so that writing it again is a new version on every
-/// store.
+/// What a due marker holds, sealed: its key only has the hash.
 #[derive(Serialize)]
-struct DueRecord {
-    unique: u64,
+struct DueRecord<'a> {
+    name: &'a str,
 }
 
-async fn put_due(
+/// Creates a due marker of `name` and returns its id. Its key is then the last of `unused`.
+async fn create_due(
     backend: &dyn Backend,
     cipher: &Cipher,
-    due: &RecordKey<'_>,
-    expected_etag: Option<&str>,
-) -> Result<Cas> {
-    let mut unique = [0u8; 8];
-    getrandom::fill(&mut unique).map_err(|e| anyhow::anyhow!("generating an expiry marker: {e}"))?;
-    let record = DueRecord {
-        unique: u64::from_le_bytes(unique),
-    };
-    due.put(backend, cipher, &record, expected_etag).await
-}
-
-/// Writes the due marker of a deadline that has just been set, whether it is
-/// there or not. Somebody may have found it stale before the deadline was set
-/// and be about to delete it; as a new version it survives that.
-async fn renew_due(backend: &dyn Backend, cipher: &Cipher, due: &RecordKey<'_>) -> Result<()> {
+    collection: &Collection,
+    name: &str,
+    expires_at_ms: u64,
+    unused: &mut Vec<String>,
+) -> Result<u64> {
     for _ in 0..MAX_UPDATE_ATTEMPTS {
-        let etag = backend.get_uncached(&due.key).await?.1;
-        if put_due(backend, cipher, due, etag.as_deref()).await? == Cas::Ok {
-            return Ok(());
+        let mut id = [0u8; 8];
+        getrandom::fill(&mut id).map_err(|e| anyhow::anyhow!("generating an expiry marker: {e}"))?;
+        let id = u64::from_le_bytes(id);
+        let key = due_key(collection, name, expires_at_ms, id);
+        let created = put_json(backend, &key, &DueRecord { name }, None, cipher).await?;
+        // Also after a conflict, which can be the answer to a write that did land.
+        unused.push(key);
+        if created == Cas::Ok {
+            return Ok(id);
         }
     }
-    crate::error::fail!(
-        Conflict,
-        "{}: kept changing while its deadline was being set, try again",
-        due.key
-    )
+    crate::error::fail!(Conflict, "{name}: couldn't create its expiry marker, try again")
 }
 
-/// A due marker as it was before whatever decided that it can go. The same
-/// deadline may be set again after that, and its marker has to stay.
-struct DueMarkerSeen<'a> {
-    at: RecordKey<'a>,
-    etag: Option<String>,
-}
-
-impl<'a> DueMarkerSeen<'a> {
-    async fn read(backend: &dyn Backend, at: RecordKey<'a>) -> Result<Self> {
-        let etag = backend.get_uncached(&at.key).await?.1;
-        Ok(DueMarkerSeen { at, etag })
+/// Drops the due marker of a deadline that `previous` was the record of, once that has been
+/// replaced. Best-effort: a stale marker left behind is dropped by the first sweep after its
+/// deadline.
+async fn drop_replaced_due(backend: &dyn Backend, collection: &Collection, name: &str, previous: &ReverseMarker) {
+    let deadline = match &previous.claim {
+        // One of an older release doesn't say which due marker is its own. The next sweep
+        // finds that one stale.
+        Some(claim) => claim.deadline_ms,
+        None => Some(previous.expires_at_ms),
+    };
+    match (deadline, previous.due_id) {
+        (Some(deadline), Some(id)) => {
+            delete_best_effort(backend, &due_key(collection, name, deadline, id)).await;
+        }
+        // Zero is what an absent record reads as.
+        (Some(deadline), None) if previous.claim.is_none() && ![0, NEVER_MS, CLEARED_MS].contains(&deadline) => {
+            let old = record_keys::find(backend, &deadline_prefix(collection, deadline), name, Read::Uncached).await;
+            if let Ok(Found { at, etag: Some(_), .. }) = old {
+                delete_best_effort(backend, &at.key).await;
+            }
+        }
+        _ => {}
     }
-
-    /// The marker of `deadline`, at `at` or else at its hashed key, see [`due_key`].
-    async fn find(backend: &dyn Backend, collection: &Collection, at: RecordKey<'a>, deadline: u64) -> Result<Self> {
-        let hashed = due_key(collection, at.name, Layout::Hashed, deadline)?;
-        match record_keys::read(backend, at, Read::Uncached).await {
-            Ok(Found { at, etag, .. }) => Ok(DueMarkerSeen { at, etag }),
-            Err(error) if needs_hashed(hashed.name, &error) => Self::read(backend, hashed).await,
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Best-effort: a stale marker left behind is dropped by the first sweep after
-    /// its deadline. On a backend without [`Backend::delete_cas`] that is always
-    /// so. A plain delete here could hit the marker of the same deadline set again,
-    /// and a process dying right then would leave an entry that never expires.
-    async fn drop(&self, backend: &dyn Backend) {
-        if let Some(etag) = &self.etag {
-            let _ = backend.delete_cas(&self.at.key, etag).await;
-        }
-    }
-
-    /// [`Self::drop`] for a sweep that found the marker, filed under `deadline`,
-    /// stale. Without conditional deletes it goes with a plain one, or every later
-    /// sweep would find it again.
-    ///
-    /// What makes that safe is the look at the deadline afterwards. Whoever sets
-    /// this one again stores it before renewing the marker, so either the renewal
-    /// comes after the delete, or the deadline is seen here and the marker put back.
-    ///
-    /// `Stale` only if it was this call that dropped it, so that of several sweeps one
-    /// counts it. A plain delete doesn't tell, and two may say so.
-    async fn drop_stale(
-        &self,
-        backend: &dyn Backend,
-        cipher: &Cipher,
-        reverse_key: &str,
-        deadline: u64,
-    ) -> Result<DueMarker> {
-        let Some(etag) = &self.etag else {
-            return Ok(DueMarker::Kept);
-        };
-        match backend.delete_cas(&self.at.key, etag).await {
-            Ok(Cas::Ok) => return Ok(DueMarker::Stale),
-            Err(e) if is_permanent(&e) => {}
-            // Were it still there, the next sweep would find it.
-            Ok(Cas::Conflict) | Err(_) => return Ok(DueMarker::Kept),
-        }
-        match backend.get_uncached(&self.at.key).await {
-            Ok((_, current)) if current.as_ref() == Some(etag) => {}
-            _ => return Ok(DueMarker::Kept),
-        }
-        let dropped = delete_confirmed(backend, &self.at.key).await;
-        let in_force = match get_record_or_default::<ReverseMarker>(backend, reverse_key, cipher).await {
-            Ok((current, etag)) => etag.is_some() && needs_due_marker(&current, deadline),
-            // A marker too many is only stale; one too few is an entry that never expires.
-            Err(_) => true,
-        };
-        if !in_force {
-            return Ok(if dropped.is_ok() {
-                DueMarker::Stale
-            } else {
-                DueMarker::Kept
-            });
-        }
-        renew_due(backend, cipher, &self.at)
-            .await
-            .context("its deadline was set again and couldn't be scheduled, set it once more")?;
-        Ok(DueMarker::Kept)
-    }
-}
-
-/// Whether the due marker filed under `deadline` is what brings a sweep to the
-/// entry `current` belongs to: its deadline is that one, or a sweep has claimed it
-/// and may never finish.
-fn needs_due_marker(current: &ReverseMarker, deadline: u64) -> bool {
-    [CLAIMED_FOR_PURGE_MS, deadline].contains(&current.expires_at_ms)
 }
 
 /// Whether a sweep has claimed the entry `marker` belongs to.
 ///
-/// "Never expires" asked for as `u64::MAX` stores the same value as a claim of
-/// v0.6.3, but only a real deadline has a due marker of its own.
+/// "Never expires" as v0.7.1 stores it is the same value as a claim of v0.6.3, but only the
+/// former has a due marker of its own.
 async fn is_claimed(
     backend: &dyn Backend,
+    cipher: &Cipher,
     collection: &Collection,
     name: &str,
     marker: &ReverseMarker,
 ) -> Result<bool> {
-    if marker.claim.is_some() || marker.expires_at_ms != CLAIMED_FOR_PURGE_MS {
+    if !marker.is_old_never_or_claim() {
         return Ok(marker.claim.is_some());
     }
-    let never = format!(
-        "{}{}/",
-        due_prefix(collection),
-        ordinal::encode_u64(CLAIMED_FOR_PURGE_MS)
-    );
-    let due = record_keys::find(backend, &never, name, Read::Uncached).await?;
-    Ok(due.etag.is_none())
+    let never = deadline_prefix(collection, CLAIMED_FOR_PURGE_MS);
+    if record_keys::find(backend, &never, name, Read::Uncached)
+        .await?
+        .etag
+        .is_some()
+    {
+        return Ok(false);
+    }
+    // That marker goes once the deadline is replaced, or stored as `NEVER_MS` by a sweep:
+    // without it, this is a claim only if the deadline is still the one it was.
+    let Found { at, sealed, etag } = find_deadline(backend, collection, name, Read::Uncached).await?;
+    let (current, _) = open_record::<ReverseMarker>(&at.key, (sealed, etag), cipher)?;
+    Ok(current.is_old_never_or_claim())
 }
 
 /// Whether the entry a claim covers is no longer stored, so that all the claim
@@ -575,10 +556,17 @@ enum Deadline {
 }
 
 impl Deadline {
-    async fn of(backend: &dyn Backend, collection: &Collection, name: &str, marker: &ReverseMarker) -> Result<Self> {
-        if !is_claimed(backend, collection, name, marker).await? {
+    async fn of(
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        collection: &Collection,
+        name: &str,
+        marker: &ReverseMarker,
+    ) -> Result<Self> {
+        if !is_claimed(backend, cipher, collection, name, marker).await? {
             return Ok(match marker.expires_at_ms {
                 CLEARED_MS => Deadline::None,
+                NEVER_MS => Deadline::At(u64::MAX),
                 expires_at_ms => Deadline::At(expires_at_ms),
             });
         }
@@ -593,8 +581,9 @@ impl Deadline {
     }
 }
 
-/// `name`'s current deadline, or `None` if it has none. One `get`, and up to two
-/// more while a sweep is deleting the entry or if it was told never to expire.
+/// `name`'s current deadline, or `None` if it has none. One `get`, and one more while a
+/// sweep is deleting the entry, or a few if that sweep is one of v0.6.3 or older, or if
+/// v0.7.1 was told that the entry never expires.
 ///
 /// While a sweep is deleting the entry this is still the deadline that has passed,
 /// or [`UNIX_EPOCH`] if the sweep is one of v0.7.1 or older, which didn't store it.
@@ -617,7 +606,7 @@ pub async fn expiry_of(
     if etag.is_none() {
         return Ok(None);
     }
-    Ok(match Deadline::of(backend, collection, name, &marker).await? {
+    Ok(match Deadline::of(backend, cipher, collection, name, &marker).await? {
         Deadline::None => None,
         Deadline::At(expires_at_ms) => UNIX_EPOCH.checked_add(Duration::from_millis(expires_at_ms)),
         Deadline::Passed => Some(UNIX_EPOCH),
@@ -637,7 +626,7 @@ pub(crate) async fn expiry_to_back_up(
     if etag.is_none() {
         return Ok(None);
     }
-    Ok(match Deadline::of(backend, collection, name, &marker).await? {
+    Ok(match Deadline::of(backend, cipher, collection, name, &marker).await? {
         Deadline::None => None,
         Deadline::At(expires_at_ms) => Some(ExpiryAt { expires_at_ms }),
         Deadline::Passed => Some(ExpiryAt {
@@ -666,7 +655,7 @@ pub(crate) async fn restore_expiry(
         };
         if !readable {
             tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(name), "replacing a deadline that can't be read with the backup's");
-            let _ = put_cleared(backend, cipher, &at, &etag).await?;
+            let _ = put_cleared(backend, cipher, &at, &etag, false).await?;
         }
     }
     match backed_up {
@@ -681,7 +670,9 @@ pub(crate) async fn restore_expiry(
 /// On a backend without [`Backend::delete_cas`] (R2, MinIO) the record of the
 /// deadline is replaced by one that says there is none, and that small object stays
 /// until the name is given a deadline again. Deleting it could take the deadline of
-/// a [`set_expiry`] running at the same time.
+/// a [`set_expiry`] running at the same time. On any backend it is the same for a name
+/// whose [`set_expiry`] or [`clear_expiry`] was once cut halfway, and whose marker a sweep
+/// had to clean up.
 ///
 /// # Errors
 ///
@@ -699,12 +690,14 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
         let Some(etag) = etag else { return Ok(()) };
         if current.expires_at_ms == CLEARED_MS {
             // Only where that is conditional, see `CLEARED_MS`.
-            let _ = backend.delete_cas(&reverse.key, &etag).await;
+            if !current.fenced {
+                let _ = backend.delete_cas(&reverse.key, &etag).await;
+            }
             return Ok(());
         }
         // The sweep would go on and delete the entry after an `Ok` from here,
         // unless what it is deleting is gone already.
-        if is_claimed(backend, collection, name, &current).await?
+        if is_claimed(backend, cipher, collection, name, &current).await?
             && !is_over(backend, &entry_key, current.claim.as_ref()).await?
         {
             crate::error::fail!(
@@ -715,16 +708,8 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
         // Conditional, so that a sweep claiming the entry since that read is
         // noticed. Only this marker decides: without it, a due marker left
         // behind is stale and the sweep drops it.
-        let due = due_key(collection, name, reverse.layout, current.expires_at_ms)?;
-        let due = DueMarkerSeen::find(backend, collection, due, current.expires_at_ms).await?;
-        let cancelled = match backend.delete_cas(&reverse.key, &etag).await {
-            Err(e) if is_permanent(&e) => put_cleared(backend, cipher, &reverse, &etag).await?,
-            outcome => outcome?,
-        };
-        if cancelled == Cas::Ok {
-            if current.claim.is_none() {
-                due.drop(backend).await;
-            }
+        if remove_reverse(backend, cipher, &reverse, &etag, current.fenced).await? == Cas::Ok {
+            drop_replaced_due(backend, collection, name, &current).await;
             return Ok(());
         }
     }
@@ -734,17 +719,42 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
     )
 }
 
+/// Ends the deadline whose record is the one `etag` names. Of several that try, one gets
+/// [`Cas::Ok`].
+async fn remove_reverse(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    reverse: &RecordKey<'_>,
+    etag: &str,
+    fenced: bool,
+) -> Result<Cas> {
+    if !fenced {
+        match backend.delete_cas(&reverse.key, etag).await {
+            Err(e) if is_permanent(&e) => {}
+            outcome => return outcome,
+        }
+    }
+    put_cleared(backend, cipher, reverse, etag, fenced).await
+}
+
 /// Writes that there is no deadline over the record `etag` names.
 ///
 /// Checking the marker and then deleting it would not do: a sweep claiming the
 /// entry in between loses its claim but not the delete it is about to send, and
 /// the entry would go after its expiry was cancelled. The write is conditional
 /// on every store, so it is what cancels.
-async fn put_cleared(backend: &dyn Backend, cipher: &Cipher, reverse: &RecordKey<'_>, etag: &str) -> Result<Cas> {
+async fn put_cleared(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    reverse: &RecordKey<'_>,
+    etag: &str,
+    fenced: bool,
+) -> Result<Cas> {
     let cleared = ReverseMarker {
         format: RecordFormat::CURRENT,
         expires_at_ms: CLEARED_MS,
-        claim: None,
+        fenced,
+        ..Default::default()
     };
     reverse.put(backend, cipher, &cleared, Some(etag)).await
 }
@@ -780,13 +790,13 @@ pub(crate) async fn has_expiry_record(
 /// re-scheduling safe: the reverse marker, not the due marker, is the
 /// authority on when an entry expires.
 ///
-/// On a backend without [`Backend::delete_cas`] such a marker goes with a plain
-/// delete, and is put back if its deadline turns out to have been set again
-/// meanwhile. Only a sweep cut off between those requests, just as somebody sets
-/// that same deadline, already past, can leave an entry that has a deadline and
-/// doesn't expire; setting it again schedules it.
+/// A sweep, a [`set_expiry`] or a [`clear_expiry`] cut off at any point leaves nothing that
+/// the next sweep doesn't finish, on every backend.
 ///
-/// There too, the entries themselves can only be deleted if
+/// "Never expires" as v0.7.1 stored it is stored anew the first time a sweep sees it, and
+/// the due marker it had is dropped.
+///
+/// On a backend without [`Backend::delete_cas`], the entries themselves can only be deleted if
 /// [`crate::S3Params::allow_unconditional_delete`] is set; without it they are in
 /// [`ExpiryReport::failures`].
 ///
@@ -812,82 +822,296 @@ pub async fn expire_due(
 ) -> Result<ExpiryReport> {
     let prefix = due_prefix(collection);
     let now_ms = clock::to_ms(now);
-    let mut report = ExpiryReport::default();
+    let mut sweep = Sweep {
+        backend,
+        cipher,
+        collection,
+        config,
+        by_hash: None,
+        report: ExpiryReport::default(),
+    };
     let mut after: Option<String> = None;
-    'pages: loop {
+    let last_page = 'pages: loop {
         let page = backend.list_page(&prefix, after.as_deref(), EXPIRY_PAGE).await?;
         for (key, _size) in &page.entries {
-            let Some((deadline, whose)) = parse_due_key(key, &prefix) else {
+            let Some(due) = DueKey::parse(key, &prefix) else {
                 // A key under `.expiry/` this module didn't write. Left alone
                 // rather than guessed at: deleting an object whose layout
                 // isn't understood is not a cleanup, it's data loss.
                 continue;
             };
-            if deadline > now_ms {
-                break 'pages;
+            if due.deadline > now_ms || due.deadline == u64::MAX {
+                break 'pages page;
             }
-            let name = match name_of_due(backend, cipher, collection, key, whose).await {
-                Ok(Some(name)) => name,
-                // Another sweep has dropped it since it was listed.
-                Ok(None) => continue,
-                Err(e) => {
-                    tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, cause = %crate::redact::cause(e.as_ref()), "couldn't tell whose an expiry marker is, the next sweep retries it");
-                    let error = format!("{e:#}");
-                    report.failures.push(ExpiryFailure {
-                        name: key.clone(),
-                        error,
-                    });
-                    continue;
-                }
-            };
-            match expire_one(backend, cipher, collection, deadline, (&name, whose), config).await {
-                Ok(DueMarker::Expired) => report.expired += 1,
-                Ok(DueMarker::Stale) => report.stale_markers += 1,
-                Ok(DueMarker::Kept) => {}
-                Ok(DueMarker::Unarchivable) => {
-                    report.unarchivable += 1;
-                    tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(&name), "a due entry can't be decrypted, so it can't be archived and was not expired");
-                }
-                Err(e) => {
-                    tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(&name), cause = %crate::redact::cause(e.as_ref()), "couldn't expire an entry, the next sweep retries it");
-                    let error = format!("{e:#}");
-                    report.failures.push(ExpiryFailure { name, error });
-                }
-            }
+            sweep.visit(key, due).await;
         }
         match page.next_after {
             Some(next) => after = Some(next),
-            None => break,
+            None => break page,
         }
+    };
+
+    // Those of "never" come last and are never due, so nothing else would drop them.
+    let never = deadline_prefix(collection, u64::MAX);
+    let mut page = if last_page.next_after.is_some() {
+        backend.list_page(&never, None, EXPIRY_PAGE).await?
+    } else {
+        last_page
+    };
+    loop {
+        for (key, _size) in page.entries.iter().filter(|(key, _)| key.starts_with(&never)) {
+            if let Some(due) = DueKey::parse(key, &prefix) {
+                sweep.visit(key, due).await;
+            }
+        }
+        let Some(next) = page.next_after else { break };
+        page = backend.list_page(&never, Some(&next), EXPIRY_PAGE).await?;
     }
-    Ok(report)
+    Ok(sweep.report)
 }
 
-/// What [`expire_one`] did about one due marker.
-enum DueMarker {
+/// One run of [`expire_due`].
+struct Sweep<'a> {
+    backend: &'a dyn Backend,
+    cipher: &'a Cipher,
+    collection: &'a Collection,
+    config: &'a ExpiryConfig,
+    /// Every name with a deadline at its usual key, by its hash. Only listed for a due
+    /// marker that is damaged.
+    by_hash: Option<HashMap<String, String>>,
+    report: ExpiryReport,
+}
+
+impl Sweep<'_> {
+    /// Does what the due marker at `key` asks for, and counts it.
+    async fn visit(&mut self, key: &str, due: DueKey<'_>) {
+        let known_name = match due.whose {
+            Whose::Name(name) => Some(name.to_string()),
+            Whose::Hash(_) => None,
+        };
+        let due = match self.read_due(key, due).await {
+            Ok(Some(due)) => due,
+            // Another sweep has dropped it since it was listed.
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(target: "s3db::ttl", collection = %self.collection.prefix, cause = %crate::redact::cause(e.as_ref()), "couldn't tell whose an expiry marker is, the next sweep retries it");
+                self.report.failures.push(ExpiryFailure {
+                    name: known_name.unwrap_or_else(|| key.to_string()),
+                    error: format!("{e:#}"),
+                });
+                return;
+            }
+        };
+        let (backend, cipher, collection) = (self.backend, self.cipher, self.collection);
+        let outcome = if due.deadline == u64::MAX {
+            settle_never(backend, cipher, collection, &due).await
+        } else {
+            expire_one(backend, cipher, collection, &due, self.config).await
+        };
+        match outcome {
+            Ok(Outcome::Expired) => self.report.expired += 1,
+            Ok(Outcome::Stale) => self.report.stale_markers += 1,
+            Ok(Outcome::Kept) => {}
+            Ok(Outcome::Unarchivable) => {
+                self.report.unarchivable += 1;
+                tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(&due.name), "a due entry can't be decrypted, so it can't be archived and was not expired");
+            }
+            Err(e) => {
+                tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(&due.name), cause = %crate::redact::cause(e.as_ref()), "couldn't expire an entry, the next sweep retries it");
+                let error = format!("{e:#}");
+                self.report.failures.push(ExpiryFailure { name: due.name, error });
+            }
+        }
+    }
+
+    /// `None` if it is gone.
+    ///
+    /// Only for the name is what a due marker holds read, so a damaged one doesn't keep its
+    /// entry from expiring: the deadline tells it as well, by a key with the same hash or
+    /// with the name itself.
+    async fn read_due(&mut self, key: &str, due: DueKey<'_>) -> Result<Option<DueMarker>> {
+        let (sealed, etag) = self.backend.get_uncached(key).await?;
+        let Some(etag) = etag else { return Ok(None) };
+        let name = match due.whose {
+            Whose::Name(name) => name.to_string(),
+            Whose::Hash(hash) => match record_keys::name_of(key, &sealed, hash, self.cipher) {
+                Ok(name) => name,
+                Err(damage) if is_corrupt(&damage) => match self.name_with_hash(hash).await? {
+                    Some(name) => name,
+                    None => return Err(damage),
+                },
+                Err(error) => return Err(error),
+            },
+        };
+        validate_path(&name, "entity name")?;
+        Ok(Some(DueMarker {
+            key: key.to_string(),
+            etag,
+            deadline: due.deadline,
+            id: due.id,
+            name,
+        }))
+    }
+
+    /// Whose deadline has a key with that hash.
+    async fn name_with_hash(&mut self, hash: &str) -> Result<Option<String>> {
+        let prefix = expiry_at_prefix(self.collection);
+        let hashed = record_keys::hashed_key(&prefix, hash);
+        if let Ok(Some(name)) = record_keys::name_at(self.backend, self.cipher, &hashed, hash).await {
+            return Ok(Some(name));
+        }
+        if self.by_hash.is_none() {
+            let keys = list_all_keys(self.backend, &prefix).await?;
+            let names = keys.iter().filter_map(|key| match record_keys::recorded(key, &prefix) {
+                Some(Whose::Name(name)) => Some((digest(name.as_bytes()), name.to_string())),
+                _ => None,
+            });
+            self.by_hash = Some(names.collect());
+        }
+        Ok(self.by_hash.as_ref().and_then(|names| names.get(hash).cloned()))
+    }
+}
+
+/// What the key of a due marker tells.
+struct DueKey<'a> {
+    deadline: u64,
+    /// `None` for one that an older release wrote.
+    id: Option<u64>,
+    whose: Whose<'a>,
+}
+
+impl<'a> DueKey<'a> {
+    /// `None` if this module didn't write that key.
+    fn parse(key: &'a str, prefix: &str) -> Option<Self> {
+        let rest = key.strip_prefix(prefix)?;
+        let (bucket, file) = rest.split_once('/')?;
+        let deadline = ordinal::decode_u64(bucket)?;
+        let (whose, id) = match record_keys::unique(file) {
+            Some((hash, id)) => (Whose::Hash(hash), Some(id)),
+            None => (record_keys::whose(file)?, None),
+        };
+        Some(DueKey { deadline, id, whose })
+    }
+}
+
+/// A due marker that a sweep has found.
+struct DueMarker {
+    key: String,
+    etag: String,
+    deadline: u64,
+    /// See [`DueKey::id`].
+    id: Option<u64>,
+    name: String,
+}
+
+impl DueMarker {
+    /// Drops this marker, which the reverse one doesn't name and never will.
+    ///
+    /// `Stale` only if it was this call that dropped it, so that of several sweeps one
+    /// counts it. A plain delete doesn't tell, and two may say so.
+    async fn drop_stale(&self, backend: &dyn Backend) -> Outcome {
+        match backend.delete_cas(&self.key, &self.etag).await {
+            Ok(Cas::Ok) => return Outcome::Stale,
+            Err(e) if is_permanent(&e) => {}
+            // Were it still there, the next sweep would find it.
+            Ok(Cas::Conflict) | Err(_) => return Outcome::Kept,
+        }
+        match backend.get_uncached(&self.key).await {
+            Ok((_, Some(_))) if delete_confirmed(backend, &self.key).await.is_ok() => Outcome::Stale,
+            _ => Outcome::Kept,
+        }
+    }
+
+    /// [`Self::drop_stale`] when the reverse marker, found as `found` and `current`, doesn't
+    /// name this one and it isn't known whether it ever did.
+    async fn drop_unnamed(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        collection: &Collection,
+        (reverse, etag): (&RecordKey<'_>, Option<&str>),
+        current: ReverseMarker,
+    ) -> Result<Outcome> {
+        // Only older releases write these, and none may be running.
+        if self.id.is_none() {
+            return Ok(self.drop_stale(backend).await);
+        }
+        // Without a reverse marker, another sweep or a `clear_expiry` may have just removed
+        // it, and be about to drop this one. The fence would leave a record for nothing.
+        if etag.is_none() && backend.get_uncached(&self.key).await?.1.is_none() {
+            return Ok(Outcome::Kept);
+        }
+        let fence = ReverseMarker {
+            format: RecordFormat::CURRENT,
+            expires_at_ms: if etag.is_some() {
+                current.expires_at_ms
+            } else {
+                CLEARED_MS
+            },
+            fenced: true,
+            ..current
+        };
+        let fenced = match reverse.put(backend, cipher, &fence, etag).await {
+            Err(error) if etag.is_none() && needs_hashed(&self.name, &error) => {
+                let hashed = RecordKey::new(&expiry_at_prefix(collection), &self.name, Layout::Hashed);
+                hashed.put(backend, cipher, &fence, None).await?
+            }
+            fenced => fenced?,
+        };
+        // It may have been named just now: the next sweep looks again.
+        if fenced == Cas::Conflict {
+            return Ok(Outcome::Kept);
+        }
+        Ok(self.drop_stale(backend).await)
+    }
+}
+
+/// What a sweep did about one due marker.
+enum Outcome {
     Expired,
     Stale,
-    /// Nothing for this sweep to count: another one or a renewal got in between, or the
-    /// marker couldn't be dropped. If it is still there, the next sweep decides.
+    /// Nothing for this sweep to count: another one or a renewal got in between, the
+    /// marker couldn't be dropped, or it went without a deadline ending. If it is still
+    /// there, the next sweep decides.
     Kept,
     /// Left in place with its deadline and unclaimed.
     Unarchivable,
+}
+
+/// For a due marker of `u64::MAX`, which only older releases write. Theirs is what told "never
+/// expires" from a claim, so that has to be stored as [`NEVER_MS`] before the marker goes.
+async fn settle_never(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    due: &DueMarker,
+) -> Result<Outcome> {
+    let Found { at, sealed, etag } = find_deadline(backend, collection, &due.name, Read::Uncached).await?;
+    let (current, etag) = open_record::<ReverseMarker>(&at.key, (sealed, etag), cipher)?;
+    if etag.is_some() && current.is_old_never_or_claim() {
+        let never = ReverseMarker {
+            format: RecordFormat::CURRENT,
+            expires_at_ms: NEVER_MS,
+            ..current
+        };
+        if at.put(backend, cipher, &never, etag.as_deref()).await? == Cas::Ok {
+            delete_best_effort(backend, &due.key).await;
+        }
+        return Ok(Outcome::Kept);
+    }
+    due.drop_unnamed(backend, cipher, collection, (&at, etag.as_deref()), current)
+        .await
 }
 
 async fn expire_one(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,
-    deadline: u64,
-    (name, whose): (&str, Whose<'_>),
+    due: &DueMarker,
     config: &ExpiryConfig,
-) -> Result<DueMarker> {
+) -> Result<Outcome> {
+    let name = due.name.as_str();
     let entry_key = collection.key(name)?;
-    let due_layout = match whose {
-        Whose::Name(_) => Layout::Usual,
-        Whose::Hash(_) => Layout::Hashed,
-    };
-    let due_marker = DueMarkerSeen::read(backend, due_key(collection, name, due_layout, deadline)?).await?;
     let Found {
         at: reverse,
         sealed,
@@ -896,13 +1120,17 @@ async fn expire_one(
     let (current, etag) = open_record::<ReverseMarker>(&reverse.key, (sealed, etag), cipher)?;
     let Some(etag) = etag else {
         // Cleared, or never existed.
-        return due_marker.drop_stale(backend, cipher, &reverse.key, deadline).await;
+        return due
+            .drop_unnamed(backend, cipher, collection, (&reverse, None), current)
+            .await;
     };
-    let claimed = is_claimed(backend, collection, name, &current).await?;
-    if !claimed && current.expires_at_ms != deadline {
+    let claimed = is_claimed(backend, cipher, collection, name, &current).await?;
+    if !current.is_led_to_by(due, claimed) {
         // Re-scheduled: this due marker is stale, and nothing else here has
         // been touched, so there's nothing to race.
-        return due_marker.drop_stale(backend, cipher, &reverse.key, deadline).await;
+        return due
+            .drop_unnamed(backend, cipher, collection, (&reverse, Some(&etag)), current)
+            .await;
     }
 
     let (_, entry_etag) = backend.get_uncached(&entry_key).await?;
@@ -910,17 +1138,19 @@ async fn expire_one(
         backend,
         cipher,
         collection,
-        name,
-        due_marker,
-        deadline,
+        due,
         reverse,
         entry_key: &entry_key,
         resumed: claimed,
         claim: Claim {
             entry_etag,
             takeovers: 0,
-            deadline_ms: (!claimed).then_some(deadline),
+            deadline_ms: (!claimed).then_some(due.deadline),
         },
+        due_id: current.due_id,
+        // A marker with an id that leads to a record without one: whoever wrote it may
+        // still be about to name it, and it goes when this is done.
+        fenced: current.fenced || (current.due_id.is_none() && due.id.is_some()),
     };
     if let Some(earlier) = current.claim {
         if purge.claim.entry_etag.is_some() && purge.claim.entry_etag != earlier.entry_etag {
@@ -938,17 +1168,11 @@ async fn expire_one(
     if purge.write_claim(&etag).await? == Cas::Ok {
         return purge.run(config).await;
     }
-    let (current, etag) = get_record_or_default::<ReverseMarker>(backend, &purge.reverse.key, cipher).await?;
     // This due marker is what brings a later sweep back to the entry, so it only
     // goes once the deadline really moved: another sweep's claim may never be
-    // finished by the sweep that wrote it.
-    if etag.is_some() && needs_due_marker(&current, deadline) {
-        return Ok(DueMarker::Kept);
-    }
-    purge
-        .due_marker
-        .drop_stale(backend, cipher, &purge.reverse.key, deadline)
-        .await
+    // finished by the sweep that wrote it. Whoever moved it drops the marker, or the
+    // next sweep does.
+    Ok(Outcome::Kept)
 }
 
 /// The deletion of one entry whose reverse marker holds this sweep's claim.
@@ -956,16 +1180,18 @@ struct Purge<'a> {
     backend: &'a dyn Backend,
     cipher: &'a Cipher,
     collection: &'a Collection,
-    name: &'a str,
-    due_marker: DueMarkerSeen<'a>,
-    /// The one `due_marker` is filed under.
-    deadline: u64,
+    /// The marker that led here.
+    due: &'a DueMarker,
     reverse: RecordKey<'a>,
     entry_key: &'a str,
     /// The claim was started by an earlier sweep, which may have deleted the
     /// entry it covers.
     resumed: bool,
     claim: Claim,
+    /// See [`ReverseMarker::due_id`].
+    due_id: Option<u64>,
+    /// See [`ReverseMarker::fenced`].
+    fenced: bool,
 }
 
 impl Purge<'_> {
@@ -974,6 +1200,8 @@ impl Purge<'_> {
             format: RecordFormat::CURRENT,
             expires_at_ms: CLAIMED_FOR_PURGE_MS,
             claim: Some(self.claim.clone()),
+            due_id: self.due_id,
+            fenced: self.fenced,
         };
         self.reverse
             .put(self.backend, self.cipher, &marker, Some(marker_etag))
@@ -986,7 +1214,7 @@ impl Purge<'_> {
     /// one whose sweep died from one still being worked on. That is why every
     /// delete is bound to an etag: the slower sweep must not touch an entry
     /// created after the faster one was done.
-    async fn run(mut self, config: &ExpiryConfig) -> Result<DueMarker> {
+    async fn run(mut self, config: &ExpiryConfig) -> Result<Outcome> {
         let (backend, cipher) = (self.backend, self.cipher);
         // Why the entry can't be deleted, once that is known.
         let mut refused = None;
@@ -998,7 +1226,7 @@ impl Purge<'_> {
             let (marker, marker_etag) =
                 get_record_or_default::<ReverseMarker>(backend, &self.reverse.key, cipher).await?;
             let Some(claim_etag) = marker_etag.filter(|_| marker.claim.as_ref() == Some(&self.claim)) else {
-                return refused.map_or(Ok(DueMarker::Kept), Err);
+                return refused.map_or(Ok(Outcome::Kept), Err);
             };
             if entry_etag.is_some() {
                 let rewritten = entry_etag != self.claim.entry_etag;
@@ -1013,7 +1241,7 @@ impl Purge<'_> {
                 }
                 if let Some(refusal) = refused {
                     if let Err(e) = self.give_back(&claim_etag).await {
-                        tracing::warn!(target: "s3db::ttl", collection = %self.collection.prefix, name = %crate::redact::name(self.name), cause = %crate::redact::cause(e.as_ref()), "couldn't release an entry that was not expired, the next sweep retries it");
+                        tracing::warn!(target: "s3db::ttl", collection = %self.collection.prefix, name = %crate::redact::name(&self.due.name), cause = %crate::redact::cause(e.as_ref()), "couldn't release an entry that was not expired, the next sweep retries it");
                     }
                     return Err(refusal);
                 }
@@ -1023,7 +1251,7 @@ impl Purge<'_> {
                     // before it goes, for whoever finishes the job if this doesn't.
                     self.claim.entry_etag = entry_etag;
                     if self.write_claim(&claim_etag).await? == Cas::Conflict {
-                        return Ok(DueMarker::Kept);
+                        return Ok(Outcome::Kept);
                     }
                     attempt += 1;
                     continue;
@@ -1035,13 +1263,13 @@ impl Purge<'_> {
                 None => SoftPurge::Confirmed(PurgeState::Purged),
                 Some(_) if config.soft && cipher.open(self.entry_key, &sealed).is_err() => {
                     return Ok(match self.unclaim(&claim_etag).await? {
-                        Cas::Ok => DueMarker::Unarchivable,
-                        Cas::Conflict => DueMarker::Kept,
+                        Cas::Ok => Outcome::Unarchivable,
+                        Cas::Conflict => Outcome::Kept,
                     });
                 }
                 Some(etag) if config.soft => {
                     self.collection
-                        .purge_soft(backend, cipher, self.name, &sealed, &etag)
+                        .purge_soft(backend, cipher, &self.due.name, &sealed, &etag)
                         .await?
                 }
                 Some(etag) => match delete_entry(backend, self.entry_key, &etag).await {
@@ -1056,10 +1284,10 @@ impl Purge<'_> {
                     // entry gone. Only one of the two can end it, on every store, so that
                     // is the one that counts the entry.
                     if self.end_claim(&claim_etag).await? == Cas::Conflict {
-                        return Ok(DueMarker::Kept);
+                        return Ok(Outcome::Kept);
                     }
-                    self.drop_due_marker().await?;
-                    return Ok(DueMarker::Expired);
+                    delete_best_effort(backend, &self.due.key).await;
+                    return Ok(Outcome::Expired);
                 }
                 SoftPurge::Unconfirmed(e) if is_permanent(&e) => refused = Some(e),
                 // The delete may still land, and a deadline set meanwhile would
@@ -1079,7 +1307,7 @@ impl Purge<'_> {
     async fn give_back(&self, claim_etag: &str) -> Result<Cas> {
         if let Some(etag) = &self.claim.entry_etag {
             self.collection
-                .withdraw_owed_delete(self.backend, self.cipher, self.name, etag)
+                .withdraw_owed_delete(self.backend, self.cipher, &self.due.name, etag)
                 .await?;
         }
         self.unclaim(claim_etag).await
@@ -1090,27 +1318,25 @@ impl Purge<'_> {
     /// refuse an entry that no sweep is going to remove.
     async fn unclaim(&self, claim_etag: &str) -> Result<Cas> {
         // The due marker that led here may be a stale one of another deadline.
-        let deadline = self.claim.deadline_ms.unwrap_or(self.deadline);
-        let due_at = |layout| due_key(self.collection, self.name, layout, deadline);
-        let layout = self.reverse.layout;
+        let deadline = self.claim.deadline_ms.unwrap_or(self.due.deadline);
+        let (backend, cipher) = (self.backend, self.cipher);
+        // A claim over a deadline of an older release names none.
+        let mut created = Vec::new();
+        let due_id = match self.due_id {
+            Some(id) => id,
+            None => create_due(backend, cipher, self.collection, &self.due.name, deadline, &mut created).await?,
+        };
         let marker = ReverseMarker {
             format: RecordFormat::CURRENT,
             expires_at_ms: deadline,
             claim: None,
+            due_id: Some(due_id),
+            fenced: self.fenced,
         };
-        let cas = self
-            .reverse
-            .put(self.backend, self.cipher, &marker, Some(claim_etag))
-            .await?;
-        if cas == Cas::Ok {
-            // As in `set_expiry`: a sweep that read another deadline before the
-            // claim may be about to drop this marker as stale.
-            match renew_due(self.backend, self.cipher, &due_at(layout)?).await {
-                Err(error) if layout == Layout::Usual && needs_hashed(self.name, &error) => {
-                    renew_due(self.backend, self.cipher, &due_at(Layout::Hashed)?).await?;
-                }
-                renewed => renewed?,
-            }
+        // `create_due` comes after the read that gave `claim_etag`, as in `set_expiry`.
+        let cas = self.reverse.put(backend, cipher, &marker, Some(claim_etag)).await?;
+        if cas == Cas::Ok && self.due_id.is_none() {
+            delete_best_effort(backend, &self.due.key).await;
         }
         Ok(cas)
     }
@@ -1119,18 +1345,22 @@ impl Purge<'_> {
     /// the one it covers. Most likely that one was deleted and the name used
     /// again; an entry merely rewritten since looks the same, and keeping it
     /// without a deadline is the mistake that can be undone.
-    async fn release(&self, claim_etag: &str) -> Result<DueMarker> {
+    async fn release(&self, claim_etag: &str) -> Result<Outcome> {
         self.drop_markers(claim_etag).await
     }
 
-    /// `Kept` if the reverse marker is no longer the one `claim_etag` names, or the
-    /// deadline has been set again since. The due marker goes last, and only with
-    /// the claim: it is the only way a sweep finds a claim that is still there.
-    async fn drop_markers(&self, claim_etag: &str) -> Result<DueMarker> {
+    /// `Kept` if the reverse marker is no longer the one `claim_etag` names. The due
+    /// marker goes last, and only with the claim: it is the only way a sweep finds a
+    /// claim that is still there.
+    async fn drop_markers(&self, claim_etag: &str) -> Result<Outcome> {
         if self.end_claim(claim_etag).await? == Cas::Conflict {
-            return Ok(DueMarker::Kept);
+            return Ok(Outcome::Kept);
         }
-        self.drop_due_marker().await
+        // Only one sweep gets here, so it is the one to count it.
+        Ok(match delete_confirmed(self.backend, &self.due.key).await {
+            Ok(()) => Outcome::Stale,
+            Err(_) => Outcome::Kept,
+        })
     }
 
     /// Removes the reverse marker that `claim_etag` names. Of several sweeps with the
@@ -1139,52 +1369,6 @@ impl Purge<'_> {
     /// Without conditional deletes the claim is ended as [`clear_expiry`] cancels a
     /// deadline. Left there, every later sweep would take it over and fail again.
     async fn end_claim(&self, claim_etag: &str) -> Result<Cas> {
-        match self.backend.delete_cas(&self.reverse.key, claim_etag).await {
-            Err(e) if is_permanent(&e) => put_cleared(self.backend, self.cipher, &self.reverse, claim_etag).await,
-            outcome => outcome,
-        }
-    }
-
-    /// Only after [`Self::end_claim`].
-    async fn drop_due_marker(&self) -> Result<DueMarker> {
-        self.due_marker
-            .drop_stale(self.backend, self.cipher, &self.reverse.key, self.deadline)
-            .await
-    }
-}
-
-/// The deadline in a due marker's key and what it tells of the entry, or `None` if the
-/// key isn't one this module wrote.
-fn parse_due_key<'a>(key: &'a str, prefix: &str) -> Option<(u64, Whose<'a>)> {
-    let rest = key.strip_prefix(prefix)?;
-    let (bucket, name_and_suffix) = rest.split_once('/')?;
-    let deadline = ordinal::decode_u64(bucket)?;
-    Some((deadline, record_keys::whose(name_and_suffix)?))
-}
-
-/// The name of the entry that the due marker at `key` is of. `None` if the marker is gone.
-///
-/// Nothing else reads what a due marker holds, so a damaged one doesn't keep its entry from
-/// expiring: the deadline, whose key has the same hash, tells the name as well.
-async fn name_of_due(
-    backend: &dyn Backend,
-    cipher: &Cipher,
-    collection: &Collection,
-    key: &str,
-    whose: Whose<'_>,
-) -> Result<Option<String>> {
-    let hash = match whose {
-        Whose::Name(name) => return Ok(Some(name.to_string())),
-        Whose::Hash(hash) => hash,
-    };
-    match record_keys::name_at(backend, cipher, key, hash).await {
-        Err(damage) if is_corrupt(&damage) => {
-            let deadline_key = record_keys::hashed_key(&expiry_at_prefix(collection), hash);
-            match record_keys::name_at(backend, cipher, &deadline_key, hash).await {
-                Ok(Some(name)) => Ok(Some(name)),
-                Ok(None) | Err(_) => Err(damage),
-            }
-        }
-        named => named,
+        remove_reverse(self.backend, self.cipher, &self.reverse, claim_etag, self.fenced).await
     }
 }

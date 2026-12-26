@@ -402,6 +402,11 @@ impl Backend for Remote {
     }
 }
 
+/// Tombstones and due markers are at such a key for every name.
+fn has_no_other_key(key: &str) -> bool {
+    key.contains("/.deleted/") || key.contains("/.expiry/")
+}
+
 #[tokio::test]
 async fn a_backup_with_both_can_be_moved_to_another_store() {
     for deleted in [false, true] {
@@ -424,7 +429,7 @@ async fn a_backup_with_both_can_be_moved_to_another_store() {
         let unnamed = keys(&dest, "repos/").await;
         let unnamed = unnamed
             .iter()
-            .filter(|key| key.contains("/.by-hash/") && !key.contains("/.deleted/"));
+            .filter(|key| key.contains("/.by-hash/") && !has_no_other_key(key));
         assert_eq!(unnamed.count(), 0, "there the usual keys fit");
     }
 }
@@ -450,6 +455,6 @@ async fn another_store_is_not_asked_for_the_second_key() {
     let asked = remote.asked.lock().unwrap();
     let second = asked
         .iter()
-        .filter(|key| key.contains("/.by-hash/") && !key.contains("/.deleted/"));
+        .filter(|key| key.contains("/.by-hash/") && !has_no_other_key(key));
     assert_eq!(second.collect::<Vec<_>>(), Vec::<&String>::new());
 }
