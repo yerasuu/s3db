@@ -584,6 +584,16 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   with its key, expected etag and body (in base64, sealed if it was); a warning
   names the file and the new `RecoveryReport::set_aside` counts it. Nothing deletes
   it afterwards: store the value under another key and delete the file.
+- `SpooledBackend` over the `files` engine, where `a.json` and `a.json/b` can't both be
+  stored:
+  - A write to a key that is a directory of others is no longer queued. The caller got
+    `ErrorKind::Refused`, but the write stayed in the spool for good, as the engine never
+    removes a directory. `recover_pending` sets aside one it finds queued, as above.
+  - A blob refused for such a clash no longer comes back after the other one is deleted.
+    `Blob::put` had removed its parts, but its manifest stayed queued, and
+    `recover_pending` stored it: a blob that was listed and couldn't be read.
+  - Any other write below a stored object is still refused and queued: it is delivered by
+    the first `recover_pending` after that object is deleted.
 - Those files follow a key rotation. `key_rotation::reencrypt` seals them again
   under the new data key, and `scan_key_usage` and `forget_key` check them, so a key
   that one still needs isn't forgotten. They look at the spool of the backend they

@@ -18,7 +18,8 @@
 //!
 //! The exception is a write that the store can never hold, such as one to a key
 //! too long for S3, or one that the server rejects for its shape (RustFS and MinIO
-//! take at most 255 bytes between slashes). `put_cas` returns the error and
+//! take at most 255 bytes between slashes), or one to a key that is a directory of
+//! others in the `files` engine, which never removes one. `put_cas` returns the error and
 //! doesn't queue it. One found in the queue, left there by an earlier version or
 //! by a process that died before it had the answer, is set aside: a sweep moves it
 //! to a file of its own in the `rejected` directory of the spool, logs that file as
@@ -40,6 +41,12 @@
 //! out with a warning.
 //! Store its value under another key, or call `put_cas` with it again if the server
 //! takes the key by now, and then delete the file.
+//!
+//! A write below a key that the `files` engine has an object at (`a.json/b` with an
+//! `a.json`), or that a transaction is writing, is refused too, but stays queued: it can
+//! land once that object is deleted or the transaction undone. Not so if the caller has
+//! by then undone the rest of its write, as [`crate::blob::Blob::put`] removes the parts,
+//! or stored it at another key.
 //!
 //! A creation (`expected_etag = None`) isn't kept either once the store has
 //! answered it with a conflict, even if [`crate::resilience::RetryBackend`]
@@ -721,7 +728,7 @@ impl SpooledBackend {
                     clear_intent_in(Arc::clone(&db), op_id).await?;
                     report.resolved += 1;
                 }
-                Err(e) if crate::backend::is_refused(&e) => match self.spool.set_aside(&op_id, pending).await {
+                Err(e) if crate::backend::never_lands(&e) => match self.spool.set_aside(&op_id, pending).await {
                     Ok(path) => {
                         tracing::warn!(target: "s3db::spool", op_id, key, set_aside = %path.display(), cause = %crate::redact::cause(e.as_ref()), "set aside a pending write that the store can never hold, to be resolved by hand");
                         clear_intent_in(Arc::clone(&db), op_id).await?;
@@ -874,9 +881,10 @@ impl Backend for SpooledBackend {
     /// Records the intent, then forwards to `inner`. On `Err`, reads the key
     /// back first: a write that landed with its reply lost returns
     /// `Ok(Cas::Ok)`, and only one whose outcome is still unknown, or that
-    /// didn't land, stays queued for [`SpooledBackend::recover_pending`]. Two are
+    /// didn't land, stays queued for [`SpooledBackend::recover_pending`]. Three are
     /// not: a creation the store answered with a conflict, as the key already
-    /// existed, and a write that the store can never hold.
+    /// existed, a write that the store can never hold, and one that this crate gives up
+    /// when it clashes with another key, see this module's doc comment.
     /// Transaction state is never queued, see this module's doc comment.
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         if NO_REPLAY.try_with(|()| ()).is_ok() {
@@ -895,11 +903,11 @@ impl Backend for SpooledBackend {
                 self.spool.clear_intent(&op_id).await?;
                 Ok(cas)
             }
-            // A replay could only be turned down again.
-            // Nor may it be there next to the one that the caller now writes at the second key.
+            // A replay could only be turned down again, or bring back what the caller,
+            // told that nothing was written, has undone or stored elsewhere.
             Err(e)
-                if crate::backend::is_refused(&e)
-                    || (crate::backend::is_clash(&e) && crate::backend::second_key_of(key).is_some()) =>
+                if crate::backend::never_lands(&e)
+                    || (crate::backend::is_clash(&e) && crate::backend::is_given_up_on_clash(key)) =>
             {
                 self.spool.clear_intent(&op_id).await?;
                 Err(e)

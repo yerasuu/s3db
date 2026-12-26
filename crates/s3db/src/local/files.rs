@@ -62,8 +62,8 @@ mod repair;
 
 use super::{DB_FILENAME, MAX_VERSION, UNNUMBERED_PREFIX, clock_version, next_version, redb_backend, version_at};
 use crate::backend::{
-    Backend, Cas, DeleteOutcome, ListPage, at_second_key, clash, displaced, is_refused, permanent, refused,
-    second_key_of,
+    Backend, Cas, DeleteOutcome, ListPage, at_second_key, clash, clash_for_good, displaced, is_refused, permanent,
+    refused, second_key_of,
 };
 use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::config::LocalParams;
@@ -342,7 +342,7 @@ impl FilesBackend {
             }
         }
         if self.is_directory(key).await? {
-            return Err(clash(directory_in_the_way(key)));
+            return Err(clash_for_good(directory_in_the_way(key)));
         }
         Ok(())
     }
@@ -878,7 +878,7 @@ fn move_into_place(file: tempfile::TempPath, path: &Path) -> Result<()> {
     file.persist(path).map_err(|e| {
         let is_taken = e.error.kind() == std::io::ErrorKind::IsADirectory;
         let error = anyhow::Error::new(e).context(format!("moving temp file -> {}", path.display()));
-        if is_taken { clash(error) } else { error }
+        if is_taken { clash_for_good(error) } else { error }
     })
 }
 

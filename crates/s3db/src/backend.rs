@@ -35,6 +35,8 @@ enum Why {
     Displaced,
     /// See [`clash`].
     Clash,
+    /// See [`clash_for_good`].
+    ClashForGood,
 }
 
 impl std::fmt::Display for Permanent {
@@ -96,9 +98,24 @@ pub(crate) fn clash(err: anyhow::Error) -> anyhow::Error {
     })
 }
 
-/// `true` if `err` was tagged via [`clash`].
+/// [`clash`], with something that nothing removes: unlike an object, which can be
+/// deleted, it leaves no way for the key to be created later.
+pub(crate) fn clash_for_good(err: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(Permanent {
+        error: err,
+        why: Why::ClashForGood,
+    })
+}
+
+/// `true` if `err` was tagged via [`clash`] or [`clash_for_good`].
 pub(crate) fn is_clash(err: &anyhow::Error) -> bool {
-    crate::error::find::<Permanent>(err).is_some_and(|p| p.why == Why::Clash)
+    crate::error::find::<Permanent>(err).is_some_and(|p| matches!(p.why, Why::Clash | Why::ClashForGood))
+}
+
+/// `true` if the write that ended in `err` can't land however often it is replayed:
+/// the store can't hold it ([`refused`]), or not at that key ([`clash_for_good`]).
+pub(crate) fn never_lands(err: &anyhow::Error) -> bool {
+    crate::error::find::<Permanent>(err).is_some_and(|p| matches!(p.why, Why::Refused | Why::ClashForGood))
 }
 
 /// `true` if `err` was tagged via [`refused`].
@@ -130,7 +147,7 @@ pub fn is_permanent(err: &anyhow::Error) -> bool {
 pub(crate) fn permanent_layer(err: &anyhow::Error) -> Option<(&anyhow::Error, ErrorKind)> {
     let permanent = err.downcast_ref::<Permanent>()?;
     let kind = match permanent.why {
-        Why::Rejected | Why::Refused | Why::Clash => ErrorKind::Refused,
+        Why::Rejected | Why::Refused | Why::Clash | Why::ClashForGood => ErrorKind::Refused,
         Why::Displaced => ErrorKind::Conflict,
     };
     Some((&permanent.error, kind))
@@ -184,6 +201,8 @@ tokio::task_local! {
     static FINISHING: Arc<[String]>;
     /// The keys given to [`or_at_second_key`] while it reads or creates the first.
     static SECOND_KEY: (String, String);
+    /// Set while [`given_up_on_clash`] is writing.
+    static GIVEN_UP_ON_CLASH: ();
 }
 
 /// Tells the decorators above a driver that a delete it is reporting as
@@ -285,6 +304,22 @@ pub(crate) async fn or_at_second_key<F: Future>(usual: String, second: String, c
 pub(crate) fn second_key_of(key: &str) -> Option<String> {
     let second = SECOND_KEY.try_with(|(usual, second)| (usual == key).then(|| second.clone()));
     second.ok().flatten()
+}
+
+/// Runs `write`, whose caller undoes what belongs with it if it ends in a [`clash`]: it
+/// must not land later, once there is room for it.
+///
+/// Not a method of [`Backend`], as in [`before_creating`]. If a decorator from outside
+/// this crate runs the call in another task, the write stays queued.
+pub(crate) async fn given_up_on_clash<F: Future>(write: F) -> F::Output {
+    GIVEN_UP_ON_CLASH.scope((), write).await
+}
+
+/// Whether the caller of the write to `key` being run doesn't want it any more after a
+/// [`clash`]: it comes from [`given_up_on_clash`], or from [`or_at_second_key`] for that
+/// key, and then goes to the other one.
+pub(crate) fn is_given_up_on_clash(key: &str) -> bool {
+    GIVEN_UP_ON_CLASH.try_with(|()| ()).is_ok() || second_key_of(key).is_some()
 }
 
 /// What a driver says when `key` has nothing and its second key does.
