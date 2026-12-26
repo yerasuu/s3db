@@ -328,8 +328,6 @@ to the struct, with its visibility and named after it: `UserIndexes` for `User`.
     | `CompressionStrategy::Auto` | `CompressionStrategy::auto(threshold_bytes)` |
     | `CacheBacking::Disk`, `CacheBacking::Redb` | `CacheBacking::disk(dir)`, `CacheBacking::redb(dir)` |
     | `KeyEntropy::HashPrefix` | `KeyEntropy::hash_prefix(buckets)`, or `Collection::with_hash_prefix(buckets)` |
-    | `HashedIndex::Secondary`, `HashedIndex::Multi` | `HashedIndex::secondary(index, from, known)`, `HashedIndex::multi(index, from, known)` |
-    | `StepOutcome::Done`, `Refused`, `Failed` (to compare with what `compat::apply` reports) | `StepOutcome::done(changed)`, `StepOutcome::refused(reason)`, `StepOutcome::failed(error)` |
 
     ```rust
     // Before
@@ -351,7 +349,6 @@ to the struct, with its visibility and named after it: `UserIndexes` for `User`.
     | `LocalParams` | `LocalParams::new(bucket, engine)` |
     | `ColumnDef` | `ColumnDef::new(name, kind)` |
     | `RowPut`, `PointerPut` | `RowPut::new(collection, name, value, expected_etag)`, `PointerPut::new(index, raw, pointer, expected_etag)` |
-    | `Era` (to compare with what `compat` reports) | `Era::new(since, until)` |
     | `ChangeEvent` (to test a `ChangePublisher` of your own) | `ChangeEvent::new(key, value)` |
     | `UpdateOp`, `TxnOp` | `UpdateOp::create`, `UpdateOp::update`, `TxnOp::create`, as since 0.7.0 |
     | `MemoryBudget` | `MemoryBudget::new(max_buffer_bytes)` |
@@ -368,9 +365,11 @@ to the struct, with its visibility and named after it: `UserIndexes` for `User`.
     `PendingRewrite`, `InProgress`, `SchemaState`, `BlobManifest`, `BackupManifest`,
     `RestoreProgress`, `SnapshotLease`, `LeaseRecord`, `FlushedSSTable`, `ColumnStats`,
     `BlockIndexEntry` and `ResilientBackend`. Read their fields; a test that needs one
-    starts from `Default::default()`, which `BlockIndexEntry` doesn't have.
+    starts from `Default::default()`, which `BlockIndexEntry`, `FlushedSSTable`,
+    `ReindexConflict` and `ResilientBackend` don't have.
 - Dropping a `Cas`, a `DeleteOutcome`, an `UpdateReport`, a `MigrationReport`, a
-  `RecoveryReport` or a `SweepReport` is a warning (`#[must_use]`), an error under
+  `RecoveryReport`, a `SweepReport`, a `GcReport`, an `ExpiryReport`, a `MaintenanceReport`
+  or a `ReindexReport` is a warning (`#[must_use]`), an error under
   `-D warnings`: `put_cas(..).await?;` hid a `Conflict`. Look at the value, or write
   `let _ = ...;` where it really doesn't matter.
 
@@ -385,6 +384,22 @@ These compile and then do something else. Check each one that applies.
   `forget_key_unchecked`.
 - New entries, blobs and index members with a name such as `par.json/kid` are refused.
   See Security for both.
+
+**Failed writes, sweeps and stores without conditional deletes**
+
+- Failed changes of state are no longer queued in the spool: `delete`, the TTL calls, `Blob::put`,
+  migrations, backups, restores and every change of `.conf/encryption.json`, among others. Call them
+  again after an error, and after a failed key or passphrase change keep both passphrases until the
+  bucket has opened with one. See Security.
+- `gc::sweep` with `history_max_age` also prunes archived versions that have no time record.
+- On a store without conditional deletes (R2, MinIO) old tombstones are now removed, so `restore`
+  no longer works after `tombstone_purge_age`, and `ShardedIndex` rebalances are refused.
+
+**Binaries and local engines**
+
+- `s3db-inspect` needs `--unencrypted` to open a bucket without `.conf/encryption.json`, and
+  `s3db-local-migrate` migrates nothing if any key can't be read.
+- The `files` and `redb` engines refuse some cases they accepted before. See Backends.
 
 **Configuration and defaults**
 
