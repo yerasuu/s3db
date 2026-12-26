@@ -437,6 +437,13 @@ async fn log_files(path: &Path) -> Result<(WalLock, Vec<(PathBuf, Vec<u8>)>)> {
 /// Fails as [`Wal::recover`] would refuse the log at `path`, writing and creating
 /// nothing.
 pub(super) async fn check_log(path: &Path, cipher: &Cipher, aad: &str, accept_lost: bool) -> Result<()> {
+    // Folded in only after the table is claimed, too late to refuse this.
+    let rotating = rotating_path(path);
+    match fs::read(&rotating).await {
+        Ok(bytes) => ensure_not_in_the_clear(&rotating, &bytes, cipher, aad)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("reading WAL {}", rotating.display())),
+    }
     let bytes = match fs::read(path).await {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -444,6 +451,36 @@ pub(super) async fn check_log(path: &Path, cipher: &Cipher, aad: &str, accept_lo
     };
     let decoded = decode_log(path, &bytes, cipher, aad)?;
     ensure_nothing_lost(path, decoded.missing, accept_lost)
+}
+
+/// v0.4.0 and older wrote records without sealing them. The first bytes of one
+/// read as the length of a frame longer than a small log, so it would pass for a
+/// torn tail and be cut off with every row in it. Its rows aren't read either:
+/// nothing vouches for them.
+fn ensure_not_in_the_clear(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<()> {
+    crate::error::check!(
+        Corrupt,
+        next_frame(bytes).is_some_and(|frame| cipher.open(aad, frame.sealed).is_ok()) || !is_cleartext_log(bytes),
+        "WAL {} holds rows written in the clear, by s3db v0.4.0 or older: open the table with that release and \
+         flush it, or move the file away to open the table without them",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Whether `log` is whole records of v0.4.0, the last one possibly cut short.
+/// Sealed data passes for that about once in millions of torn first writes, and
+/// is then refused rather than cut.
+fn is_cleartext_log(log: &[u8]) -> bool {
+    // A tail of zeros is what a power loss leaves, and parses as empty records.
+    if log.iter().all(|&byte| byte == 0) {
+        return false;
+    }
+    let mut rest = log;
+    while let Some((consumed, Record::Row(..))) = parse_record(rest) {
+        rest = &rest[consumed..];
+    }
+    rest.len() < log.len() && rest.first().is_none_or(|&tag| tag == TAG_PUT || tag == TAG_DELETE)
 }
 
 fn ensure_nothing_lost(path: &Path, missing: u64, accept_lost: bool) -> Result<()> {
@@ -877,6 +914,7 @@ struct DecodedLog {
 
 /// `path` only names the log in errors.
 fn decode_log(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<DecodedLog> {
+    ensure_not_in_the_clear(path, bytes, cipher, aad)?;
     let mut rows = BTreeMap::new();
     let mut follows = Vec::new();
     let (header, frames_at) = read_header(bytes, cipher, aad).map_or((None, 0), |(header, at)| (Some(header), at));

@@ -1138,6 +1138,10 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
 
 ### LSM tables
 
+- A local log that v0.4.0 or older left unflushed is refused (`ErrorKind::Corrupt`) and
+  left as it is. Those releases wrote it in the clear, and later ones could take a small one
+  for a write cut short: the table opened without its rows and the next write removed them.
+  Flush the table with the old release before upgrading.
 - `WriterLease::acquire` and `WriterLease::current`, and so `Table::lease_holder`,
   read the lease from the store instead of a cache. A cache holding an older
   record could refuse a lease that was free or report an earlier holder, at the

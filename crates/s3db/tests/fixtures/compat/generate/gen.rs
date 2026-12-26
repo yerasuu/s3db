@@ -5,6 +5,9 @@
 //!
 //! `gen <out dir> <files|redb> <xchacha|aes|plain> [spool dir]`
 //!
+//! With `GEN_WAL` set it copies there the local log of the LSM table, holding
+//! rows that weren't flushed.
+//!
 //! With a spool dir (v0.4.11 on) it also leaves there a write that never
 //! reached the bucket: `users/eve.json`.
 //!
@@ -383,6 +386,12 @@ async fn main() -> Result<()> {
                 .await?;
         }
         table.flush().await?;
+        // Rows only the local log has, as a process that dies leaves them.
+        if let Some(wal) = std::env::var_os("GEN_WAL").filter(|wal| !wal.is_empty()) {
+            table.put(b"row-20".to_vec(), 20u32.to_le_bytes().to_vec()).await?;
+            table.delete(b"row-07".to_vec()).await?;
+            std::fs::copy(tmp.join("events.wal"), wal)?;
+        }
         drop(table);
     }
 

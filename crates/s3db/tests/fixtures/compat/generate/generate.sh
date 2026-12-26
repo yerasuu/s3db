@@ -20,11 +20,13 @@ export CARGO_TARGET_DIR="$work/gen-target"
 
 # tag | cfg of what the release lacks | buckets as engine-cipher[+spool]
 # `+spool` also writes <tag>/spool/, the queue of a write that never arrived.
+# `+wal` also writes <tag>/events.wal, the local log of an LSM table with rows
+# that no flush took to the bucket.
 cases=(
   "v0.1.0|old_backend no_engine no_modes no_get_range no_delete_cas no_as_any no_v04 no_lsm no_spool|files-xchacha"
   "v0.2.1|old_backend no_engine no_get_range no_delete_cas no_as_any no_v04 no_lsm no_spool|files-aes"
   "v0.3.0|old_backend no_delete_cas no_v04 no_spool|redb-aes"
-  "v0.4.0|no_delete_cas no_spool|redb-aes"
+  "v0.4.0|no_delete_cas no_spool|redb-aes+wal"
   "v0.4.11|no_delete_cas|redb-aes+spool"
   "v0.5.0|no_delete_cas|redb-aes"
   "v0.6.0|no_delete_cas|redb-aes+spool"
@@ -53,9 +55,14 @@ for case in "${cases[@]}"; do
       spool=("$here/$tag/spool")
       rm -rf "${spool[0]}"
     fi
+    wal=""
+    if [[ $bucket == *+wal ]]; then
+      bucket=${bucket%+wal}
+      wal="$here/$tag/events.wal"
+    fi
     out="$here/$tag/$bucket"
     rm -rf "$out" && mkdir -p "$(dirname "$out")"
-    "$CARGO_TARGET_DIR/debug/examples/gen" "$out" "${bucket%%-*}" "${bucket##*-}" "${spool[@]}" >/dev/null
+    GEN_WAL="$wal" "$CARGO_TARGET_DIR/debug/examples/gen" "$out" "${bucket%%-*}" "${bucket##*-}" "${spool[@]}" >/dev/null
     # Lock files hold nothing and are made again on the next write.
     find "$here/$tag" -name '*.s3dblock' -delete
   done

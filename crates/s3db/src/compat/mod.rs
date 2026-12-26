@@ -63,6 +63,7 @@
 //! | LSM tables: `MANIFEST.json` without `generation`, SSTables with an unmarked bloom filter | v0.3.0 to v0.6.3 | Read; a compaction rewrites them |
 //! | `SecondaryLsmIndex` entries | v0.3.0 on | Read, and written the same way unless the secondary key contains a `0x00` |
 //! | `SecondaryLsmIndex` entries whose secondary key contains a `0x00`, escaped | v0.8.0 on | Read. Older releases refused such keys |
+//! | Local logs of LSM tables, written in the clear | v0.3.0 to v0.4.0 | **Refused** and left as they are. Flush the table with the release that wrote them, before upgrading |
 //! | Local logs of LSM tables without a count of their records | v0.4.1 to v0.7.1 | Read, and continued as they are; the next flush begins one with a count. Until then, one cut exactly between two records passes for a whole one |
 //! | `local` directories of both engines, counter etags | every release | Read |
 //! | Spool files, `spool.redb` included | v0.4.11 on | Adopted by `SpooledBackend::recover_pending` |

@@ -20,8 +20,8 @@ use s3db::index::Segment;
 use s3db::migrate::{abandon_migration, baseline, migrate_entries, schema_state};
 use s3db::{
     Backend, BackendConfig, Blob, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy, DeleteOutcome,
-    EncryptionMode, ExpiryConfig, LocalEngine, LocalParams, MultiIndex, ReadSnapshot, Rewrite, SecondaryIndex,
-    Singleton, SpooledBackend, Table, TableConfig, WriterAccess, build_backend,
+    EncryptionMode, ErrorKind, ExpiryConfig, LocalEngine, LocalParams, MultiIndex, ReadSnapshot, Rewrite,
+    SecondaryIndex, Singleton, SpooledBackend, Table, TableConfig, WriterAccess, build_backend,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -1079,6 +1079,40 @@ async fn buckets_of_v0_4_to_v0_6_are_told_apart_and_brought_up_to_date() {
         assert_data_reads(&bucket, &cipher).await;
         // The key that the half transaction of an old release created stays.
         assert!(db.get("txn/half-a.json").await.unwrap().1.is_some());
+    }
+}
+
+/// v0.4.0 and older wrote the local log of a table in the clear. Its first bytes
+/// read as the length of a sealed frame longer than a small log, which is what a
+/// write cut short looks like: taken for one, the rows would be gone at the next
+/// write.
+#[tokio::test]
+async fn a_log_v0_4_0_left_in_the_clear_is_refused_and_kept() {
+    let (bucket, cipher) = open("v0.4.0/redb-aes", AES).await;
+    let left = std::fs::read(fixture_path("v0.4.0/events.wal")).unwrap();
+    // As the log of the table, and as what an interrupted flush set aside.
+    for name in ["events.wal", "events.wal.rotating"] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(name);
+        std::fs::write(&file, &left).unwrap();
+        let config = || {
+            TableConfig::new(
+                bucket.db.clone(),
+                cipher.clone(),
+                "tables/events",
+                dir.path().join("events.wal"),
+            )
+        };
+        let refused = [
+            Table::open(config(), WriterAccess::SingleProcess).await.map(drop),
+            Table::read_log(&config()).await.map(drop),
+        ];
+        for result in refused {
+            let error = result.expect_err(name);
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+            assert!(format!("{error:#}").contains("in the clear"), "{error:#}");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), left, "{name}");
     }
 }
 
