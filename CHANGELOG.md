@@ -536,6 +536,15 @@ These compile and then do something else. Check each one that applies.
 
 ### Security
 
+- `files` engine: a call dropped halfway (a timeout, a `select!`, a client that hangs up)
+  could lose a value that another one had stored and been told so. Its last step still ran,
+  without the lock:
+  - After a dropped `delete` or `delete_cas` that removed the object stored meanwhile.
+  - After a dropped creation of `a/b` it could make the directory `a` when a `run_update`
+    had just committed a value for `a`, which could then never be written there.
+  - Now a step that has begun ends under its lock, whatever becomes of the call. So a
+    dropped call either did nothing or did all of it.
+
 - MinIO: an entry could be lost for good, without a warning, by rotating the key. MinIO
   stores an object below another one's key (`par.json/kid.json` next to `par.json`,
   whichever came first) and leaves it out of every listing. `reencrypt` said it was

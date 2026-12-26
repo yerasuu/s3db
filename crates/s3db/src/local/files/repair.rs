@@ -2,8 +2,8 @@
 //! nothing in the bucket tells whether damage is one bad file or a disk that is failing.
 
 use super::{
-    DB_FILENAME, FILE_TIME_STEP, FLOOR_KEY, FilesBackend, REV_SUFFIX, clock_version, holds_object, is_reserved,
-    read_rev, relative_key, visit_files, with_suffix, write_atomic,
+    DB_FILENAME, FILE_TIME_STEP, FLOOR_KEY, FilesBackend, REV_SUFFIX, clock_version, holds_object, in_one_step,
+    is_reserved, read_rev, relative_key, replace_file, visit_files, with_suffix,
 };
 use crate::error::is_corrupt;
 use crate::local::MAX_VERSION;
@@ -147,9 +147,13 @@ impl FilesBackend {
         };
         if mode == Mode::Repair {
             let version = self.version_after(key, None).await?;
-            write_atomic(&rev_path, version.to_string().as_bytes()).await?;
+            in_one_step(move || {
+                replace_file(&rev_path, version.to_string().as_bytes())?;
+                drop(lock_file);
+                Ok(())
+            })
+            .await?;
         }
-        drop(lock_file);
         Ok(Some(fault))
     }
 }

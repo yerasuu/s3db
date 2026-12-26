@@ -72,10 +72,12 @@ use crate::error::is_corrupt;
 use anyhow::{Context, Result};
 use redb::{DatabaseError, ReadOnlyDatabase};
 use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
-use tokio::fs::{self, File, OpenOptions};
+use tokio::fs;
 
 pub use repair::{CounterFailure, CounterReport};
 
@@ -430,7 +432,15 @@ impl FilesBackend {
         // for `reserve`. The floor's lock because the bucket has no other.
         let lock_file = lock_key(&self.lock_path(FLOOR_KEY), true).await?;
         self.refuse_locked_above(key, batch).await?;
-        if let Err(error) = create_dir_private(&self.data_path(parent)).await {
+        let dir = self.data_path(parent);
+        // Under the lock to its end: a directory that came up later could take the place of
+        // a key that a transaction has committed since.
+        let (lock_file, created) = in_one_step(move || {
+            let created = create_dir_private(&dir);
+            Ok((lock_file, created))
+        })
+        .await?;
+        if let Err(error) = created {
             // Not a failure of the disk, and no retry helps while that object is there.
             for (end, _) in key.match_indices('/') {
                 if holds_object(&self.data_path(&key[..end])).await? {
@@ -458,11 +468,16 @@ impl FilesBackend {
             self.refuse_locked_above(key, batch).await?;
         }
         // Once all of them are known to fit: a directory is never removed.
-        for (parent, _) in batch.iter().filter_map(|key| key.rsplit_once('/')) {
-            create_dir_private(&self.data_path(parent)).await?;
-        }
-        drop(lock_file);
-        Ok(())
+        let parents = batch.iter().filter_map(|key| key.rsplit_once('/'));
+        let dirs: Vec<PathBuf> = parents.map(|(parent, _)| self.data_path(parent)).collect();
+        in_one_step(move || {
+            for dir in &dirs {
+                create_dir_private(dir)?;
+            }
+            drop(lock_file);
+            Ok(())
+        })
+        .await
     }
 
     async fn is_directory(&self, key: &str) -> Result<bool> {
@@ -501,7 +516,7 @@ impl FilesBackend {
         } else {
             options.read(true);
         }
-        match options.open(&lock_path).await {
+        match options.open(&lock_path) {
             Ok(file) => take_lock(file, &lock_path, exclusive).await.map(Some),
             // Every write creates the lock file first, so without one the key
             // was either never written or was copied here without it. Below
@@ -528,16 +543,22 @@ impl FilesBackend {
         }
     }
 
-    /// Removes a key's body and counter, body first: see [`Self::delete_cas`].
-    async fn remove_files(&self, key: &str) -> Result<()> {
+    /// Removes a key's body and counter, body first (see [`Self::delete_cas`]), and lets go
+    /// of its lock.
+    async fn remove_files(&self, key: &str, lock_file: File) -> Result<()> {
         let data_path = self.data_path(key);
-        remove_if_present(&data_path).await?;
-        remove_if_present(&self.rev_path(key)).await?;
-        // Without this a power loss can bring a confirmed delete back.
-        match data_path.parent() {
-            Some(dir) => fsync_dir(dir).await,
-            None => Ok(()),
-        }
+        let rev_path = self.rev_path(key);
+        in_one_step(move || {
+            remove_if_present(&data_path)?;
+            remove_if_present(&rev_path)?;
+            // Without this a power loss can bring a confirmed delete back.
+            if let Some(dir) = data_path.parent() {
+                fsync_dir(dir)?;
+            }
+            drop(lock_file);
+            Ok(())
+        })
+        .await
     }
 
     /// The version that a new engine has to start above, `0` if any will do. Public for
@@ -641,9 +662,14 @@ impl FilesBackend {
             }
         };
         if recorded != Some(floor) {
-            write_atomic(&self.rev_path(FLOOR_KEY), floor.to_string().as_bytes()).await?;
+            let floor_path = self.rev_path(FLOOR_KEY);
+            in_one_step(move || {
+                replace_file(&floor_path, floor.to_string().as_bytes())?;
+                drop(lock_file);
+                Ok(())
+            })
+            .await?;
         }
-        drop(lock_file);
         Ok(floor)
     }
 
@@ -677,17 +703,12 @@ impl FilesBackend {
 ///
 /// Applies to directories this driver creates from here on — a bucket
 /// directory that already exists keeps whatever mode it was made with.
-async fn create_dir_private(dir: &Path) -> Result<()> {
+fn create_dir_private(dir: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
-    {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        return builder.create(dir).await.map_err(|e| path_error(e, dir, "creating"));
-    }
-    #[cfg(not(unix))]
-    fs::create_dir_all(dir)
-        .await
-        .map_err(|e| path_error(e, dir, "creating"))
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir).map_err(|e| path_error(e, dir, "creating"))
 }
 
 /// Refused, because the key will be just as invalid on the next attempt:
@@ -841,8 +862,8 @@ fn unnumbered_etag(body: &[u8]) -> String {
     format!("{UNNUMBERED_PREFIX}{}", crate::migrate::digest(body))
 }
 
-async fn remove_if_present(path: &Path) -> Result<()> {
-    match fs::remove_file(path).await {
+fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
@@ -854,14 +875,23 @@ async fn remove_if_present(path: &Path) -> Result<()> {
 /// power loss right after a successful [`write_atomic`]/[`Backend::put_cas`] can
 /// still lose the rename on some filesystems even though the file's own
 /// bytes were fsynced first.
-async fn fsync_dir(dir: &Path) -> Result<()> {
-    let dir_file = File::open(dir)
-        .await
-        .with_context(|| format!("opening {}", dir.display()))?;
+fn fsync_dir(dir: &Path) -> Result<()> {
+    let dir_file = File::open(dir).with_context(|| format!("opening {}", dir.display()))?;
     dir_file
         .sync_all()
-        .await
         .with_context(|| format!("syncing {}", dir.display()))
+}
+
+/// Runs `change`, which has to own the lock it is made under, whole or not at all,
+/// whatever becomes of the caller.
+///
+/// A `tokio::fs` call goes on after its future is dropped. Were the lock the future's,
+/// dropping that would let go of it with the call still to come, and a file could be
+/// removed that somebody else had just stored under the lock.
+async fn in_one_step<T: Send + 'static>(change: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(change)
+        .await
+        .context("a change to the files didn't get to its end")?
 }
 
 /// Creates the file in `dir` that a write fills. Its path can be too long where that
@@ -885,18 +915,42 @@ fn move_into_place(file: tempfile::TempPath, path: &Path) -> Result<()> {
     })
 }
 
+/// Fills a temporary file next to `path`, for [`put_in_place`].
+fn stage(path: &Path, fill: impl FnOnce(&mut File) -> std::io::Result<()>) -> Result<tempfile::TempPath> {
+    let dir = path.parent().context("local storage path has no parent directory")?;
+    let mut file = create_temp(dir)?;
+    // fsync before the rename: a cut halfway through must not leave a valid
+    // name pointing at half-written content.
+    fill(file.as_file_mut())
+        .and_then(|()| file.as_file().sync_all())
+        .with_context(|| format!("writing {}", file.path().display()))?;
+    Ok(file.into_temp_path())
+}
+
+/// Renames what [`stage`] filled to `path`, for good.
+fn put_in_place(staged: tempfile::TempPath, path: &Path) -> Result<()> {
+    move_into_place(staged, path)?;
+    fsync_dir(path.parent().context("local storage path has no parent directory")?)
+}
+
+/// Writes `bytes` to `path` via a temp-file-then-rename so a reader never
+/// sees a half-written file.
+fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    put_in_place(stage(path, |file| file.write_all(bytes))?, path)
+}
+
 /// Writes `bytes` to `path` via a temp-file-then-rename so a reader never
 /// sees a half-written file.
 async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("local storage path has no parent directory")?;
-    create_dir_private(dir).await?;
+    create_dir_private(dir)?;
     let tmp_path = create_temp(dir)?.into_temp_path();
     fs::write(&tmp_path, bytes)
         .await
         .with_context(|| format!("writing {}", tmp_path.display()))?;
     // fsync before the rename: a cut halfway through must not leave a valid
     // name pointing at half-written content.
-    let file = File::open(&tmp_path)
+    let file = fs::File::open(&tmp_path)
         .await
         .with_context(|| format!("reopening {}", tmp_path.display()))?;
     file.sync_all()
@@ -904,7 +958,7 @@ async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("syncing {}", tmp_path.display()))?;
     drop(file);
     move_into_place(tmp_path, path)?;
-    fsync_dir(dir).await
+    fsync_dir(dir)
 }
 
 /// Same discipline as [`write_atomic`], but streams `source`'s bytes into
@@ -913,13 +967,13 @@ async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(feature = "streaming")]
 async fn write_atomic_from_file(path: &Path, source: &Path) -> Result<()> {
     let dir = path.parent().context("local storage path has no parent directory")?;
-    create_dir_private(dir).await?;
+    create_dir_private(dir)?;
     let tmp_path = create_temp(dir)?.into_temp_path();
     {
-        let mut src = File::open(source)
+        let mut src = fs::File::open(source)
             .await
             .with_context(|| format!("opening {}", source.display()))?;
-        let mut dst = File::create(&tmp_path)
+        let mut dst = fs::File::create(&tmp_path)
             .await
             .with_context(|| format!("writing {}", tmp_path.display()))?;
         tokio::io::copy(&mut src, &mut dst)
@@ -931,7 +985,7 @@ async fn write_atomic_from_file(path: &Path, source: &Path) -> Result<()> {
             .with_context(|| format!("syncing {}", tmp_path.display()))?;
     }
     move_into_place(tmp_path, path)?;
-    fsync_dir(dir).await
+    fsync_dir(dir)
 }
 
 /// Opens (creating if missing) and locks `<key>.s3dblock`, serializing
@@ -966,19 +1020,19 @@ async fn write_atomic_from_file(path: &Path, source: &Path) -> Result<()> {
 ///
 /// So the wait happens on the blocking pool, where parking a thread is the
 /// expected cost, and the runtime stays free to drive the lock holder to
-/// completion. The lock lives on the file descriptor, and `from_std` keeps
-/// the same one, so the returned handle still owns it.
+/// completion. The lock lives on the file descriptor, so the returned handle
+/// owns it.
 async fn lock_key(lock_path: &Path, exclusive: bool) -> Result<File> {
     if let Some(dir) = lock_path.parent() {
-        create_dir_private(dir).await?;
+        let dir = dir.to_path_buf();
+        in_one_step(move || create_dir_private(&dir)).await?;
     }
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).write(true);
     #[cfg(unix)]
-    options.mode(0o600);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let file = options
         .open(lock_path)
-        .await
         .map_err(|e| path_error(e, lock_path, "opening"))?;
     take_lock(file, lock_path, exclusive).await
 }
@@ -987,19 +1041,17 @@ async fn lock_key(lock_path: &Path, exclusive: bool) -> Result<File> {
 async fn take_lock(file: File, lock_path: &Path, exclusive: bool) -> Result<File> {
     let mode = if exclusive { "exclusive" } else { "shared" };
     let context = format!("taking {mode} lock on {}", lock_path.display());
-    let std_file = file.into_std().await;
-    let locked = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+    tokio::task::spawn_blocking(move || -> Result<File> {
         if exclusive {
-            fs4::FileExt::lock(&std_file)?;
+            fs4::FileExt::lock(&file)?;
         } else {
-            fs4::FileExt::lock_shared(&std_file)?;
+            fs4::FileExt::lock_shared(&file)?;
         }
-        Ok(std_file)
+        Ok(file)
     })
     .await
     .context("lock task panicked")?
-    .context(context)?;
-    Ok(File::from_std(locked))
+    .context(context)
 }
 
 #[async_trait::async_trait]
@@ -1056,7 +1108,7 @@ impl Backend for FilesBackend {
             crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         };
         let data_path = self.data_path(key);
-        let mut file = File::open(&data_path)
+        let mut file = fs::File::open(&data_path)
             .await
             .with_context(|| format!("opening {}", data_path.display()))?;
         let size = file
@@ -1150,14 +1202,13 @@ impl Backend for FilesBackend {
                 confirmed: 0,
             });
         }
-        if let Err(e) = self.remove_files(key).await {
+        if let Err(e) = self.remove_files(key, lock_file).await {
             tracing::warn!(target: "s3db::local::files", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "couldn't delete key");
             return Ok(DeleteOutcome {
                 attempted: 1,
                 confirmed: 0,
             });
         }
-        drop(lock_file);
         Ok(DeleteOutcome {
             attempted: 1,
             confirmed: 1,
@@ -1179,8 +1230,7 @@ impl Backend for FilesBackend {
                 return Ok(Cas::Conflict);
             }
             self.record_deleted_version(key).await?;
-            self.remove_files(key).await?;
-            drop(lock_file);
+            self.remove_files(key, lock_file).await?;
             return Ok(Cas::Ok);
         };
         if current.to_string() != expected_etag {
@@ -1190,8 +1240,7 @@ impl Backend for FilesBackend {
             return Ok(Cas::Conflict);
         }
         self.record_deleted_version(key).await?;
-        self.remove_files(key).await?;
-        drop(lock_file);
+        self.remove_files(key, lock_file).await?;
         Ok(Cas::Ok)
     }
 
@@ -1263,7 +1312,7 @@ impl Backend for FilesBackend {
             crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         };
         let data_path = self.data_path(key);
-        let mut file = match File::open(&data_path).await {
+        let mut file = match fs::File::open(&data_path).await {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 crate::error::fail!(NotFound, "{key} doesn't exist in local storage")
