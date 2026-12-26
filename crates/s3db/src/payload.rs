@@ -420,8 +420,8 @@ pub struct SweepReport {
     /// Keys still under the prefix when the sweep stopped. Non-zero means
     /// the sweep is unfinished, not that it failed: call it again.
     pub remaining: usize,
-    /// What [`crate::Blob::sweep_all_orphan_parts`] couldn't go by, each once and sorted
-    /// by key: it deleted no part of those blobs. Every such sweep has them again until
+    /// What the orphan sweeps of [`crate::Blob`] couldn't go by, each once and sorted
+    /// by key: they deleted no part that depends on it. Every such sweep has them again until
     /// they are repaired or deleted. Always empty in the reports of other calls.
     pub unreadable: Vec<UnreadableObject>,
 }

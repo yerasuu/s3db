@@ -18,6 +18,7 @@
 //! <prefix>/<name>.json                      manifest (sealed, CAS'd, the blob's identity)
 //! <prefix>/.parts/<name>/<generation>/0000  sealed part
 //! <prefix>/.parts/<name>/<generation>/0001  ...
+//! <prefix>/.parts/<name>/<generation>/mark  how far its write is, gone once it ends
 //! ```
 //!
 //! **Why parts are never overwritten.** Each write puts its parts under a
@@ -36,6 +37,24 @@
 //! is the failure mode worth having. The reverse order would publish a
 //! manifest pointing at parts that don't exist yet.
 //!
+//! **A sweep and a write that is still running.** By age alone they can't be told apart
+//! from outside: the upload may be slow, or the two clocks disagree. So age only says
+//! which generations a sweep tries for, and the generation's mark, written with
+//! compare-and-swap, says who gets it. The writer moves it from "uploading" to
+//! "publishing" right before it writes the manifest, and a sweep moves it to "swept"
+//! before it deletes anything. Only one of them can, and a writer that lost uploads
+//! again, so the manifest of a stored blob is never replaced by one without parts.
+//!
+//! Once a write is publishing, a sweep needs to know that its manifest can't land any
+//! more:
+//!
+//! - One that replaces a blob names the etag it replaces. It is dead once the manifest
+//!   has another one, and it is left alone until then.
+//! - One that creates a blob has no such etag, as the name may be free again later. The
+//!   sweep takes the mark and reads the manifest after that, and the writer publishes and
+//!   reads the mark after that, so at least one of them sees the other. If it is the
+//!   writer, it stores the value again. It puts no earlier value at risk.
+//!
 //! **In memory, not streamed.** [`Blob::get`] assembles the whole value in
 //! memory and [`Blob::put`] takes it that way, bounded by
 //! [`Blob::max_total_bytes`]. A value too big to hold at all is what
@@ -50,13 +69,14 @@ use crate::error::{ErrorKind, UnreadableObject, is_corrupt};
 use crate::naming::{ensure_creatable, validate_path, validate_segment};
 use crate::nesting::{ENTRY_SUFFIX, may_create, may_nest};
 use crate::payload::{
-    MAX_OBJECT_BYTES, SweepReport, get_cached_record, get_record_or_default, list_all_keys, open_record, put_json,
-    sweep_matching,
+    MAX_OBJECT_BYTES, SweepReport, delete_best_effort, get_cached_record, get_record_or_default, list_all_keys,
+    open_record, put_json, sweep_matching,
 };
 use crate::record_format::{RecordFormat, open_readable};
 use crate::record_keys::stored_as;
 use crate::spool::without_replay;
 use anyhow::{Context, Result};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,6 +107,60 @@ const PART_FETCH_CONCURRENCY: usize = 8;
 /// A write still uploading is indistinguishable from an abandoned one, and
 /// removing its parts would leave a blob that can't be read.
 pub const MIN_ORPHAN_PART_AGE: Duration = Duration::from_secs(60);
+
+/// How many times one [`Blob::put`] uploads a value that orphan sweeps keep taking.
+const MAX_UPLOADS: u32 = 3;
+
+/// Next to the parts of a generation. As long as the name of a part, so that a blob
+/// whose parts fit in the store has room for it too.
+const MARK_NAME: &str = "mark";
+
+/// How far the write of one generation is. See the module doc.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct WriteMark {
+    #[serde(default)]
+    format: RecordFormat,
+    stage: Stage,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum Stage {
+    #[default]
+    Uploading,
+    /// Its manifest may be on its way, in place of the one with this etag.
+    Publishing { replaces: Option<String> },
+    /// A sweep has taken its parts.
+    Swept,
+}
+
+impl WriteMark {
+    fn new(stage: Stage) -> Self {
+        WriteMark {
+            format: RecordFormat::CURRENT,
+            stage,
+        }
+    }
+}
+
+/// What a sweep may do with a generation, once the mark of its write has been seen to.
+enum Taken {
+    /// Another sweep, or its writer, moved the mark first.
+    No,
+    /// Nothing can publish it, unless it already is.
+    Yes,
+    /// Nor can anything publish this one, unless the manifest still has this etag.
+    UnlessStored(String),
+}
+
+/// What became of one upload.
+enum Upload {
+    Done(Cas),
+    /// A sweep took its parts. `published` is the etag of the manifest that names them,
+    /// if it got to be stored.
+    Swept {
+        published: Option<String>,
+    },
+}
 
 /// A blob's identity: what its parts are and where they live. Sealed and
 /// CAS-written like any other entry, so a truncated or re-pointed blob is
@@ -188,6 +262,10 @@ impl Blob {
         Ok(format!("{}/.parts/{name}", self.prefix))
     }
 
+    fn mark_key(&self, name: &str, generation: &str) -> Result<String> {
+        Ok(format!("{}/{generation}/{MARK_NAME}", self.parts_prefix(name)?))
+    }
+
     /// The manifest of `name` as it is stored now, and its etag. The default if there is
     /// none.
     async fn stored_manifest(
@@ -201,13 +279,27 @@ impl Blob {
         Self::with_own_generation(&key, stored)
     }
 
-    /// The manifest at `key` as it is stored now, the default if there is none, for a
+    /// The manifest at `key` as [`Self::record_if_readable`] gives it.
+    async fn manifest_if_readable(
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        key: &str,
+    ) -> Result<Result<(BlobManifest, Option<String>)>> {
+        let stored = Self::record_if_readable(backend, cipher, key).await?;
+        Ok(stored.and_then(|stored| Self::with_own_generation(key, stored)))
+    }
+
+    /// The record at `key` as it is stored now, the default if there is none, for a
     /// caller that goes on without one it can't read: that error is the inner one.
     ///
     /// # Errors
     ///
     /// If the store failed to give it.
-    async fn manifest_if_readable(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<Result<BlobManifest>> {
+    async fn record_if_readable<T: DeserializeOwned + Default>(
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        key: &str,
+    ) -> Result<Result<(T, Option<String>)>> {
         let stored = match backend.get_uncached(key).await {
             Ok(stored) => stored,
             // No other attempt gets a different answer, so failing here would keep every
@@ -215,8 +307,7 @@ impl Blob {
             Err(error) if is_corrupt(&error) || is_refused(&error) => return Ok(Err(error)),
             Err(error) => return Err(error),
         };
-        let manifest = open_record(key, stored, cipher).and_then(|stored| Self::with_own_generation(key, stored));
-        Ok(manifest.map(|(manifest, _etag)| manifest))
+        Ok(open_record(key, stored, cipher))
     }
 
     /// `stored`, read from `key`, unless its generation reaches out of its blob's parts.
@@ -281,12 +372,19 @@ impl Blob {
     /// sure of that: a retried write can conflict with itself, and
     /// [`Cas::Conflict`] then means that the caller has to read the blob again.
     ///
+    /// [`Cas::Ok`] means that the parts were all there: if an orphan sweep takes them
+    /// while this is still writing, they are uploaded again.
+    ///
     /// # Errors
     ///
     /// Besides a failed write, when `body` is over [`Self::max_total_bytes`] or
     /// this would create a blob whose name is longer than 512 bytes. One already
     /// stored under such a name can still be read, overwritten and deleted. Also
     /// when the manifest now stored is damaged: [`Self::delete`] removes that one.
+    /// [`ErrorKind::Conflict`] when orphan sweeps took the parts every time: their
+    /// minimum age is shorter than this upload takes. An error never leaves the blob that
+    /// was there without its parts. A new one may be there without them if a sweep took
+    /// them as it was published and storing it again failed: write it again or delete it.
     /// [`crate::ErrorKind::Refused`] for a new name that the store may leave out of its
     /// listings, as in a [`crate::Collection`].
     pub async fn put(
@@ -331,17 +429,69 @@ impl Blob {
         {
             return Ok(Cas::Conflict);
         }
-        let part_bytes = self.effective_part_bytes();
-        let generation = Self::new_generation()?;
         // Uncached, or the parts of a blob another process stored since would be
         // left behind once this write replaces it.
-        let previous = self.stored_manifest(backend, cipher, name).await?.0;
+        let mut previous = self.stored_manifest(backend, cipher, name).await?.0.generation;
+        let mut expected = expected_etag.map(str::to_string);
+        let mut has_landed = false;
+        for _ in 0..MAX_UPLOADS {
+            let generation = Self::new_generation()?;
+            let upload = self.upload(backend, cipher, (name, whose), &generation, body, expected.as_deref());
+            match upload.await? {
+                Upload::Done(Cas::Ok) => {
+                    // The manifest now names the new generation, so the previous
+                    // one is unreachable. Best-effort: a reader that fetched the old
+                    // manifest before this point may still be assembling from it,
+                    // and the same tolerance every other delete in this crate has
+                    // applies -- a sweep that doesn't land leaves storage to
+                    // reclaim, not a wrong answer.
+                    if !previous.is_empty() && previous != generation {
+                        let _ = self.sweep_generations(backend, name, [previous]).await;
+                    }
+                    return Ok(Cas::Ok);
+                }
+                // Somebody replaced or deleted what this call had already stored.
+                Upload::Done(Cas::Conflict) if has_landed => return Ok(Cas::Ok),
+                Upload::Done(Cas::Conflict) => return Ok(Cas::Conflict),
+                Upload::Swept { published } => {
+                    tracing::warn!(target: "s3db::blob", prefix = %self.prefix, name = %crate::redact::name(name), "an orphan sweep took the parts of a blob that was being written, uploading them again");
+                    if published.is_some() {
+                        has_landed = true;
+                        expected = published;
+                        previous = generation;
+                    }
+                }
+            }
+        }
+        crate::error::fail!(
+            Conflict,
+            "{}: orphan sweeps took the parts of this blob {MAX_UPLOADS} times while it was being written, give them a longer minimum age",
+            self.manifest_key(name)?
+        )
+    }
 
-        // Parts first, manifest last -- see the module doc.
+    /// Stores `body` as `generation` of a blob, parts first and manifest last. `whose` is
+    /// that of [`Self::put_any_name`].
+    async fn upload(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        (name, whose): (&str, Option<&str>),
+        generation: &str,
+        body: &[u8],
+        expected_etag: Option<&str>,
+    ) -> Result<Upload> {
+        let part_bytes = self.effective_part_bytes();
+        // Before any part: a generation without a mark is one that nobody will publish.
+        let mark_key = self.mark_key(name, generation)?;
+        let uploading = WriteMark::new(Stage::Uploading);
+        if without_replay(put_json(backend, &mark_key, &uploading, None, cipher)).await? == Cas::Conflict {
+            crate::error::fail!(Conflict, "{mark_key}: already exists (generation collision)");
+        }
         let mut parts: u32 = 0;
         for (index, chunk) in body.chunks(part_bytes).enumerate() {
             let index = u32::try_from(index).context("blob has more parts than a u32 can index")?;
-            let key = self.part_key(name, &generation, index)?;
+            let key = self.part_key(name, generation, index)?;
             let sealed = cipher.seal(&key, chunk, CompressionStrategy::None)?;
             // A fresh generation means a fresh key, so this is a create, not
             // an overwrite: a `Conflict` here would mean two writers drew
@@ -358,11 +508,20 @@ impl Blob {
             total_len: body.len() as u64,
             part_bytes: u32::try_from(part_bytes).context("part size does not fit a u32")?,
             parts,
-            generation: generation.clone(),
+            generation: generation.to_string(),
             written_at_ms: now_ms(),
         };
         let manifest_key = self.manifest_key(name)?;
         let stored = stored_as(whose, &manifest);
+        let own = || [generation.to_string()];
+        match self.start_publishing(backend, cipher, &mark_key, expected_etag).await {
+            Ok(true) => {}
+            // No manifest has been sent, so nothing can name these parts.
+            outcome => {
+                let _ = self.sweep_generations(backend, name, own()).await;
+                return outcome.map(|_| Upload::Swept { published: None });
+            }
+        }
         // An orphan sweep may have removed the parts by the time a replay would write it.
         let written = without_replay(put_json(backend, &manifest_key, &stored, expected_etag, cipher));
         // Its parts go below, so a manifest that landed later would name none that exist.
@@ -370,7 +529,7 @@ impl Blob {
             // The store will never have it there, so nothing can name these parts. After any
             // other error the manifest may have landed.
             Err(error) if is_refused(&error) || is_clash(&error) => {
-                let _ = self.sweep_generations(backend, name, [generation]).await;
+                let _ = self.sweep_generations(backend, name, own()).await;
                 return Err(error);
             }
             written => written?,
@@ -383,28 +542,51 @@ impl Blob {
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!(target: "s3db::blob", prefix = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "couldn't read the manifest a write conflicted with, its parts are left for the orphan sweep");
-                    return Ok(Cas::Conflict);
+                    return Ok(Upload::Done(Cas::Conflict));
                 }
             }
         }
+        if cas == Cas::Conflict {
+            let _ = self.sweep_generations(backend, name, own()).await;
+            return Ok(Upload::Done(Cas::Conflict));
+        }
+        // Only the mark of a creation can have been taken since, see the module doc.
+        if expected_etag.is_none() {
+            let (mark, found) = get_record_or_default::<WriteMark>(backend, &mark_key, cipher).await?;
+            if found.is_none() || !matches!(mark.stage, Stage::Publishing { .. }) {
+                let (stored, etag) = self.stored_manifest(backend, cipher, name).await?;
+                if stored.generation == generation {
+                    return Ok(Upload::Swept { published: etag });
+                }
+            }
+        }
+        delete_best_effort(backend, &mark_key).await;
+        Ok(Upload::Done(Cas::Ok))
+    }
 
-        match cas {
-            // The manifest now names the new generation, so the previous
-            // one is unreachable. Best-effort: a reader that fetched the old
-            // manifest before this point may still be assembling from it,
-            // and the same tolerance every other delete in this crate has
-            // applies -- a sweep that doesn't land leaves storage to
-            // reclaim, not a wrong answer.
-            Cas::Ok => {
-                if !previous.generation.is_empty() && previous.generation != generation {
-                    let _ = self.sweep_generations(backend, name, [previous.generation]).await;
-                }
-            }
+    /// Takes the mark of a write away from the sweeps. `false` if one had it first.
+    async fn start_publishing(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        mark_key: &str,
+        replaces: Option<&str>,
+    ) -> Result<bool> {
+        let (mark, etag) = get_record_or_default::<WriteMark>(backend, mark_key, cipher).await?;
+        let Some(etag) = etag.filter(|_| mark.stage == Stage::Uploading) else {
+            return Ok(false);
+        };
+        let publishing = WriteMark::new(Stage::Publishing {
+            replaces: replaces.map(str::to_string),
+        });
+        match without_replay(put_json(backend, mark_key, &publishing, Some(&etag), cipher)).await? {
+            Cas::Ok => Ok(true),
+            // Perhaps with itself, sent twice: nobody else writes this stage.
             Cas::Conflict => {
-                let _ = self.sweep_generations(backend, name, [generation]).await;
+                let (mark, etag) = get_record_or_default::<WriteMark>(backend, mark_key, cipher).await?;
+                Ok(etag.is_some() && mark.stage == publishing.stage)
             }
         }
-        Ok(cas)
     }
 
     /// Reads the manifest without fetching a single part — size and write
@@ -691,13 +873,17 @@ impl Blob {
     ///
     /// Skips generations younger than `min_age`, counted from when their write
     /// started, so give it more than your slowest upload takes. An error below
-    /// [`MIN_ORPHAN_PART_AGE`]: a generation that no
-    /// manifest points at yet is exactly what an *in-flight* write looks
-    /// like from the outside, and deleting those out from under it would
-    /// turn a concurrent writer's success into a blob with missing parts.
+    /// [`MIN_ORPHAN_PART_AGE`]. A write that is still running loses no data to a sweep that
+    /// comes too early, whatever the clocks say: it has to upload its parts again, and
+    /// fails if that keeps happening. Writers of releases before 0.8.0 don't notice, and
+    /// publish a blob without parts.
+    ///
+    /// The parts of a write that was cut off right as it was replacing a blob stay until
+    /// that blob is next written or deleted: until then, its manifest might still land.
     ///
     /// Also an error if the blob's manifest can't be read, since only it says which parts
-    /// are in use.
+    /// are in use. If it is the mark of a write that can't be read, the parts of that write
+    /// are kept and the mark is in [`SweepReport::unreadable`].
     pub async fn sweep_orphan_parts(
         &self,
         backend: &dyn Backend,
@@ -709,13 +895,17 @@ impl Blob {
         // Uncached: next to an older manifest, the parts of the blob stored now
         // look like orphans. Empty if there is no blob, which no generation is.
         let live = self.stored_manifest(backend, cipher, name).await?.0.generation;
-        self.sweep_all_but(backend, name, &live, min_age_ms).await
+        let mut report = self.sweep_all_but(backend, cipher, name, &live, min_age_ms).await?;
+        report.unreadable.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(report)
     }
 
-    /// Sweeps the generations of `name` that are old enough, except `live`.
+    /// Sweeps the generations of `name` that are old enough and that nothing can publish
+    /// any more, except `live`.
     async fn sweep_all_but(
         &self,
         backend: &dyn Backend,
+        cipher: &Cipher,
         name: &str,
         live: &str,
         min_age_ms: u64,
@@ -731,12 +921,66 @@ impl Blob {
             // in-flight write, and the cost of keeping it is storage, while
             // the cost of removing it could be someone else's blob.
             .filter(|generation| Self::generation_age_ms(generation, now).is_some_and(|age| age >= min_age_ms));
-        self.sweep_generations(backend, name, orphans).await
+        let mut report = SweepReport::default();
+        let mut taken = Vec::new();
+        for generation in orphans {
+            let mark_key = self.mark_key(name, &generation)?;
+            match Self::take(backend, cipher, &mark_key).await? {
+                Ok(outcome) => taken.push((generation, outcome)),
+                Err(error) => self.leave_unreadable(name, mark_key, &error, &mut report),
+            }
+        }
+        if taken.is_empty() {
+            return Ok(report);
+        }
+        // Again, after the marks: what was published before they were taken is in use.
+        let manifest_key = self.manifest_key(name)?;
+        let (stored, etag) = match Self::manifest_if_readable(backend, cipher, &manifest_key).await? {
+            Ok(stored) => stored,
+            Err(error) => {
+                self.leave_unreadable(name, manifest_key, &error, &mut report);
+                return Ok(report);
+            }
+        };
+        let dead = taken.into_iter().filter_map(|(generation, taken)| {
+            let is_dead = match taken {
+                Taken::No => false,
+                Taken::Yes => true,
+                Taken::UnlessStored(replaced) => etag.as_ref() != Some(&replaced),
+            };
+            (is_dead && generation != stored.generation).then_some(generation)
+        });
+        report.add(self.sweep_generations(backend, name, dead).await?);
+        Ok(report)
+    }
+
+    /// Takes a generation away from its writer, by its mark. The inner error is why the
+    /// mark can't be read.
+    async fn take(backend: &dyn Backend, cipher: &Cipher, mark_key: &str) -> Result<Result<Taken>> {
+        let (mark, etag) = match Self::record_if_readable::<WriteMark>(backend, cipher, mark_key).await? {
+            Ok(stored) => stored,
+            Err(error) => return Ok(Err(error)),
+        };
+        let Some(etag) = etag else {
+            // Its writer is done with it, or it never had one: older releases write none.
+            return Ok(Ok(Taken::Yes));
+        };
+        match mark.stage {
+            Stage::Swept => return Ok(Ok(Taken::Yes)),
+            Stage::Publishing { replaces: Some(etag) } => return Ok(Ok(Taken::UnlessStored(etag))),
+            Stage::Uploading | Stage::Publishing { replaces: None } => {}
+        }
+        let swept = WriteMark::new(Stage::Swept);
+        let taken = without_replay(put_json(backend, mark_key, &swept, Some(&etag), cipher)).await?;
+        Ok(Ok(match taken {
+            Cas::Ok => Taken::Yes,
+            Cas::Conflict => Taken::No,
+        }))
     }
 
     /// Sweeps orphan parts across every blob under this `Blob`'s prefix in
     /// one pass, instead of requiring the caller to already know and loop
-    /// over every `name` individually. Derives names directly from the
+    /// over every `name` individually. [`Self::sweep_orphan_parts`] says what it leaves. Derives names directly from the
     /// `.parts/` key structure rather than [`Self::list_names`] (which reads
     /// every manifest) -- cheaper, and it's the shape a large corpus
     /// actually needs: hundreds of thousands of blobs, where enumerating
@@ -747,7 +991,7 @@ impl Blob {
     /// says which are in use. So does what is stored where parts go, but under a name no
     /// blob can have. Neither is an error nor stops the rest of the sweep: they are in
     /// [`SweepReport::unreadable`], under the key of the manifest or that of the stray
-    /// object, and the report is not [complete](SweepReport::is_complete).
+    /// object, as is the mark of a write that can't be read, and the report is not [complete](SweepReport::is_complete).
     /// One of kind [`ErrorKind::Config`] is of a newer version of this crate: leave it
     /// alone and sweep with that version. A manifest sealed under another key looks like a
     /// damaged one. If it isn't that, [`Self::delete`] gives the blob up, and a later sweep
@@ -795,7 +1039,10 @@ impl Blob {
             let manifest_key = self.manifest_key(&name)?;
             // Uncached, as in `sweep_orphan_parts`.
             match Self::manifest_if_readable(backend, cipher, &manifest_key).await? {
-                Ok(live) => report.add(self.sweep_all_but(backend, &name, &live.generation, min_age_ms).await?),
+                Ok((live, _etag)) => {
+                    let swept = self.sweep_all_but(backend, cipher, &name, &live.generation, min_age_ms);
+                    report.add(swept.await?);
+                }
                 Err(error) => self.leave_unreadable(&name, manifest_key, &error, &mut report),
             }
         }

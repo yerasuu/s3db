@@ -964,5 +964,5 @@ async fn an_interrupted_blob_restore_can_be_run_again() {
         }
         writes += 1;
     }
-    assert_eq!(writes, 10, "four parts and a manifest each");
+    assert_eq!(writes, 14, "four parts, a manifest and two of the mark each");
 }

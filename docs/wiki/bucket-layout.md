@@ -33,6 +33,7 @@ Creation times and deadlines of names too long for the usual key are under `.by-
 |---|---|
 | `<prefix>/<name>.json` | blob manifest |
 | `<prefix>/.parts/<name>/<generation>/<nnnn>` | blob part |
+| `<prefix>/.parts/<name>/<generation>/mark` | how far an unfinished blob write is |
 | `<root>/<kind>/<value>.json` | unique index entry |
 | `<root>/<kind>/<value>/<member>.json` | multi index entry |
 | `<root>/<kind>/.h1/<hash-of-value>...` (`.h1-<n>/` after a rehash) | hashed index entries |

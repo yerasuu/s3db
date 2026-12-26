@@ -280,7 +280,7 @@ async fn an_interrupted_restore_of_long_names_is_finished() {
         }
         writes += 1;
     }
-    assert_eq!(writes, 15, "four parts and a manifest each");
+    assert_eq!(writes, 21, "four parts, a manifest and two of the mark each");
 }
 
 #[tokio::test]

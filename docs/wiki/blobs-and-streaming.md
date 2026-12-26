@@ -26,7 +26,11 @@ PAGES.delete(b, &cipher, "home").await?;
 
 - Default maximum size 64 MiB (`with_max_total_bytes`), part size 256 KiB (`with_part_bytes`).
 - A write that dies halfway leaves parts nothing names. **Only `sweep_orphan_parts` / `sweep_all_orphan_parts`
-  remove them**; the minimum age may not be below 60 s.
+  remove them**; the minimum age may not be below 60 s. Give it more than your slowest upload takes.
+- A sweep that comes too early, or whose clock is ahead, loses no data: the `put` uploads its parts again, up to three
+  times, and then fails with `ErrorKind::Conflict`. The blob that was there stays whole.
+- Parts of a `put` cut off just as it replaced a blob stay until that blob is next written or deleted, and the next
+  sweep removes them.
 - A blob has no history and no tombstone: `delete` is final. A `Blob::put` that fails is not spooled: call it again.
 
 ## Raw objects

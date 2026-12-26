@@ -634,6 +634,23 @@ These compile and then do something else. Check each one that applies.
   on, and each call returns the error until you delete that record, which its message
   names. `txn::recover_stale` never went by that id.
 
+- An orphan sweep can no longer take the parts of a blob that is being written.
+  `Blob::put` returned `Cas::Ok` for a blob that nobody could read if the upload took longer
+  than the minimum age given to `sweep_orphan_parts` or `sweep_all_orphan_parts`, or if the
+  sweeper's clock was ahead of the writer's. The value it had replaced was gone too.
+  - Each write now keeps a small object, `<prefix>/.parts/<name>/<generation>/mark`, while it
+    lasts. The writer and the sweeps take it from each other with compare-and-swap, whatever
+    their clocks say. A `put` whose parts were taken uploads them again, up to three times in
+    all, and then fails with `ErrorKind::Conflict`, with the earlier blob still whole.
+  - A `Blob::put` makes four more requests, and five when it creates the blob.
+  - The parts of a `put` that was cut off just as it replaced a blob stay until that blob is
+    written or deleted again, because its manifest might still land. The next sweep after
+    that removes them.
+  - `SweepReport::unreadable` also has the marks that can't be read, in `sweep_orphan_parts`
+    too, and the parts of those writes are kept.
+  - Writers of 0.7.x keep no such object: stop them before you sweep with this release, and
+    don't sweep with 0.7.x while this one writes.
+
 - A change of `.conf/encryption.json` that returned an error is no longer applied later.
   `key_rotation::rotate`, `forget_key` and `forget_key_unchecked`,
   `bootstrap::change_passphrase` and `migrate_unwrapped_meta`, and the setup of a new
