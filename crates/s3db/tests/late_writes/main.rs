@@ -8,3 +8,4 @@ mod config;
 mod deletes;
 mod helpers;
 mod migrations;
+mod tables;

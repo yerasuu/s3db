@@ -553,6 +553,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
     the next one wrote over existing entries without `OnExisting::Overwrite`.
   - `Blob::put`: its manifest could land after `sweep_orphan_parts` had removed its parts, in
     place of a blob that was whole.
+  - `ShardedIndex::begin_rebalance` and `complete_rebalance`, the lease, manifest and SSTables
+    of an LSM table (a failed `WriterLease::acquire` kept every other writer out until it
+    expired), and the values of a `run_update`, which are finished from its record.
 
 ### Backups
 

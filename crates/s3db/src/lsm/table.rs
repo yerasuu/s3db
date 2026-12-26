@@ -19,6 +19,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::error::ErrorKind;
 use crate::naming::validate_table_root;
+use crate::spool::without_replay;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -1100,7 +1101,8 @@ impl Table {
             manifest::shorten_bounds(&mut manifest.sstables);
             manifest::ensure_fits(&self.root, &manifest)?;
 
-            match self.backend.put_cas(&key, object, None).await? {
+            // Written later, nothing would name it: the next flush builds another.
+            match without_replay(self.backend.put_cas(&key, object, None)).await? {
                 Cas::Ok => {}
                 // The key includes a millisecond timestamp plus 64 bits of
                 // randomness -- a genuine collision here would mean a bug

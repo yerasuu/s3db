@@ -86,6 +86,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::payload::{get_record_or_default, open_record};
 use crate::record_format::RecordFormat;
+use crate::spool::without_replay;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -188,7 +189,8 @@ async fn store(
     record: &LeaseRecord,
     expected_etag: Option<&str>,
 ) -> Result<(Vec<u8>, Option<String>)> {
-    let _ = backend.put_cas(key, seal(cipher, key, record)?, expected_etag).await?;
+    // Late, it would be a lease that nobody holds, or shut out whoever has the table by then.
+    let _ = without_replay(backend.put_cas(key, seal(cipher, key, record)?, expected_etag)).await?;
     backend.get_uncached(key).await
 }
 
@@ -500,7 +502,7 @@ it can't be opened as the only writer; open it read-only to read it",
         let released = self.record().released();
         for _ in 0..MAX_STORE_ATTEMPTS {
             let sealed = seal(cipher, &key, &released)?;
-            if backend.put_cas(&key, sealed, Some(&self.etag)).await? == Cas::Ok {
+            if without_replay(backend.put_cas(&key, sealed, Some(&self.etag))).await? == Cas::Ok {
                 return Ok(());
             }
             let (stored, etag) = get_record_or_default::<LeaseRecord>(backend, &key, cipher).await?;

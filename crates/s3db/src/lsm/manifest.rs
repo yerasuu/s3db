@@ -32,6 +32,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::payload::{MAX_OBJECT_BYTES, get_cached_record, put_json};
 use crate::record_format::RecordFormat;
+use crate::spool::without_replay;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
@@ -242,7 +243,9 @@ pub(crate) async fn replace(
 ) -> Result<Cas> {
     shorten_bounds(&mut manifest.sstables);
     ensure_fits(root, &manifest)?;
-    put_json(backend, &manifest_key(root), &manifest, expected_etag, cipher).await
+    // The rows are still in the log that the next flush publishes. Late, they would show up
+    // after a reader, or another writer, was right not to see them.
+    without_replay(put_json(backend, &manifest_key(root), &manifest, expected_etag, cipher)).await
 }
 
 #[cfg(test)]
