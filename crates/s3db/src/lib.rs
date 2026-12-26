@@ -96,7 +96,9 @@ pub use blob::{Blob, BlobManifest, DEFAULT_MAX_BLOB_BYTES, DEFAULT_PART_BYTES, M
 pub use cache::{CacheBacking, CacheConfig, CachedBackend, TypedCache, TypedRead};
 pub use cipher::{Cipher, CipherAlgorithm, CompressionStrategy, EncryptionMode};
 pub use coalescer::WriteCoalescer;
-pub use collection::{Collection, KeyEntropy, MAX_UPDATE_ATTEMPTS, PurgeState, Singleton, Tombstone, Update};
+pub use collection::{
+    Collection, KeyEntropy, MAX_UPDATE_ATTEMPTS, PurgeState, Singleton, Tombstone, Update, cas_backoff,
+};
 pub use config::{BackendConfig, LocalEngine, LocalParams, R2Params, S3Params};
 pub use error::{ErrorKind, UnreadableObject};
 pub use fingerprint::BucketFingerprint;

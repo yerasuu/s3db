@@ -944,3 +944,14 @@ async fn put_archives_across_a_shape_change() {
         "and it must read back in its own shape"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_backoff_stays_under_its_ceiling_however_long_the_loop() {
+    for (attempt, ceiling_ms) in [(0, 10), (3, 80), (7, 1_280), (8, 1_280), (u32::MAX, 1_280)] {
+        let start = tokio::time::Instant::now();
+        cas_backoff(attempt).await;
+        // The timer rounds up to a millisecond.
+        let ceiling = std::time::Duration::from_millis(ceiling_ms + 1);
+        assert!(start.elapsed() <= ceiling, "attempt {attempt}: {:?}", start.elapsed());
+    }
+}

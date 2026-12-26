@@ -302,6 +302,43 @@ pub const MAX_UPDATE_ATTEMPTS: u32 = 8;
 /// except the other writers in the same herd.
 pub(crate) const UPDATE_BASE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(10);
 
+/// Waits before another try at a conditional write that lost its race, as long as
+/// [`Collection::update`] does before that same try: a random time, under a ceiling
+/// that starts at 10 ms, doubles with each `attempt` (the first is 0) and stays at
+/// 1.28 s.
+///
+/// For a loop of the caller's own, where [`Collection::update`] doesn't fit because
+/// deriving the next value takes more than the stored one. Writers that lost to the
+/// same write and go again at once collide again.
+///
+/// ```
+/// use s3db::{Backend, Cas, Cipher, Collection, MAX_UPDATE_ATTEMPTS, cas_backoff};
+///
+/// const REPOS: Collection = Collection::new("repos");
+///
+/// async fn measure(repo: &str) -> anyhow::Result<u64> {
+///     Ok(repo.len() as u64)
+/// }
+///
+/// /// `false` if others kept writing.
+/// async fn record_size(backend: &dyn Backend, cipher: &Cipher, repo: &str) -> anyhow::Result<bool> {
+///     for attempt in 0..MAX_UPDATE_ATTEMPTS {
+///         let (_, etag) = REPOS.get::<u64>(backend, cipher, repo).await?;
+///         let size = measure(repo).await?;
+///         match REPOS.put(backend, cipher, repo, &size, etag.as_deref()).await? {
+///             Cas::Ok => return Ok(true),
+///             Cas::Conflict => cas_backoff(attempt).await,
+///         }
+///     }
+///     Ok(false)
+/// }
+/// ```
+pub async fn cas_backoff(attempt: u32) {
+    // Capped here too: a caller's loop may run for longer than the ones of this crate.
+    let attempt = attempt.min(MAX_UPDATE_ATTEMPTS - 1);
+    tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
+}
+
 /// How many different values [`Collection`]'s history can keep under one etag.
 /// Two is already an accident; this only bounds the search for a free name.
 const MAX_VALUES_PER_ETAG: u32 = 100;
@@ -2439,9 +2476,7 @@ where
             // discarded. Back off with jitter before re-reading: under a
             // herd of writers on one key (a counter), retrying in lockstep
             // just reproduces the same collision.
-            Cas::Conflict => {
-                tokio::time::sleep(crate::resilience::full_jitter_backoff(UPDATE_BASE_BACKOFF, attempt)).await;
-            }
+            Cas::Conflict => cas_backoff(attempt).await,
         }
     }
     crate::error::fail!(
