@@ -3,6 +3,7 @@
 //! opened to do it.
 
 mod acknowledge;
+mod compaction;
 mod fence;
 mod scan;
 mod store;

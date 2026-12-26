@@ -21,7 +21,9 @@
 //! (`replace` never reloads and retries). So once the manifest has changed,
 //! no object uploaded before the change and missing from it can ever become
 //! live -- which is what lets [`super::compactor`] delete such orphans without
-//! knowing whether whoever uploaded them is still running.
+//! knowing whether whoever uploaded them is still running. The one exception is a
+//! compaction, which may list what it merged in a later version than it loaded: only while
+//! that one still lists all the SSTables it merged, which no other compaction leaves there.
 //!
 //! It is also what shuts out an earlier writer. Opening a table to write stores the
 //! new writer's generation here before it acknowledges anything ([`Generation::writer`]),

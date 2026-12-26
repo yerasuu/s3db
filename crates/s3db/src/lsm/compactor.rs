@@ -50,6 +50,11 @@ const DEFAULT_COMPACTION_THRESHOLD: usize = 4;
 /// table a newer process compacts. Far longer than such a flush can take.
 const ORPHAN_GRACE_MS: u64 = 60 * 60 * 1000;
 
+/// How often a compaction tries to swap the manifest when flushes keep changing it.
+/// Each try takes two requests and a flush more than that, so the second nearly always
+/// works; the flush is then the one that starts over.
+const MAX_SWAP_ATTEMPTS: u32 = 10;
+
 /// `true` once a table has accumulated enough SSTables that compacting is
 /// worth the write amplification (rewriting every live row) it costs.
 pub fn should_compact(sstable_count: usize) -> bool {
@@ -61,7 +66,8 @@ pub fn should_compact(sstable_count: usize) -> bool {
 #[non_exhaustive]
 pub struct CompactionReport {
     pub sstables_before: usize,
-    /// `0` or `1` -- a full merge never produces more than one SSTable.
+    /// `0` or `1` -- a full merge never produces more than one SSTable. Those that
+    /// flushes added while it ran aren't counted.
     pub sstables_after: usize,
     /// Rows read across every merged SSTable, tombstones included --
     /// how much work the compaction actually did, independent of how much
@@ -74,6 +80,10 @@ pub struct CompactionReport {
 /// Merges every SSTable currently in `root`'s manifest into one (dropping
 /// tombstones, see the module doc), writes it, swaps the manifest over to
 /// just that one entry, then best-effort deletes the SSTables it replaced.
+///
+/// SSTables that a flush adds meanwhile stay as they are, after the merged one: they
+/// are newer than all it holds. If another compaction got there first, this one fails
+/// with an [`ErrorKind::Conflict`](crate::ErrorKind::Conflict) and changes nothing.
 ///
 /// It also deletes the orphans under `{root}/sst/`: SSTables over an hour old
 /// that no manifest lists, left by a flush or a compaction that failed or died
@@ -234,39 +244,22 @@ async fn merge(
         }]
     };
     let sstables_after = new_sstables.len();
-    let mut unreferenced: Vec<String> = manifest.sstables.into_iter().map(|entry| entry.key).collect();
+    let merged_away: Vec<String> = manifest.sstables.iter().map(|entry| entry.key.clone()).collect();
     // Listed before the swap on purpose: that is what makes an unlisted object
     // found here impossible to become live (see `manifest`'s module doc). One
     // that shows up later may belong to a flush that saw the new manifest.
-    let orphans = find_orphans(backend, root, |key| {
-        unreferenced
+    let mut orphans = find_orphans(backend, root, |key| {
+        merged_away
             .iter()
             .chain(new_sstables.iter().map(|entry| &entry.key))
             .any(|known| known == key)
     })
     .await;
 
-    let compacted = Manifest {
-        format: RecordFormat::CURRENT,
-        sstables: new_sstables,
-        generation: manifest.generation,
-    };
-    match manifest::replace(backend, cipher, root, compacted, etag.as_deref())
-        .await
-        .context("swapping the manifest to the compacted result")?
-    {
-        Cas::Ok => {}
-        // Something else (a concurrent flush, another compaction run)
-        // changed the manifest since the read at the top of this call --
-        // the merge this call computed no longer reflects reality. The
-        // newly-written SSTable, if any, is simply unreferenced and left for
-        // a future compaction to clean up as an orphan; nothing here corrupts
-        // anything by bailing out instead of forcing the stale result in.
-        Cas::Conflict => crate::error::fail!(
-            Conflict,
-            "manifest at {root} changed concurrently during compaction -- retry"
-        ),
-    }
+    let listed = swap(backend, cipher, root, writer, (manifest, etag), &new_sstables).await?;
+    // One of a flush that came between that listing and the swap is live.
+    orphans.retain(|key| !listed.contains(key));
+    let mut unreferenced = merged_away;
 
     // The compaction is already committed: failing here would tell the caller
     // to retry something that happened, and hide what it did.
@@ -279,6 +272,57 @@ async fn merge(
         rows_read,
         rows_after,
     })
+}
+
+/// Puts `merged` in the manifest in place of the SSTables of `loaded`, which it was
+/// made of, and returns the keys it lists then.
+///
+/// If a flush added others since, they stay behind `merged`, and its object needn't be
+/// uploaded again as a flush's has to: only a compaction that swapped the manifest
+/// deletes objects, and then the SSTables looked for here are gone from it.
+///
+/// Without that, a table written all the time could never be compacted: a flush takes
+/// four requests, and reading the whole table many more.
+async fn swap(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    root: &str,
+    writer: Option<manifest::Writer>,
+    loaded: (Manifest, Option<String>),
+    merged: &[ManifestEntry],
+) -> Result<Vec<String>> {
+    let (mut current, mut etag) = loaded;
+    let replaced: Vec<String> = current.sstables.iter().map(|entry| entry.key.clone()).collect();
+    for _ in 0..MAX_SWAP_ATTEMPTS {
+        let since = current.sstables.split_off(replaced.len());
+        let compacted = Manifest {
+            format: RecordFormat::CURRENT,
+            sstables: merged.iter().cloned().chain(since).collect(),
+            generation: current.generation,
+        };
+        let listed = compacted.sstables.iter().map(|entry| entry.key.clone()).collect();
+        let swapped = manifest::replace(backend, cipher, root, compacted, etag.as_deref())
+            .await
+            .context("swapping the manifest to the compacted result")?;
+        if swapped == Cas::Ok {
+            return Ok(listed);
+        }
+        manifest::evict(backend, root);
+        let flushes = writer.map_or(0, |writer| writer.flushes);
+        (current, etag) = manifest::load_since(backend, cipher, root, flushes).await?;
+        if let Some(writer) = writer {
+            manifest::ensure_not_replaced(root, &current, writer.generation)?;
+        }
+        let now = current.sstables.iter().map(|entry| &entry.key);
+        if !now.take(replaced.len()).eq(&replaced) {
+            break;
+        }
+    }
+    // The merged SSTable, if any, is left unreferenced for a later compaction.
+    crate::error::fail!(
+        Conflict,
+        "manifest at {root} changed concurrently during compaction -- retry"
+    )
 }
 
 /// SSTables under `root` that `is_known` doesn't recognise and are older than

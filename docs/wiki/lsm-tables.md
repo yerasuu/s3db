@@ -77,7 +77,8 @@ produce again, or can afford to lose since the last flush.
   limits the writes to one key to about one per second, and each flush writes the manifest.
 - **Run `maintenance::tick` all the time.** Each flush adds an SSTable to the manifest, one object of at most 256 KiB:
   room for some 1,600 with short keys, about fifteen with 4 KiB ones. Compaction is due every four and **rewrites the
-  whole table**, so this doesn't suit a large table with a steady trickle of writes.
+  whole table**, so this doesn't suit a large table with a steady trickle of writes. Compactions and writes don't stop
+  each other.
 - **Handle a full manifest.** Every write then fails, saying so, until a compaction makes room. `tick` compacts and
   publishes what those writes left.
 - **Look at the kind of an error**, because the write may have been kept:

@@ -1381,6 +1381,11 @@ These compile and then do something else. Check each one that applies.
 
 ### LSM tables
 
+- `Table::compact`, `lsm::compact` and `lsm::tick` no longer fail with
+  `ErrorKind::Conflict` because a flush landed while they ran, which kept a table written
+  all the time from ever being compacted. What the flush added stays, on top of the merged
+  rows. Two compactions at once still conflict, and `CompactionReport::sstables_after`
+  counts only the merged SSTable.
 - A local log that v0.4.0 or older left unflushed is refused (`ErrorKind::Corrupt`) and
   left as it is. Those releases wrote it in the clear, and later ones could take a small one
   for a write cut short: the table opened without its rows and the next write removed them.
