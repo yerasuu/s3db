@@ -1142,8 +1142,9 @@ async fn leave_a_pending_body(s3: Arc<dyn Backend>, dir: &Path, key: &str, body:
     let stack = spooling(s3, dir);
     assert!(stack.backend.put_cas(key, body, None).await.is_err());
     drop(stack);
-    let mut files = std::fs::read_dir(dir.join("spool")).unwrap();
-    let file = files.next().unwrap().unwrap().path();
+    let files = std::fs::read_dir(dir.join("spool")).unwrap();
+    let mut files = files.map(|entry| entry.unwrap().path());
+    let file = files.find(|path| path.is_file()).unwrap();
     let old = SystemTime::now() - Duration::from_secs(120);
     let handle = std::fs::File::options().write(true).open(&file).unwrap();
     handle.set_modified(old).unwrap();
@@ -1447,7 +1448,8 @@ async fn the_shell_leaves_nothing_of_its_own_in_the_spool() {
 
     let (applied, ok) = compat(&fake, &RESEAL, &spool).await;
     assert!(!ok && applied.contains("reseal                 FAILED"), "{applied}");
-    let left: Vec<_> = std::fs::read_dir(&spool).unwrap().collect();
+    let left = std::fs::read_dir(&spool).unwrap().map(|entry| entry.unwrap().path());
+    let left: Vec<_> = left.filter(|path| path.is_file()).collect();
     assert!(left.is_empty(), "{left:?}");
     let (applied, ok) = compat(&fake, &RESEAL, &spool).await;
     assert!(ok, "{applied}");

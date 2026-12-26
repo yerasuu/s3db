@@ -282,7 +282,7 @@ async fn a_queued_write_to_a_key_too_long_for_s3_is_set_aside() {
     assert!(dead.put_cas(&too_long(), b"v".to_vec(), None).await.is_err());
     drop(dead);
     let files = || std::fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().path());
-    let left: Vec<_> = files().collect();
+    let left: Vec<_> = files().filter(|path| path.is_file()).collect();
     assert_eq!(left.len(), 1, "the write was queued");
     let file = std::fs::File::options().write(true).open(&left[0]).unwrap();
     file.set_modified(std::time::SystemTime::now() - Duration::from_secs(120))

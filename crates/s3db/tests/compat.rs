@@ -896,7 +896,8 @@ async fn spool_files_that_can_not_be_looked_into_are_reported() {
     let server = SpooledBackend::new(bucket.db.clone(), &spool);
     let body = cipher.seal("b", b"v", CompressionStrategy::None).unwrap();
     assert_eq!(server.put_cas("b", body.clone(), None).await.unwrap(), Cas::Ok);
-    let in_use = std::fs::read_dir(&spool).unwrap().next().unwrap().unwrap().path();
+    let mut files = std::fs::read_dir(&spool).unwrap().map(|entry| entry.unwrap().path());
+    let in_use = files.find(|path| path.is_file()).unwrap();
     let old = SystemTime::now() - Duration::from_secs(120);
     let handle = std::fs::File::options().write(true).open(&in_use).unwrap();
     handle.set_modified(old).unwrap();

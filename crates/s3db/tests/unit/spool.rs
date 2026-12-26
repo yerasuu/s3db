@@ -15,7 +15,10 @@ async fn own_pending(spooled: &SpooledBackend) -> usize {
 
 fn spool_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     match std::fs::read_dir(root) {
-        Ok(entries) => entries.map(|e| e.unwrap().path()).collect(),
+        Ok(entries) => entries
+            .map(|e| e.unwrap().path())
+            .filter(|path| path.is_file())
+            .collect(),
         Err(_) => Vec::new(),
     }
 }

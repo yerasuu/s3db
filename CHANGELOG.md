@@ -651,6 +651,21 @@ These compile and then do something else. Check each one that applies.
   - Writers of 0.7.x keep no such object: stop them before you sweep with this release, and
     don't sweep with 0.7.x while this one writes.
 
+- `SpooledBackend::recover_pending` delivers the writes queued for one key in the order in
+  which they were asked for, so the last one stays. They were replayed in random order: the
+  first to land made the others conflict, and those were dropped and counted as `resolved`,
+  often with the newest value among them.
+  - The order holds between processes that share the spool directory and after a restart, and
+    doesn't go by any clock. It is kept in a new `order` directory of the spool: don't delete
+    it while anything is queued. Each write through the spool makes one more `fsync`.
+  - This includes creations: of two queued for one key, the later one replaces the earlier.
+    Nothing queued goes over what anybody else has stored in between, as before.
+  - Writes that 0.7.x left queued are still delivered, before any newer one. If there are two
+    of them for one key, nothing says which came first.
+  - A write that is dropped because another one got ahead of it is now a warning in the log.
+  - A write in conflict stays pending while the directory has a spool file changed less than
+    a minute ago, which may hold the reason.
+
 - A change of `.conf/encryption.json` that returned an error is no longer applied later.
   `key_rotation::rotate`, `forget_key` and `forget_key_unchecked`,
   `bootstrap::change_passphrase` and `migrate_unwrapped_meta`, and the setup of a new

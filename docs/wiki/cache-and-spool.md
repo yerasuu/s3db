@@ -86,6 +86,9 @@ let report: RecoveryReport = spool.recover_pending().await?;
 ```
 
 - Delivery is at least once: if you got an error and retried yourself, the value may be applied twice.
+- Of several writes queued for one key, the last one asked for stays, also between processes that share the directory
+  and after a restart. The `order` directory in the spool keeps track: don't delete it while anything is queued.
+- A queued write never replaces what somebody else stored meanwhile: it is dropped, with a warning in the log.
 - The report has `resolved`, `still_pending`, `set_aside` and `skipped_files` (files another process holds, or younger
   than a minute). Nothing is left only when `still_pending` and `skipped_files` are both zero.
 - A write the store can never hold (key too long) is moved to the `rejected` directory of the spool as a JSON file,

@@ -228,5 +228,7 @@ async fn a_new_config_queued_by_an_earlier_release_is_dropped_and_the_rest_deliv
 }
 
 fn has_files(spool: &Path) -> bool {
-    std::fs::read_dir(spool).unwrap().next().is_some()
+    std::fs::read_dir(spool)
+        .unwrap()
+        .any(|entry| entry.unwrap().path().is_file())
 }

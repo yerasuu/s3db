@@ -534,7 +534,9 @@ async fn a_non_local_inner_is_always_spooled() {
     assert_eq!(stack.put_cas("k", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
 
     assert!(
-        std::fs::read_dir(local_dir.join("spool")).unwrap().count() == 1,
+        std::fs::read_dir(local_dir.join("spool"))
+            .unwrap()
+            .any(|entry| entry.unwrap().path().is_file()),
         "spooling must be unconditional for anything that isn't actually local"
     );
     assert_eq!(
