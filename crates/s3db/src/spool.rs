@@ -90,21 +90,40 @@
 //! write afterwards would bring back half a transaction, or a lock nobody
 //! holds. So its records, its locks, the keys [`crate::txn::run`] creates and
 //! those [`crate::recover_stale_updates`] finishes leave no intent here; they
-//! still get the read-back above. Neither does what [`crate::key_rotation::reencrypt`] and
-//! [`crate::compat::apply`] write: running them again does what is missing.
+//! still get the read-back above. Neither does what [`crate::key_rotation::reencrypt`],
+//! [`crate::compat::apply`], [`crate::migrate`], [`crate::backup`], a rebalance of a
+//! [`crate::ShardedIndex`] and [`crate::ttl::expire_due`] write: running them again does what
+//! is missing. Nor these, each of which would do harm to a caller who was told that it failed
+//! and went on without it:
 //!
-//! Nor is a write of `.conf/encryption.json` or `.conf/index-hash.json` ever queued,
-//! whoever makes it. A key rotation, a passphrase change or a
-//! [`crate::key_rotation::forget_key`] that returned an error and was applied days later
-//! would leave the caller with a passphrase that no longer opens the bucket, or without a
-//! key that is still in use, and a late change of the index hash secret would hide the
-//! entries made since. Up to v0.7.1 the config was queued. A sweep that finds one drops
-//! it with a warning, without delivering it, and counts it in
-//! [`RecoveryReport::resolved`]: whoever asked for that change was told that it failed,
-//! or died before it had an answer. A process of one of those releases that shares the
-//! spool directory still delivers it. So does this one if a decorator over this backend
-//! renames keys (to add a prefix, say), as it can't recognise what was queued under
-//! another name; what it writes itself through such a decorator isn't queued.
+//! - `.conf/encryption.json` and `.conf/index-hash.json`. A key rotation applied days later
+//!   would leave the caller with a passphrase that no longer opens the bucket, and a late
+//!   change of the index hash secret would hide the entries made since.
+//! - A tombstone, or a deadline of [`crate::ttl`]: the next sweep would delete an entry that
+//!   is there to stay.
+//! - What [`crate::Blob::put`] writes. The parts may be gone as orphans by the time the
+//!   manifest lands, in place of a blob that is whole.
+//! - The lease, the manifest and the SSTables of an [LSM table](crate::lsm), whose rows stay
+//!   in its log, and the lease of a [`crate::ReadSnapshot`]: nobody would hold those.
+//!
+//! What has a key of its own among these isn't queued whoever writes it: those two objects
+//! under `.conf/`, what is under `.conf/backups/`, `.conf/snapshots/`, `/.deleted/`,
+//! `/.expiry/` and `/.expiry-at/`, and any key that ends in `/.schema.json`, `/.restore.json`
+//! or `/.shard-epoch.json`. That includes the entries of a [`crate::Collection`] made with
+//! such a suffix. Up to v0.7.1 all of it was queued. A sweep that finds one of those keys drops
+//! the write with a warning, without delivering it, and counts it in
+//! [`RecoveryReport::resolved`]: whoever asked for it was told that it failed, or died before
+//! having an answer. Three things to know about what those releases left:
+//!
+//! - One of them that shares the spool directory still delivers it.
+//! - So does this one if a decorator over this backend renames keys (to add a prefix, say) in
+//!   a way that hides what they are; what is written now through such a decorator isn't
+//!   queued.
+//! - The lease and the manifest of an LSM table, the parts and the manifest of a blob, and an
+//!   entry that a migration or [`crate::run_update`] wrote have keys that any entry may have,
+//!   so they are still delivered, though only where nothing has changed since. Run
+//!   [`SpooledBackend::recover_pending`] before [`crate::Blob::sweep_all_orphan_parts`] and
+//!   before [`crate::migrate::abandon_migration`] the first time.
 //!
 //! - A creation whose value the key's history already holds is not replayed: the
 //!   write landed, its reply was lost, and the value was overwritten or deleted
@@ -123,7 +142,7 @@
 //! again. That is the case of:
 //!
 //! - a key that no `Collection` deletes: an index claim, a
-//!   [`crate::collection::Singleton`], a blob, a direct [`Backend::delete`];
+//!   [`crate::collection::Singleton`], a direct [`Backend::delete`];
 //! - [`crate::Collection::delete_without_archive`], and an expiry that isn't `soft`;
 //! - an entry that [`crate::key_rotation::reencrypt`] or [`crate::migrate`] stored
 //!   again before the delete, under another etag;
@@ -206,10 +225,25 @@ pub(crate) use rejected::Rejected;
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_writes");
 const DB_EXTENSION: &str = "redb";
 
-/// What decides whether the bucket's data can be read, and its hashed entries found. Written
-/// after its caller was told that it failed, it would lock out whoever goes on with what was
-/// there before.
-const NEVER_LATE: [&str; 2] = [ENCRYPTION_META_KEY, INDEX_HASH_KEY];
+/// Whether `key` is of an object that a sweep must not write, because whoever asked for it was
+/// told that it failed and goes on with what was there before: what the bucket's data is
+/// opened with, and what this crate keeps about an operation.
+///
+/// By name, as the body is sealed. No entry can have such a key, since no part of a name
+/// starts with a dot. The lease and the manifest of an LSM table and the manifest of a blob
+/// aren't here because an entry can have theirs.
+fn is_never_late(key: &str) -> bool {
+    [ENCRYPTION_META_KEY, INDEX_HASH_KEY].contains(&key)
+        || [".conf/backups/", ".conf/snapshots/"]
+            .iter()
+            .any(|area| key.starts_with(area))
+        || ["/.schema.json", "/.restore.json", "/.shard-epoch.json"]
+            .iter()
+            .any(|state| key.ends_with(state))
+        || ["/.deleted/", "/.expiry/", "/.expiry-at/"]
+            .iter()
+            .any(|records| key.contains(records))
+}
 
 /// A sibling file younger than this is left alone by recovery even when it
 /// opens: `redb` creates the file before it takes the lock, so a brand-new
@@ -613,7 +647,7 @@ pub(crate) async fn without_replay<F: Future>(write: F) -> F::Output {
 pub struct RecoveryReport {
     /// Pending writes that landed this sweep (or were already resolved and
     /// just needed their intent record cleared). Includes those dropped because they
-    /// must not land late, which the log names: see the [module documentation](self).
+    /// must not land late, which the log warns of: see the [module documentation](self).
     pub resolved: usize,
     /// Pending writes still unresolved after this sweep — a real error on
     /// retry, not a conflict. Left in place for the next sweep. Includes
@@ -780,9 +814,9 @@ impl SpooledBackend {
 
     async fn redo(&self, pending: &PendingWrite) -> Result<()> {
         // Queued by an earlier release. If it did land there is nothing to do either, so
-        // this doesn't wait for the store to answer. The key is this crate's own, so it is logged whole.
-        if NEVER_LATE.contains(&pending.key.as_str()) {
-            tracing::warn!(target: "s3db::spool", key = pending.key, "dropped a queued change of the bucket's configuration, never confirmed to whoever made it: applied now, it could lock them out. Make it again if it is missing");
+        // this doesn't wait for the store to answer.
+        if is_never_late(&pending.key) {
+            tracing::warn!(target: "s3db::spool", key = %crate::redact::key(&pending.key), "dropped a queued write of the bucket's configuration, or of the state of an operation, never confirmed to whoever made it: applied now, it could undo what they have done since. Run that operation again if it is still wanted");
             return Ok(());
         }
         let creates = pending.expected_etag.is_none();
@@ -916,12 +950,12 @@ impl Backend for SpooledBackend {
     /// not: a creation the store answered with a conflict, as the key already
     /// existed, a write that the store can never hold, and one that this crate gives up
     /// when it clashes with another key, see this module's doc comment.
-    /// Transaction state, the encryption config and the index hash secret are never queued,
-    /// see this module's doc comment.
+    /// Nor is the state that this crate keeps of the bucket and of its own operations, see
+    /// this module's doc comment.
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         // By key too, for an application that puts a copy back itself, and for a decorator
         // that runs its writes in another task, where `NO_REPLAY` isn't set.
-        if NO_REPLAY.try_with(|()| ()).is_ok() || NEVER_LATE.contains(&key) {
+        if NO_REPLAY.try_with(|()| ()).is_ok() || is_never_late(key) {
             return self.put_unspooled(key, body, expected_etag).await;
         }
         let op_id = random_op_id()?;

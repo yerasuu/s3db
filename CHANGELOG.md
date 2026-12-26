@@ -556,6 +556,13 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   - `ShardedIndex::begin_rebalance` and `complete_rebalance`, the lease, manifest and SSTables
     of an LSM table (a failed `WriterLease::acquire` kept every other writer out until it
     expired), and the values of a `run_update`, which are finished from its record.
+  - `recover_pending` drops, as above, the tombstones, deadlines, backups, snapshot leases and
+    records of a migration, restore or rebalance that v0.7.1 or older left queued. It can't
+    tell the lease and manifest of an LSM table, a blob or an entry rewritten by a migration
+    from other entries, and still delivers those. **After the upgrade, run it before
+    `sweep_orphan_parts`, `sweep_all_orphan_parts` or `abandon_migration`.**
+  - A collection made with `/.schema.json`, `/.restore.json` or `/.shard-epoch.json` for a
+    suffix isn't spooled either.
 
 ### Backups
 
