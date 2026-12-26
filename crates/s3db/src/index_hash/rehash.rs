@@ -33,15 +33,19 @@
 //! stay claimed. Completing before every index was moved is what must not happen:
 //! its lookups miss from then on. The entries are still there, and `clear_unhashed`
 //! lists them as missing instead of deleting them.
+//!
+//! What [`IndexHasher::begin_rehash`], [`IndexHasher::complete_rehash`] and
+//! [`IndexHasher::abandon_rehash`] fail to store isn't queued in a
+//! [`crate::SpooledBackend`], so it never takes effect later, once the writers are back. It
+//! may have already, if only the store's answer was lost: call the same one again.
 
 use super::{
     INDEX_HASH_KEY, IndexHasher, MAX_ATTEMPTS, Pending, Stored, current, generation_of, hasher, open_stored,
-    random_secret, read,
+    random_secret, read, store,
 };
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::error::ErrorKind;
-use crate::payload::put_json;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 
@@ -82,7 +86,7 @@ impl IndexHasher {
                 key: random_secret()?,
             });
             // On a conflict another instance began one: return that.
-            if put_json(backend, INDEX_HASH_KEY, &stored, Some(&etag), cipher).await? == Cas::Ok {
+            if store(backend, &stored, Some(&etag), cipher).await? == Cas::Ok {
                 let pending = stored.pending.as_ref().context("the pending secret just stored")?;
                 return hasher(&pending.key, pending.generation);
             }
@@ -173,7 +177,7 @@ impl IndexHasher {
             }
             stored.generation = pending.generation;
             stored.key = pending.key;
-            if put_json(backend, INDEX_HASH_KEY, &stored, Some(&etag), cipher).await? == Cas::Ok {
+            if store(backend, &stored, Some(&etag), cipher).await? == Cas::Ok {
                 return current(&stored);
             }
         }
@@ -210,7 +214,7 @@ impl IndexHasher {
                 return Err(next.not_under_way());
             }
             stored.pending = None;
-            if put_json(backend, INDEX_HASH_KEY, &stored, Some(&etag), cipher).await? == Cas::Ok {
+            if store(backend, &stored, Some(&etag), cipher).await? == Cas::Ok {
                 return Ok(());
             }
         }

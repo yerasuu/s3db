@@ -535,6 +535,8 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
     the change again if you still want it.
   - After such an error the change may still have been stored, if only the store's answer
     was lost: keep both passphrases until the bucket has opened with one of them.
+  - Nor is a change of the index hash secret (`.conf/index-hash.json`, new in this
+    release) that failed. Completing a rehash late would hide the entries made since.
 
 ### Backups
 

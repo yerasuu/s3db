@@ -1,4 +1,5 @@
-//! A change of the encryption config that returned an error must not be applied by a later sweep of the spool: the caller goes on with the old
+//! A change of the encryption config, or of the index hash secret, that returned an error
+//! must not be applied by a later sweep of the spool: the caller goes on with the old
 //! passphrase, which would then no longer open the bucket.
 
 use anyhow::{Result, bail};
@@ -7,8 +8,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use s3db::bootstrap::{change_passphrase, get_or_create_cipher, migrate_unwrapped_meta, open_cipher};
 use s3db::key_rotation::{KeyRing, forget_key, forget_key_unchecked, get_or_create_keyring, rotate};
 use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, CompressionStrategy, DeleteOutcome, LocalBackend, LocalEngine, LocalParams,
-    RecoveryReport, SpooledBackend,
+    Backend, Cas, Cipher, CipherAlgorithm, CompressionStrategy, DeleteOutcome, IndexHasher, LocalBackend, LocalEngine,
+    LocalParams, RecoveryReport, SpooledBackend,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -18,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 const CONFIG_KEY: &str = ".conf/encryption.json";
+const SECRET_KEY: &str = ".conf/index-hash.json";
 
 /// A store whose writes, and only those, can be made to fail.
 #[derive(Debug)]
@@ -221,6 +223,10 @@ async fn nor_under_a_decorator_that_renames_keys() {
     let mut ring = get_or_create_keyring(&db, "p1", &none()).await.unwrap();
     bucket.assert_fails_for_good(rotate(&db, &mut ring, "p2")).await;
     get_or_create_keyring(&db, "p1", &none()).await.unwrap();
+    let cipher = ring.cipher().unwrap();
+    bucket
+        .assert_fails_for_good(IndexHasher::get_or_create(&db, &cipher))
+        .await;
 }
 
 /// The answer that got lost is asked for again, so this one is no failure.
@@ -293,11 +299,37 @@ async fn a_bucket_that_failed_to_be_set_up_is_not_set_up_later() {
 
 /// As an application does to put a copy of it back.
 #[tokio::test]
-async fn a_direct_write_of_the_config_that_failed_is_not_applied_later() {
+async fn a_direct_write_of_either_object_that_failed_is_not_applied_later() {
     let bucket = Bucket::new();
+    for key in [CONFIG_KEY, SECRET_KEY] {
+        bucket
+            .assert_fails_for_good(bucket.db.put_cas(key, b"copy".to_vec(), None))
+            .await;
+    }
+}
+
+/// Late, a completion would leave the indexes without what was claimed under the secret
+/// that the caller was told is still in use.
+#[tokio::test]
+async fn a_change_of_the_index_hash_secret_that_failed_is_not_applied_later() {
+    let bucket = Bucket::new();
+    let db = bucket.db.as_ref();
+    let cipher = get_or_create_cipher(db, "p1").await.unwrap();
     bucket
-        .assert_fails_for_good(bucket.db.put_cas(CONFIG_KEY, b"copy".to_vec(), None))
+        .assert_fails_for_good(IndexHasher::get_or_create(db, &cipher))
         .await;
+    IndexHasher::get_or_create(db, &cipher).await.unwrap();
+    bucket
+        .assert_fails_for_good(IndexHasher::begin_rehash(db, &cipher))
+        .await;
+    let next = IndexHasher::begin_rehash(db, &cipher).await.unwrap();
+    bucket
+        .assert_fails_for_good(IndexHasher::complete_rehash(db, &cipher, &next))
+        .await;
+    bucket
+        .assert_fails_for_good(IndexHasher::abandon_rehash(db, &cipher, &next))
+        .await;
+    IndexHasher::complete_rehash(db, &cipher, &next).await.unwrap();
 }
 
 /// What `change` makes of `config`, without touching the bucket it is of.

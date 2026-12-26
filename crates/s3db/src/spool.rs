@@ -94,16 +94,18 @@
 //! still get the read-back above. Neither does what [`crate::key_rotation::reencrypt`] and
 //! [`crate::compat::apply`] write: running them again does what is missing.
 //!
-//! Nor is a write of `.conf/encryption.json` ever queued, whoever makes it. A key rotation,
-//! a passphrase change or a [`crate::key_rotation::forget_key`] that returned an error and
-//! was applied days later would leave the caller with a passphrase that no longer opens the
-//! bucket, or without a key that is still in use. Up to v0.7.1 they were queued. A sweep
-//! that finds one drops it with a warning, without delivering it, and counts it in
-//! [`RecoveryReport::resolved`]: whoever asked for that change was told that it failed, or
-//! died before it had an answer. A process of one of those releases that shares the spool
-//! directory still delivers it. So does this one if a decorator over this backend renames
-//! keys (to add a prefix, say), as it can't recognise what was queued under another name;
-//! what it writes itself through such a decorator isn't queued.
+//! Nor is a write of `.conf/encryption.json` or `.conf/index-hash.json` ever queued,
+//! whoever makes it. A key rotation, a passphrase change or a
+//! [`crate::key_rotation::forget_key`] that returned an error and was applied days later
+//! would leave the caller with a passphrase that no longer opens the bucket, or without a
+//! key that is still in use, and a late change of the index hash secret would hide the
+//! entries made since. Up to v0.7.1 the config was queued. A sweep that finds one drops
+//! it with a warning, without delivering it, and counts it in
+//! [`RecoveryReport::resolved`]: whoever asked for that change was told that it failed,
+//! or died before it had an answer. A process of one of those releases that shares the
+//! spool directory still delivers it. So does this one if a decorator over this backend
+//! renames keys (to add a prefix, say), as it can't recognise what was queued under
+//! another name; what it writes itself through such a decorator isn't queued.
 //!
 //! - A creation whose value the key's history already holds is not replayed: the
 //!   write landed, its reply was lost, and the value was overwritten or deleted
@@ -185,6 +187,7 @@
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage};
 use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::collection::Collection;
+use crate::index_hash::INDEX_HASH_KEY;
 use anyhow::{Context, Result};
 use md5::{Digest, Md5};
 use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
@@ -204,9 +207,10 @@ pub(crate) use rejected::Rejected;
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_writes");
 const DB_EXTENSION: &str = "redb";
 
-/// What decides whether the bucket's data can be read at all. Written after its caller was
-/// told that it failed, it would lock out whoever goes on with what was there before.
-const NEVER_LATE: [&str; 1] = [ENCRYPTION_META_KEY];
+/// What decides whether the bucket's data can be read, and its hashed entries found. Written
+/// after its caller was told that it failed, it would lock out whoever goes on with what was
+/// there before.
+const NEVER_LATE: [&str; 2] = [ENCRYPTION_META_KEY, INDEX_HASH_KEY];
 
 /// A sibling file younger than this is left alone by recovery even when it
 /// opens: `redb` creates the file before it takes the lock, so a brand-new
@@ -913,8 +917,8 @@ impl Backend for SpooledBackend {
     /// not: a creation the store answered with a conflict, as the key already
     /// existed, a write that the store can never hold, and one that this crate gives up
     /// when it clashes with another key, see this module's doc comment.
-    /// Transaction state and the encryption config are never queued, see this module's
-    /// doc comment.
+    /// Transaction state, the encryption config and the index hash secret are never queued,
+    /// see this module's doc comment.
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         // By key too, for an application that puts a copy back itself, and for a decorator
         // that runs its writes in another task, where `NO_REPLAY` isn't set.
