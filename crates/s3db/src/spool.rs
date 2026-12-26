@@ -205,6 +205,7 @@
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage};
 use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::collection::Collection;
+use crate::durable_dir;
 use crate::index_hash::INDEX_HASH_KEY;
 use anyhow::{Context, Result};
 use md5::{Digest, Md5};
@@ -361,7 +362,8 @@ impl WriteSpool {
                 let path = self.root.join(format!("{stem}.{DB_EXTENSION}"));
                 let root = self.root.clone();
                 tokio::task::spawn_blocking(move || -> Result<(PathBuf, Arc<Database>)> {
-                    std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+                    durable_dir::create_dir(&root, &std::fs::DirBuilder::new())
+                        .with_context(|| format!("creating {}", root.display()))?;
                     let db = Database::create(&path).with_context(|| format!("opening {}", path.display()))?;
                     // Database::create leaves the umask's mode (typically 0644); the spool holds
                     // pending write bodies and key names, so keep it owner-only.
@@ -371,6 +373,8 @@ impl WriteSpool {
                         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
                             .with_context(|| format!("restricting {}", path.display()))?;
                     }
+                    // Its commits only sync the file, not its name.
+                    durable_dir::sync_dir(&root).with_context(|| format!("syncing {}", root.display()))?;
                     Ok((path, Arc::new(db)))
                 })
                 .await

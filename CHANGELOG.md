@@ -555,6 +555,13 @@ These compile and then do something else. Check each one that applies.
     without a version counter.
   - An object that 0.7.x already left like that can't be told from the others.
 
+- `files`, `redb` and the write spool: a power loss could take a write that had been
+  confirmed, if it was among the first in a new directory: a new bucket, a new spool, or
+  the first keys below a new `a/`. The contents were synced to disk, but not the name of
+  the directory, nor that of the database file. Both are now, before the write is confirmed.
+  - If the directory above a new bucket or spool can be written but not read (mode `0300`),
+    that can't be done, and creating it is an error. Create the directory yourself.
+
 - MinIO: an entry could be lost for good, without a warning, by rotating the key. MinIO
   stores an object below another one's key (`par.json/kid.json` next to `par.json`,
   whichever came first) and leaves it out of every listing. `reencrypt` said it was

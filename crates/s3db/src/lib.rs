@@ -45,6 +45,7 @@ pub mod compat;
 pub mod config;
 mod creation_times;
 mod decode_error;
+mod durable_dir;
 pub mod encryption_conf;
 pub mod entity;
 pub mod error;

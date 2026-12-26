@@ -43,6 +43,7 @@ use super::{DB_FILENAME, MAX_VERSION, clock_version, files, next_version};
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use crate::backend::{Backend, Cas, DeleteOutcome, at_second_key, permanent, second_key_of};
 use crate::config::LocalParams;
+use crate::durable_dir;
 use crate::error::ErrorKind;
 use crate::range::RangeBackend;
 use anyhow::{Context, Result};
@@ -128,21 +129,14 @@ fn remove_row(table: &mut Table<&str, (u64, &[u8])>, floor: &mut Table<(), u64>,
     }
 }
 
-/// `create_dir_all`, but owner-only on unix — same reasoning as
+/// Creates `dir` for good, owner-only on unix — same reasoning as
 /// [`crate::local::files`] applies per key-directory there: object *keys*
 /// describe what a deployment holds (`repos/acme/private-thing`), and the
 /// default `0755` hands that map to every account on the machine. Applies
 /// only to the directory this driver creates; one that already exists
 /// keeps whatever mode it was made with.
-fn create_dir_private(dir: &std::path::Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    }
-    #[cfg(not(unix))]
-    std::fs::create_dir_all(dir)?;
-    Ok(())
+fn create_dir_private(dir: &std::path::Path) -> std::io::Result<()> {
+    durable_dir::create_dir(dir, &super::owner_only())
 }
 
 /// [`SharedDatabase::create`] writes a new file with whatever the process
@@ -218,6 +212,14 @@ impl RedbBackend {
                     let db = SharedDatabase::create(&path).with_context(|| format!("opening {}", path.display()))?;
                     restrict_to_owner(&path)
                         .with_context(|| format!("restricting permissions on {}", path.display()))?;
+                    // Its commits only sync the file, not its name. One that was there may be
+                    // of a process that died before it got here.
+                    let synced = if missing {
+                        durable_dir::sync_dir(&root)
+                    } else {
+                        durable_dir::sync_found(&root)
+                    };
+                    synced.with_context(|| format!("syncing {}", root.display()))?;
                     // A file left by a migration that never committed, or by
                     // a version that did create it over `files` data.
                     if refuses && !missing && !has_table(&*db)? && files::holds_data(&root)? {

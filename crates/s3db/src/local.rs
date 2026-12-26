@@ -45,6 +45,15 @@ const UNNUMBERED_PREFIX: &str = "unnumbered-";
 /// counting on from one would use up those of the whole bucket.
 const MAX_VERSION: u64 = 1 << 62;
 
+/// What makes the directories of either engine.
+fn owner_only() -> std::fs::DirBuilder {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+}
+
 /// Whether `etag` is of an object whose version number is lost, or was never stored.
 /// What names a version of that object by its number can't be told to mean this one or
 /// another.

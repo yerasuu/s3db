@@ -63,6 +63,7 @@ use crate::backend::{
 };
 use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::config::LocalParams;
+use crate::durable_dir;
 use crate::error::ErrorKind;
 use crate::error::is_corrupt;
 use anyhow::{Context, Result};
@@ -72,6 +73,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::fs;
 
@@ -96,6 +98,8 @@ const FILE_TIME_STEP: Duration = Duration::from_secs(2);
 /// something even though this is all local disk (no network round trip to
 /// hide behind).
 const DELETE_CONCURRENCY: usize = 8;
+/// How many directories [`DurableDirs`] remembers: some keys have one each.
+const DURABLE_DIRS: usize = 1024;
 
 /// The first bytes of every `redb` database file.
 const REDB_MAGIC: &[u8] = b"redb\x1a\x0a\xa9\x0d\x0a";
@@ -247,6 +251,7 @@ fn is_redb_file(path: &Path) -> Result<bool> {
 #[derive(Debug)]
 pub struct FilesBackend {
     root: PathBuf,
+    durable_dirs: DurableDirs,
 }
 
 impl FilesBackend {
@@ -260,6 +265,7 @@ impl FilesBackend {
         );
         FilesBackend {
             root: PathBuf::from(&cfg.bucket),
+            durable_dirs: DurableDirs::default(),
         }
     }
 
@@ -426,13 +432,14 @@ impl FilesBackend {
         }
         // Looking for the lock and creating the directory have to be one step
         // for `reserve`. The floor's lock because the bucket has no other.
-        let lock_file = lock_key(&self.lock_path(FLOOR_KEY), true).await?;
+        let lock_file = self.lock_key(&self.lock_path(FLOOR_KEY), true).await?;
         self.refuse_locked_above(key, batch).await?;
         let dir = self.data_path(parent);
         // Under the lock to its end: a directory that came up later could take the place of
         // a key that a transaction has committed since.
+        let durable_dirs = self.durable_dirs.clone();
         let (lock_file, created) = in_one_step(move || {
-            let created = create_dir_private(&dir);
+            let created = durable_dirs.create(&dir);
             Ok((lock_file, created))
         })
         .await?;
@@ -457,7 +464,7 @@ impl FilesBackend {
     async fn reserve(&self, batch: &[String]) -> Result<()> {
         // Whoever creates a directory after this has seen the locks of `batch`,
         // and what was created before is seen here.
-        let lock_file = lock_key(&self.lock_path(FLOOR_KEY), true).await?;
+        let lock_file = self.lock_key(&self.lock_path(FLOOR_KEY), true).await?;
         for key in batch {
             self.refuse_no_room(key).await?;
             self.refuse_clash(key, batch).await?;
@@ -466,9 +473,10 @@ impl FilesBackend {
         // Once all of them are known to fit: a directory is never removed.
         let parents = batch.iter().filter_map(|key| key.rsplit_once('/'));
         let dirs: Vec<PathBuf> = parents.map(|(parent, _)| self.data_path(parent)).collect();
+        let durable_dirs = self.durable_dirs.clone();
         in_one_step(move || {
             for dir in &dirs {
-                create_dir_private(dir)?;
+                durable_dirs.create(dir)?;
             }
             drop(lock_file);
             Ok(())
@@ -496,6 +504,46 @@ impl FilesBackend {
         Ok(reserved && !exists(&self.rev_path(key)).await?)
     }
 
+    /// Opens (creating if missing) and locks `<key>.s3dblock`, serializing
+    /// access to this one key — across processes on this machine (see module
+    /// doc), and across tasks within this one. `exclusive` picks the mode: a
+    /// writer needs [`Backend::put_cas`]/[`Backend::delete`] to be the only
+    /// one touching the key, a reader ([`Backend::get`] and friends) only needs
+    /// to keep a writer from being mid-way through its own two-file update —
+    /// concurrent readers don't conflict with each other, so they take the
+    /// shared lock instead and never wait on one another.
+    ///
+    /// `flock` is a blocking syscall, and `fs4`'s tokio support only forwards
+    /// to it directly rather than offloading it, so waiting for a contended
+    /// lock on a runtime worker blocks that whole worker rather than yielding.
+    /// That is not merely slow, it deadlocks: the task that *holds* the lock
+    /// releases it only after its own `await`s resume, and those need a worker
+    /// to run on. With enough tasks contending one key — which is exactly what
+    /// [`crate::collection::Collection::update`]'s CAS retry loop produces —
+    /// every worker ends up parked in `flock` waiting for a holder that can
+    /// never be scheduled to finish. On a single-threaded runtime two tasks are
+    /// already enough.
+    ///
+    /// So the wait happens on the blocking pool, where parking a thread is the
+    /// expected cost, and the runtime stays free to drive the lock holder to
+    /// completion. The lock lives on the file descriptor, so the returned handle
+    /// owns it.
+    async fn lock_key(&self, lock_path: &Path, exclusive: bool) -> Result<File> {
+        if let Some(dir) = lock_path.parent() {
+            let dir = dir.to_path_buf();
+            let durable_dirs = self.durable_dirs.clone();
+            in_one_step(move || durable_dirs.create(&dir)).await?;
+        }
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options
+            .open(lock_path)
+            .map_err(|e| path_error(e, lock_path, "opening"))?;
+        take_lock(file, lock_path, exclusive).await
+    }
+
     /// Locks `key` for an operation that has nothing to do when it isn't
     /// there, which is what `None` means. Only an attempt to write may
     /// leave a lock file (and its directories) behind: they are never removed,
@@ -519,7 +567,7 @@ impl FilesBackend {
             // another key's file there is nothing either.
             Err(e) if is_absent(&e) => {
                 if self.has_files(key).await? {
-                    lock_key(&lock_path, exclusive).await.map(Some)
+                    self.lock_key(&lock_path, exclusive).await.map(Some)
                 } else {
                     Ok(None)
                 }
@@ -683,7 +731,7 @@ impl FilesBackend {
     /// A damaged floor is replaced: it is one for the whole bucket, where nothing could
     /// be created or deleted any more.
     async fn raise_floor(&self, version: u64) -> Result<u64> {
-        let lock_file = lock_key(&self.lock_path(FLOOR_KEY), true).await?;
+        let lock_file = self.lock_key(&self.lock_path(FLOOR_KEY), true).await?;
         let recorded = self.recorded_floor().await?;
         let floor = match recorded {
             Some(floor) => floor.max(version),
@@ -724,23 +772,39 @@ impl FilesBackend {
     }
 }
 
-/// `create_dir_all`, but owner-only on unix.
-///
-/// Object *keys* are not secret in the way object bodies are, but they are
-/// not nothing either: this crate's callers put real names in them
-/// (`repos/acme/private-thing`), and the default `0755` hands that map to
-/// every account on the machine. The bodies stay sealed regardless; this
-/// closes the one part of a local bucket that was readable without the
-/// passphrase.
-///
-/// Applies to directories this driver creates from here on — a bucket
-/// directory that already exists keeps whatever mode it was made with.
-fn create_dir_private(dir: &Path) -> Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir).map_err(|e| path_error(e, dir, "creating"))
+/// The directories known to be durable, as seen by one backend: syncing the one above them
+/// for every new key would cost another fsync each time.
+#[derive(Debug, Clone, Default)]
+struct DurableDirs(Arc<Mutex<HashSet<PathBuf>>>);
+
+impl DurableDirs {
+    /// `create_dir_all`, but durable, and owner-only on unix.
+    ///
+    /// Object *keys* are not secret in the way object bodies are, but they are
+    /// not nothing either: this crate's callers put real names in them
+    /// (`repos/acme/private-thing`), and the default `0755` hands that map to
+    /// every account on the machine. The bodies stay sealed regardless; this
+    /// closes the one part of a local bucket that was readable without the
+    /// passphrase.
+    ///
+    /// Applies to directories this driver creates from here on — a bucket
+    /// directory that already exists keeps whatever mode it was made with.
+    fn create(&self, dir: &Path) -> Result<()> {
+        if self.known().contains(dir) && dir.is_dir() {
+            return Ok(());
+        }
+        durable_dir::create_dir(dir, &super::owner_only()).map_err(|e| path_error(e, dir, "creating"))?;
+        let mut known = self.known();
+        if known.len() >= DURABLE_DIRS {
+            known.clear();
+        }
+        known.insert(dir.to_path_buf());
+        Ok(())
+    }
+
+    fn known(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Refused, because the key will be just as invalid on the next attempt:
@@ -902,16 +966,12 @@ fn remove_if_present(path: &Path) -> Result<()> {
     }
 }
 
-/// fsyncs a directory itself -- the rename that lands a new name in it is
-/// only as durable as the directory entry that points at it; without this,
-/// power loss right after a successful [`write_atomic`]/[`Backend::put_cas`] can
-/// still lose the rename on some filesystems even though the file's own
-/// bytes were fsynced first.
+/// The rename that lands a new name in a directory is only as durable as the
+/// directory entry that points at it: without this, power loss right after a
+/// successful [`replace_file`]/[`Backend::put_cas`] can still lose the rename on
+/// some filesystems even though the file's own bytes were fsynced first.
 fn fsync_dir(dir: &Path) -> Result<()> {
-    let dir_file = File::open(dir).with_context(|| format!("opening {}", dir.display()))?;
-    dir_file
-        .sync_all()
-        .with_context(|| format!("syncing {}", dir.display()))
+    durable_dir::sync_dir(dir).with_context(|| format!("syncing {}", dir.display()))
 }
 
 /// Runs `change`, which has to own the lock it is made under, whole or not at all,
@@ -971,46 +1031,7 @@ fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
     put_in_place(stage(path, |file| file.write_all(bytes))?, path)
 }
 
-/// Opens (creating if missing) and locks `<key>.s3dblock`, serializing
-/// access to this one key — across processes on this machine (see module
-/// doc), and across tasks within this one. `exclusive` picks the mode: a
-/// writer needs [`Backend::put_cas`]/[`Backend::delete`] to be the only
-/// one touching the key, a reader ([`Backend::get`] and friends) only needs
-/// to keep a writer from being mid-way through its own two-file update —
-/// concurrent readers don't conflict with each other, so they take the
-/// shared lock instead and never wait on one another.
-///
-/// `flock` is a blocking syscall, and `fs4`'s tokio support only forwards
-/// to it directly rather than offloading it, so waiting for a contended
-/// lock on a runtime worker blocks that whole worker rather than yielding.
-/// That is not merely slow, it deadlocks: the task that *holds* the lock
-/// releases it only after its own `await`s resume, and those need a worker
-/// to run on. With enough tasks contending one key — which is exactly what
-/// [`crate::collection::Collection::update`]'s CAS retry loop produces —
-/// every worker ends up parked in `flock` waiting for a holder that can
-/// never be scheduled to finish. On a single-threaded runtime two tasks are
-/// already enough.
-///
-/// So the wait happens on the blocking pool, where parking a thread is the
-/// expected cost, and the runtime stays free to drive the lock holder to
-/// completion. The lock lives on the file descriptor, so the returned handle
-/// owns it.
-async fn lock_key(lock_path: &Path, exclusive: bool) -> Result<File> {
-    if let Some(dir) = lock_path.parent() {
-        let dir = dir.to_path_buf();
-        in_one_step(move || create_dir_private(&dir)).await?;
-    }
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).write(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let file = options
-        .open(lock_path)
-        .map_err(|e| path_error(e, lock_path, "opening"))?;
-    take_lock(file, lock_path, exclusive).await
-}
-
-/// The waiting half of [`lock_key`], for a lock file already open.
+/// The waiting half of [`FilesBackend::lock_key`], for a lock file already open.
 async fn take_lock(file: File, lock_path: &Path, exclusive: bool) -> Result<File> {
     let mode = if exclusive { "exclusive" } else { "shared" };
     let context = format!("taking {mode} lock on {}", lock_path.display());
@@ -1118,7 +1139,7 @@ impl Backend for FilesBackend {
                 self.refuse_displaced(key, batch).await?;
             }
             self.create_parents(key, batch.as_deref().unwrap_or_default()).await?;
-            lock_key(&self.lock_path(key), true).await?
+            self.lock_key(&self.lock_path(key), true).await?
         } else {
             // Not there, so it doesn't have that version. Its directory must not
             // be created to find out: it could take the place of another key.
@@ -1246,7 +1267,7 @@ impl Backend for FilesBackend {
         self.check_directory().await?;
         ensure_creatable(key)?;
         self.create_parents(key, &[]).await?;
-        let lock_file = lock_key(&self.lock_path(key), true).await?;
+        let lock_file = self.lock_key(&self.lock_path(key), true).await?;
         let next = self.version_after(key, read_rev(&self.rev_path(key)).await?).await?;
         let mut source = File::open(source).with_context(|| format!("opening {}", source.display()))?;
         let copy = move |file: &mut File| std::io::copy(&mut source, file).map(|_| ());
