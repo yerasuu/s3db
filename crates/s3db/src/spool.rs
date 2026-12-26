@@ -45,9 +45,8 @@
 //!
 //! A write below a key that the `files` engine has an object at (`a.json/b` with an
 //! `a.json`), or that a transaction is writing, is refused too, but stays queued: it can
-//! land once that object is deleted or the transaction undone. Not so if the caller has
-//! by then undone the rest of its write, as [`crate::blob::Blob::put`] removes the parts,
-//! or stored it at another key.
+//! land once that object is deleted or the transaction undone. Not so if the caller stores
+//! it at another key instead.
 //!
 //! A creation (`expected_etag = None`) isn't kept either once the store has
 //! answered it with a conflict, even if [`crate::resilience::RetryBackend`]
@@ -942,7 +941,7 @@ impl Backend for SpooledBackend {
             // told that nothing was written, has undone or stored elsewhere.
             Err(e)
                 if crate::backend::never_lands(&e)
-                    || (crate::backend::is_clash(&e) && crate::backend::is_given_up_on_clash(key)) =>
+                    || (crate::backend::is_clash(&e) && crate::backend::second_key_of(key).is_some()) =>
             {
                 self.spool.clear_intent(&op_id).await?;
                 Err(e)

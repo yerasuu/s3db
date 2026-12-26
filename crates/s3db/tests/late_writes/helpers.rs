@@ -1,12 +1,13 @@
 //! Calls whose every write is made to fail in turn, and what they work on.
 
 use crate::bucket::{Bucket, Renamed};
-use anyhow::Result;
-use s3db::{Backend, Cas, Cipher, CipherAlgorithm, Collection};
+use anyhow::{Result, bail};
+use s3db::{Backend, Blob, Cas, Cipher, CipherAlgorithm, Collection};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 pub static NOTES: Collection = Collection::new("notes");
+pub static FILES: Blob = Blob::new("files").with_part_bytes(4);
 pub const HOUR: Duration = Duration::from_secs(3600);
 /// Every write there is.
 pub const ALL: &str = "";
@@ -62,4 +63,16 @@ pub async fn two_notes(db: &Db) {
     put(db, "a", 1).await;
     put(db, "b", 1).await;
     put(db, "b", 2).await;
+}
+
+pub async fn put_file(db: &Db, body: &[u8]) -> Result<()> {
+    let (_, etag) = FILES.head(db.as_ref(), cipher(), "photo").await?;
+    match FILES.put(db.as_ref(), cipher(), "photo", body, etag.as_deref()).await? {
+        Cas::Ok => Ok(()),
+        Cas::Conflict => bail!("conflict"),
+    }
+}
+
+pub async fn a_file(db: &Db) {
+    put_file(db, b"0123456789").await.unwrap();
 }

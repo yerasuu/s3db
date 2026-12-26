@@ -591,7 +591,8 @@ async fn apply(
     for op in &record.ops {
         let sealed = seal_op(cipher, op)?;
         // Phase 3 verified this etag under the lock, so it normally matches.
-        if backend.put_cas(&op.key, sealed, op.expected_etag.as_deref()).await? == Cas::Conflict
+        // Not replayed, as in `apply_if_locked`.
+        if without_replay(backend.put_cas(&op.key, sealed, op.expected_etag.as_deref())).await? == Cas::Conflict
             && apply_if_locked(backend, cipher, &record.txn_id, op, &keys).await?
         {
             overwrote.push(op.key.clone());
