@@ -17,11 +17,18 @@
 //! alone won't fix (a `403`, say), which is logged as a warning: credentials or a
 //! clock can be put right, and the write is still owed then.
 //!
-//! Of several writes left queued for one key, the last one asked for is the one that
+//! A queued creation never replaces anything. If its key has another value by then, whoever
+//! put it there, the creation is set aside like a write that the store can never hold (see
+//! below), with a warning. So a unique index claim that was delivered stays with whoever
+//! has it, also if another process queued one for the same value. Of several creations
+//! queued for one key, the first to be delivered stays. One that is set aside may even have
+//! landed and been replaced since, so look at what the key has before using it.
+//!
+//! Of several updates left queued for one key, the last one asked for is the one that
 //! stays, whichever process queued each and whichever sweeps first. They usually expect the
 //! same etag, since none of their callers saw another land, so once one is delivered the
 //! others would conflict. One queued later goes over it instead, and one queued earlier is
-//! dropped. That goes for creations too. For this:
+//! dropped. For this:
 //!
 //! - Every write gets a number from a counter in the `order` directory of the spool, which
 //!   all the processes that share it take turns to raise. No clock has a say. It costs one
@@ -40,7 +47,7 @@
 //! Don't delete the `order` directory while anything is queued. If the counter is ever
 //! damaged, writes fail with an error that says so instead of being queued out of order.
 //!
-//! The exception to all this is a write that the store can never hold, such as one to a key
+//! Another exception is a write that the store can never hold, such as one to a key
 //! too long for S3, or one that the server rejects for its shape (RustFS and MinIO
 //! take at most 255 bytes between slashes), or one to a key that is a directory of
 //! others in the `files` engine, which never removes one. `put_cas` returns the error and
@@ -64,7 +71,8 @@
 //! it was given, or if it starts as a write does or has the name of its fields in it
 //! (`"body"`, `"expected_etag"`), as a damaged one does; any other is left out with a
 //! warning.
-//! Store its value under another key, or call `put_cas` with it again if the server
+//! For a creation whose key was taken, compare it with the value that is there. Otherwise
+//! store its value under another key, or call `put_cas` with it again if the server
 //! takes the key by now, and then delete the file.
 //!
 //! A write below a key that the `files` engine has an object at (`a.json/b` with an
@@ -76,7 +84,7 @@
 //! answered it with a conflict, even if [`crate::resilience::RetryBackend`]
 //! reports an error because it couldn't read whose value was there. The key
 //! existed, so the creation had landed or lost to another writer's, and
-//! replaying it could only bring the key back after a deletion. The caller has
+//! delivering it could only bring the key back after a deletion. The caller has
 //! the error, and re-reads the key to know which it was. An update that ends the
 //! same way stays queued: its replay conflicts unless its etag is still current.
 //!
@@ -694,6 +702,14 @@ pub(crate) async fn without_replay<F: Future>(write: F) -> F::Output {
     NO_REPLAY.scope((), write).await
 }
 
+/// What came of delivering one queued write.
+enum Redone {
+    /// It is stored, or there is no longer any use for it.
+    Settled,
+    /// It was to create a key that has another value, or had one when it was sent.
+    KeyTaken,
+}
+
 /// Result of one [`SpooledBackend::recover_pending`] sweep. Nothing is known to
 /// be left only when both [`Self::still_pending`] and [`Self::skipped_files`] are
 /// zero.
@@ -711,8 +727,8 @@ pub struct RecoveryReport {
     /// counts as one: it may hold more, or none. Those don't resolve by
     /// themselves, the log names them.
     pub still_pending: usize,
-    /// Pending writes that the store can never hold, moved out of the queue this
-    /// sweep. Each is now a file in the `rejected` directory of the spool, which
+    /// Pending writes that the store can never hold, and creations of a key that
+    /// already had another value, moved out of the queue this sweep. Each is now a file in the `rejected` directory of the spool, which
     /// the log names, and waits there for a person: later sweeps neither retry
     /// nor count it. See the [module documentation](self).
     pub set_aside: usize,
@@ -922,10 +938,21 @@ impl SpooledBackend {
             };
             let key = crate::redact::key(&pending.key);
             match self.redo(&op_id, &pending, has_unseen).await {
-                Ok(()) => {
+                Ok(Redone::Settled) => {
                     clear_intent_in(Arc::clone(&db), op_id).await?;
                     report.resolved += 1;
                 }
+                Ok(Redone::KeyTaken) => match self.spool.set_aside(&op_id, pending).await {
+                    Ok(path) => {
+                        tracing::warn!(target: "s3db::spool", op_id, key, set_aside = %path.display(), "set aside a queued creation, never confirmed to whoever made it: its key already had another value, to be resolved by hand");
+                        clear_intent_in(Arc::clone(&db), op_id).await?;
+                        report.set_aside += 1;
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "s3db::spool", op_id, key, cause = %crate::redact::cause(e.as_ref()), "couldn't set aside a queued creation whose key already had another value: it stays queued");
+                        still_pending += 1;
+                    }
+                },
                 Err(e) if crate::backend::never_lands(&e) => match self.spool.set_aside(&op_id, pending).await {
                     Ok(path) => {
                         tracing::warn!(target: "s3db::spool", op_id, key, set_aside = %path.display(), cause = %crate::redact::cause(e.as_ref()), "set aside a pending write that the store can never hold, to be resolved by hand");
@@ -953,22 +980,22 @@ impl SpooledBackend {
 
     /// Delivers one queued write, unless the key is past it. `has_unseen` says that there
     /// are files that this sweep can't look into yet, whose writes may explain a conflict.
-    async fn redo(&self, op_id: &str, pending: &PendingWrite, has_unseen: bool) -> Result<()> {
+    async fn redo(&self, op_id: &str, pending: &PendingWrite, has_unseen: bool) -> Result<Redone> {
         let key = pending.key.as_str();
         // Queued by an earlier release. If it did land there is nothing to do either, so
         // this doesn't wait for the store to answer.
         if is_never_late(key) {
             tracing::warn!(target: "s3db::spool", key = %crate::redact::key(key), "dropped a queued write of the bucket's configuration, or of the state of an operation, never confirmed to whoever made it: applied now, it could undo what they have done since. Run that operation again if it is still wanted");
-            return Ok(());
+            return Ok(Redone::Settled);
         }
         let creates = pending.expected_etag.is_none();
         let mut has_conflicted = false;
         for _ in 0..MAX_REDO_ATTEMPTS {
             let owned = key.to_string();
             let past = self.spool.ordering(move |order| order.past(&owned)).await?;
-            if past.is_behind(pending) {
-                tracing::info!(target: "s3db::spool", key = %crate::redact::key(key), "dropped a queued write of a key that has been written or deleted since");
-                return Ok(());
+            let is_behind = past.is_behind(pending);
+            if is_behind && !creates {
+                return Ok(Self::outdated(key));
             }
             // Uncached, or its etag could be of a version that is no longer there.
             let stored = match self.inner.get_uncached(key).await {
@@ -978,11 +1005,8 @@ impl SpooledBackend {
                 // conditional, it is safe without this check.
                 Err(e) if crate::backend::is_permanent(&e) => None,
                 Err(e) if creates && has_conflicted => {
-                    // The key existed, so unless it was by a write queued before this one, a
-                    // replay could only undo a deletion.
-                    if !past.has_before(pending) {
-                        return Ok(());
-                    }
+                    // The key existed, perhaps by this very write. The next sweep has to
+                    // know, or it could undo a deletion.
                     self.meet_another(op_id, pending).await?;
                     return Err(e);
                 }
@@ -990,12 +1014,22 @@ impl SpooledBackend {
             };
             if stored.as_ref().is_some_and(|(body, _)| *body == pending.body) {
                 self.spool.settle(key, pending.order).await;
-                return Ok(());
+                return Ok(Redone::Settled);
+            }
+            // A newer value that was queued as well was confirmed to nobody, so this one
+            // is kept for whoever has to choose.
+            if is_behind && !stored.as_ref().is_some_and(|(body, _)| past.was_queued(body)) {
+                return Ok(Self::outdated(key));
             }
             // After the read above: a write gone by then had been archived by then.
             if creates && self.is_archived(key, &pending.body).await? {
                 tracing::info!(target: "s3db::spool", key = %crate::redact::key(key), "a pending creation had landed and its value was replaced or deleted since: dropped");
-                return Ok(());
+                return Ok(Redone::Settled);
+            }
+            // Never over another value, not even one that was queued before it: whoever
+            // claimed the key with that one may have seen by now that it is theirs.
+            if creates && (stored.is_some() || has_conflicted || past.has_met_another(op_id)) {
+                return Ok(Redone::KeyTaken);
             }
             let under = stored
                 .as_ref()
@@ -1010,27 +1044,29 @@ impl SpooledBackend {
                     Some(etag)
                 }
                 None if has_conflicted && stored.is_some() && has_unseen => {
-                    if creates {
-                        self.meet_another(op_id, pending).await?;
-                    }
                     anyhow::bail!("{key}: a spool file that can't be looked into yet may tell whose value is there");
                 }
-                None if has_conflicted || (creates && past.has_met_another(op_id)) => {
+                None if has_conflicted => {
                     tracing::warn!(target: "s3db::spool", key = %crate::redact::key(key), "dropped a queued write, never confirmed to whoever made it: another one got ahead of it");
-                    return Ok(());
+                    return Ok(Redone::Settled);
                 }
                 None => pending.expected_etag.as_deref(),
             };
             match self.inner.put_cas(key, pending.body.clone(), expected_etag).await {
                 Ok(Cas::Ok) => {
                     self.spool.settle(key, pending.order).await;
-                    return Ok(());
+                    return Ok(Redone::Settled);
                 }
                 Err(e) if !(creates && crate::backend::is_unexplained_conflict(&e)) => return Err(e),
                 Ok(Cas::Conflict) | Err(_) => has_conflicted = true,
             }
         }
         anyhow::bail!("{key}: others kept writing it")
+    }
+
+    fn outdated(key: &str) -> Redone {
+        tracing::info!(target: "s3db::spool", key = %crate::redact::key(key), "dropped a queued write of a key that has been written or deleted since");
+        Redone::Settled
     }
 
     /// Records that the key of a queued creation was there when it was sent.

@@ -88,13 +88,15 @@ let report: RecoveryReport = spool.recover_pending().await?;
 - **An error doesn't mean that the write won't land**: a later `recover_pending` may still deliver it.
 - It is dropped if the key has been written or deleted since through any backend that shares the spool directory. If
   that was done from elsewhere, an update is still safe, but a queued creation can bring back a key deleted meanwhile.
-- Of several writes queued for one key, the last one asked for stays, also between processes that share the directory
+- A queued creation never replaces a value, so unique index claims hold. If its key is taken by then, whoever took it,
+  the creation is set aside in the `rejected` directory, with a warning.
+- Of several updates queued for one key, the last one asked for stays, also between processes that share the directory
   and after a restart. The `order` directory in the spool keeps track: don't delete it while anything is queued.
-- A queued write never replaces what somebody else stored meanwhile: it is dropped, with a warning in the log.
+- A queued update never replaces what somebody else stored meanwhile: it is dropped, with a warning in the log.
 - The report has `resolved`, `still_pending`, `set_aside` and `skipped_files` (files another process holds, or younger
   than a minute). Nothing is left only when `still_pending` and `skipped_files` are both zero.
-- A write the store can never hold (key too long) is moved to the `rejected` directory of the spool as a JSON file,
-  for you to deal with; nothing delivers or deletes it.
+- A write the store can never hold (key too long) is set aside as well. Each file in `rejected` is JSON, with the key
+  and the value, for you to deal with; nothing delivers or deletes it.
 - **Not queued:** deletes, transactions, migrations, key rotation, backup and restore, expiry deadlines, tombstones,
   `Blob::put`, shard rebalancing, LSM flushes and leases, snapshot leases, `.conf/encryption.json` and
   `.conf/index-hash.json`. If one of those fails, call it again.

@@ -1,5 +1,5 @@
-//! The `rejected` directory of a spool: writes that the store can never hold, each
-//! in a JSON file of its own, waiting for a person. See the notes of [`super`].
+//! The `rejected` directory of a spool: writes that the store can never hold, and
+//! creations of a key that was taken, each in a JSON file of its own, waiting for a person. See the notes of [`super`].
 
 use super::{MIN_ORPHAN_AGE, OP_ID_LEN, SpooledBackend, WriteSpool};
 use anyhow::{Context, Result};
@@ -10,7 +10,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
 
-/// Directory under the spool's root for the writes the store can never hold.
+/// Directory under the spool's root for the writes that no sweep will deliver.
 const REJECTED_DIR: &str = "rejected";
 const EXTENSION: &str = "json";
 /// Around the random part of the name a file has until it is whole. Of this crate

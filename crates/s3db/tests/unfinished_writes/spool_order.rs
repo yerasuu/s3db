@@ -1,5 +1,6 @@
-//! In which order a spool delivers what was left queued: the last write asked for is the
-//! one that stays, whoever shares the directory and whoever sweeps it first.
+//! In which order a spool delivers what was left queued: the last update asked for is the
+//! one that stays, whoever shares the directory and whoever sweeps it first. A creation
+//! never replaces anything: see `spool_creations`.
 
 use crate::store::Store;
 use s3db::{Backend, Cas, RecoveryReport, SpooledBackend};
@@ -8,16 +9,16 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
-const KEY: &str = "k";
+pub const KEY: &str = "k";
 
-struct Setup {
+pub struct Setup {
     dir: tempfile::TempDir,
-    store: Arc<Store>,
+    pub store: Arc<Store>,
 }
 
 impl Setup {
     /// With `v1` at the key already if `has_first`.
-    async fn new(has_first: bool) -> Setup {
+    pub async fn new(has_first: bool) -> Setup {
         let setup = Setup {
             dir: tempfile::tempdir().unwrap(),
             store: Arc::new(Store::default()),
@@ -28,32 +29,32 @@ impl Setup {
         setup
     }
 
-    fn spool(&self) -> PathBuf {
+    pub fn spool(&self) -> PathBuf {
         self.dir.path().join("spool")
     }
 
     /// As another process would open it: a queue of its own in the same directory.
-    fn process(&self) -> SpooledBackend {
+    pub fn process(&self) -> SpooledBackend {
         SpooledBackend::new(self.store.clone(), self.spool())
     }
 
-    async fn etag(&self) -> Option<String> {
+    pub async fn etag(&self) -> Option<String> {
         self.store.get(KEY).await.unwrap().1
     }
 
-    async fn value(&self) -> Vec<u8> {
+    pub async fn value(&self) -> Vec<u8> {
         self.store.get(KEY).await.unwrap().0
     }
 
     /// A write that never reaches the store.
-    async fn fail(&self, process: &SpooledBackend, body: &[u8], etag: Option<&str>) {
+    pub async fn fail(&self, process: &SpooledBackend, body: &[u8], etag: Option<&str>) {
         self.store.down.store(true, Ordering::SeqCst);
         assert!(process.put_cas(KEY, body.to_vec(), etag).await.is_err());
         self.store.down.store(false, Ordering::SeqCst);
     }
 
     /// A write that lands, of which nobody hears.
-    async fn land_unheard(&self, process: &SpooledBackend, body: &[u8], etag: Option<&str>) {
+    pub async fn land_unheard(&self, process: &SpooledBackend, body: &[u8], etag: Option<&str>) {
         self.store.hold_nth(0, true);
         let cut_off = async {
             self.store.wait_held().await;
@@ -67,7 +68,7 @@ impl Setup {
     }
 
     /// Makes the files of processes that are gone old enough to be taken over.
-    fn age(&self) {
+    pub fn age(&self) {
         let old = SystemTime::now() - Duration::from_secs(120);
         for entry in std::fs::read_dir(self.spool()).unwrap() {
             let path = entry.unwrap().path();
@@ -79,53 +80,49 @@ impl Setup {
     }
 }
 
-async fn sweep(process: &SpooledBackend) -> RecoveryReport {
+pub async fn sweep(process: &SpooledBackend) -> RecoveryReport {
     process.recover_pending().await.unwrap()
 }
 
 #[tokio::test]
-async fn the_last_of_the_writes_queued_by_one_process_stays() {
-    for has_first in [false, true] {
-        for _ in 0..10 {
-            let s = Setup::new(has_first).await;
-            let etag = s.etag().await;
-            let process = s.process();
-            for body in [b"v2", b"v3", b"v4"] {
-                s.fail(&process, body, etag.as_deref()).await;
-            }
-            let report = sweep(&process).await;
-            assert_eq!((report.resolved, report.still_pending), (3, 0));
-            assert_eq!(s.value().await, b"v4", "{has_first}");
+async fn the_last_of_the_updates_queued_by_one_process_stays() {
+    for _ in 0..10 {
+        let s = Setup::new(true).await;
+        let etag = s.etag().await;
+        let process = s.process();
+        for body in [b"v2", b"v3", b"v4"] {
+            s.fail(&process, body, etag.as_deref()).await;
         }
+        let report = sweep(&process).await;
+        assert_eq!((report.resolved, report.still_pending), (3, 0));
+        assert_eq!(s.value().await, b"v4");
     }
 }
 
 /// Neither can see the queue of the other, which is running, and either may sweep first.
 #[tokio::test]
-async fn the_last_of_the_writes_queued_by_two_processes_stays() {
-    for has_first in [false, true] {
-        for has_landed in [false, true] {
-            for older_sweeps_first in [false, true] {
-                let when = format!("{has_first} {has_landed} {older_sweeps_first}");
-                let s = Setup::new(has_first).await;
-                let etag = s.etag().await;
-                let (older, newer) = (s.process(), s.process());
-                if has_landed {
-                    s.land_unheard(&older, b"v2", etag.as_deref()).await;
-                } else {
-                    s.fail(&older, b"v2", etag.as_deref()).await;
-                }
-                s.fail(&newer, b"v3", etag.as_deref()).await;
-                let mut order = [&newer, &older];
-                if older_sweeps_first {
-                    order.reverse();
-                }
-                for process in order {
-                    let report = sweep(process).await;
-                    assert_eq!((report.resolved, report.still_pending), (1, 0), "{when}");
-                }
-                assert_eq!(s.value().await, b"v3", "{when}");
+async fn the_last_of_the_updates_queued_by_two_processes_stays() {
+    for has_landed in [false, true] {
+        for older_sweeps_first in [false, true] {
+            let when = format!("{has_landed} {older_sweeps_first}");
+            let s = Setup::new(true).await;
+            let etag = s.etag().await;
+            let (older, newer) = (s.process(), s.process());
+            if has_landed {
+                s.land_unheard(&older, b"v2", etag.as_deref()).await;
+            } else {
+                s.fail(&older, b"v2", etag.as_deref()).await;
             }
+            s.fail(&newer, b"v3", etag.as_deref()).await;
+            let mut order = [&newer, &older];
+            if older_sweeps_first {
+                order.reverse();
+            }
+            for process in order {
+                let report = sweep(process).await;
+                assert_eq!((report.resolved, report.still_pending), (1, 0), "{when}");
+            }
+            assert_eq!(s.value().await, b"v3", "{when}");
         }
     }
 }

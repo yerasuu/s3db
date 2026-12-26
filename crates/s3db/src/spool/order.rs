@@ -97,11 +97,13 @@ impl Past {
         self.left.get(op_id).is_some_and(|left| left.has_met_another)
     }
 
-    pub(super) fn has_before(&self, pending: &PendingWrite) -> bool {
-        self.left.values().any(|left| left.order < pending.order)
+    /// Whether `stored` is what a write that was left queued put there.
+    pub(super) fn was_queued(&self, stored: &[u8]) -> bool {
+        let digest = digest(stored);
+        self.left.values().any(|left| left.digest == digest)
     }
 
-    /// The write that `pending` has to go on top of, if `stored` is what one queued before
+    /// The write that `pending`, an update, has to go on top of, if `stored` is what one queued before
     /// it left, and only such writes have replaced the version that `pending` was to
     /// replace. Anybody else's is a conflict as any other.
     pub(super) fn under(&self, pending: &PendingWrite, stored: &[u8]) -> Option<&str> {
