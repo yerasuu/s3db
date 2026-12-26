@@ -162,6 +162,7 @@ fn random_txn_id() -> Result<String> {
 /// [`SecondaryIndex::put_op`](crate::SecondaryIndex::put_op) or
 /// [`MultiIndex::put_op`](crate::MultiIndex::put_op).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct UpdateOp {
     pub key: String,
     /// Already a `serde_json::Value` so one batch can mix ops for different

@@ -34,6 +34,7 @@ impl fmt::Display for Release {
 
 /// The releases that wrote something a given way, both ends included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct Era {
     pub since: Release,
     /// `None` while the current release still writes it.
@@ -41,6 +42,11 @@ pub struct Era {
 }
 
 impl Era {
+    /// `until` is `None` for what the current release still writes.
+    pub const fn new(since: Release, until: Option<Release>) -> Self {
+        Era { since, until }
+    }
+
     pub(crate) const fn between(since: Release, until: Release) -> Self {
         Era {
             since,

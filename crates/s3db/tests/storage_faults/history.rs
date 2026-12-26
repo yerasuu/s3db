@@ -55,18 +55,8 @@ async fn put_claimed(collection: &Collection, backend: &dyn Backend, cipher: &Ci
     put_with_index(
         backend,
         cipher,
-        RowPut {
-            collection,
-            name: "a",
-            value: &value,
-            expected_etag: etag.as_deref(),
-        },
-        PointerPut {
-            index: &index,
-            raw: &raw,
-            pointer: &"a",
-            expected_etag: None,
-        },
+        RowPut::new(collection, "a", &value, etag.as_deref()),
+        PointerPut::new(&index, &raw, &"a", None),
     )
     .await
     .unwrap()

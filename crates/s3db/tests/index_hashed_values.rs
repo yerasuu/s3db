@@ -219,18 +219,9 @@ async fn a_row_and_its_pointer_are_written_with_the_value() {
     let b = local(dir.path(), LocalEngine::Redb);
     let c = cipher();
     let index = emails(&hashed(&b, &c).await);
-    let row = s3db::atomic::RowPut {
-        collection: &USERS,
-        name: "ana",
-        value: &1u32,
-        expected_etag: None,
-    };
-    let pointer = s3db::atomic::PointerPut {
-        index: &index,
-        raw: EMAIL,
-        pointer: &"ana",
-        expected_etag: None,
-    };
+    let users = USERS;
+    let row = s3db::atomic::RowPut::new(&users, "ana", &1u32, None);
+    let pointer = s3db::atomic::PointerPut::new(&index, EMAIL, &"ana", None);
     let outcome = s3db::put_with_index(&b, &c, row, pointer).await.unwrap();
     assert_eq!(outcome, s3db::BatchOutcome::Applied);
     let key = index.key(EMAIL).unwrap();

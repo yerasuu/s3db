@@ -163,10 +163,7 @@ fn eras(report: &CheckReport, family: Family) -> Vec<Era> {
 }
 
 fn between(since: (u8, u8), until: (u8, u8)) -> Era {
-    Era {
-        since: Release::new(since.0, since.1),
-        until: Some(Release::new(until.0, until.1)),
-    }
+    Era::new(Release::new(since.0, since.1), Some(Release::new(until.0, until.1)))
 }
 
 async fn full_check(bucket: &Bucket, cipher: &Cipher) -> CheckReport {
@@ -282,10 +279,7 @@ async fn buckets_of_v0_7_0_are_told_apart_and_brought_up_to_date() {
 
         assert_eq!(
             eras(&report, Family::EncryptionConfig),
-            [Era {
-                since: Release::new(7, 0),
-                until: None
-            }]
+            [Era::new(Release::new(7, 0), None)]
         );
         assert_eq!(eras(&report, Family::Transactions), [between((7, 0), (7, 1))]);
         assert_eq!(eras(&report, Family::SchemaState), [between((7, 0), (7, 1))]);
@@ -414,10 +408,7 @@ async fn check_tells_what_v0_7_1_left_and_writes_nothing() {
 
     assert_eq!(
         eras(&report, Family::EncryptionConfig),
-        [Era {
-            since: Release::new(7, 0),
-            until: None
-        }]
+        [Era::new(Release::new(7, 0), None)]
     );
     assert_eq!(eras(&report, Family::SealedObjects), [between((2, 1), (7, 1))]);
     assert_eq!(eras(&report, Family::Streams), [between((7, 0), (7, 1))]);

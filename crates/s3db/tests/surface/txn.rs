@@ -51,7 +51,10 @@ async fn run_with_publisher_publishes_every_op_once_committed() {
     let events = publisher.events.lock().unwrap();
     assert_eq!(events.len(), 2);
     assert!(events.iter().any(|e| e.key == "a.json"));
-    assert!(events.iter().any(|e| e.key == "b.json"));
+    assert!(events.contains(&ChangeEvent::new(
+        "b.json".to_string(),
+        serde_json::json!({ "count": 2 })
+    )));
 }
 
 #[tokio::test]

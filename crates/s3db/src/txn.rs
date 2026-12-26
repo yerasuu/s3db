@@ -111,6 +111,7 @@ pub(crate) const ABORTED_PREFIX: &str = ".conf/txn-aborted/";
 /// [`MultiIndex::add_op`](crate::MultiIndex::add_op): one built here at its key
 /// can't be moved by a [`rehash`](crate::index_hash::rehash).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TxnOp {
     pub key: String,
     pub value: serde_json::Value,
@@ -137,9 +138,18 @@ impl TxnOp {
 /// [`run_with_publisher`] for exactly when (never before every op in the
 /// same transaction is confirmed committed).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub struct ChangeEvent {
     pub key: String,
     pub value: serde_json::Value,
+}
+
+impl ChangeEvent {
+    /// For whoever tests a [`ChangePublisher`] of their own: the transactions
+    /// build theirs.
+    pub fn new(key: String, value: serde_json::Value) -> Self {
+        ChangeEvent { key, value }
+    }
 }
 
 /// Where [`run_with_publisher`] sends each [`ChangeEvent`] -- a search

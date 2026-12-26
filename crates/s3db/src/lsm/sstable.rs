@@ -115,6 +115,7 @@ fn footer_aad(sstable_key: &str) -> String {
 /// what [`Cipher::open`] (with that block's AAD) needs, no further trimming
 /// or extra bytes to discard.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct BlockIndexEntry {
     pub min_key: LsmKey,
     pub max_key: LsmKey,

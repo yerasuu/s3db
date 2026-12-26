@@ -85,6 +85,10 @@ pub(crate) fn as_atomic(backend: &dyn Backend) -> Option<&dyn AtomicBackend> {
 }
 
 /// The entry [`put_with_index`] writes.
+///
+/// Built with [`RowPut::new`]: a later release can then add a field without
+/// breaking the callers.
+#[non_exhaustive]
 pub struct RowPut<'a, T> {
     pub collection: &'a Collection,
     pub name: &'a str,
@@ -93,7 +97,23 @@ pub struct RowPut<'a, T> {
     pub expected_etag: Option<&'a str>,
 }
 
+impl<'a, T> RowPut<'a, T> {
+    /// The etag is an argument, not a field to set afterwards: that would need
+    /// the put bound to a variable, which a `const` collection can't outlive.
+    pub fn new(collection: &'a Collection, name: &'a str, value: &'a T, expected_etag: Option<&'a str>) -> Self {
+        RowPut {
+            collection,
+            name,
+            value,
+            expected_etag,
+        }
+    }
+}
+
 /// The index pointer [`put_with_index`] writes along with the entry.
+///
+/// Built with [`PointerPut::new`], as [`RowPut`] is.
+#[non_exhaustive]
 pub struct PointerPut<'a, P> {
     pub index: &'a SecondaryIndex,
     /// The indexed value, as [`SecondaryIndex::resolve`] takes it.
@@ -101,6 +121,17 @@ pub struct PointerPut<'a, P> {
     pub pointer: &'a P,
     /// As in [`Backend::put_cas`]: `None` means "must not exist yet".
     pub expected_etag: Option<&'a str>,
+}
+
+impl<'a, P> PointerPut<'a, P> {
+    pub fn new(index: &'a SecondaryIndex, raw: &'a str, pointer: &'a P, expected_etag: Option<&'a str>) -> Self {
+        PointerPut {
+            index,
+            raw,
+            pointer,
+            expected_etag,
+        }
+    }
 }
 
 /// Writes one [`Collection`] entry and claims one [`SecondaryIndex`]

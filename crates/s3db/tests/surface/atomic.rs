@@ -42,18 +42,8 @@ async fn put_with_index_creates_both_the_row_and_the_pointer() {
     let outcome = put_with_index(
         &backend,
         &cipher,
-        RowPut {
-            collection: &row,
-            name: "gadget",
-            value: &Widget { owner: "alice".into() },
-            expected_etag: None,
-        },
-        PointerPut {
-            index: &index,
-            raw: "alice",
-            pointer: &Pointer { name: "gadget".into() },
-            expected_etag: None,
-        },
+        RowPut::new(&row, "gadget", &Widget { owner: "alice".into() }, None),
+        PointerPut::new(&index, "alice", &Pointer { name: "gadget".into() }, None),
     )
     .await
     .unwrap();
@@ -92,18 +82,10 @@ async fn a_conflict_on_either_side_leaves_neither_write_applied() {
     let outcome = put_with_index(
         &backend,
         &cipher,
-        RowPut {
-            collection: &row,
-            name: "gadget",
-            value: &Widget { owner: "alice".into() },
-            expected_etag: None, // row condition would hold on its own
-        },
-        PointerPut {
-            index: &index,
-            raw: "alice",
-            pointer: &Pointer { name: "gadget".into() },
-            expected_etag: None, // index condition fails: "alice" already claimed
-        },
+        // The row's condition would hold on its own; the pointer's can't, "alice"
+        // being claimed already.
+        RowPut::new(&row, "gadget", &Widget { owner: "alice".into() }, None),
+        PointerPut::new(&index, "alice", &Pointer { name: "gadget".into() }, None),
     )
     .await
     .unwrap();
@@ -133,18 +115,8 @@ async fn put_with_index_supports_updating_both_together() {
     put_with_index(
         &backend,
         &cipher,
-        RowPut {
-            collection: &row,
-            name: "gadget",
-            value: &Widget { owner: "alice".into() },
-            expected_etag: None,
-        },
-        PointerPut {
-            index: &index,
-            raw: "alice",
-            pointer: &Pointer { name: "gadget".into() },
-            expected_etag: None,
-        },
+        RowPut::new(&row, "gadget", &Widget { owner: "alice".into() }, None),
+        PointerPut::new(&index, "alice", &Pointer { name: "gadget".into() }, None),
     )
     .await
     .unwrap();
@@ -154,22 +126,22 @@ async fn put_with_index_supports_updating_both_together() {
     let outcome = put_with_index(
         &backend,
         &cipher,
-        RowPut {
-            collection: &row,
-            name: "gadget",
-            value: &Widget {
+        RowPut::new(
+            &row,
+            "gadget",
+            &Widget {
                 owner: "alice-renamed".into(),
             },
-            expected_etag: row_etag.as_deref(),
-        },
-        PointerPut {
-            index: &index,
-            raw: "alice",
-            pointer: &Pointer {
+            row_etag.as_deref(),
+        ),
+        PointerPut::new(
+            &index,
+            "alice",
+            &Pointer {
                 name: "gadget-renamed".into(),
             },
-            expected_etag: index_etag.as_deref(),
-        },
+            index_etag.as_deref(),
+        ),
     )
     .await
     .unwrap();
@@ -200,18 +172,8 @@ async fn put_with_index_on_files_reports_no_native_capability() {
     let err = put_with_index(
         &backend,
         &cipher,
-        RowPut {
-            collection: &row,
-            name: "gadget",
-            value: &Widget { owner: "alice".into() },
-            expected_etag: None,
-        },
-        PointerPut {
-            index: &index,
-            raw: "alice",
-            pointer: &Pointer { name: "gadget".into() },
-            expected_etag: None,
-        },
+        RowPut::new(&row, "gadget", &Widget { owner: "alice".into() }, None),
+        PointerPut::new(&index, "alice", &Pointer { name: "gadget".into() }, None),
     )
     .await
     .unwrap_err()
@@ -331,18 +293,8 @@ async fn put_with_index_refuses_a_row_or_pointer_over_the_object_limit() {
         let refused = put_with_index(
             &backend,
             &cipher,
-            RowPut {
-                collection: &widgets(),
-                name: "gadget",
-                value: &Widget { owner: owner.into() },
-                expected_etag: None,
-            },
-            PointerPut {
-                index: &by_owner(),
-                raw: "alice",
-                pointer: &Pointer { name: name.into() },
-                expected_etag: None,
-            },
+            RowPut::new(&widgets(), "gadget", &Widget { owner: owner.into() }, None),
+            PointerPut::new(&by_owner(), "alice", &Pointer { name: name.into() }, None),
         )
         .await;
         let error = refused.unwrap_err();

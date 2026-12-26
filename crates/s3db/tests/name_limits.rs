@@ -63,18 +63,8 @@ async fn nothing_is_created_under_a_name_over_the_limit() {
         let created = put_with_index(
             backend,
             cipher,
-            RowPut {
-                collection: &NOTES,
-                name,
-                value: &1u32,
-                expected_etag: None,
-            },
-            PointerPut {
-                index: &index,
-                raw: "one",
-                pointer: &1u32,
-                expected_etag: None,
-            },
+            RowPut::new(&NOTES, name, &1u32, None),
+            PointerPut::new(&index, "one", &1u32, None),
         )
         .await;
         assert_too_long(created.unwrap_err());
@@ -121,18 +111,8 @@ async fn an_entry_stored_under_a_longer_name_stays_usable() {
     let batch = put_with_index(
         backend,
         cipher,
-        RowPut {
-            collection: &NOTES,
-            name,
-            value: &4u32,
-            expected_etag: etag.as_deref(),
-        },
-        PointerPut {
-            index: &index,
-            raw: "four",
-            pointer: &1u32,
-            expected_etag: None,
-        },
+        RowPut::new(&NOTES, name, &4u32, etag.as_deref()),
+        PointerPut::new(&index, "four", &1u32, None),
     )
     .await;
     assert_eq!(batch.unwrap(), BatchOutcome::Applied);

@@ -195,6 +195,7 @@ async fn store(
 /// What keeps a second writer off a [`Table`](super::Table): what
 /// [`Table::open`](super::Table::open) asks for, since nothing else can tell.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum WriterAccess {
     /// This process holds the table's lease, and any other one that asks for it
     /// is refused.

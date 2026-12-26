@@ -41,18 +41,9 @@ async fn what_a_backend_cannot_do_is_invalid_input() {
         .unwrap_err();
     assert_kind(&error, ErrorKind::InvalidInput);
 
-    let row = RowPut {
-        collection: &NOTES,
-        name: "a",
-        value: &1u32,
-        expected_etag: None,
-    };
-    let pointer = PointerPut {
-        index: &BY_WORD,
-        raw: "a",
-        pointer: &1u32,
-        expected_etag: None,
-    };
+    let (notes, by_word) = (NOTES, BY_WORD);
+    let row = RowPut::new(&notes, "a", &1u32, None);
+    let pointer = PointerPut::new(&by_word, "a", &1u32, None);
     let error = put_with_index(&backend, &cipher, row, pointer).await.unwrap_err();
     assert_kind(&error, ErrorKind::InvalidInput);
 }

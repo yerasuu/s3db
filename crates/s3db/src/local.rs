@@ -94,6 +94,7 @@ fn version_at(time: SystemTime) -> Option<u64> {
 /// [`Backend`] call to it. A thin dispatcher, not a third implementation —
 /// all the real logic lives in `files`/`redb_backend`.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum LocalBackend {
     Files(FilesBackend),
     Redb(RedbBackend),

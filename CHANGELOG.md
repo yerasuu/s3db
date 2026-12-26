@@ -289,8 +289,8 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
   put_with_index(
       &db,
       &cipher,
-      RowPut { collection: &USERS, name: "ana", value: &ana, expected_etag: None },
-      PointerPut { index: &BY_EMAIL, raw: "ana@x.org", pointer: &"ana", expected_etag: None },
+      RowPut::new(&USERS, "ana", &ana, None),
+      PointerPut::new(&BY_EMAIL, "ana@x.org", &"ana", None),
   )
   .await?;
   ```
@@ -328,8 +328,23 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
     `LocalEngine`, `CipherAlgorithm`, `EncryptionMode`, `CompressionStrategy`,
     `CacheBacking`, `BootstrapPolicy`, `MigrationOutcome`, `Value`, `ValueKind`,
     `Predicate`, `MemValue`, `Update`, `PurgeState`, `KeyEntropy`, `Segment`,
-    `BatchOp`, `BatchOutcome`, `BackupConsistency` and `RestorePhase`. `Cas` stays
-    closed: `Ok` and `Conflict` are all there is.
+    `BatchOp`, `BatchOutcome`, `BackupConsistency`, `RestorePhase`,
+    `LocalBackend`, `Rewrite` and `WriterAccess`. Building their variants doesn't
+    change. `Cas` stays closed: `Ok` and `Conflict` are all there is.
+
+    ```rust
+    // Before
+    match rewrite {
+        Rewrite::Write(new) => store(new),
+        Rewrite::Keep => skip(),
+    }
+    // Now
+    match rewrite {
+        Rewrite::Write(new) => store(new),
+        Rewrite::Keep => skip(),
+        _ => unexpected(),
+    }
+    ```
   - The types you build can no longer be written as struct literals, `..` included.
     Their fields are still public. Use the constructor and set what differs:
 
@@ -339,6 +354,10 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
     | `R2Params` | `R2Params::new(bucket, account_id, access_key_id, secret_access_key)` |
     | `LocalParams` | `LocalParams::new(bucket, engine)` |
     | `ColumnDef` | `ColumnDef::new(name, kind)` |
+    | `RowPut`, `PointerPut` | `RowPut::new(collection, name, value, expected_etag)`, `PointerPut::new(index, raw, pointer, expected_etag)` |
+    | `Era` (to compare with what `compat` reports) | `Era::new(since, until)` |
+    | `ChangeEvent` (to test a `ChangePublisher` of your own) | `ChangeEvent::new(key, value)` |
+    | `UpdateOp`, `TxnOp` | `UpdateOp::create`, `UpdateOp::update`, `TxnOp::create`, as since 0.7.0 |
     | `MemoryBudget` | `MemoryBudget::new(max_buffer_bytes)` |
     | `ListPage`, `DeleteOutcome` (in a `Backend` of your own) | `ListPage::new(entries, next_after)`, `DeleteOutcome::new(attempted, confirmed)` |
     | `ResilienceConfig`, `CircuitBreakerConfig`, `CacheConfig`, `GcConfig`, `ExpiryConfig`, `LsmMaintenanceConfig` | `Default::default()`, then set fields |
@@ -346,13 +365,21 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
 
     So `GcConfig { history_max_age: Some(age), ..Default::default() }` becomes
     `let mut gc = GcConfig::default(); gc.history_max_age = Some(age);`. Reading
-    them from a config file is unchanged.
+    them from a config file is unchanged. And for a `ChangeEvent`:
+
+    ```rust
+    // Before
+    let event = ChangeEvent { key, value };
+    // Now
+    let event = ChangeEvent::new(key, value);
+    ```
   - The types the crate hands back can't be built or destructured without `..`
     either: every `*Report`, `ReindexConflict`, `PrefixUsage`, `Tombstone`,
     `AppliedMigration`, `PendingRewrite`, `InProgress`, `SchemaState`,
     `BlobManifest`, `BackupManifest`, `RestoreProgress`, `SnapshotLease`,
-    `LeaseRecord`, `FlushedSSTable`, `ColumnStats` and `ResilientBackend`. Read
-    their fields; a test that needs one starts from `Default::default()`.
+    `LeaseRecord`, `FlushedSSTable`, `ColumnStats`, `BlockIndexEntry` and
+    `ResilientBackend`. Read their fields; a test that needs one starts from
+    `Default::default()`, which `BlockIndexEntry` doesn't have.
 - `EncryptionConfig`, `KeyMaterial` and `ShardEpoch` are no longer exported. They are
   the stored form of `.conf/encryption.json` and of an index's `.shard-epoch.json`,
   and no public function took or returned them. To upgrade, read those objects

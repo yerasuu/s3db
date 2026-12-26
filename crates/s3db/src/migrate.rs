@@ -216,6 +216,7 @@ impl MigrationReport {
 
 /// What a transform decided for one entry.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum Rewrite<New> {
     /// Store this value in place of the old one.
     Write(New),
