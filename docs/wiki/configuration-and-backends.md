@@ -55,12 +55,52 @@ let r2 = R2Params::new("b", "account", "k", "s".to_string().into());
 | `redb` | one database file, `s3db.redb` | ACID; several processes can write; native [atomic batches](transactions.md#one-native-transaction-redb) and [range scans](queries-and-indexes.md#range-queries) |
 | `files` | one file per key, plus sidecars `<key>.s3dbrev` and `<key>.s3dblock` | **deprecated, but still the default when `engine` is omitted** |
 
-A directory belongs to one engine; each refuses a directory holding the other's data. To move from `files` to `redb`,
-use [`s3db-local-migrate`](command-line-tools.md#s3db-local-migrate). The `redb` engine creates its database next to
-unrelated files, so a `files` directory copied without its sidecars and `.conf/encryption.json` opens as an empty
-bucket.
+Each engine refuses a directory holding the other's data, so switching needs
+[`s3db-local-migrate`](command-line-tools.md#s3db-local-migrate). Stop every writer before running it, or writes made
+meanwhile can be left behind. With `engine = "redb"` several processes, and several backends in one process, can have
+the directory open and write to it; write transactions take turns. A process running v0.6.3 or older has it to itself:
+whichever comes second, it or this version, gets an error. That also holds between processes of this version where the
+filesystem has no byte-range locks or the directory isn't writable. Reads through a cache can miss another process's
+writes for its TTL.
+`engine = "redb"` doesn't refuse a directory holding unrelated files: it creates its database next to them and never
+shows them. That is also what it takes data of the `files` engine for if all that tells it apart is missing, as in a
+directory copied without the version counters (`<key>.s3dbrev`), the lock files (`<key>.s3dblock`) and
+`.conf/encryption.json`: it opens as an empty bucket, with the files left as they were.
 
 Neither engine is for a directory shared between machines (NFS and the like).
+
+### Version counters of the `files` engine
+
+With `engine = "files"` the version of each object is a number in a file next to it, `<key>.s3dbrev`. An object whose
+number is damaged can't be read or replaced: the error is an `ErrorKind::Corrupt`. The passes over many objects report
+it and go on with the rest, and none takes it for done: `reencrypt` and `scan_key_usage` have it in `unreadable`, so
+`forget_key` refuses; `compat::check` has it in `UnreadableRecords` if it is one of this crate's records, and
+`compat::apply` in `ApplyReport::unmigrated`; `gc::sweep` and `MaintenanceScanner::run` prune nothing of that entry and
+have it in `GcReport::unreadable`, `reindex` in `ReindexReport::unreadable`, and `Blob::sweep_all_orphan_parts` leaves
+the parts of that blob and has it in `SweepReport::unreadable`. Those four calls return `Ok` then: check
+`is_complete()` of what they return. A migration stops there and is resumed by running it again, and a backup isn't
+made without it. To repair it, call `LocalBackend::repair_counters`, or run `s3db-inspect --local <dir> repair-counters
+--apply`. It gives a version that no etag from before has to each object whose number is damaged or missing, repairs
+the bucket's own record (`.s3db-etag-floor.s3dbrev`) and reports what it did. It changes no object, others can go on
+using the bucket, and it never runs by itself. `check_counters`, or the command without `--apply`, only looks. The one
+thing it can't rule out is a version given while the clock was ahead, if the clock was set back since and nothing in
+the bucket shows that version. A delete of that object that wasn't confirmed has to be made again. If the object
+doesn't matter, `Backend::delete` removes it.
+
+What the crate keeps about an entry doesn't stop it from being replaced or deleted when its number is damaged. Without
+the creation time, the version archived doesn't have it. If that very value was archived already, by a write that
+didn't land, that copy stays as it is: `get_version` and `restore` fail with `ErrorKind::Corrupt` until
+`repair_counters` is run. A copy that holds another value, or can't be opened, does stop it, and nothing is lost.
+
+A number above 2^62, which no clock gives, is damage too, with either engine. Its object can be read, replaced and
+deleted, and the next write gives it a number of the clock's again. `repair_counters` does so without a write.
+
+An object without that file, as in a directory copied without them, is read, replaced and deleted like any other. Its
+etag is `unnumbered-` and a hash of its content until the next write gives it a number again. Only a delete of it that
+wasn't confirmed before the number was lost is left undone, since nothing tells whether it was for this version, not
+even once `repair_counters`, a number written by hand or `s3db-local-migrate` has taken the place of the lost one:
+`gc::sweep` counts it in `tombstones_in_doubt`, and `reencrypt` skips the entry as `PendingDelete`. Delete it again if
+it is to go; `GcReport::tombstones_in_doubt` says what to do if it is to stay.
 
 ## Limits
 
@@ -88,30 +128,65 @@ Neither engine is for a directory shared between machines (NFS and the like).
 
 ### MinIO and RustFS (through `s3`)
 
-- At most 255 bytes between two slashes. A longer key fails with `ErrorKind::Refused`.
-- RustFS also refuses empty, `.` and `..` parts and some control characters.
 - MinIO ignores `If-Match` on `DELETE` (seen on RELEASE.2025-10-15); RustFS 1.1.0 honoured it when tried.
-- **MinIO does not list a key that lies below another object's key.** With entries `par` and `par.json/kid` in one
-  collection, listings leave out the second, and so do backups, migrations and `reencrypt`. On a store that does this
-  a new name with a part before a `/` that ends in `.json`, or in the suffix of the collection, is refused
-  (`ErrorKind::Refused`), and `forget_key` always refuses, since an earlier version may have stored one. The drivers
-  find out once, by trying. How to look for hidden entries and what isn't covered:
-  [the README](../../crates/s3db/README.md#keys-on-minio-and-rustfs).
+
+Both take fewer keys than S3: at most 255 bytes between two slashes. s3db allows longer names, so a write under such
+a key fails with `ErrorKind::Refused`: in a `Collection`, for instance, when the last part of the name is over 250
+bytes, since `.json` follows it. The same goes for an index value that ends its key, over 250 bytes under
+`Segment::Raw` or 187 under `Segment::Base64`. The spool doesn't queue a write the server has refused; one queued while
+the server couldn't be reached is later set aside in `rejected` (see [the write
+spool](cache-and-spool.md#write-spool)). RustFS also turns down empty, `.`
+and `..` parts and some control characters.
+
+**MinIO doesn't list a key that lies below another object's key**, although it stores it and reads it back
+(RELEASE.2025-09-07, with one drive and with four). With `par.json` and `par.json/kid.json` in a bucket, whichever is
+written first, every listing leaves out the second. Whatever goes by listings then misses that entry: backups,
+migrations and `reencrypt`, after which `forget_key` used to drop the key it still needs. So on a store that does this:
+
+- **Creating such an entry is refused** (`ErrorKind::Refused`, nothing written): one whose name has a part before a `/`
+  that ends in `.json`, or in the suffix of its collection, such as `par.json/kid`, whether `par` exists or not. That
+  covers `Collection`, `Entity`, `Blob`, the members of a `MultiIndex`, `txn::run`, `run_update` and restores, and also
+  a collection or blob prefix with such a part other than its first, such as `notes/par.json`. Entries already stored
+  can be read, overwritten and deleted, but not restored after that. A backup kept there has such names under the hash
+  of the name.
+- **`forget_key` always refuses**, since nothing can tell whether there is a hidden entry from before. `reencrypt`,
+  backups and migrations log a warning. To drop a key: run `scan_key_usage`, look for hidden entries as below, and call
+  `forget_key_unchecked`.
+
+`s3` and `r2` find out once per backend, the first time such a name is created, or one of those calls is made: they
+write two small objects under `.conf/s3-delete-probe/`, list them and remove them, five requests in all. If that fails,
+so does the creation or `forget_key`. AWS S3 and RustFS list both keys, and nothing changes there.
+
+Only MinIO's disks tell which entries are hidden. This prints their keys; give it the directory of the bucket on every
+drive:
+
+```sh
+find /mnt/drive*/my-bucket -name xl.meta -printf '%P\n' | sed 's|/xl.meta$||' | sort -u |
+  awk '{ seen[$0] } END { for (key in seen) { above = key
+    while (sub("/[^/]*$", "", above)) if (above in seen) { print key; break } } }'
+```
+
+Read each one with the name it has, write it under another, and delete it, all before a key is forgotten.
+
+**Not covered**: keys you write yourself with `Backend::put_cas`, `put_json` or a `WriteCoalescer`, prefixes under
+`.json/` for an index or a `Table`, and a key given to `TxnOp::create` or `UpdateOp::create` for a collection whose
+suffix isn't `.json`. Nor is an entry `par` refused where a `par.json/kid` from an earlier version is, which it hides.
+Don't put a key below `<another key>/`.
 
 ### `files` engine
 
 - A path is a file or a directory, so keys `a` and `a/b` can't both exist.
 - Path components are limited by the filesystem (usually 255 bytes).
-- Versions are kept in `<key>.s3dbrev`. A damaged one makes the object unreadable (`ErrorKind::Corrupt`) until
-  repaired with `LocalBackend::repair_counters` or `s3db-inspect repair-counters --apply`.
+- Versions are kept in `<key>.s3dbrev`: see [version counters](#version-counters-of-the-files-engine).
 - A write whose future is dropped, or whose process dies, is stored whole or not at all. In the second case the old
   value may have a new etag: a `put_cas` with the one from before is then a `Cas::Conflict`, so read again.
 
 ## Conditional deletes
 
 `delete` of an entry or blob is "archive, then delete only if unchanged". The `s3`/`r2` drivers probe once whether the
-endpoint honours `If-Match` on `DELETE` (writing and removing a small object under `.conf/s3-delete-probe/`). Where it
-doesn't:
+endpoint honours `If-Match` on `DELETE`, on the first delete that needs it (writing and removing a small object under
+`.conf/s3-delete-probe/`, so the credentials should have access to that prefix). AWS S3 general purpose buckets honour
+the condition. Where it doesn't:
 
 - What the crate deletes at a key that is used again is replaced, with `If-Match`, by a **marker**: the 20 bytes
   `s3db deleted object` and a newline. That covers entries and blobs (`delete`, `expire_due`, `gc::sweep`), the keys of
@@ -119,6 +194,11 @@ doesn't:
   is never deleted unseen. The `s3`/`r2` drivers take a marker for no object: reads don't find it, listings leave it
   out and a create replaces it.
 - A direct call to `Backend::delete_cas` returns an error and deletes nothing.
+- A delete that v0.7.1 or older had refused there is still owed, and the first `gc::sweep` carries it out unless the
+  entry has been written since. `restore` the name before that to keep it; `list_tombstones` has it as
+  `PurgeState::Pending`.
+- Where `gc::sweep` had to date an archived version itself, having found no record of when it was archived, pruning
+  that version leaves the small record behind, with a warning in the log.
 - What markers cost:
   - They stay until their key is created again: one small object for each entry deleted, each key released, and a lock
     for every key ever given to `run_update`. Such a delete is a `PUT`, and creating over a marker takes two `PUT`s and
@@ -133,7 +213,8 @@ doesn't:
 
 `BackendConfig`, `ResilienceConfig`, `CacheConfig`, `GcConfig`, `ExpiryConfig`, `LsmMaintenanceConfig`,
 `MemoryBudget` and `EncryptionMode` are all `Deserialize`, with any serde format. Durations are integers in
-milliseconds under keys ending in `_ms`. Unknown keys are errors.
+milliseconds under keys ending in `_ms`. A key none of these types knows is an error, not a default, and that includes
+any key next to the flattened backend that your struct doesn't name.
 
 ```rust
 use s3db::{BackendConfig, EncryptionMode, ExpiryConfig, GcConfig, LsmMaintenanceConfig, ResilienceConfig};

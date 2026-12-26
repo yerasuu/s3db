@@ -615,7 +615,7 @@ These compile and then do something else. Check each one that applies.
     under `.conf/s3-delete-probe/`. If that fails, so does what needed to know, except that
     the calls that only warn go on. Other stores aren't affected, apart from those requests.
   - Not covered: keys written directly with `Backend::put_cas`, `put_json` or a
-    `WriteCoalescer`. See "Keys on MinIO and RustFS" in the README.
+    `WriteCoalescer`. See [keys on MinIO and RustFS](docs/wiki/configuration-and-backends.md#minio-and-rustfs-through-s3).
 
 - LSM tables: with two hosts whose clocks disagreed, or a lease holder whose clock was set
   back, an older row could end up over a newer one for good, with both flushes returning

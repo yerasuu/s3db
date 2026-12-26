@@ -11,8 +11,9 @@
 //! Passphrases are not Unicode-normalised: normalise non-ASCII ones (NFC or
 //! NFKC) before passing them, or the same text may derive another key. With
 //! AES-256-GCM, the limit of 2^32 seals per key is counted per process, not
-//! per bucket (see [`cipher::Cipher::seed_nonces_issued`]). The README details
-//! both, and what each object key shows.
+//! per bucket (see [`cipher::Cipher::seed_nonces_issued`]). The wiki page
+//! [encryption and key rotation](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/encryption-and-key-rotation.md)
+//! details both, and what each object key shows.
 //!
 //! [`backend::Backend`] is the storage abstraction every driver implements;
 //! [`cipher::Cipher`]/[`bootstrap`] handle encryption at rest (on unless

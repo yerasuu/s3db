@@ -29,12 +29,13 @@ Before going to production:
 10. [Encryption and key rotation](encryption-and-key-rotation.md)
 11. [Cache, spool and resilience](cache-and-spool.md)
 12. [Backup, restore and migration](backup-restore-migration.md)
+13. [Upgrading from older releases](upgrading-from-older-releases.md)
 
 Reference:
 
-13. [Command-line tools](command-line-tools.md)
-14. [REST browser](rest-browser.md)
-15. [Bucket layout](bucket-layout.md)
+14. [Command-line tools](command-line-tools.md)
+15. [REST browser](rest-browser.md)
+16. [Bucket layout](bucket-layout.md)
 
 ## Three rules that apply everywhere
 

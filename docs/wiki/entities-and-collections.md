@@ -22,6 +22,8 @@ const SETTINGS: Singleton = Singleton::new("settings.json");             // exac
 (`"acme/web"`), subject to the [naming limits](configuration-and-backends.md#all-drivers). `with_hash_prefix` spreads
 keys over several S3 partitions; it changes the keys, so don't add it to a collection that already has entries.
 
+Use `without_history()` for counters and other values rewritten all the time.
+
 ## Create, read, compare-and-swap
 
 ```rust
@@ -80,7 +82,8 @@ USERS.restore::<User>(b, &cipher, "alice").await?;
 USERS.delete_without_archive(b, &cipher, "alice").await?; // for good
 ```
 
-`delete` keeps a copy; it is not erasure. See [history, expiry and GC](history-ttl-gc.md). On stores without
+`delete` keeps a copy; it is not erasure, not even with `without_history()`: after deleting a secret call
+`forget_deleted_history`. See [history, expiry and GC](history-ttl-gc.md). On stores without
 conditional deletes see [that section](configuration-and-backends.md#conditional-deletes).
 
 ## `Singleton`
@@ -142,6 +145,9 @@ Account::delete(b, &cipher, "ana").await?;
 
 - The `Entity` trait gives `get`, `put`, `create_op`, `delete`, `list_keys`, `write_key` and the constant `COLLECTION`.
 - **`put` and `delete` don't maintain indexes.** Claim after writing, release before changing a value or deleting.
+  `release_<field>` leaves a value another entity holds alone and returns `false`; `reindex_<field>` claims the field
+  for every stored entity.
+- `UserIndexes` has to be imported only outside the struct's module.
 - Attributes: `collection` (required), `suffix`, `without_history`; `key` on one field; `index` on any field, with
   `segment` (`"raw"`, `"base64"`, `"hashed"`), `root`, `kind` and `pointer_field`. By default an index lives at
   `<collection>.index/<field>/`.
