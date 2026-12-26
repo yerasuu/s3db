@@ -75,6 +75,7 @@ use crate::collection::{Collection, StoredTimes};
 use crate::error::ErrorKind;
 use crate::payload::{encode, get_cached_record, put_json};
 use crate::record_format::RecordFormat;
+use crate::spool::without_replay;
 use crate::tombstones::{self, Filed};
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
@@ -355,6 +356,16 @@ pub async fn baseline(
     version: u32,
     note: &str,
 ) -> Result<SchemaState> {
+    without_replay(record_baseline(backend, cipher, collection, version, note)).await
+}
+
+async fn record_baseline(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    version: u32,
+    note: &str,
+) -> Result<SchemaState> {
     let key = state_key(collection);
     let (mut state, etag) = get_cached_record::<SchemaState>(backend, &key, cipher).await?;
     if state.version > version {
@@ -406,6 +417,15 @@ pub async fn baseline(
 /// No migration for `version` is unfinished, that entry or its delete can't be
 /// read, or the bookkeeping changed while this ran; nothing was abandoned then.
 pub async fn abandon_migration(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    version: u32,
+) -> Result<InProgress> {
+    without_replay(forget_cursor(backend, cipher, collection, version)).await
+}
+
+async fn forget_cursor(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,
@@ -480,6 +500,24 @@ pub async fn abandon_migration(
 /// [`crate::compat::check`] looks for the signs of one
 /// ([`crate::compat::Issue::MixedEntryFields`]).
 pub async fn migrate_entries<Old, New, F>(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    version: u32,
+    name: &str,
+    transform: F,
+) -> Result<MigrationReport>
+where
+    Old: DeserializeOwned + Default,
+    New: Serialize,
+    F: Fn(Old) -> Result<Rewrite<New>>,
+{
+    // All of it: an entry written late would be in the new shape after `abandon_migration`,
+    // or go through another transform.
+    without_replay(rewrite_entries(backend, cipher, collection, version, name, transform)).await
+}
+
+async fn rewrite_entries<Old, New, F>(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,
@@ -585,6 +623,22 @@ where
 /// newer version of this crate wrote. The way out is the same, and that pass reads
 /// no dates unless a still earlier one is missing too.
 pub async fn migrate_history<Old, New, F>(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    version: u32,
+    name: &str,
+    transform: F,
+) -> Result<MigrationReport>
+where
+    Old: DeserializeOwned + Default,
+    New: Serialize,
+    F: Fn(Old) -> Result<Rewrite<New>>,
+{
+    without_replay(rewrite_history(backend, cipher, collection, version, name, transform)).await
+}
+
+async fn rewrite_history<Old, New, F>(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,

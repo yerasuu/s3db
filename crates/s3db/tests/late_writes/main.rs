@@ -5,3 +5,4 @@ mod bucket;
 mod config;
 mod deletes;
 mod helpers;
+mod migrations;

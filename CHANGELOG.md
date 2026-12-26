@@ -545,6 +545,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
     nothing was deleted landed later, and the next `gc::sweep` deleted the entry.
   - `set_expiry`, `set_ttl`, `clear_expiry` and `expire_due`: an entry was deleted at a
     deadline that had failed to be set.
+  - `migrate::baseline`, `abandon_migration`, `migrate_entries` and `migrate_history`. After an
+    `abandon_migration` that had failed, the next run transformed again the entries already
+    migrated.
 
 ### Backups
 
