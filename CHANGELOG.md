@@ -666,6 +666,14 @@ These compile and then do something else. Check each one that applies.
   - A write in conflict stays pending while the directory has a spool file changed less than
     a minute ago, which may hold the reason.
 
+- A write that returned an error and stayed in the spool no longer lands on a key that has
+  been written or deleted since through any backend that shares the spool directory. It
+  brought back a key that another process had deleted, or one that the caller had written
+  again and somebody then deleted. `recover_pending` drops it and counts it in `resolved`.
+  - Between machines, or processes with other spool directories, a queued creation can still
+    bring back a key deleted in the meantime, in the cases that the documentation of `spool`
+    lists. A queued update can't: it needs the version it was to replace.
+
 - A change of `.conf/encryption.json` that returned an error is no longer applied later.
   `key_rotation::rotate`, `forget_key` and `forget_key_unchecked`,
   `bootstrap::change_passphrase` and `migrate_unwrapped_meta`, and the setup of a new

@@ -9,7 +9,7 @@
 //! - `<SHA-256 of a key>.log`, only for keys with writes that were left queued: one line for
 //!   each, with what it takes to recognise its value in the store.
 
-use super::{PendingWrite, TABLE, WriteSpool};
+use super::{PendingWrite, SpooledBackend, TABLE, WriteSpool};
 use crate::durable_dir;
 use anyhow::{Context, Result, bail};
 use redb::{Database, ReadableTable};
@@ -196,6 +196,17 @@ impl Order {
     /// A number higher than any given before in this directory, by any process.
     pub(super) fn next(&self) -> Result<u64> {
         self.lock()?.next(&self.dir())
+    }
+
+    /// [`Self::next`] if any write to one of `keys` was left queued: only then is there
+    /// something to [settle](Self::settle).
+    pub(super) fn next_if_left(&self, keys: &[String]) -> Result<Option<u64>> {
+        for key in keys {
+            if self.has_left(key)? {
+                return self.next().map(Some);
+            }
+        }
+        Ok(None)
     }
 
     fn has_left(&self, key: &str) -> Result<bool> {
@@ -418,6 +429,33 @@ impl WriteSpool {
         if let Err(e) = self.ordering(move |known| known.settle(&owned, order)).await {
             tracing::warn!(target: "s3db::spool", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "couldn't record that a key has moved on, an older queued write may still be tried on it");
         }
+    }
+}
+
+impl SpooledBackend {
+    /// A number for a change of `key` that isn't queued, taken before it is sent: what is
+    /// queued later isn't older than it. `None` if nothing is queued that it could be newer
+    /// than. A failure is only logged, as such a change can't depend on this directory.
+    pub(super) async fn number_unspooled(&self, key: &str) -> Option<u64> {
+        let keys = [key.to_string()];
+        let numbered = self.spool.ordering(move |order| order.next_if_left(&keys)).await;
+        numbered.unwrap_or_else(|e| {
+            tracing::warn!(target: "s3db::spool", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "couldn't number a write, an older queued one may still be tried on its key");
+            None
+        })
+    }
+
+    /// Makes what any process has queued for `keys` too old to be delivered, for a delete
+    /// that is about to be sent.
+    pub(super) async fn outdate(&self, keys: Vec<String>) -> Result<()> {
+        self.spool
+            .ordering(move |order| {
+                let Some(number) = order.next_if_left(&keys)? else {
+                    return Ok(());
+                };
+                keys.iter().try_for_each(|key| order.settle(key, number))
+            })
+            .await
     }
 }
 

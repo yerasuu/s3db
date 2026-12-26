@@ -108,6 +108,12 @@
 //!   etag is a content hash) and delete a newer value. An `Err` from it leaves
 //!   its outcome to the caller, who re-reads.
 //!
+//! - A write or a delete of a key that the store confirms, through any backend that shares
+//!   the spool directory, makes what was queued for that key before it too old: no sweep
+//!   of any of them delivers it. Not so for what a process that died was sending, until a
+//!   sweep has found it in its file, nor for a write that a sweep of another process is
+//!   sending at that very moment.
+//!
 //! Not every write is spooled. A transaction ([`crate::txn`],
 //! [`crate::txn_update`]) keeps its own record of what to finish or undo, and
 //! its recovery may roll back a write that reported an error: replaying that
@@ -157,7 +163,8 @@
 //!   the history can't be read for a reason that may pass, the creation stays
 //!   queued.
 //!
-//! What it can't rule out: a creation whose outcome stayed unknown (every attempt
+//! What it can't rule out, if whoever deletes the key doesn't share the spool directory: a
+//! creation whose outcome stayed unknown (every attempt
 //! at the remote call failed without an answer and so did the read-back, or the
 //! process died or the call was cancelled mid-request) that did land, and whose
 //! key another process deleted before the next sweep without leaving that version
@@ -189,10 +196,10 @@
 //!
 //! An update has a narrower gap: a replay whose `expected_etag` is a version the
 //! key returns to with the same etag (identical bytes on a content-hashed etag)
-//! applies again, which takes a caller that stores bytes it didn't seal. And a
-//! caller that got an error and retried the write itself may see it applied twice,
-//! once by its retry and once by the replay; that is the delivery guarantee this
-//! module gives.
+//! applies again, which takes a caller that stores bytes it didn't seal. And whoever got an
+//! error has to count with the write landing later. If they retry it through a backend that
+//! shares the directory, whichever lands first keeps the other out; a retry from anywhere
+//! else may find the key taken by the replay, or be deleted and then replaced by it.
 //!
 //! Not run automatically: like [`crate::txn_update::recover_stale_updates`],
 //! calling [`SpooledBackend::recover_pending`] at startup and periodically is the
@@ -1076,10 +1083,15 @@ impl SpooledBackend {
     /// `put_cas` for a write that must not outlive its own call: no intent, only
     /// the read-back that tells a lost reply from a failed write.
     async fn put_unspooled(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        match self.inner.put_cas(key, body.clone(), expected_etag).await {
+        let number = self.number_unspooled(key).await;
+        let outcome = match self.inner.put_cas(key, body.clone(), expected_etag).await {
             Err(_) if self.holds(key, &body).await.unwrap_or(false) => Ok(Cas::Ok),
             outcome => outcome,
+        };
+        if let (Ok(Cas::Ok), Some(number)) = (&outcome, number) {
+            self.spool.settle(key, number).await;
         }
+        outcome
     }
 
     /// Drops this instance's pending intents for every key `doomed` accepts.
@@ -1166,6 +1178,9 @@ impl Backend for SpooledBackend {
             Ok(cas) => {
                 self.spool.clear_intent(&op_id).await?;
                 left.disarm();
+                if cas == Cas::Ok {
+                    self.spool.settle(key, order).await;
+                }
                 Ok(cas)
             }
             // A replay could only be turned down again, or bring back what the caller,
@@ -1181,6 +1196,7 @@ impl Backend for SpooledBackend {
             Err(e) => match self.landed_despite_error(&op_id, key).await {
                 Ok(true) => {
                     left.disarm();
+                    self.spool.settle(key, order).await;
                     Ok(Cas::Ok)
                 }
                 checked => {
@@ -1203,12 +1219,14 @@ impl Backend for SpooledBackend {
     /// this module's doc comment.
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
         self.supersede(|pending| pending == key).await?;
+        self.outdate(vec![key.to_string()]).await?;
         self.inner.delete(key).await
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         let doomed: HashSet<&str> = keys.iter().map(String::as_str).collect();
         self.supersede(|pending| doomed.contains(pending)).await?;
+        self.outdate(keys.to_vec()).await?;
         self.inner.delete_many(keys).await
     }
 
@@ -1217,18 +1235,22 @@ impl Backend for SpooledBackend {
     /// landed — see this module's doc comment. Claims are taken in the
     /// order of the queue, so two of these on one key can't deadlock.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
-        let Some((_, db)) = self.spool.own.get() else {
-            return self.inner.delete_cas(key, expected_etag).await;
-        };
+        let own = self.spool.own.get().map(|(_, db)| db);
         let mut held = Vec::new();
-        for (op_id, pending) in pending_in(Arc::clone(db)).await?.pending {
-            if pending.key == key {
-                held.push(self.spool.claim_waiting(&op_id).await);
+        if let Some(db) = own {
+            for (op_id, pending) in pending_in(Arc::clone(db)).await?.pending {
+                if pending.key == key {
+                    held.push((db, self.spool.claim_waiting(&op_id).await));
+                }
             }
         }
+        let number = self.number_unspooled(key).await;
         let outcome = self.inner.delete_cas(key, expected_etag).await?;
         if outcome == Cas::Ok {
-            for claim in &held {
+            if let Some(number) = number {
+                self.spool.settle(key, number).await;
+            }
+            for (db, claim) in &held {
                 clear_intent_in(Arc::clone(db), claim.op_id.clone()).await?;
             }
         }

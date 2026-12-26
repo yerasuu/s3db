@@ -85,7 +85,9 @@ let spool = SpooledBackend::new(raw.clone(), "data/spool");
 let report: RecoveryReport = spool.recover_pending().await?;
 ```
 
-- Delivery is at least once: if you got an error and retried yourself, the value may be applied twice.
+- **An error doesn't mean that the write won't land**: a later `recover_pending` may still deliver it.
+- It is dropped if the key has been written or deleted since through any backend that shares the spool directory. If
+  that was done from elsewhere, an update is still safe, but a queued creation can bring back a key deleted meanwhile.
 - Of several writes queued for one key, the last one asked for stays, also between processes that share the directory
   and after a restart. The `order` directory in the spool keeps track: don't delete it while anything is queued.
 - A queued write never replaces what somebody else stored meanwhile: it is dropped, with a warning in the log.
