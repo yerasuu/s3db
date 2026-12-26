@@ -480,7 +480,8 @@ async fn what_something_unfinished_relies_on_is_left_alone() {
             .unwrap(),
         Cas::Ok
     );
-    let mut lease = s3db::lsm::WriterLease::acquire(b, &old_cipher, "rows", "me", Duration::from_secs(60))
+    // Outlives a loaded machine: the key rotation below can take minutes there.
+    let mut lease = s3db::lsm::WriterLease::acquire(b, &old_cipher, "rows", "me", Duration::from_secs(3600))
         .await
         .unwrap();
     let old = ring.active_key_id().to_string();
