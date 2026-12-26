@@ -126,7 +126,3 @@ let ready = probe.ready().await;
 `WriteCoalescer::write_confirmed` answers all the calls for a key within the window with one `put_cas` of the last
 value, so call it from several tasks at once: a loop that awaits each call joins nothing. After an error the value may
 have been stored (only the reply was lost), and is never stored later.
-
-`WriteCoalescer::write` is deprecated. It returns before anything is stored, loses the value if the process dies, and
-overwrites what other processes stored, however much newer. If you still use it, call `flush_all` before exiting and
-don't exit on its error.

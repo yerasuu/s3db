@@ -181,6 +181,9 @@ to the struct, with its visibility and named after it: `UserIndexes` for `User`.
 - `delete_object` returns `Result<DeleteOutcome>`. After `delete_object(...).await?` the
   key can still be there: it is gone if the outcome's `confirmed` equals its `attempted`
   (`.ensure_complete()?` turns the other case into an error).
+- `WriteCoalescer::write` and `flush` are gone. `coalescer.write(key, value)` becomes
+  `coalescer.write_confirmed(key, value).await?`, which waits for the value to be stored
+  and returns a `Cas` to look at. Nothing is left to flush before exiting. See Security.
 
 **Indexes and atomic writes**
 
@@ -739,14 +742,12 @@ These compile and then do something else. Check each one that applies.
   - Not covered: a `Backend` of your own that doesn't implement `delete_cas`, and deletes
     of entries and blobs under `allow_unconditional_delete`, which accepts that loss.
 
-- `WriteCoalescer::write` returns before anything is stored: the value is lost if the process
-  dies first, and its flush overwrites what other processes stored, however much newer. It
-  still does, and is now deprecated. Use `WriteCoalescer::write_confirmed`, which returns once
-  the store has the value, or a newer one written through the same coalescer, and otherwise
-  gives an error or, if somebody else wrote to the key meanwhile, `Cas::Conflict` with theirs
-  left in place. It takes the same two requests for all the calls within `flush_interval`.
-  - `WriteCoalescer::flush_all` stores everything `write` left pending, for whoever still
-    uses it, and fails if any of it couldn't be stored. There was only `flush`, key by key.
+- `WriteCoalescer::write` returned before anything was stored: the value was lost if the
+  process died first, and its flush overwrote what other processes had stored, however much
+  newer. It is gone, and so is `flush`. `WriteCoalescer::write_confirmed` returns once the
+  store has the value, or a newer one written through the same coalescer, and otherwise gives
+  an error or, if somebody else wrote to the key meanwhile, `Cas::Conflict` with theirs left
+  in place. It takes the same two requests for all the calls within `flush_interval`.
 
 ### Backups
 

@@ -10,7 +10,7 @@ use s3db::migrate::{Rewrite, abandon_migration, migrate_entries};
 use s3db::ttl::{clear_expiry, set_expiry};
 use s3db::{
     Backend, Blob, Cas, Cipher, Collection, DeleteOutcome, ErrorKind, IndexHasher, MultiIndex, SecondaryIndex, Segment,
-    ShardedIndex, Table, TableConfig, Update, WriteCoalescer, WriterAccess,
+    ShardedIndex, Table, TableConfig, Update, WriterAccess,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -200,17 +200,6 @@ async fn a_collection_backup_that_is_overtaken_is_a_conflict() {
     )
     .await;
     assert_conflict(backup);
-}
-
-#[tokio::test]
-#[allow(deprecated)] // `write` still has to keep what it promises
-async fn a_coalesced_write_that_loses_every_flush_is_a_conflict() {
-    let dir = tempfile::tempdir().unwrap();
-    let (backend, _) = busy(dir.path());
-    backend.lose(Lose::Puts, "k");
-    let coalescer = WriteCoalescer::new(backend.clone(), Duration::from_secs(3600));
-    coalescer.write("k".into(), b"v".to_vec());
-    assert_conflict(coalescer.flush("k").await);
 }
 
 #[tokio::test]

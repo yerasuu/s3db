@@ -4,12 +4,11 @@
 #![allow(deprecated)]
 
 use anyhow::Result;
+use s3db::backend::permanent;
 use s3db::backup::{
     BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
 };
-use s3db::{
-    Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, SpooledBackend, WriteCoalescer,
-};
+use s3db::{Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, SpooledBackend};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -62,7 +61,7 @@ impl Backend for Refusing {
     }
     async fn put_cas(&self, key: &str, _: Vec<u8>, _: Option<&str>) -> Result<Cas> {
         let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{key} refused"));
-        Err(anyhow::Error::from(io).context(format!("writing {key}")))
+        Err(permanent(anyhow::Error::from(io).context(format!("writing {key}"))))
     }
     async fn delete(&self, _: &str) -> Result<DeleteOutcome> {
         unimplemented!("not used")
@@ -86,16 +85,17 @@ impl Backend for Refusing {
     }
 }
 
-#[tokio::test(start_paused = true)]
-#[allow(deprecated)] // `WriteCoalescer::write` is what logs a failure nobody is told of
+#[tokio::test]
 async fn warnings_name_the_area_of_a_key_but_never_the_key() {
     let capture = Capture::default();
     let _guard = tracing::subscriber::set_default(capture.clone());
 
-    // A background flush that fails.
-    let coalescer = WriteCoalescer::new(Arc::new(Refusing), Duration::from_millis(1));
-    coalescer.write("people/alice@example.com".to_string(), b"v".to_vec());
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    // A queued write that the store turns down again.
+    let spool = tempfile::tempdir().unwrap();
+    let spooled = SpooledBackend::new(Arc::new(Refusing), spool.path());
+    let key = "people/alice@example.com";
+    assert!(spooled.put_cas(key, b"v".to_vec(), None).await.is_err());
+    assert_eq!(spooled.recover_pending().await.unwrap().still_pending, 1);
 
     // A delete the local driver can only report as unconfirmed: a directory
     // sits where the object's file was.
@@ -120,8 +120,8 @@ async fn warnings_name_the_area_of_a_key_but_never_the_key() {
         assert!(!line.contains("alice"), "a key reached the log: {line}");
     }
     let has = |parts: [&str; 2]| reported.iter().any(|line| parts.iter().all(|part| line.contains(part)));
-    assert!(has(["flush failed", "key=people/#"]), "{reported:?}");
-    assert!(has(["flush failed", "permission denied"]), "{reported:?}");
+    assert!(has(["pending write rejected", "people/#"]), "{reported:?}");
+    assert!(has(["pending write rejected", "permission denied"]), "{reported:?}");
     assert!(has(["couldn't delete key", "key=repos/#"]), "{reported:?}");
     // Debug level is opted into, and keeps what is needed to find the cause.
     assert!(
