@@ -6,6 +6,7 @@ mod blob;
 mod blob_generation;
 mod coalescer;
 mod collection_delete;
+mod deleted_history;
 mod error_kinds;
 mod exhaustion;
 mod faulty;

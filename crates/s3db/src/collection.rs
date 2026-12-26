@@ -2317,6 +2317,89 @@ impl Collection {
             .collect())
     }
 
+    /// Every name with archived versions and no entry, sorted: what is left of entries
+    /// that were deleted or expired, for as long as their versions are kept. It goes by
+    /// the names of the objects and opens none.
+    ///
+    /// [`Self::list_tombstones`] gives the deletes themselves, which also has those with
+    /// nothing archived.
+    pub async fn list_deleted_names(&self, backend: &dyn Backend) -> Result<Vec<String>> {
+        let deleted = self.deleted_names(backend, |object| !object.is_timestamp).await?;
+        Ok(deleted.into_iter().collect())
+    }
+
+    /// The names without an entry that have an object under `.history/` that `counts`.
+    async fn deleted_names(
+        &self,
+        backend: &dyn Backend,
+        counts: impl Fn(&HistoryObject) -> bool,
+    ) -> Result<BTreeSet<String>> {
+        let archived = list_all_keys(backend, &format!("{}/.history/", self.prefix)).await?;
+        let mut names: BTreeSet<String> = archived
+            .iter()
+            .filter_map(|key| self.history_object(key))
+            .filter(counts)
+            .map(|object| object.name.to_string())
+            .collect();
+        // Listed last, or an entry created and overwritten in between would pass for a
+        // deleted one.
+        if !names.is_empty() {
+            for live in self.list_names(backend).await? {
+                names.remove(&live);
+            }
+        }
+        Ok(names)
+    }
+
+    /// Removes for good the archived versions of every entry that isn't there any more,
+    /// and the records of when they were archived. Returns how many versions it removed.
+    ///
+    /// [`Self::delete`] archives what it deletes, also [`Self::without_history`], so a
+    /// secret outlives the delete of its entry: call this after deleting one. It looks at
+    /// all the names, not only the last one deleted, so what a failed call left behind goes
+    /// with the next.
+    ///
+    /// None of those entries can be restored afterwards, and an open
+    /// [`crate::snapshot::ReadSnapshot`] no longer sees them. The versions of an entry that
+    /// is there stay, those of an earlier life of its name included:
+    /// [`Self::forget_history_version`] removes them one by one. Safe beside other writers:
+    /// if a name is created again meanwhile, nothing archived since is removed.
+    ///
+    /// ```
+    /// use s3db::{Backend, Cipher, Collection};
+    ///
+    /// const TOKENS: Collection = Collection::new("tokens").without_history();
+    ///
+    /// /// Leaves no copy of the token.
+    /// async fn revoke(backend: &dyn Backend, cipher: &Cipher, id: &str) -> anyhow::Result<()> {
+    ///     TOKENS.delete(backend, cipher, id).await?;
+    ///     TOKENS.forget_deleted_history(backend).await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// When the store can't be listed, or doesn't confirm a delete: that version may still
+    /// be there, and so are the ones it hadn't got to. Call it again.
+    pub async fn forget_deleted_history(&self, backend: &dyn Backend) -> Result<usize> {
+        let mut forgotten = 0;
+        // A time without its version too: no entry of that name is left to need it.
+        for name in self.deleted_names(backend, |_| true).await? {
+            let history = self.list_history(backend, &name).await?;
+            // In this order. Without an entry now, all the versions just listed are of a
+            // deleted one, whereas one created since the names were listed may have had
+            // some of them archived.
+            if object_exists(backend, &self.key(&name)?).await? {
+                continue;
+            }
+            for version in history.versions.iter().chain(&history.orphan_times) {
+                forgotten += usize::from(self.forget_history_version(backend, &name, version).await?);
+            }
+        }
+        Ok(forgotten)
+    }
+
     /// Every archived etag for `name`, sorted. One ending in `.2`, `.3` and so
     /// on is an older value that had the same etag as a later one. There is deliberately no
     /// "rollback" method — restoring an old version is just [`Self::get_version`]
