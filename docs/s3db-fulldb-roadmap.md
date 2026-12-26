@@ -9,6 +9,11 @@
 > unless the caller opts out when opening it (`lsm/lease.rs`); other processes use
 > `Table::open_read_only` and see only what has been flushed.
 >
+> The scope has since been widened (any workload, no acknowledged write lost,
+> no disorder, multi-writer and cross-table transactions open to revision):
+> see [Parte 2: alcance ampliado](#parte-2-alcance-ampliado) at the end. What
+> follows here is kept as history.
+>
 > Restricción que se mantiene, sin negociar: **solo object storage
 > S3-compatible como primitivo, sin daemon de coordinación, un binario**
 > (heredado de gitquarry, donde nació el crate). Nada acá agrega un proceso
@@ -353,3 +358,573 @@ rango) y dependen de 1-2. 6 es independiente, se puede hacer en paralelo
 a 3-5. 7 es independiente de todo lo anterior (toca `s3db-crypto`, no el
 motor LSM) — se puede hacer en cualquier momento, incluso primero. 8 al
 final, condicionado a uso real.
+
+---
+
+# Parte 2: alcance ampliado
+
+> **Estado: propuesta, sin implementar.** Escrita el 2026-12-26 sobre el árbol de `develop` en `4becd818` (v0.8.0).
+> Es un documento para decidir: nada de lo que sigue está construido ni medido. Donde hay un número, se dice de dónde
+> sale; los que son estimación lo dicen. Las decisiones que tiene que tomar el dueño están en la
+> [sección 15](#15-decisiones-abiertas-para-el-dueño).
+
+## 1. Qué se pide ahora
+
+Tres requisitos, que sustituyen al «fuera de alcance» de la parte 1:
+
+1. `s3db` tiene que servir como base de datos para cualquier tipo de trabajo, con una sola condición: que el backend
+   sea S3, R2 o local (`files`, `redb`). Sigue sin haber servicio de coordinación ni proceso aparte.
+2. Sea cual sea la velocidad de lectura y de escritura, no se pierde ningún dato. Lo que se pide escribir queda
+   escrito, o quien lo pidió recibe un error. Nada desaparece por el camino sin avisar.
+3. Los datos no se desordenan. El orden lo da la posición en el registro de commits, nunca un reloj. Un lector ve un
+   prefijo de ese orden. Las escrituras de un mismo escritor conservan su orden. Un reintento o una recuperación
+   nunca ponen algo viejo encima de algo nuevo.
+
+El escritor único por tabla y la falta de transacciones entre tablas quedan, por tanto, abiertos a revisión.
+
+## 2. Las garantías, dichas con precisión
+
+**G1. Durabilidad antes de confirmar.** `commit` devuelve `Ok` solo cuando el registro del commit está almacenado en
+el backend de forma duradera. En S3 y R2 eso es la respuesta `200` a un `PUT` condicional; en `files`, el `fsync` del
+fichero y de su directorio; en `redb`, su transacción con durabilidad inmediata. Ningún componente confirma desde un
+búfer en memoria ni desde un fichero local cuando el backend es remoto.
+
+**G2. Tres resultados, ninguno silencioso.** Toda petición de escritura acaba en uno de estos:
+
+| Resultado | Qué significa | Qué hace quien llama |
+|---|---|---|
+| `Ok(posición)` | Está en el registro, en esa posición, y lo verá todo lector cuyo prefijo la alcance | Nada |
+| `Err` definitivo (`Conflict`, `Overloaded`, `Unavailable`, `InvalidInput`…) | No se escribió y no se escribirá nunca | Decide si lo repite |
+| `Err(Unknown)` | El backend no contestó a tiempo. Puede haberse escrito o no | Lo repite con la misma clave de idempotencia, o pregunta por ella |
+
+El tercer caso no se puede eliminar: si el almacén no contesta, nadie sabe qué pasó con la petición. Lo que sí hace el
+diseño es acotarlo (sección 5.4): se resuelve solo en cuanto el almacén vuelve a contestar, y una petición con
+resultado desconocido nunca se aplica dos veces ni aparece más tarde en otra posición.
+
+**G3. Orden total sin relojes.** Cada commit tiene una posición (LSN, un entero que crece de uno en uno). Dentro de un
+commit, cada operación tiene su índice. El orden de todo dato es `(LSN, índice)`. Ningún reloj de pared participa en
+decidir qué es más nuevo, quién puede escribir o qué es válido.
+
+**G4. Los lectores ven un prefijo.** Una lectura se hace sobre una instantánea `n`: ve exactamente los commits con
+LSN ≤ `n`, todos y completos. Un mismo manejador nunca retrocede. Si lo que necesita para leer esa instantánea ya no
+existe, recibe un error (`SnapshotTooOld`), nunca un resultado mezclado.
+
+**G5. Orden por escritor.** Dos escrituras enviadas en orden por el mismo escritor reciben posiciones en ese orden.
+Si la primera falla dentro de una sesión ordenada, las que ya estaban enviadas detrás fallan también.
+
+**G6. Lo viejo no pisa lo nuevo.** No hay ningún camino que escriba datos sin pasar por la cola del registro: ni un
+reintento, ni una recuperación tras caída, ni un proceso que estuvo parado. Un proceso con una vista antigua no puede
+escribir hasta ponerse al día, y eso lo impone el almacén, no su reloj.
+
+### 2.1 Lo que no cubren
+
+- La pérdida del propio almacén. En local, un solo disco no tiene redundancia: G1 vale mientras el disco conserve lo
+  que confirmó con `fsync`. En S3, la documentación dice «If a PUT request is successful, your data is safely stored»
+  ([modelo de consistencia](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel)).
+- Quien puede escribir en el bucket por fuera de `s3db`. Con cifrado activo, un objeto falsificado no abre (AEAD) y
+  se detecta; borrar objetos se detecta como hueco, pero no se puede impedir. Con cifrado desactivado no hay
+  integridad frente a esa persona.
+- La cola local opcional (sección 9.4) da una garantía distinta, más débil, y por eso tiene otro nombre en la API.
+
+### 2.2 Qué da cada backend
+
+Leído el 2026-12-26 en la documentación oficial. Las páginas de R2 las leí a través de un extracto automático:
+conviene abrir el enlace antes de fijar un número en código.
+
+| Propiedad | S3 (bucket de uso general) | R2 | `files` / `redb` |
+|---|---|---|---|
+| Crear solo si no existe | `If-None-Match: *` en `PutObject`, `CompleteMultipartUpload`, `CopyObject`; `412` si existe; ante peticiones simultáneas «the first write operation to finish succeeds» [1] | `If-None-Match` implementado en `PutObject` y `CompleteMultipartUpload`; las cabeceras condicionales «are evaluated atomically against the committed bucket state» [6] | `flock` por clave en `files` (`local/files.rs:1085-1124`); transacción en `redb` |
+| Sustituir solo si no cambió | `If-Match: <etag>`; `412` si no coincide, `409` con peticiones simultáneas, `404` si se borró entre medias [1] | `If-Match` implementado en `PutObject` [6] | Igual que arriba |
+| Borrado condicional | `If-Match` en `DeleteObject` y `DeleteObjects` [2] | No figura en la tabla de `DeleteObject` [6]; el código ya lo sondea (`s3.rs:662-690`) | Sí |
+| Consistencia | Lectura tras escritura fuerte para `PUT` y `DELETE`, también en los listados; «Updates to a single key are atomic» [3] | Lectura tras escritura, borrados y listados fuertemente consistentes por la API S3; no por un dominio con caché [5] | La del sistema de ficheros local |
+| Atomicidad entre claves | No hay: «There is no way to make atomic updates across keys» [3] | No documentada | `redb` sí; `files` no |
+| Ritmo de escritura | Al menos 3 500 `PUT/COPY/POST/DELETE` por segundo y prefijo particionado; `503 Slow Down` mientras escala [4] | **Una escritura por segundo sobre la misma clave**; más devuelve `429` [7]. No encontré un límite por prefijo | Lo que dé el disco |
+| Ritmo de lectura | Al menos 11 000 `GET/HEAD` por segundo y prefijo según la página hoy [4] (este repositorio cita 5 500 en `docs/s3db.md`; la página ha cambiado o la cifra era otra) | No encontré cifra | — |
+| Latencia | «roughly 100–200 milliseconds» para objetos pequeños, como algo alcanzable, no como compromiso [4]; recomienda tiempos de espera cortos y reintentos [8] | No encontré cifra documentada | Un `fsync` |
+
+[1] <https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html>
+[2] <https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-deletes.html>
+[3] <https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel>
+[4] <https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html>
+[5] <https://developers.cloudflare.com/r2/reference/consistency/>
+[6] <https://developers.cloudflare.com/r2/api/s3/api/>
+[7] <https://developers.cloudflare.com/r2/platform/limits/>
+[8] <https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance-guidelines.html>
+
+Tres consecuencias que condicionan todo el diseño:
+
+- **No hay atomicidad entre claves.** Un commit que toque varias tablas solo puede ser atómico si es *un* objeto.
+- **En R2 una clave no admite más de una escritura por segundo.** Un diseño cuyo punto de commit sea reescribir
+  siempre el mismo objeto (como hoy `MANIFEST.json`) no pasa de un commit por segundo en R2. El punto de commit tiene
+  que ser *crear una clave nueva cada vez*.
+- **Un commit duradero cuesta al menos un `PUT`.** En S3 eso son del orden de 100–200 ms según su propia
+  documentación. Ningún diseño sobre S3 o R2 sin otro servicio baja de ahí.
+
+## 3. Lo que hoy no cumple
+
+Cada punto cita el código de `develop`. Casi todos están documentados como límites conocidos; con los requisitos
+nuevos pasan a ser incumplimientos.
+
+### 3.1 Contra G1 y G2 (no perder, no callar)
+
+| # | Qué pasa hoy | Dónde |
+|---|---|---|
+| 1 | `Table::put` confirma cuando el registro **local** está en disco. La fila llega al bucket en el siguiente `flush`. Si se pierde la máquina, se pierden filas confirmadas | `lsm/table.rs:612-655`, `lsm/wal.rs:1-16` |
+| 2 | Filas confirmadas por un escritor al que otro sustituyó se rechazan al publicar y al reabrir. Quedan solo en el fichero local, y recuperarlas es manual (`Table::read_log`) | `lsm/table.rs:1088-1094`, `1233-1275` |
+| 3 | El registro local no distingue la pérdida de su último registro si además se fue la luz, ni un fichero vaciado o sustituido por una copia vieja. `accept_lost_records` abre aunque falten | `lsm/wal.rs:35-39`, `lsm/table.rs:81-88` |
+| 4 | `WriteCoalescer::write` vuelve antes de almacenar. El valor se pierde con el proceso | `coalescer.rs:19-23` |
+| 5 | Con el spool, un `put_cas` puede devolver `Err` y la escritura quedar encolada y aplicarse más tarde. Un error no significa «no se escribió», y quien reintenta por su cuenta puede verla aplicada dos veces. La entrega depende de que la aplicación llame a `recover_pending` | `spool.rs:15-17`, `169-175`, `959-1001` |
+| 6 | En almacenes sin borrado condicional (R2), deshacer un `txn::run` lee la clave y luego la borra. Lo que se haya escrito entre medias, por ejemplo el reintento del mismo lote, se borra | `txn.rs:66`, `663-690`, `docs/wiki/transactions.md:65-68` |
+| 7 | Las tablas LSM no entran en las copias de seguridad | `docs/wiki/lsm-tables.md:13` |
+| 8 | No hay contrapresión. La memtable crece sin límite si los `flush` fallan, y no encontré tope al número de escrituras encoladas en el spool | `lsm/table.rs:953-957`, `lsm/maintenance.rs` |
+
+### 3.2 Contra G3 a G6 (orden)
+
+| # | Qué pasa hoy | Dónde |
+|---|---|---|
+| 9 | Las filas no llevan número de secuencia. La edad de una fila es el orden en que su SSTable entró en el manifest. Con dos escritores, el valor viejo puede ganar para siempre | `lsm/lease.rs:8-20`, `lsm/manifest.rs:95-97` |
+| 10 | El arrendamiento del escritor caduca según el reloj de cada máquina y las generaciones siguen al reloj de pared. No es una barrera: entre que caduca y que su dueño se entera, este sigue escribiendo | `lsm/lease.rs:44-54`, `73-82`, `153-161` |
+| 11 | Un escritor `SingleProcess` sustituido cuyo `flush` llega antes que el primero del nuevo no se detecta | `lsm/lease.rs:67-71` |
+| 12 | El spool puede volver a crear una clave que otro proceso borró: la creación de resultado desconocido se repite y encuentra la clave libre. Ni la lápida lo resuelve, porque su hora es del reloj de quien borró | `spool.rs:136-160` |
+| 13 | `run_update` no está aislado de las escrituras sueltas, y un proceso parado puede volver a crear una clave ya borrada. Su seguridad depende de que `max_age` supere la pausa más larga de un proceso vivo: una suposición de tiempo | `txn_update.rs:39-46`, `61-67` |
+| 14 | Historial, lápidas e instantáneas de `Collection` se ordenan por `now_ms()` de quien escribió. `ReadSnapshot` no es MVCC y no es atómico entre entidades | `collection.rs:704`, `963`, `1486`; `snapshot.rs:1-9` |
+| 15 | `SecondaryLsmIndex` es otra tabla, con su propio registro y su propio escritor. No se mantiene sola, y una caída entre las dos escrituras deja índice y tabla distintos | `lsm/secondary_index.rs:1-12`, `docs/wiki/lsm-tables.md:87-88` |
+| 16 | Un `scan` es coherente dentro de una llamada. Entre dos llamadas no hay instantánea que fijar | `lsm/table.rs:789-790` |
+| 17 | `WriteCoalescer` es «el último gana» también sobre lo que almacenaron otros procesos | `coalescer.rs:27-28` |
+
+### 3.3 Escala
+
+| # | Qué pasa hoy | Dónde |
+|---|---|---|
+| 18 | La compactación lee todas las SSTables enteras a memoria y las funde en un `BTreeMap`. Cada pasada reescribe la tabla completa | `lsm/compactor.rs:162-195` |
+| 19 | El manifest es un objeto de 256 KiB como mucho: unas mil SSTables con claves cortas, quince con claves de 4 KiB | `lsm/manifest.rs:9-15` |
+| 20 | `scan` devuelve un `Vec` con todo el resultado | `lsm/table.rs:785`, `896-931` |
+| 21 | Cada `get` vuelve a leer el manifest y el pie de cada SSTable candidata | `lsm/table.rs:720-725`, `1306-1310` |
+| 22 | Cada `put` hace su `fsync` con el cerrojo de estado cogido. No hay commit en grupo | `lsm/table.rs:648-655`, `lsm/wal.rs:719-740` |
+| 23 | `MANIFEST.json` y `WRITER-LEASE.json` se reescriben siempre en la misma clave. En R2 eso limita a una publicación por segundo, y `flush_even_if_small` con un temporizador corto recibiría `429` | `lsm/manifest.rs:109-111`, `lsm/lease.rs:98-100` |
+
+Lo que sí está bien resuelto y se conserva: los bloques sellados por separado, el filtro de Bloom con formato fijo,
+las estadísticas por columna, la capa de reintentos que confirma su propia escritura comparando el cuerpo
+(`resilience.rs:593-624`), y la batería de fallos de almacenamiento en `tests/storage_faults/`.
+
+## 4. La idea central
+
+Una **base de datos** es un prefijo del bucket con **un único registro de commits**. Todas sus tablas, colecciones e
+índices comparten ese registro.
+
+- Un commit es **un objeto** que se crea con `If-None-Match: *` en la clave `log/<LSN>`. Como es un solo objeto, es
+  atómico aunque toque muchas tablas. Como la clave es nueva cada vez, el límite de R2 por clave no aplica.
+- La posición en el registro es el orden. No hay otra fuente de orden.
+- Quien quiere escribir tiene que crear exactamente la clave siguiente a la última. Si ya existe, recibe `412`: otro
+  llegó antes, y tiene que leerlo antes de volver a intentarlo. Eso es la barrera, y la comprueba el almacén en cada
+  commit.
+- Todo lo demás (SSTables, puntos de control, índices) se deriva del registro y se puede reconstruir desde él.
+
+Es el patrón de Delta Lake y de los WAL sobre almacén de objetos, adaptado a que aquí no puede haber otro servicio.
+SlateDB resuelve un problema parecido con manifests numerados y un WAL en el bucket, pero su diseño declara como
+objetivo «a single writer, multiple readers, and a single compactor»
+(<https://slatedb.io/rfcs/0001-manifest/>), y devuelve la escritura antes de que sea duradera salvo que se espere a
+`await_durable` (<https://slatedb.io/docs/design/writes/>).
+
+## 5. El registro de commits
+
+### 5.1 Qué hay en el bucket
+
+```
+<raíz>/FORMAT          se crea una vez: versión de formato, identificador aleatorio de la base, opciones fijas
+<raíz>/log/<LSN>       un registro de commit por posición (LSN: 20 dígitos con ceros a la izquierda)
+<raíz>/ckpt/<LSN>      punto de control: el estado del catálogo tras aplicar los commits hasta ese LSN
+<raíz>/sst/<id>.sst    datos ordenados e inmutables; <id> aleatorio
+<raíz>/blob/<id>       partes de valores grandes
+```
+
+Un registro de commit va sellado con la clave como AAD, igual que hoy, y contiene: versión de formato, identificador
+de la base, su LSN, el resumen criptográfico del registro anterior, y una lista de transacciones. Cada transacción
+lleva un identificador aleatorio y sus operaciones: `put`, `delete`, cambios de catálogo (crear tabla o índice),
+ediciones de versión (una compactación cambia unas SSTables por otras) y marcas de recogida de basura.
+
+Los datos de un commit pequeño van **dentro** del registro: un commit es un `PUT`. Por encima de un umbral (64 KiB es
+el valor de partida, a ajustar con medidas), los datos se suben antes como un objeto aparte y el registro solo lo
+nombra: así, si se pierde la carrera por la posición, repetir el intento cuesta un objeto pequeño.
+
+### 5.2 Escribir: commit en grupo
+
+Cada proceso tiene **un** confirmador. Las transacciones listas entran en su cola. El confirmador:
+
+1. Espera a lo sumo unos milisegundos (el *linger*, configurable; 5–20 ms de partida) o hasta llenar un lote.
+2. Valida cada transacción contra lo que el registro ha recibido desde su instantánea (sección 6).
+3. Sella un registro con todo el lote, en el orden de la cola.
+4. Lo crea en `log/<última+1>` con `If-None-Match: *`.
+5. Con `200`: confirma a todos los que esperan, cada uno con su posición.
+6. Con `412`: otro proceso ganó esa posición. Lee su registro, vuelve a validar el lote contra él, da `Conflict` a las
+   transacciones que chocan y repite desde 3 con las demás, **antes** que cualquier transacción llegada después.
+
+Solo hay un `PUT` de registro en vuelo por proceso, porque la posición siguiente depende de que la anterior exista.
+El rendimiento sale de que cada registro lleva muchas transacciones, no de enviar muchos registros.
+
+### 5.3 Varios escritores
+
+Cualquier número de procesos puede escribir en la misma base. No hay líder ni arrendamiento: la exclusión la da el
+almacén al rechazar la segunda creación de una clave. Un proceso que estuvo parado (una pausa de la máquina virtual,
+la red cortada) y vuelve con una vista antigua intenta crear una clave que ya existe y recibe `412`. No puede escribir
+en ningún otro sitio. Esto no depende de ningún reloj.
+
+El coste: con `W` procesos escribiendo a la vez, cada ronda la gana uno y los demás repiten. El registro avanza a un
+commit por ida y vuelta al almacén, sea cual sea `W`, y la latencia de cada proceso crece con `W`. Es adecuado para
+unos pocos procesos escritores. Para muchos, la respuesta es repartir en varias bases o concentrar la escritura.
+
+### 5.4 El resultado desconocido
+
+Si el `PUT` del paso 4 no recibe respuesta, el confirmador **repite el mismo `PUT`, con los mismos bytes, en la misma
+clave**. Solo puede pasar una de dos cosas:
+
+- `200`: se creó ahora. Si el primer envío llega después, recibe `412` y no hace nada.
+- `412`: lee la clave. Si el registro es el suyo (mismo identificador), el primer envío había llegado: confirma. Si
+  es de otro, perdió la carrera: sigue por el paso 6.
+
+Mientras no sepa cuál de las dos, no avanza a otra posición. Por eso una transacción nunca queda aplicada dos veces y
+nunca aparece más tarde en una posición distinta. Si se agota el plazo de quien llama, este recibe `Err(Unknown)`, y
+el confirmador sigue resolviendo esa posición antes de aceptar nada más. Las transacciones que aún estaban en cola
+reciben `Unavailable`, que es definitivo: no se enviaron.
+
+Si el proceso muere con un `PUT` en vuelo, ese registro puede llegar a crearse o no. Si se crea, es un commit válido,
+en su posición, que nadie confirmó a quien lo pidió. Para ese caso está la **clave de idempotencia**: quien llama
+puede dar una a su transacción; se guarda como fila de una tabla de sistema, creada en la misma transacción con la
+condición de no existir. Repetir la transacción con la misma clave devuelve «ya se aplicó, en la posición tal» en vez
+de aplicarla otra vez. Las claves caducan por distancia en el registro, no por tiempo.
+
+### 5.5 Recortar el registro sin abrir un hueco
+
+Los datos de un registro acaban compactados en SSTables, y entonces el registro sobra. Pero **borrar una clave la
+vuelve a dejar libre**: un proceso muy atrasado podría crearla, recibir `200`, confirmar a su cliente, y nadie leería
+nunca ese registro. Sería una pérdida silenciosa, justo lo que G2 prohíbe.
+
+Por eso un registro compactado no se borra: se **sustituye por un resto** de unas decenas de bytes, con `PUT` e
+`If-Match` sobre su etag. La clave sigue ocupada para siempre y el proceso atrasado sigue recibiendo `412`. La
+sustitución la hace el mantenimiento, fuera del camino del commit, mucho después de la creación (no choca con el
+límite de R2).
+
+El coste es un objeto pequeño permanente por registro de commit y un `PUT` más por registro, en segundo plano. A un
+commit por segundo sostenido son unos 31 millones de objetos al año. Los lectores no listan `log/`, así que el número
+no afecta a las lecturas. La alternativa (comprobar después de cada commit que la posición no estaba recortada) añade
+una ida y vuelta a cada commit; ver la decisión D8.
+
+Al revisar variantes de este paso a mano encontré tres que parecían correctas y no lo eran. Es el motivo principal
+para proponer verificación por modelo (fase F1).
+
+### 5.6 Puntos de control
+
+Un punto de control es el catálogo completo tras el LSN `n`: tablas, esquemas, índices, la lista de SSTables de cada
+una y las claves de idempotencia vivas. Es función pura del prefijo del registro, así que dos procesos que lo
+calculen escriben lo mismo, y se crea con `If-None-Match: *`: el segundo no hace nada. No es un punto de commit;
+perderlo solo obliga a releer más registro.
+
+No tiene el tope de 256 KiB del manifest de hoy. Con SSTables de 64 MiB y unos 200 bytes por entrada, 1 TiB son unas
+16 000 entradas y unos 3 MiB (cálculo, no medida). Más allá hará falta partirlo por tabla.
+
+### 5.7 Leer
+
+Un proceso abre la base listando `ckpt/` (los listados son consistentes en S3 y en R2), carga el punto de control más
+nuevo y lee los registros posteriores, hasta la primera posición que no existe. A partir de ahí sigue la cola del
+registro en segundo plano.
+
+Cada lectura se hace sobre una instantánea. Hay dos maneras de elegirla:
+
+- **Al día**: antes de leer, comprueba que no hay posición nueva (una petición). La lectura ve todo commit
+  confirmado antes de empezar. Es lo que hace falta para leer lo que otro proceso acaba de escribir.
+- **Seguida**: usa la última posición que el seguimiento en segundo plano ha visto. No cuesta ninguna petición. Puede
+  ir por detrás de otros procesos, pero es siempre un prefijo y nunca retrocede.
+
+Un proceso siempre ve sus propios commits: su instantánea avanza al confirmar.
+
+Los registros aún no compactados hacen de nivel 0: se guardan en memoria, ordenados, y sustituyen a la memtable y al
+WAL local de hoy. Su número está acotado (sección 9.1).
+
+De aquí sale gratis un **flujo de cambios**: `subscribe(desde_LSN)` entrega los commits en orden, sin huecos, y
+sustituye al `ChangePublisher` de hoy, que entrega sin garantía.
+
+## 6. Transacciones y aislamiento
+
+Una transacción lee de su instantánea y acumula escrituras en memoria. Al hacer `commit` entra en la cola del
+confirmador. Puede tocar cualquier tabla, colección e índice de la base: todo va en un registro, que es un objeto.
+
+**Alcance.** Atómico dentro de una base: una raíz, un backend. Entre bases distintas, o entre backends, no hay
+transacción. `BackendRegistry` sigue sirviendo para colocar bases enteras en backends distintos, no tablas sueltas de
+una misma base.
+
+**Validación.** El confirmador conoce todos los registros entre la instantánea de la transacción y la posición que
+va a ocupar, porque tiene que haberlos leído para llegar a ella. Con eso comprueba:
+
+- *Escritura contra escritura*: otra transacción posterior a la instantánea escribió una clave que esta también
+  escribe con condición (crear si no existe, o sustituir una versión concreta). → `Conflict`.
+- *Lectura contra escritura* (solo en serializable): otra escribió una clave o un rango que esta leyó. → `Conflict`.
+
+Una escritura a ciegas (un `put` sin lectura ni condición) no choca nunca: gana la de posición mayor.
+
+**Nivel.** Con solo la primera comprobación el nivel es aislamiento por instantánea, que permite la anomalía de
+escritura sesgada: dos transacciones leen lo mismo, cada una escribe una clave distinta, y juntas rompen una regla
+que cada una respetaba. Con las dos es serializable. La propuesta es **serializable por defecto** e instantánea como
+opción: un `Conflict` explícito encaja con «nunca en silencio»; una escritura sesgada no avisa. Ver D3.
+
+**Límites del control optimista.** No hay cerrojos, así que una transacción larga sobre claves muy disputadas puede
+abortar una y otra vez. La biblioteca ofrece el bucle de reintento (como hoy `Collection::update`), pero no evita la
+inanición. Es un límite real de este diseño.
+
+**Sesiones ordenadas (G5).** Quien envía varias transacciones sin esperar a cada una puede hacerlo en una sesión: si
+una falla, las posteriores ya enviadas fallan con `Aborted`.
+
+## 7. Compactación que escala
+
+- **Filas con secuencia.** Cada fila de una SSTable lleva su `(LSN, índice)`. Es lo que permite fusionar en cualquier
+  orden, guardar varias versiones y leer una instantánea.
+- **Fusión en flujo.** Una mezcla de `k` entradas, bloque a bloque, con memoria acotada. Nunca la tabla entera en un
+  mapa.
+- **Niveles.** El nivel 0 son los registros de commit. Del 1 en adelante, SSTables de tamaño fijo (64 MiB de partida)
+  que no se solapan dentro del nivel. Cada pasada toca un rango, no la tabla. Las lápidas se conservan hasta el
+  último nivel.
+- **Un cambio de versión es un commit.** «Quito estas SSTables, pongo estas» va al registro como cualquier otra
+  operación. Quien lo aplica comprueba que las de entrada siguen vivas; si no, la operación no hace nada. Así dos
+  compactadores que compitan nunca corrompen nada: uno trabaja en balde.
+- **Cualquier proceso puede compactar.** Sigue siendo una llamada que alguien dispara (`maintenance::tick`), no una
+  tarea que el crate lance por su cuenta.
+- **Borrar sin relojes.** Hay dos casos:
+  - *SSTables sustituidas*: se borran cuando quedan más de `K` commits por detrás de la cola. Un lector con una
+    instantánea más vieja recibe `SnapshotTooOld` y vuelve a empezar. Nunca lee mal, porque los objetos son
+    inmutables y su instantánea los nombra uno a uno.
+  - *Objetos que ningún estado nombra* (subidos por un commit que no llegó a entrar): el mantenimiento confirma en el
+    registro una lista de candidatos y solo entonces los borra. Un commit posterior que nombre un candidato es
+    inválido, y su autor lo ve al leer el registro antes de su posición y vuelve a subir el objeto con otro nombre.
+    Sustituye a la espera de una hora por reloj de hoy (`lsm/compactor.rs:46-51`).
+- **Historial.** Se conservan las versiones de los últimos `K` commits (o de un tamaño dado). Eso da lecturas en un
+  punto pasado, coherentes entre tablas, que es lo que `ReadSnapshot` no puede dar hoy.
+
+## 8. Índices, recorridos y consultas
+
+### 8.1 Índices secundarios coherentes con su tabla
+
+Un índice se declara en el catálogo. Sus entradas van **en la misma transacción** que la fila, así que tabla e índice
+cambian a la vez o no cambian: en cualquier instantánea, el índice dice exactamente lo que hay en la tabla.
+
+Mantenerlo exige conocer el valor anterior de la fila para retirar su entrada vieja: una lectura antes de cada
+escritura. Esa lectura entra en la validación, así que dos escritores sobre la misma fila no dejan entradas
+huérfanas. Para tablas con muchísima escritura habrá una variante sin lectura previa, que deja entradas viejas y las
+descarta al leer; es una opción, no el comportamiento por defecto.
+
+Crear un índice sobre una tabla con datos: un commit lo declara «en construcción», desde ese punto todo escritor lo
+mantiene, un proceso rellena lo anterior desde una instantánea, y otro commit lo declara listo. Habrá una función que
+compruebe índice contra tabla en una instantánea, para las pruebas y para operar.
+
+### 8.2 Recorridos en flujo
+
+`scan` devuelve un cursor, no un `Vec`: memoria acotada, lectura anticipada de bloques, límite, orden inverso,
+prefijo, y un testigo de paginación `(clave, instantánea)` para continuar más tarde sobre los mismos datos.
+
+### 8.3 Consultas
+
+Lo que se propone construir: filtro por predicados con poda por estadísticas (ya existe), proyección de columnas,
+recorrido por índice secundario, lectura de muchas claves en una llamada y agregados simples en flujo (`count`,
+`sum`, `min`, `max`). Las uniones y el SQL no: quedan del lado de quien usa la biblioteca, o de una integración
+opcional con un motor existente (D7).
+
+## 9. Bajo carga y con el almacén caído
+
+### 9.1 Contrapresión
+
+Hay dos límites, y los dos se manifiestan igual: `commit` espera hasta el plazo de quien llama y, si no hay sitio,
+devuelve `Overloaded`. Es un error definitivo: no se escribió nada.
+
+- La cola del confirmador, en bytes y en número de transacciones.
+- El número de registros sin compactar. Si la compactación no da abasto, las escrituras frenan en vez de dejar crecer
+  la memoria y el coste de cada lectura.
+
+Ante `503 Slow Down` o `429`, el confirmador espera con retardo creciente y aleatorio, y alarga el *linger* para
+enviar menos registros y más grandes.
+
+### 9.2 Qué significa cada error
+
+| Error | ¿Se escribió? | ¿Puede escribirse después? |
+|---|---|---|
+| `Conflict`, `InvalidInput`, `Overloaded`, `Unavailable`, `Aborted` | No | No |
+| `Unknown` | No se sabe | Solo en la posición que estaba intentando; se resuelve en cuanto el almacén contesta |
+| `SnapshotTooOld` (lectura) | — | Se repite la lectura sobre una instantánea nueva |
+
+La diferencia con el spool de hoy es que ningún error deja una escritura pendiente de aplicarse «cuando se pueda».
+
+### 9.3 Almacén caído
+
+- Las escrituras fallan con `Unavailable`, salvo el lote que estaba en vuelo, que puede dar `Unknown`.
+- Las lecturas seguidas se sirven de lo que el proceso tiene en memoria y en su caché local. Las lecturas al día
+  fallan.
+- Al volver el almacén, el confirmador resuelve primero la posición pendiente.
+
+### 9.4 La cola local duradera, opcional
+
+Para quien necesite aceptar escrituras con el almacén caído. Es otra operación, con otro nombre (`enqueue`), porque
+da otra garantía:
+
+- Devuelve cuando la escritura está en un fichero local con `fsync`. Eso es **aceptada**, no **confirmada**. Si se
+  pierde ese disco antes de vaciar la cola, se pierde.
+- Se vacía en orden, cada entrada con su clave de idempotencia, así que una entrada no se aplica dos veces aunque el
+  proceso muera a medias o se restaure el disco desde una copia.
+- Una entrada entra en el orden de la base **cuando llega al registro**, no cuando se aceptó. Si otro proceso
+  escribió la misma clave entre medias, la entrada de la cola queda encima. Quien no quiera eso le pone una condición
+  (crear si no existe, o sustituir tal versión); si la condición falla, la entrada va a una lista de rechazadas que
+  hay que atender, no desaparece.
+- Tiene tamaño máximo. Llena, `enqueue` devuelve `Overloaded`.
+
+Sustituye al WAL local de las tablas LSM y al spool. Es lo último que se construiría (D6).
+
+### 9.5 Cosas que hoy dependen del reloj
+
+- **Caducidad (TTL)**: pasa a ser una tarea de mantenimiento que confirma los borrados en el registro. El reloj
+  decide *cuándo se pide* borrar; el resultado tiene su posición como cualquier otra escritura, y todos los lectores
+  ven lo mismo.
+- **Frescura** de las lecturas seguidas y **ritmo** de los reintentos: usan el reloj monótono local. No afectan al
+  orden ni a la validez.
+
+## 10. Formato y migración desde 0.8.0
+
+Es un formato nuevo en el bucket, luego un cambio incompatible: `0.9.0`.
+
+**Formato.** El de la sección 5.1. De las SSTables se conserva el sellado por bloque, el pie con índice de bloques,
+el filtro de Bloom y las estadísticas por columna; se añade la secuencia por fila y un nombre sin marca de tiempo.
+Cada registro lleva la versión mínima que hace falta para entenderlo: un proceso con una versión anterior lo ve al
+ponerse al día y se niega a escribir.
+
+**Rotación de claves.** Hoy vuelve a sellar los objetos en su sitio. En el formato nuevo los datos se vuelven a
+sellar al compactar (una compactación forzada rota todo), y los restos del registro no llevan datos. Queda por
+detallar en su fase.
+
+**Convivencia.** El motor nuevo va en un módulo nuevo y con otro prefijo. La API de hoy (`Collection`, `lsm::Table`,
+`txn`, spool) sigue funcionando sobre su formato durante al menos una versión, marcada como obsoleta.
+
+**Migración**, con una herramienta que no destruye nada:
+
+1. Tablas LSM: exige que estén vaciadas a bucket (`flush`) y sin escritor; lee manifest y SSTables y las carga por
+   lotes en la base nueva. El orden entre filas es el del manifest.
+2. Colecciones: lista y lee cada entrada y la carga por lotes. El historial viejo se importa como versiones, con el
+   orden que tenía, que es por reloj: se conserva como dato, sin garantía sobre él.
+3. Índices: se reconstruyen desde las filas.
+4. Verificación: recuento y resumen criptográfico por tabla, comparados entre origen y destino.
+5. El origen no se toca. Borrarlo es un paso aparte que pide confirmación.
+
+Se puede repetir desde el principio. No hay migración en caliente con escritores en marcha: hace falta una parada.
+
+## 11. Para qué sirve y para qué no
+
+Estimaciones, no medidas. La base es la latencia que documenta S3 para objetos pequeños (100–200 ms) y un registro
+por ida y vuelta. Para R2 no hay cifra documentada. La fase F0 las sustituye por medidas.
+
+| Carga | ¿Sirve? | Con qué números y por qué |
+|---|---|---|
+| Base de una aplicación (usuarios, configuración, sesiones, metadatos), uno o pocos procesos | Sí | Latencia de commit: una ida y vuelta al almacén más el *linger*. Del orden de 100–250 ms en S3, milisegundos en local. Miles de transacciones por segundo si llegan a la vez, porque comparten registro |
+| Ingesta por lotes (auditoría, eventos, métricas) | Sí | 5–10 registros por segundo en S3; cada uno lleva lo que quepa. Con filas de 1 KiB y lotes de varios MiB, decenas de miles de filas por segundo. El tope real es el ancho de banda de subida |
+| Colas y consumo en orden | Sí | El registro ya es una cola ordenada (`subscribe`) |
+| Recorridos analíticos sobre tablas con esquema | Sí, hasta del orden de 1 TiB por base | Poda por estadísticas y recorrido en flujo. El límite lo pone el tamaño del punto de control |
+| Muchos lectores en otros procesos | Sí | Leen objetos inmutables. Seguir la cola cuesta una petición por intervalo y proceso |
+| Varios procesos escribiendo | Sí, pocos | La latencia de cada uno crece con el número de escritores simultáneos. Razonable hasta unos 10 |
+| Commit duradero en menos de 10 ms sobre S3 o R2 | No | Un commit es un `PUT` |
+| Muchos commits pequeños e independientes por segundo desde muchos procesos | No | El registro avanza a un registro por ida y vuelta, compartido entre todos |
+| Transacciones largas con mucha disputa sobre las mismas claves | Mal | Control optimista: abortan y reintentan |
+| Atomicidad entre bases o entre buckets | No | No hay atomicidad entre claves; haría falta un protocolo de dos fases |
+| SQL, uniones, búsqueda de texto o vectorial | No en el núcleo | Ver D7 |
+| Varias regiones escribiendo a la vez | No | El registro vive en un bucket |
+| Valores grandes en fila | No | Para eso sigue `Blob`, con su manifiesto confirmado en el registro |
+
+## 12. Alternativas consideradas
+
+| Alternativa | A favor | Por qué no |
+|---|---|---|
+| A. Mantener el escritor único y reforzarlo: `flush` antes de confirmar y generación comprobada en el CAS del manifest | Poco trabajo; arregla 1, 2, 10 y 11 de la sección 3 | Sin varios escritores, sin transacciones entre tablas, sin instantáneas. No cumple el requisito 1. Es la salida si se recorta el alcance |
+| B. Un objeto «cabeza» que se reescribe con `If-Match` como punto de commit (el patrón de hoy) | Menos objetos; no hay restos permanentes | Una escritura por segundo y clave en R2. En S3, `409` con peticiones simultáneas |
+| C. Un servicio externo para la cola del registro (DynamoDB, etcd, Postgres) | Commits rápidos y muchos escritores | Rompe la condición: solo S3, R2 o local, sin otro servicio |
+| D. CAS por clave sin registro (las `Collection` de hoy) | Ya existe; escala en claves independientes | No hay orden entre claves ni prefijo que leer. No puede dar G3 ni G4 |
+| E. Un registro por tabla y dos fases entre tablas | Más commits por segundo en total | Dos fases sobre S3 es la complejidad de `txn_update` con sus supuestos de tiempo. El orden entre tablas queda sin definir |
+| F. Adoptar SlateDB como motor | LSM sobre almacén de objetos ya hecho, con barrera de escritor | Escritor único por diseño según su RFC. Otro formato, otro cifrado, y no cubre `files` ni `redb`. No lo he evaluado más allá de su documentación |
+| G. Líder por arrendamiento y commits encadenados, como optimización | Más registros por segundo | Solo como mejora posterior, y sin que la seguridad dependa del arrendamiento |
+| H. Añadir a objetos (S3 Express One Zone) | Menos latencia | Solo existe en un tipo de bucket de S3; R2 no lo tiene |
+
+## 13. Fases
+
+El tamaño es relativo (P, M, G, XG) y es una estimación. Cada fase entra en `develop` por pasos pequeños y se valida
+en `rtx`.
+
+| Fase | Qué construye | Depende de | Tamaño |
+|---|---|---|---|
+| F0 | Medidas en S3 y R2 reales (latencias de `PUT`, `GET`, creación condicional; comportamiento de R2 cuando varios compiten por una clave). Arreglos que no esperan (sección 14) | — | P |
+| F1 | Especificación del protocolo y modelo verificable: commit, carrera, resultado desconocido, recorte con restos, candidatos a borrar, puntos de control, lector | F0 | M |
+| F2 | Núcleo: formato, confirmador con commit en grupo, seguimiento de la cola, puntos de control, lecturas por instantánea, tablas clave-valor con secuencia por fila. Durabilidad antes de confirmar | F1 | G |
+| F3 | Transacciones entre tablas, validación, niveles de aislamiento, claves de idempotencia, sesiones ordenadas | F2 | M |
+| F4 | Compactación por niveles en flujo, recorte del registro, borrado sin relojes, retención de historial, contrapresión | F2 | G |
+| F5 | Índices secundarios en la misma transacción, creación en línea, comprobador | F3 | M |
+| F6 | Recorridos en flujo, paginación, proyección, agregados, `subscribe` | F2 (F4 para rendimiento) | M |
+| F7 | Colecciones, historial, TTL, blobs, copias de seguridad y rotación de claves sobre el motor nuevo. Herramienta de migración desde 0.8.0 | F3, F4, F5 | XG |
+| F8 | Cola local duradera (opcional) | F3 | P–M |
+| F9 | Auditoría de seguridad, pruebas largas en `rtx`, wiki, notas de versión, `0.9.0` | todas | M |
+
+F5 y F6 pueden ir en paralelo con F4. F7 es la más grande porque toca toda la API pública de hoy.
+
+### 13.1 Las pruebas que demuestran cada garantía
+
+| Garantía | Prueba |
+|---|---|
+| G1, G2 | **Muerte en cada paso.** Puntos de fallo en cada paso del confirmador, de la compactación, del recorte y de los puntos de control. Para cada uno: matar el proceso, reabrir y comprobar que todo lo confirmado está y que nada a medias es visible |
+| G2 | **Inyección de fallos** sobre el backend de pruebas (ampliando `tests/storage_faults/`): respuesta perdida con la escritura hecha, petición que llega tarde tras su reintento, `412`, `409`, `429`, `503`, lectura que falla tras escribir. Toda petición acaba en uno de los tres resultados, y `Unknown` se resuelve |
+| G3 | **Relojes torcidos.** La batería entera con el reloj de pared de cada proceso desplazado días adelante y atrás, y saltando durante la prueba. Además, una comprobación en la compilación de pruebas de que el motor no llama al reloj de pared |
+| G4 | **Comprobador de historias.** Procesos concurrentes registran qué pidieron y qué vieron; un comprobador verifica que cada lectura corresponde a un prefijo y que ningún manejador retrocede |
+| G5 | Un escritor envía una secuencia numerada sin esperar, con fallos inyectados; el registro final es una subsecuencia inicial, sin inversiones |
+| G6 | **Escritor depuesto.** Un proceso se detiene con un commit en vuelo; otro escribe, compacta y recorta; el primero se reanuda. Su escritura es rechazada o está en su posición legítima, nunca sobre datos más nuevos |
+| Aislamiento | Transferencias entre cuentas con la suma invariante; la prueba de escritura sesgada da `Conflict` en serializable y pasa en instantánea |
+| Índices | Tras cualquier secuencia con muertes, el comprobador da índice igual a tabla en toda instantánea |
+| Escala | Compactación y recorrido de una tabla mayor que la memoria, con un tope de memoria afirmado en la prueba (en `rtx`) |
+| Migración | Bucket 0.8.0 de muestra migrado; recuentos y resúmenes iguales; la herramienta repetida a medias da lo mismo |
+
+**Verificación por modelo: sí, en F1.** El protocolo tiene pocos estados por proceso y muchas intercalaciones, que es
+donde las pruebas dejan huecos y un modelo no. La parte delicada es la interacción entre commit, recorte y borrado
+(sección 5.5). El modelo cubre dos o tres escritores, un compactador, un lector, muertes y mensajes retrasados, y
+comprueba G1 a G6 como invariantes. La herramienta es la decisión D9.
+
+## 14. Lo que no debería esperar
+
+Incumplen los requisitos nuevos en el código publicado hoy, y se pueden tratar sin el rediseño. Cada uno necesita su
+tarea en el tablero:
+
+1. **`txn::run` en R2 puede borrar una escritura confirmada** (punto 6 de la sección 3.1). Arreglo posible sin
+   borrado condicional: sustituir la clave por una marca con `PUT` e `If-Match` y borrar después la marca.
+2. **`Table::put` confirma antes de que la fila esté en el bucket** (puntos 1 y 2). Mientras no exista el motor
+   nuevo: una operación que no devuelva hasta que el `flush` publique, y decirlo en la wiki como la forma de escribir
+   cuando la fila no se puede perder.
+3. **El spool puede resucitar una clave borrada y aplicar más tarde lo que devolvió como error** (puntos 5 y 12). No
+   tiene arreglo completo en el modelo actual. Como mínimo, permitir desactivar la repetición de creaciones.
+4. **`WriteCoalescer` confirma antes de almacenar** (puntos 4 y 17). Una variante que espere al almacén, o marcarlo
+   como no apto cuando la escritura importa.
+
+## 15. Decisiones abiertas para el dueño
+
+| # | Decisión | Opciones y coste | Recomendación |
+|---|---|---|---|
+| D1 | Qué significa «escrito» | (a) Duradero en el backend antes de confirmar, siempre: cada commit cuesta una ida y vuelta. (b) Permitir confirmar en disco local por configuración: rápido, y se pierde con la máquina | (a). Lo local, solo como operación aparte (D6) |
+| D2 | Varios escritores | (a) Registro común con creación condicional, sin líder. (b) Escritor único con barrera real (alternativa A): la cuarta parte del trabajo, sin transacciones entre tablas | (a) |
+| D3 | Aislamiento por defecto | (a) Serializable: más `Conflict` en transacciones que leen mucho. (b) Instantánea: menos abortos, permite escritura sesgada | (a), con (b) como opción por transacción |
+| D4 | Alcance de una transacción | (a) Una base: una raíz, un backend. (b) Entre bases, con dos fases: complejo y con supuestos de tiempo | (a) |
+| D5 | Qué pasa con `Collection` | (a) Reimplementarla sobre el motor y migrar: es F7, la fase más grande. (b) Dejar los dos modelos para siempre: las colecciones no cumplen G3–G6. (c) Solo tablas; quien use colecciones migra a mano | (a) |
+| D6 | Cola local duradera | (a) Opcional, con otro nombre, al final. (b) No hacerla: sin escrituras con el almacén caído. (c) Por defecto: contradice D1 | (a) |
+| D7 | Consultas | (a) Recorridos, filtros, proyección y agregados simples. (b) Además, un crate opcional que exponga las tablas a un motor SQL existente: una dependencia grande, fuera del núcleo. (c) SQL propio | (a) ahora; (b) si aparece un uso real |
+| D8 | Recorte del registro | (a) Restos permanentes: un objeto pequeño por commit para siempre y un `PUT` más en segundo plano. (b) Comprobación tras cada commit: una ida y vuelta más de latencia en cada uno | (a), a confirmar con el modelo de F1 |
+| D9 | Verificación por modelo | (a) Un modelo en Rust dentro del repositorio, que corre en CI: una dependencia de desarrollo nueva. (b) Una especificación TLA+ aparte: sin dependencia, fuera de la compilación. (c) Ninguna | (a) |
+| D10 | Cómo se publica | (a) Módulo nuevo en `0.9.0`, la API de hoy obsoleta y retirada en `0.10.0`. (b) Sustitución de golpe | (a) |
+| D11 | Retención de historial por defecto | Cuántos commits (o bytes) de versiones anteriores se conservan. Más retención: más almacenamiento, lecturas en el pasado más lejanas | Empezar con poco (del orden de mil commits) y configurable |
+| D12 | Los cuatro arreglos de la sección 14 | Hacerlos ya como `fix` sobre 0.8.x, o dejarlos para el motor nuevo | Hacer ya el 1 y el 2; decidir 3 y 4 según quién los use hoy |
+
+## 16. Lo que no se ha comprobado
+
+- Ninguna cifra de este documento está medida. Las de S3 son de su documentación; para R2 no hay cifras de latencia.
+- Cómo cuenta R2 los intentos fallidos de crear una clave frente a su límite de una escritura por segundo. Si
+  contaran, varios escritores compitiendo recibirían `429`. Es lo primero que mide F0.
+- Con qué frecuencia devuelve S3 `409` en creaciones condicionales simultáneas.
+- Cuánto puede tardar en aplicarse una petición que el cliente ya dio por perdida. El diseño no depende de una cota,
+  pero conviene medirlo.
+- El protocolo de las secciones 5 y 7 está razonado a mano, no verificado.
+- No he revisado los motores locales con el mismo detalle que el LSM, en particular qué deja `files` si el proceso
+  muere entre escribir el cuerpo y su contador (`local/files.rs:1120-1121`).
+- No he ejecutado ninguna prueba ni compilado nada para este documento.
