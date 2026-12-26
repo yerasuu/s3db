@@ -39,6 +39,7 @@ use crate::payload::{
     list_all_keys, open_json, put_json,
 };
 use crate::record_format::{RecordFormat, ensure_known};
+use crate::spool::without_replay;
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -107,7 +108,9 @@ impl ReadSnapshot {
             max_duration_ms,
         };
         let key = lease_key(&lease.snapshot_id);
-        if put_json(backend, &key, &lease, None, cipher).await? != Cas::Ok {
+        // Not queued in a spool: whoever gets the error has no snapshot to close, and a lease
+        // stored later would hold back `gc::sweep` until it expires.
+        if without_replay(put_json(backend, &key, &lease, None, cipher)).await? != Cas::Ok {
             // The id is random, so this is normally our own write, sent twice by a
             // retry whose first answer was lost. Only the store can say: a
             // snapshot without its lease protects nothing from a sweep.

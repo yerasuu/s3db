@@ -9,7 +9,7 @@ use s3db::bootstrap::{change_passphrase, get_or_create_cipher, migrate_unwrapped
 use s3db::key_rotation::{KeyRing, forget_key, forget_key_unchecked, get_or_create_keyring, rotate};
 use s3db::{
     Backend, Cas, Cipher, CipherAlgorithm, CompressionStrategy, DeleteOutcome, IndexHasher, LocalBackend, LocalEngine,
-    LocalParams, RecoveryReport, SpooledBackend,
+    LocalParams, ReadSnapshot, RecoveryReport, SpooledBackend,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -330,6 +330,17 @@ async fn a_change_of_the_index_hash_secret_that_failed_is_not_applied_later() {
         .assert_fails_for_good(IndexHasher::abandon_rehash(db, &cipher, &next))
         .await;
     IndexHasher::complete_rehash(db, &cipher, &next).await.unwrap();
+}
+
+/// Nobody has the snapshot, so nobody could close it: it would hold back `gc::sweep` for
+/// as long as was asked for.
+#[tokio::test]
+async fn a_snapshot_that_failed_to_open_leaves_no_lease_later() {
+    let bucket = Bucket::new();
+    let cipher = get_or_create_cipher(bucket.db.as_ref(), "p1").await.unwrap();
+    bucket
+        .assert_fails_for_good(ReadSnapshot::open(bucket.db.as_ref(), &cipher, Duration::MAX))
+        .await;
 }
 
 /// What `change` makes of `config`, without touching the bucket it is of.

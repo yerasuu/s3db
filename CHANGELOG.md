@@ -755,6 +755,9 @@ Tables, logs, history and deadlines of v0.7.x open as they are.
 
 ### Collections and maintenance
 
+- `ReadSnapshot::open`: a lease that failed to be stored is no longer left in the spool. Once
+  delivered it kept `gc::sweep` from pruning history until it expired, with nobody
+  able to close it.
 - One snapshot lease that can't be read (damaged, sealed under another key, or
   written by a newer release) no longer makes every `gc::sweep` with
   `history_max_age` fail. The sweep goes on, without pruning what that lease may
