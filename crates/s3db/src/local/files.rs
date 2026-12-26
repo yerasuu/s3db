@@ -54,6 +54,7 @@
 //! which every writer looks at before making a directory: see
 //! [`FilesBackend::reserve`] and [`FilesBackend::create_parents`].
 
+mod locks;
 mod repair;
 
 use super::{DB_FILENAME, MAX_VERSION, UNNUMBERED_PREFIX, clock_version, next_version, redb_backend, version_at};
@@ -67,6 +68,7 @@ use crate::durable_dir;
 use crate::error::ErrorKind;
 use crate::error::is_corrupt;
 use anyhow::{Context, Result};
+use locks::{KeyLock, Mode, Queues, Turn};
 use redb::{DatabaseError, ReadOnlyDatabase};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
@@ -252,6 +254,7 @@ fn is_redb_file(path: &Path) -> Result<bool> {
 pub struct FilesBackend {
     root: PathBuf,
     durable_dirs: DurableDirs,
+    queues: Queues,
 }
 
 impl FilesBackend {
@@ -266,6 +269,7 @@ impl FilesBackend {
         FilesBackend {
             root: PathBuf::from(&cfg.bucket),
             durable_dirs: DurableDirs::default(),
+            queues: Queues::default(),
         }
     }
 
@@ -432,7 +436,7 @@ impl FilesBackend {
         }
         // Looking for the lock and creating the directory have to be one step
         // for `reserve`. The floor's lock because the bucket has no other.
-        let lock_file = self.lock_key(&self.lock_path(FLOOR_KEY), true).await?;
+        let lock_file = self.lock_key(&self.lock_path(FLOOR_KEY), Mode::Exclusive).await?;
         self.refuse_locked_above(key, batch).await?;
         let dir = self.data_path(parent);
         // Under the lock to its end: a directory that came up later could take the place of
@@ -464,7 +468,7 @@ impl FilesBackend {
     async fn reserve(&self, batch: &[String]) -> Result<()> {
         // Whoever creates a directory after this has seen the locks of `batch`,
         // and what was created before is seen here.
-        let lock_file = self.lock_key(&self.lock_path(FLOOR_KEY), true).await?;
+        let lock_file = self.lock_key(&self.lock_path(FLOOR_KEY), Mode::Exclusive).await?;
         for key in batch {
             self.refuse_no_room(key).await?;
             self.refuse_clash(key, batch).await?;
@@ -506,29 +510,20 @@ impl FilesBackend {
 
     /// Opens (creating if missing) and locks `<key>.s3dblock`, serializing
     /// access to this one key — across processes on this machine (see module
-    /// doc), and across tasks within this one. `exclusive` picks the mode: a
+    /// doc), and across tasks within this one. A
     /// writer needs [`Backend::put_cas`]/[`Backend::delete`] to be the only
     /// one touching the key, a reader ([`Backend::get`] and friends) only needs
     /// to keep a writer from being mid-way through its own two-file update —
     /// concurrent readers don't conflict with each other, so they take the
     /// shared lock instead and never wait on one another.
     ///
-    /// `flock` is a blocking syscall, and `fs4`'s tokio support only forwards
-    /// to it directly rather than offloading it, so waiting for a contended
-    /// lock on a runtime worker blocks that whole worker rather than yielding.
-    /// That is not merely slow, it deadlocks: the task that *holds* the lock
-    /// releases it only after its own `await`s resume, and those need a worker
-    /// to run on. With enough tasks contending one key — which is exactly what
-    /// [`crate::collection::Collection::update`]'s CAS retry loop produces —
-    /// every worker ends up parked in `flock` waiting for a holder that can
-    /// never be scheduled to finish. On a single-threaded runtime two tasks are
-    /// already enough.
-    ///
-    /// So the wait happens on the blocking pool, where parking a thread is the
-    /// expected cost, and the runtime stays free to drive the lock holder to
-    /// completion. The lock lives on the file descriptor, so the returned handle
-    /// owns it.
-    async fn lock_key(&self, lock_path: &Path, exclusive: bool) -> Result<File> {
+    /// Waits for it without a thread: see [`locks`].
+    async fn lock_key(&self, lock_path: &Path, mode: Mode) -> Result<KeyLock> {
+        let turn = self.queues.turn(lock_path, mode).await?;
+        self.create_lock(lock_path, turn).await
+    }
+
+    async fn create_lock(&self, lock_path: &Path, turn: Turn) -> Result<KeyLock> {
         if let Some(dir) = lock_path.parent() {
             let dir = dir.to_path_buf();
             let durable_dirs = self.durable_dirs.clone();
@@ -541,7 +536,9 @@ impl FilesBackend {
         let file = options
             .open(lock_path)
             .map_err(|e| path_error(e, lock_path, "opening"))?;
-        take_lock(file, lock_path, exclusive).await
+        turn.lock(file)
+            .await
+            .with_context(|| format!("locking {}", lock_path.display()))
     }
 
     /// Locks `key` for an operation that has nothing to do when it isn't
@@ -549,25 +546,29 @@ impl FilesBackend {
     /// leave a lock file (and its directories) behind: they are never removed,
     /// so creating them here would let anyone probing for names grow the
     /// bucket, and would make reading need write access.
-    async fn lock_existing(&self, key: &str, exclusive: bool) -> Result<Option<File>> {
+    async fn lock_existing(&self, key: &str, mode: Mode) -> Result<Option<KeyLock>> {
         if self.is_internal(key).await? {
             return Ok(None);
         }
         let lock_path = self.lock_path(key);
+        let turn = self.queues.turn(&lock_path, mode).await?;
         let mut options = OpenOptions::new();
-        if exclusive {
-            options.write(true);
-        } else {
-            options.read(true);
-        }
+        match mode {
+            Mode::Exclusive => options.write(true),
+            Mode::Shared => options.read(true),
+        };
         match options.open(&lock_path) {
-            Ok(file) => take_lock(file, &lock_path, exclusive).await.map(Some),
+            Ok(file) => turn
+                .lock(file)
+                .await
+                .with_context(|| format!("locking {}", lock_path.display()))
+                .map(Some),
             // Every write creates the lock file first, so without one the key
             // was either never written or was copied here without it. Below
             // another key's file there is nothing either.
             Err(e) if is_absent(&e) => {
                 if self.has_files(key).await? {
-                    self.lock_key(&lock_path, exclusive).await.map(Some)
+                    self.create_lock(&lock_path, turn).await.map(Some)
                 } else {
                     Ok(None)
                 }
@@ -599,7 +600,7 @@ impl FilesBackend {
         key: &str,
         fill: impl FnOnce(&mut File) -> std::io::Result<()> + Send + 'static,
         version: u64,
-        lock_file: File,
+        lock_file: KeyLock,
     ) -> Result<()> {
         let data_path = self.data_path(key);
         let rev_path = self.rev_path(key);
@@ -625,7 +626,7 @@ impl FilesBackend {
 
     /// Removes a key's body and counter, body first (see [`Self::delete_cas`]), and lets go
     /// of its lock.
-    async fn remove_files(&self, key: &str, lock_file: File) -> Result<()> {
+    async fn remove_files(&self, key: &str, lock_file: KeyLock) -> Result<()> {
         let data_path = self.data_path(key);
         let rev_path = self.rev_path(key);
         in_one_step(move || {
@@ -731,7 +732,7 @@ impl FilesBackend {
     /// A damaged floor is replaced: it is one for the whole bucket, where nothing could
     /// be created or deleted any more.
     async fn raise_floor(&self, version: u64) -> Result<u64> {
-        let lock_file = self.lock_key(&self.lock_path(FLOOR_KEY), true).await?;
+        let lock_file = self.lock_key(&self.lock_path(FLOOR_KEY), Mode::Exclusive).await?;
         let recorded = self.recorded_floor().await?;
         let floor = match recorded {
             Some(floor) => floor.max(version),
@@ -1031,23 +1032,6 @@ fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
     put_in_place(stage(path, |file| file.write_all(bytes))?, path)
 }
 
-/// The waiting half of [`FilesBackend::lock_key`], for a lock file already open.
-async fn take_lock(file: File, lock_path: &Path, exclusive: bool) -> Result<File> {
-    let mode = if exclusive { "exclusive" } else { "shared" };
-    let context = format!("taking {mode} lock on {}", lock_path.display());
-    tokio::task::spawn_blocking(move || -> Result<File> {
-        if exclusive {
-            fs4::FileExt::lock(&file)?;
-        } else {
-            fs4::FileExt::lock_shared(&file)?;
-        }
-        Ok(file)
-    })
-    .await
-    .context("lock task panicked")?
-    .context(context)
-}
-
 #[async_trait::async_trait]
 impl Backend for FilesBackend {
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1072,7 +1056,7 @@ impl Backend for FilesBackend {
             self.refuse_clash(key, &batch).await?;
         }
         self.refuse_at_second_key(key).await?;
-        let Some(lock_file) = self.lock_existing(key, false).await? else {
+        let Some(lock_file) = self.lock_existing(key, Mode::Shared).await? else {
             return Ok((Vec::new(), None));
         };
         let data_path = self.data_path(key);
@@ -1098,7 +1082,7 @@ impl Backend for FilesBackend {
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
         validate_key(key)?;
         self.check_directory().await?;
-        let Some(lock_file) = self.lock_existing(key, false).await? else {
+        let Some(lock_file) = self.lock_existing(key, Mode::Shared).await? else {
             crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         };
         let data_path = self.data_path(key);
@@ -1139,11 +1123,11 @@ impl Backend for FilesBackend {
                 self.refuse_displaced(key, batch).await?;
             }
             self.create_parents(key, batch.as_deref().unwrap_or_default()).await?;
-            self.lock_key(&self.lock_path(key), true).await?
+            self.lock_key(&self.lock_path(key), Mode::Exclusive).await?
         } else {
             // Not there, so it doesn't have that version. Its directory must not
             // be created to find out: it could take the place of another key.
-            match self.lock_existing(key, true).await? {
+            match self.lock_existing(key, Mode::Exclusive).await? {
                 Some(lock_file) => lock_file,
                 None => return Ok(Cas::Conflict),
             }
@@ -1171,7 +1155,7 @@ impl Backend for FilesBackend {
         validate_key(key)?;
         self.check_directory().await?;
         refuse_alias(key)?;
-        let lock_file = match self.lock_existing(key, true).await {
+        let lock_file = match self.lock_existing(key, Mode::Exclusive).await {
             Ok(Some(f)) => f,
             Ok(None) => {
                 return Ok(DeleteOutcome {
@@ -1214,7 +1198,7 @@ impl Backend for FilesBackend {
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         validate_key(key)?;
         self.check_directory().await?;
-        let Some(lock_file) = self.lock_existing(key, true).await? else {
+        let Some(lock_file) = self.lock_existing(key, Mode::Exclusive).await? else {
             return Ok(Cas::Conflict);
         };
         let Some(current) = read_rev(&self.rev_path(key)).await? else {
@@ -1267,7 +1251,7 @@ impl Backend for FilesBackend {
         self.check_directory().await?;
         ensure_creatable(key)?;
         self.create_parents(key, &[]).await?;
-        let lock_file = self.lock_key(&self.lock_path(key), true).await?;
+        let lock_file = self.lock_key(&self.lock_path(key), Mode::Exclusive).await?;
         let next = self.version_after(key, read_rev(&self.rev_path(key)).await?).await?;
         let mut source = File::open(source).with_context(|| format!("opening {}", source.display()))?;
         let copy = move |file: &mut File| std::io::copy(&mut source, file).map(|_| ());
@@ -1278,7 +1262,7 @@ impl Backend for FilesBackend {
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
         validate_key(key)?;
         self.check_directory().await?;
-        let Some(lock_file) = self.lock_existing(key, false).await? else {
+        let Some(lock_file) = self.lock_existing(key, Mode::Shared).await? else {
             crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         };
         let data_path = self.data_path(key);
@@ -1298,7 +1282,7 @@ impl Backend for FilesBackend {
         use tokio::io::AsyncWriteExt;
         validate_key(key)?;
         self.check_directory().await?;
-        let Some(lock_file) = self.lock_existing(key, false).await? else {
+        let Some(lock_file) = self.lock_existing(key, Mode::Shared).await? else {
             crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         };
         let data_path = self.data_path(key);

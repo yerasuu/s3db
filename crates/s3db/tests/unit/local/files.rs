@@ -35,7 +35,7 @@ async fn get_waits_out_an_exclusive_lock_instead_of_racing_it() {
             .write(true)
             .open(&lock_path)
             .unwrap();
-        fs4::FileExt::lock(&file).unwrap();
+        file.lock().unwrap();
         hold_events.lock().unwrap().push("locked");
         std::thread::sleep(std::time::Duration::from_millis(150));
         hold_events.lock().unwrap().push("unlocked");

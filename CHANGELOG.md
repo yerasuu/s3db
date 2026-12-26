@@ -562,6 +562,12 @@ These compile and then do something else. Check each one that applies.
   - If the directory above a new bucket or spool can be written but not read (mode `0300`),
     that can't be done, and creating it is an error. Create the directory yourself.
 
+- `files` engine: calls could hang for good, neither stored nor failed, with more of them
+  waiting for one key than the runtime has blocking threads (512 unless you set
+  `max_blocking_threads`). Deletes, and writes of any key that need the bucket's own lock,
+  could do it too. Each held a thread that whoever had the lock needed to finish. Waiting
+  takes none now, and the calls of one backend get the lock of a key in the order they came.
+
 - MinIO: an entry could be lost for good, without a warning, by rotating the key. MinIO
   stores an object below another one's key (`par.json/kid.json` next to `par.json`,
   whichever came first) and leaves it out of every listing. `reencrypt` said it was

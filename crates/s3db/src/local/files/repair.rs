@@ -3,7 +3,7 @@
 
 use super::{
     DB_FILENAME, FILE_TIME_STEP, FLOOR_KEY, FilesBackend, REV_SUFFIX, clock_version, holds_object, in_one_step,
-    is_reserved, read_rev, relative_key, replace_file, visit_files, with_suffix,
+    is_reserved, locks, read_rev, relative_key, replace_file, visit_files, with_suffix,
 };
 use crate::error::is_corrupt;
 use crate::local::MAX_VERSION;
@@ -133,7 +133,11 @@ impl FilesBackend {
 
     /// `None` if there is nothing wrong with `key`, now that no write of it is under way.
     async fn go_over_counter(&self, key: &str, mode: Mode) -> Result<Option<Fault>> {
-        let Some(lock_file) = self.lock_existing(key, mode == Mode::Repair).await? else {
+        let lock = match mode {
+            Mode::Check => locks::Mode::Shared,
+            Mode::Repair => locks::Mode::Exclusive,
+        };
+        let Some(lock_file) = self.lock_existing(key, lock).await? else {
             return Ok(None);
         };
         let rev_path = self.rev_path(key);
