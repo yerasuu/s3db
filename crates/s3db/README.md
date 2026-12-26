@@ -55,6 +55,35 @@ the default encryption.
 
 To delete entries and blobs on such an endpoint, set `allow_unconditional_delete = true` next to the other keys of the driver, or use `with_allow_unconditional_delete(true)` in code. It is off by default because of what it costs: the object is looked at again and then deleted with a plain request, and **a write that lands between those two requests is lost**. Whoever made it was told it succeeded, nothing reports the loss, and `Collection::restore` can't bring that value back. Set it only if nobody writes to a name while it is being deleted or expires, or if you can afford to lose that write. It also lets `gc::sweep` finish deletes that failed before it was set. Rebalancing a `ShardedIndex` and direct calls to `Backend::delete_cas` still fail, and where the endpoint does honour the condition nothing changes.
 
+AWS S3 general purpose buckets honour the condition, and so did RustFS 1.1.0 when tried. MinIO
+(RELEASE.2025-10-15) ignores it. Besides the calls above, this is what to expect without it, and without the setting:
+
+- A refused `Collection::delete` leaves the entry as it was, readable and listed, and also a tombstone marked
+  `PurgeState::Pending`: the delete is still owed, and `list_tombstones` shows the name. `gc::sweep` tries it again,
+  and its report is not complete. `reencrypt` skips the entry as `PendingDelete`, so `forget_key` refuses. To settle
+  it, do one of these: `restore` the name, which keeps the entry; write a new value to it, which the next sweep leaves
+  alone; or set `allow_unconditional_delete` and run `gc::sweep`, which deletes the entry.
+- A `ShardedIndex` that was already in the middle of a rebalance stays there: v0.7.1 and older could start one on
+  such a store. Its entries stay reachable, but `begin_rebalance` says that one is in progress and
+  `complete_rebalance` fails, with `allow_unconditional_delete` too.
+- Where `gc::sweep` had to date an archived version itself, having found no record of when it was archived, pruning
+  that version leaves the small record behind, with a warning in the log.
+
+### Keys on MinIO and RustFS
+
+Both take fewer keys than S3: at most 255 bytes between two slashes. s3db allows longer names, so a write under such
+a key fails with `ErrorKind::Refused`: in a `Collection`, for instance, when the last part of the name is over 250
+bytes, since `.json` follows it. The same goes for an index value that ends its key, over 250 bytes under
+`Segment::Raw` or 187 under `Segment::Base64`. The spool doesn't queue a write the server has refused; one queued while
+the server couldn't be reached is later set aside in `rejected` (see `spool` below). RustFS also turns down empty, `.`
+and `..` parts and some control characters.
+
+**MinIO doesn't list a key that lies below another object's key**, although it stores it and reads it back. With the
+entries `par` and `par.json/kid` in one collection, whichever is written first, `list_names` leaves out the second.
+So does everything that goes by listings, backups, `migrate` and `reencrypt` among them: `forget_key` can then drop
+the key that entry still needs, and it can't be opened any more. s3db doesn't check for this on the `s3` driver, so
+don't use a name, or a collection prefix, that goes through `<another name>.json/`. RustFS lists both.
+
 Each engine refuses a directory holding the other's data, so switching needs `s3db-local-migrate`. Stop every writer before running it, or writes made meanwhile can be left behind. With `engine = "redb"` several processes, and several backends in one process, can have the directory open and write to it; write transactions take turns. A process running v0.6.3 or older has it to itself: whichever comes second, it or this version, gets an error. That also holds between processes of this version where the filesystem has no byte-range locks or the directory isn't writable. Reads through a cache can miss another process's writes for its TTL.
 
 `engine = "redb"` doesn't refuse a directory holding unrelated files: it creates its database next to them and never shows them. That is also what it takes data of the `files` engine for if all that tells it apart is missing, as in a directory copied without the version counters (`<key>.s3dbrev`), the lock files (`<key>.s3dblock`) and `.conf/encryption.json`: it opens as an empty bucket, with the files left as they were.
@@ -309,6 +338,15 @@ To bound the total, persist `Cipher::nonces_issued` and restore it with `Cipher:
 anything, adding up all writers. Otherwise, if you can't estimate that the total stays far below the limit, use the
 default algorithm. `change_passphrase` keeps the data key, so it does not reset the total; a new data key does.
 
+## Errors name your keys
+
+The text of an error, and the keys and errors in reports such as `UnreadableObject`, quote entry names and object
+keys. Under `Segment::Raw` and `Segment::Base64` an index key holds the indexed value itself (Base64 is reversible),
+and a rejected name or value may be quoted as it was given. This is on purpose, so that a failure says what it is
+about. If names or indexed values are personal or secret, don't log these errors as they are, nor send them to whoever
+made a request. The library's own log lines leave names and keys out above debug level; at debug level, the
+`s3db::detail` target has the whole error.
+
 ## Resilience stack (opt-in)
 
 ```rust
@@ -372,7 +410,7 @@ Neither keeps history: the values a transaction replaces are gone, and it doesn'
 - `backup::backup_collection`/`restore_collection` — logical backup/restore, fuzzy-snapshot consistency. `backup_blobs`/`restore_blobs` do the same for a `Blob`. A restore refuses a destination that already holds entries unless `RestoreOptions` say `OnExisting::Overwrite`; keep writers out until it returns. An interrupted `restore_collection` goes on where it was when run again; if its backup is damaged by then, `abandon_restore` gives it up, leaving the collection half restored, so that another backup can be restored over it. `delete_backup` deletes everything under one backup id. Archived versions, creation times and expiry deadlines are included, and a version whose archive time is damaged in the backup comes back without it, though `backup_collection` refuses to copy a damaged one: delete the object its error names; indexes, LSM tables and the encryption config are not: keep `.conf/encryption.json` safe separately. After restoring into another bucket, run `reindex` on each index, until its report `is_complete()`, before letting writers in: until then lookups by an indexed value find nothing, and a unique value can be claimed by somebody else.
 - `snapshot::ReadSnapshot` — best-effort, time-bounded point-in-time reads over a collection's history. Transactions and collections `without_history` keep none: after one of their writes a snapshot returns the newer value. Reading through a snapshot past its `max_duration` is an error; `close` ends it earlier.
 - `key_rotation` — rotate the data key and its passphrase without losing access to what's already encrypted: pass `KeyRing::cipher()` to everything, and take a new one after `rotate`. `reencrypt` then moves the whole bucket to the new key and `forget_key` drops the old one, refusing while any object may still need it. Flush LSM tables (and read with `Table::read_log` any log that no longer opens) and drain spools first; their local files aren't covered, except in the spool of the backend you pass (the one `build_resilient_backend` returned): both look at the writes it set aside, their reports count the ones still queued, and `forget_key` refuses while there are any. It also refuses while a file of that spool can't be looked into, because another process has it open or it changed less than a minute ago (`unseen_files` in the reports): stop the processes that share the directory first. `forget_key_unchecked` looks at none of this, and what still needs the key is lost. Run `reencrypt` once from every machine that has a spool. If you wrap the stack in a `Backend` of your own, forward `Backend::as_spool` in it, or that spool goes unnoticed. It is chosen when the bucket is created: a keyring bucket is not interchangeable with a `bootstrap` one, and `bootstrap::change_passphrase` does not work on it.
-- `spool` — local write-intent journal, already wired in by `build_resilient_backend` for non-local drivers; replaying what a crash left is your call (`SpooledBackend::recover_pending`); its report counts what it delivered, what is still pending, the spool files it could not look into yet and the writes it set aside, in the spool's `rejected` directory, because the server can never hold their key. A queued creation that had landed is not brought back after a `Collection::delete` as long as history still holds its value, so let `GcConfig::history_max_age` outlast the time writes may stay queued. The files set aside stay sealed under the data key; `key_rotation::reencrypt` moves them to a new one.
+- `spool` — local write-intent journal, already wired in by `build_resilient_backend` for non-local drivers; replaying what a crash left is your call (`SpooledBackend::recover_pending`); its report counts what it delivered, what is still pending, the spool files it could not look into yet and the writes it set aside, in the spool's `rejected` directory, because the server can never hold their key. A queued creation that had landed is not brought back after a `Collection::delete` as long as history still holds its value, so let `GcConfig::history_max_age` outlast the time writes may stay queued. The files set aside stay sealed under the data key; `key_rotation::reencrypt` moves them to a new one. Nothing delivers or deletes them: the `spool` module docs say what is in each file and what to do with it.
 
 Deleted entries stay restorable until garbage collection purges them, and archived versions, of every value replaced
 since the entry was created, can outlive them, also after `delete_without_archive` or a hard expiry:

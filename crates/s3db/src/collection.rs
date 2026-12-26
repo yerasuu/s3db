@@ -1293,7 +1293,11 @@ impl Collection {
     /// when other writers keep winning the race, or when the backend refuses
     /// the delete in a way no retry fixes -- a backend without
     /// [`Backend::delete_cas`] among them, unless
-    /// [`crate::S3Params::allow_unconditional_delete`] is set.
+    /// [`crate::S3Params::allow_unconditional_delete`] is set. Such a refusal
+    /// leaves the entry as it was and its tombstone `Pending`, so
+    /// [`crate::key_rotation::reencrypt`] skips the entry until the delete is
+    /// settled: by [`Self::restore`], by writing a new value, or by
+    /// [`crate::gc::sweep`] once the backend can delete.
     ///
     /// Also when the delete isn't confirmed. The entry may or may not still be
     /// there, and its tombstone stays `Pending`: the delete is owed, and a

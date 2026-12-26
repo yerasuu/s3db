@@ -24,6 +24,12 @@
 //! comes from below it (the filesystem, the network, a provider's SDK), is
 //! [`ErrorKind::Other`]. Whether such an error is worth retrying is what
 //! [`crate::backend::is_permanent`] answers.
+//!
+//! **The text of an error quotes entry names and object keys**, and a key of an
+//! index under [`crate::Segment::Raw`] or [`crate::Segment::Base64`] holds the
+//! indexed value. A rejected name or value may be quoted as given. That is on
+//! purpose: don't log an error, or show it to a client, if they mustn't see
+//! those. The crate's own log lines leave them out above debug level.
 
 use crate::backend;
 

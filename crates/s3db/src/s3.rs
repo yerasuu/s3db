@@ -56,6 +56,12 @@
 //! That is left for the server to say. When its answer to a
 //! [`Backend::put_cas`] is about the key, the write counts as refused as well,
 //! so [`crate::SpooledBackend`] doesn't keep it.
+//!
+//! MinIO also leaves out of its listings a key below another object's key
+//! (`p/par.json/kid.json` next to `p/par.json`), though it stores it and reads it
+//! back. This driver doesn't check for that, so an application on MinIO has to
+//! avoid such names: whatever goes by listings misses them, and
+//! [`crate::key_rotation::forget_key`] can then drop a key they still need.
 
 #[cfg(feature = "streaming")]
 mod upload;
