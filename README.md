@@ -23,6 +23,8 @@ Pre-1.0. A minor release may break the API or the stored format; read [the chang
 upgrading. The S3 and R2 drivers are tested against simulated behaviour, **not against the real services**: try
 your own setup before trusting it with data.
 
+Coming from 0.7.1? Read [Upgrading to 0.8.0](docs/upgrading/0.8.0.md) before the first write of the new release.
+
 ## Crates
 
 | Crate | What it is |

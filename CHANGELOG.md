@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+Coming from 0.7.1? [Upgrading to 0.8.0](docs/upgrading/0.8.0.md) lists every breaking change, by area.
+
 ### Licence
 
 - The three crates are now under MPL-2.0 instead of AGPL-3.0-or-later. A program that
