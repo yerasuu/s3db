@@ -25,3 +25,9 @@ repository = "https://github.com/yerasuu/s3db"
 [workspace.dependencies]
 s3db-crypto = { path = "crates/s3db-crypto", version = "=0.7.1" }
 s3db-macros = { path = "crates/s3db-macros", version = "=0.7.1" }
+
+# Argon2 and the ciphers, unoptimised, are where the tests spent most of their
+# time. Only dependencies: the workspace's own code stays quick to rebuild, and
+# a profile here does not reach whoever depends on these crates.
+[profile.dev.package."*"]
+opt-level = 3
