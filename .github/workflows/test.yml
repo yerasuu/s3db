@@ -1,0 +1,36 @@
+name: Test
+
+# The tests of CI and of a release, defined once. One job per group so they run
+# side by side: s3db holds nearly all the test time, hence one job per feature
+# set. The other two crates have no features, so they run once.
+on:
+  workflow_call:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: s3db
+            args: -p s3db
+          - name: s3db all features
+            args: -p s3db --all-features
+          - name: crypto and macros
+            args: -p s3db-crypto -p s3db-macros
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - name: Test
+        run: cargo test --locked ${{ matrix.args }}

@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -27,10 +27,9 @@ jobs:
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      - name: Test
-        run: |
-          cargo test --locked --workspace
-          cargo test --locked --workspace --all-features
+
+  test:
+    uses: ./.github/workflows/test.yml
 
   # Licences, advisories and sources of the dependencies, as `deny.toml` says.
   deny:
