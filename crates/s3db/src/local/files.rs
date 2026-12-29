@@ -1095,6 +1095,13 @@ impl Backend for FilesBackend {
     }
 
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        if crate::backend::is_for_database() {
+            // As in `refuse_redb_data`: it is the configuration that has to change.
+            return Err(ErrorKind::Config.tag(permanent(anyhow::anyhow!(
+                "engine = \"files\" can't hold a database of s3db::db: move this bucket to `redb` with \
+                 s3db-local-migrate, and set engine = \"redb\""
+            ))));
+        }
         validate_key(key)?;
         self.check_directory().await?;
         self.read_object(key).await

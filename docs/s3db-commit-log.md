@@ -1,7 +1,7 @@
 # El registro de commits: especificación
 
-> **Estado: especificación de la fase F1, completada para implementar F2.** No hay código todavía; los pasos están en el
-> [plan de F2](s3db-f2-plan.md). Dice qué tiene que hacer el motor de la 0.9.0 en el bucket y en qué orden. Lo elegido
+> **Estado: especificación de la fase F1, completada para implementar F2.** El código está en `crates/s3db/src/db/`, y lo
+> hecho y lo que falta, en el [plan de F2](s3db-f2-plan.md). Dice qué tiene que hacer el motor de la 0.9.0 en el bucket y en qué orden. Lo elegido
 > sin preguntar al dueño está en la [sección 15](#15-preguntas-para-el-dueño). El porqué del diseño y las garantías G1 a
 > G6 están en la [parte 2 del roadmap](s3db-fulldb-roadmap.md#parte-2-alcance-ampliado); donde este documento dice otra
 > cosa, vale este, y la [sección 14](#14-qué-corrige-del-roadmap) lo recoge.  Un modelo en Rust comprueba el protocolo:
@@ -66,8 +66,12 @@ tabla y las claves de fila van dentro de los objetos.
 Queda lo que haya por encima de la raíz, que es de la aplicación:
 
 - La raíz se valida al abrir: de 1 a 8 partes separadas por `/`, cada una de 1 a 64 caracteres `[A-Za-z0-9_-]`. Sin
-  puntos no puede ser la clave de una entrada (`….json`).
-- Al crear la base se leen la raíz y cada prefijo suyo. Si alguno es un objeto, `Refused`.
+  puntos no puede ser la clave de una entrada (`….json`). De la segunda parte en adelante, ninguna puede ser `FORMAT`,
+  `log`, `ckpt`, `sst` ni `blob`: con `a/log` por raíz, los objetos de esa base caerían entre los registros de la que
+  hubiera en `a`, y el paso 6 de abrir (sección 7.1) la daría por dañada. Una base en `a` y otra en `a/b` sí pueden
+  convivir.
+- Al crear la base se leen la raíz y cada prefijo suyo. Si alguno es un objeto, `Refused`. No se miran al abrir una que
+  ya existe.
 - Alguien puede escribir ese objeto después. Por eso **ningún listado decide nada por sí solo** (regla L).
 
 **Regla L.** Un listado solo propone. Que un punto de control sea el más nuevo lo confirma el registro (sección 7.1),
@@ -151,12 +155,19 @@ Los dos últimos son 1 como mínimo.
 Crear una base:
 
 1. `get FORMAT`. Si está, usarlo.
-2. Si no está, y existe `log/<1>` o hay algo en `ckpt/`: `Corrupt`. Se ha perdido `FORMAT`; crear otro escondería los
-   datos.
-3. Crearlo si no existe. Si ya existe, o no se sabe, volver a 1, con las esperas de la sección 5.7. Tras 8 vueltas,
-   `Unconfirmed`. Un error definitivo del almacén termina en cuanto llega.
+2. Si no está, y existe `log/<1>` o hay algo en `ckpt/`, **leer `FORMAT` otra vez**: entre las dos lecturas, otro
+   proceso pudo crear la base y escribir en ella. Si ahora está, usarlo. Si no, `Corrupt`: como va siempre antes que
+   todo lo demás, se ha perdido, y crear otro escondería los datos.
+3. Mirar los prefijos de la raíz (sección 2.1) y crearlo si no existe. Si ya existe, o no se sabe, volver a 1, con las
+   esperas de la sección 5.7.
 
-Abrir sin crear da `NotFound` en el paso 2 si tampoco hay registro ni punto de control. Quien espera encontrar una base
+Un error pasajero en cualquiera de las lecturas también vuelve a 1. Tras 8 vueltas, `Unconfirmed`. Un error definitivo
+del almacén termina en cuanto llega, tal cual, salvo que una creación anterior quedara sin saberse: entonces es
+`Unconfirmed`, porque `Refused` diría que no se escribió nada (sección 10), y aún puede llegar. Volver a llamar siempre
+vale: o encuentra esa base o crea una.
+
+Abrir sin crear sigue los pasos 1 y 2, con las mismas vueltas, y da `NotFound` si tampoco hay registro ni punto de
+control. Quien espera encontrar una base
 tiene que usar esa: con la raíz mal escrita, la otra crea una vacía.
 
 Las opciones que cambian el estado que resulta del registro, como estas dos, tienen que estar aquí, y sus cambios en el
@@ -464,7 +475,7 @@ exponente limitado a 6; `cas_backoff` se queda en 1,3 s, poco para un almacén q
 
 - **El confirmador**, entre intentos sobre la misma posición. El primer `get` tras un `PUT` sin respuesta va sin espera.
   No hay número máximo: lo acota el plazo de quien espera. Al ganar o perder la posición, vuelve a empezar.
-- **Volver al paso 2 al abrir** (sección 7.1): 8 vueltas, como mucho.
+- **Leer o crear `FORMAT`** (sección 4.1) y **volver al paso 2 al abrir** (sección 7.1): 8 vueltas cada uno, como mucho.
 - **Subir una SST o un objeto `data`**: 5 intentos, cada uno **con otro nombre**. Uno sin respuesta puede llegar tarde;
   no lo nombra nadie y es un abandonado más (sección 9). Agotados, `Unavailable`.
 

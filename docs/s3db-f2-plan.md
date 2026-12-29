@@ -1,6 +1,6 @@
 # Plan de F2: el núcleo del motor nuevo
 
-> **Estado: plan, sin código.** Pasos para construir la fase F2 del [roadmap](s3db-fulldb-roadmap.md#13-fases). Qué
+> **Estado: en marcha; ✅ marca los pasos hechos.** Pasos para construir la fase F2 del [roadmap](s3db-fulldb-roadmap.md#13-fases). Qué
 > tiene que hacer cada pieza lo dice la [especificación](s3db-commit-log.md); los números de sección sin más son de
 > ella. Aquí está en qué orden, en qué ficheros y con qué pruebas. Si los dos se contradicen, vale la especificación.
 
@@ -15,7 +15,7 @@ S0 → S1 → S2 → S3 → S4 → S5 → S6 → S7 ┐
 | Paso | Qué | Tamaño | Depende de |
 |---|---|---|---|
 | S0 ✅ | Especificación implementable | P | — |
-| S1 | Crear y abrir una base | P–M | S0 |
+| S1 ✅ | Crear y abrir una base | P–M | S0 |
 | S2 | Commits de una transacción, lectura del registro, instantáneas | M–G | S1 |
 | S3 | Los tres resultados | M | S2 |
 | S4 | Commit en grupo y condiciones | M | S3 |
@@ -80,7 +80,7 @@ tenerla antes de integrar S1 y S2.
 
 Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, decidida.
 
-### S1. Crear y abrir una base
+### S1. Crear y abrir una base ✅
 
 - **Qué**: `FORMAT`, la raíz y las claves. Secciones 2, 2.1, 3 (`files`) y 4.1.
 - **Ficheros**: `src/lib.rs`, `src/db/{mod,keys,format}.rs`, `src/backend.rs` (marca), `src/local/files.rs`,
@@ -93,7 +93,8 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
   - `[PUB] Database::open_or_create(Arc<dyn Backend>, Arc<Cipher>, root, NewDatabase, Options)`.
   - `[PUB] Database::open(Arc<dyn Backend>, Arc<Cipher>, root, Options)`: `NotFound` si no hay base.
 - **Reglas**: si la base ya existe, `NewDatabase` no se aplica, y la documentación lo dice. Un prefijo de la raíz que es
-  un objeto da `Refused`. Falta `FORMAT` y hay `log/<1>` o algo en `ckpt/`: `Corrupt`. `format` mayor: `Config`.
+  un objeto da `Refused`. Falta `FORMAT` y hay `log/<1>` o algo en `ckpt/`: `Corrupt`, tras
+  volver a leerlo. `format` mayor: `Config`.
 - **Pruebas**: crear y reabrir; dos procesos creando a la vez acaban con el mismo identificador; raíces no válidas;
   prefijo que es un objeto; `FORMAT` perdido; otra clave de cifrado; formato más nuevo con campos desconocidos da
   `Config` y no `Corrupt`; `files` rechazado, desnudo y bajo cada decorador de la biblioteca; respuesta perdida al

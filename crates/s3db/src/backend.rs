@@ -192,6 +192,8 @@ tokio::task_local! {
     static RETRIED_ABOVE: ();
     /// Set while a key is read by [`before_creating`].
     static BEFORE_CREATING: ();
+    /// Set while [`for_database`] is calling into the driver.
+    static FOR_DATABASE: ();
     /// Set while [`marking_deleted`] is calling into the driver, to `true` once it asked.
     static MAY_MARK_DELETED: Cell<bool>;
     /// The keys given to [`before_committing`] while it reads one of them, or
@@ -235,6 +237,21 @@ pub(crate) async fn before_creating<F: Future>(read: F) -> F::Output {
 /// Whether the read being run comes from [`before_creating`].
 pub(crate) fn is_before_creating() -> bool {
     BEFORE_CREATING.try_with(|()| ()).is_ok()
+}
+
+/// Runs `read`, the one that opening a [`crate::db::Database`] starts with, so that a driver
+/// that can't hold one fails instead of answering. The type of the backend doesn't tell: that
+/// of a decorator is its own.
+///
+/// Not a method of [`Backend`], as in [`before_creating`]. If a decorator from outside
+/// this crate runs the call in another task, the driver doesn't see this and answers.
+pub(crate) async fn for_database<F: Future>(read: F) -> F::Output {
+    FOR_DATABASE.scope((), read).await
+}
+
+/// Whether the read being run comes from [`for_database`].
+pub(crate) fn is_for_database() -> bool {
+    FOR_DATABASE.try_with(|()| ()).is_ok()
 }
 
 /// [`Backend::delete_cas`] that a driver without conditional deletes may carry out by

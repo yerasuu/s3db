@@ -1,0 +1,176 @@
+//! A store whose requests fail when they are told to, or all of them from one on.
+
+use anyhow::{Result, bail};
+use futures::future::BoxFuture;
+use s3db::cipher::SALT_LEN;
+use s3db::{Backend, Cas, Cipher, DeleteOutcome, ListPage, LocalBackend, LocalEngine, LocalParams};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Get,
+    Put,
+    /// Of a prefix, given as the key.
+    List,
+}
+
+pub enum Fault {
+    /// Nothing reaches the store, and the error doesn't say so: a dropped connection, a
+    /// `409`, a `429` or a `503`.
+    Fail,
+    /// The store turns it down for good, as with a revoked credential.
+    Refuse,
+    /// The request is applied and its reply is lost.
+    LandThenFail,
+    /// Runs first, then the request goes through: another process in between.
+    After(BoxFuture<'static, ()>),
+}
+
+/// What happens to the requests of a process that dies.
+#[derive(Debug, Clone, Copy)]
+pub enum Dying {
+    Before,
+    /// They are applied, and nobody is there for the reply.
+    After,
+}
+
+#[derive(Default)]
+struct State {
+    faults: Vec<(Op, String, Fault)>,
+    requests: usize,
+    dies: Option<(usize, Dying)>,
+}
+
+pub struct Store {
+    inner: Arc<dyn Backend>,
+    state: Mutex<State>,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Store")
+    }
+}
+
+pub fn redb(root: &Path) -> Arc<dyn Backend> {
+    let params = LocalParams::new(root.to_string_lossy().into_owned(), LocalEngine::Redb);
+    Arc::new(LocalBackend::new(&params))
+}
+
+pub fn cipher() -> Arc<Cipher> {
+    Arc::new(Cipher::derive("test passphrase", &[7; SALT_LEN]).unwrap())
+}
+
+pub async fn put(backend: &dyn Backend, key: &str, body: &[u8]) {
+    assert_eq!(
+        backend.put_cas(key, body.to_vec(), None).await.unwrap(),
+        Cas::Ok,
+        "{key}"
+    );
+}
+
+/// Every object of the store, with its etag.
+pub async fn objects(backend: &dyn Backend) -> Vec<(String, Vec<u8>, Option<String>)> {
+    let mut found = Vec::new();
+    for (key, _) in backend.list_prefix("").await.unwrap() {
+        let (body, etag) = backend.get(&key).await.unwrap();
+        found.push((key, body, etag));
+    }
+    found
+}
+
+impl Store {
+    pub fn over(inner: &Arc<dyn Backend>) -> Arc<Self> {
+        Arc::new(Store {
+            inner: Arc::clone(inner),
+            state: Mutex::default(),
+        })
+    }
+
+    /// Applies `fault` to the next `op` on `key`, once.
+    pub fn next(&self, op: Op, key: &str, fault: Fault) {
+        self.state.lock().unwrap().faults.push((op, key.to_string(), fault));
+    }
+
+    /// From the request number `first` on, the first one being 1, all of them fail.
+    pub fn die_at(&self, first: usize, dying: Dying) {
+        self.state.lock().unwrap().dies = Some((first, dying));
+    }
+
+    pub fn requests(&self) -> usize {
+        self.state.lock().unwrap().requests
+    }
+
+    /// `false` once every fault given to [`Self::next`] has been hit.
+    pub fn has_faults(&self) -> bool {
+        !self.state.lock().unwrap().faults.is_empty()
+    }
+
+    async fn run<T>(&self, op: Op, key: &str, request: impl Future<Output = Result<T>> + Send) -> Result<T> {
+        let fault = {
+            let mut state = self.state.lock().unwrap();
+            state.requests += 1;
+            let hit = state.faults.iter().position(|(on, at, _)| *on == op && at == key);
+            match state.dies {
+                Some((first, Dying::Before)) if state.requests >= first => Some(Fault::Fail),
+                Some((first, Dying::After)) if state.requests >= first => Some(Fault::LandThenFail),
+                _ => hit.map(|index| state.faults.remove(index).2),
+            }
+        };
+        match fault {
+            None => request.await,
+            Some(Fault::Fail) => bail!("injected {op:?} failure on {key}"),
+            Some(Fault::Refuse) => Err(s3db::backend::permanent(anyhow::anyhow!("injected refusal of {key}"))),
+            Some(Fault::LandThenFail) => {
+                request.await?;
+                bail!("injected lost reply to {op:?} on {key}")
+            }
+            Some(Fault::After(other)) => {
+                other.await;
+                request.await
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for Store {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    async fn hides_nested_keys(&self) -> Result<bool> {
+        self.inner.hides_nested_keys().await
+    }
+
+    async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        self.run(Op::Get, key, self.inner.get(key)).await
+    }
+
+    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+        self.run(Op::Put, key, self.inner.put_cas(key, body, expected_etag))
+            .await
+    }
+
+    async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<ListPage> {
+        self.run(Op::List, prefix, self.inner.list_page(prefix, after, limit))
+            .await
+    }
+
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.run(Op::List, prefix, self.inner.list_prefix(prefix)).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        self.inner.delete(key).await
+    }
+
+    async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        self.inner.delete_many(keys).await
+    }
+
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len).await
+    }
+}

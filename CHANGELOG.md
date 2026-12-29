@@ -13,6 +13,15 @@
   `400 XMinioParentIsObject` for `par/kid` while `par` is stored. `put_stream` now fails with `ErrorKind::Refused`, and
   `Blob::put` no longer leaves the parts of a blob whose manifest was turned down this way.
 
+### New engine, under construction
+
+- **New module `s3db::db`**, the engine that will take the place of the current one: a log of commits shared by every
+  process that writes. For now `Database::open_or_create` and `Database::open` create and open a database, which can't
+  hold anything yet. What decides the contents of a database, `NewDatabase`, is given when it is created and stored in
+  it; `Options` is what each process chooses.
+- **It doesn't work on the `files` engine**, bare or under any decorator of this crate: it fails with
+  `ErrorKind::Config`. Move those buckets to `redb` with `s3db-local-migrate`.
+
 ### Data loss on some S3 servers
 
 - **A server that accepts several simultaneous conditional writes is refused.** Some S3-compatible servers check

@@ -1,0 +1,75 @@
+//! The object keys of a database, section 2 of `docs/s3db-commit-log.md`.
+//!
+//! No key is ever below another one, which MinIO would leave out of listings: each has a
+//! fixed depth, and none of the directories under the root is the name of an object.
+
+use crate::error::check;
+use anyhow::Result;
+
+const MAX_ROOT_PARTS: usize = 8;
+const MAX_ROOT_PART_LEN: usize = 64;
+/// What a database has directly under its root. The root of another one there would put
+/// its objects among this one's records, or below an object of this one.
+const TAKEN: [&str; 5] = ["FORMAT", "log", "ckpt", "sst", "blob"];
+
+/// How many positions of the log share a directory. The remnants of trimmed records are
+/// never deleted, and MinIO keeps each object as a directory entry.
+const LOG_DIRECTORY: u64 = 10_000;
+
+/// Where a database is, checked: the only text of a caller that gets into a key.
+#[derive(Debug)]
+pub(super) struct Root(String);
+
+impl Root {
+    pub(super) fn new(root: &str) -> Result<Self> {
+        let parts = root.split('/').count();
+        check!(
+            InvalidInput,
+            parts <= MAX_ROOT_PARTS,
+            "the root of a database has {parts} parts, the maximum is {MAX_ROOT_PARTS}"
+        );
+        for part in root.split('/') {
+            // No dots, so that it can't be the key of an entry (`….json`) either.
+            let is_name = part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+            check!(
+                InvalidInput,
+                is_name && (1..=MAX_ROOT_PART_LEN).contains(&part.len()),
+                "invalid root of a database: each part between `/` has 1 to {MAX_ROOT_PART_LEN} characters of \
+                 [A-Za-z0-9_-]"
+            );
+        }
+        // Not the first one, which has no database above it.
+        let taken = root.split('/').skip(1).find(|part| TAKEN.contains(part));
+        check!(
+            InvalidInput,
+            taken.is_none(),
+            "invalid root of a database: {root:?} may be inside another one, only its first part can be any of {TAKEN:?}"
+        );
+        Ok(Root(root.to_string()))
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The keys above those of the database, its root included: `a`, `a/b`...
+    pub(super) fn and_parents(&self) -> impl Iterator<Item = &str> {
+        let parents = self.0.match_indices('/').map(|(end, _)| &self.0[..end]);
+        parents.chain(std::iter::once(self.as_str()))
+    }
+
+    pub(super) fn format(&self) -> String {
+        format!("{}/FORMAT", self.0)
+    }
+
+    pub(super) fn log(&self, lsn: u64) -> String {
+        format!("{}/log/{:016}/{:04}", self.0, lsn / LOG_DIRECTORY, lsn % LOG_DIRECTORY)
+    }
+
+    /// The prefix of every checkpoint.
+    pub(super) fn checkpoints(&self) -> String {
+        format!("{}/ckpt/", self.0)
+    }
+}
