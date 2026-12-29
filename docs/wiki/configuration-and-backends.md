@@ -450,3 +450,8 @@ S3DB_REAL_S3_ACCESS_KEY_ID=s3dbtest S3DB_REAL_S3_SECRET_ACCESS_KEY=s3dbtest-secr
 
 podman stop s3db-rustfs
 ```
+
+`tests/real_s3_measure.rs` takes the same variables and measures instead of checking: latencies, writers racing for
+one key, one key replaced without pause and what is seen right after a write. It takes over ten minutes, thousands of
+requests and a few hundred MiB, so run `--test real_s3` to leave it out. Results so far:
+[measurements-s3](../measurements-s3.md).

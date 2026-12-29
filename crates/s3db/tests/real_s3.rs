@@ -8,13 +8,16 @@
 //! data that matters. See "Testing against your server" in
 //! `docs/wiki/configuration-and-backends.md`.
 
+mod real_s3_server;
+
 use anyhow::Result;
+use real_s3_server::params;
 use s3db::bootstrap::get_or_create_cipher;
 use s3db::gc::sweep;
 use s3db::txn::{self, TxnOp};
 use s3db::{
-    Backend, Cas, Cipher, Collection, DeleteOutcome, ErrorKind, GcConfig, ListPage, PurgeState, S3Backend, S3Params,
-    Segment, ShardedIndex, delete_object_cas, get_json,
+    Backend, Cas, Cipher, Collection, DeleteOutcome, ErrorKind, GcConfig, ListPage, PurgeState, S3Backend, Segment,
+    ShardedIndex, delete_object_cas, get_json,
 };
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -30,34 +33,6 @@ const PROBES: &str = ".conf/s3-delete-probe/";
 /// One test at a time: the probe of one would otherwise show in what another
 /// lists to see that its own left nothing.
 static SERVER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// A variable that is missing fails the test rather than passing it: whoever
-/// asked for ignored tests must not believe a server was checked.
-fn required(name: &str) -> String {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| {
-            panic!(
-                "{name} is not set. These tests need S3DB_REAL_S3_ENDPOINT, S3DB_REAL_S3_BUCKET, \
-                 S3DB_REAL_S3_ACCESS_KEY_ID and S3DB_REAL_S3_SECRET_ACCESS_KEY"
-            )
-        })
-}
-
-fn params() -> S3Params {
-    let mut params = S3Params::new(
-        required("S3DB_REAL_S3_BUCKET"),
-        required("S3DB_REAL_S3_ACCESS_KEY_ID"),
-        required("S3DB_REAL_S3_SECRET_ACCESS_KEY").into(),
-    );
-    params.endpoint_url = Some(required("S3DB_REAL_S3_ENDPOINT"));
-    params.region = std::env::var("S3DB_REAL_S3_REGION").ok();
-    // Local servers have no name per bucket to resolve.
-    params.path_style = true;
-    params.allow_insecure_http = std::env::var("S3DB_REAL_S3_ALLOW_HTTP").is_ok_and(|value| value == "1");
-    params
-}
 
 fn connect() -> S3Backend {
     S3Backend::new(&params()).unwrap()

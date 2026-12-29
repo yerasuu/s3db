@@ -943,7 +943,7 @@ había en cada una:
 
 ## 16. Lo que no se ha comprobado
 
-- Ninguna cifra de este documento está medida. Las de S3 son de su documentación; para R2 no hay cifras de latencia.
+- Las cifras de S3 de este documento son de su documentación, no medidas; para R2 no hay cifras de latencia.
 - Cómo cuenta R2 los intentos fallidos de crear una clave frente a su límite de una escritura por segundo. Si
   contaran, varios escritores compitiendo recibirían `429`. Es lo primero que mide F0.
 - Con qué frecuencia devuelve S3 `409` en creaciones condicionales simultáneas.
@@ -954,3 +954,10 @@ había en cada una:
 - No he revisado los motores locales con el mismo detalle que el LSM, en particular qué deja `files` si el proceso
   muere entre escribir el cuerpo y su contador (`local/files.rs:1120-1121`).
 - No he ejecutado ninguna prueba ni compilado nada para este documento.
+
+Medido el 2026-12-29 en un solo servidor compatible, MEGA S4 ([measurements-s3.md](measurements-s3.md)): latencias
+orientativas de `PUT`, `GET`, creación y sustitución condicionales, unas 3 escrituras por segundo sobre una clave sin
+limitación, y lectura y listado al día tras escribir. Y que **sus condiciones no son atómicas**: con escrituras
+simultáneas acepta varias creaciones de la misma clave, o varias sustituciones con el mismo `etag`, así que el
+registro de commits de la sección 5 no es seguro en él, ni lo es el `put_cas` de hoy. No se ha medido AWS (ni se va a
+medir) ni R2: de ellos sigue sin comprobarse todo lo anterior.
