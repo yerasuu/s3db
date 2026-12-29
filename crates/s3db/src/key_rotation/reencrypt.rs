@@ -126,7 +126,7 @@ pub struct ReencryptReport {
 }
 
 impl ReencryptReport {
-    /// `true` when every object in the bucket is under the active key, and so is
+    /// `true` when every object that the store lists is under the active key, and so is
     /// every write that this backend's spool set aside, with none left in its queue. `false`
     /// too if a spool file couldn't be looked into.
     pub fn is_complete(&self) -> bool {

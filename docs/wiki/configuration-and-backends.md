@@ -259,6 +259,9 @@ directory of an index.
   on MinIO's disks, as above, before `clear_unhashed` or `complete_rehash`.
 - `reindex` only logs a warning, and can report that it is complete, for entries hidden by another one, or by an object or
   a marker at a directory within the collection, and for any in a collection whose suffix has no dot.
+- `reencrypt`, and the steps of `compat::apply` other than `HashIndexes`, can end as complete without the objects that
+  aren't listed, whatever hides them, and all but `RemoveWalRecords` and the two that recover transactions log a warning.
+  They record nothing: delete the object that hides the others and run them again.
 - `migrate_entries` too only logs a warning, and can record the migration as applied, for entries hidden by another one, or
   by an object or a marker at a directory within the collection. They keep the old shape and are read as the new one.
   Look for them as above before migrating. In a collection whose suffix has no dot, it doesn't notice an object at the

@@ -7,6 +7,7 @@ use crate::backend::{Backend, is_clash, is_refused};
 use crate::cipher::Cipher;
 use crate::collection::Collection;
 use crate::error::ErrorKind;
+use crate::nesting::warn_if_hidden;
 use crate::payload::list_all_keys;
 use crate::record_keys::{Whose, may_lack_room, name_at, whose};
 use crate::ttl::move_deadline;
@@ -58,6 +59,7 @@ pub(super) async fn move_times(
     cipher: &Cipher,
     unmigrated: &mut Vec<Unmigrated>,
 ) -> Result<u64> {
+    warn_if_hidden(backend, "this step").await;
     let mut changed = 0;
     for key in list_all_keys(backend, "").await? {
         // Exactly those `check` reports, so not what a backup holds: a restore looks at both

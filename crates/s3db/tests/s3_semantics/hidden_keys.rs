@@ -1370,6 +1370,31 @@ impl tracing::Subscriber for Warnings {
 }
 
 /// They do what they can, and say that it may not be everything, also when that isn't known.
+/// Each of these steps ends as done over what it was shown.
+#[tokio::test]
+async fn an_upgrade_step_warns_that_it_may_not_see_everything() {
+    use s3db::compat::{ApplyOptions, Step, StepOutcome, apply};
+    for (endpoint, expected) in [(Endpoint::HidesNested, 1), (Endpoint::Aws, 0)] {
+        for step in [
+            Step::SettleDeletes,
+            Step::MoveTombstones,
+            Step::MoveTimes,
+            Step::ResealOlderFormats,
+        ] {
+            let warnings = Warnings::default();
+            let _guard = log_capture::set_default(warnings.clone());
+            let (_fake, s3) = Fake::start(endpoint).await;
+            let notes = NOTES;
+            let options = ApplyOptions::default().with_steps([step]).with_collections([&notes]);
+            let report = apply(s3.as_ref(), &cipher(), &options).await.unwrap();
+            assert_eq!(report.outcome(step), Some(&StepOutcome::done(0)));
+            let warnings = warnings.0.lock().unwrap();
+            assert_eq!(warnings.len(), expected, "{step:?}: {warnings:?}");
+            assert!(warnings.iter().all(|warning| warning.contains("leaves objects below")));
+        }
+    }
+}
+
 #[tokio::test]
 async fn whatever_goes_by_a_listing_warns_that_it_may_not_be_whole() {
     for (endpoint, said) in [

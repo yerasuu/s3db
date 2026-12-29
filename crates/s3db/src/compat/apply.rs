@@ -10,6 +10,7 @@ use crate::gc::GcConfig;
 use crate::index::{SecondaryIndex, Segment};
 use crate::key_rotation::{ReencryptReport, SkipReason, reseal_older_formats};
 use crate::multi_index::MultiIndex;
+use crate::nesting::warn_if_hidden;
 use crate::tombstones::{Moved, move_shared};
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -348,6 +349,12 @@ impl ApplyReport {
 /// [`Step::MoveTombstones`] has moved, and v0.7.x doesn't see the lock that this
 /// release takes on a key over 187 bytes.
 ///
+/// **It goes by what the store lists.** Where [`Backend::hides_nested_keys`], as on MinIO, an object
+/// left out of the listings isn't in the report either, and a step can be
+/// [`StepOutcome::Done`] without it: a warning is logged. Nothing is recorded as done, so once
+/// whatever hides it is deleted, running this again finds it. [`Step::HashIndexes`] fails
+/// where it can tell.
+///
 /// # Errors
 ///
 /// Only if the preflight can't read the bucket. What goes wrong inside a step
@@ -488,6 +495,7 @@ async fn settle_deletes(
             reason: "it needs the collections to sweep, in ApplyOptions::collections".to_string(),
         };
     }
+    warn_if_hidden(backend, "this step").await;
     let mut changed = 0;
     let mut first_failure = None;
     for collection in collections {
@@ -533,6 +541,7 @@ async fn settle_deletes(
 }
 
 async fn move_tombstones(backend: &dyn Backend, cipher: &Cipher, unmigrated: &mut Vec<Unmigrated>) -> Result<u64> {
+    warn_if_hidden(backend, "this step").await;
     let mut changed = 0;
     for key in crate::payload::list_all_keys(backend, "").await? {
         // Exactly those `check` reports, so not what a backup holds: that is its own,
