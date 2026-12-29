@@ -72,7 +72,8 @@ commands:
                           re-seal an object that was moved without being
                           re-sealed: opens it under <old-key> as AAD and
                           writes it back sealed under its current key, with
-                          the algorithm it had
+                          the algorithm it had. Refused for one of a database of
+                          s3db::db, which it would break: move those back
   migrate-bootstrap [--apply]
                           rewrap a bucket bootstrapped before the data key was
                           wrapped: same key, no object re-encrypted. Prints the
@@ -865,6 +866,9 @@ fn algorithm_of(sealed: &[u8]) -> CipherAlgorithm {
 /// error a wrong passphrase gives. This opens it under the key it *was*
 /// sealed at and writes it back sealed under the one it is at now.
 ///
+/// The objects of a database of `s3db::db` are left as they are: each record of its log has
+/// the digest of the one before as it was stored, so sealing one again breaks it for good.
+///
 /// Dry run unless `--apply`: it reports whether the object opens under the
 /// old key, which is also the check that the old key was guessed right.
 async fn rebind(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[String]) -> Result<()> {
@@ -876,6 +880,9 @@ async fn rebind(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
         .map(String::as_str)
         .context("rebind needs --from <old-key>")?;
     let apply = operands.iter().any(|a| a == "--apply");
+    if let Some(root) = [key, from].into_iter().find_map(forms::root_of_data) {
+        return Err(not_rebound(key, root));
+    }
 
     let (sealed, etag) = backend.get(key).await?;
     let etag = etag.with_context(|| format!("{key} doesn't exist"))?;
@@ -887,6 +894,11 @@ async fn rebind(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
     let plaintext = cipher.open(from, &sealed).with_context(|| {
         format!("{key} doesn't open under {from} either -- wrong --from, or the object is genuinely corrupt")
     })?;
+    if let Some(root) = [key, from].into_iter().find_map(forms::root_of_format)
+        && forms::may_be_format(&plaintext)
+    {
+        return Err(not_rebound(key, root));
+    }
     if !apply {
         println!(
             "{key}: opens under {from} ({} bytes) -- re-run with --apply to re-seal",
@@ -901,4 +913,12 @@ async fn rebind(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
         s3db::Cas::Conflict => bail!("{key} changed while re-sealing it; nothing written"),
     }
     Ok(())
+}
+
+fn not_rebound(key: &str, root: &str) -> anyhow::Error {
+    anyhow!(
+        "refusing to re-seal {key}: by its key or the one given it is of an s3db::db database at {root:?}, or can't be \
+         told from one, and sealing it again would break the log for good. If its objects were moved, move all of them \
+         back to the keys they had, as they are"
+    )
 }

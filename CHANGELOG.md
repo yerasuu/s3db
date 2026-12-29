@@ -95,6 +95,8 @@
   may write a few small objects under `.conf/s3-delete-probe/` and remove them, as `forget_key` does.
 - **`forget_key` names the database in its errors and says to keep the retired passphrase**, instead of telling to run
   `reencrypt`, which refuses such a bucket.
+- **`s3db-inspect rebind` refuses the objects of such a database**, also without `--apply`. Each record has the digest of
+  the one before, so sealing the moved ones again broke the log for good. Move them back to the keys they had instead.
 
 ### Retries
 

@@ -35,6 +35,9 @@ Passphrases come only from the environment: `S3DB_PASSPHRASE` (for a keyring buc
 for entries. It refuses an object of a database of `s3db::db`, which would be lost or open without part of its data. To
 tell an entry named `FORMAT` from the object that every such database has, it opens it, which needs `S3DB_PASSPHRASE`.
 
+`rebind` refuses the objects of such a database too, by the key they are at or the one given with `--from`: sealing a
+record again breaks the log for good. If its objects were moved, move all of them back to the keys they had.
+
 ```sh
 S3DB_PASSPHRASE=... s3db-inspect --local ./data names users
 S3DB_PASSPHRASE=... s3db-inspect --config s3.json get users/alice.json

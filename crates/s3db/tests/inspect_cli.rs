@@ -1178,6 +1178,61 @@ async fn rebind_keeps_the_algorithm_of_the_object() {
     }
 }
 
+/// Sealed again they would open, and the log of the database never would: each record has the
+/// digest of the one before, as it was stored.
+#[tokio::test]
+async fn rebind_leaves_the_objects_of_a_moved_database_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    let bucket = backend(dir.path());
+    let cipher = s3db::bootstrap::open_cipher(&bucket, PASSPHRASE).await.unwrap();
+    // What every `FORMAT` begins with: a map with the number of its format.
+    let format = b"\x81\xa6format\x01";
+    for (from, key) in [
+        ("app/main/log/0000000000000000/0001", "moved/log/0000000000000000/0001"),
+        ("app/main/FORMAT", "moved/FORMAT"),
+        // Only one of the two tells what it is.
+        ("app/main/ckpt/00000000000000000007", "aside/checkpoint"),
+        ("aside/record", "app/main/log/0000000000000000/0002"),
+        ("app/other/FORMAT", "aside/format"),
+        ("aside/another", "app/another/FORMAT"),
+    ] {
+        let sealed = cipher.seal(from, format, s3db::CompressionStrategy::None).unwrap();
+        assert_eq!(bucket.put_cas(key, sealed.clone(), None).await.unwrap(), Cas::Ok);
+        let rebind = ["rebind", key, "--from", from, "--apply"];
+        // Without `--apply` it would say to run it with it.
+        for args in [&rebind[..], &rebind[..4]] {
+            let refused = run(dir.path(), Some(PASSPHRASE), args);
+            assert!(!refused.success, "{key}: {}", refused.stdout);
+            assert!(
+                refused.stderr.contains("back to the keys they had"),
+                "{}",
+                refused.stderr
+            );
+        }
+        assert_eq!(bucket.get(key).await.unwrap().0, sealed, "{key}");
+    }
+}
+
+#[tokio::test]
+async fn rebind_takes_an_entry_called_format() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    let bucket = backend(dir.path());
+    let cipher = s3db::bootstrap::open_cipher(&bucket, PASSPHRASE).await.unwrap();
+    let old = Collection::new_with_suffix("old", "");
+    let created = old.put(&bucket, &cipher, "FORMAT", &Widget { count: 1 }, None).await;
+    assert_eq!(created.unwrap(), Cas::Ok);
+    let (sealed, _) = bucket.get("old/FORMAT").await.unwrap();
+    assert_eq!(bucket.put_cas("new/FORMAT", sealed, None).await.unwrap(), Cas::Ok);
+
+    let args = ["rebind", "new/FORMAT", "--from", "old/FORMAT", "--apply"];
+    let out = run(dir.path(), Some(PASSPHRASE), &args);
+    assert!(out.success, "{}", out.stderr);
+    let (resealed, _) = bucket.get("new/FORMAT").await.unwrap();
+    assert!(cipher.open("new/FORMAT", &resealed).is_ok());
+}
+
 #[tokio::test]
 async fn compat_takes_names_that_hold_a_comma() {
     #[derive(serde::Serialize)]
