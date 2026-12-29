@@ -10,6 +10,7 @@ use crate::error::ErrorKind;
 use crate::nesting::PAGE_KEYS;
 use crate::payload::{StoredObject, read_object};
 use anyhow::Result;
+use std::collections::HashSet;
 
 /// Far more than any `FORMAT` takes, so that a large object with that name isn't downloaded.
 const MAX_FORMAT_BYTES: u64 = 64 * 1024;
@@ -25,14 +26,17 @@ pub(crate) struct Trace {
 impl Trace {
     /// The error for not going on because of it. `holder` is what it was found in.
     pub(crate) fn refusal(&self, holder: &str, why: &str) -> anyhow::Error {
+        ErrorKind::Refused.tag(anyhow::anyhow!("{}: {why}", self.told(holder)))
+    }
+
+    /// What was found, for a message. `holder` is as for [`Self::refusal`].
+    pub(crate) fn told(&self, holder: &str) -> String {
         let Trace { root, key, is_format } = self;
         let left = match is_format {
             true => format!("an object at {key:?} that can't be told from one"),
             false => "what is left of one".to_string(),
         };
-        ErrorKind::Refused.tag(anyhow::anyhow!(
-            "{holder} holds a database of s3db::db at {root:?}, or {left}: {why}"
-        ))
+        format!("{holder} holds a database of s3db::db at {root:?}, or {left}")
     }
 }
 
@@ -86,17 +90,67 @@ pub(crate) async fn trace_in_store(
     {
         return Ok(Some(found));
     }
-    if may_hide && let Ok(root) = Root::new(key) {
-        if let Some(found) = trace_of_format(backend, cipher, &root).await? {
-            return Ok(Some(found));
-        }
-        // Without its `FORMAT` it is still one. The first record is never deleted.
-        let first = root.log(FIRST_LSN);
-        if !matches!(read_object(backend, &first).await?, StoredObject::Gone) {
-            return Ok(trace_in_key(&first));
-        }
+    match Root::new(key) {
+        Ok(root) if may_hide => trace_by_name(backend, cipher, &root).await,
+        _ => Ok(None),
     }
-    Ok(None)
+}
+
+async fn trace_by_name(backend: &dyn Backend, cipher: &Cipher, root: &Root) -> Result<Option<Trace>> {
+    if let Some(found) = trace_of_format(backend, cipher, root).await? {
+        return Ok(Some(found));
+    }
+    // Without its `FORMAT` it is still one. The first record is never deleted.
+    let first = root.log(FIRST_LSN);
+    Ok(match read_object(backend, &first).await? {
+        StoredObject::Gone => None,
+        StoredObject::Found { .. } | StoredObject::Damaged => trace_in_key(&first),
+    })
+}
+
+/// The objects, each with its size, of the databases whose root is the key of an object in
+/// `objects`, the listing of `prefix`, or is `prefix` itself. Only for a store that may leave
+/// them out of that listing; those that are in it aren't given again. It may give some that
+/// don't exist.
+pub(crate) async fn hidden_objects(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    prefix: &str,
+    objects: &[(String, u64)],
+) -> Result<Vec<(String, u64)>> {
+    // The object above it isn't under a prefix that ends in `/`.
+    let named = prefix.strip_suffix('/');
+    let mut hidden = Vec::new();
+    for key in objects.iter().map(|(key, _)| key.as_str()).chain(named) {
+        let Ok(root) = Root::new(key) else {
+            continue;
+        };
+        if trace_by_name(backend, cipher, &root).await?.is_none() {
+            continue;
+        }
+        // Their size only matters for large ones, which these aren't.
+        let mut found = vec![(root.format(), 0), (root.log(FIRST_LSN), 0)];
+        // An object only hides what is below it from a listing that begins at it or above.
+        for directory in root.directories() {
+            found.extend(backend.list_prefix(&directory).await?);
+        }
+        hidden.append(&mut found);
+    }
+    if !hidden.is_empty() {
+        let listed: HashSet<&str> = objects.iter().map(|(key, _)| key.as_str()).collect();
+        hidden.retain(|(key, _)| !listed.contains(key.as_str()));
+        hidden.sort_unstable();
+        hidden.dedup_by(|a, b| a.0 == b.0);
+    }
+    Ok(hidden)
+}
+
+/// Any database in the whole bucket, or what is left of one. `may_hide` is as for
+/// [`trace_in_store`].
+pub(crate) async fn find_database(backend: &dyn Backend, cipher: &Cipher, may_hide: bool) -> Result<Option<Trace>> {
+    let objects = backend.list_prefix("").await?;
+    let keys = objects.iter().map(|(key, size)| (key.as_str(), *size));
+    trace_among(backend, cipher, keys, may_hide).await
 }
 
 async fn trace_of_format(backend: &dyn Backend, cipher: &Cipher, root: &Root) -> Result<Option<Trace>> {

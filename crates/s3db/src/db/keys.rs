@@ -49,6 +49,11 @@ impl Root {
         format!("{}/log/", self.0)
     }
 
+    /// The prefixes of everything but `FORMAT`.
+    pub(super) fn directories(&self) -> [String; 4] {
+        ["log", "ckpt", "sst", "blob"].map(|directory| format!("{}/{directory}/", self.0))
+    }
+
     /// The prefix of every checkpoint.
     pub(super) fn checkpoints(&self) -> String {
         format!("{}/ckpt/", self.0)

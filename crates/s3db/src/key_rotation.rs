@@ -77,12 +77,14 @@
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CipherAlgorithm, CompressionStrategy, KDF_VERSION, KEY_LEN, SALT_LEN};
 use crate::clock::now_ms;
+use crate::db::{find_database, hidden_objects};
 use crate::encryption_conf::{
     BootstrapPolicy, CONFIG_FORMAT, Initialization, authenticator, ensure_known_format, ensure_passphrase_not_empty,
     ensure_safe_to_initialize, is_unversioned, new_bucket_id, verify,
 };
 use crate::error::ErrorKind;
 use crate::fingerprint::{BucketFingerprint, KeyDigest};
+use crate::nesting::warn_if_hidden;
 use crate::payload::{StoredObject, get_json_plain, put_json_plain, read_object};
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -729,7 +731,12 @@ impl KeyUsageReport {
 /// Scans every object under `prefix` (`""` for the whole bucket), reporting how
 /// many still need the retired key `key_id`. [`forget_key`] does this itself;
 /// it is for finding out beforehand, or how far along [`reencrypt()`] is. It goes by
-/// what the store lists, which isn't everything where [`Backend::hides_nested_keys`].
+/// what the store lists, which isn't everything where [`Backend::hides_nested_keys`]:
+/// finding that out may write a few small objects and remove them, and a warning is logged.
+///
+/// There, a database of [`crate::db`] is still found if the object that hides it is right at
+/// its root. If that is further up, as `app` for a database at `app/main`, it is only found
+/// with its root and a `/` as the prefix, `app/main/`: scan each of them that way too.
 ///
 /// Each object is opened with its own key as AAD, the way everything in this
 /// crate is sealed: entries and all the records around them, indexes, blobs,
@@ -757,10 +764,11 @@ pub async fn scan_key_usage(
     if !ring.retired.iter().any(|(id, _)| id == key_id) {
         crate::error::fail!(NotFound, "{key_id} isn't a retired key this KeyRing knows about");
     }
+    let may_hide = warn_if_hidden(backend, "this scan").await;
     // Before the bucket, because a sweep moves those writes there: the other way round, one
     // in between would be in neither place.
     let mut queued = queue::look(backend, prefix).await?;
-    let mut report = usage_of_stored(backend, ring, key_id, prefix).await?;
+    let mut report = usage_of_stored(backend, ring, key_id, prefix, may_hide).await?;
     // A file that couldn't be looked into may have been delivered meanwhile, by its owner's
     // next sweep or another process, to a key that was already gone over. So if one was let
     // go of, everything is gone over again, but only once: where processes come and go all
@@ -768,7 +776,7 @@ pub async fn scan_key_usage(
     if queued.files.is_empty() && !queued.not_seen.is_empty() {
         let later = queue::look(backend, prefix).await?;
         if later.files.is_empty() && queued.may_have_landed(&later) {
-            report = usage_of_stored(backend, ring, key_id, prefix).await?;
+            report = usage_of_stored(backend, ring, key_id, prefix, may_hide).await?;
         }
         queued = later;
     }
@@ -780,11 +788,24 @@ pub async fn scan_key_usage(
 
 /// [`scan_key_usage`] in the bucket and in what the spool set aside, but not in its queue.
 /// Also for a key this ring no longer holds: what needs it can't be told from what is
-/// damaged then, and is counted as unreadable.
-async fn usage_of_stored(backend: &dyn Backend, ring: &KeyRing, key_id: &str, prefix: &str) -> Result<KeyUsageReport> {
+/// damaged then, and is counted as unreadable. `may_hide` is whether the store may leave
+/// objects below another one's key out of its listings.
+async fn usage_of_stored(
+    backend: &dyn Backend,
+    ring: &KeyRing,
+    key_id: &str,
+    prefix: &str,
+    may_hide: bool,
+) -> Result<KeyUsageReport> {
     let (others, own) = ring.split_off(key_id)?;
     let mut report = KeyUsageReport::default();
-    for (key, size) in backend.list_prefix(prefix).await? {
+    let mut objects = backend.list_prefix(prefix).await?;
+    if may_hide {
+        // Without the key, a database is lost whole.
+        let hidden = hidden_objects(backend, &ring.cipher()?, prefix, &objects).await?;
+        objects.extend(hidden);
+    }
+    for (key, size) in objects {
         if key == ENCRYPTION_CONFIG_KEY {
             continue;
         }
@@ -882,6 +903,10 @@ pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec
 /// the bucket has no such names, which only the disks of the store can tell, and call
 /// [`forget_key_unchecked`]. If the store can't be asked, the error is that one.
 ///
+/// If a database of [`crate::db`] needs the key, there is no way to forget it yet, as
+/// [`reencrypt()`] refuses such a bucket: keep its passphrase. Both errors name one
+/// that is in the bucket.
+///
 /// Any other error is of the store. The removal isn't queued in the spool, so the key doesn't
 /// go later, but it may be gone already if only the answer was lost: call this again.
 pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> Result<()> {
@@ -895,24 +920,46 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
         format!("not forgetting {key_id}: couldn't tell whether the store lists every object that may need it")
     })?;
     if hides {
+        let database = match find_database(backend, &ring.cipher()?, hides).await? {
+            Some(found) => format!(
+                "{}, and reencrypt refuses to seal its objects again: keep the retired passphrase while any of them \
+                 needs it",
+                found.told("The bucket")
+            ),
+            None => "No database of s3db::db was found, but one can be hidden too".to_string(),
+        };
         crate::error::fail!(
             Refused,
             "refusing to forget {key_id}: this store, as MinIO does, leaves an object below another one's key out of \
              its listings (`a.json/b.json` next to `a.json`), so an entry stored by an earlier version under a name \
-             such as `a.json/b` may still need the key and nothing here can tell. Run scan_key_usage, check that no \
-             name in the bucket has a part before a \"/\" that ends in \".json\" or in the suffix of its collection, \
-             and then call forget_key_unchecked"
+             such as `a.json/b` may still need the key and nothing here can tell. {database}. Run scan_key_usage for \
+             the whole bucket and also with the root of each s3db::db database as the prefix (`app/main/`): as \
+             long as anything needs the key or is unreadable, keep the retired passphrase. After that, check that no name in \
+             the bucket has a part before a \"/\" that ends in \".json\" or in the suffix of its collection, and then \
+             call forget_key_unchecked"
         );
     }
-    let report = usage_of_stored(backend, ring, key_id, "").await?;
+    let report = usage_of_stored(backend, ring, key_id, "", hides).await?;
     // Going over the bucket may take long, and a file may have turned up since.
     queue::ensure_empty(backend, key_id).await?;
     if !report.is_unused() {
         let example = report.unreadable.first();
+        // It refuses a bucket with a database, so it is no way out there.
+        let (run_reencrypt, database) = match find_database(backend, &ring.cipher()?, hides).await? {
+            Some(found) => (
+                "",
+                format!(
+                    " {}, so reencrypt refuses to seal anything in it again: keep the retired passphrase. What still \
+                     needs the key is lost for good without it.",
+                    found.told("The bucket")
+                ),
+            ),
+            None => ("run reencrypt; ", String::new()),
+        };
         let mut set_aside = String::new();
         if let Some(path) = report.set_aside_under_this_key.first() {
             set_aside = format!(
-                " Of the writes its spool set aside, {} are still encrypted under it (run reencrypt; {}, for one).",
+                " Of the writes its spool set aside, {} are still encrypted under it ({run_reencrypt}{}, for one).",
                 report.set_aside_under_this_key.len(),
                 path.display()
             );
@@ -927,10 +974,11 @@ pub async fn forget_key(backend: &dyn Backend, ring: &KeyRing, key_id: &str) -> 
         }
         crate::error::fail!(
             Conflict,
-            "refusing to forget {key_id}: of {} objects, {} are still encrypted under it (run reencrypt) and {} \
-             can't be read, or opened with any other key{}.{set_aside} forget_key_unchecked skips this check",
+            "refusing to forget {key_id}: of {} objects, {} are still encrypted under it{} and {} can't be \
+             read, or opened with any other key{}.{set_aside}{database} forget_key_unchecked skips this check",
             report.checked,
             report.still_encrypted_under_this_key,
+            if database.is_empty() { " (run reencrypt)" } else { "" },
             report.unreadable.len(),
             example.map(|key| format!(" ({key}, for one)")).unwrap_or_default(),
         );

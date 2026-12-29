@@ -88,6 +88,14 @@
   - There is no call yet that deletes a database whole. `delete_object` and `Backend::delete` look at nothing,
     as before.
 
+- **`scan_key_usage` finds such a database on a store that hides nested keys, as MinIO does**, if an object at its root
+  keeps it out of the listings, and looks at each of its objects. It said that the key was unused, and forgetting it as
+  the error of `forget_key` told to lost the database. One below an object further up, at `app/main` with an object at
+  `app`, can only be found by its name: scan with `app/main/` as the prefix too. To know what the store does, the scan
+  may write a few small objects under `.conf/s3-delete-probe/` and remove them, as `forget_key` does.
+- **`forget_key` names the database in its errors and says to keep the retired passphrase**, instead of telling to run
+  `reencrypt`, which refuses such a bucket.
+
 ### Retries
 
 - **`RetryBackend::put_cas` tells apart the attempts that the circuit breaker stopped.** A refusal that came after nothing

@@ -843,8 +843,12 @@ Hasta que F7 rote de otra forma, `reencrypt`, y la reescritura a un formato actu
 `sst/` o `blob/` bajo una raíz válida, o un `<raíz>/FORMAT` que no sea con certeza otra cosa: una colección sin sufijo
 puede tener una entrada con ese nombre, y solo se descarta si abre y no lleva el campo `format`. Donde el almacén puede
 esconder claves, `FORMAT` y `log/<1>` se piden además por su nombre bajo cada objeto que podría ser una raíz.
-`forget_key` no necesita cambios: ya se niega si algo sigue sellado con la clave o no se puede leer, y un resto cuenta
-como lo segundo.
+`forget_key` se niega si algo sigue sellado con la clave o no se puede leer, y un resto cuenta como lo segundo. El error
+nombra la base y dice que se conserve la contraseña retirada, porque `reencrypt` no es una salida. Donde el almacén
+esconde claves se niega siempre, y remite a `scan_key_usage`: este busca por su nombre las bases cuya raíz es la clave de
+un objeto listado, y mira todos sus objetos con listados que empiezan en `log/`, `ckpt/`, `sst/` y `blob/`, que MinIO sí
+da. **Una base en `app/main` con un objeto en `app` no se puede encontrar sin saber su raíz**: solo sale al dar
+`app/main/` como prefijo.
 
 **Una colección puede tomar los objetos de una base por entradas suyas** si su sufijo es vacío, o puede ser el final de
 una de esas claves, y la base está bajo su prefijo. `backup_collection`, `restore_collection` y `migrate_entries` se

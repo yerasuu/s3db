@@ -209,6 +209,12 @@ async fn a_key_that_a_database_needs_is_not_forgotten() {
 
         let error = forget_key(db, &bucket.ring, &bucket.first_key).await.unwrap_err();
         assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{error:#}");
+        let message = format!("{error:#}");
+        for part in ["\"app/main\"", "keep the retired passphrase"] {
+            assert!(message.contains(part), "{message}");
+        }
+        // It refuses this bucket.
+        assert!(!message.contains("run reencrypt"), "{message}");
         delete_under(db, record).await;
         forget_key(db, &bucket.ring, &bucket.first_key).await.unwrap();
     }

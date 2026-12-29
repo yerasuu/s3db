@@ -3,7 +3,7 @@
 //! machine.
 
 use base64::Engine;
-use s3db::key_rotation::{forget_key, get_or_create_keyring, reencrypt, rotate};
+use s3db::key_rotation::{KeyRing, forget_key, get_or_create_keyring, reencrypt, rotate, scan_key_usage};
 use s3db::ttl::{expire_due, set_expiry};
 use s3db::txn::{self, TxnOp};
 use s3db::{

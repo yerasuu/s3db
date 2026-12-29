@@ -210,8 +210,15 @@ migrations and `reencrypt`, after which `forget_key` used to drop the key it sti
   (`plain/par.cfg/kid.cfg`). An extension without letters doesn't count (`v1.0/v2.0`). For a suffix such as
   `/config.toml` that also refuses names like `a.toml`, which hide nothing: `Entity::create_op` takes them.
 - **`forget_key` always refuses**, since nothing can tell whether there is a hidden entry from before. `reencrypt`,
-  backups and migrations log a warning. To drop a key: run `scan_key_usage`, look for hidden entries as below, and call
-  `forget_key_unchecked`.
+  backups, migrations and `scan_key_usage` log a warning. To drop a key:
+  1. Run `scan_key_usage` for the whole bucket (`""`). It also finds a database of `s3db::db` that is hidden by an object
+     right at its root.
+  2. **If your application has such databases, run it again for each one, with its root and a `/` as the prefix**, such as
+     `app/main/`. With an object at `app`, that database is in no other listing, and nothing can find it without its
+     name. The error of `forget_key` names one only if it found it.
+  3. If a database needs the key, or an object of one is in `unreadable`, **stop and keep the retired passphrase**.
+     `reencrypt` refuses such a bucket, and without the key the database is lost for good.
+  4. Otherwise go on once nothing needs the key: look for hidden entries as below, and call `forget_key_unchecked`.
 
 `s3` and `r2` find out once per backend, the first time such a name is created, or one of those calls is made: they
 write two small objects under `.conf/s3-delete-probe/`, list them and remove them, five requests in all. If that fails,

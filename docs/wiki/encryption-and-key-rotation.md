@@ -163,7 +163,9 @@ digest of the one before, so sealing one again in place would break it. `reencry
 naming the root of the database, before changing any object, those of the rest of the bucket included. `compat::check`
 reports the database as a blocker (`NewEngineDatabase`), and `compat::apply` rewrites nothing. All of them
 take for one what is left of such a database, and an object `<something>/FORMAT` that no key opens, since it may be of
-one. After a `rotate`, keep the retired passphrase: `forget_key` refuses while anything there needs it.
+one. After a `rotate`, keep the retired passphrase: `forget_key` refuses while anything there needs it, and names the
+database. Don't call `forget_key_unchecked` then: the database would be lost for good. On MinIO, see
+[how to drop a key](configuration-and-backends.md#minio-and-rustfs-through-s3) there.
 
 More on the spool and on failures:
 
