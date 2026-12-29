@@ -186,7 +186,9 @@ pub struct GcReport {
     pub history_times_unreadable: usize,
     /// Those a newer version of this crate wrote, not counted in
     /// [`Self::history_times_unreadable`]. They and their versions stay as well, but
-    /// nothing is wrong with them: leave them alone and sweep with that version.
+    /// nothing is wrong with them: leave them alone and sweep with that version. One
+    /// written while this sweep was removing it is here too, though its version may
+    /// be gone.
     pub history_times_newer_format: usize,
     /// Snapshot leases that can't be read and are still honoured: this sweep pruned
     /// no archived version that one of them may protect, which for a lease of v0.7.1
@@ -350,7 +352,7 @@ pub async fn sweep(
                 let (times, record) = match collection.stored_times(backend, cipher, &name, &version).await? {
                     StoredTimes::Found { times, record } => (times, record),
                     StoredTimes::Missing => {
-                        match date_version(backend, cipher, collection, &name, &version).await {
+                        match date_version(backend, cipher, collection, (&name, &version), &mut report).await {
                             Ok(is_dated) => report.history_versions_dated += usize::from(is_dated),
                             Err(error) => {
                                 report.history_versions_date_failed += 1;
@@ -405,9 +407,7 @@ pub async fn sweep(
                             .forget_times(backend, cipher, id, (&times, record), was_there)
                             .await;
                         report.history_versions_pruned += usize::from(forgotten.is_ours);
-                        if let Err(error) = forgotten.left {
-                            warn_time_left(collection, &name, &error);
-                        }
+                        note_time_left(collection, &name, forgotten.left, &mut report);
                     }
                     Err(error) => {
                         report.history_versions_prune_failed += 1;
@@ -433,9 +433,7 @@ pub async fn sweep(
                             // doesn't count any.
                             Ok(forgotten) => {
                                 report.history_versions_pruned += usize::from(forgotten.is_ours);
-                                if let Err(error) = forgotten.left {
-                                    warn_time_left(collection, &name, &error);
-                                }
+                                note_time_left(collection, &name, forgotten.left, &mut report);
                                 Ok(())
                             }
                             Err(error) => Err(error),
@@ -725,8 +723,8 @@ async fn date_version(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,
-    name: &str,
-    version: &str,
+    (name, version): (&str, &str),
+    report: &mut GcReport,
 ) -> Result<bool> {
     // Another sweep may have pruned it since it was listed. That one deletes the version
     // and then its time, so with no time found it is gone by now.
@@ -752,11 +750,21 @@ async fn date_version(
         let forgotten = collection
             .forget_times(backend, cipher, (name, version), (&times, record), false)
             .await;
-        if let Err(error) = forgotten.left {
-            warn_time_left(collection, name, &error);
-        }
+        note_time_left(collection, name, forgotten.left, report);
     }
     Ok(false)
+}
+
+/// What [`Collection::forget_times`] left of the time of a version. One that a newer
+/// version of this crate wrote meanwhile stays for good, so the sweep isn't complete.
+fn note_time_left(collection: &Collection, name: &str, left: Result<()>, report: &mut GcReport) {
+    let Err(error) = left else { return };
+    if unreadable_record(&error).is_some() {
+        report.history_times_newer_format += 1;
+        warn_newer_time(collection, name, &error);
+    } else {
+        warn_time_left(collection, name, &error);
+    }
 }
 
 /// Doesn't say which version: that takes the full key, which `error` quotes and

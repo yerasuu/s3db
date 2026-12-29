@@ -17,6 +17,7 @@ mod gc_race;
 mod gc_refused;
 mod get_many;
 mod history;
+mod history_newer;
 mod history_undated;
 mod listings;
 mod migrate_deletes;

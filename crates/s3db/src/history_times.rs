@@ -23,9 +23,10 @@
 use crate::backend::{Backend, Cas, is_permanent, is_refused};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, HistoryTimestamp, StoredTimes};
-use crate::error::is_corrupt;
+use crate::error::{is_corrupt, of_record};
 use crate::naming::validate_segment;
 use crate::payload::{delete_confirmed, put_json};
+use crate::record_format::ensure_known;
 use crate::tombstones::random_claimant;
 use anyhow::Result;
 
@@ -80,7 +81,8 @@ impl TimeRecord {
 pub(crate) struct ForgottenTimes {
     /// Whether it is for this call to say that the version was pruned.
     pub(crate) is_ours: bool,
-    /// Why the time may still be there.
+    /// Why the time may still be there. With an
+    /// [`crate::error::unreadable_record`], a newer version of this crate wrote it.
     pub(crate) left: Result<()>,
 }
 
@@ -316,7 +318,7 @@ impl Collection {
         };
         let refusal = match backend.delete_cas(key, etag).await {
             Ok(Cas::Ok) => return (Remover::Us, Ok(())),
-            Ok(Cas::Conflict) => return self.who_changed_time(backend, name, version, key).await,
+            Ok(Cas::Conflict) => return self.who_changed_time(backend, cipher, (name, version), key).await,
             Err(error) if is_permanent(&error) => error,
             // Only the reply may be lost, and then no other sweep finds anything to count.
             Err(error) => {
@@ -329,7 +331,7 @@ impl Collection {
         if !is_counted {
             match self.claim_time(backend, cipher, (times, key, etag)).await {
                 Ok(true) => {}
-                Ok(false) => return self.who_changed_time(backend, name, version, key).await,
+                Ok(false) => return self.who_changed_time(backend, cipher, (name, version), key).await,
                 Err(error) => return (Remover::Another, Err(error)),
             }
         }
@@ -367,24 +369,29 @@ impl Collection {
         written.map(|_| false)
     }
 
-    /// Who is behind the time at `key` not being as it was read.
+    /// Who is behind the time at `key` not being as it was read. One that a newer
+    /// version of this crate wrote meanwhile stays, which is an error: nothing else
+    /// tells the sweep that it left something.
     async fn who_changed_time(
         &self,
         backend: &dyn Backend,
-        name: &str,
-        version: &str,
+        cipher: &Cipher,
+        (name, version): (&str, &str),
         key: &str,
     ) -> (Remover, Result<()>) {
-        let is_there = match backend.get_uncached(key).await {
-            Ok((_, etag)) => etag.is_some(),
+        let sealed = match backend.get_uncached(key).await {
+            Ok((sealed, Some(_))) => sealed,
+            Ok((_, None)) => return (Remover::Another, Ok(())),
             Err(error) => return (Remover::Another, Err(error)),
         };
-        if !is_there {
-            return (Remover::Another, Ok(()));
-        }
+        // One that doesn't open says nothing of its format: the next sweep counts it.
+        let newer = match cipher.open(key, &sealed).map(|plain| ensure_known(key, &plain)) {
+            Ok(Err(error)) => Err(of_record(error, key)),
+            Ok(Ok(())) | Err(_) => Ok(()),
+        };
         match self.is_archived(backend, name, version).await {
-            Ok(true) => (Remover::Restored, Ok(())),
-            Ok(false) => (Remover::Another, Ok(())),
+            Ok(true) => (Remover::Restored, newer),
+            Ok(false) => (Remover::Another, newer),
             Err(error) => (Remover::Another, Err(error)),
         }
     }
