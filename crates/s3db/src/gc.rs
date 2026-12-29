@@ -188,6 +188,10 @@ pub struct GcReport {
     /// version of each, if there still is one: nothing tells its age. Every sweep
     /// counts them again. One that got so while this sweep was removing it is here too.
     ///
+    /// A version may have two, after moving a bucket between stores, and each counts. Only
+    /// when the second is of a newer version of this crate, and in
+    /// [`Self::history_times_newer_format`], a damaged first one may not show: leave both.
+    ///
     /// [`Collection::forget_history_version`] removes such a record and its version,
     /// for good. The full keys are in the log at debug level.
     pub history_times_unreadable: usize,
@@ -368,9 +372,13 @@ pub async fn sweep(
                         }
                         continue;
                     }
-                    StoredTimes::Damaged { error, .. } => {
+                    StoredTimes::Damaged { error, record } => {
                         report.history_times_unreadable += 1;
                         warn_unreadable_time(collection, &name, &error);
+                        if history.twice_dated.binary_search(&version).is_ok() {
+                            let id = (name.as_str(), version.as_str());
+                            note_second_time(backend, cipher, collection, id, record, &mut report).await?;
+                        }
                         continue;
                     }
                     StoredTimes::NewerFormat(error) => {
@@ -447,10 +455,14 @@ pub async fn sweep(
                         }
                     }
                     Ok(StoredTimes::Found { .. } | StoredTimes::Missing) => Ok(()),
-                    Ok(StoredTimes::Damaged { error, .. }) => {
+                    Ok(StoredTimes::Damaged { error, record }) => {
                         report.history_times_unreadable += 1;
                         warn_unreadable_time(collection, &name, &error);
-                        Ok(())
+                        if history.twice_dated.binary_search(&version).is_ok() {
+                            note_second_time(backend, cipher, collection, id, record, &mut report).await
+                        } else {
+                            Ok(())
+                        }
                     }
                     Ok(StoredTimes::NewerFormat(error)) => {
                         report.history_times_newer_format += 1;
@@ -708,7 +720,7 @@ async fn forget_orphan_time(
     if collection.is_archived(backend, name, version).await? {
         return Ok(ForgottenTimes {
             is_ours: false,
-            left: Ok(()),
+            left: Vec::new(),
         });
     }
     if is_twice_dated {
@@ -745,7 +757,7 @@ async fn date_version(
     if stored == Cas::Conflict {
         // That one was written since the sweep looked, so nothing else counts it.
         let found = collection.stored_times(backend, cipher, name, version).await?;
-        note_time_left(collection, name, found.ensure_readable(), report);
+        note_time_left(collection, name, found.ensure_readable().err(), report);
         return Ok(false);
     }
     // Whoever removes the version from here on finds this time, and takes it along. One
@@ -761,25 +773,47 @@ async fn date_version(
                 .await;
             forgotten.left
         }
-        stored => stored.ensure_readable(),
+        stored => stored.ensure_readable().err().into_iter().collect(),
     };
     note_time_left(collection, name, left, report);
     Ok(false)
 }
 
-/// What [`Collection::forget_times`] left of the time of a version. One that can't be
-/// read, or not by this version of the crate, stays for good, so the sweep isn't complete.
-fn note_time_left(collection: &Collection, name: &str, left: Result<()>, report: &mut GcReport) {
-    let Err(error) = left else { return };
-    if unreadable_record(&error).is_none() {
-        warn_time_left(collection, name, &error);
-    } else if is_corrupt(&error) {
-        report.history_times_unreadable += 1;
-        warn_unreadable_time(collection, name, &error);
-    } else {
-        report.history_times_newer_format += 1;
-        warn_newer_time(collection, name, &error);
+/// Why each time that is `left` of a version is. One that can't be read, or not by this
+/// version of the crate, stays for good, so the sweep isn't complete.
+fn note_time_left(
+    collection: &Collection,
+    name: &str,
+    left: impl IntoIterator<Item = anyhow::Error>,
+    report: &mut GcReport,
+) {
+    for error in left {
+        if unreadable_record(&error).is_none() {
+            warn_time_left(collection, name, &error);
+        } else if is_corrupt(&error) {
+            report.history_times_unreadable += 1;
+            warn_unreadable_time(collection, name, &error);
+        } else {
+            report.history_times_newer_format += 1;
+            warn_newer_time(collection, name, &error);
+        }
     }
+}
+
+/// The other time of a version whose `usual` one is damaged. It can't be read either, or
+/// the sweep would have gone by it, and nothing else would tell of it.
+async fn note_second_time(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    (name, version): (&str, &str),
+    usual: TimeRecord,
+    report: &mut GcReport,
+) -> Result<()> {
+    let id = (name, version);
+    let both = collection.with_second_time(backend, cipher, id, usual).await?;
+    note_time_left(collection, name, both.unreadable_other, report);
+    Ok(())
 }
 
 /// Doesn't say which version: that takes the full key, which `error` quotes and

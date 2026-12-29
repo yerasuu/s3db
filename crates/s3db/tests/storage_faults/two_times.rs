@@ -172,7 +172,7 @@ async fn two_damaged_times_are_an_unknown_one() {
 
     let report = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
 
-    assert_eq!(report.history_times_unreadable, 1);
+    assert_eq!(report.history_times_unreadable, 2);
     assert!(exists(backend.as_ref(), &value_key(&version)).await);
 }
 

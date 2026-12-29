@@ -369,3 +369,68 @@ async fn a_sweep_reports_a_newer_time_found_where_it_dates_a_version() {
         assert!(exists(backend.as_ref(), &key).await, "{is_gone}");
     }
 }
+
+/// Each is an object of its own that somebody has to look at, whichever way it came to that.
+#[tokio::test]
+async fn a_sweep_counts_each_of_two_times_that_stop_being_readable() {
+    for conditional in [true, false] {
+        for is_newer in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher) = Faulty::new(dir.path());
+            let version = overwritten(backend.as_ref(), &cipher).await;
+            let (usual, short) = (time_key(&version), date_twice(&backend, &cipher, &version).await);
+            if is_newer {
+                upgrade(&backend, &cipher, &short).await;
+            } else {
+                spoil(&backend, &cipher, &short).await;
+            }
+            let spoiled = spoil(&backend, &cipher, &usual);
+            backend.next(removal(conditional), &usual, Fault::After(spoiled));
+            let store = store(backend.clone(), conditional);
+
+            let report = sweep_older_than(store.as_ref(), &cipher, Duration::ZERO).await;
+
+            let case = format!("{conditional}, {is_newer}");
+            assert!(!backend.has_faults(), "{case}: the race was never set up");
+            let counted = (report.history_times_unreadable, report.history_times_newer_format);
+            assert_eq!(counted, if is_newer { (1, 1) } else { (2, 0) }, "{case}");
+            if !is_newer {
+                let next = sweep_older_than(store.as_ref(), &cipher, Duration::ZERO).await;
+                assert_eq!(next.history_times_unreadable, 2, "{case}");
+            }
+        }
+    }
+}
+
+/// The version comes back with a time of a newer release, and before that is seen the
+/// removal of the old one fails, and so does looking at why.
+#[tokio::test]
+async fn a_failed_removal_does_not_hide_the_newer_time_found_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let version = overwritten(backend.as_ref(), &cipher).await;
+    let (value, key) = (value_key(&version), time_key(&version));
+    let (sealed, _) = backend.get(&value).await.unwrap();
+    let (faulty, upgraded, at, back) = (
+        backend.clone(),
+        upgrade(&backend, &cipher, &key),
+        key.clone(),
+        value.clone(),
+    );
+    let fails = async move {
+        let other = faulty.sibling();
+        let comes_back = async move {
+            assert_eq!(other.put_cas(&back, sealed, None).await.unwrap(), Cas::Ok);
+            upgraded.await;
+        };
+        faulty.next(Op::DeleteCas, &at, Fault::Fail);
+        faulty.next(Op::Get, &at, Fault::Fail);
+        faulty.next(Op::Get, "widgets/.history/a/*", Fault::After(Box::pin(comes_back)));
+    };
+    backend.next(Op::Delete, &value, Fault::After(Box::pin(fails)));
+
+    let report = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+
+    assert!(!backend.has_faults(), "the race was never set up");
+    assert_eq!(report.history_times_newer_format, 1, "{report:?}");
+}

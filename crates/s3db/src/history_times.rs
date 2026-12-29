@@ -36,7 +36,7 @@
 use crate::backend::{Backend, Cas, delete_marking, delete_or_mark, is_permanent, is_refused};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, HistoryTimestamp, StoredTimes};
-use crate::error::is_corrupt;
+use crate::error::{is_corrupt, unreadable_record};
 use crate::naming::validate_segment;
 use crate::payload::{delete_confirmed, put_json};
 use crate::tombstones::random_claimant;
@@ -70,7 +70,7 @@ pub(crate) struct TimeRecord {
     other: Option<Box<TimeRecord>>,
     /// Why the one that [`Collection::with_second_time`] found can't be read. That one
     /// stays when this one goes.
-    unreadable_other: Option<anyhow::Error>,
+    pub(crate) unreadable_other: Option<anyhow::Error>,
 }
 
 impl TimeRecord {
@@ -101,9 +101,20 @@ impl TimeRecord {
 pub(crate) struct ForgottenTimes {
     /// Whether it is for this call to say that the version was pruned.
     pub(crate) is_ours: bool,
-    /// Why the time may still be there. With an [`crate::error::unreadable_record`], it
+    /// Why each of its times that may still be there is. With an [`unreadable_record`], it
     /// was written meanwhile by a newer version of this crate, or can't be read by now.
-    pub(crate) left: Result<()>,
+    pub(crate) left: Vec<anyhow::Error>,
+}
+
+/// Of two failures about one time, the one that says that it can't be read: the sweep
+/// counts that, and only logs any other.
+fn more_telling(first: Result<()>, second: Result<()>) -> Option<anyhow::Error> {
+    match (first.err(), second.err()) {
+        (Some(first), Some(second)) if unreadable_record(&first).is_none() && unreadable_record(&second).is_some() => {
+            Some(second)
+        }
+        (first, second) => first.or(second),
+    }
 }
 
 /// [`StoredTimes::ensure_readable`] of what is at `key` by now.
@@ -299,7 +310,7 @@ impl Collection {
         (times, mut found): (&HistoryTimestamp, TimeRecord),
         was_there: bool,
     ) -> ForgottenTimes {
-        let mut other_left = found.unreadable_other.take().map_or(Ok(()), Err);
+        let mut left: Vec<_> = found.unreadable_other.take().into_iter().collect();
         if let Some(other) = found.other.take() {
             let key = other.key.clone();
             match self.forget_time(backend, name, version, *other).await {
@@ -307,37 +318,37 @@ impl Collection {
                 // One that can't be read doesn't go with this version, so `found` needn't
                 // wait for it.
                 Ok(Cas::Conflict) => {
-                    (_, other_left) = self.who_changed_time(backend, cipher, (name, version), &key).await;
+                    let (_, other_left) = self.who_changed_time(backend, cipher, (name, version), &key).await;
+                    left.extend(other_left.err());
                 }
                 // With `found` still there, the next sweep counts it.
                 Err(error) => {
-                    let left = ensure_readable_at(backend, cipher, &key).await;
-                    return ForgottenTimes {
-                        is_ours: false,
-                        left: left.and(Err(error)),
-                    };
+                    let is_readable = ensure_readable_at(backend, cipher, &key).await;
+                    left.extend(more_telling(Err(error), is_readable));
+                    return ForgottenTimes { is_ours: false, left };
                 }
             }
         }
         let is_counted = times.removed_by.is_some() && !was_there;
-        let (remover, mut left) = self
+        let (remover, removed) = self
             .remove_time(backend, cipher, (name, version), (times, &found), is_counted)
             .await;
         // Not after a conflict: what is there is the time of whoever brought it back.
         // But after an error, which may only be a lost reply.
-        if matches!(remover, Remover::Us) || left.is_err() {
-            let kept = self
-                .keep_time_of_restored(backend, cipher, (name, version), (&found.key, times))
-                .await;
-            left = left.and(kept);
-        }
+        let kept = if matches!(remover, Remover::Us) || removed.is_err() {
+            self.keep_time_of_restored(backend, cipher, (name, version), (&found.key, times))
+                .await
+        } else {
+            Ok(())
+        };
+        left.extend(more_telling(removed, kept));
         ForgottenTimes {
             is_ours: match remover {
                 Remover::Us => !is_counted,
                 Remover::Another => false,
                 Remover::Restored => was_there,
             },
-            left: other_left.and(left),
+            left,
         }
     }
 
