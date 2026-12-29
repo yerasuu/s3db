@@ -166,6 +166,9 @@ async fn the_limit_of_the_queue_can_be_lower_or_higher() {
     let dir = tempfile::tempdir().unwrap();
     let (_store, spool) = spooled(dir.path());
     let spool = spool.with_max_queued_bytes(NonZeroU64::new(1000).unwrap());
+    // Retrying wouldn't help one that doesn't fit an empty queue.
+    let never = spool.enqueue("big", vec![1; 2000], None).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&never), ErrorKind::InvalidInput, "{never:#}");
     spool.enqueue("k", vec![1; 600], None).await.unwrap();
     assert_full(&spool, 1000).await;
     assert_eq!(spool.recover_pending().await.unwrap().resolved, 1);

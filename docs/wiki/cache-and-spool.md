@@ -116,6 +116,7 @@ What `enqueue` promises, and what it doesn't:
 - It has a limit for the whole directory, and then returns `ErrorKind::Overloaded`: 256 MiB, or what you set in
   `ResilienceConfig::max_queued_bytes` or `SpooledBackend::with_max_queued_bytes`. The files of other processes count
   whole, some 70 KiB each to begin with, and may not shrink once delivered. A body takes up to twice its size.
+  A write that alone is over the limit is `ErrorKind::InvalidInput`: trying again wouldn't help.
   **Use the same value in every process that shares the directory.** Each goes by its own: with different ones the
   directory can grow up to the highest, and the processes with a lower one are refused meanwhile.
 - It stores one object. The history, index claims and creation time that go with an entry of a `Collection` aren't

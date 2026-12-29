@@ -433,6 +433,13 @@ impl WriteSpool {
             let serialized = rmp_serde::to_vec_named(&pending).context("serializing pending write")?;
             let size = serialized.len() as u64;
             let mut queued = queued_bytes.lock().unwrap_or_else(PoisonError::into_inner);
+            // Not `Overloaded`: that asks for another try, and this never fits.
+            check!(
+                InvalidInput,
+                size <= max_queued_bytes,
+                "a write of {size} bytes can't be queued in {}: the whole queue holds {max_queued_bytes} at most",
+                root.display()
+            );
             check!(
                 Overloaded,
                 others.saturating_add(*queued).saturating_add(size) <= max_queued_bytes,
@@ -846,6 +853,7 @@ impl SpooledBackend {
     ///
     /// # Errors
     ///
+    /// [`crate::ErrorKind::InvalidInput`] if the write alone is over the limit of the queue,
     /// [`crate::ErrorKind::Overloaded`] if the queue is full ([`Self::with_max_queued_bytes`]), and
     /// [`crate::ErrorKind::InvalidInput`] for a key that this crate keeps its own state in. Any other
     /// is of the local disk. After an error nothing is queued, unless it was the commit to disk
