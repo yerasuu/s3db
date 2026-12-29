@@ -103,6 +103,7 @@ Every `kb` entry carries tags from this fixed set; add a new one only when no ex
   Board-only work (seeding, audits, reviews, releases) is `chore`. Notes and decisions take none: they aren't
   commits. `kb list --tag fix` is what the next version's notes draw from.
 - Validation: `rtx` on a task merged into `develop` and not yet validated there (see Validation flow).
+- Target version: `v0.9` on a task put off to 0.9.0.
 - Model of the agent doing it: `agent-fable`, `agent-opus`, `agent-sonnet`, `agent-haiku`, or `agent-user` when what
   is left is the owner's.
 - Security entries add standard tags:
