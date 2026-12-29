@@ -10,7 +10,7 @@ use crate::s3::{DELETE_PROBE_BODY, is_put_probe_body};
 ///
 /// `body` has to be all of what one holds. An entry of a collection that adds nothing to its
 /// names can be called as they are, and passed over by its name it would be lost with its key.
-pub(super) fn is_leftover(key: &str, body: &[u8]) -> bool {
+pub(crate) fn is_leftover(key: &str, body: &[u8]) -> bool {
     if is_probe(key) {
         return body == PROBE_BODY || body == DELETE_PROBE_BODY || is_put_probe_body(body);
     }

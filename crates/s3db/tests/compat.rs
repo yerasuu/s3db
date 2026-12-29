@@ -1834,3 +1834,45 @@ async fn snapshot_leases_are_told_apart_by_their_key() {
         );
     }
 }
+
+/// A process that died while checking a listing, or credentials that can't delete there, leave
+/// the witness in an index directory for good, and no key has anything to do with it.
+#[tokio::test]
+async fn a_leftover_listing_witness_in_a_hashed_index_is_not_a_record() {
+    let (bucket, cipher) = open("v0.7.1/files-xchacha", XCHACHA).await;
+    let db = bucket.db.as_ref();
+    let (_other_bucket, other_cipher) = open("v0.7.1/redb-aes", AES).await;
+    let before = full_check(&bucket, &cipher).await;
+
+    let name = |id: u8| format!("\u{10fffd}s3db-listing-witness-{id:032x}");
+    let left = [
+        format!("idx/email/.h1/{}", name(1)),
+        format!("idx/age/.h1/digest/{}", name(2)),
+    ];
+    for key in &left {
+        let stored = db.put_cas(key, b"s3db listing witness".to_vec(), None).await.unwrap();
+        assert_eq!(stored, Cas::Ok);
+    }
+    let report = full_check(&bucket, &cipher).await;
+    assert_eq!(issues(&report), issues(&before), "{:?}", report.findings);
+
+    // The name alone says nothing: these have to be looked at.
+    let sealed = format!("idx/age/.h1/digest/{}", name(3));
+    let record = other_cipher
+        .seal(&sealed, b"s3db listing witness", CompressionStrategy::None)
+        .unwrap();
+    let longer = format!("idx/email/.h1/{}", name(4));
+    let foreign = [(sealed, record), (longer, b"s3db listing witness.".to_vec())];
+    for (key, body) in &foreign {
+        assert_eq!(db.put_cas(key, body.clone(), None).await.unwrap(), Cas::Ok);
+    }
+    let report = full_check(&bucket, &cipher).await;
+    let mut unreadable: Vec<_> = report
+        .of(Issue::UnreadableRecords)
+        .flat_map(|finding| &finding.examples)
+        .collect();
+    unreadable.sort();
+    let mut expected: Vec<_> = foreign.iter().map(|(key, _)| key).collect();
+    expected.sort();
+    assert_eq!(unreadable, expected);
+}

@@ -20,6 +20,8 @@
   dies halfway or the credentials can't delete there. `reencrypt` reported them in `unreadable`, so it was never
   complete, and `forget_key` refused for good. Both now pass over them, and so does `scan_key_usage`: they aren't in
   `checked` either. Only an object with such a key and exactly that content is passed over; any other is still looked at.
+- **Nor does such an object keep `compat::check` from finding a bucket clean.** With a cipher and `sealed_formats`, one
+  left in a hashed index was reported as `UnreadableRecords`. It is now passed over, under the same rule.
 
 ### New engine, under construction
 

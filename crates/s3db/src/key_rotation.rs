@@ -92,7 +92,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use zeroize::Zeroizing;
 
-mod leftovers;
+pub(crate) mod leftovers;
 pub(crate) mod queue;
 mod reencrypt;
 mod rewrites;

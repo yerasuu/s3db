@@ -10,6 +10,7 @@ use crate::cipher::{Cipher, SealedFormat, SealedLayout, SealedWith};
 use crate::collection::{Collection, PurgeState, Tombstone};
 use crate::db::{trace_in_key, trace_in_store};
 use crate::history_times::dated_version;
+use crate::key_rotation::leftovers::is_leftover;
 use crate::key_rotation::{queue, set_aside};
 use crate::migrate::{BASELINE_NAME, SchemaState};
 use crate::payload::{StoredObject, damaged_body, read_object};
@@ -567,6 +568,10 @@ impl Scan {
         let Some(sealed) = self.stored_record(backend, key, size).await? else {
             return Ok(());
         };
+        // The witness of a listing check is written in the clear, and can stay in an index directory.
+        if is_leftover(key, &sealed) {
+            return Ok(());
+        }
         match open_claim(cipher, key, &sealed) {
             Ok(Some(claim)) if claim.indexed.is_none() => self.find(Issue::HashedWithoutValue, "", key),
             Ok(_) => {}
