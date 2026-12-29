@@ -11,7 +11,7 @@
 //! what is stored instead would let through two entries created at once, and once the
 //! upper one is there the lower one can't be found any more.
 
-use crate::backend::{Backend, Cas, clash, is_clash};
+use crate::backend::{Backend, Cas, ListPage, clash, is_clash};
 use crate::payload::delete_confirmed;
 use anyhow::{Context, Result};
 
@@ -179,7 +179,10 @@ const WITNESS: &str = "\u{10fffd}s3db-listing-witness-";
 
 /// Whether `key` is what a [`list_whole`] that died left behind, or one under way has there.
 pub(crate) fn is_witness(key: &str) -> bool {
-    key.rsplit('/').next().is_some_and(|name| name.starts_with(WITNESS))
+    // A value or a member can be called so too, and its entry isn't to be passed over.
+    key.rsplit('/')
+        .next()
+        .is_some_and(|name| name.starts_with(WITNESS) && !name.ends_with(ENTRY_SUFFIX))
 }
 
 /// The keys under `directory`, which ends in `/`, after `after`. `None` if the store left some
@@ -238,6 +241,88 @@ async fn list_to_witness(
             None => return Ok(is_whole.then_some(keys)),
         }
     }
+}
+
+/// The directories, that of `all` (which ends in `/`) included, with keys that `page`, the one after
+/// `after` of its listing, passed over, or may have. `matters` says of one below `all` whether
+/// anything is lost if what is in it isn't seen.
+///
+/// Where [`Backend::hides_nested_keys`], an object at a directory hides what is in it. In
+/// the page that would show it, that object is listed, for the caller to report. One created once the
+/// listing had gone past its key isn't, and the rest of its directory is missing with no other sign.
+/// So each directory that could be so, and of which `page` shows nothing, is looked at again.
+pub(crate) async fn hidden_from_page(
+    backend: &dyn Backend,
+    all: &str,
+    after: Option<&str>,
+    page: &ListPage,
+    matters: impl Fn(&str) -> bool + Send,
+) -> Result<Vec<String>> {
+    let mut unseen = Vec::new();
+    if page.entries.is_empty() {
+        unseen.push(all.to_string());
+    }
+    let last = page.entries.last().map(|(key, _size)| key.as_str());
+    let passed = after.and_then(|after| Some((after, after.strip_prefix(all)?)));
+    if let Some((after, name)) = passed {
+        // The keys that `after` begins with and that come before the end of their directory: the one
+        // it is in, and also `a` if it is in `a-b/`, which sorts between `a` and `a/`.
+        let ends = name.char_indices().filter(|(end, c)| *end > 0 && *c <= '/');
+        for (end, _) in ends {
+            let directory = format!("{}/", &after[..all.len() + end]);
+            let is_ahead = page.next_after.is_some() && last.is_some_and(|last| last < directory.as_str());
+            let is_shown = page.entries.iter().any(|(key, _size)| key.starts_with(&directory));
+            if !is_ahead && !is_shown && matters(&directory) {
+                unseen.push(directory);
+            }
+        }
+    }
+    if unseen.is_empty() || matches!(backend.hides_nested_keys().await, Ok(false)) {
+        return Ok(Vec::new());
+    }
+    let mut hidden = Vec::new();
+    for directory in unseen {
+        // A page without keys that isn't the last one leaves those after its cursor to the next.
+        let is_passed = |key: &String| page.next_after.as_ref().is_none_or(|next| key <= next);
+        let missed = list_whole(backend, &directory, after).await?;
+        if missed.is_none_or(|keys| keys.iter().any(is_passed)) {
+            hidden.push(directory);
+        }
+    }
+    Ok(hidden)
+}
+
+/// The page after `after` of the listing of `directory`, for `what`, which would take a key that
+/// isn't there for one that doesn't exist. `matters` as in [`hidden_from_page`].
+///
+/// # Errors
+///
+/// [`crate::ErrorKind::Refused`] if the store left out keys that go in it, or may have.
+pub(crate) async fn list_shown_page(
+    backend: &dyn Backend,
+    directory: &str,
+    after: Option<&str>,
+    what: &str,
+    matters: impl Fn(&str) -> bool + Send,
+) -> Result<ListPage> {
+    let page = backend.list_page(directory, after, PAGE_KEYS).await?;
+    match hidden_from_page(backend, directory, after, &page, matters)
+        .await?
+        .first()
+    {
+        Some(hidden) => Err(left_out(what, hidden)),
+        None => Ok(page),
+    }
+}
+
+/// `what` can't go on, since the store leaves out what is in `directory`.
+pub(crate) fn left_out(what: &str, directory: &str) -> anyhow::Error {
+    crate::error::ErrorKind::Refused.tag(anyhow::anyhow!(
+        "{what} isn't complete: this store, as MinIO does, leaves an object below another one's key out of its \
+         listings, and it leaves out what is in {directory:?}, or did a moment ago. Delete the object at {:?}, also \
+         if it seems to be gone, since what a conditional delete leaves there hides as much, and run this again",
+        directory.trim_end_matches('/')
+    ))
 }
 
 /// [`Backend::hides_nested_keys`] by trying it: stores an object and one below it, and

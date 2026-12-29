@@ -165,6 +165,10 @@ migrations and `reencrypt`, after which `forget_key` used to drop the key it sti
   rebalanced and have lost the record. `begin_rebalance`, `rehash` and `clear_unhashed` are refused too. A value that is
   claimed resolves and can be released or, if it is where only a rebalance puts it, fails with `ErrorKind::Corrupt`.
   Delete the object, and restore the record if it was lost.
+- **`copy_to_hashed` and `rehash` of any index are refused** (`ErrorKind::Refused`), also halfway, if some of the
+  entries they go over aren't listed because of an object at the key of the directory they are in, such as
+  `users.index/email`, or the marker of a deleted one. Nothing is deleted, and what was copied stays copied. Delete the
+  object and run it again. The step `HashIndexes` of `compat::apply` ends as `Failed` then.
 - **`IndexHasher::get_or_create` creates no secret in a bucket that already holds objects**, besides its encryption
   config: there may be hashed entries that aren't listed, of a secret that was lost. Put the last copy back or, if no
   index was ever hashed there, call `get_or_create_unchecked`. `begin_rehash` takes a generation up to 16 million
@@ -244,8 +248,10 @@ directory of an index.
 - `clear_unhashed` doesn't see old entries that were hidden before it began by a member's own key (`a.json/b` next to
   `a`), for which it logs a warning, or by such a marker at the directory of one value or, without an epoch record, of
   a shard. It can report that it is complete with those left. None is deleted wrongly.
-- `copy_to_hashed` can report that it is complete, with `checked` at 0, while an object at the index's directory, such as
-  `users.index/email`, hides all of it. Check `checked` before you switch to the hashed index.
+- `copy_to_hashed` and `rehash` of a `MultiIndex` don't see members hidden before they began by another member's key
+  (`a.json/b` next to `a`), or by such a marker at the directory of one value, unless it is the known one. They log a
+  warning, and can report that they are complete without those. Nothing the store answers tells of them: look for them
+  on MinIO's disks, as above, before `clear_unhashed` or `complete_rehash`.
 
 Since 0.8.1 these ask for the exact key, so a hidden entry isn't taken for a missing one: `object_exists`,
 `list_deleted_names`, `forget_deleted_history`, and `restore_collection` and `restore_blobs` with `OnExisting::Refuse`.

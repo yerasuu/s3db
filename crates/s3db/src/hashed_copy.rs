@@ -15,14 +15,14 @@
 //! Hashing doesn't undo what the old names already gave away: they stay in the
 //! storage provider's logs and in the old versions of a versioned bucket.
 
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, ListPage};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::MAX_UPDATE_ATTEMPTS;
 use crate::error::ErrorKind;
 use crate::index::{IndexKey, SecondaryIndex, Segment};
 use crate::index_hash::{HashedEntry, IndexHasher};
 use crate::multi_index::MultiIndex;
-use crate::nesting::{ensure_index_listed, index_may_nest, may_create, warn_if_hidden};
+use crate::nesting::{ensure_index_listed, index_may_nest, is_witness, list_shown_page, may_create, warn_if_hidden};
 use crate::payload::{StoredObject, read_object};
 use anyhow::Result;
 
@@ -103,7 +103,12 @@ impl SecondaryIndex {
     /// at the end if that changed meanwhile.
     ///
     /// [`crate::ErrorKind::Refused`], before anything is copied, where the store may leave
-    /// entries of this index out of its listings: see [`Self::put_raw`].
+    /// entries of this index out of its listings: see [`Self::put_raw`]. The same if it does,
+    /// as MinIO while there is an object at the key of the index's directory
+    /// (`users.index/email`), or what is left of a deleted one: delete it and run this again.
+    /// If that begins during the copy, what was copied before stays copied. Where
+    /// [`Backend::hides_nested_keys`], and only if a page of the listing leaves it in doubt,
+    /// this writes a small object in the directory to find out, and removes it.
     ///
     /// Before anything is copied, when `known` has no entry that opens under the
     /// name `from` gives it, which is also how an index with no entries, or
@@ -227,8 +232,9 @@ impl MultiIndex {
     /// As [`SecondaryIndex::copy_to_hashed`]. [`crate::ErrorKind::Refused`], before anything
     /// is copied, also when the copy of some member would be an entry that [`Self::add`]
     /// refuses to create, such as that of `a.json/b` on MinIO: add it under another name
-    /// and remove it first. One that the store already leaves out of its listings can't be
-    /// seen here: a warning is logged where there may be any.
+    /// and remove it first. One that the store already leaves out of its listings because of
+    /// another member (`a.json/b` next to `a`), or of what is left of a deleted object at the
+    /// directory of its value, can't be seen here: a warning is logged where there may be any.
     pub async fn copy_to_hashed(
         &self,
         backend: &dyn Backend,
@@ -339,12 +345,12 @@ impl<'a> HashedCopy<'a> {
         let mut report = HashedCopyReport::default();
         let mut after: Option<String> = None;
         loop {
-            let page = backend.list_page(&old, after.as_deref(), PAGE_KEYS).await?;
+            let page = self.old_page(backend, &old, after.as_deref()).await?;
             for (key, _size) in &page.entries {
                 let Some(name) = key.strip_prefix(&old) else { continue };
                 // The hashed directories and a sharded layout's epoch: no
                 // value starts with a `.`.
-                if name.starts_with('.') {
+                if name.starts_with('.') || is_witness(key) {
                     continue;
                 }
                 report.checked += 1;
@@ -371,6 +377,14 @@ impl<'a> HashedCopy<'a> {
         Ok(report)
     }
 
+    /// A page of what is in `old`, or the error that says that some of it isn't listed.
+    async fn old_page(&self, backend: &dyn Backend, old: &str, after: Option<&str>) -> Result<ListPage> {
+        let hashed = format!("{old}.");
+        // One of [`Shape::Pointers`] has no directories, and those of hashed names aren't copied.
+        let is_copied = |directory: &str| matches!(self.shape, Shape::Memberships) && !directory.starts_with(&hashed);
+        list_shown_page(backend, old, after, "this copy of an index", is_copied).await
+    }
+
     /// The value that the old entry `name` is of, and what follows it in the key.
     fn entry<'n>(&self, name: &'n str) -> Option<(Vec<u8>, &'n str)> {
         let (encoded, rest) = self.shape.split(name)?;
@@ -386,7 +400,7 @@ impl<'a> HashedCopy<'a> {
     async fn ensure_copies_listed(&self, backend: &dyn Backend, cipher: &Cipher, old: &str, new: &str) -> Result<()> {
         let mut after: Option<String> = None;
         loop {
-            let page = backend.list_page(old, after.as_deref(), PAGE_KEYS).await?;
+            let page = self.old_page(backend, old, after.as_deref()).await?;
             for (key, _size) in &page.entries {
                 let name = key.strip_prefix(old).filter(|name| !name.starts_with('.'));
                 let Some((value, rest)) = name.and_then(|name| self.entry(name)) else {
@@ -409,6 +423,11 @@ impl<'a> HashedCopy<'a> {
     async fn require_known(&self, backend: &dyn Backend, cipher: &Cipher, old: &str, known: &[u8]) -> Result<()> {
         if self.has_entry(backend, cipher, old, self.from, known).await? {
             return Ok(());
+        }
+        // Memberships are found by listing, so hidden ones look like a value that has none.
+        if let (Shape::Memberships, Some(name)) = (self.shape, self.from.plain_name(known)) {
+            let members = format!("{old}{name}/");
+            let _ = list_shown_page(backend, &members, None, "this copy of an index", |_| false).await?;
         }
         let other = other_segment(self.from);
         // The value itself stays out of the message, which may be logged: it is
@@ -469,7 +488,7 @@ impl<'a> HashedCopy<'a> {
         let mut has_encoded = false;
         let mut after: Option<String> = None;
         loop {
-            let page = backend.list_page(old, after.as_deref(), PAGE_KEYS).await?;
+            let page = self.old_page(backend, old, after.as_deref()).await?;
             for (key, _size) in &page.entries {
                 let name = key.strip_prefix(old).filter(|name| !name.starts_with('.'));
                 let Some((value, _)) = name

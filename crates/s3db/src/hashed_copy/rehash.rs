@@ -2,15 +2,21 @@
 //! rehash under way, from the value that the entry holds.
 
 use super::clear::{Held, Layout};
-use super::{Copied, PAGE_KEYS, Shape, entry_may_nest, write_entry};
-use crate::backend::Backend;
+use super::{Copied, Shape, entry_may_nest, write_entry};
+use crate::backend::{Backend, ListPage};
 use crate::cipher::Cipher;
 use crate::index::{SecondaryIndex, Segment};
 use crate::index_hash::IndexHasher;
 use crate::multi_index::MultiIndex;
-use crate::nesting::{ensure_index_listed, may_create, warn_if_hidden};
+use crate::nesting::{
+    ensure_index_listed, is_witness, left_out, list_shown_page, list_whole, may_create, warn_if_hidden,
+};
 use crate::sharded_index::{self, ShardedIndex};
 use anyhow::Result;
+use std::collections::HashSet;
+
+/// What the errors call it.
+const WHAT: &str = "this rehash of an index";
 
 /// What one `rehash` did.
 ///
@@ -72,6 +78,10 @@ impl SecondaryIndex {
     /// [`crate::ErrorKind::Refused`], copying nothing, where the store may leave entries of
     /// this index out of its listings: see [`Self::put_raw`]. To change the secret then,
     /// claim its values in an index with another root.
+    /// Also [`crate::ErrorKind::Refused`] if it does leave some out, as MinIO while there is an
+    /// object at the key of the directory of the old names, or of a shard, or what is left of a
+    /// deleted one. Delete it and run this again; what was copied stays copied. As
+    /// [`Self::copy_to_hashed`], it may write a small object there to find out, and removes it.
     pub async fn rehash(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<RehashReport> {
         let next = hasher_of(&self.segment, self.root, self.kind)?;
         let index = Rehash::new(backend, cipher, (self.root, self.kind), next).await?;
@@ -86,7 +96,8 @@ impl MultiIndex {
     /// # Errors
     ///
     /// As [`SecondaryIndex::rehash`]. [`crate::ErrorKind::Refused`], copying nothing, also
-    /// for a member that [`Self::copy_to_hashed`] refuses to copy.
+    /// for a member that [`Self::copy_to_hashed`] refuses to copy. Those that it can't see are
+    /// missed here too, and the same warning is logged.
     pub async fn rehash(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<RehashReport> {
         let next = hasher_of(&self.segment, &self.root, &self.kind)?;
         let index = Rehash::new(backend, cipher, (&self.root, &self.kind), next).await?;
@@ -163,19 +174,23 @@ impl<'a> Rehash<'a> {
     pub(crate) async fn run(&self, from: Layout<'_>, to: To<'_>) -> Result<RehashReport> {
         ensure_index_listed(self.backend, self.root, self.kind).await?;
         let old = self.current().directory(self.root, self.kind);
-        if matches!(from, Layout::Flat(Shape::Memberships))
-            && warn_if_hidden(self.backend, "this rehash of an index").await
-        {
+        if matches!(from, Layout::Flat(Shape::Memberships)) && warn_if_hidden(self.backend, WHAT).await {
             self.ensure_copies_listed(from, &old).await?;
         }
         let mut report = RehashReport::default();
+        let mut shown = HashSet::new();
         let mut after: Option<String> = None;
         loop {
-            let page = self.backend.list_page(&old, after.as_deref(), PAGE_KEYS).await?;
+            let page = self.old_page(from, &old, after.as_deref()).await?;
             for (key, _size) in page.entries {
                 let Some(name) = key.strip_prefix(&old) else { continue };
-                if from.is_epoch(name) {
+                if from.is_epoch(name) || is_witness(&key) {
                     continue;
+                }
+                if let (Layout::Sharded(..), Some((shard, _))) = (from, name.split_once('/'))
+                    && !shown.contains(shard)
+                {
+                    shown.insert(shard.to_string());
                 }
                 let found = self.find(from, &key, name).await?;
                 report.checked += u64::from(!matches!(found, Found::Nothing));
@@ -203,10 +218,47 @@ impl<'a> Rehash<'a> {
                 None => break,
             }
         }
+        self.ensure_shards_shown(from, &old, &shown).await?;
         // Completed meanwhile, the index is already read without what was copied
         // last, and abandoned, all of it is for nothing.
         self.next.replaced_by_this(self.backend, self.cipher).await?;
         Ok(report)
+    }
+
+    /// A page of what is in `old`, or the error that says that some of it isn't listed.
+    async fn old_page(&self, from: Layout<'_>, old: &str, after: Option<&str>) -> Result<ListPage> {
+        let has_directories = !matches!(from, Layout::Flat(Shape::Pointers));
+        list_shown_page(self.backend, old, after, WHAT, |_| has_directories).await
+    }
+
+    /// Fails if some shard in `old` that isn't in `shown`, those of which the listing had something,
+    /// isn't as empty as it looks. What is left of a deleted object at its directory hides all of
+    /// it and isn't listed itself.
+    async fn ensure_shards_shown(&self, from: Layout<'_>, old: &str, shown: &HashSet<String>) -> Result<()> {
+        let Layout::Sharded(index, bits) = from else {
+            return Ok(());
+        };
+        let unseen = index.shards(bits).filter(|shard| {
+            let name = shard.strip_prefix(old).and_then(|name| name.strip_suffix('/'));
+            !name.is_some_and(|name| shown.contains(name))
+        });
+        let mut hides = None;
+        for shard in unseen {
+            // Asked for once, since a backend from outside this crate may not remember it.
+            if hides.is_none() {
+                hides = Some(!matches!(self.backend.hides_nested_keys().await, Ok(false)));
+            }
+            if hides == Some(false) {
+                break;
+            }
+            if list_whole(self.backend, &shard, None)
+                .await?
+                .is_none_or(|claims| !claims.is_empty())
+            {
+                return Err(left_out(WHAT, &shard));
+            }
+        }
+        Ok(())
     }
 
     /// What `key` has, whose `name` follows the directory of the secret in use.
@@ -234,7 +286,7 @@ impl<'a> Rehash<'a> {
     async fn ensure_copies_listed(&self, from: Layout<'_>, old: &str) -> Result<()> {
         let mut after: Option<String> = None;
         loop {
-            let page = self.backend.list_page(old, after.as_deref(), PAGE_KEYS).await?;
+            let page = self.old_page(from, old, after.as_deref()).await?;
             for (key, _size) in &page.entries {
                 let Some(name) = key.strip_prefix(old) else { continue };
                 // By its name first: hardly any does, and the rest needn't be read twice.

@@ -39,6 +39,13 @@
 - **`clear_unhashed` is no longer complete when old entries became hidden while it ran**, in any index: each directory
   with some that MinIO stopped listing counts in `unconfirmed`. Delete the object above them and run it again. Of a
   `MultiIndex`, it logs a warning that members such as `a.json/b`, hidden from before, aren't seen.
+- **`copy_to_hashed` and `rehash` no longer report that they are complete when entries weren't listed**, in any index,
+  because of an object at the key of the directory they are in, such as `users.index/email`, or the marker of a deleted
+  one. With `checked: 0`, or halfway, the application would switch to an index without those values. They are now
+  `ErrorKind::Refused`, and the step `HashIndexes` of `compat::apply` is `Failed`: delete that object and run them
+  again. To find out, they may write and remove a small object there, only on stores that hide keys.
+  In a `MultiIndex`, members hidden from before by another member, or by a marker at the directory of one value, still
+  aren't seen: a warning is logged.
 - **`IndexHasher::get_or_create` refuses to create a secret in a bucket that already holds objects**
   (`ErrorKind::Refused`), besides its encryption config: hashed entries that MinIO doesn't list may need one that was
   lost, and with another their values could be claimed again. A bucket that has its secret isn't affected. If no index

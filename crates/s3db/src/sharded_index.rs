@@ -234,6 +234,12 @@ impl ShardedIndex {
         shard_directory(&self.directory(), shard, prefix_bits)
     }
 
+    /// The directories where the layout of `prefix_bits` keeps the claims.
+    pub(crate) fn shards(&self, prefix_bits: u8) -> impl Iterator<Item = String> {
+        let directory = self.directory();
+        (0..1u32 << prefix_bits).map(move |shard| shard_directory(&directory, shard, prefix_bits))
+    }
+
     fn key_for(&self, raw: &str, prefix_bits: u8) -> Result<String> {
         let name = self.segment.name(&self.root, &self.kind, raw)?;
         // The shard of a hashed entry comes from its hash: taken from the
