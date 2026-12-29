@@ -187,6 +187,16 @@ impl Bucket {
         assert_eq!(swept, RecoveryReport::default(), "{when}");
     }
 
+    /// The only write that was set aside, which goes.
+    pub fn take_set_aside(&self) -> serde_json::Value {
+        let files = std::fs::read_dir(self.dir.path().join("spool/rejected")).unwrap();
+        let files: Vec<_> = files.map(|file| file.unwrap().path()).collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let write = std::fs::read(&files[0]).unwrap();
+        std::fs::remove_file(&files[0]).unwrap();
+        serde_json::from_slice(&write).unwrap()
+    }
+
     /// Leaves in the spool what a process of an earlier release, gone by now, had queued.
     pub fn queue_as_before(&self, key: &str, body: &[u8], expected_etag: Option<&str>) -> PathBuf {
         #[derive(Serialize)]

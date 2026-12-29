@@ -15,7 +15,6 @@
 
 use crate::backend::{Backend, Cas};
 use crate::error::ErrorKind;
-use crate::spool::without_replay;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -119,8 +118,7 @@ impl WriteCoalescer {
     /// # Errors
     ///
     /// When a request fails. If it was the `put_cas`, the value may have been stored and
-    /// only the reply lost, but nothing here nor a [`crate::SpooledBackend`] writes it
-    /// afterwards. The same goes for a call that is cancelled, except that its value may
+    /// only the reply lost, but nothing writes it afterwards. The same goes for a call that is cancelled, except that its value may
     /// still be on its way.
     pub async fn write_confirmed(self: &Arc<Self>, key: String, value: Vec<u8>) -> Result<Cas> {
         let (answer, answered) = oneshot::channel();
@@ -170,8 +168,7 @@ impl WriteCoalescer {
                 let outcome = match current {
                     Ok((_, etag)) => {
                         let value = std::mem::take(&mut batch.value);
-                        // The caller is about to be told that it failed, so it can't land later.
-                        without_replay(self.inner.put_cas(key, value, etag.as_deref())).await
+                        self.inner.put_cas(key, value, etag.as_deref()).await
                     }
                     Err(error) => Err(error),
                 };

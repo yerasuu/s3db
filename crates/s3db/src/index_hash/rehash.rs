@@ -35,9 +35,8 @@
 //! lists them as missing instead of deleting them.
 //!
 //! What [`IndexHasher::begin_rehash`], [`IndexHasher::complete_rehash`] and
-//! [`IndexHasher::abandon_rehash`] fail to store isn't queued in a
-//! [`crate::SpooledBackend`], so it never takes effect later, once the writers are back. It
-//! may have already, if only the store's answer was lost: call the same one again.
+//! [`IndexHasher::abandon_rehash`] fail to store never takes effect later, once the writers
+//! are back. It may have already, if only the store's answer was lost: call the same one again.
 
 use super::{
     INDEX_HASH_KEY, IndexHasher, MAX_ATTEMPTS, Pending, Stored, current, generation_of, hasher, open_stored,

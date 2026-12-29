@@ -12,7 +12,6 @@ use crate::nesting::{ENTRY_SUFFIX, ensure_listed, may_nest, warn_if_hidden};
 use crate::payload::{list_all_keys, open_record, put_json};
 use crate::record_format::RecordFormat;
 use crate::record_keys::{self, Layout, RecordKey, needs_hashed};
-use crate::spool::without_replay;
 use crate::tombstones;
 use crate::ttl;
 use anyhow::{Context, Result};
@@ -246,18 +245,6 @@ async fn write_twin(
 /// needs. A name that leaves no room for `.json` after it isn't such a case, nor are both
 /// `a` and `a.json/b` on the `files` engine, see [`crate::backup`].
 pub async fn backup_collection(
-    source: Source<'_>,
-    destination: Destination<'_>,
-    collection: &Collection,
-    backup_id: &str,
-    options: BackupOptions,
-) -> Result<BackupManifest> {
-    // All of it: an entry written late may be one that a retry no longer copies, and the
-    // backup would hold more than its manifest says.
-    without_replay(copy_collection(source, destination, collection, backup_id, options)).await
-}
-
-async fn copy_collection(
     source: Source<'_>,
     destination: Destination<'_>,
     collection: &Collection,

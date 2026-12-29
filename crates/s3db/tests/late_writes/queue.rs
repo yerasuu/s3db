@@ -1,8 +1,8 @@
-//! What a sweep drops of an older queue, and what it still delivers.
+//! What a sweep makes of the queue of an older release, and that none is made any more.
 
 use crate::bucket::Bucket;
-use crate::helpers::{ALL, Db, NOTES, cipher, get};
-use s3db::{Backend, SecondaryIndex, Segment};
+use crate::helpers::{Db, NOTES, cipher};
+use s3db::{Backend, Cas, SecondaryIndex, Segment};
 
 /// Up to v0.7.1 all of this was queued, and its caller had the error by then.
 #[tokio::test]
@@ -27,34 +27,51 @@ async fn what_an_earlier_release_queued_is_dropped() {
     }
 }
 
-/// The purpose of the spool, for the names that come closest to those as well.
+/// For the names that come closest to those as well.
 #[tokio::test]
-async fn an_ordinary_write_is_still_owed() {
+async fn an_ordinary_write_that_failed_is_not_applied_later() {
     let bucket = Bucket::new();
     let db: Db = bucket.db.clone();
-    let names = ["a", "schema", "deleted/a", "expiry/a", "WRITER-LEASE", "MANIFEST"];
     let by_owner = SecondaryIndex::new("index", "owner", Segment::Base64);
-    bucket.down(ALL, 0);
-    for name in names {
-        assert!(NOTES.put(db.as_ref(), cipher(), name, &1_u32, None).await.is_err());
+    for name in ["a", "schema", "deleted/a", "expiry/a", "WRITER-LEASE", "MANIFEST"] {
+        bucket
+            .assert_fails_for_good(NOTES.put(db.as_ref(), cipher(), name, &1_u32, None))
+            .await;
     }
-    let claim = by_owner.claim_once(db.as_ref(), cipher(), "ana", &1_u32).await;
-    bucket.up();
-    assert!(claim.is_err());
-    assert_eq!(bucket.db.recover_pending().await.unwrap().still_pending, 0);
-    for name in names {
-        assert_eq!(get(&db, name).await, Some(1), "{name}");
-    }
-    let owned = by_owner.resolve::<u32>(db.as_ref(), cipher(), "ana").await;
-    assert_eq!(owned.unwrap().0, Some(1));
+    bucket
+        .assert_fails_for_good(by_owner.claim_once(db.as_ref(), cipher(), "ana", &1_u32))
+        .await;
+}
 
+/// It was told that it had failed too, but only a person can say whether it still matters.
+#[tokio::test]
+async fn an_ordinary_write_queued_by_an_earlier_release_is_set_aside() {
+    let bucket = Bucket::new();
     for key in [
         "notes/a.schema.json",
         "notes/.created/x.json",
         "notes/.history/x/1.json",
     ] {
-        bucket.queue_as_before(key, b"value", None);
-        assert_eq!(bucket.db.recover_pending().await.unwrap().resolved, 1);
-        assert_eq!(bucket.store.get(key).await.unwrap().0, b"value", "{key}");
+        for etag in [None, Some("1")] {
+            let file = bucket.queue_as_before(key, b"value", etag);
+            let report = bucket.db.recover_pending().await.unwrap();
+            assert_eq!((report.resolved, report.set_aside, report.still_pending), (0, 1, 0));
+            assert!(!file.exists(), "{key}");
+            assert_eq!(bucket.everything().await, [], "{key}");
+            let kept = bucket.take_set_aside();
+            assert_eq!((&kept["key"], &kept["expected_etag"]), (&key.into(), &etag.into()));
+            assert_eq!(kept["body"], "dmFsdWU=");
+        }
     }
+}
+
+/// Nothing is left to ask a person when it is there.
+#[tokio::test]
+async fn a_write_queued_by_an_earlier_release_that_had_landed_is_cleared() {
+    let bucket = Bucket::new();
+    let put = bucket.store.put_cas("notes/a.json", b"value".to_vec(), None).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+    bucket.queue_as_before("notes/a.json", b"value", None);
+    let report = bucket.db.recover_pending().await.unwrap();
+    assert_eq!((report.resolved, report.set_aside), (1, 0));
 }

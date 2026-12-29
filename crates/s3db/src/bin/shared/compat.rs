@@ -60,8 +60,7 @@ pub async fn run(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &
     };
     // Before the key is derived, so that a mistake costs nothing.
     let args = parse(command, flags)?;
-    // What is written outside `apply` goes to `store` itself: the spool would keep what
-    // fails in a file of whoever runs this, which the application may not be able to read.
+    // Only for what it holds: what is written outside `apply` goes to `store` itself.
     let store = backend;
     let backend = over_spool(store, args.spool.as_deref())?;
     let has_key = encryption == Encryption::Disabled || std::env::var_os("S3DB_PASSPHRASE").is_some();

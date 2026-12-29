@@ -74,7 +74,6 @@ use crate::payload::{
 };
 use crate::record_format::{RecordFormat, open_readable};
 use crate::record_keys::{self, Found, Layout, Read, RecordKey, Whose, needs_hashed};
-use crate::spool::without_replay;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -402,17 +401,6 @@ fn whole_ms(duration: Duration) -> u64 {
 
 /// [`set_expiry`] for a deadline as it is stored.
 pub(crate) async fn set_expiry_ms(
-    backend: &dyn Backend,
-    cipher: &Cipher,
-    collection: &Collection,
-    name: &str,
-    expires_at_ms: u64,
-) -> Result<()> {
-    // Late, it would delete an entry that the caller knows to have no such deadline.
-    without_replay(store_deadline(backend, cipher, collection, name, expires_at_ms)).await
-}
-
-async fn store_deadline(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,
@@ -784,10 +772,6 @@ async fn twin_of_damaged(backend: &dyn Backend, at: &RecordKey<'_>) -> Result<Op
 /// begun deleting the entry, which is then past saving, except if it isn't known whether one has:
 /// see [`set_expiry`].
 pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &Collection, name: &str) -> Result<()> {
-    without_replay(cancel_deadline(backend, cipher, collection, name)).await
-}
-
-async fn cancel_deadline(backend: &dyn Backend, cipher: &Cipher, collection: &Collection, name: &str) -> Result<()> {
     let entry_key = collection.key(name)?;
     for _ in 0..MAX_UPDATE_ATTEMPTS {
         let Found {
@@ -930,17 +914,6 @@ pub(crate) async fn has_expiry_record(
 /// When the due markers can't be listed. The entries that were listed before that
 /// have been expired; the next sweep goes on with the rest.
 pub async fn expire_due(
-    backend: &dyn Backend,
-    cipher: &Cipher,
-    collection: &Collection,
-    now: SystemTime,
-    config: &ExpiryConfig,
-) -> Result<ExpiryReport> {
-    // All of it: a claim written late would keep the entry from being given another deadline.
-    without_replay(sweep_due(backend, cipher, collection, now, config)).await
-}
-
-async fn sweep_due(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,

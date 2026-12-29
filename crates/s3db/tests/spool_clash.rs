@@ -25,6 +25,10 @@ async fn create(backend: &dyn Backend, key: &str) {
     assert_eq!(created.unwrap(), Cas::Ok);
 }
 
+async fn enqueue(backend: &SpooledBackend, key: &str) {
+    backend.enqueue(key, key.as_bytes().to_vec(), None).await.unwrap();
+}
+
 async fn assert_refused(backend: &dyn Backend, key: &str) {
     let error = backend.put_cas(key, key.as_bytes().to_vec(), None).await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
@@ -60,12 +64,12 @@ async fn a_write_where_others_have_their_directory_is_not_queued() {
 
 /// Deleting the object makes room for it, so the write is still owed.
 #[tokio::test]
-async fn a_write_below_an_object_lands_once_that_is_deleted() {
+async fn a_queued_write_below_an_object_lands_once_that_is_deleted() {
     let dir = tempfile::tempdir().unwrap();
     let backend = spooled(dir.path());
     create(&backend, UPPER).await;
 
-    assert_refused(&backend, LOWER).await;
+    enqueue(&backend, LOWER).await;
 
     let mut waiting = RecoveryReport::default();
     waiting.still_pending = 1;
@@ -85,7 +89,7 @@ async fn a_queued_write_whose_place_becomes_a_directory_is_set_aside() {
     let dir = tempfile::tempdir().unwrap();
     let backend = spooled(dir.path());
     create(&backend, UPPER).await;
-    assert_refused(&backend, LOWER).await;
+    enqueue(&backend, LOWER).await;
     assert_eq!(backend.delete(UPPER).await.unwrap().confirmed, 1);
     let below = format!("{LOWER}/c.json");
     create(&backend, &below).await;

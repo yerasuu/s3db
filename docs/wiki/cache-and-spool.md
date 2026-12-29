@@ -23,7 +23,7 @@ println!("{}", metrics.render_prometheus());
 ```
 
 Layers, outermost first: `MeteredBackend -> SpooledBackend -> CachedBackend -> RetryBackend -> ThrottledBackend ->
-driver` (metrics, write spool, cache, retry, throttle with circuit breaker). The spool is
+driver` (metrics, write queue, cache, retry, throttle with circuit breaker). The spool is
 added for every backend that isn't `local`, so `stack.spool` is `None` there.
 
 | `ResilienceConfig` | Default |
@@ -83,43 +83,69 @@ typed.invalidate("a");
 
 ## Write spool
 
-`SpooledBackend` records each write on local disk before sending it. What a crash or an outage left is delivered
-**only when you call `recover_pending`**.
+A write through the stack reaches the store or returns an error, and **one that returned an error is never applied
+later**. (It may have been applied already, if only the answer was lost.) For a write that is better late than refused
+there is a separate call, `enqueue`, with a weaker promise:
 
 ```rust
-use s3db::{RecoveryReport, SpooledBackend};
+use s3db::{CompressionStrategy, ErrorKind, RecoveryReport};
 
-let spool = SpooledBackend::new(raw.clone(), "data/spool");
-let report: RecoveryReport = spool.recover_pending().await?;
+let spool = stack.spool.as_ref().unwrap(); // or SpooledBackend::new(raw.clone(), "data/spool")
+let key = "audit/2026-12-29/7.bin";
+let sealed = cipher.seal(key, b"line", CompressionStrategy::None)?; // it stores the bytes as given
+match spool.enqueue(key, sealed, None).await {
+    Ok(()) => {} // on this disk, not in the store yet
+    Err(error) if ErrorKind::of(&error) == ErrorKind::Overloaded => {} // full: nothing was queued
+    Err(error) => return Err(error),
+}
+let report: RecoveryReport = spool.recover_pending().await?; // delivers it
 ```
 
-- **An error doesn't mean that the write won't land**: a later `recover_pending` may still deliver it.
-- It is dropped if the key has been written or deleted since through any backend that shares the spool directory.
-- **Known limit, left for 0.9.0:** a queued creation can bring back a key that was deleted meanwhile from another
-  machine, or by a process with another spool directory. The store can't tell it from a creation that never arrived.
-  Queued updates are safe: they need the version they were to replace.
-- A queued creation never replaces a value, so unique index claims hold. If its key is taken by then, whoever took it,
-  the creation is set aside in the `rejected` directory, with a warning.
-- Of several updates queued for one key, the last one asked for stays, also between processes that share the directory
-  and after a restart. The `order` directory in the spool keeps track: don't delete it while anything is queued.
-- A queued update never replaces what somebody else stored meanwhile: it is dropped, with a warning in the log.
+What `enqueue` promises, and what it doesn't:
+
+- **Accepted, not confirmed.** It returns once the write is on local disk (`fsync`), and sends nothing. If that disk is
+  lost before the delivery, so is the write. Nobody reads it until then, not even this process.
+- It is delivered **only when you call `recover_pending`**, at startup and periodically.
+- It is conditional, like `put_cas`: `None` creates the key, `Some(etag)` replaces that version. The condition is checked
+  on delivery. If somebody else has written the key by then, nothing is replaced and the write is set aside as a file
+  in the `rejected` directory, with a warning. Look at `set_aside` in the report: somebody has to deal with those files.
+- **A queued creation can bring back a deleted key.** If a delivery got no answer, the write stays queued; if it had
+  landed, and the key is then deleted from another machine or through another spool directory, the next sweep creates it
+  again. Where that matters use `put_cas`, or delete through a backend that shares the directory. Updates can't do this.
+- It holds up to 256 MiB for a directory (`spool::MAX_QUEUED_BYTES`), and then returns `ErrorKind::Overloaded`.
+- It stores one object. The history, index claims and creation time that go with an entry of a `Collection` aren't
+  written.
+- It refuses the keys this crate keeps its own state in (`.conf/encryption.json`, tombstones, deadlines and the like)
+  with `ErrorKind::InvalidInput`.
+
+More on the queue:
+
+- Of several updates queued for one key, the last one accepted stays, also between processes that share the directory
+  and after a restart. Of several creations, the first one delivered stays and the rest are set aside. The `order`
+  directory in the spool keeps track: don't delete it while anything is queued.
+- What is queued for a key is dropped when the key is deleted through any backend that shares the directory. If the
+  delete fails, it stays queued.
 - The report has `resolved`, `still_pending`, `set_aside` and `skipped_files` (files another process holds, or younger
   than a minute). Nothing is left only when `still_pending` and `skipped_files` are both zero.
-- A write the store can never hold (key too long) is set aside as well. Each file in `rejected` is JSON, with the key
-  and the value, for you to deal with; nothing delivers or deletes it.
-- **Not queued:** deletes, transactions, migrations, key rotation, backup and restore, expiry deadlines, tombstones,
-  `Blob::put`, shard rebalancing, LSM flushes and leases, snapshot leases, `.conf/encryption.json` and
-  `.conf/index-hash.json`. If one of those fails, call it again.
+- A write the store can never hold (key too long) is set aside as well. Each file in `rejected` is JSON, with the key,
+  the expected etag and the value; nothing delivers or deletes it. If it is still wanted, store it with `put_cas`, under
+  the etag the key has now, and delete the file.
 - `s3`/`r2` backends may share a spool directory; any other backend needs its own.
 - A queued creation that had landed is not brought back after a `Collection::delete` as long as history still holds
   its value, so let `GcConfig::history_max_age` outlast the time writes may stay queued.
-- While the store can't be reached an overwrite that keeps history fails before it is sent, so the spool holds nothing
-  of it; creations are still spooled.
 - The files set aside stay sealed under the data key; `key_rotation::reencrypt` moves them to a new one. On Unix each
-  keeps its owner and group, and the call fails on a file where it can't give them. The `spool` rustdoc says what is in
-  each file and what to do with it.
-- The spool affects [key rotation](encryption-and-key-rotation.md#key-rotation). See the `spool` rustdoc for the
-  cases where a replay can bring back a deleted key.
+  keeps its owner and group, and the call fails on a file where it can't give them.
+- The queue affects [key rotation](encryption-and-key-rotation.md#key-rotation). The `spool` rustdoc has the details.
+
+### Coming from 0.8.x
+
+Up to 0.8.1 every failed write was queued. Two things to do:
+
+- **Look for code that counted on it.** A write that fails is now yours to repeat, or to `enqueue`.
+- **Before upgrading, call `recover_pending` with 0.8.x** until `still_pending` and `skipped_files` are zero, if you want
+  what is queued delivered. What is left there is not applied by the new version, because its callers were told that it
+  had failed: `recover_pending` sets it aside in `rejected`, unless it had landed or its key was deleted since. Nothing
+  is lost, but somebody has to look at the files. Upgrade every process that shares the directory.
 
 ## Other helpers
 

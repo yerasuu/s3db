@@ -15,7 +15,7 @@ port. You bring a bucket and a passphrase, and read and write your own types.
 - **Transactions** across several objects, on stores that have none.
 - **LSM tables** for row-shaped data: write-ahead log, SSTables, compaction and typed columns.
 - **Operations**: migrations, garbage collection, expiry, backup and restore, key rotation.
-- **Resilience stack**: retries, circuit breaker, throttling, caching and a local write-intent spool.
+- **Resilience stack**: retries, circuit breaker, throttling, caching, and a local queue for writes that can wait out an outage.
 
 ## Status
 

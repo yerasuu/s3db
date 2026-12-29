@@ -331,8 +331,7 @@ pub(crate) async fn get_json_plain<T: DeserializeOwned + Default>(
 }
 
 /// Unencrypted, plain-JSON counterpart of [`put_json`], see
-/// [`get_json_plain`]. If it fails, no [`crate::SpooledBackend`] writes it later: the
-/// caller goes on with the passphrase that opens the config as it was.
+/// [`get_json_plain`].
 pub(crate) async fn put_json_plain<T: Serialize>(
     backend: &dyn Backend,
     key: &str,
@@ -340,8 +339,7 @@ pub(crate) async fn put_json_plain<T: Serialize>(
     expected_etag: Option<&str>,
 ) -> Result<Cas> {
     let body = serde_json::to_vec_pretty(value).with_context(|| format!("serializing {key}"))?;
-    // Not left to the spool to tell by the key, which a decorator over it may have changed.
-    crate::spool::without_replay(backend.put_cas(key, body, expected_etag)).await
+    backend.put_cas(key, body, expected_etag).await
 }
 
 /// [`Backend::delete`], as a free function so most call sites read the same

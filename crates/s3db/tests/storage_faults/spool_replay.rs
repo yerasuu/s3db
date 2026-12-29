@@ -1,4 +1,5 @@
-//! What a spool replays of a write or a transaction whose caller got an error.
+//! That nothing is written later of a write or a transaction whose caller got an error, and
+//! what becomes of a queued one.
 
 use crate::faulty::{Fault, Faulty, Op};
 use s3db::txn::{self, TxnOp};
@@ -104,19 +105,15 @@ async fn a_batch_whose_reply_was_lost_commits() {
     assert_eq!(get_json::<u32>(&s.backend, KEY, &s.cipher).await.unwrap().0, 1);
 }
 
-/// Writes that no record recovers, before and after a transaction in the same
-/// task, are still owed.
+/// Nor what no record recovers.
 #[tokio::test]
-async fn other_writes_are_still_replayed() {
+async fn a_plain_write_that_failed_does_not_land_later() {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(dir.path());
-    assert_eq!(txn::run(&s.backend, &s.cipher, batch()).await.unwrap(), Cas::Ok);
     s.faulty.next(Op::Put, "plain", Fault::Fail);
     assert!(put_json(&s.backend, "plain", &3u32, None, &s.cipher).await.is_err());
 
-    assert_eq!(s.spool.recover_pending().await.unwrap().resolved, 1);
-    let backend: &dyn Backend = s.faulty.as_ref();
-    assert_eq!(get_json::<u32>(backend, "plain", &s.cipher).await.unwrap().0, 3);
+    assert_nothing_left(&s).await;
 }
 
 /// The stack a server runs, with one retry.
@@ -167,9 +164,7 @@ async fn a_replayed_create_answered_with_an_unexplained_conflict_is_not_replayed
     let (faulty, _) = Faulty::new(&dir.path().join("bucket"));
     let stack = resilient(&faulty, dir.path());
     let spool = stack.spool.unwrap();
-    faulty.next(Op::Put, KEY, Fault::Fail);
-    faulty.next(Op::Put, KEY, Fault::Fail);
-    assert!(stack.backend.put_cas(KEY, b"v".to_vec(), None).await.is_err());
+    spool.enqueue(KEY, b"v".to_vec(), None).await.unwrap();
     // The sweep looks at the key before it writes.
     faulty.next(Op::Get, KEY, Fault::After(Box::pin(async {})));
     land_unconfirmed(&faulty, 2);
@@ -186,27 +181,33 @@ async fn a_replayed_create_answered_with_an_unexplained_conflict_is_not_replayed
 }
 
 /// Neither is dropped: a create the store never answered may still be owed, and
-/// an update is safe to replay.
+/// an update is safe to deliver again.
 #[tokio::test]
-async fn other_unconfirmed_writes_stay_queued() {
+async fn other_unconfirmed_deliveries_stay_queued() {
     let dir = tempfile::tempdir().unwrap();
     let (faulty, _) = Faulty::new(&dir.path().join("bucket"));
-    let stack = resilient(&faulty, dir.path());
-    let spool = stack.spool.unwrap();
+    let spool = resilient(&faulty, dir.path()).spool.unwrap();
     let mut resolved = RecoveryReport::default();
     resolved.resolved = 1;
+    let mut pending = RecoveryReport::default();
+    pending.still_pending = 1;
+
+    spool.enqueue(KEY, b"v1".to_vec(), None).await.unwrap();
+    // Each request is tried twice.
     for _ in 0..2 {
         faulty.next(Op::Put, KEY, Fault::Fail);
-        faulty.next(Op::Get, KEY, Fault::Fail);
     }
-    assert!(stack.backend.put_cas(KEY, b"v1".to_vec(), None).await.is_err());
+    assert_eq!(spool.recover_pending().await.unwrap(), pending);
+    assert!(!faulty.has_faults());
     assert_eq!(spool.recover_pending().await.unwrap(), resolved);
     let (stored, etag) = faulty.get(KEY).await.unwrap();
     assert_eq!(stored, b"v1");
 
-    land_unconfirmed(&faulty, 4);
-    let update = stack.backend.put_cas(KEY, b"v2".to_vec(), etag.as_deref()).await;
-    assert!(update.is_err());
+    spool.enqueue(KEY, b"v2".to_vec(), etag.as_deref()).await.unwrap();
+    // The sweep looks at the key before it writes.
+    faulty.next(Op::Get, KEY, Fault::After(Box::pin(async {})));
+    land_unconfirmed(&faulty, 2);
+    assert_eq!(spool.recover_pending().await.unwrap(), pending);
     assert!(!faulty.has_faults());
     assert_eq!(spool.recover_pending().await.unwrap(), resolved);
     assert_eq!(faulty.get(KEY).await.unwrap().0, b"v2");

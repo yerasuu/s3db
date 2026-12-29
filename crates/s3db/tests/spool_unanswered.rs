@@ -1,11 +1,12 @@
-//! What a spool does with a creation that got no answer, once somebody else has
+//! What a spool does with a queued creation whose delivery got no answer, once somebody else has
 //! deleted the entry, on a store with the etags S3 gives: the MD5 of the body.
 
 use anyhow::{Result, bail};
 use md5::{Digest, Md5};
 use s3db::cipher::KEY_LEN;
 use s3db::{
-    Backend, Cas, Cipher, CipherAlgorithm, Collection, DeleteOutcome, PurgeState, RecoveryReport, SpooledBackend,
+    Backend, Cas, Cipher, CipherAlgorithm, Collection, CompressionStrategy, DeleteOutcome, PurgeState, RecoveryReport,
+    SpooledBackend,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -136,22 +137,25 @@ fn setup(root: &Path) -> Setup {
 }
 
 impl Setup {
-    /// The creation lands, but neither its reply nor the read that would tell
-    /// arrives.
+    async fn enqueue(&self, collection: &Collection, name: &str) {
+        let key = collection.key(name).unwrap();
+        let value = rmp_serde::to_vec_named(&1u32).unwrap();
+        let sealed = self.cipher.seal(&key, &value, CompressionStrategy::None).unwrap();
+        self.spooled.enqueue(&key, sealed, None).await.unwrap();
+    }
+
+    /// The creation is delivered, but nobody gets the answer.
     async fn create_unanswered(&self, collection: &Collection, name: &str) {
+        self.enqueue(collection, name).await;
         self.store.lands_then_down.store(true, Ordering::SeqCst);
-        let created = collection.put(&self.spooled, &self.cipher, name, &1u32, None).await;
-        assert!(created.is_err());
+        assert_eq!(self.spooled.recover_pending().await.unwrap(), report(0, 1));
         self.store.down.store(false, Ordering::SeqCst);
         assert_eq!(self.value(collection, name).await, Some(1));
     }
 
     /// The creation never reaches the store.
     async fn create_offline(&self, name: &str) {
-        self.store.down.store(true, Ordering::SeqCst);
-        let created = USERS.put(&self.spooled, &self.cipher, name, &1u32, None).await;
-        assert!(created.is_err());
-        self.store.down.store(false, Ordering::SeqCst);
+        self.enqueue(&USERS, name).await;
         assert_eq!(self.value(&USERS, name).await, None);
     }
 

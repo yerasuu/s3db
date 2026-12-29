@@ -1,7 +1,7 @@
 //! An in-memory store with counters for etags, whose requests a test can hold or cut off.
 
 use anyhow::{Result, bail};
-use s3db::{Backend, Cas, DeleteOutcome};
+use s3db::{Backend, Cas, DeleteOutcome, SpooledBackend};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,13 +54,27 @@ impl Store {
         });
     }
 
-    /// The next write of a key with this ending waits before it is done.
-    pub fn hold_write(&self, ending: &'static str) {
+    /// The next write of a key with this ending waits, once it is done or before it is.
+    pub fn hold_write(&self, ending: &'static str, has_landed: bool) {
         *self.hold.lock().unwrap() = Some(Hold {
             after: 0,
             written: Some(ending),
-            has_landed: false,
+            has_landed,
         });
+    }
+
+    /// Has `process` deliver a write that it has queued for a key with this ending. It lands,
+    /// and nobody hears.
+    pub async fn deliver_unheard(&self, process: &SpooledBackend, ending: &'static str) {
+        self.hold_write(ending, true);
+        let cut_off = async {
+            self.wait_held().await;
+            self.down.store(true, Ordering::SeqCst);
+            self.let_go();
+        };
+        let (report, ()) = tokio::join!(process.recover_pending(), cut_off);
+        assert_eq!(report.unwrap().still_pending, 1);
+        self.down.store(false, Ordering::SeqCst);
     }
 
     pub async fn wait_held(&self) {

@@ -96,7 +96,7 @@ async fn warnings_name_the_area_of_a_key_but_never_the_key() {
     let spool = tempfile::tempdir().unwrap();
     let spooled = SpooledBackend::new(Arc::new(Refusing), spool.path());
     let key = "people/alice@example.com";
-    assert!(spooled.put_cas(key, b"v".to_vec(), None).await.is_err());
+    spooled.enqueue(key, b"v".to_vec(), None).await.unwrap();
     assert_eq!(spooled.recover_pending().await.unwrap().still_pending, 1);
 
     // A delete the local driver can only report as unconfirmed: a directory
@@ -149,7 +149,7 @@ async fn a_queued_write_that_retrying_will_not_fix_is_a_warning() {
     drop(redb);
     let local = LocalBackend::new(&params(LocalEngine::Files));
     let spooled = SpooledBackend::new(Arc::new(local), dir.path().join("spool"));
-    assert!(spooled.put_cas("people/alice", b"v".to_vec(), None).await.is_err());
+    spooled.enqueue("people/alice", b"v".to_vec(), None).await.unwrap();
 
     assert_eq!(spooled.recover_pending().await.unwrap().still_pending, 1);
 

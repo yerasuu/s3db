@@ -1,5 +1,5 @@
-//! The `rejected` directory of a spool: writes that the store can never hold, and
-//! creations of a key that was taken, each in a JSON file of its own, waiting for a person. See the notes of [`super`].
+//! The `rejected` directory of a spool: writes that no sweep will deliver, each in a JSON
+//! file of its own, waiting for a person. See the notes of [`super`].
 
 use super::{MIN_ORPHAN_AGE, OP_ID_LEN, SpooledBackend, WriteSpool};
 use anyhow::{Context, Result};
@@ -33,6 +33,9 @@ struct RejectedWrite {
     expected_etag: Option<String>,
     /// Base64.
     body: String,
+    /// See [`super::PendingWrite::order`]: of several files for a key, which came later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    order: Option<u64>,
     /// Whatever a person added to the file, which isn't this crate's to drop.
     #[serde(flatten)]
     other: serde_json::Map<String, serde_json::Value>,
@@ -54,7 +57,7 @@ pub(crate) enum Rejected {
     /// Not in the form this crate gives them, but named as it does, or with what is left
     /// of a write in it.
     Damaged,
-    File(RejectedFile),
+    File(Box<RejectedFile>),
 }
 
 impl RejectedFile {
@@ -236,6 +239,7 @@ impl WriteSpool {
                 key: pending.key,
                 expected_etag: pending.expected_etag,
                 body: BASE64.encode(&pending.body),
+                order: (pending.order > 0).then_some(pending.order),
                 other: serde_json::Map::new(),
             };
             std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -319,12 +323,12 @@ impl SpooledBackend {
         if write.store.is_some() && write.store != self.spool.owner {
             return Ok(Rejected::Nothing);
         }
-        Ok(Rejected::File(RejectedFile {
+        Ok(Rejected::File(Box::new(RejectedFile {
             path: path.to_path_buf(),
             raw,
             write,
             body,
-        }))
+        })))
     }
 }
 

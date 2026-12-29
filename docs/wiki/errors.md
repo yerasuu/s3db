@@ -27,6 +27,7 @@ fn status(err: &anyhow::Error) -> u16 {
 | `Conflict` | a lease, a snapshot, a run or a value held by someone else; reading again and retrying may work |
 | `Refused` | the store will turn this request down again: key too long, unsupported operation, bad credential |
 | `Unconfirmed` | no answer or no confirmation: the write or delete may or may not have happened. Retry later |
+| `Overloaded` | a local limit is reached, such as the queue of `SpooledBackend::enqueue`: nothing was accepted. Retry later |
 | `Corrupt` | stored data can't be authenticated or decoded (damaged, replaced, other key, wrong schema) |
 | `Other` | not classified, e.g. a plain I/O or network error |
 

@@ -100,7 +100,6 @@ use crate::payload::{
     delete_best_effort, delete_unchanged, ensure_storable, get_record_or_default, list_all_keys, put_json,
 };
 use crate::record_format::RecordFormat;
-use crate::spool::without_replay;
 use crate::typed_value::{self, Packed};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -354,7 +353,7 @@ async fn mark_ended(backend: &dyn Backend, cipher: &Cipher, record_key: &str) {
     };
     // The status stays as it is, for the sweep to decide on.
     let ended = TxnRecord { ended: true, ..record };
-    if let Err(error) = put_state(backend, record_key, &ended, Some(&etag), cipher).await {
+    if let Err(error) = put_json(backend, record_key, &ended, Some(&etag), cipher).await {
         tracing::debug!(
             target: "s3db::txn",
             record_key,
@@ -362,19 +361,6 @@ async fn mark_ended(backend: &dyn Backend, cipher: &Cipher, record_key: &str) {
             "couldn't mark a failed transaction as ended"
         );
     }
-}
-
-/// [`put_json`] for a transaction's own records and locks. Never replayed: once
-/// it reported an error, recovery decides what becomes of the transaction, and
-/// the write landing after that would contradict it.
-pub(crate) async fn put_state<T: Serialize>(
-    backend: &dyn Backend,
-    key: &str,
-    value: &T,
-    expected_etag: Option<&str>,
-    cipher: &Cipher,
-) -> Result<Cas> {
-    without_replay(put_json(backend, key, value, expected_etag, cipher)).await
 }
 
 /// Whether the object at `op.key` hashing to `hash` was left by an earlier
@@ -426,7 +412,7 @@ async fn abort_earlier_attempt(
                 };
                 // A conflict means it just committed or someone else is
                 // resolving it; neither leaves its keys to this attempt.
-                Ok(put_state(backend, &record_key, &aborting, Some(&etag), cipher).await? == Cas::Ok)
+                Ok(put_json(backend, &record_key, &aborting, Some(&etag), cipher).await? == Cas::Ok)
             }
         };
     }
@@ -435,9 +421,6 @@ async fn abort_earlier_attempt(
 
 /// Creates `op.key`, or takes it over from an earlier attempt at the same
 /// write. `false` means somebody else owns the key.
-///
-/// Not replayed after an error: the attempt is rolled back then, and a replay
-/// would leave part of it behind.
 async fn create_or_take_over(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -446,7 +429,7 @@ async fn create_or_take_over(
     op: &TxnOp,
     sealed: Vec<u8>,
 ) -> Result<bool> {
-    if without_replay(backend.put_cas(&op.key, sealed.clone(), None)).await? == Cas::Ok {
+    if backend.put_cas(&op.key, sealed.clone(), None).await? == Cas::Ok {
         return Ok(true);
     }
     let (existing, etag) = backend.get_uncached(&op.key).await?;
@@ -456,7 +439,7 @@ async fn create_or_take_over(
     }
     // Rewritten even though the value is the same: from here on the aborted
     // attempt's rollback no longer recognizes the key as its own.
-    Ok(without_replay(backend.put_cas(&op.key, sealed, Some(&etag))).await? == Cas::Ok)
+    Ok(backend.put_cas(&op.key, sealed, Some(&etag)).await? == Cas::Ok)
 }
 
 /// 128 bits from the system RNG, lowercase hex -- same technique
@@ -576,7 +559,7 @@ pub async fn run_with_publisher(
         swept_at_ms: None,
         ended: false,
     };
-    let outcome = match put_state(backend, &record_key, &record, None, cipher).await {
+    let outcome = match put_json(backend, &record_key, &record, None, cipher).await {
         Ok(Cas::Ok) => apply_recorded(backend, cipher, record, sealed, publisher).await,
         // A random 128-bit id colliding with another in-flight transaction
         // is astronomically unlikely -- not worth a retry-with-new-id loop.
@@ -654,7 +637,7 @@ async fn apply_recorded(
         status: TxnStatus::Committed,
         ..record
     };
-    match put_state(backend, &record_key, &committed, record_etag.as_deref(), cipher).await? {
+    match put_json(backend, &record_key, &committed, record_etag.as_deref(), cipher).await? {
         Cas::Ok => {
             delete_best_effort(backend, &record_key).await;
             for event in pending_events {
@@ -815,7 +798,7 @@ async fn retire_record(backend: &dyn Backend, cipher: &Cipher, key: &str, record
         };
         // A conflict means a sweep that didn't get to delete the record, or is
         // about to, has already stored it.
-        let _ = put_state(backend, &aborted_key, &attempt, None, cipher).await?;
+        let _ = put_json(backend, &aborted_key, &attempt, None, cipher).await?;
     }
     delete_best_effort(backend, key).await;
     Ok(())
@@ -862,7 +845,7 @@ async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_a
             // conflict means someone else (the original caller
             // mid-commit, a retry, or another sweep) already moved this
             // record -- leave it alone.
-            if put_state(backend, key, &aborting, Some(&etag), cipher).await? == Cas::Conflict {
+            if put_json(backend, key, &aborting, Some(&etag), cipher).await? == Cas::Conflict {
                 return Ok(false);
             }
             if has_hashes {

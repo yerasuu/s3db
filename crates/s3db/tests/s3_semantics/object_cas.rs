@@ -158,10 +158,7 @@ async fn every_decorator_lets_it_through_and_forgets_the_key() {
         assert_absent(&top, "k").await;
 
         // A creation still queued for the key is older than the delete.
-        for _ in 0..2 {
-            fake.next("PUT queued", Mishap::Fail);
-        }
-        assert!(top.put_cas("queued", b"mine".to_vec(), None).await.is_err());
+        spool.enqueue("queued", b"mine".to_vec(), None).await.unwrap();
         fake.store("queued", b"theirs");
         top.evict("queued");
         let read = top.get("queued").await.unwrap().1.unwrap();

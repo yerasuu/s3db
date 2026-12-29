@@ -74,7 +74,6 @@ use crate::payload::{
 };
 use crate::record_format::{RecordFormat, open_readable};
 use crate::record_keys::stored_as;
-use crate::spool::without_replay;
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -485,7 +484,7 @@ impl Blob {
         // Before any part: a generation without a mark is one that nobody will publish.
         let mark_key = self.mark_key(name, generation)?;
         let uploading = WriteMark::new(Stage::Uploading);
-        if without_replay(put_json(backend, &mark_key, &uploading, None, cipher)).await? == Cas::Conflict {
+        if put_json(backend, &mark_key, &uploading, None, cipher).await? == Cas::Conflict {
             crate::error::fail!(Conflict, "{mark_key}: already exists (generation collision)");
         }
         let mut parts: u32 = 0;
@@ -497,7 +496,7 @@ impl Blob {
             // an overwrite: a `Conflict` here would mean two writers drew
             // the same 128-bit generation, which is worth failing loudly
             // over rather than silently interleaving parts.
-            if without_replay(backend.put_cas(&key, sealed, None)).await? == Cas::Conflict {
+            if backend.put_cas(&key, sealed, None).await? == Cas::Conflict {
                 crate::error::fail!(Conflict, "{key}: blob part already exists (generation collision)");
             }
             parts = index + 1;
@@ -522,9 +521,7 @@ impl Blob {
                 return outcome.map(|_| Upload::Swept { published: None });
             }
         }
-        // An orphan sweep may have removed the parts by the time a replay would write it.
-        let written = without_replay(put_json(backend, &manifest_key, &stored, expected_etag, cipher));
-        // Its parts go below, so a manifest that landed later would name none that exist.
+        let written = put_json(backend, &manifest_key, &stored, expected_etag, cipher);
         let mut cas = match written.await {
             // The store will never have it there, so nothing can name these parts. After any
             // other error the manifest may have landed.
@@ -579,7 +576,7 @@ impl Blob {
         let publishing = WriteMark::new(Stage::Publishing {
             replaces: replaces.map(str::to_string),
         });
-        match without_replay(put_json(backend, mark_key, &publishing, Some(&etag), cipher)).await? {
+        match put_json(backend, mark_key, &publishing, Some(&etag), cipher).await? {
             Cas::Ok => Ok(true),
             // Perhaps with itself, sent twice: nobody else writes this stage.
             Cas::Conflict => {
@@ -970,7 +967,7 @@ impl Blob {
             Stage::Uploading | Stage::Publishing { replaces: None } => {}
         }
         let swept = WriteMark::new(Stage::Swept);
-        let taken = without_replay(put_json(backend, mark_key, &swept, Some(&etag), cipher)).await?;
+        let taken = put_json(backend, mark_key, &swept, Some(&etag), cipher).await?;
         Ok(Ok(match taken {
             Cas::Ok => Taken::Yes,
             Cas::Conflict => Taken::No,

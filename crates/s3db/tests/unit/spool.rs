@@ -40,10 +40,7 @@ async fn a_pending_entry_with_no_matching_write_is_completed_by_recovery() {
     let inner = local(&dir.path().join("data"));
     let spooled = SpooledBackend::new(inner, dir.path().join("spool"));
 
-    // Simulates a crash right after the intent was recorded but before the
-    // real write ever ran.
-    let op_id = random_op_id().unwrap();
-    spooled.spool.record_intent(&op_id, "k", None, b"value").await.unwrap();
+    spooled.enqueue("k", b"value".to_vec(), None).await.unwrap();
     assert_eq!(own_pending(&spooled).await, 1);
 
     let report = spooled.recover_pending().await.unwrap();
@@ -71,9 +68,8 @@ async fn a_write_that_already_landed_resolves_via_conflict_without_touching_data
     let inner = local(&dir.path().join("data"));
     let spooled = SpooledBackend::new(inner, dir.path().join("spool"));
 
-    // Simulates a crash right after the real write landed but before its
-    // intent record was cleared: the write already happened, straight
-    // through `inner`, bypassing `SpooledBackend::put_cas` entirely.
+    // Simulates a crash right after a sweep delivered the write but before
+    // its record was cleared.
     assert_eq!(
         spooled
             .inner
@@ -82,12 +78,7 @@ async fn a_write_that_already_landed_resolves_via_conflict_without_touching_data
             .unwrap(),
         Cas::Ok
     );
-    let op_id = random_op_id().unwrap();
-    spooled
-        .spool
-        .record_intent(&op_id, "k", None, b"already there")
-        .await
-        .unwrap();
+    spooled.enqueue("k", b"already there".to_vec(), None).await.unwrap();
 
     let report = spooled.recover_pending().await.unwrap();
     assert_eq!(
@@ -125,10 +116,9 @@ async fn an_orphaned_spool_file_is_replayed_and_removed() {
     let root = dir.path().join("spool");
     let inner = local(&dir.path().join("data"));
 
-    // A process that recorded an intent and died before the write ran.
+    // A process that queued a write and died before any sweep.
     let crashed = SpooledBackend::new(Arc::clone(&inner), &root);
-    let op_id = random_op_id().unwrap();
-    crashed.spool.record_intent(&op_id, "k", None, b"value").await.unwrap();
+    crashed.enqueue("k", b"value".to_vec(), None).await.unwrap();
     drop(crashed);
     let files = spool_files(&root);
     assert_eq!(files.len(), 1, "a file with a pending write must outlive its owner");
@@ -155,8 +145,7 @@ async fn a_spool_file_still_held_open_is_left_alone() {
     let inner = local(&dir.path().join("data"));
 
     let live = SpooledBackend::new(Arc::clone(&inner), &root);
-    let op_id = random_op_id().unwrap();
-    live.spool.record_intent(&op_id, "k", None, b"value").await.unwrap();
+    live.enqueue("k", b"value".to_vec(), None).await.unwrap();
     age(&spool_files(&root)[0]);
 
     let other = SpooledBackend::new(inner, &root);

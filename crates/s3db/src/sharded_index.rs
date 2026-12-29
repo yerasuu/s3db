@@ -75,7 +75,6 @@ use crate::payload::{
 use crate::record_format::RecordFormat;
 use crate::reindex::{Entities, ReindexReport};
 use crate::shard::shard_of;
-use crate::spool::without_replay;
 use crate::txn::sealed_hash;
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
@@ -565,7 +564,7 @@ impl ShardedIndex {
                 // This call's own write, which one more rebalance has to move.
                 // It doesn't count before it has: somebody who looked at the old
                 // key before it got there may have claimed the new one.
-                without_replay(move_entry(backend, cipher, &old_key, &key)).await?;
+                move_entry(backend, cipher, &old_key, &key).await?;
             }
             // Sealed here rather than through `put_json`: the ciphertext, with
             // its random nonce, is the only thing that tells this write apart
@@ -992,7 +991,7 @@ impl ShardedIndex {
         epoch.prev_prefix_bits = Some(epoch.prefix_bits);
         epoch.prefix_bits = epoch.prefix_bits.saturating_add(1).min(MAX_PREFIX_BITS);
         epoch.epoch = epoch.epoch.wrapping_add(1);
-        match without_replay(put_json(backend, &self.epoch_key(), &epoch, etag.as_deref(), cipher)).await? {
+        match put_json(backend, &self.epoch_key(), &epoch, etag.as_deref(), cipher).await? {
             Cas::Ok => {
                 *self.epoch_cache.lock().unwrap() = None;
                 Ok(())
@@ -1044,11 +1043,6 @@ impl ShardedIndex {
     /// the store leaves an old shard out of its listings, as MinIO does while there is an object
     /// at the key of its directory (`users.index/email/0`), or what is left of a deleted one.
     pub async fn complete_rebalance(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
-        // All of it: a copy that lands once the entry was released brings it back.
-        without_replay(self.empty_old_layout(backend, cipher)).await
-    }
-
-    async fn empty_old_layout(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         let (epoch, etag) = self.stored_epoch(backend, cipher, Read::Uncached, Asker::Index).await?;
         let Some(prev_bits) = epoch.prev_prefix_bits else {
             return Ok(());

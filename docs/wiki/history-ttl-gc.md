@@ -19,8 +19,7 @@ let created: Option<u64> = NOTES.created_at(b, &cipher, "h").await?;
 
 There is no rollback call: `get_version`, then `put`.
 
-While the store can't be reached, an overwrite fails before it is sent (there is nothing to archive), so the
-[spool](cache-and-spool.md#write-spool) holds nothing of it; creations are still spooled.
+While the store can't be reached, an overwrite fails before it is sent (there is nothing to archive).
 
 ## Soft delete
 
@@ -114,7 +113,7 @@ snapshot leases. What it couldn't read or finish is no error: check `is_complete
 | `history_max_age` | `None`: history is never pruned |
 | `unreadable_lease_max_age` | 24 h |
 
-If you also use the [spool](cache-and-spool.md#write-spool), keep `history_max_age` longer than writes can stay queued.
+If you also queue writes with [`enqueue`](cache-and-spool.md#write-spool), keep `history_max_age` longer than writes can stay queued.
 
 ## Maintenance
 

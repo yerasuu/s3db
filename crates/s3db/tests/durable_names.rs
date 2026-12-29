@@ -66,15 +66,15 @@ async fn a_bucket_that_was_there_works_below_an_unreadable_directory() {
     }
 }
 
-/// The store would take the write, but the spool has to have it first.
+/// A power cut could take the queue away with its directory.
 #[tokio::test]
-async fn a_spool_whose_name_cannot_be_synced_confirms_nothing() {
+async fn a_spool_whose_name_cannot_be_synced_accepts_nothing() {
     let Some(above) = dir_with(0o300) else { return };
     let bucket = tempfile::tempdir().unwrap();
     let store = Arc::new(local(bucket.path(), LocalEngine::Redb));
     for attempt in 0..2 {
         let spooled = SpooledBackend::new(store.clone(), above.path().join("spool"));
-        let stored = spooled.put_cas("k", b"v".to_vec(), None).await;
+        let stored = spooled.enqueue("k", b"v".to_vec(), None).await;
         assert!(stored.is_err(), "attempt {attempt}: {stored:?}");
     }
     set_mode(above.path(), 0o700);

@@ -894,8 +894,10 @@ tarea en el tablero:
 2. **`Table::put` confirma antes de que la fila esté en el bucket** (puntos 1 y 2). Mientras no exista el motor
    nuevo: una operación que no devuelva hasta que el `flush` publique, y decirlo en la wiki como la forma de escribir
    cuando la fila no se puede perder.
-3. **El spool puede resucitar una clave borrada y aplicar más tarde lo que devolvió como error** (puntos 5 y 12). No
-   tiene arreglo completo en el modelo actual. Como mínimo, permitir desactivar la repetición de creaciones.
+3. **El spool puede resucitar una clave borrada y aplicar más tarde lo que devolvió como error** (puntos 5 y 12).
+   Hecho en la 0.9.0: una escritura normal nunca se aplica más tarde, y encolar es otra operación,
+   `SpooledBackend::enqueue`, con tamaño máximo. Una creación encolada a propósito aún puede resucitar una clave borrada
+   desde otra máquina; eso lo arreglaría la cola de la sección 9.4.
 4. **`WriteCoalescer` confirma antes de almacenar** (puntos 4 y 17). Una variante que espere al almacén, o marcarlo
    como no apto cuando la escritura importa.
 

@@ -18,7 +18,6 @@ use crate::payload::{
 };
 use crate::record_format::{RecordFormat, decode_readable, ensure_known};
 use crate::record_keys::{self, Found};
-use crate::spool::without_replay;
 use crate::tombstones::{self, Filed, Filings};
 use anyhow::{Context, Result};
 use futures::{StreamExt, TryStreamExt};
@@ -1578,7 +1577,7 @@ impl Collection {
             purge_state: PurgeState::Purged,
             ..pending
         };
-        match without_replay(put_json(backend, tombstone_key, &purged, etag.as_deref(), cipher)).await? {
+        match put_json(backend, tombstone_key, &purged, etag.as_deref(), cipher).await? {
             Cas::Ok => Ok(PurgeState::Purged),
             Cas::Conflict => self.owed_purge(backend, cipher, name).await,
         }
@@ -1616,7 +1615,7 @@ impl Collection {
             };
             // On a conflict it is settled or gone, or for another version by now,
             // and that one is owed.
-            let _ = without_replay(put_json(backend, &filed.key, &settled, filed.etag(), cipher)).await?;
+            let _ = put_json(backend, &filed.key, &settled, filed.etag(), cipher).await?;
         }
         Ok(())
     }
@@ -1936,7 +1935,7 @@ impl Collection {
                 purge_state: PurgeState::Purged,
                 ..tombstone.clone()
             };
-            let recorded = without_replay(put_json(backend, &filed.key, &purged, filed.etag(), cipher)).await;
+            let recorded = put_json(backend, &filed.key, &purged, filed.etag(), cipher).await;
             if recorded.map_err(Unsettled::Unrecorded)? == Cas::Conflict {
                 // Another sweep may have settled it, but a restore may also have
                 // undone the delete, or a later one removed it.
@@ -1992,7 +1991,7 @@ impl Collection {
         if filed.is_pending() {
             // A conflict is a restore, a sweep or a new delete, and all of them know
             // better than this.
-            let _ = without_replay(put_json(backend, &filed.key, &owed, filed.etag(), cipher)).await?;
+            let _ = put_json(backend, &filed.key, &owed, filed.etag(), cipher).await?;
             return Ok(true);
         }
         // A sweep may be about to delete this one, for being settled. Without a

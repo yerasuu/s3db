@@ -1,6 +1,6 @@
-//! `SpooledBackend` driven through its public surface only, over an inner
-//! backend that can hold or lose one write the way a slow or flaky network
-//! does. The cases a crash leaves behind (a file of a dead owner) are covered
+//! What `SpooledBackend` does with the writes it was asked to queue, through its public
+//! surface only, over an inner backend that can hold or lose one write the way a slow or
+//! flaky network does. The cases a crash leaves behind (a file of a dead owner) are covered
 //! by backdating the file, as a recovery sweep would find it a minute later.
 
 use anyhow::{Result, anyhow};
@@ -27,8 +27,6 @@ enum FirstPut {
     Hold,
     /// Writes, then reports an error: the reply was lost after the write landed.
     LoseReply,
-    /// Never reaches the store: the remote is down.
-    Fail,
 }
 
 #[derive(Debug)]
@@ -52,6 +50,14 @@ impl Flaky {
             entered: Notify::new(),
             release: Notify::new(),
         })
+    }
+
+    /// Reaches nothing until `down` is cleared, and works from then on.
+    fn down(inner: &Arc<dyn Backend>) -> Arc<Self> {
+        let flaky = Self::new(Arc::clone(inner), FirstPut::Hold);
+        flaky.put_armed.store(false, Ordering::SeqCst);
+        flaky.down.store(true, Ordering::SeqCst);
+        flaky
     }
 }
 
@@ -85,15 +91,20 @@ impl Backend for Flaky {
                 assert_eq!(self.inner.put_cas(key, body, expected_etag).await?, Cas::Ok);
                 Err(anyhow!("connection reset after the request was sent"))
             }
-            FirstPut::Fail => Err(anyhow!("remote unreachable")),
         }
     }
 
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(anyhow!("remote unreachable"));
+        }
         self.inner.delete(key).await
     }
 
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(anyhow!("remote unreachable"));
+        }
         self.inner.delete_many(keys).await
     }
 
@@ -227,35 +238,57 @@ async fn a_landed_create_with_a_lost_reply_is_not_resurrected_after_a_delete() {
     assert_eq!(store.get("k").await.unwrap().1, None, "a deleted key must stay deleted");
 }
 
-/// #332, when the outcome could not be checked at write time: a delete
-/// through the same backend supersedes the create it had queued.
 #[tokio::test]
 async fn a_delete_through_the_spool_supersedes_a_queued_create() {
     let dir = tempfile::tempdir().unwrap();
     let store = local(&dir.path().join("data"));
-    let flaky = Flaky::new(Arc::clone(&store), FirstPut::LoseReply);
-    flaky.down.store(true, Ordering::SeqCst);
-    let spooled = SpooledBackend::new(Arc::clone(&flaky) as Arc<dyn Backend>, dir.path().join("spool"));
+    let spooled = SpooledBackend::new(Arc::clone(&store), dir.path().join("spool"));
 
-    assert!(spooled.put_cas("k", b"value".to_vec(), None).await.is_err());
-    flaky.down.store(false, Ordering::SeqCst);
+    for keys in [vec!["k"], vec!["other", "k"]] {
+        spooled.enqueue("k", b"value".to_vec(), None).await.unwrap();
+        let keys: Vec<_> = keys.into_iter().map(String::from).collect();
+        spooled.delete_many(&keys).await.unwrap().ensure_complete().unwrap();
+        assert_eq!(spooled.recover_pending().await.unwrap(), RecoveryReport::default());
+    }
+    spooled.enqueue("k", b"value".to_vec(), None).await.unwrap();
     spooled.delete("k").await.unwrap().ensure_complete().unwrap();
 
     assert_eq!(spooled.recover_pending().await.unwrap(), RecoveryReport::default());
     assert_eq!(store.get("k").await.unwrap().1, None, "a deleted key must stay deleted");
 }
 
-/// The guarantee the spool exists for: a write that failed while the remote
-/// was down is still delivered, once, by the same live backend's next sweep.
+/// The queued write was accepted, and nothing took its place.
 #[tokio::test]
-async fn a_write_that_failed_during_an_outage_is_replayed_by_the_next_sweep() {
+async fn a_delete_that_fails_leaves_the_queue_alone() {
     let dir = tempfile::tempdir().unwrap();
     let store = local(&dir.path().join("data"));
-    let flaky = Flaky::new(Arc::clone(&store), FirstPut::Fail);
-    flaky.down.store(true, Ordering::SeqCst);
-    let spooled = SpooledBackend::new(Arc::clone(&flaky) as Arc<dyn Backend>, dir.path().join("spool"));
+    let flaky = Flaky::down(&store);
+    let root = dir.path().join("spool");
+    let spooled = SpooledBackend::new(flaky.clone(), &root);
+    let other = SpooledBackend::new(flaky.clone(), &root);
+    spooled.enqueue("k", b"value".to_vec(), None).await.unwrap();
 
-    assert!(spooled.put_cas("k", b"value".to_vec(), None).await.is_err());
+    for process in [&spooled, &other] {
+        assert!(process.delete("k").await.is_err());
+        assert!(process.delete_many(&["k".to_string()]).await.is_err());
+        assert!(process.delete_cas("k", "1").await.is_err());
+    }
+    flaky.down.store(false, Ordering::SeqCst);
+
+    assert_eq!(spooled.recover_pending().await.unwrap(), report_of(1, 0));
+    assert_eq!(store.get("k").await.unwrap().0, b"value");
+}
+
+/// What `enqueue` is for: a write accepted while the remote is down is delivered, once, by
+/// the same live backend's next sweep.
+#[tokio::test]
+async fn a_write_queued_during_an_outage_is_delivered_by_the_next_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local(&dir.path().join("data"));
+    let flaky = Flaky::down(&store);
+    let spooled = SpooledBackend::new(flaky.clone(), dir.path().join("spool"));
+
+    spooled.enqueue("k", b"value".to_vec(), None).await.unwrap();
     assert_eq!(
         spooled.recover_pending().await.unwrap(),
         report_of(0, 1),
@@ -272,17 +305,15 @@ async fn a_write_that_failed_during_an_outage_is_replayed_by_the_next_sweep() {
 /// Same guarantee across a restart: the dead instance's file is adopted by
 /// the next one and its write lands exactly once.
 #[tokio::test]
-async fn a_write_queued_before_a_restart_is_replayed_once_by_the_next_instance() {
+async fn a_write_queued_before_a_restart_is_delivered_once_by_the_next_instance() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("spool");
     let store = local(&dir.path().join("data"));
     assert_eq!(store.put_cas("counter", b"0".to_vec(), None).await.unwrap(), Cas::Ok);
 
-    let flaky = Flaky::new(Arc::clone(&store), FirstPut::Fail);
-    flaky.down.store(true, Ordering::SeqCst);
-    let before = SpooledBackend::new(Arc::clone(&flaky) as Arc<dyn Backend>, &root);
+    let before = SpooledBackend::new(Arc::clone(&store), &root);
     let etag = store.get("counter").await.unwrap().1;
-    assert!(before.put_cas("counter", b"1".to_vec(), etag.as_deref()).await.is_err());
+    before.enqueue("counter", b"1".to_vec(), etag.as_deref()).await.unwrap();
     drop(before);
     age_all(&root);
 
@@ -296,19 +327,17 @@ async fn a_write_queued_before_a_restart_is_replayed_once_by_the_next_instance()
 }
 
 /// A conditional delete that lands supersedes a queued create the same way a
-/// plain delete does: the create had landed (its reply and read-back were
-/// lost), the caller read it and deleted that version, and a sweep must not
-/// bring it back.
+/// plain delete does: the create had landed (nobody heard), the caller read it and
+/// deleted that version, and a sweep must not bring it back.
 #[tokio::test]
 async fn a_landed_conditional_delete_supersedes_a_queued_create() {
     let dir = tempfile::tempdir().unwrap();
     let store = local(&dir.path().join("data"));
     let flaky = Flaky::new(Arc::clone(&store), FirstPut::LoseReply);
-    flaky.down.store(true, Ordering::SeqCst);
-    let spooled = SpooledBackend::new(Arc::clone(&flaky) as Arc<dyn Backend>, dir.path().join("spool"));
+    let spooled = SpooledBackend::new(flaky, dir.path().join("spool"));
 
-    assert!(spooled.put_cas("k", b"value".to_vec(), None).await.is_err());
-    flaky.down.store(false, Ordering::SeqCst);
+    spooled.enqueue("k", b"value".to_vec(), None).await.unwrap();
+    assert_eq!(spooled.recover_pending().await.unwrap(), report_of(0, 1));
     let etag = spooled.get("k").await.unwrap().1.unwrap();
     assert_eq!(spooled.delete_cas("k", &etag).await.unwrap(), Cas::Ok);
 
@@ -324,12 +353,9 @@ async fn a_conflicting_conditional_delete_keeps_the_queued_write() {
     let store = local(&dir.path().join("data"));
     assert_eq!(store.put_cas("k", b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
     let read = store.get("k").await.unwrap().1.unwrap();
-    let flaky = Flaky::new(Arc::clone(&store), FirstPut::Fail);
-    flaky.down.store(true, Ordering::SeqCst);
-    let spooled = SpooledBackend::new(Arc::clone(&flaky) as Arc<dyn Backend>, dir.path().join("spool"));
+    let spooled = SpooledBackend::new(Arc::clone(&store), dir.path().join("spool"));
 
-    assert!(spooled.put_cas("k", b"v2".to_vec(), Some(&read)).await.is_err());
-    flaky.down.store(false, Ordering::SeqCst);
+    spooled.enqueue("k", b"v2".to_vec(), Some(&read)).await.unwrap();
     let stale = format!("{read}-stale");
     assert_eq!(spooled.delete_cas("k", &stale).await.unwrap(), Cas::Conflict);
 
@@ -339,10 +365,8 @@ async fn a_conflicting_conditional_delete_keeps_the_queued_write() {
 
 /// Leaves one queued write in a spool file under `root` whose owner is gone.
 async fn abandon_a_write(store: &Arc<dyn Backend>, root: &Path, key: &str) {
-    let flaky = Flaky::new(Arc::clone(store), FirstPut::Fail);
-    flaky.down.store(true, Ordering::SeqCst);
-    let dead = SpooledBackend::new(flaky as Arc<dyn Backend>, root);
-    assert!(dead.put_cas(key, b"value".to_vec(), None).await.is_err());
+    let dead = SpooledBackend::new(Arc::clone(store), root);
+    dead.enqueue(key, b"value".to_vec(), None).await.unwrap();
 }
 
 /// One damaged file says nothing about the others: their writes are still
@@ -411,11 +435,9 @@ async fn a_damaged_spool_file_is_counted_instead_of_panicking() {
     let store = local(&dir.path().join("data"));
     let model = dir.path().join("model");
     {
-        let flaky = Flaky::new(Arc::clone(&store), FirstPut::Fail);
-        flaky.down.store(true, Ordering::SeqCst);
-        let dead = SpooledBackend::new(flaky as Arc<dyn Backend>, &model);
+        let dead = SpooledBackend::new(Arc::clone(&store), &model);
         for n in 0..5u8 {
-            assert!(dead.put_cas(&format!("k{n}"), vec![n; 150], None).await.is_err());
+            dead.enqueue(&format!("k{n}"), vec![n; 150], None).await.unwrap();
         }
     }
     let healthy = std::fs::read(spool_files(&model).remove(0)).unwrap();
@@ -466,9 +488,7 @@ async fn an_adopted_file_with_writes_left_is_counted_again_by_the_next_sweep() {
     let store = local(&dir.path().join("data"));
     abandon_a_write(&store, &root, "a").await;
     age_all(&root);
-    let flaky = Flaky::new(Arc::clone(&store), FirstPut::Fail);
-    flaky.down.store(true, Ordering::SeqCst);
-    let sweeper = SpooledBackend::new(Arc::clone(&flaky) as Arc<dyn Backend>, &root);
+    let sweeper = SpooledBackend::new(Flaky::down(&store), &root);
 
     for sweep in 0..2 {
         let report = sweeper.recover_pending().await.unwrap();
@@ -482,10 +502,8 @@ async fn a_spool_file_held_by_a_running_backend_is_reported_as_skipped() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("spool");
     let store = local(&dir.path().join("data"));
-    let flaky = Flaky::new(Arc::clone(&store), FirstPut::Fail);
-    flaky.down.store(true, Ordering::SeqCst);
-    let live = SpooledBackend::new(flaky as Arc<dyn Backend>, &root);
-    assert!(live.put_cas("a", b"value".to_vec(), None).await.is_err());
+    let live = SpooledBackend::new(Arc::clone(&store), &root);
+    live.enqueue("a", b"value".to_vec(), None).await.unwrap();
     age_all(&root);
 
     let report = SpooledBackend::new(store, &root).recover_pending().await.unwrap();

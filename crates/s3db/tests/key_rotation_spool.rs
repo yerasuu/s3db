@@ -130,13 +130,11 @@ fn age(file: &Path) -> SystemTime {
     std::fs::metadata(file).unwrap().modified().unwrap()
 }
 
-/// Leaves a write that failed in a spool file whose owner is gone.
+/// Leaves a queued write in a spool file whose owner is gone.
 async fn abandon_a_write(store: &Arc<Own>, spool: &Path, body: Vec<u8>) -> PathBuf {
-    store.down.store(true, Ordering::SeqCst);
     let dead = SpooledBackend::new(store.clone(), spool);
-    assert!(dead.put_cas(KEY, body, None).await.is_err());
+    dead.enqueue(KEY, body, None).await.unwrap();
     drop(dead);
-    store.down.store(false, Ordering::SeqCst);
     spool_files(spool).remove(0)
 }
 
@@ -191,9 +189,7 @@ async fn a_key_is_not_forgotten_while_a_write_is_queued() {
     let (store, mut ring, old, old_cipher) = rotated(dir.path()).await;
     let spool = Arc::new(SpooledBackend::new(store.clone(), dir.path().join("spool")));
     let backend = RequestCache::new(spool.clone());
-    store.down.store(true, Ordering::SeqCst);
-    assert!(backend.put_cas(KEY, sealed(&old_cipher), None).await.is_err());
-    store.down.store(false, Ordering::SeqCst);
+    spool.enqueue(KEY, sealed(&old_cipher), None).await.unwrap();
 
     let refused = forget_key(&backend, &ring, &old).await.unwrap_err();
     assert!(format!("{refused:#}").contains("queued"), "{refused:#}");
@@ -247,17 +243,16 @@ async fn a_spool_file_that_cannot_be_read_blocks_forgetting() {
     forget_key(&backend, &ring, &old).await.unwrap();
 }
 
-/// Every write has an intent while it runs, so refusing over those would refuse
-/// almost always in a busy process.
+/// It may be sealed under the old key and land once the bucket has been gone over.
 #[tokio::test]
 async fn a_write_in_progress_is_waited_for() {
     for fails in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let (store, ring, old, _) = rotated(dir.path()).await;
+        let (store, ring, old, old_cipher) = rotated(dir.path()).await;
         let backend = Arc::new(SpooledBackend::new(store.clone(), dir.path().join("spool")));
         store.slow.store(true, Ordering::SeqCst);
         store.down.store(fails, Ordering::SeqCst);
-        let (writer, body) = (backend.clone(), sealed(ring.active_only()));
+        let (writer, body) = (backend.clone(), sealed(&old_cipher));
         let write = tokio::spawn(async move { writer.put_cas(KEY, body, None).await });
         store.entered.notified().await;
         store.slow.store(false, Ordering::SeqCst);
@@ -267,7 +262,9 @@ async fn a_write_in_progress_is_waited_for() {
         assert!(early.is_err(), "{early:?}");
         store.release.notify_one();
         assert_eq!(write.await.unwrap().is_err(), fails);
-        assert_eq!(forgetting.await.is_err(), fails);
+        store.down.store(false, Ordering::SeqCst);
+        // One that failed never lands.
+        assert_eq!(forgetting.await.is_ok(), fails);
     }
 }
 
@@ -278,8 +275,8 @@ async fn a_spool_file_in_use_elsewhere_blocks_forgetting() {
     let (store, ring, old, _) = rotated(dir.path()).await;
     let root = dir.path().join("spool");
     let server = SpooledBackend::new(store.clone(), &root);
-    let cas = server.put_cas(KEY, sealed(ring.active_only()), None).await.unwrap();
-    assert_eq!(cas, Cas::Ok);
+    server.enqueue(KEY, sealed(ring.active_only()), None).await.unwrap();
+    assert_eq!(server.recover_pending().await.unwrap().resolved, 1);
     let file = spool_files(&root).remove(0);
     age(&file);
     let backend = SpooledBackend::new(store.clone(), &root);

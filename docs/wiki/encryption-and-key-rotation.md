@@ -167,7 +167,7 @@ More on the spool and on failures:
 - If you wrap the stack in a `Backend` of your own, forward `Backend::as_spool` in it, or that spool goes unnoticed.
 - A log of an LSM table that no longer opens can be read with `Table::read_log`; do it before `forget_key` drops the
   key it was written under.
-- A `rotate`, `forget_key` or `change_passphrase` that returns an error is never applied later by the spool.
+- A `rotate`, `forget_key` or `change_passphrase` that returns an error is never applied later.
 
 Losing a key that something still needs loses that data for good; `forget_key_unchecked` skips every check.
 

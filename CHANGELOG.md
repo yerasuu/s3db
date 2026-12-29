@@ -41,6 +41,29 @@
 - **`IndexHasher::begin_rehash` takes a generation up to 16 million higher**, at random, instead of the next one, which
   hidden entries could have if an older copy of the secret was put back. The directories are named accordingly:
   `.h1-7340212/` instead of `.h1-2/`.
+### Breaking changes
+
+- **A write that returns an error is never applied later.** With the resilience stack, or a `SpooledBackend` of your own,
+  every failed `put_cas` used to stay in a local queue, and a later `recover_pending` delivered it: a write its caller had
+  been told had failed, or a creation that brought back a key deleted from another machine meanwhile. Now a write
+  reaches the store or returns an error, and that is the end of it. It may still have been applied if only the answer was
+  lost, so read before retrying.
+  - Code that counted on the queue during an outage has to repeat the write, or ask for it to be queued: see the next
+    entry.
+  - A write no longer waits for the local disk, where each one used to be recorded first.
+- **New: `SpooledBackend::enqueue(key, body, expected_etag)`** queues a write on purpose, to be delivered by
+  `recover_pending`. `ResilientBackend::spool` gives you the `SpooledBackend`. It is a weaker promise: the write is on
+  this disk only, its condition is checked on delivery, and a creation can still bring back a key deleted from
+  another machine. It holds up to `spool::MAX_QUEUED_BYTES` (256 MiB) for a directory and then returns the new
+  `ErrorKind::Overloaded`. See [the write spool](docs/wiki/cache-and-spool.md#write-spool).
+- **What 0.8.x left queued is not delivered.** `recover_pending` moves each of those writes to a JSON file in the
+  `rejected` directory of the spool, with a warning, and counts it in `RecoveryReport::set_aside`, unless it had already
+  landed or its key was deleted since. Nothing is lost, but nothing is applied by itself either. **To have them
+  delivered, call `recover_pending` with 0.8.x before upgrading**, until `still_pending` and `skipped_files` are zero.
+  Upgrade every process that shares the directory: a 0.8.x one still delivers what it finds in the files of the others.
+- **A queued update that lost to another write is set aside** in `rejected`, not dropped with a warning: it had been
+  accepted. The files there have a new field, `order`, higher the later the write was queued.
+- **A delete that fails leaves what is queued for its key.** It used to drop it before the delete was sent.
 
 ## v0.8.1 - 2026-12-29
 

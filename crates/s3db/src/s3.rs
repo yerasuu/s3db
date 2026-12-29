@@ -87,7 +87,7 @@
 //! and, on RustFS, no empty, `.` or `..` part and not every control character.
 //! That is left for the server to say. When its answer to a
 //! [`Backend::put_cas`] is about the key, the write counts as refused as well,
-//! so [`crate::SpooledBackend`] doesn't keep it.
+//! so nothing tries it again.
 //!
 //! MinIO also leaves out of its listings a key below another object's key
 //! (`p/par.json/kid.json` next to `p/par.json`), though it stores it and reads it
@@ -252,7 +252,7 @@ impl S3Backend {
     }
 
     /// Names the store behind this backend, the same from one run to the next,
-    /// so that [`crate::spool`] doesn't replay writes meant for another one
+    /// so that [`crate::spool`] doesn't deliver writes meant for another one
     /// that shares its directory. Credentials and region stay out of it: they
     /// change without the store changing.
     pub(crate) fn spool_owner(&self) -> &str {
@@ -1140,8 +1140,7 @@ fn rejects_key<E: ProvideErrorMetadata>(key: &str, err: &SdkError<E, HttpRespons
     }
 }
 
-/// Checked here so that the answer doesn't depend on reaching the endpoint: a
-/// write queued during an outage would only be found impossible after it.
+/// Checked here so that the answer doesn't depend on reaching the endpoint.
 fn ensure_fits(key: &str) -> Result<()> {
     if fits(key) {
         return Ok(());

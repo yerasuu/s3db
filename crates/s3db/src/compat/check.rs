@@ -929,7 +929,7 @@ fn triage(issue: Issue) -> (Severity, Option<Step>, &'static str) {
             Optional,
             Some(Step::ResealOlderFormats),
             "still read. Written again in the current format they can't be opened by the releases \
-             that wrote them. The writes queued in a spool file (.redb) have to be delivered first, with \
+             that wrote them. The writes queued in a spool file (.redb) have to be taken out of it first, with \
              SpooledBackend::recover_pending",
         ),
         Issue::UnseenSpoolFiles => (

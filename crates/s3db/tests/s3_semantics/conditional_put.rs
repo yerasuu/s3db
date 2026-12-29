@@ -200,7 +200,7 @@ async fn a_probe_object_deleted_meanwhile_does_not_condemn_the_server() {
 
 /// The server can be upgraded, so the write is still owed.
 #[tokio::test]
-async fn a_write_refused_for_the_server_stays_queued() {
+async fn a_queued_write_refused_for_the_server_stays_queued() {
     for (endpoint, header) in IGNORING {
         let (fake, s3) = Fake::start(endpoint).await;
         fake.store("taken", b"theirs");
@@ -209,7 +209,9 @@ async fn a_write_refused_for_the_server_stays_queued() {
         {
             let spool = spooling(s3, dir.path());
             assert_refused(spool.backend.put_cas("taken", b"v".to_vec(), None).await, header);
-            let report = spool.spool.unwrap().recover_pending().await.unwrap();
+            let spool = spool.spool.unwrap();
+            spool.enqueue("taken", b"v".to_vec(), None).await.unwrap();
+            let report = spool.recover_pending().await.unwrap();
             assert_eq!((report.resolved, report.set_aside, report.still_pending), (0, 1, 1));
         }
         assert_eq!(fake.keys(), ["taken"]);

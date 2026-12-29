@@ -32,7 +32,6 @@ use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::lsm::manifest::{Manifest, ManifestEntry};
 use crate::record_format::RecordFormat;
-use crate::spool::without_replay;
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 
@@ -228,8 +227,7 @@ async fn merge(
     } else {
         let (new_key, flushed_at_ms) = sstable::new_object_key(root)?;
         let (object, meta) = sstable::build(cipher, &new_key, schema, &live, rows_per_block)?;
-        // Written later, nothing would name it.
-        match without_replay(backend.put_cas(&new_key, object, None)).await? {
+        match backend.put_cas(&new_key, object, None).await? {
             Cas::Ok => {}
             Cas::Conflict => bail!("compacted SSTable key collision at {new_key} (should never happen)"),
         }

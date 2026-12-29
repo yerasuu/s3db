@@ -9,7 +9,6 @@ use crate::collection::Collection;
 use crate::error::ErrorKind;
 use crate::payload::list_all_keys;
 use crate::record_keys::{Whose, may_lack_room, name_at, whose};
-use crate::spool::without_replay;
 use crate::ttl::move_deadline;
 use anyhow::{Context, Result};
 
@@ -67,8 +66,7 @@ pub(super) async fn move_times(
             continue;
         }
         let Some(times) = HashedTimes::of(&key) else { continue };
-        // The spool must not write one again later that has no place now.
-        match without_replay(move_one(backend, cipher, &key, times)).await {
+        match move_one(backend, cipher, &key, times).await {
             Ok(was_moved) => changed += u64::from(was_moved),
             Err(error) => {
                 let reason = if is_clash(&error) {

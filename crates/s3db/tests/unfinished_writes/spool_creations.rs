@@ -4,7 +4,7 @@
 use crate::spool_order::{KEY, Setup, sweep};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use s3db::{Backend, Cas, Cipher, SecondaryIndex, Segment};
+use s3db::{Backend, Cas, Cipher, CompressionStrategy, SecondaryIndex, Segment};
 use std::sync::atomic::Ordering;
 
 /// The values set aside, which nobody else has.
@@ -30,7 +30,7 @@ async fn the_first_of_the_creations_queued_by_one_process_stays() {
         let s = Setup::new(false).await;
         let process = s.process();
         for body in [b"v1", b"v2", b"v3"] {
-            s.fail(&process, body, None).await;
+            s.enqueue(&process, body, None).await;
         }
         let report = sweep(&process).await;
         assert_eq!((report.resolved, report.set_aside, report.still_pending), (1, 2, 0));
@@ -51,9 +51,9 @@ async fn the_creation_that_two_processes_delivered_first_stays() {
             if has_landed {
                 s.land_unheard(&older, b"v1", None).await;
             } else {
-                s.fail(&older, b"v1", None).await;
+                s.enqueue(&older, b"v1", None).await;
             }
-            s.fail(&newer, b"v2", None).await;
+            s.enqueue(&newer, b"v2", None).await;
             let mut order = [&newer, &older];
             if older_sweeps_first {
                 order.reverse();
@@ -80,7 +80,7 @@ async fn the_creation_that_two_processes_delivered_first_stays() {
 async fn a_creation_queued_behind_a_value_of_somebody_else_is_set_aside() {
     let s = Setup::new(false).await;
     let process = s.process();
-    s.fail(&process, b"v1", None).await;
+    s.enqueue(&process, b"v1", None).await;
     let theirs = s.store.put_cas(KEY, b"theirs".to_vec(), None).await;
     assert_eq!(theirs.unwrap(), Cas::Ok);
     let report = sweep(&process).await;
@@ -89,17 +89,19 @@ async fn a_creation_queued_behind_a_value_of_somebody_else_is_set_aside() {
     assert_eq!(set_aside(&s), [b"v1"]);
 }
 
-/// The purpose of a unique index, during an outage too.
+/// The purpose of a unique index, also for claims made during an outage.
 #[tokio::test]
 async fn a_claim_that_was_delivered_is_not_taken_by_a_later_one() {
     let index = SecondaryIndex::new("index", "owner", Segment::Base64);
     let cipher = Cipher::disabled();
     let s = Setup::new(false).await;
     let (ana, bob) = (s.process(), s.process());
-    s.store.down.store(true, Ordering::SeqCst);
-    assert!(index.claim_once(&ana, &cipher, "name", &1_u32).await.is_err());
-    assert!(index.claim_once(&bob, &cipher, "name", &2_u32).await.is_err());
-    s.store.down.store(false, Ordering::SeqCst);
+    let key = index.key("name").unwrap();
+    for (process, owner) in [(&ana, 1_u32), (&bob, 2)] {
+        let owner = rmp_serde::to_vec_named(&owner).unwrap();
+        let sealed = cipher.seal(&key, &owner, CompressionStrategy::None).unwrap();
+        process.enqueue(&key, sealed, None).await.unwrap();
+    }
     assert_eq!(sweep(&ana).await.resolved, 1);
     assert_eq!(sweep(&bob).await.set_aside, 1);
     let owner = index.resolve::<u32>(s.store.as_ref(), &cipher, "name").await;
@@ -112,7 +114,7 @@ async fn a_claim_that_was_delivered_is_not_taken_by_a_later_one() {
 async fn a_creation_that_met_another_value_does_not_wait_for_its_deletion() {
     let s = Setup::new(false).await;
     let process = s.process();
-    s.fail(&process, b"v1", None).await;
+    s.enqueue(&process, b"v1", None).await;
     // After the read of the key, right before it is written.
     s.store.hold_nth(1, false);
     let others = async {

@@ -51,7 +51,8 @@ formats that are still read but weaker than the current ones, and leftovers noth
    | `ResealOlderFormats` | Seals again what v0.7.1 and older wrote with AES-256-GCM, and the streams of v0.6.3 and
    older. Also the writes set aside by the spool of the backend you pass (in the shell, the one in `--spool <dir>`).
    Those still queued there, and the spool files that can't be looked into, are only reported:
-   `SpooledBackend::recover_pending` delivers them | the sweep of `key_rotation::reencrypt` |
+   `SpooledBackend::recover_pending` takes them out: it sets aside in a file what 0.8.x or older left there, see
+   [the write spool](cache-and-spool.md#coming-from-08x). Then run `apply` again | the sweep of `key_rotation::reencrypt` |
    | `RemoveWalRecords` | Deletes `.conf/wal/`. Needs `allow_delete` | |
    | `HashIndexes` | Not an upgrade, and only when asked: copies the indexes you give to names made with a keyed hash.
    Deletes nothing | `copy_to_hashed` |
@@ -72,7 +73,6 @@ formats that are still read but weaker than the current ones, and leftovers noth
    Without it, what it holds isn't looked at. Stop the application over a minute before and use its user: a spool file
    that is in use, or changed less than a minute ago, can't be looked into. `check` reports it as
    `UnseenSpoolFiles`, and `apply` as left by `reseal`. The shell never delivers what is queued: the application does.
-   Nor does it queue there what `apply` fails to write: run it again.
 5. Config files: `compat::config::upgrade_tree` renames the duration keys v0.8.0 named after their unit, on the
    parsed tree of any format. `s3db-inspect compat config file.json` prints a JSON file converted.
 

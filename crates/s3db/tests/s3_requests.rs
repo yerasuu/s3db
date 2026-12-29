@@ -4,10 +4,7 @@
 use s3db::backend::is_permanent;
 use s3db::config::S3Params;
 use s3db::resilience::RetryBackend;
-use s3db::{
-    Backend, Cas, DeleteOutcome, ErrorKind, LocalBackend, LocalEngine, LocalParams, RecoveryReport, S3Backend,
-    SpooledBackend,
-};
+use s3db::{Backend, Cas, DeleteOutcome, ErrorKind, RecoveryReport, S3Backend, SpooledBackend};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -279,36 +276,17 @@ async fn a_write_to_a_key_too_long_for_s3_does_not_stay_queued() {
     assert_eq!(spooled.recover_pending().await.unwrap(), RecoveryReport::default());
 }
 
-/// Older versions queued such a write. The spool file is left here by a local
-/// backend, which can't store the key either but doesn't know it never will.
+/// Queued, it is only known to be impossible once it is sent.
 #[tokio::test]
-#[allow(deprecated)]
 async fn a_queued_write_to_a_key_too_long_for_s3_is_set_aside() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("spool");
-    let params = |engine| LocalParams::new(dir.path().join("data").to_string_lossy().into_owned(), engine);
-    // Data of the other engine makes this one refuse whatever the key is, which
-    // queues the write without ever judging the key.
-    let redb = LocalBackend::new(&params(LocalEngine::Redb));
-    assert_eq!(redb.put_cas("seed", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
-    drop(redb);
-    let local = LocalBackend::new(&params(LocalEngine::Files));
-    let dead = SpooledBackend::new(Arc::new(local), &root);
-    assert!(dead.put_cas(&too_long(), b"v".to_vec(), None).await.is_err());
-    drop(dead);
-    let files = || std::fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().path());
-    let left: Vec<_> = files().filter(|path| path.is_file()).collect();
-    assert_eq!(left.len(), 1, "the write was queued");
-    let file = std::fs::File::options().write(true).open(&left[0]).unwrap();
-    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
-        .unwrap();
-
     let (backend, _) = server(key_too_long).await;
     let spooled = SpooledBackend::new(Arc::new(backend), &root);
+    spooled.enqueue(&too_long(), b"v".to_vec(), None).await.unwrap();
     let report = spooled.recover_pending().await.unwrap();
 
     assert_eq!((report.resolved, report.still_pending, report.set_aside), (0, 0, 1));
-    assert!(!left[0].exists());
     assert_eq!(std::fs::read_dir(root.join("rejected")).unwrap().count(), 1);
     assert_eq!(spooled.recover_pending().await.unwrap(), RecoveryReport::default());
 }
@@ -316,23 +294,23 @@ async fn a_queued_write_to_a_key_too_long_for_s3_is_set_aside() {
 #[tokio::test]
 async fn a_forbidden_write_stays_queued_until_the_credentials_are_fixed() {
     let dir = tempfile::tempdir().unwrap();
-    // The write and its read-back, then the read and the write of one sweep.
+    // The read and the write of one sweep.
     let (backend, seen) = server(|n| match n {
-        0..4 => (403, "<Error><Code>AccessDenied</Code></Error>".to_string()),
-        4 => (404, "<Error><Code>NoSuchKey</Code></Error>".to_string()),
+        0..2 => (403, "<Error><Code>AccessDenied</Code></Error>".to_string()),
+        2 => (404, "<Error><Code>NoSuchKey</Code></Error>".to_string()),
         _ => (200, String::new()),
     })
     .await;
     let spooled = SpooledBackend::new(Arc::new(backend), dir.path());
-    assert!(spooled.put_cas("k", b"v".to_vec(), None).await.is_err());
+    spooled.enqueue("k", b"v".to_vec(), None).await.unwrap();
 
     let swept = spooled.recover_pending().await.unwrap();
     assert_eq!((swept.resolved, swept.still_pending), (0, 1));
     let swept = spooled.recover_pending().await.unwrap();
     assert_eq!((swept.resolved, swept.still_pending), (1, 0));
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 6);
-    assert!(seen[5].0.starts_with("PUT /b/k"), "{}", seen[5].0);
+    assert_eq!(seen.len(), 4);
+    assert!(seen[3].0.starts_with("PUT /b/k"), "{}", seen[3].0);
 }
 
 /// S3 has no `Range` for no bytes, so the driver asks for the object's size.

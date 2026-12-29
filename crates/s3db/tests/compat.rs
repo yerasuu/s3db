@@ -341,9 +341,9 @@ async fn buckets_of_v0_7_0_are_told_apart_and_brought_up_to_date() {
 }
 
 /// The spool of each release since there is one: what it still owed the bucket is
-/// told, left in its file by `apply`, and delivered by this release.
+/// told, left in its file by `apply`, and set aside by this release, which `apply` seals again.
 #[tokio::test]
-async fn writes_queued_by_older_releases_are_reported_and_delivered() {
+async fn writes_queued_by_older_releases_are_reported_and_set_aside() {
     for tag in ["v0.4.11", "v0.6.0", "v0.6.1", "v0.6.2", "v0.7.0"] {
         let (bucket, cipher) = open(&format!("{tag}/redb-aes"), AES).await;
         let spool = bucket.dir.path().join("spool");
@@ -387,9 +387,8 @@ async fn writes_queued_by_older_releases_are_reported_and_delivered() {
             "{tag}: {applied:?}"
         );
 
-        assert_eq!(db.recover_pending().await.unwrap().resolved, 1, "{tag}");
-        let (eve, _) = USERS.get::<User>(&db, &cipher, "eve").await.unwrap();
-        assert_eq!(eve, Some(user("eve@x.org", 27)), "{tag}");
+        assert_eq!(db.recover_pending().await.unwrap().set_aside, 1, "{tag}");
+        assert_eq!(USERS.get::<User>(&db, &cipher, "eve").await.unwrap().0, None, "{tag}");
         let expired = s3db::ttl::expire_due(&db, &cipher, &SESSIONS, SystemTime::now(), &ExpiryConfig::default())
             .await
             .unwrap();
@@ -397,6 +396,18 @@ async fn writes_queued_by_older_releases_are_reported_and_delivered() {
         let again = apply(&db, &cipher, &options).await.unwrap();
         assert!(again.is_complete(), "{tag}: {again:?}");
         assert_eq!(count(&db).await, 0, "{tag}");
+
+        // Whoever finds that it is still wanted stores it as it is.
+        let kept = std::fs::read_dir(spool.join("rejected")).unwrap().next().unwrap();
+        let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(kept.unwrap().path()).unwrap()).unwrap();
+        let body = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            kept["body"].as_str().unwrap(),
+        );
+        let put = db.put_cas(kept["key"].as_str().unwrap(), body.unwrap(), None).await;
+        assert_eq!(put.unwrap(), Cas::Ok, "{tag}");
+        let (eve, _) = USERS.get::<User>(&db, &cipher, "eve").await.unwrap();
+        assert_eq!(eve, Some(user("eve@x.org", 27)), "{tag}");
     }
 }
 
@@ -731,7 +742,7 @@ async fn queue_a_write(db: &Arc<dyn Backend>, spool: &Path, key: &str, body: Vec
     };
     let before = files();
     let dead = SpooledBackend::new(Arc::new(Unreachable(db.clone())), spool);
-    assert!(dead.put_cas(key, body, None).await.is_err());
+    dead.enqueue(key, body, None).await.unwrap();
     drop(dead);
     let file = files().difference(&before).next().unwrap().clone();
     set_age(&file, Duration::from_secs(120));
@@ -924,7 +935,8 @@ async fn spool_files_that_can_not_be_looked_into_are_reported() {
     // Of the same directory, and with its file open for as long as it lives.
     let server = SpooledBackend::new(bucket.db.clone(), &spool);
     let body = cipher.seal("b", b"v", CompressionStrategy::None).unwrap();
-    assert_eq!(server.put_cas("b", body.clone(), None).await.unwrap(), Cas::Ok);
+    server.enqueue("b", body, None).await.unwrap();
+    assert_eq!(server.recover_pending().await.unwrap().resolved, 1);
     let mut files = std::fs::read_dir(&spool).unwrap().map(|entry| entry.unwrap().path());
     let in_use = files.find(|path| path.is_file()).unwrap();
     let old = SystemTime::now() - Duration::from_secs(120);

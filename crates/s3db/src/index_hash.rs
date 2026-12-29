@@ -50,7 +50,6 @@ use crate::cipher::{Cipher, EncryptionMode, KEY_LEN};
 use crate::error::ErrorKind;
 use crate::payload::{get_record_or_default, put_json};
 use crate::record_format::RecordFormat;
-use crate::spool::without_replay;
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -376,10 +375,8 @@ async fn read(backend: &dyn Backend, cipher: &Cipher) -> Result<Option<(Stored, 
     Ok(etag.map(|etag| (stored, etag)))
 }
 
-/// If it fails, no [`crate::SpooledBackend`] writes it later: told that the secret didn't
-/// change, the writers go on, and what they claim couldn't be found once it did.
 async fn store(backend: &dyn Backend, stored: &Stored, expected_etag: Option<&str>, cipher: &Cipher) -> Result<Cas> {
-    without_replay(put_json(backend, INDEX_HASH_KEY, stored, expected_etag, cipher)).await
+    put_json(backend, INDEX_HASH_KEY, stored, expected_etag, cipher).await
 }
 
 fn current(stored: &Stored) -> Result<IndexHasher> {

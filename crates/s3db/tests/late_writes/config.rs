@@ -210,7 +210,7 @@ async fn a_config_change_queued_by_an_earlier_release_is_dropped() {
 
 /// Delivered, it would set the bucket up under a passphrase that was corrected since.
 #[tokio::test]
-async fn a_new_config_queued_by_an_earlier_release_is_dropped_and_the_rest_delivered() {
+async fn a_new_config_queued_by_an_earlier_release_is_dropped_and_the_rest_set_aside() {
     let bucket = Bucket::new();
     let other = Bucket::new();
     get_or_create_cipher(other.store.as_ref(), "mistyped").await.unwrap();
@@ -219,11 +219,11 @@ async fn a_new_config_queued_by_an_earlier_release_is_dropped_and_the_rest_deliv
     assert_eq!(bucket.db.recover_pending().await.unwrap().resolved, 1);
     assert_eq!(bucket.everything().await, []);
 
-    // One of a collection that happens to end the same is owed as ever.
+    // One of a collection that happens to end the same is for a person to look at.
     let entry = "notes/.conf/encryption.json";
     bucket.queue_as_before(entry, b"value", None);
-    assert_eq!(bucket.db.recover_pending().await.unwrap().resolved, 1);
-    assert_eq!(bucket.store.get(entry).await.unwrap().0, b"value");
+    assert_eq!(bucket.db.recover_pending().await.unwrap().set_aside, 1);
+    assert_eq!(bucket.take_set_aside()["key"], entry);
     assert!(!has_files(&bucket.dir.path().join("spool")));
 }
 

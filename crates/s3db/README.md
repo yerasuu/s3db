@@ -103,13 +103,13 @@ Limits and quirks of each, MinIO and RustFS included:
 [configuration and backends](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/configuration-and-backends.md).
 
 **On S3 or R2, wrap the backend in the resilience stack** (retries, circuit breaker, throttling, cache, and a local
-write-intent spool):
+queue for writes that can wait):
 
 ```rust
 let config = s3db::ResilienceConfig::default(); // the spool goes in ./local
 let stack = s3db::build_resilient_backend(backend, config, Arc::new(s3db::NoopMetrics));
 if let Some(spool) = &stack.spool {
-    spool.recover_pending().await?; // at startup and periodically: delivers what a crash or outage left
+    spool.recover_pending().await?; // at startup and periodically: delivers what you gave to `spool.enqueue`
 }
 let backend = stack.backend; // use this everywhere
 ```
@@ -251,7 +251,9 @@ report of what was left: check `is_complete()`.
 
 **Durability.** On a bucket, an acknowledged write is as durable as the provider makes a `PUT`. Locally it is on disk
 when the call returns. LSM rows follow the `Acknowledge` you choose. An `Err` from a write **may still have been
-applied** (the reply was lost), and with the spool it may be delivered later: read before retrying.
+applied** (the reply was lost), so read before retrying, but it is never applied later. Only `SpooledBackend::enqueue` leaves a
+write for later, with a weaker promise: see
+[the write spool](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/cache-and-spool.md#write-spool).
 
 ### What 0.8.1 does not guarantee
 
@@ -259,8 +261,8 @@ applied** (the reply was lost), and with the spool it may be delivered later: re
   ends, not in what others read meanwhile: some keys can appear without the others, and `txn::run` can show values
   that are undone later. See
   [what readers see](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/transactions.md#what-readers-see-meanwhile).
-- **Queued creations across machines.** A creation left in the spool can bring back a key that was deleted meanwhile
-  from another machine or through another spool directory. Left for 0.9.0.
+- **Queued creations across machines.** A creation given to `SpooledBackend::enqueue` can bring back a key that was
+  deleted meanwhile from another machine or through another spool directory. Ordinary writes can't.
 - **Hidden keys on MinIO.** MinIO leaves a key that lies below another object's key (`par.json/kid.json` next to
   `par.json`) out of listings, so backups, migrations and key rotation would miss it. s3db refuses to create such
   names there and `forget_key` always refuses, but entries stored by earlier versions, and keys you write yourself,

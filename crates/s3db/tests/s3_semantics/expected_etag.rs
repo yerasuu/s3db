@@ -3,7 +3,7 @@
 
 use super::*;
 use s3db::backend::is_permanent;
-use s3db::{LocalBackend, SpooledBackend, delete_object_cas};
+use s3db::{SpooledBackend, delete_object_cas};
 
 /// None names one version. The object they are tried on is at `"v1"`.
 const NOT_ONE_VERSION: [&str; 15] = [
@@ -87,33 +87,14 @@ async fn a_spool_does_not_keep_a_write_with_a_wildcard() {
     assert_eq!(spooled.get("k").await.unwrap().0, b"kept");
 }
 
-/// As an earlier version left it. A local backend that refuses to work, since its directory
-/// is of the other engine, queues the write without looking at the etag.
 #[tokio::test]
-#[allow(deprecated)]
 async fn a_queued_write_with_a_wildcard_is_set_aside() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("spool");
-    let params = |engine| LocalParams::new(dir.path().join("data").to_string_lossy().into_owned(), engine);
-    let redb = LocalBackend::new(&params(LocalEngine::Redb));
-    assert_eq!(redb.put_cas("seed", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
-    drop(redb);
-    let dead = SpooledBackend::new(Arc::new(LocalBackend::new(&params(LocalEngine::Files))), &root);
-    assert!(dead.put_cas("k", b"lost".to_vec(), Some("*")).await.is_err());
-    drop(dead);
-    let queued = std::fs::read_dir(&root)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.is_file())
-        .expect("the write was queued");
-    // Old enough for another instance to take it over.
-    let file = std::fs::File::options().write(true).open(&queued).unwrap();
-    file.set_modified(SystemTime::now() - Duration::from_secs(120)).unwrap();
-    drop(file);
-
     let (fake, s3) = Fake::start(Endpoint::Aws).await;
     fake.store("k", b"kept");
     let spooled = SpooledBackend::new(s3, &root);
+    spooled.enqueue("k", b"lost".to_vec(), Some("*")).await.unwrap();
     let report = spooled.recover_pending().await.unwrap();
     assert_eq!((report.resolved, report.still_pending, report.set_aside), (0, 0, 1));
     assert_eq!(spooled.get("k").await.unwrap().0, b"kept");

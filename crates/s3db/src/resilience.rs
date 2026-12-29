@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! MeteredBackend       (records what happened)
-//!   -> SpooledBackend     (durable local write-intent, see `crate::spool`)
+//!   -> SpooledBackend     (durable local queue, only for what is enqueued, see `crate::spool`)
 //!     -> CachedBackend     (cross-request LRU of raw bytes, see `cache`)
 //!       -> RetryBackend      (orchestrates retries, backoff between attempts)
 //!         -> ThrottledBackend  (per-lane permit + circuit breaker, held only
@@ -12,18 +12,14 @@
 //!           -> the real driver
 //! ```
 //!
-//! [`crate::spool::SpooledBackend`] sits above the cache and wraps
-//! retry+throttle: recording intent before *any* attempt (including
-//! retries) is what closes the actual crash window, and going through the
-//! cache layer (rather than being wrapped by it) means a
-//! [`crate::spool::SpooledBackend::recover_pending`] replay still gets
+//! [`crate::spool::SpooledBackend`] sits above the cache, so that what
+//! [`crate::spool::SpooledBackend::recover_pending`] delivers gets
 //! `CachedBackend`'s invalidate-on-write behavior, instead of leaving a
-//! stale cached miss behind after silently fixing a write in the
-//! background. Unconditional for any `inner` that isn't already a
-//! [`crate::local::LocalBackend`] — not an opt-in layer an app can leave
-//! unset: a local filesystem call is synchronous (it either landed or it
-//! didn't), so only a driver reachable over a network needs the journal at
-//! all, and every one of those gets it.
+//! stale cached miss behind. It queues nothing by itself: a write through the stack
+//! reaches the store or fails, and only [`crate::spool::SpooledBackend::enqueue`] leaves
+//! one for later. It is there for any `inner` that isn't already a
+//! [`crate::local::LocalBackend`], whose store is the same disk the queue
+//! would be on. Until something is queued it writes nothing to disk.
 //!
 //! Reads, writes and listings travel independent lanes through the throttle
 //! (see `Lane`): each has its own concurrency budget *and* its own circuit
@@ -94,19 +90,12 @@ use tokio::sync::Semaphore;
 #[non_exhaustive]
 pub struct ResilienceConfig {
     /// Local directory this stack's on-disk state lives under — today just
-    /// `local_dir/spool` for [`crate::spool::SpooledBackend`]'s durable
-    /// write-intent journal, always wired in for a non-local `inner` (see
-    /// [`build_resilient_backend`]) — there's no flag left to turn that off.
-    /// Defaults to `./local` rather than staying unset like the old
-    /// `spool_path: Option<PathBuf>` did: a relative, conventional location
-    /// beats forcing every caller to spell out a path just to get the
-    /// protection this crate now always provides for a remote driver. Still
-    /// fully configurable — a config file overrides it like any other field
-    /// here, this just removes the option to end up with nothing set.
+    /// `local_dir/spool` for the queue of [`crate::spool::SpooledBackend`], with any
+    /// non-local `inner` (see [`build_resilient_backend`]). Defaults to `./local`.
     ///
-    /// Several processes may share it (each spools to its own file), and so
+    /// Several processes may share it (each queues in its own file), and so
     /// may different `s3`/`r2` backends. A driver from outside this crate needs
-    /// one to itself, since recovery replays orphaned files onto its own
+    /// one to itself, since recovery delivers orphaned files to its own
     /// `inner` — see [`crate::spool`].
     pub local_dir: PathBuf,
     /// This and the next two are each lane's limit; zero is taken as one.
@@ -199,7 +188,8 @@ impl Default for ResilienceConfig {
 /// [`Self::spool`] is `Some` exactly when the stack actually wrapped `inner`
 /// in a [`crate::spool::SpooledBackend`] (a non-local driver — see
 /// [`build_resilient_backend`]'s own doc) — the concrete handle
-/// [`crate::spool::SpooledBackend::recover_pending`] needs, which is
+/// [`crate::spool::SpooledBackend::enqueue`] and
+/// [`crate::spool::SpooledBackend::recover_pending`] need, which is
 /// otherwise unreachable once erased into `Arc<dyn Backend>`.
 #[non_exhaustive]
 pub struct ResilientBackend {
@@ -211,8 +201,7 @@ pub struct ResilientBackend {
 ///
 /// [`crate::spool::SpooledBackend`] wraps every `inner` except one that's
 /// already a [`crate::local::LocalBackend`] — see this module's doc comment
-/// for why a local driver has no ambiguous-failure window for the journal
-/// to close, so wrapping it would only cost a second redb file per write.
+/// for why a local driver has no use for the queue.
 pub fn build_resilient_backend(
     inner: Arc<dyn Backend>,
     config: ResilienceConfig,

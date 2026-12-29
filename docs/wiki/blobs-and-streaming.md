@@ -33,7 +33,7 @@ PAGES.delete(b, &cipher, "home").await?;
   sweep removes them.
 - A blob whose manifest can't be read keeps its parts and is no error: check `is_complete()` of the `SweepReport`,
   and its `unreadable`.
-- A blob has no history and no tombstone: `delete` is final. A `Blob::put` that fails is not spooled: call it again.
+- A blob has no history and no tombstone: `delete` is final. A `Blob::put` that fails is not applied later: call it again.
 
 ## Raw objects
 

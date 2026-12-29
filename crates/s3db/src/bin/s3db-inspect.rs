@@ -125,7 +125,7 @@ spool:
                           files (the `spool` one in its `local_dir`), to look
                           also at the writes it set aside, which reseal seals
                           again, and at the queued ones, which the application
-                          has to deliver: recover_pending. Without it neither is
+                          has to take out: recover_pending. Without it neither is
                           looked at. Stop the application over a minute before,
                           and run this as its user: a file in use, or that just
                           changed, can't be looked into and is reported. With

@@ -516,7 +516,7 @@ async fn a_local_inner_never_gets_spooled() {
 }
 
 #[tokio::test]
-async fn a_non_local_inner_is_always_spooled() {
+async fn a_non_local_inner_always_has_a_spool() {
     let dir = tempfile::tempdir().unwrap();
     let inner: Arc<dyn Backend> = Arc::new(PassThroughBackend {
         inner: local(&dir.path().join("data")),
@@ -528,20 +528,18 @@ async fn a_non_local_inner_is_always_spooled() {
         built
     };
     let built = build_resilient_backend(inner, config, Arc::new(RecordingMetrics::default()));
-    let spool = built.spool.clone().expect("a non-local inner must always be spooled");
+    let spool = built.spool.clone().expect("a non-local inner must always have one");
     let stack = built.backend;
 
     assert_eq!(stack.put_cas("k", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
 
-    assert!(
-        std::fs::read_dir(local_dir.join("spool"))
-            .unwrap()
-            .any(|entry| entry.unwrap().path().is_file()),
-        "spooling must be unconditional for anything that isn't actually local"
-    );
+    assert!(!local_dir.join("spool").exists(), "nothing is queued unless asked for");
     assert_eq!(
         spool.recover_pending().await.unwrap(),
         s3db::spool::RecoveryReport::default(),
         "a normal successful write must leave nothing pending"
     );
+    spool.enqueue("later", b"v".to_vec(), None).await.unwrap();
+    assert_eq!(spool.recover_pending().await.unwrap().resolved, 1);
+    assert_eq!(stack.get("later").await.unwrap().0, b"v");
 }

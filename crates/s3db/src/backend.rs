@@ -805,8 +805,9 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
-    /// The spool that writes through this backend go to, if there is one: the same
-    /// discovery mechanism as [`Self::as_atomic`].
+    /// The spool under this backend, with the writes queued in it by
+    /// [`crate::SpooledBackend::enqueue`], if there is one: the same discovery mechanism as
+    /// [`Self::as_atomic`].
     ///
     /// [`crate::key_rotation`] needs it, because a spool keeps sealed writes on local
     /// disk, where nothing in the bucket tells of them. **A decorator must forward

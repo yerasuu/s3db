@@ -158,7 +158,7 @@ async fn an_upload_swept_every_time_is_an_error() {
     let in_use = list_all_keys(s.store.as_ref(), "files/.parts/").await.unwrap();
     let sweeps = async {
         loop {
-            s.store.hold_write("/0001");
+            s.store.hold_write("/0001", false);
             s.store.wait_held().await;
             let mut parts = list_all_keys(s.store.as_ref(), "files/.parts/").await.unwrap();
             parts.retain(|key| !in_use.contains(key));

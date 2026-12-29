@@ -67,7 +67,7 @@
 //! | Local logs of LSM tables, written in the clear | v0.3.0 to v0.4.0 | **Refused** and left as they are. Flush the table with the release that wrote them, before upgrading |
 //! | Local logs of LSM tables without a count of their records | v0.4.1 to v0.7.1 | Read, and continued as they are; the next flush begins one with a count. Until then, one cut exactly between two records passes for a whole one |
 //! | `local` directories of both engines, counter etags | every release | Read |
-//! | Spool files, `spool.redb` included | v0.4.11 on | Adopted by `SpooledBackend::recover_pending` |
+//! | Spool files, `spool.redb` included | v0.4.11 on | Emptied by `SpooledBackend::recover_pending`: a write that 0.8.x or older left queued after an error isn't delivered, but set aside in a file (see [`crate::spool`]) |
 //! | Cache files written as `dir/<key>` | up to v0.6.3 | Ignored: delete them by hand |
 //! | Config keys `ttl`, `base_backoff`, `open_duration`, `history_max_age`, `tombstone_*_age` | up to v0.7.1 | **Refused.** [`config::upgrade_tree`] |
 //!

@@ -10,7 +10,6 @@ use crate::gc::GcConfig;
 use crate::index::{SecondaryIndex, Segment};
 use crate::key_rotation::{ReencryptReport, SkipReason, reseal_older_formats};
 use crate::multi_index::MultiIndex;
-use crate::spool::without_replay;
 use crate::tombstones::{Moved, move_shared};
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -57,8 +56,8 @@ pub enum Step {
     /// release only reads. Afterwards the releases that wrote them can't open
     /// them. So too the writes that the spool under the backend set aside (see
     /// [`crate::spool`]), each in its file. The ones still queued there in such a
-    /// format are left, and reported by the path of their spool file: deliver them with
-    /// [`crate::SpooledBackend::recover_pending`] and run this again. So are the
+    /// format are left, and reported by the path of their spool file: take them out of
+    /// the queue with [`crate::SpooledBackend::recover_pending`] and run this again. So are the
     /// files that can't be looked into, because another process has them open or they
     /// changed less than a minute ago.
     ResealOlderFormats,
@@ -336,8 +335,8 @@ impl ApplyReport {
 /// at the bucket and does what is still missing, so a run that was killed, or
 /// that failed, is resumed by calling this again. A step that fails doesn't
 /// stop the ones after it, unless it is a recovery step, whose failure the
-/// preflight then finds. What it failed to write isn't queued in a
-/// [`crate::SpooledBackend`].
+/// preflight then finds. What it failed to write is never written later by
+/// itself.
 ///
 /// **Nothing is deleted** except by [`Step::RemoveWalRecords`], and that only
 /// with [`ApplyOptions::allow_delete`]. Finishing a delete that a caller asked
@@ -354,12 +353,6 @@ impl ApplyReport {
 /// Only if the preflight can't read the bucket. What goes wrong inside a step
 /// is in the report.
 pub async fn apply(backend: &dyn Backend, cipher: &Cipher, options: &ApplyOptions<'_>) -> Result<ApplyReport> {
-    // The next run does what this one couldn't, so nothing is owed. And who runs this may
-    // not be the user whose spool it is, which then couldn't read the file left there.
-    without_replay(run_steps(backend, cipher, options)).await
-}
-
-async fn run_steps(backend: &dyn Backend, cipher: &Cipher, options: &ApplyOptions<'_>) -> Result<ApplyReport> {
     let mut report = ApplyReport::default();
     let wanted = |step: &Step| options.steps.contains(step);
 
@@ -637,8 +630,8 @@ fn left_by_reseal(resealed: ReencryptReport) -> impl Iterator<Item = Unmigrated>
     let queued = resealed.queued_files.into_iter().map(move |path| {
         (
             file(path),
-            "a spool file with writes queued in an older format, or that can't be read: deliver them with \
-             SpooledBackend::recover_pending, then run this again",
+            "a spool file with writes queued in an older format, or that can't be read: call \
+             SpooledBackend::recover_pending, which delivers them or sets them aside, then run this again",
         )
     });
     let unseen = resealed.unseen_files.into_iter().map(move |path| {

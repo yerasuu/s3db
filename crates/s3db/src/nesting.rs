@@ -13,7 +13,6 @@
 
 use crate::backend::{Backend, Cas, clash, is_clash};
 use crate::payload::delete_confirmed;
-use crate::spool::without_replay;
 use anyhow::{Context, Result};
 
 /// What the keys of entries end in unless their collection says otherwise, and those of
@@ -204,7 +203,8 @@ pub(crate) async fn list_whole(
     let witness = format!("{directory}{WITNESS}{:032x}", u128::from_be_bytes(id));
     let body = b"s3db listing witness".to_vec();
     // A conflict can only be with this write itself, sent again by something underneath.
-    let _ = without_replay(backend.put_cas(&witness, body, None))
+    let _ = backend
+        .put_cas(&witness, body, None)
         .await
         .with_context(|| format!("couldn't write an object to check the listing of {directory:?} with"))?;
     let listed = list_to_witness(backend, directory, after, &witness).await;
@@ -262,7 +262,7 @@ async fn try_both<B: Backend + ?Sized>(backend: &B, above: &str, below: &str) ->
     for key in [above, below] {
         let body = b"s3db listing probe".to_vec();
         // A conflict can only be with this write itself, sent again by something underneath.
-        match without_replay(backend.put_cas(key, body, None)).await {
+        match backend.put_cas(key, body, None).await {
             Ok(Cas::Ok | Cas::Conflict) => {}
             // It can't hold both, so it has none to hide.
             Err(error) if key == below && is_clash(&error) => return Ok(false),

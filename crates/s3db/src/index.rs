@@ -434,8 +434,8 @@ impl SecondaryIndex {
     /// On a [`Backend`] from outside this crate without [`Backend::delete_cas`] the pointer
     /// is checked just before a plain delete: a claim made between those two requests is lost.
     ///
-    /// A claim that failed and is still queued in a [`crate::SpooledBackend`]
-    /// isn't there to be seen, so it stays queued; [`Self::release`] drops it.
+    /// A claim still queued with [`crate::SpooledBackend::enqueue`] isn't there to be seen,
+    /// so it stays queued; [`Self::release`] drops it.
     ///
     /// # Errors
     ///

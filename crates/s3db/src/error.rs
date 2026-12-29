@@ -69,6 +69,9 @@ pub enum ErrorKind {
     /// may not have landed; or the request wasn't sent because the store has
     /// been failing (an open circuit breaker). Retry later.
     Unconfirmed,
+    /// A limit of this crate on what it holds locally is reached, such as the queue of
+    /// [`crate::SpooledBackend::enqueue`]. Nothing was accepted: retry once there is room.
+    Overloaded,
     /// Stored data can't be authenticated or decoded: damaged, truncated,
     /// replaced, sealed under another key, or a table row that doesn't match the
     /// schema. A wrong passphrase on an object read looks the same as a damaged

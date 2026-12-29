@@ -124,10 +124,8 @@
 //! - Where that tool can't decrypt (a [`crate::key_rotation`] bucket), read one
 //!   with [`crate::get_json`] as a `serde_json::Value`, with the bucket's cipher.
 //!
-//! Look at the key before resolving one. A [`crate::SpooledBackend`] built by hand
-//! over `files` may still hold the same write, queued by v0.7.1 or older, and
-//! `recover_pending` writes it once the path is free. If the key already has the
-//! value, only the object is left to delete.
+//! Look at the key before resolving one. If it already has the value, only the
+//! object is left to delete.
 //!
 //! `op.key` and `op.value` are what the transaction had to write,
 //! `op.expected_etag` the version it replaced (`null` for a new key) and
@@ -145,10 +143,10 @@ use crate::naming::validate_segment;
 use crate::nesting::{key_may_nest, may_create};
 use crate::payload::{
     decode_record, delete_best_effort, delete_unchanged, encode, ensure_storable, get_record_or_default, list_all_keys,
+    put_json,
 };
 use crate::record_format::RecordFormat;
-use crate::spool::without_replay;
-use crate::txn::{put_state, warn_skipped};
+use crate::txn::warn_skipped;
 use crate::typed_value::{self, Packed};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -477,7 +475,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
         ops,
     };
     let key = record_key(&txn_id);
-    if put_state(backend, &key, &record, None, cipher).await? == Cas::Conflict {
+    if put_json(backend, &key, &record, None, cipher).await? == Cas::Conflict {
         bail!("transaction id collision on {txn_id} (should never happen)");
     }
     let (stored, record_etag) = get_record_or_default::<UpdateRecord>(backend, &key, cipher).await?;
@@ -496,7 +494,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
             txn_id: txn_id.clone(),
             acquired_at_ms: now_ms(),
         };
-        match put_state(backend, &lock_key(&op.key)?, &lock, None, cipher).await {
+        match put_json(backend, &lock_key(&op.key)?, &lock, None, cipher).await {
             Ok(Cas::Ok) => {}
             // Another transaction holds this key. Nothing is applied yet, so
             // giving up costs only the locks already taken. A stale lock is
@@ -556,7 +554,7 @@ pub async fn run_update(backend: &dyn Backend, cipher: &Cipher, mut ops: Vec<Upd
         status: UpdateStatus::Committed,
         ..record.clone()
     };
-    let commit = put_state(backend, &key, &committed, record_etag.as_deref(), cipher);
+    let commit = put_json(backend, &key, &committed, record_etag.as_deref(), cipher);
     match before_committing(keys, commit).await {
         Ok(Cas::Ok) => {}
         // Somebody took the place of a key since phase 3, or is about to.
@@ -629,8 +627,7 @@ async fn apply(
     for op in &record.ops {
         let sealed = seal_op(cipher, op)?;
         // Phase 3 verified this etag under the lock, so it normally matches.
-        // Not replayed, as in `apply_if_locked`.
-        if without_replay(backend.put_cas(&op.key, sealed, op.expected_etag.as_deref())).await? == Cas::Conflict
+        if backend.put_cas(&op.key, sealed, op.expected_etag.as_deref()).await? == Cas::Conflict
             && apply_if_locked(backend, cipher, &record.txn_id, op, &keys).await?
         {
             overwrote.push(op.key.clone());
@@ -689,9 +686,7 @@ async fn apply_if_locked(
             Arc::clone(keys),
             backend.put_cas(&op.key, sealed, current_etag.as_deref()),
         );
-        // The record is what this is tried again from. Replayed on its own, it
-        // could land after a sweep has set the value aside.
-        if without_replay(write).await? == Cas::Ok {
+        if write.await? == Cas::Ok {
             return Ok(current_etag != op.expected_etag);
         }
     }
@@ -733,7 +728,7 @@ async fn set_aside(
         started_at_ms: record.started_at_ms,
         op: op.clone(),
     });
-    if put_state(backend, &key, &aborted, None, cipher).await? == Cas::Conflict {
+    if put_json(backend, &key, &aborted, None, cipher).await? == Cas::Conflict {
         // Left by another sweep, or by one that couldn't release the lock.
         let (stored, _) = get_record_or_default::<Option<AbortedOp>>(backend, &key, cipher).await?;
         if encode(&key, &stored)? != encode(&key, &aborted)? {
@@ -774,7 +769,7 @@ async fn mark_applied(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Resu
         };
         // A conflict means a concurrent sweep or the original caller got here
         // first, with the same mark or by deleting the record.
-        let _ = put_state(backend, key, &applied, etag.as_deref(), cipher).await?;
+        let _ = put_json(backend, key, &applied, etag.as_deref(), cipher).await?;
     }
     Ok(())
 }
@@ -1008,7 +1003,7 @@ async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_a
             // Claiming the record first: past this CAS the original
             // caller's own commit is guaranteed to lose, so it can't
             // commit a transaction this sweep is dismantling.
-            if put_state(backend, key, &aborting, Some(&etag), cipher).await? == Cas::Conflict {
+            if put_json(backend, key, &aborting, Some(&etag), cipher).await? == Cas::Conflict {
                 return Ok(false);
             }
             release(backend, cipher, &aborting.txn_id, &aborting.ops).await?;

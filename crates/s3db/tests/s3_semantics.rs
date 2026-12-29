@@ -1293,7 +1293,7 @@ fn spooling(s3: Arc<dyn Backend>, dir: &Path) -> ResilientBackend {
     build_resilient_backend(s3, config, Arc::new(NoopMetrics))
 }
 
-/// Leaves a write that failed in the spool under `dir`, as a process that died
+/// Leaves a queued write in the spool under `dir`, as a process that died
 /// a while ago would have, and returns its file.
 async fn leave_a_pending_write(s3: Arc<dyn Backend>, dir: &Path, key: &str) -> PathBuf {
     leave_a_pending_body(s3, dir, key, b"v".to_vec()).await
@@ -1301,7 +1301,7 @@ async fn leave_a_pending_write(s3: Arc<dyn Backend>, dir: &Path, key: &str) -> P
 
 async fn leave_a_pending_body(s3: Arc<dyn Backend>, dir: &Path, key: &str, body: Vec<u8>) -> PathBuf {
     let stack = spooling(s3, dir);
-    assert!(stack.backend.put_cas(key, body, None).await.is_err());
+    stack.spool.as_ref().unwrap().enqueue(key, body, None).await.unwrap();
     drop(stack);
     let files = std::fs::read_dir(dir.join("spool")).unwrap();
     let mut files = files.map(|entry| entry.unwrap().path());
@@ -1330,7 +1330,7 @@ async fn recover(s3: Arc<dyn Backend>, dir: &Path) -> (usize, usize) {
 /// one replaying the other's writes puts them in the wrong bucket.
 #[tokio::test]
 async fn a_backend_replays_only_the_spooled_writes_meant_for_its_store() {
-    let (first, first_s3) = Fake::start(Endpoint::FailsOnce(500, "InternalError")).await;
+    let (first, first_s3) = Fake::start(Endpoint::Aws).await;
     let (second, second_s3) = Fake::start(Endpoint::Aws).await;
     let dir = tempfile::tempdir().unwrap();
     leave_a_pending_write(first_s3.clone(), dir.path(), "k").await;
@@ -1341,11 +1341,10 @@ async fn a_backend_replays_only_the_spooled_writes_meant_for_its_store() {
     assert_eq!(first.keys(), ["k"]);
 }
 
-/// Files of earlier versions say nothing about their store, and the writes in
-/// them are still owed.
+/// Files of earlier versions say nothing about their store.
 #[tokio::test]
 async fn a_spool_file_that_names_no_store_is_still_replayed() {
-    let (_first, first_s3) = Fake::start(Endpoint::FailsOnce(500, "InternalError")).await;
+    let (_first, first_s3) = Fake::start(Endpoint::Aws).await;
     let (second, second_s3) = Fake::start(Endpoint::Aws).await;
     let dir = tempfile::tempdir().unwrap();
     let file = leave_a_pending_write(first_s3, dir.path(), "k").await;
@@ -1382,7 +1381,7 @@ async fn a_write_to_a_key_the_server_rejects_is_not_queued() {
 
 /// None of these says that the key can't be there: the write is still owed.
 #[tokio::test]
-async fn a_write_that_fails_for_another_reason_stays_queued() {
+async fn a_queued_write_that_fails_for_another_reason_stays_queued() {
     let [long, _] = long_segments();
     for (status, code, key) in [
         (403, "AccessDenied", long.as_str()),
@@ -1394,8 +1393,8 @@ async fn a_write_that_fails_for_another_reason_stays_queued() {
         let (_fake, s3) = Fake::start(Endpoint::RejectsKeys(status, code)).await;
         let dir = tempfile::tempdir().unwrap();
         let stack = spooling(s3, dir.path());
-        assert!(stack.backend.put_cas(key, b"v".to_vec(), None).await.is_err());
         let spool = stack.spool.unwrap();
+        spool.enqueue(key, b"v".to_vec(), None).await.unwrap();
         for _ in 0..2 {
             let report = spool.recover_pending().await.unwrap();
             assert_eq!((report.still_pending, report.set_aside), (1, 0), "{status} {code}");
@@ -1403,7 +1402,6 @@ async fn a_write_that_fails_for_another_reason_stays_queued() {
     }
 }
 
-/// Queued by an earlier version, or by a process that died before the answer.
 /// Nobody else may have the value, so it is kept, but not tried again.
 #[tokio::test]
 async fn a_queued_write_to_a_key_the_server_rejects_is_set_aside() {
@@ -1427,7 +1425,7 @@ async fn a_queued_write_to_a_key_the_server_rejects_is_set_aside() {
     let body = base64::engine::general_purpose::STANDARD.encode(b"v");
     assert_eq!(
         kept,
-        serde_json::json!({ "store": store, "key": long, "expected_etag": null, "body": body })
+        serde_json::json!({ "store": store, "key": long, "expected_etag": null, "body": body, "order": 1 })
     );
 
     let sent = fake.count("");
@@ -1552,7 +1550,6 @@ async fn the_shell_finds_the_spool_of_an_s3_bucket() {
     let (fake, s3, entry) = older_bucket().await;
     let dir = tempfile::tempdir().unwrap();
     let spool = dir.path().join("spool");
-    fake.next(&format!("PUT {OLD_ENTRY}"), Mishap::Fail);
     let queued = leave_a_pending_body(s3.clone(), dir.path(), OLD_ENTRY, entry.clone()).await;
     let name = queued.file_name().unwrap().to_str().unwrap();
     let (store, id) = name.rsplit_once('-').unwrap();

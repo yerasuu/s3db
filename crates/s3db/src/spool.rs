@@ -1,189 +1,53 @@
-//! Local durability for a single [`Backend::put_cas`] call: the record of
-//! intent lives in a local `redb` file, committed (`fsync`'d by redb's own
-//! transaction) *before* the remote attempt, and cleared only once that
-//! attempt returns `Ok`. A crash anywhere between "intent recorded" and
-//! "cleared" leaves the write on local disk for [`SpooledBackend::recover_pending`]
-//! to finish, instead of losing it silently.
+//! A durable local queue for writes that have to be accepted while the store can't be
+//! reached. Nothing gets into it unless it is asked for by name:
 //!
-//! [`SpooledBackend::recover_pending`] replays the *exact* original
-//! `(key, expected_etag, body)` as a compare-and-swap, after checking whether
-//! the key already holds that exact body (then the write landed and only its
-//! record is left to clear). A replay that comes back `Cas::Conflict` means
-//! the key has moved past `expected_etag`: this write landed and was then
-//! overwritten, or another writer won the race under the usual CAS rules.
-//! Either way there's nothing left to redo, so both `Ok` and `Conflict` clear
-//! the intent, the latter with a warning in the log. A write queued earlier isn't
-//! such a winner, see below. An `Err` leaves it for the next sweep, also one that retrying
-//! alone won't fix (a `403`, say), which is logged as a warning: credentials or a
-//! clock can be put right, and the write is still owed then.
+//! - [`Backend::put_cas`] through a [`SpooledBackend`] reaches the store or returns an error,
+//!   and **is never applied later**. After an error it looks at the key once: if that holds
+//!   this call's exact body, only the reply was lost, and the caller gets `Ok(Cas::Ok)`. If it
+//!   can't tell, the write may have landed, as with any store, but nothing repeats it.
+//! - [`SpooledBackend::enqueue`] returns once the write is in a local `redb` file, `fsync`ed.
+//!   It is then *accepted*, not *confirmed*: it reaches the store when
+//!   [`SpooledBackend::recover_pending`] delivers it, and is lost if that disk is.
 //!
-//! A queued creation never replaces anything. If its key has another value by then, whoever
-//! put it there, the creation is set aside like a write that the store can never hold (see
-//! below), with a warning. So a unique index claim that was delivered stays with whoever
-//! has it, also if another process queued one for the same value. Of several creations
-//! queued for one key, the first to be delivered stays. One that is set aside may even have
-//! landed and been replaced since, so look at what the key has before using it.
+//! What is queued is the exact `(key, expected_etag, body)`, and it is delivered as a
+//! compare-and-swap when its turn comes, not as of when it was accepted. So it is a creation
+//! or the replacement of one version, and what happens elsewhere in between counts:
 //!
-//! Of several updates left queued for one key, the last one asked for is the one that
-//! stays, whichever process queued each and whichever sweeps first. They usually expect the
-//! same etag, since none of their callers saw another land, so once one is delivered the
-//! others would conflict. One queued later goes over it instead, and one queued earlier is
-//! dropped. For this:
+//! - The key already holds that very body: it had landed, and only its record is cleared.
+//! - The condition fails, because somebody else has written the key: the write is **set aside**
+//!   in a file for a person to look at (see below), and nothing is replaced. So a unique index
+//!   claim that was delivered stays with whoever has it, also if another process queued one
+//!   for the same value. The write may even have landed and been replaced since, so look at
+//!   what the key has before using it.
+//! - The key was deleted, or a later update queued for it is there, through a backend that
+//!   shares the spool directory: the write is older than that, and is dropped.
+//! - The store fails: it stays queued for the next sweep, also if retrying alone won't fix
+//!   it (a `403`, say), which is logged as a warning: credentials or a clock can be put
+//!   right, and the write is still owed then.
 //!
-//! - Every write gets a number from a counter in the `order` directory of the spool, which
-//!   all the processes that share it take turns to raise. No clock has a say. It costs one
-//!   more `fsync` per write.
-//! - A write that stays queued also leaves a line in that directory, in a file for its key:
-//!   its number, the etag it expected and the SHA-256 of its body, as nobody can look into
-//!   the queue of a running process. A sweep goes by it to tell what an earlier write left
-//!   from what anybody else stored, over which nothing queued ever goes. The files of keys
-//!   with nothing queued go with the first sweep that finds no other queue in the directory.
-//! - A conflict is left for a later sweep while there are spool files too new to be looked
-//!   into (see below): one may hold the write that explains it.
-//! - Writes queued by earlier versions have no number. They count as older than any that
-//!   has one. Which of two of them for one key came first can't be known: the one that is
-//!   delivered first stays, as before.
+//! The queue holds up to [`MAX_QUEUED_BYTES`] for a spool directory; past that `enqueue`
+//! returns [`crate::ErrorKind::Overloaded`] and queues nothing.
 //!
-//! Don't delete the `order` directory while anything is queued. If the counter is ever
-//! damaged, writes fail with an error that says so instead of being queued out of order.
+//! `enqueue` refuses the keys that this crate keeps its own state in, since applied late they
+//! would undo what was done meanwhile: `.conf/encryption.json`, `.conf/index-hash.json`, what
+//! is under `.conf/backups/`, `.conf/snapshots/`, `/.deleted/`, `/.expiry/` and `/.expiry-at/`,
+//! and any key that ends in `/.schema.json`, `/.restore.json` or `/.shard-epoch.json`.
 //!
-//! Another exception is a write that the store can never hold, such as one to a key
-//! too long for S3, or one that the server rejects for its shape (RustFS and MinIO
-//! take at most 255 bytes between slashes), or one to a key that is a directory of
-//! others in the `files` engine, which never removes one. `put_cas` returns the error and
-//! doesn't queue it. One found in the queue, left there by an earlier version or
-//! by a process that died before it had the answer, is set aside: a sweep moves it
-//! to a file of its own in the `rejected` directory of the spool, logs that file as
-//! a warning and counts it in [`RecoveryReport::set_aside`]. No sweep looks at that
-//! file again and nothing deletes it; sweeps only delete there a
-//! `.s3db-rejected-*.tmp` that a process which died left half written. It is JSON,
-//! with the `key`, the `expected_etag` (`null` for a creation) and the `body` in
-//! base64, exactly as `put_cas` was given them, and on `s3`/`r2` a `store` that says
-//! whose write it is; a sealed body only opens under that same key
-//! ([`crate::Cipher::open`]).
-//! After a key rotation, [`crate::key_rotation::reencrypt`] seals the body again
-//! under the new data key, and [`crate::key_rotation::forget_key`] refuses while a
-//! file still needs the old one, while a write is queued, or while a file of the queue
-//! can't be looked into. Both only see the spool
-//! that the backend they get answers with ([`Backend::as_spool`]). They go by what a
-//! file of that directory holds, so it can be renamed. One that can't be read as a write
-//! counts as unreadable if its name ends in `.json` or still has the 32 hexadecimal digits
-//! it was given, or if it starts as a write does or has the name of its fields in it
-//! (`"body"`, `"expected_etag"`), as a damaged one does; any other is left out with a
-//! warning.
-//! For a creation whose key was taken, compare it with the value that is there. Otherwise
-//! store its value under another key, or call `put_cas` with it again if the server
-//! takes the key by now, and then delete the file.
+//! # A queued creation can bring back a deleted key
 //!
-//! A write below a key that the `files` engine has an object at (`a.json/b` with an
-//! `a.json`), or that a transaction is writing, is refused too, but stays queued: it can
-//! land once that object is deleted or the transaction undone. Not so if the caller stores
-//! it at another key instead.
+//! This is the weaker guarantee that comes with `enqueue`. A creation whose delivery got no
+//! answer stays queued, since it may not have landed. If it had, and the key is deleted
+//! before the next sweep by somebody who doesn't share the spool directory, the store looks
+//! as if it had never arrived, and it is created again. The same goes for one that lost to
+//! somebody else's value if that is deleted by then. Where that matters, use `put_cas`, or
+//! have whoever deletes those keys share the directory. An update can't do this: it needs the
+//! version it is to replace.
 //!
-//! A creation (`expected_etag = None`) isn't kept either once the store has
-//! answered it with a conflict, even if [`crate::resilience::RetryBackend`]
-//! reports an error because it couldn't read whose value was there. The key
-//! existed, so the creation had landed or lost to another writer's, and
-//! delivering it could only bring the key back after a deletion. The caller has
-//! the error, and re-reads the key to know which it was. An update that ends the
-//! same way stays queued: its replay conflicts unless its etag is still current.
-//!
-//! What keeps a replay from applying a write twice:
-//!
-//! - An intent is replayed only when nobody in this process owns it. A live
-//!   `put_cas` claims its op id before recording the intent and releases it
-//!   only after the intent is cleared or the call has returned (or was
-//!   cancelled), and a sweep claims the same id before acting on it, then
-//!   re-reads the intent under the claim. A sweep therefore never races the
-//!   write it would be replaying: replaying an in-flight write lets the
-//!   replay land first and hands the original caller a `Conflict` for its own
-//!   landed write, which a read-modify-write retry loop then applies again.
-//!   Another process's intents are only reachable once its file is adopted,
-//!   which `redb`'s lock allows only after that process let go of it.
-//! - When the remote call fails, `put_cas` reads the key back before
-//!   returning: if it holds this call's exact body, the write landed (only
-//!   the reply was lost), so the intent is cleared and the caller gets
-//!   `Ok(Cas::Ok)` instead of an error that would leave the write queued.
-//! - A [`Backend::delete`]/[`Backend::delete_many`] through this backend
-//!   first drops every intent this instance still holds for those keys: the
-//!   delete was issued after those writes returned, so replaying one later
-//!   would undo it.
-//! - A [`Backend::delete_cas`] holds every intent this instance has for the
-//!   key while it runs and drops them only if the delete lands; on a
-//!   `Conflict` or an error they stay queued, since nothing was superseded.
-//!   The conditional delete itself is never spooled: replaying it later could
-//!   match a key recreated under the same etag (identical bytes, where the
-//!   etag is a content hash) and delete a newer value. An `Err` from it leaves
-//!   its outcome to the caller, who re-reads.
-//!
-//! - A write or a delete of a key that the store confirms, through any backend that shares
-//!   the spool directory, makes what was queued for that key before it too old: no sweep
-//!   of any of them delivers it. Not so for what a process that died was sending, until a
-//!   sweep has found it in its file, nor for a write that a sweep of another process is
-//!   sending at that very moment.
-//!
-//! Not every write is spooled. A transaction ([`crate::txn`],
-//! [`crate::txn_update`]) keeps its own record of what to finish or undo, and
-//! its recovery may roll back a write that reported an error: replaying that
-//! write afterwards would bring back half a transaction, or a lock nobody
-//! holds. So its records, its locks, the keys [`crate::txn::run`] creates and
-//! those [`crate::recover_stale_updates`] finishes leave no intent here; they
-//! still get the read-back above. Neither does what [`crate::key_rotation::reencrypt`],
-//! [`crate::compat::apply`], [`crate::migrate`], [`crate::backup`], a rebalance of a
-//! [`crate::ShardedIndex`] and [`crate::ttl::expire_due`] write: running them again does what
-//! is missing. Nor these, each of which would do harm to a caller who was told that it failed
-//! and went on without it:
-//!
-//! - `.conf/encryption.json` and `.conf/index-hash.json`. A key rotation applied days later
-//!   would leave the caller with a passphrase that no longer opens the bucket, and a late
-//!   change of the index hash secret would hide the entries made since.
-//! - A tombstone, or a deadline of [`crate::ttl`]: the next sweep would delete an entry that
-//!   is there to stay.
-//! - What [`crate::Blob::put`] writes. The parts may be gone as orphans by the time the
-//!   manifest lands, in place of a blob that is whole.
-//! - The lease, the manifest and the SSTables of an [LSM table](crate::lsm), whose rows stay
-//!   in its log, and the lease of a [`crate::ReadSnapshot`]: nobody would hold those.
-//!
-//! What has a key of its own among these isn't queued whoever writes it: those two objects
-//! under `.conf/`, what is under `.conf/backups/`, `.conf/snapshots/`, `/.deleted/`,
-//! `/.expiry/` and `/.expiry-at/`, and any key that ends in `/.schema.json`, `/.restore.json`
-//! or `/.shard-epoch.json`. That includes the entries of a [`crate::Collection`] made with
-//! such a suffix. Up to v0.7.1 all of it was queued. A sweep that finds one of those keys drops
-//! the write with a warning, without delivering it, and counts it in
-//! [`RecoveryReport::resolved`]: whoever asked for it was told that it failed, or died before
-//! having an answer. Three things to know about what those releases left:
-//!
-//! - One of them that shares the spool directory still delivers it.
-//! - So does this one if a decorator over this backend renames keys (to add a prefix, say) in
-//!   a way that hides what they are; what is written now through such a decorator isn't
-//!   queued.
-//! - The lease and the manifest of an LSM table, the parts and the manifest of a blob, and an
-//!   entry that a migration or [`crate::run_update`] wrote have keys that any entry may have,
-//!   so they are still delivered, though only where nothing has changed since. Run
-//!   [`SpooledBackend::recover_pending`] before [`crate::Blob::sweep_all_orphan_parts`] and
-//!   before [`crate::migrate::abandon_migration`] the first time.
-//!
-//! - A creation whose value the key's history already holds is not replayed: the
-//!   write landed, its reply was lost, and the value was overwritten or deleted
-//!   since. [`crate::Collection`] archives a value before replacing or deleting it,
-//!   under the etag it had, and on `s3`/`r2` that etag is the MD5 of the body. Every
-//!   sealed body has a nonce of its own, so no other write leaves that version. If
-//!   the history can't be read for a reason that may pass, the creation stays
-//!   queued.
-//!
-//! **Known limit, left for 0.9.0**: a queued creation can bring back a key that was deleted
-//! from another machine, or through another spool directory, because the store looks the
-//! same as if the creation had never arrived. Where that matters, share one spool directory,
-//! or don't put the spool under what creates those keys.
-//!
-//! In detail, what it can't rule out, if whoever deletes the key doesn't share the spool directory: a
-//! creation whose outcome stayed unknown (every attempt
-//! at the remote call failed without an answer and so did the read-back, or the
-//! process died or the call was cancelled mid-request) that did land, and whose
-//! key another process deleted before the next sweep without leaving that version
-//! behind. It looks the same as one that never reached the store and is still
-//! owed, so it stays queued, and its replay finds the key absent and creates it
-//! again. That is the case of:
+//! One case is told apart. A creation whose value the key's history already holds is not
+//! delivered: [`crate::Collection`] archives a value before replacing or deleting it, under the
+//! etag it had, and on `s3`/`r2` that etag is the MD5 of the body. Every sealed body has a
+//! nonce of its own, so no other write leaves that version. If the history can't be read for
+//! a reason that may pass, the creation stays queued. That is of no help for:
 //!
 //! - a key that no `Collection` deletes: an index claim, a
 //!   [`crate::collection::Singleton`], a direct [`Backend::delete`];
@@ -196,40 +60,108 @@
 //! - a store whose etags aren't the MD5 of the body, as S3 with SSE-KMS or SSE-C;
 //! - a collection whose suffix is neither `.json` nor starts with `/.`.
 //!
-//! Nor does it tell when a creation never landed because somebody else's got there
-//! first, if that value was deleted by the time of the sweep: the replay creates
-//! the key. A tombstone can't settle it. Its time is from the clock of whoever
-//! deleted, and one from just before the creation would pass for a later one, which
-//! would lose a write that is owed.
+//! The other way round, a caller that queues the very bytes of a sealed value that was already
+//! archived, and not that value sealed again, has that creation dropped. Every drop for this
+//! reason is logged.
 //!
-//! The other way round, a caller that stores the very bytes of a sealed value that
-//! was already archived, through [`Backend::put_cas`] and not by sealing it again,
-//! can have that creation dropped if it fails and is left to the queue. Every drop
-//! for this reason is logged.
+//! An update has a narrower gap: one whose `expected_etag` is a version the key returns to
+//! with the same etag (identical bytes on a content-hashed etag) applies again, which takes
+//! a caller that stores bytes it didn't seal.
 //!
-//! An update has a narrower gap: a replay whose `expected_etag` is a version the
-//! key returns to with the same etag (identical bytes on a content-hashed etag)
-//! applies again, which takes a caller that stores bytes it didn't seal. And whoever got an
-//! error has to count with the write landing later. If they retry it through a backend that
-//! shares the directory, whichever lands first keeps the other out; a retry from anywhere
-//! else may find the key taken by the replay, or be deleted and then replaced by it.
+//! # Order
+//!
+//! Of several updates queued for one key, the last one accepted is the one that stays,
+//! whichever process queued each and whichever sweeps first. They usually expect the same
+//! etag, since none has landed, so once one is delivered the others would conflict. One queued
+//! later goes over it instead, and one queued earlier is dropped. Of several creations, the
+//! first to be delivered stays and the others are set aside. For this:
+//!
+//! - Every queued write gets a number from a counter in the `order` directory of the spool,
+//!   which all the processes that share it take turns to raise. No clock has a say.
+//! - It also leaves a line in that directory, in a file for its key: its number, the etag it
+//!   expects and the SHA-256 of its body, as nobody can look into the queue of a running
+//!   process. A sweep goes by it to tell what an earlier write left from what anybody else
+//!   stored, over which nothing queued ever goes. The files of keys with nothing queued go
+//!   with the first sweep that finds no other queue in the directory.
+//! - A write or a delete of a key that the store confirms, through any backend that shares the
+//!   directory, is recorded there too, and what was queued for the key before it is too old
+//!   from then on. One that returns an error changes nothing: what is queued is still owed.
+//!   Nor does it stop what a sweep of another process is sending at that very moment.
+//! - A conflict is left for a later sweep while there are spool files too new to be looked
+//!   into (see below): one may hold the write that explains it.
+//!
+//! Don't delete the `order` directory while anything is queued. If the counter is ever
+//! damaged, `enqueue` fails with an error that says so instead of queuing out of order.
+//!
+//! # Writes set aside
+//!
+//! A sweep moves a write that it won't deliver to a file of its own in the `rejected`
+//! directory of the spool, logs that file as a warning and counts it in
+//! [`RecoveryReport::set_aside`]. Besides those whose condition failed, that is one that the
+//! store can never hold, such as one to a key too long for S3, or one that the server rejects
+//! for its shape (RustFS and MinIO take at most 255 bytes between slashes), or one to a key
+//! that is a directory of others in the `files` engine, which never removes one. No sweep looks
+//! at that file again and nothing deletes it; sweeps only delete there a
+//! `.s3db-rejected-*.tmp` that a process which died left half written. It is JSON, with the
+//! `key`, the `expected_etag` (`null` for a creation) and the `body` in base64, exactly as they
+//! were given, on `s3`/`r2` a `store` that says whose write it is, and an `order` that is
+//! higher the later it was queued; a sealed body only opens under that same key
+//! ([`crate::Cipher::open`]).
+//!
+//! Compare it with the value that is at the key now. If it is still wanted, call `put_cas`
+//! with it, under the etag that the key has now or under another key, and then delete the file.
+//!
+//! After a key rotation, [`crate::key_rotation::reencrypt`] seals the body again
+//! under the new data key, and [`crate::key_rotation::forget_key`] refuses while a
+//! file still needs the old one, while a write is queued, or while a file of the queue
+//! can't be looked into. Both only see the spool
+//! that the backend they get answers with ([`Backend::as_spool`]). They go by what a
+//! file of that directory holds, so it can be renamed. One that can't be read as a write
+//! counts as unreadable if its name ends in `.json` or still has the 32 hexadecimal digits
+//! it was given, or if it starts as a write does or has the name of its fields in it
+//! (`"body"`, `"expected_etag"`), as a damaged one does; any other is left out with a
+//! warning.
+//!
+//! A write below a key that the `files` engine has an object at (`a.json/b` with an
+//! `a.json`), or that a transaction is writing, is refused too, but stays queued: it can
+//! land once that object is deleted or the transaction undone.
+//!
+//! # What 0.8.x left queued
+//!
+//! Up to 0.8.x every write went through the queue, and one stayed there when its caller got an
+//! error or died before having an answer. Applying those now is what this version is not to do,
+//! so a sweep sets them aside, each with a warning, unless it finds that they had landed (the
+//! key or its history has that value) or that the key was deleted since through the same
+//! directory. Nothing is lost and nothing is applied by itself: see the section above for
+//! what to do with the files. To have them delivered as before, run `recover_pending` with
+//! 0.8.x, until nothing is left, before upgrading.
+//!
+//! A write of one of the keys that `enqueue` refuses, which releases up to v0.7.1 queued, is
+//! dropped with a warning, and counted in [`RecoveryReport::resolved`].
+//!
+//! A process that still runs 0.8.x and shares the directory delivers, by its own rules, what
+//! it finds in the file of one that is gone, and drops what conflicts. Upgrade them all.
+//!
+//! # Sweeps and files
 //!
 //! Not run automatically: like [`crate::txn_update::recover_stale_updates`],
 //! calling [`SpooledBackend::recover_pending`] at startup and periodically is the
-//! embedding application's job — this crate has no scheduler of its own.
+//! embedding application's job — this crate has no scheduler of its own. A queued write is
+//! acted on by one task of a process at a time, and one in the file of another process only
+//! once that file is adopted, which `redb`'s lock allows only after that process let go of it.
 //!
 //! One `redb` file per [`SpooledBackend`] instance, not one per directory:
 //! `redb` locks its file exclusively, so a second opener — another backend in
 //! the same process, a CLI run beside a server, two short-lived hook
-//! processes — would fail every `put_cas` with "database already open" if
-//! they shared one. Each instance names its own file on first write, and
+//! processes — would fail every `enqueue` with "database already open" if
+//! they shared one. Each instance names its own file the first time it queues, and
 //! [`SpooledBackend::recover_pending`] also adopts every sibling file nobody
-//! holds open any more (a crashed or exited process's), replays it and
+//! holds open any more (a crashed or exited process's), delivers it and
 //! deletes it once empty.
 //!
 //! A sibling younger than a minute is not opened at all, since it may still be on
 //! its way to being locked by its creator, and one somebody holds open is its
-//! holder's to replay. A sweep can't tell what either holds, so it counts them in
+//! holder's to deliver. A sweep can't tell what either holds, so it counts them in
 //! [`RecoveryReport::skipped_files`]: run another one later.
 //!
 //! Damage stays contained: a file that can't be opened or an entry that can't
@@ -241,8 +173,8 @@
 //! adopts it. Writes left under an endpoint or bucket that the configuration no
 //! longer names wait there until it does again.
 //!
-//! Otherwise the directory belongs to exactly one backend: recovery replays a
-//! sibling's intents onto *this* instance's `inner`. That goes for a driver
+//! Otherwise the directory belongs to exactly one backend: recovery delivers a
+//! sibling's writes to *this* instance's `inner`. That goes for a driver
 //! from outside this crate, for an `s3`/`r2` one wrapped before it gets here,
 //! and for files written before owners were named, which any backend adopts.
 
@@ -250,6 +182,7 @@ use crate::backend::{Backend, Cas, DeleteOutcome, ListPage};
 use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::collection::Collection;
 use crate::durable_dir;
+use crate::error::check;
 use crate::index_hash::INDEX_HASH_KEY;
 use anyhow::{Context, Result};
 use md5::{Digest, Md5};
@@ -265,16 +198,22 @@ mod order;
 mod queued;
 mod rejected;
 
-use order::{Left, LeftOnDrop, Order};
+use order::{Left, Order};
 pub(crate) use queued::{Counts, Queued};
 pub(crate) use rejected::Rejected;
 
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_writes");
 const DB_EXTENSION: &str = "redb";
 
-/// Whether `key` is of an object that a sweep must not write, because whoever asked for it was
-/// told that it failed and goes on with what was there before: what the bucket's data is
-/// opened with, and what this crate keeps about an operation.
+/// How much [`SpooledBackend::enqueue`] lets a spool directory hold: the writes queued by that
+/// backend, as they are stored, plus the whole size of the files of the others in the
+/// directory, as nobody can look into those. A body takes up to twice its size. Processes that
+/// queue at the same moment may go over it by a write each.
+pub const MAX_QUEUED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Whether `key` is of an object that must not be written late: what the bucket's data is
+/// opened with, and what this crate keeps about an operation. Whoever asked for it goes on
+/// with what was there before.
 ///
 /// By name, as the body is sealed. No entry can have such a key, since no part of a name
 /// starts with a dot. The lease and the manifest of an LSM table and the manifest of a blob
@@ -306,6 +245,13 @@ struct PendingWrite {
     /// process. Zero if an earlier version queued it, which is before all of those.
     #[serde(default)]
     order: u64,
+    /// Whether [`SpooledBackend::enqueue`] accepted it. Otherwise 0.8.x or older left it here
+    /// behind the back of a caller who was told that it failed.
+    ///
+    /// A field, and not a table of its own: a sweep of 0.8.x takes a file without its table
+    /// for an empty one, and deletes it.
+    #[serde(default)]
+    accepted: bool,
 }
 
 /// How many times a sweep looks again at a key that somebody else is writing.
@@ -331,13 +277,19 @@ struct WriteSpool {
     owner: Option<String>,
     order: Order,
     own: OnceCell<(PathBuf, Arc<Database>)>,
-    /// Op ids a task of this process is acting on, and the files it has adopted (see
+    /// What the writes in `own` take. Only this instance changes that file, so nobody else
+    /// has to be asked.
+    queued_bytes: Arc<Mutex<u64>>,
+    /// Op ids a task of this process is acting on, the writes on their way, and the files it has adopted (see
     /// [`file_claim`]) — see [`Claim`]. A plain lock over a set: held only for one
     /// insert or remove, never across an `.await`.
     claimed: Mutex<HashSet<String>>,
     /// Woken whenever a [`Claim`] is released, for [`Self::claim_waiting`].
     released: Notify,
 }
+
+/// What the claim of a write that is on its way to the store starts with.
+const WRITING: &str = "writing-";
 
 /// What to claim for a whole file: a path, which no op id looks like.
 fn file_claim(path: &Path) -> String {
@@ -371,6 +323,7 @@ impl WriteSpool {
             root,
             owner,
             own: OnceCell::new(),
+            queued_bytes: Arc::default(),
             claimed: Mutex::new(HashSet::new()),
             released: Notify::new(),
         }
@@ -400,6 +353,18 @@ impl WriteSpool {
                 return claim;
             }
             released.await;
+        }
+    }
+
+    /// Waits for the writes that are on their way to the store, but not for those that begin
+    /// meanwhile, or in a busy process it would never end.
+    async fn writes_ended(&self) {
+        let writing: Vec<String> = {
+            let claimed = self.claimed.lock().unwrap_or_else(PoisonError::into_inner);
+            claimed.iter().filter(|id| id.starts_with(WRITING)).cloned().collect()
+        };
+        for id in writing {
+            self.claim_waiting(&id).await;
         }
     }
 
@@ -440,23 +405,40 @@ impl WriteSpool {
         Ok(db)
     }
 
-    /// Returns the number the write got, see [`PendingWrite::order`].
-    async fn record_intent(&self, op_id: &str, key: &str, expected_etag: Option<&str>, body: &[u8]) -> Result<u64> {
-        let db = Arc::clone(self.database().await?);
+    /// Queues a write, and records its order for the processes that can't look in here. All in
+    /// one blocking task, so that a caller that is dropped leaves neither half done.
+    async fn record_intent(&self, op_id: &str, key: &str, expected_etag: Option<&str>, body: Vec<u8>) -> Result<()> {
+        self.database().await?;
+        let (own, db) = self.own.get().cloned().context("the spool file is open by now")?;
         let op_id = op_id.to_string();
         let order = self.order.clone();
+        let root = self.root.clone();
+        let queued_bytes = Arc::clone(&self.queued_bytes);
         let mut pending = PendingWrite {
             key: key.to_string(),
             expected_etag: expected_etag.map(str::to_string),
-            body: body.to_vec(),
+            body,
             order: 0,
+            accepted: true,
         };
-        tokio::task::spawn_blocking(move || -> Result<u64> {
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let others = size_of_others(&root, &own)?;
             let write_txn = db.begin_write().context("beginning spool write transaction")?;
             // Inside the transaction, so that `Order::forget` never misses a write that has
             // its number and isn't in the table yet.
             pending.order = order.next()?;
             let serialized = rmp_serde::to_vec_named(&pending).context("serializing pending write")?;
+            let size = serialized.len() as u64;
+            let mut queued = queued_bytes.lock().unwrap_or_else(PoisonError::into_inner);
+            check!(
+                Overloaded,
+                others.saturating_add(*queued).saturating_add(size) <= MAX_QUEUED_BYTES,
+                "the write queue in {} is full: {} bytes queued here, {others} in the files of others, {size} more \
+                 asked for, {MAX_QUEUED_BYTES} at most. Nothing was queued: deliver what there is with \
+                 SpooledBackend::recover_pending",
+                root.display(),
+                *queued
+            );
             {
                 let mut table = write_txn.open_table(TABLE).context("opening spool table")?;
                 table
@@ -464,14 +446,39 @@ impl WriteSpool {
                     .context("recording pending write")?;
             }
             write_txn.commit().context("committing spool write")?;
-            Ok(pending.order)
+            *queued += size;
+            drop(queued);
+            // Not an error: the write is queued, and whoever got one would think it isn't.
+            if let Err(e) = order.leave(&pending.key, [Left::of(&op_id, &pending)]) {
+                tracing::warn!(target: "s3db::spool", key = %crate::redact::key(&pending.key), cause = %crate::redact::cause(e.as_ref()), "couldn't record the order of a queued write, the next sweep of this process does");
+            }
+            Ok(())
         })
         .await
         .context("spool record task panicked")?
     }
 
-    async fn clear_intent(&self, op_id: &str) -> Result<()> {
-        clear_intent_in(Arc::clone(self.database().await?), op_id.to_string()).await
+    /// Takes a write out of `db`, this instance's file or one it has adopted.
+    async fn clear_intent(&self, db: &Arc<Database>, op_id: String) -> Result<()> {
+        let is_own = self.own.get().is_some_and(|(_, own)| Arc::ptr_eq(own, db));
+        let queued_bytes = is_own.then(|| Arc::clone(&self.queued_bytes));
+        let db = Arc::clone(db);
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let write_txn = db.begin_write().context("beginning spool write transaction")?;
+            let size = {
+                let mut table = write_txn.open_table(TABLE).context("opening spool table")?;
+                let removed = table.remove(op_id.as_str()).context("clearing pending write")?;
+                removed.map_or(0, |write| write.value().len() as u64)
+            };
+            write_txn.commit().context("committing spool clear")?;
+            if let Some(queued) = queued_bytes {
+                let mut queued = queued.lock().unwrap_or_else(PoisonError::into_inner);
+                *queued = queued.saturating_sub(size);
+            }
+            Ok(())
+        })
+        .await
+        .context("spool clear task panicked")?
     }
 
     /// A file with no owner in its name may be anyone's: it was written by
@@ -548,17 +555,24 @@ impl Drop for WriteSpool {
     }
 }
 
-async fn clear_intent_in(db: Arc<Database>, op_id: String) -> Result<()> {
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let write_txn = db.begin_write().context("beginning spool write transaction")?;
-        {
-            let mut table = write_txn.open_table(TABLE).context("opening spool table")?;
-            table.remove(op_id.as_str()).context("clearing pending write")?;
+/// What the spool files in `root` take on disk, but for `own`.
+fn size_of_others(root: &Path, own: &Path) -> Result<u64> {
+    let listing = || format!("listing {}", root.display());
+    let mut size = 0;
+    for entry in std::fs::read_dir(root).with_context(listing)? {
+        let entry = entry.with_context(listing)?;
+        let path = entry.path();
+        if path == own || path.extension().is_none_or(|extension| extension != DB_EXTENSION) {
+            continue;
         }
-        write_txn.commit().context("committing spool clear")
-    })
-    .await
-    .context("spool clear task panicked")?
+        size += match entry.metadata() {
+            Ok(metadata) => metadata.len(),
+            // Drained since it was listed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+    }
+    Ok(size)
 }
 
 /// What a scan of one spool file found.
@@ -693,26 +707,12 @@ pub(crate) fn owner_of(driver: &dyn Backend) -> Option<String> {
         .map(|s3| s3.spool_owner().to_string())
 }
 
-tokio::task_local! {
-    /// Set around a write that must not be replayed. Not a parameter of
-    /// [`Backend::put_cas`]: every decorator, those outside this crate
-    /// included, would have to pass it down, and one that didn't would
-    /// silently bring the replay back.
-    static NO_REPLAY: ();
-}
-
-/// Runs `write`, whose `put_cas` calls no [`SpooledBackend`] under it will
-/// ever replay.
-pub(crate) async fn without_replay<F: Future>(write: F) -> F::Output {
-    NO_REPLAY.scope((), write).await
-}
-
 /// What came of delivering one queued write.
 enum Redone {
     /// It is stored, or there is no longer any use for it.
     Settled,
-    /// It was to create a key that has another value, or had one when it was sent.
-    KeyTaken,
+    /// Never to be delivered, for this reason, but not to be lost either.
+    SetAside(&'static str),
 }
 
 /// Result of one [`SpooledBackend::recover_pending`] sweep. Nothing is known to
@@ -722,9 +722,9 @@ enum Redone {
 #[non_exhaustive]
 #[must_use = "writes that couldn't be replayed are only reported here"]
 pub struct RecoveryReport {
-    /// Pending writes that landed this sweep (or were already resolved and
-    /// just needed their intent record cleared). Includes those dropped because they
-    /// must not land late, which the log warns of: see the [module documentation](self).
+    /// Queued writes that landed this sweep, that had landed before and just needed their
+    /// record cleared, or that a later write or delete of their key made too old. See the
+    /// [module documentation](self).
     pub resolved: usize,
     /// Pending writes still unresolved after this sweep — a real error on
     /// retry, not a conflict. Left in place for the next sweep. Includes
@@ -732,10 +732,11 @@ pub struct RecoveryReport {
     /// counts as one: it may hold more, or none. Those don't resolve by
     /// themselves, the log names them.
     pub still_pending: usize,
-    /// Pending writes that the store can never hold, and creations of a key that
-    /// already had another value, moved out of the queue this sweep. Each is now a file in the `rejected` directory of the spool, which
-    /// the log names, and waits there for a person: later sweeps neither retry
-    /// nor count it. See the [module documentation](self).
+    /// Queued writes that won't be delivered, moved out of the queue this sweep: those
+    /// whose key somebody else has written, those that the store can never hold, and those that
+    /// 0.8.x or older left queued after an error. Each is now a file in the `rejected` directory
+    /// of the spool, which the log names, and waits there for a person: later sweeps neither
+    /// retry nor count it. See the [module documentation](self).
     pub set_aside: usize,
     /// Sibling spool files this sweep did not look into: modified less than a
     /// minute ago, so possibly still being set up by their creator, or held open
@@ -758,9 +759,8 @@ impl RecoveryReport {
     }
 }
 
-/// [`Backend::put_cas`], wrapped with a durable local write-intent record —
-/// see this module's doc comment. Every other method delegates straight to
-/// `inner`, unchanged.
+/// A backend with a durable local queue beside it, for [`Self::enqueue`]. Every call of
+/// [`Backend`] goes to `inner` and is never applied later: see this module's doc comment.
 pub struct SpooledBackend {
     inner: Arc<dyn Backend>,
     spool: WriteSpool,
@@ -790,12 +790,58 @@ impl SpooledBackend {
         }
     }
 
-    /// Replays every write this instance, or an earlier owner of a sibling
-    /// file that no longer holds it open, never confirmed landed — never one
-    /// whose `put_cas` is still running in this process. See this module's
-    /// doc comment for why replaying the original `(key, expected_etag, body)`
-    /// is safe, what it can't detect, and why this isn't called
-    /// automatically. Safe to run concurrently with writes and with itself.
+    /// Accepts a write to be delivered later by [`Self::recover_pending`], and returns once
+    /// it is on local disk. It isn't sent now, even if the store is there.
+    ///
+    /// **This is a weaker promise than [`Backend::put_cas`]'s**, for writes that are better
+    /// late than refused:
+    ///
+    /// - It is lost if this disk is before it is delivered, and nobody reads it until then.
+    /// - The condition is checked on delivery. `expected_etag` is as in `put_cas`: `None`
+    ///   creates, `Some` replaces that version. If it fails, the write ends in a file in the
+    ///   `rejected` directory of the spool, which somebody has to look at
+    ///   ([`RecoveryReport::set_aside`]).
+    /// - A creation can bring back a key that was deleted from another machine, or through
+    ///   another spool directory. See the [module documentation](self).
+    ///
+    /// The body is stored as given, so seal it first, under this same key. Nothing that goes
+    /// with an entry (its history, its index claims) is written.
+    ///
+    /// ```
+    /// use s3db::{Cipher, CompressionStrategy, SpooledBackend};
+    ///
+    /// async fn log(spool: &SpooledBackend, cipher: &Cipher, id: &str, line: &[u8]) -> anyhow::Result<()> {
+    ///     let key = format!("audit/{id}.bin");
+    ///     let sealed = cipher.seal(&key, line, CompressionStrategy::None)?;
+    ///     spool.enqueue(&key, sealed, None).await
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ErrorKind::Overloaded`] if the queue is full ([`MAX_QUEUED_BYTES`]), and
+    /// [`crate::ErrorKind::InvalidInput`] for a key that this crate keeps its own state in. Any other
+    /// is of the local disk. After an error nothing is queued, unless it was the commit to disk
+    /// that failed, when it can't be told. If the call is cancelled the write may be queued.
+    pub async fn enqueue(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<()> {
+        check!(
+            InvalidInput,
+            !is_never_late(key),
+            "{key} can't be queued: applied late, it could undo what was done meanwhile"
+        );
+        let op_id = random_op_id()?;
+        // Before it is in the queue, so that no sweep delivers it without its order.
+        let _claim = self
+            .spool
+            .claim(&op_id)
+            .context("spool op id already in use (random id collision)")?;
+        self.spool.record_intent(&op_id, key, expected_etag, body).await
+    }
+
+    /// Delivers every write that this instance has queued, or an earlier owner of a sibling
+    /// file that no longer holds it open. See this module's doc comment for what becomes of
+    /// each, and why this isn't called automatically. Safe to run concurrently with writes
+    /// and with itself.
     pub async fn recover_pending(&self) -> Result<RecoveryReport> {
         let mut report = RecoveryReport::default();
         let mut skipped = Vec::new();
@@ -821,16 +867,16 @@ impl SpooledBackend {
         Ok(report)
     }
 
-    /// Records the order of the writes of this instance that nobody has in hand. A call
-    /// that fails does it itself, so this is for what it couldn't record.
+    /// Records the order of the writes of this instance that nobody has in hand:
+    /// [`Self::enqueue`] does it, so this is for what it couldn't record.
     async fn leave_own(&self, db: &Arc<Database>) {
         let left = async {
             let mut claims = Vec::new();
             for (op_id, _) in pending_in(Arc::clone(db)).await?.pending {
                 claims.extend(self.spool.claim(&op_id));
             }
-            // Again, now that they can't change: one that its caller was told is stored
-            // must not be there, or an older version could go over it.
+            // Again, now that they can't change: one that was delivered since must not be
+            // there, or an older version could go over it.
             let mut pending = pending_in(Arc::clone(db)).await?.pending;
             pending.retain(|(op_id, _)| claims.iter().any(|claim| claim.op_id == *op_id));
             self.leave(pending).await
@@ -932,8 +978,8 @@ impl SpooledBackend {
         let scan = pending_in(Arc::clone(&db)).await?;
         let mut still_pending = scan.undecodable;
         for (op_id, _) in scan.pending {
-            // Held by a `put_cas` still in flight, or by another sweep or a
-            // delete: theirs to finish.
+            // Held by another sweep or a delete, or being queued right now: theirs to
+            // finish.
             let Some(_claim) = self.spool.claim(&op_id) else {
                 continue;
             };
@@ -944,24 +990,24 @@ impl SpooledBackend {
             let key = crate::redact::key(&pending.key);
             match self.redo(&op_id, &pending, has_unseen).await {
                 Ok(Redone::Settled) => {
-                    clear_intent_in(Arc::clone(&db), op_id).await?;
+                    self.spool.clear_intent(&db, op_id).await?;
                     report.resolved += 1;
                 }
-                Ok(Redone::KeyTaken) => match self.spool.set_aside(&op_id, pending).await {
+                Ok(Redone::SetAside(reason)) => match self.spool.set_aside(&op_id, pending).await {
                     Ok(path) => {
-                        tracing::warn!(target: "s3db::spool", op_id, key, set_aside = %path.display(), "set aside a queued creation, never confirmed to whoever made it: its key already had another value, to be resolved by hand");
-                        clear_intent_in(Arc::clone(&db), op_id).await?;
+                        tracing::warn!(target: "s3db::spool", op_id, key, set_aside = %path.display(), reason, "set aside a queued write, to be resolved by hand");
+                        self.spool.clear_intent(&db, op_id).await?;
                         report.set_aside += 1;
                     }
                     Err(e) => {
-                        tracing::warn!(target: "s3db::spool", op_id, key, cause = %crate::redact::cause(e.as_ref()), "couldn't set aside a queued creation whose key already had another value: it stays queued");
+                        tracing::warn!(target: "s3db::spool", op_id, key, cause = %crate::redact::cause(e.as_ref()), "couldn't set aside a queued write that won't be delivered: it stays queued");
                         still_pending += 1;
                     }
                 },
                 Err(e) if crate::backend::never_lands(&e) => match self.spool.set_aside(&op_id, pending).await {
                     Ok(path) => {
                         tracing::warn!(target: "s3db::spool", op_id, key, set_aside = %path.display(), cause = %crate::redact::cause(e.as_ref()), "set aside a pending write that the store can never hold, to be resolved by hand");
-                        clear_intent_in(Arc::clone(&db), op_id).await?;
+                        self.spool.clear_intent(&db, op_id).await?;
                         report.set_aside += 1;
                     }
                     Err(e) => {
@@ -999,16 +1045,13 @@ impl SpooledBackend {
             let owned = key.to_string();
             let past = self.spool.ordering(move |order| order.past(&owned)).await?;
             let is_behind = past.is_behind(pending);
-            if is_behind && !creates {
-                return Ok(Self::outdated(key));
-            }
             // Uncached, or its etag could be of a version that is no longer there.
             let stored = match self.inner.get_uncached(key).await {
                 Ok((body, etag)) => etag.map(|etag| (body, etag)),
                 // S3 rejects even the read of a key it can't hold, and only the
                 // write tells that from a rejection that can be put right. Being
                 // conditional, it is safe without this check.
-                Err(e) if crate::backend::is_permanent(&e) => None,
+                Err(e) if crate::backend::is_permanent(&e) && !is_behind => None,
                 Err(e) if creates && has_conflicted => {
                     // The key existed, perhaps by this very write. The next sweep has to
                     // know, or it could undo a deletion.
@@ -1018,23 +1061,32 @@ impl SpooledBackend {
                 Err(e) => return Err(e),
             };
             if stored.as_ref().is_some_and(|(body, _)| *body == pending.body) {
-                self.spool.settle(key, pending.order).await;
+                self.spool.settle(&[key.to_string()], pending.order).await;
                 return Ok(Redone::Settled);
             }
-            // A newer value that was queued as well was confirmed to nobody, so this one
-            // is kept for whoever has to choose.
-            if is_behind && !stored.as_ref().is_some_and(|(body, _)| past.was_queued(body)) {
-                return Ok(Self::outdated(key));
+            if is_behind {
+                return Ok(match &stored {
+                    None => Self::outdated(key),
+                    Some((body, _)) if pending.accepted && !creates && past.was_queued(body) => Self::outdated(key),
+                    Some(_) => Redone::SetAside("its key has been written since"),
+                });
             }
             // After the read above: a write gone by then had been archived by then.
             if creates && self.is_archived(key, &pending.body).await? {
                 tracing::info!(target: "s3db::spool", key = %crate::redact::key(key), "a pending creation had landed and its value was replaced or deleted since: dropped");
                 return Ok(Redone::Settled);
             }
+            // Its caller was told that it failed, or died without an answer, and may have acted
+            // on that since: only a person can tell whether it is still wanted.
+            if !pending.accepted {
+                return Ok(Redone::SetAside(
+                    "0.8.x or older left it queued after an error, and this version doesn't apply those",
+                ));
+            }
             // Never over another value, not even one that was queued before it: whoever
             // claimed the key with that one may have seen by now that it is theirs.
             if creates && (stored.is_some() || has_conflicted || past.has_met_another(op_id)) {
-                return Ok(Redone::KeyTaken);
+                return Ok(Redone::SetAside("its key already had another value"));
             }
             let under = stored
                 .as_ref()
@@ -1052,14 +1104,13 @@ impl SpooledBackend {
                     anyhow::bail!("{key}: a spool file that can't be looked into yet may tell whose value is there");
                 }
                 None if has_conflicted => {
-                    tracing::warn!(target: "s3db::spool", key = %crate::redact::key(key), "dropped a queued write, never confirmed to whoever made it: another one got ahead of it");
-                    return Ok(Redone::Settled);
+                    return Ok(Redone::SetAside("the version it was to replace isn't there any more"));
                 }
                 None => pending.expected_etag.as_deref(),
             };
             match self.inner.put_cas(key, pending.body.clone(), expected_etag).await {
                 Ok(Cas::Ok) => {
-                    self.spool.settle(key, pending.order).await;
+                    self.spool.settle(&[key.to_string()], pending.order).await;
                     return Ok(Redone::Settled);
                 }
                 Err(e) if !(creates && crate::backend::is_unexplained_conflict(&e)) => return Err(e),
@@ -1105,51 +1156,38 @@ impl SpooledBackend {
         Ok(false)
     }
 
-    /// After the remote call failed: `true` if it landed anyway and its
-    /// intent is cleared. Any failure to tell leaves the intent pending.
-    async fn landed_despite_error(&self, op_id: &str, key: &str) -> Result<bool> {
-        let Some((_, db)) = self.spool.own.get() else {
-            return Ok(false);
-        };
-        let Some(pending) = pending_one(Arc::clone(db), op_id.to_string()).await? else {
-            return Ok(false);
-        };
-        if !self.holds(key, &pending.body).await? {
-            return Ok(false);
-        }
-        clear_intent_in(Arc::clone(db), op_id.to_string()).await?;
-        Ok(true)
-    }
-
-    /// `put_cas` for a write that must not outlive its own call: no intent, only
-    /// the read-back that tells a lost reply from a failed write.
-    async fn put_unspooled(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        let number = self.number_unspooled(key).await;
-        let outcome = match self.inner.put_cas(key, body.clone(), expected_etag).await {
-            Err(_) if self.holds(key, &body).await.unwrap_or(false) => Ok(Cas::Ok),
-            outcome => outcome,
-        };
-        if let (Ok(Cas::Ok), Some(number)) = (&outcome, number) {
-            self.spool.settle(key, number).await;
-        }
-        outcome
-    }
-
-    /// Drops this instance's pending intents for every key `doomed` accepts.
-    /// Waits out an intent another task holds, so a sweep's replay that is
-    /// already under way lands before the delete that follows, not after it.
-    async fn supersede(&self, doomed: impl Fn(&str) -> bool) -> Result<()> {
-        let Some((_, db)) = self.spool.own.get() else {
-            return Ok(());
-        };
-        for (op_id, pending) in pending_in(Arc::clone(db)).await?.pending {
-            if !doomed(&pending.key) {
-                continue;
+    /// Runs `delete` with every write that this instance has queued for a key that `doomed`
+    /// accepts held, so that no sweep delivers one in between. `delete` says whether the keys
+    /// are gone, and only then are those writes: one that was accepted isn't lost to a delete
+    /// that failed. Claims are taken in the order of the queue, so two of these can't
+    /// deadlock.
+    async fn superseding<T>(
+        &self,
+        keys: &[String],
+        delete: impl Future<Output = Result<T>>,
+        is_gone: impl FnOnce(&T) -> bool,
+    ) -> Result<T> {
+        let doomed: HashSet<&str> = keys.iter().map(String::as_str).collect();
+        let own = self.spool.own.get().map(|(_, db)| db);
+        let mut held = Vec::new();
+        if let Some(db) = own {
+            for (op_id, pending) in pending_in(Arc::clone(db)).await?.pending {
+                if doomed.contains(pending.key.as_str()) {
+                    held.push((db, self.spool.claim_waiting(&op_id).await));
+                }
             }
-            let _claim = self.spool.claim_waiting(&op_id).await;
-            clear_intent_in(Arc::clone(db), op_id).await?;
         }
-        Ok(())
+        let number = self.number(keys).await;
+        let outcome = delete.await?;
+        if is_gone(&outcome) {
+            if let Some(number) = number {
+                self.spool.settle(keys, number).await;
+            }
+            for (db, claim) in &held {
+                self.spool.clear_intent(db, claim.op_id.clone()).await?;
+            }
+        }
+        Ok(outcome)
     }
 }
 
@@ -1159,9 +1197,8 @@ impl Backend for SpooledBackend {
         self
     }
 
-    /// Forwards the capability: this layer only guards `put_cas`, so a call
-    /// that goes straight to the inner backend loses nothing this layer adds
-    /// — see [`Backend::as_atomic`].
+    /// Forwards the capability: this layer only adds [`SpooledBackend::enqueue`], so a call
+    /// that goes straight to the inner backend loses nothing — see [`Backend::as_atomic`].
     fn as_atomic(&self) -> Option<&dyn crate::atomic::AtomicBackend> {
         self.inner.as_atomic()
     }
@@ -1190,112 +1227,41 @@ impl Backend for SpooledBackend {
         self.inner.get_uncached(key).await
     }
 
-    /// Records the intent, then forwards to `inner`. On `Err`, reads the key
-    /// back first: a write that landed with its reply lost returns
-    /// `Ok(Cas::Ok)`, and only one whose outcome is still unknown, or that
-    /// didn't land, stays queued for [`SpooledBackend::recover_pending`]. Three are
-    /// not: a creation the store answered with a conflict, as the key already
-    /// existed, a write that the store can never hold, and one that this crate gives up
-    /// when it clashes with another key, see this module's doc comment.
-    /// Nor is the state that this crate keeps of the bucket and of its own operations, see
-    /// this module's doc comment.
+    /// Reaches `inner` or fails, and is never applied later. On `Err`, reads the key back: a
+    /// write that landed with its reply lost returns `Ok(Cas::Ok)`.
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        // By key too, for an application that puts a copy back itself, and for a decorator
-        // that runs its writes in another task, where `NO_REPLAY` isn't set.
-        if NO_REPLAY.try_with(|()| ()).is_ok() || is_never_late(key) {
-            return self.put_unspooled(key, body, expected_etag).await;
+        // For `writes_ended`.
+        let _claim = self.spool.claim(&format!("{WRITING}{}", random_op_id()?));
+        let keys = [key.to_string()];
+        let number = self.number(&keys).await;
+        let outcome = match self.inner.put_cas(key, body.clone(), expected_etag).await {
+            Err(_) if self.holds(key, &body).await.unwrap_or(false) => Ok(Cas::Ok),
+            outcome => outcome,
+        };
+        if let (Ok(Cas::Ok), Some(number)) = (&outcome, number) {
+            self.spool.settle(&keys, number).await;
         }
-        let op_id = random_op_id()?;
-        // Before the intent exists, so no sweep ever sees it unowned while
-        // this call can still act on it.
-        let _claim = self
-            .spool
-            .claim(&op_id)
-            .context("spool op id already in use (random id collision)")?;
-        let order = self.spool.record_intent(&op_id, key, expected_etag, &body).await?;
-        let left = Left::new(&op_id, order, expected_etag, &body);
-        let mut left = LeftOnDrop::new(&self.spool, key, left);
-        match self.inner.put_cas(key, body, expected_etag).await {
-            Ok(cas) => {
-                self.spool.clear_intent(&op_id).await?;
-                left.disarm();
-                if cas == Cas::Ok {
-                    self.spool.settle(key, order).await;
-                }
-                Ok(cas)
-            }
-            // A replay could only be turned down again, or bring back what the caller,
-            // told that nothing was written, has undone or stored elsewhere.
-            Err(e)
-                if crate::backend::never_lands(&e)
-                    || (crate::backend::is_clash(&e) && crate::backend::second_key_of(key).is_some()) =>
-            {
-                self.spool.clear_intent(&op_id).await?;
-                left.disarm();
-                Err(e)
-            }
-            Err(e) => match self.landed_despite_error(&op_id, key).await {
-                Ok(true) => {
-                    left.disarm();
-                    self.spool.settle(key, order).await;
-                    Ok(Cas::Ok)
-                }
-                checked => {
-                    if let Err(check) = checked {
-                        tracing::debug!(target: "s3db::spool", key, error = %check, "could not check a failed write");
-                    }
-                    // The key existed, so a replay could only undo a deletion.
-                    if expected_etag.is_none() && crate::backend::is_unexplained_conflict(&e) {
-                        self.spool.clear_intent(&op_id).await?;
-                        left.disarm();
-                    }
-                    left.record().await;
-                    Err(e)
-                }
-            },
-        }
+        outcome
     }
 
-    /// Drops this instance's queued writes to `key` before deleting it — see
-    /// this module's doc comment.
+    /// What was queued for `key` before is dropped once it is deleted — see this module's doc
+    /// comment.
     async fn delete(&self, key: &str) -> Result<DeleteOutcome> {
-        self.supersede(|pending| pending == key).await?;
-        self.outdate(vec![key.to_string()]).await?;
-        self.inner.delete(key).await
+        let delete = self.inner.delete(key);
+        self.superseding(&[key.to_string()], delete, DeleteOutcome::all_confirmed)
+            .await
     }
 
+    /// As [`Self::delete`], if all of them are: which ones are gone isn't told otherwise.
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
-        let doomed: HashSet<&str> = keys.iter().map(String::as_str).collect();
-        self.supersede(|pending| doomed.contains(pending)).await?;
-        self.outdate(keys.to_vec()).await?;
-        self.inner.delete_many(keys).await
+        let delete = self.inner.delete_many(keys);
+        self.superseding(keys, delete, DeleteOutcome::all_confirmed).await
     }
 
-    /// Claims this instance's queued writes to `key` before deleting, so no
-    /// sweep replays one in between, and clears them only once the delete
-    /// landed — see this module's doc comment. Claims are taken in the
-    /// order of the queue, so two of these on one key can't deadlock.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
-        let own = self.spool.own.get().map(|(_, db)| db);
-        let mut held = Vec::new();
-        if let Some(db) = own {
-            for (op_id, pending) in pending_in(Arc::clone(db)).await?.pending {
-                if pending.key == key {
-                    held.push((db, self.spool.claim_waiting(&op_id).await));
-                }
-            }
-        }
-        let number = self.number_unspooled(key).await;
-        let outcome = self.inner.delete_cas(key, expected_etag).await?;
-        if outcome == Cas::Ok {
-            if let Some(number) = number {
-                self.spool.settle(key, number).await;
-            }
-            for (db, claim) in &held {
-                clear_intent_in(Arc::clone(db), claim.op_id.clone()).await?;
-            }
-        }
-        Ok(outcome)
+        let delete = self.inner.delete_cas(key, expected_etag);
+        self.superseding(&[key.to_string()], delete, |outcome| *outcome == Cas::Ok)
+            .await
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {

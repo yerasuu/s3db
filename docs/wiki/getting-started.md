@@ -70,6 +70,6 @@ For read-modify-write, `Collection::update` does the retry loop for you; see
 
 ## Next
 
-- On S3 or R2, wrap the backend in the [resilience stack](cache-and-spool.md) (retries, cache, write spool). The bare
+- On S3 or R2, wrap the backend in the [resilience stack](cache-and-spool.md) (retries, cache, an optional write queue). The bare
   driver gives a conditional write a single attempt, so an `Err` may still have been applied: read before retrying.
 - Schedule [maintenance](history-ttl-gc.md#maintenance): history grows without bound until you set a maximum age.

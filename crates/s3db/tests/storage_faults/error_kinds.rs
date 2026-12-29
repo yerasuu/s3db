@@ -57,9 +57,7 @@ async fn a_key_that_cannot_be_forgotten_yet_is_a_conflict() {
     let error = forget_key(backend.as_ref(), &ring, &old).await.unwrap_err();
     assert_kind(&error, ErrorKind::Conflict);
 
-    backend.next(Op::Put, "notes/b", Fault::Fail);
-    let queued = spooled.put_cas("notes/b", b"2".to_vec(), None).await;
-    assert!(queued.is_err());
+    spooled.enqueue("notes/b", b"2".to_vec(), None).await.unwrap();
     let error = forget_key(&spooled, &ring, &old).await.unwrap_err();
     assert!(format!("{error:#}").contains("queued"), "{error:#}");
     assert_kind(&error, ErrorKind::Conflict);

@@ -6,7 +6,7 @@
 //!
 //! - `counter`: the last number given to a write, so no clock is needed to tell which of
 //!   two came later.
-//! - `<SHA-256 of a key>.log`, only for keys with writes that were left queued: one line for
+//! - `<SHA-256 of a key>.log`, only for keys with queued writes: one line for
 //!   each, with what it takes to recognise its value in the store.
 
 use super::{PendingWrite, SpooledBackend, TABLE, WriteSpool};
@@ -27,7 +27,7 @@ const EXTENSION: &str = "log";
 /// A number and its complement, which tells one that was written whole.
 const SLOT_LEN: usize = 16;
 
-/// A write that was left queued, without its value.
+/// A queued write, without its value.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Left {
@@ -46,18 +46,14 @@ pub(super) struct Left {
 }
 
 impl Left {
-    pub(super) fn new(op_id: &str, order: u64, expected_etag: Option<&str>, body: &[u8]) -> Self {
+    pub(super) fn of(op_id: &str, pending: &PendingWrite) -> Self {
         Left {
             op_id: op_id.to_string(),
-            order,
-            expected_etag: expected_etag.map(str::to_string),
-            digest: digest(body),
+            order: pending.order,
+            expected_etag: pending.expected_etag.clone(),
+            digest: digest(&pending.body),
             ..Left::default()
         }
-    }
-
-    pub(super) fn of(op_id: &str, pending: &PendingWrite) -> Self {
-        Left::new(op_id, pending.order, pending.expected_etag.as_deref(), &pending.body)
     }
 
     pub(super) fn over(mut self, etag: &str, op_id: &str) -> Self {
@@ -424,88 +420,27 @@ impl WriteSpool {
             .context("ordering the writes of a spool panicked")?
     }
 
-    /// Records that `key` is past every write queued before `order`. A failure is only
+    /// Records that `keys` are past every write queued before `order`. A failure is only
     /// logged: the store has done what was asked, and has to be reported so.
-    pub(super) async fn settle(&self, key: &str, order: u64) {
-        let owned = key.to_string();
-        if let Err(e) = self.ordering(move |known| known.settle(&owned, order)).await {
-            tracing::warn!(target: "s3db::spool", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "couldn't record that a key has moved on, an older queued write may still be tried on it");
+    pub(super) async fn settle(&self, keys: &[String], order: u64) {
+        let owned = keys.to_vec();
+        let settled = self.ordering(move |known| owned.iter().try_for_each(|key| known.settle(key, order)));
+        if let Err(e) = settled.await {
+            tracing::warn!(target: "s3db::spool", cause = %crate::redact::cause(e.as_ref()), "couldn't record that a key has moved on, an older queued write may still be tried on it");
         }
     }
 }
 
 impl SpooledBackend {
-    /// A number for a change of `key` that isn't queued, taken before it is sent: what is
+    /// A number for a change of `keys` that isn't queued, taken before it is sent: what is
     /// queued later isn't older than it. `None` if nothing is queued that it could be newer
     /// than. A failure is only logged, as such a change can't depend on this directory.
-    pub(super) async fn number_unspooled(&self, key: &str) -> Option<u64> {
-        let keys = [key.to_string()];
-        let numbered = self.spool.ordering(move |order| order.next_if_left(&keys)).await;
+    pub(super) async fn number(&self, keys: &[String]) -> Option<u64> {
+        let owned = keys.to_vec();
+        let numbered = self.spool.ordering(move |order| order.next_if_left(&owned)).await;
         numbered.unwrap_or_else(|e| {
-            tracing::warn!(target: "s3db::spool", key = %crate::redact::key(key), cause = %crate::redact::cause(e.as_ref()), "couldn't number a write, an older queued one may still be tried on its key");
+            tracing::warn!(target: "s3db::spool", cause = %crate::redact::cause(e.as_ref()), "couldn't number a change, an older queued write may still be tried on its key");
             None
         })
-    }
-
-    /// Makes what any process has queued for `keys` too old to be delivered, for a delete
-    /// that is about to be sent.
-    pub(super) async fn outdate(&self, keys: Vec<String>) -> Result<()> {
-        self.spool
-            .ordering(move |order| {
-                let Some(number) = order.next_if_left(&keys)? else {
-                    return Ok(());
-                };
-                keys.iter().try_for_each(|key| order.settle(key, number))
-            })
-            .await
-    }
-}
-
-/// Records a write as left in the queue when it goes, unless [`Self::disarm`]ed. A call
-/// may also end by being cancelled, and then nobody is there to do it.
-pub(super) struct LeftOnDrop {
-    order: Order,
-    left: Option<(String, Left)>,
-}
-
-impl LeftOnDrop {
-    pub(super) fn new(spool: &WriteSpool, key: &str, left: Left) -> Self {
-        LeftOnDrop {
-            order: spool.order.clone(),
-            left: Some((key.to_string(), left)),
-        }
-    }
-
-    pub(super) fn disarm(&mut self) {
-        self.left = None;
-    }
-
-    /// Does it now, so that it is there once the caller has the error.
-    pub(super) async fn record(mut self) {
-        if let Some(work) = self.work()
-            && let Err(e) = tokio::task::spawn_blocking(work).await
-        {
-            tracing::warn!(target: "s3db::spool", error = %e, "recording the order of a queued write panicked");
-        }
-    }
-
-    fn work(&mut self) -> Option<impl FnOnce() + Send + 'static> {
-        let (key, left) = self.left.take()?;
-        let order = self.order.clone();
-        Some(move || {
-            if let Err(e) = order.leave(&key, [left]) {
-                tracing::warn!(target: "s3db::spool", key = %crate::redact::key(&key), cause = %crate::redact::cause(e.as_ref()), "couldn't record the order of a queued write, the next sweep of this process does");
-            }
-        })
-    }
-}
-
-impl Drop for LeftOnDrop {
-    fn drop(&mut self) {
-        let Some(work) = self.work() else { return };
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn_blocking(work)),
-            Err(_) => work(),
-        }
     }
 }

@@ -1,10 +1,9 @@
-//! A write that returned an error and stayed queued, on a key that has moved on since: it is
-//! older than what is there, so it must not land.
+//! A write that stayed queued, on a key that has moved on since: it is older than what is
+//! there, so it must not land.
 
 use crate::store::Store;
 use s3db::{Backend, Blob, Cas, Cipher, SpooledBackend};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 const KEY: &str = "files/a.json";
 
@@ -23,15 +22,10 @@ async fn setup(has_landed: bool) -> Setup {
     let store = Arc::new(Store::default());
     let process = || SpooledBackend::new(store.clone(), dir.path().join("spool"));
     let (behind, other) = (process(), process());
-    store.hold_nth(0, has_landed);
-    let cut_off = async {
-        store.wait_held().await;
-        store.down.store(true, Ordering::SeqCst);
-        store.let_go();
-    };
-    let (put, ()) = tokio::join!(behind.put_cas(KEY, b"old".to_vec(), None), cut_off);
-    assert!(put.is_err());
-    store.down.store(false, Ordering::SeqCst);
+    behind.enqueue(KEY, b"old".to_vec(), None).await.unwrap();
+    if has_landed {
+        store.deliver_unheard(&behind, KEY).await;
+    }
     Setup {
         _dir: dir,
         store,
@@ -77,7 +71,7 @@ async fn a_key_deleted_by_a_process_that_shares_the_spool_stays_deleted() {
     s.assert_stays_deleted("conditional").await;
 }
 
-/// The caller had an error and tried again, and that is what was deleted.
+/// It was written again without the queue, and that is what was deleted.
 #[tokio::test]
 async fn a_key_written_again_and_deleted_elsewhere_stays_deleted() {
     for is_other in [false, true] {

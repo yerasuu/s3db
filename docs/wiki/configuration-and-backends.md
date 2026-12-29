@@ -135,9 +135,8 @@ it is to go; `GcReport::tombstones_in_doubt` says what to do if it is to stay.
 Both take fewer keys than S3: at most 255 bytes between two slashes. s3db allows longer names, so a write under such
 a key fails with `ErrorKind::Refused`: in a `Collection`, for instance, when the last part of the name is over 250
 bytes, since `.json` follows it. The same goes for an index value that ends its key, over 250 bytes under
-`Segment::Raw` or 187 under `Segment::Base64`. The spool doesn't queue a write the server has refused; one queued while
-the server couldn't be reached is later set aside in `rejected` (see [the write
-spool](cache-and-spool.md#write-spool)). RustFS also turns down empty, `.`
+`Segment::Raw` or 187 under `Segment::Base64`. One queued with `enqueue` is set aside in `rejected` once the server refuses it (see
+[the write spool](cache-and-spool.md#write-spool)). RustFS also turns down empty, `.`
 and `..` parts and some control characters.
 
 **MinIO doesn't list a key that lies below another object's key**, although it stores it and reads it back
@@ -277,7 +276,7 @@ requests, once per backend; writes that come meanwhile wait for it.
   delete access the check still works, but leaves one small object there for each backend that writes. A process that
   dies halfway leaves one too. All of them are safe to delete.
 - Read-only users are never asked for anything: reading and listing don't check.
-- A write queued in the [spool](cache-and-spool.md#write-spool) stays there while the server is refused, and is delivered
+- A write queued with [`enqueue`](cache-and-spool.md#write-spool) stays there while the server is refused, and is delivered
   once the same endpoint supports the headers.
 - If the server answers `429` (R2 takes one write per second to a key) or `409`, the check waits a second and asks
   again, so the first write can take a few seconds.

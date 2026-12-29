@@ -621,9 +621,8 @@ async fn load_keyring(
 /// another process rotated since `ring` was loaded (reload it first) or if the
 /// stored config doesn't authenticate.
 ///
-/// Any other error is of the store. A [`crate::SpooledBackend`] doesn't queue what failed,
-/// so it is never applied later, but it may have been stored already if only the answer was
-/// lost: keep both passphrases until [`get_or_create_keyring`] has opened the bucket with
+/// Any other error is of the store. The change is never applied later, but it may have been
+/// stored already if only the answer was lost: keep both passphrases until [`get_or_create_keyring`] has opened the bucket with
 /// one of them.
 pub async fn rotate(backend: &dyn Backend, ring: &mut KeyRing, new_passphrase: &str) -> Result<String> {
     // One key for every attempt, so that whichever of them landed is

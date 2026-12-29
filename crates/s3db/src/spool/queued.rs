@@ -43,10 +43,12 @@ impl Queued {
 
 impl SpooledBackend {
     /// The writes that a [`Self::recover_pending`] would find and `counts` accepts, by
-    /// key and body, replaying none. Those that can't be read are included, as nothing
+    /// key and body, delivering none. Those that can't be read are included, as nothing
     /// tells what they are.
     pub(crate) async fn queued(&self, counts: Counts<'_>) -> Result<Queued> {
         let mut queued = Queued::default();
+        // One may be sealed under the key that is about to be forgotten.
+        self.spool.writes_ended().await;
         if let Some((path, db)) = self.spool.own.get() {
             let outcome = self.left_in_own(db, counts).await;
             queued.add(path, outcome);
@@ -87,8 +89,8 @@ impl SpooledBackend {
         Ok(claims)
     }
 
-    /// Waits for the calls that have an intent here to end: every write in progress
-    /// has one, so a backend in use would otherwise hardly ever be without any.
+    /// Waits for whoever is delivering a write, or deleting its key, to end: it may be gone
+    /// by then.
     async fn left_in_own(&self, db: &Arc<Database>, counts: Counts<'_>) -> Result<usize> {
         let scan = pending_in(Arc::clone(db)).await?;
         let mut left = scan.undecodable;
