@@ -1,8 +1,8 @@
 //! What goes wrong in an LSM table, told apart by `ErrorKind`.
 
 use s3db::{
-    Acknowledge, Backend, Cas, Cipher, CipherAlgorithm, ColumnDef, ErrorKind, LocalBackend, LocalEngine, LocalParams,
-    Schema, Table, TableConfig, Value, ValueKind, WriterAccess,
+    Acknowledge, Backend, Cas, Cipher, CipherAlgorithm, ColumnDef, CompressionStrategy, ErrorKind, LocalBackend,
+    LocalEngine, LocalParams, Schema, Table, TableConfig, Value, ValueKind, WriterAccess,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -140,4 +140,61 @@ async fn flushing_logged_bytes_that_are_no_row_is_corrupt() {
     let table = open(config(&backend, dir.path(), 7).with_schema(numbers())).await;
     let error = table.flush().await.map(drop).unwrap_err();
     assert_kind(&error, ErrorKind::Corrupt);
+}
+
+/// A flushed table with one row, its backend and its directory.
+async fn flushed(key: u8) -> (tempfile::TempDir, Arc<dyn Backend>, Table) {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = bucket(dir.path());
+    let table = open(config(&backend, dir.path(), key)).await;
+    table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
+    table.flush().await.unwrap().unwrap();
+    (dir, backend, table)
+}
+
+/// Lengths too long for what follows them. Added to an offset, these overflow a
+/// 32-bit `usize`; on 64 bits they are only out of bounds.
+#[tokio::test]
+async fn a_forged_bloom_length_is_corrupt() {
+    let (_dir, backend, table) = flushed(7).await;
+    let cipher = Cipher::from_key(&[7; 32], CipherAlgorithm::default());
+    let listed = backend.list_prefix("t/sst/").await.unwrap();
+    let sstable = listed[0].0.clone();
+    let aad = format!("{sstable}#footer");
+    let overhead = cipher.seal(&aad, &[], CompressionStrategy::None).unwrap().len();
+    damage_sstable(&backend, |body| {
+        let end = body.len() - 8;
+        let footer_len = u64::from_le_bytes(body[end..].try_into().unwrap()) as usize;
+        // Sealed with the table's own key, and as long as the real one, so that
+        // only what the footer says is wrong.
+        let mut plain = vec![0; footer_len - overhead];
+        plain[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let forged = cipher.seal(&aad, &plain, CompressionStrategy::None).unwrap();
+        body[end - footer_len..end].copy_from_slice(&forged);
+    })
+    .await;
+    let error = table.get(b"a").await.unwrap_err();
+    assert_kind(&error, ErrorKind::Corrupt);
+    assert!(format!("{error:#}").contains("declared bloom filter"), "{error:#}");
+}
+
+#[tokio::test]
+async fn a_forged_block_or_footer_length_stops_a_compaction() {
+    // The first block's length prefix; then a footer length whose low half is the true one.
+    for in_footer in [false, true] {
+        let (_dir, backend, table) = flushed(7).await;
+        table.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
+        table.flush().await.unwrap().unwrap();
+        damage_sstable(&backend, |body| {
+            if in_footer {
+                let high_half = body.len() - 4;
+                body[high_half] = 1;
+            } else {
+                body[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+            }
+        })
+        .await;
+        let error = table.compact().await.unwrap_err();
+        assert_kind(&error, ErrorKind::Corrupt);
+    }
 }

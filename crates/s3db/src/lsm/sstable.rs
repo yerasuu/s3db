@@ -292,19 +292,15 @@ pub(crate) struct Footer {
 /// object) and phase 2's ranged footer fetch (fed just the footer's own
 /// bytes), so the two paths can never disagree about what a footer means.
 fn parse_footer_plaintext(plain: &[u8]) -> Result<(Option<Bloom>, Vec<BlockIndexEntry>)> {
-    crate::error::check!(
-        Corrupt,
-        plain.len() >= 4,
-        "SSTable footer too short to contain a bloom length"
-    );
-    let bloom_len = u32::from_le_bytes(plain[0..4].try_into().unwrap()) as usize;
-    crate::error::check!(
-        Corrupt,
-        plain.len() >= 4 + bloom_len,
-        "SSTable footer shorter than its declared bloom filter"
-    );
-    let bloom = Bloom::from_bytes(&plain[4..4 + bloom_len]).context("parsing SSTable bloom filter")?;
-    let block_index: Vec<BlockIndexEntry> = crate::msgpack::from_slice(&plain[4 + bloom_len..])
+    let Some((bloom_len, rest)) = plain.split_first_chunk::<4>() else {
+        crate::error::fail!(Corrupt, "SSTable footer too short to contain a bloom length");
+    };
+    // Split, not `4 + bloom_len`: the stored length can wrap a 32-bit `usize`.
+    let Some((bloom, block_index)) = rest.split_at_checked(u32::from_le_bytes(*bloom_len) as usize) else {
+        crate::error::fail!(Corrupt, "SSTable footer shorter than its declared bloom filter");
+    };
+    let bloom = Bloom::from_bytes(bloom).context("parsing SSTable bloom filter")?;
+    let block_index: Vec<BlockIndexEntry> = crate::msgpack::from_slice(block_index)
         .map_err(|e| ErrorKind::Corrupt.context(e, "parsing SSTable block index"))?;
     Ok((bloom, block_index))
 }
@@ -328,13 +324,15 @@ pub(crate) fn open_footer(
         "SSTable object too short to contain a footer length"
     );
     let (body, footer_len_bytes) = object.split_at(object.len() - 8);
-    let footer_len = u64::from_le_bytes(footer_len_bytes.try_into().unwrap()) as usize;
-    crate::error::check!(
-        Corrupt,
-        body.len() >= footer_len,
-        "SSTable footer_len {footer_len} exceeds the {} bytes before it",
-        body.len()
-    );
+    let footer_len = u64::from_le_bytes(footer_len_bytes.try_into().unwrap());
+    // Not `as usize`: on 32 bits that drops the high half, and the length left over can pass the check.
+    let Some(footer_len) = usize::try_from(footer_len).ok().filter(|len| *len <= body.len()) else {
+        crate::error::fail!(
+            Corrupt,
+            "SSTable footer_len {footer_len} exceeds the {} bytes before it",
+            body.len()
+        );
+    };
     let blocks_end = (body.len() - footer_len) as u64;
     let sealed_footer = &body[body.len() - footer_len..];
     let plain = open(&footer_aad(sstable_key), sealed_footer)
@@ -445,18 +443,15 @@ fn read_all_with(
     let mut pos = 0usize;
     let mut block_idx = 0usize;
     while (pos as u64) < footer.blocks_end {
-        crate::error::check!(
-            Corrupt,
-            pos + 4 <= object.len(),
-            "SSTable truncated mid block-length-prefix"
-        );
-        let sealed_len = u32::from_le_bytes(object[pos..pos + 4].try_into().unwrap()) as usize;
+        let Some((sealed_len, rest)) = object[pos..].split_first_chunk::<4>() else {
+            crate::error::fail!(Corrupt, "SSTable truncated mid block-length-prefix");
+        };
+        let sealed_len = u32::from_le_bytes(*sealed_len) as usize;
         let sealed_start = pos + 4;
-        crate::error::check!(
-            Corrupt,
-            sealed_start + sealed_len <= object.len(),
-            "SSTable truncated mid block payload"
-        );
+        // Split, not `sealed_start + sealed_len`: the stored length can wrap a 32-bit `usize`.
+        let Some(sealed) = rest.get(..sealed_len) else {
+            crate::error::fail!(Corrupt, "SSTable truncated mid block payload");
+        };
         crate::error::check!(
             Corrupt,
             footer
@@ -465,13 +460,7 @@ fn read_all_with(
                 .is_some_and(|block| block.offset == sealed_start as u64 && block.len as usize == sealed_len),
             "block {block_idx} of {sstable_key} is not where its footer says"
         );
-        out.extend(decode_block_with(
-            &open,
-            sstable_key,
-            schema,
-            block_idx,
-            &object[sealed_start..sealed_start + sealed_len],
-        )?);
+        out.extend(decode_block_with(&open, sstable_key, schema, block_idx, sealed)?);
         pos = sealed_start + sealed_len;
         block_idx += 1;
     }
