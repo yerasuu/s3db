@@ -32,7 +32,7 @@ use crate::error::check;
 use anyhow::Result;
 use format::{Id, Place};
 use keys::Root;
-pub(crate) use presence::refuse_databases;
+pub(crate) use presence::{refuse_databases, trace_in_key, trace_in_store};
 use std::sync::Arc;
 
 /// What is decided when a database is created, and stored in it: every process that opens

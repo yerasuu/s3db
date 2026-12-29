@@ -8,6 +8,7 @@ use super::shapes::first_entries;
 use crate::backend::Backend;
 use crate::cipher::{Cipher, SealedFormat, SealedLayout, SealedWith};
 use crate::collection::{Collection, PurgeState, Tombstone};
+use crate::db::{trace_in_key, trace_in_store};
 use crate::history_times::dated_version;
 use crate::key_rotation::{queue, set_aside};
 use crate::migrate::{BASELINE_NAME, SchemaState};
@@ -144,6 +145,15 @@ pub enum Issue {
     /// Reading each entry finds them, so not without
     /// [`CheckOptions::sealed_formats`].
     HashedWithoutValue,
+    /// A database of [`crate::db`], or what is left of one, which [`Step::ResealOlderFormats`]
+    /// refuses to go over. It counts databases, each with one of its keys as the example. An
+    /// object named `FORMAT` that can't be read is taken for one.
+    ///
+    /// Without a cipher, one that has nothing but its `FORMAT` isn't found: an entry of a
+    /// collection can be called that too. Nor does [`check`] find one that the store leaves
+    /// out of its listings (see [`Backend::hides_nested_keys`]), as asking whether it does so
+    /// may take writing. [`apply`](super::apply()) asks, if it is to run that step.
+    NewEngineDatabase,
 }
 
 /// What an [`Issue`] asks for.
@@ -287,7 +297,7 @@ impl CheckReport {
 /// [`scan_key_usage`](crate::key_rotation::scan_key_usage) or
 /// [`reencrypt`](crate::key_rotation::reencrypt) to say.
 pub async fn check(backend: &dyn Backend, cipher: Option<&Cipher>, options: &CheckOptions<'_>) -> Result<CheckReport> {
-    let mut scan = scan(backend, cipher, options.sealed_formats).await?;
+    let mut scan = scan(backend, cipher, options.sealed_formats, false).await?;
     if let Some(cipher) = cipher {
         scan.entry_fields(backend, cipher, &options.collections).await?;
     }
@@ -295,24 +305,25 @@ pub async fn check(backend: &dyn Backend, cipher: Option<&Cipher>, options: &Che
 }
 
 /// [`check`] without what only reading objects that aren't records would find,
-/// none of which blocks [`apply`](super::apply()).
-pub(super) async fn check_records(backend: &dyn Backend, cipher: &Cipher) -> Result<CheckReport> {
-    Ok(scan(backend, Some(cipher), false).await?.finish())
+/// none of which blocks [`apply`](super::apply()). `may_hide` is whether to look for databases
+/// that the store may leave out of its listings.
+pub(super) async fn check_records(backend: &dyn Backend, cipher: &Cipher, may_hide: bool) -> Result<CheckReport> {
+    Ok(scan(backend, Some(cipher), false, may_hide).await?.finish())
 }
 
-async fn scan(backend: &dyn Backend, cipher: Option<&Cipher>, sealed_formats: bool) -> Result<Scan> {
+async fn scan(backend: &dyn Backend, cipher: Option<&Cipher>, sealed_formats: bool, may_hide: bool) -> Result<Scan> {
     if !sealed_formats {
-        return scan_stored(backend, cipher, false).await;
+        return scan_stored(backend, cipher, false, may_hide).await;
     }
     // Before listing: what is delivered from then on isn't in the list.
     let mut queued = queue::in_older_formats(backend).await?;
-    let mut scan = scan_stored(backend, cipher, true).await?;
+    let mut scan = scan_stored(backend, cipher, true, may_hide).await?;
     // As in `scan_key_usage`: a file let go of meanwhile may have been delivered to a key
     // already gone over, and once more is enough, as there may always be such a file.
     if queued.files.is_empty() && !queued.not_seen.is_empty() {
         let later = queue::in_older_formats(backend).await?;
         if later.files.is_empty() && queued.may_have_landed(&later) {
-            scan = scan_stored(backend, cipher, true).await?;
+            scan = scan_stored(backend, cipher, true, may_hide).await?;
         }
         queued = later;
     }
@@ -326,7 +337,12 @@ async fn scan(backend: &dyn Backend, cipher: Option<&Cipher>, sealed_formats: bo
 }
 
 /// [`scan`] of the bucket and of what the spool set aside, but not of its queue.
-async fn scan_stored(backend: &dyn Backend, cipher: Option<&Cipher>, sealed_formats: bool) -> Result<Scan> {
+async fn scan_stored(
+    backend: &dyn Backend,
+    cipher: Option<&Cipher>,
+    sealed_formats: bool,
+    may_hide: bool,
+) -> Result<Scan> {
     let mut scan = Scan::default();
     scan.detection.records_read = cipher.is_some();
     scan.reads_entries = sealed_formats;
@@ -339,6 +355,7 @@ async fn scan_stored(backend: &dyn Backend, cipher: Option<&Cipher>, sealed_form
         if sealed_formats {
             scan.sealed_format(backend, &key, size).await?;
         }
+        scan.database(backend, cipher, &key, size, may_hide).await?;
         scan.record(backend, cipher, &key, size).await?;
     }
     if sealed_formats {
@@ -391,6 +408,8 @@ struct Scan {
     fields_explained: HashSet<String>,
     /// No release up to v0.6.3 opens the bucket.
     closed_to_v0_6: bool,
+    /// The roots of those found, as each has many objects and counts once.
+    databases: HashSet<String>,
     /// The last [`Issue::UnreadableRecords`]: a record may be so in several ways, and
     /// counts once.
     last_unreadable: String,
@@ -514,6 +533,26 @@ impl Scan {
         self.detection.add(family, era, mark, key);
         if !format.is_current() {
             self.find(Issue::OlderSealedFormats, "", key);
+        }
+        Ok(())
+    }
+
+    async fn database(
+        &mut self,
+        backend: &dyn Backend,
+        cipher: Option<&Cipher>,
+        key: &str,
+        size: u64,
+        may_hide: bool,
+    ) -> Result<()> {
+        let found = match (trace_in_key(key), cipher) {
+            (None, Some(cipher)) => trace_in_store(backend, cipher, key, size, may_hide).await?,
+            (found, _) => found,
+        };
+        if let Some(found) = found
+            && self.databases.insert(found.root)
+        {
+            self.find(Issue::NewEngineDatabase, "", &found.key);
         }
         Ok(())
     }
@@ -966,6 +1005,12 @@ fn triage(issue: Issue) -> (Severity, Option<Step>, &'static str) {
             "nothing to do unless the index hash secret is replaced: a rehash reports them, for you to \
              claim again. The reindex of their index gives them their value, and so does writing them \
              again through it",
+        ),
+        Issue::NewEngineDatabase => (
+            Blocker,
+            None,
+            "a database of s3db::db, or an object named FORMAT that can't be told from one: sealing its log again \
+             in place would break it, so no step runs here. This release has no way to do it yet",
         ),
     }
 }

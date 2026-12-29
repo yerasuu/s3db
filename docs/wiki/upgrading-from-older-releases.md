@@ -23,7 +23,7 @@ formats that are still read but weaker than the current ones, and leftovers noth
    | Severity | Meaning |
    |---|---|
    | `Blocker` | `apply` rewrites nothing while it is there: an unfinished transaction, migration or restore, records
-   of a later release |
+   of a later release, a database of the new engine (`s3db::db`) |
    | `Action` | Only you can do it; the finding's `advice` says what |
    | `Optional` | A step of `apply` does it, and nothing breaks without it |
    | `Info` | The ordinary calls of this release deal with it |

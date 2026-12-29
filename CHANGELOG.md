@@ -31,9 +31,14 @@
   `ErrorKind::Config`. Move those buckets to `redb` with `s3db-local-migrate`.
 - **`key_rotation::reencrypt` and `Step::ResealOlderFormats` of `compat::apply` refuse a bucket that holds such a
   database**, or what is left of one, before changing any object: sealing its records again in place would break it.
-  `reencrypt` fails with `ErrorKind::Refused`, and the step ends as `StepOutcome::Failed`; both name the root. An object
+  `reencrypt` fails with `ErrorKind::Refused`, and the step ends as `StepOutcome::Refused`. An object
   named `FORMAT` that can't be opened is taken for a database too. So for now the keys of such a bucket can't be
   rotated to the end. Buckets without one are not affected.
+- **`compat::check` reports such a database as a blocker**, the new `Issue::NewEngineDatabase`. So `compat::apply` no
+  longer runs the other rewriting steps before finding out that the reseal can't be done: it refuses all of them, also if
+  the reseal isn't among those asked for, and names the database in `blocked_by`. The recovery steps run as before. On a
+  store that hides nested keys, as MinIO does, `apply` also finds one that isn't listed if the reseal is asked for;
+  `check` doesn't, since finding out whether a store does that takes writing.
 
 ### Data loss on some S3 servers
 

@@ -62,8 +62,9 @@ pub enum Step {
     /// files that can't be looked into, because another process has them open or they
     /// changed less than a minute ago.
     ///
-    /// It fails, without changing any object, in a bucket that holds a database of
-    /// [`crate::db`], as [`crate::key_rotation::reencrypt`] does.
+    /// It can't be done in a bucket that holds a database of [`crate::db`], as
+    /// [`crate::key_rotation::reencrypt`] can't: see
+    /// [`Issue::NewEngineDatabase`](super::Issue::NewEngineDatabase).
     ResealOlderFormats,
     /// Deletes the records under `.conf/wal/`. Needs
     /// [`ApplyOptions::allow_delete`].
@@ -330,7 +331,7 @@ impl ApplyReport {
 /// **Order.** The recovery steps first. Then a preflight: [`check`](super::check()) again, and
 /// if any [`Severity::Blocker`](super::Severity::Blocker) is left (a
 /// transaction too young to be taken for abandoned, a migration or a restore
-/// halfway, records of a later release) the remaining steps are
+/// halfway, records of a later release, a database of [`crate::db`]) the remaining steps are
 /// [`StepOutcome::Refused`] and [`ApplyReport::blocked_by`] says why. Those
 /// rewrite objects that an unfinished operation may recognise by their exact
 /// bytes.
@@ -388,7 +389,11 @@ pub async fn apply(backend: &dyn Backend, cipher: &Cipher, options: &ApplyOption
     if rewriting.is_empty() {
         return Ok(report);
     }
-    let preflight = check_records(backend, cipher).await?;
+    // A step would only find what is hidden once those before it had run. Nor can this be left to
+    // `check`, which doesn't write, as asking a store for the first time does.
+    let may_hide =
+        rewriting.contains(&Step::ResealOlderFormats) && !matches!(backend.hides_nested_keys().await, Ok(false));
+    let preflight = check_records(backend, cipher, may_hide).await?;
     report.blocked_by = preflight.blockers().cloned().collect();
     for step in rewriting {
         let outcome = if report.blocked_by.is_empty() {
@@ -431,7 +436,10 @@ fn blocked_reason(preflight: &CheckReport) -> String {
         .blockers()
         .map(|finding| format!("{:?} ({})", finding.issue, finding.count))
         .collect();
-    format!("the bucket has unfinished work: {}", issues.join(", "))
+    format!(
+        "the bucket has unfinished work, or something that can't be rewritten: {}",
+        issues.join(", ")
+    )
 }
 
 async fn run_rewriting(

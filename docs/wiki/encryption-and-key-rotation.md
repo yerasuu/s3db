@@ -160,10 +160,10 @@ The steps, in order:
 
 **A bucket with a database of the new engine (`s3db::db`) can't finish a rotation yet.** Each record of its log has the
 digest of the one before, so sealing one again in place would break it. `reencrypt` fails with `ErrorKind::Refused`,
-naming the root of the database, before changing any object, those of the rest of the bucket included; `compat::apply`
-does the same in `ResealOlderFormats`. It also refuses what is left of such a database, and an object
-`<something>/FORMAT` that no key opens, since it may be of one. After a `rotate`, keep the retired passphrase:
-`forget_key` refuses while anything there needs it.
+naming the root of the database, before changing any object, those of the rest of the bucket included. `compat::check`
+reports the database as a blocker (`NewEngineDatabase`), and `compat::apply` rewrites nothing. All of them
+take for one what is left of such a database, and an object `<something>/FORMAT` that no key opens, since it may be of
+one. After a `rotate`, keep the retired passphrase: `forget_key` refuses while anything there needs it.
 
 More on the spool and on failures:
 

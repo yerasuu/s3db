@@ -6,6 +6,7 @@ use s3db::backup::{
     BackupOptions, BlobSource, Destination, RestoreOptions, Source, backup_blobs, backup_collection, restore_blobs,
     restore_collection,
 };
+use s3db::compat::{ApplyOptions, Issue, Step, StepOutcome, apply};
 use s3db::index_hash::IndexHasher;
 use s3db::lsm::{Acknowledge, Table, TableConfig, WriterAccess, WriterLease};
 use s3db::{DeleteOutcome, LocalBackend, MultiIndex, SecondaryIndex, Update};
@@ -1244,6 +1245,16 @@ async fn a_hidden_database_is_found_by_name_before_sealing_again() {
         let error = reencrypt(s3.as_ref(), &ring, u64::MAX).await.unwrap_err();
         assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
         assert!(format!("{error:#}").contains(root), "{error:#}");
+        // The steps before the one that can't be done aren't done either.
+        let options = ApplyOptions::default().with_steps([Step::MoveTombstones, Step::ResealOlderFormats]);
+        let report = apply(s3.as_ref(), &ring.cipher().unwrap(), &options).await.unwrap();
+        let refused = |(_, outcome): &(Step, StepOutcome)| matches!(outcome, StepOutcome::Refused { .. });
+        assert!(
+            report.steps.len() == 2 && report.steps.iter().all(refused),
+            "{report:?}"
+        );
+        assert_eq!(report.blocked_by[0].issue, Issue::NewEngineDatabase);
+        assert_eq!(report.blocked_by[0].examples, [format!("{root}/{kept}")]);
         assert_eq!(s3.get("notes/one.json").await.unwrap().0, before);
     }
 }
@@ -1462,7 +1473,6 @@ impl tracing::Subscriber for Warnings {
 /// Each of these steps ends as done over what it was shown.
 #[tokio::test]
 async fn an_upgrade_step_warns_that_it_may_not_see_everything() {
-    use s3db::compat::{ApplyOptions, Step, StepOutcome, apply};
     for (endpoint, expected) in [(Endpoint::HidesNested, 1), (Endpoint::Aws, 0)] {
         for step in [
             Step::SettleDeletes,

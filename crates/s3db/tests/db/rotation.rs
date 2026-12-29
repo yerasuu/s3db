@@ -1,7 +1,7 @@
 //! What seals a whole bucket again in place leaves alone one that holds a database.
 
 use crate::store::{Fault, Op, Store, objects, put, redb};
-use s3db::compat::{ApplyOptions, Step, StepOutcome, apply};
+use s3db::compat::{ApplyOptions, CheckOptions, Issue, Severity, Step, StepOutcome, apply, check};
 use s3db::db::{Database, NewDatabase, Options};
 use s3db::key_rotation::{KeyRing, forget_key, get_or_create_keyring, reencrypt, rotate};
 use s3db::{Backend, Cas, Cipher, Collection, CompressionStrategy, ErrorKind};
@@ -62,11 +62,11 @@ impl Bucket {
         rotate(self.db.as_ref(), &mut self.ring, "p2").await.unwrap();
     }
 
-    /// Neither of the two that seal again changes anything, and both name `named`.
-    async fn assert_left_alone(&mut self, named: &str) {
+    /// Neither of the two that seal again changes anything, and both say where the database is.
+    async fn assert_left_alone(&mut self, root: &str) {
         self.rotate().await;
         let before = objects(self.db.as_ref()).await;
-        let named = format!("{named:?}");
+        let named = format!("{root:?}");
 
         let error = reencrypt(self.db.as_ref(), &self.ring, u64::MAX).await.unwrap_err();
         assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
@@ -74,9 +74,17 @@ impl Bucket {
 
         let options = ApplyOptions::default().with_steps([Step::ResealOlderFormats]);
         let report = apply(self.db.as_ref(), &self.cipher(), &options).await.unwrap();
-        match report.outcome(Step::ResealOlderFormats) {
-            Some(StepOutcome::Failed { error, .. }) => assert!(error.contains(&named), "{error}"),
-            other => panic!("{named}: {other:?}"),
+        let outcome = report.outcome(Step::ResealOlderFormats);
+        assert!(matches!(outcome, Some(StepOutcome::Refused { .. })), "{outcome:?}");
+        let checked = check(self.db.as_ref(), Some(&self.cipher()), &CheckOptions::default())
+            .await
+            .unwrap();
+        for found in [report.blocked_by, checked.blockers().cloned().collect()] {
+            let [blocker] = &found[..] else {
+                panic!("{named}: {found:?}");
+            };
+            assert_eq!((blocker.issue, blocker.count), (Issue::NewEngineDatabase, 1));
+            assert!(blocker.examples[0].starts_with(&format!("{root}/")), "{blocker:?}");
         }
         assert_eq!(objects(self.db.as_ref()).await, before, "{named}");
     }
@@ -177,6 +185,8 @@ async fn keys_that_only_look_like_those_of_a_database_are_sealed_again() {
     // All but `.conf/encryption.json`.
     let sealed = objects(db.as_ref()).await.len() - 1;
 
+    let checked = check(db.as_ref(), Some(&bucket.cipher()), &CheckOptions::default()).await;
+    assert_eq!(checked.unwrap().of(Issue::NewEngineDatabase).count(), 0);
     let report = reencrypt(db.as_ref(), &bucket.ring, u64::MAX).await.unwrap();
     assert!(report.is_complete(), "{report:?}");
     assert_eq!(report.rewritten, sealed as u64);
@@ -202,6 +212,35 @@ async fn a_key_that_a_database_needs_is_not_forgotten() {
         delete_under(db, record).await;
         forget_key(db, &bucket.ring, &bucket.first_key).await.unwrap();
     }
+}
+
+/// Each counts once, however many objects it has.
+#[tokio::test]
+async fn a_check_counts_databases_and_writes_nothing() {
+    let bucket = Bucket::new().await;
+    for root in ["app/main", "other"] {
+        bucket.create_database(root).await;
+        for record in 1..4 {
+            bucket
+                .put_sealed(&format!("{root}/log/{:016}/{record:04}", 0), b"a record")
+                .await;
+        }
+    }
+    bucket.create_database("empty").await;
+    let before = objects(bucket.db.as_ref()).await;
+
+    // Without a cipher a `FORMAT` can't be told from an entry with that name.
+    for (cipher, count) in [(Some(bucket.cipher()), 3), (None, 2)] {
+        let checked = check(bucket.db.as_ref(), cipher.as_ref(), &CheckOptions::default())
+            .await
+            .unwrap();
+        let found: Vec<_> = checked.of(Issue::NewEngineDatabase).collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].count, found[0].severity), (count, Severity::Blocker));
+        assert_eq!((found[0].scope.as_str(), found[0].fixed_by), ("", None));
+        assert!(!checked.is_clean());
+    }
+    assert_eq!(objects(bucket.db.as_ref()).await, before);
 }
 
 async fn delete_under(db: &dyn Backend, prefix: &str) {

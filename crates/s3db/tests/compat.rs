@@ -541,6 +541,52 @@ async fn apply_refuses_to_rewrite_over_an_unfinished_migration() {
     );
 }
 
+/// Its reseal can't be done there, and the other steps would be done by the time it is refused.
+#[tokio::test]
+async fn apply_changes_nothing_next_to_a_database_of_the_new_engine() {
+    let (bucket, cipher) = open("v0.7.1/redb-aes", AES).await;
+    let db = bucket.db.as_ref();
+    abandon_migration(db, &cipher, &ITEMS, 2).await.unwrap();
+    // These only finish what was decided, and run whatever else there is.
+    let options = ApplyOptions::default()
+        .with_transaction_max_age(Duration::ZERO)
+        .with_collections([&USERS, &ITEMS, &SESSIONS])
+        .with_allow_delete(true);
+    let recovery = [Step::RecoverTransactions, Step::RecoverUpdates];
+    let recovered = apply(db, &cipher, &options.clone().with_steps(recovery)).await.unwrap();
+    assert!(recovered.is_complete(), "{recovered:?}");
+    let (new, chosen) = (s3db::db::NewDatabase::new(10, 10), s3db::db::Options::default());
+    let sealing = Arc::new(cipher.clone());
+    s3db::db::Database::open_or_create(Arc::clone(&bucket.db), sealing, "app/main", new, chosen)
+        .await
+        .unwrap();
+    let before = all_objects(db).await;
+
+    let report = apply(db, &cipher, &options.with_steps(STEPS_OF_AN_UPGRADE))
+        .await
+        .unwrap();
+    assert_eq!(all_objects(db).await, before);
+    for step in &STEPS_OF_AN_UPGRADE[2..] {
+        let outcome = report.outcome(*step);
+        assert!(
+            matches!(outcome, Some(StepOutcome::Refused { .. })),
+            "{step:?}: {outcome:?}"
+        );
+    }
+    let blockers: Vec<_> = report.blocked_by.iter().map(|finding| finding.issue).collect();
+    assert_eq!(blockers, [Issue::NewEngineDatabase]);
+    assert_eq!(report.blocked_by[0].examples, ["app/main/FORMAT"]);
+}
+
+async fn all_objects(db: &dyn Backend) -> Vec<(String, Vec<u8>, Option<String>)> {
+    let mut found = Vec::new();
+    for (key, _) in db.list_prefix("").await.unwrap() {
+        let (body, etag) = db.get(&key).await.unwrap();
+        found.push((key, body, etag));
+    }
+    found
+}
+
 #[tokio::test]
 async fn apply_leaves_young_transactions_and_says_what_blocks_it() {
     let (bucket, cipher) = open("v0.7.1/redb-aes", AES).await;
