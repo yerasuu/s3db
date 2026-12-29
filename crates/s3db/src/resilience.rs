@@ -61,6 +61,7 @@ use anyhow::Context as _;
 use anyhow::Result;
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::num::NonZeroU64;
 #[cfg(feature = "streaming")]
 use std::path::Path;
 use std::path::PathBuf;
@@ -98,6 +99,10 @@ pub struct ResilienceConfig {
     /// one to itself, since recovery delivers orphaned files to its own
     /// `inner` — see [`crate::spool`].
     pub local_dir: PathBuf,
+    /// How much the queue in `local_dir/spool` may hold, 256 MiB by default; zero is an error
+    /// in a config file. Processes that share `local_dir` should all have the same value: see
+    /// [`crate::spool::SpooledBackend::with_max_queued_bytes`].
+    pub max_queued_bytes: NonZeroU64,
     /// This and the next two are each lane's limit; zero is taken as one.
     pub max_concurrent_get: usize,
     pub max_concurrent_put: usize,
@@ -115,6 +120,13 @@ impl ResilienceConfig {
     #[must_use]
     pub fn with_local_dir(mut self, local_dir: PathBuf) -> Self {
         self.local_dir = local_dir;
+        self
+    }
+
+    /// Sets [`Self::max_queued_bytes`].
+    #[must_use]
+    pub fn with_max_queued_bytes(mut self, max_queued_bytes: NonZeroU64) -> Self {
+        self.max_queued_bytes = max_queued_bytes;
         self
     }
 
@@ -172,6 +184,7 @@ impl Default for ResilienceConfig {
     fn default() -> Self {
         ResilienceConfig {
             local_dir: PathBuf::from("./local"),
+            max_queued_bytes: crate::spool::DEFAULT_MAX_QUEUED_BYTES,
             max_concurrent_get: 64,
             max_concurrent_put: 32,
             max_concurrent_list: 16,
@@ -216,11 +229,8 @@ pub fn build_resilient_backend(
     let (spooled, spool): (Arc<dyn Backend>, Option<Arc<crate::spool::SpooledBackend>>) = if is_local {
         (cached, None)
     } else {
-        let spool = Arc::new(crate::spool::SpooledBackend::with_owner(
-            cached,
-            config.local_dir.join("spool"),
-            spool_owner,
-        ));
+        let spool = crate::spool::SpooledBackend::with_owner(cached, config.local_dir.join("spool"), spool_owner);
+        let spool = Arc::new(spool.with_max_queued_bytes(config.max_queued_bytes));
         (Arc::clone(&spool) as Arc<dyn Backend>, Some(spool))
     };
     ResilientBackend {

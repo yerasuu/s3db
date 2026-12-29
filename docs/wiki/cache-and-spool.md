@@ -29,6 +29,7 @@ added for every backend that isn't `local`, so `stack.spool` is `None` there.
 | `ResilienceConfig` | Default |
 |---|---|
 | `local_dir` | `./local` |
+| `max_queued_bytes` | 256 MiB, for the [write spool](#write-spool); not zero |
 | `max_concurrent_get` / `_put` / `_list` | 64 / 32 / 16 |
 | `max_retries`, `base_backoff` | 4, 100 ms |
 | `circuit_breaker` | opens after 5 failures for 10 s |
@@ -112,7 +113,11 @@ What `enqueue` promises, and what it doesn't:
 - **A queued creation can bring back a deleted key.** If a delivery got no answer, the write stays queued; if it had
   landed, and the key is then deleted from another machine or through another spool directory, the next sweep creates it
   again. Where that matters use `put_cas`, or delete through a backend that shares the directory. Updates can't do this.
-- It holds up to 256 MiB for a directory (`spool::MAX_QUEUED_BYTES`), and then returns `ErrorKind::Overloaded`.
+- It has a limit for the whole directory, and then returns `ErrorKind::Overloaded`: 256 MiB, or what you set in
+  `ResilienceConfig::max_queued_bytes` or `SpooledBackend::with_max_queued_bytes`. The files of other processes count
+  whole, some 70 KiB each to begin with, and may not shrink once delivered. A body takes up to twice its size.
+  **Use the same value in every process that shares the directory.** Each goes by its own: with different ones the
+  directory can grow up to the highest, and the processes with a lower one are refused meanwhile.
 - It stores one object. The history, index claims and creation time that go with an entry of a `Collection` aren't
   written.
 - It refuses the keys this crate keeps its own state in (`.conf/encryption.json`, tombstones, deadlines and the like)

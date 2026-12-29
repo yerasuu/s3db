@@ -69,8 +69,10 @@
 - **New: `SpooledBackend::enqueue(key, body, expected_etag)`** queues a write on purpose, to be delivered by
   `recover_pending`. `ResilientBackend::spool` gives you the `SpooledBackend`. It is a weaker promise: the write is on
   this disk only, its condition is checked on delivery, and a creation can still bring back a key deleted from
-  another machine. It holds up to `spool::MAX_QUEUED_BYTES` (256 MiB) for a directory and then returns the new
-  `ErrorKind::Overloaded`. See [the write spool](docs/wiki/cache-and-spool.md#write-spool).
+  another machine. It holds up to 256 MiB for a directory and then returns the new `ErrorKind::Overloaded`. Set another
+  limit with `ResilienceConfig::max_queued_bytes` (`max_queued_bytes` in a config file, where zero is an error) or
+  `SpooledBackend::with_max_queued_bytes`, the same in every process that shares the directory. See
+  [the write spool](docs/wiki/cache-and-spool.md#write-spool).
 - **What 0.8.x left queued is not delivered.** `recover_pending` moves each of those writes to a JSON file in the
   `rejected` directory of the spool, with a warning, and counts it in `RecoveryReport::set_aside`, unless it had already
   landed or its key was deleted since. Nothing is lost, but nothing is applied by itself either. **To have them

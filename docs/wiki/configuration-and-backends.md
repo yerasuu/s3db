@@ -366,6 +366,7 @@ algorithm = "x_cha_cha20_poly1305"
 
 [resilience]
 local_dir = "./local"
+max_queued_bytes = 268435456
 max_concurrent_get = 128
 base_backoff_ms = 100
 

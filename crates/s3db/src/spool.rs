@@ -25,8 +25,9 @@
 //!   it (a `403`, say), which is logged as a warning: credentials or a clock can be put
 //!   right, and the write is still owed then.
 //!
-//! The queue holds up to [`MAX_QUEUED_BYTES`] for a spool directory; past that `enqueue`
-//! returns [`crate::ErrorKind::Overloaded`] and queues nothing.
+//! The queue has a limit for a whole spool directory, [`DEFAULT_MAX_QUEUED_BYTES`] unless
+//! [`SpooledBackend::with_max_queued_bytes`] or [`crate::ResilienceConfig::max_queued_bytes`]
+//! sets another; past that `enqueue` returns [`crate::ErrorKind::Overloaded`] and queues nothing.
 //!
 //! `enqueue` refuses the keys that this crate keeps its own state in, since applied late they
 //! would undo what was done meanwhile: `.conf/encryption.json`, `.conf/index-hash.json`, what
@@ -189,6 +190,7 @@ use md5::{Digest, Md5};
 use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -205,11 +207,9 @@ pub(crate) use rejected::Rejected;
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_writes");
 const DB_EXTENSION: &str = "redb";
 
-/// How much [`SpooledBackend::enqueue`] lets a spool directory hold: the writes queued by that
-/// backend, as they are stored, plus the whole size of the files of the others in the
-/// directory, as nobody can look into those. A body takes up to twice its size. Processes that
-/// queue at the same moment may go over it by a write each.
-pub const MAX_QUEUED_BYTES: u64 = 256 * 1024 * 1024;
+/// How much [`SpooledBackend::enqueue`] lets a spool directory hold, 256 MiB, unless
+/// [`SpooledBackend::with_max_queued_bytes`] says otherwise.
+pub const DEFAULT_MAX_QUEUED_BYTES: NonZeroU64 = NonZeroU64::new(256 * 1024 * 1024).unwrap();
 
 /// Whether `key` is of an object that must not be written late: what the bucket's data is
 /// opened with, and what this crate keeps about an operation. Whoever asked for it goes on
@@ -277,6 +277,7 @@ struct WriteSpool {
     owner: Option<String>,
     order: Order,
     own: OnceCell<(PathBuf, Arc<Database>)>,
+    max_queued_bytes: NonZeroU64,
     /// What the writes in `own` take. Only this instance changes that file, so nobody else
     /// has to be asked.
     queued_bytes: Arc<Mutex<u64>>,
@@ -323,6 +324,7 @@ impl WriteSpool {
             root,
             owner,
             own: OnceCell::new(),
+            max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
             queued_bytes: Arc::default(),
             claimed: Mutex::new(HashSet::new()),
             released: Notify::new(),
@@ -414,6 +416,7 @@ impl WriteSpool {
         let order = self.order.clone();
         let root = self.root.clone();
         let queued_bytes = Arc::clone(&self.queued_bytes);
+        let max_queued_bytes = self.max_queued_bytes.get();
         let mut pending = PendingWrite {
             key: key.to_string(),
             expected_etag: expected_etag.map(str::to_string),
@@ -432,9 +435,9 @@ impl WriteSpool {
             let mut queued = queued_bytes.lock().unwrap_or_else(PoisonError::into_inner);
             check!(
                 Overloaded,
-                others.saturating_add(*queued).saturating_add(size) <= MAX_QUEUED_BYTES,
+                others.saturating_add(*queued).saturating_add(size) <= max_queued_bytes,
                 "the write queue in {} is full: {} bytes queued here, {others} in the files of others, {size} more \
-                 asked for, {MAX_QUEUED_BYTES} at most. Nothing was queued: deliver what there is with \
+                 asked for, {max_queued_bytes} at most. Nothing was queued: deliver what there is with \
                  SpooledBackend::recover_pending",
                 root.display(),
                 *queued
@@ -790,6 +793,30 @@ impl SpooledBackend {
         }
     }
 
+    /// Sets how much [`Self::enqueue`] lets the spool directory hold, instead of
+    /// [`DEFAULT_MAX_QUEUED_BYTES`]. In the stack of [`crate::build_resilient_backend`] it is
+    /// [`crate::ResilienceConfig::max_queued_bytes`].
+    ///
+    /// What counts is the writes queued by this backend, as they are stored, plus the whole
+    /// size of the files of the others in the directory, as nobody can look into those. Such a
+    /// file takes some 70 KiB to begin with, and may not shrink when its writes are delivered,
+    /// so leave room for what each process may have had queued. A body takes up to twice its
+    /// size, and one that doesn't fit in the limit by itself is refused however empty the queue
+    /// is. Processes that queue at the same moment may go over the limit by a write each.
+    ///
+    /// **Give every process that shares the directory the same value.** It isn't stored there:
+    /// each goes by its own, over what they all have queued. With different ones, the directory
+    /// can grow up to the highest, and those with a lower one are refused meanwhile, even if
+    /// they have queued nothing themselves.
+    ///
+    /// A lower limit than what is already queued drops nothing: `enqueue` refuses until enough
+    /// is delivered.
+    #[must_use]
+    pub fn with_max_queued_bytes(mut self, max_queued_bytes: NonZeroU64) -> Self {
+        self.spool.max_queued_bytes = max_queued_bytes;
+        self
+    }
+
     /// Accepts a write to be delivered later by [`Self::recover_pending`], and returns once
     /// it is on local disk. It isn't sent now, even if the store is there.
     ///
@@ -819,7 +846,7 @@ impl SpooledBackend {
     ///
     /// # Errors
     ///
-    /// [`crate::ErrorKind::Overloaded`] if the queue is full ([`MAX_QUEUED_BYTES`]), and
+    /// [`crate::ErrorKind::Overloaded`] if the queue is full ([`Self::with_max_queued_bytes`]), and
     /// [`crate::ErrorKind::InvalidInput`] for a key that this crate keeps its own state in. Any other
     /// is of the local disk. After an error nothing is queued, unless it was the commit to disk
     /// that failed, when it can't be told. If the call is cancelled the write may be queued.

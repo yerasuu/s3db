@@ -2,8 +2,12 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use s3db::spool::MAX_QUEUED_BYTES;
-use s3db::{Backend, Cas, ErrorKind, LocalBackend, LocalEngine, LocalParams, RecoveryReport, SpooledBackend};
+use s3db::spool::DEFAULT_MAX_QUEUED_BYTES;
+use s3db::{
+    Backend, Cas, ErrorKind, LocalBackend, LocalEngine, LocalParams, NoopMetrics, RecoveryReport, RequestCache,
+    ResilienceConfig, SpooledBackend, build_resilient_backend,
+};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -109,11 +113,12 @@ async fn the_state_that_this_crate_keeps_is_not_queued() {
 async fn a_full_queue_accepts_nothing_until_it_is_delivered() {
     let dir = tempfile::tempdir().unwrap();
     let (store, spool) = spooled(dir.path());
+    let limit = DEFAULT_MAX_QUEUED_BYTES.get();
     // Room for one of the writes below, but not for two.
-    let theirs = file_of(dir.path(), "theirs.redb", MAX_QUEUED_BYTES - 1000);
+    let theirs = file_of(dir.path(), "theirs.redb", limit - 1000);
     // Neither is part of the queue.
-    file_of(dir.path(), "rejected/large.redb", MAX_QUEUED_BYTES);
-    file_of(dir.path(), "notes.txt", MAX_QUEUED_BYTES);
+    file_of(dir.path(), "rejected/large.redb", limit);
+    file_of(dir.path(), "notes.txt", limit);
     let refused = async |key: &str| {
         let refused = spool.enqueue(key, vec![1; 600], None).await.unwrap_err();
         assert_eq!(ErrorKind::of(&refused), ErrorKind::Overloaded, "{refused:#}");
@@ -141,11 +146,70 @@ async fn a_full_queue_accepts_nothing_until_it_is_delivered() {
         .write(true)
         .open(&theirs)
         .unwrap()
-        .set_len(MAX_QUEUED_BYTES)
+        .set_len(limit)
         .unwrap();
     refused("k").await;
     std::fs::remove_file(theirs).unwrap();
     spool.enqueue("k", vec![1; 600], None).await.unwrap();
     // The store isn't held up by any of it.
     assert_eq!(spool.put_cas("direct", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
+}
+
+async fn assert_full(spool: &SpooledBackend, limit: u64) {
+    let refused = spool.enqueue("refused", vec![1; 600], None).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&refused), ErrorKind::Overloaded, "{refused:#}");
+    assert!(refused.to_string().contains(&format!("{limit} at most")), "{refused:#}");
+}
+
+#[tokio::test]
+async fn the_limit_of_the_queue_can_be_lower_or_higher() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_store, spool) = spooled(dir.path());
+    let spool = spool.with_max_queued_bytes(NonZeroU64::new(1000).unwrap());
+    spool.enqueue("k", vec![1; 600], None).await.unwrap();
+    assert_full(&spool, 1000).await;
+    assert_eq!(spool.recover_pending().await.unwrap().resolved, 1);
+    spool.enqueue("k2", vec![1; 600], None).await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_store, spool) = spooled(dir.path());
+    let default = DEFAULT_MAX_QUEUED_BYTES.get();
+    file_of(dir.path(), "theirs.redb", default);
+    assert_full(&spool, default).await;
+    let spool = spool.with_max_queued_bytes(NonZeroU64::MAX);
+    spool.enqueue("k", vec![1; 600], None).await.unwrap();
+}
+
+/// Each goes by its own limit, over what they all have queued.
+#[tokio::test]
+async fn processes_with_different_limits_share_a_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, high) = spooled(dir.path());
+    // Less than the file of the other takes, whatever is in it.
+    let low_limit = 10_000;
+    let low =
+        SpooledBackend::new(store, dir.path().join("spool")).with_max_queued_bytes(NonZeroU64::new(low_limit).unwrap());
+    low.enqueue("low", vec![1; 600], None).await.unwrap();
+    high.enqueue("high", vec![1; 600], None).await.unwrap();
+
+    assert_full(&low, low_limit).await;
+    high.enqueue("high2", vec![1; 600], None).await.unwrap();
+    // What it had accepted is still delivered.
+    assert_eq!(low.recover_pending().await.unwrap().resolved, 1);
+}
+
+#[tokio::test]
+async fn the_stack_passes_its_limit_on_to_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = spooled(dir.path());
+    // Wrapped, as the stack gives a bare local backend no queue.
+    let inner = Arc::new(RequestCache::new(store));
+    let config = ResilienceConfig::default()
+        .with_local_dir(dir.path().join("local"))
+        .with_max_queued_bytes(NonZeroU64::new(1000).unwrap());
+    let spool = build_resilient_backend(inner, config, Arc::new(NoopMetrics))
+        .spool
+        .unwrap();
+    spool.enqueue("k", vec![1; 600], None).await.unwrap();
+    assert_full(&spool, 1000).await;
 }

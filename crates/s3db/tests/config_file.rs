@@ -48,6 +48,7 @@ mode = "enabled"
 algorithm = "aes256_gcm"
 
 [resilience]
+max_queued_bytes = 1073741824
 max_concurrent_get = 128
 base_backoff_ms = 250
 
@@ -79,6 +80,7 @@ max_buffer_bytes = 1048576
         other => panic!("expected the s3 driver, got {other:?}"),
     }
     assert_eq!(config.encryption, EncryptionMode::enabled(CipherAlgorithm::Aes256Gcm));
+    assert_eq!(config.resilience.max_queued_bytes.get(), 1 << 30);
     assert_eq!(config.resilience.max_concurrent_get, 128);
     assert_eq!(
         config.resilience.base_backoff,
@@ -116,6 +118,7 @@ max_retries = 9
         ResilienceConfig::default().max_concurrent_get,
         "an omitted field keeps its default"
     );
+    assert_eq!(config.resilience.max_queued_bytes.get(), 256 * 1024 * 1024);
     assert_eq!(config.resilience.cache.ttl, CacheConfig::default().ttl);
     assert_eq!(config.gc.tombstone_purge_age, GcConfig::default().tombstone_purge_age);
     assert!(config.expiry.soft, "deleting for good has to be asked for");
@@ -196,6 +199,15 @@ fn duration_keys_are_named_after_their_unit() {
     assert_eq!(gc.unreadable_lease_max_age, ms(7));
     let unset: GcConfig = toml::from_str("").unwrap();
     assert_eq!(unset.unreadable_lease_max_age, Duration::from_secs(24 * 3600));
+}
+
+/// Zero is neither "no queue" nor "no limit", so it can't be guessed which was meant.
+#[test]
+fn a_queue_limit_that_is_no_size_is_rejected() {
+    for value in ["0", "-1", "1.5", "'256MiB'"] {
+        let err = rejection::<ResilienceConfig>(&format!("max_queued_bytes = {value}"));
+        assert!(err.contains("max_queued_bytes"), "{value}: {err}");
+    }
 }
 
 #[test]
