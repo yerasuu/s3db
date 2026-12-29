@@ -1,0 +1,80 @@
+//! A write to a key that the store has a directory at, which some MinIO versions turn down with
+//! `409 XMinioObjectExistsAsDirectory`.
+
+use super::*;
+
+const BELOW: &str = "data/par/kid";
+const KEY: &str = "data/par";
+
+/// A 409 is otherwise retried, and this one would be for as long as the other object is there.
+#[tokio::test]
+async fn a_write_where_the_store_has_a_directory_is_refused_at_once() {
+    for expected_etag in [None, Some("\"v1\"")] {
+        let (fake, s3) = Fake::start(Endpoint::KeepsDirectories).await;
+        fake.store(BELOW, b"below");
+        // Or the update would be turned down for the object that isn't there.
+        if expected_etag.is_some() {
+            fake.store(KEY, b"v");
+        }
+        let current = expected_etag.map(|_| etag(2));
+
+        let put = retrying(s3).put_cas(KEY, b"w".to_vec(), current.as_deref()).await;
+
+        let error = put.unwrap_err();
+        assert!(s3db::backend::is_permanent(&error), "{error:#}");
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
+        assert_eq!(fake.count(&format!("PUT {KEY}")), 1);
+    }
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn an_upload_where_the_store_has_a_directory_is_refused() {
+    let (fake, s3) = Fake::start(Endpoint::KeepsDirectories).await;
+    fake.store(BELOW, b"below");
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    std::fs::write(&source, b"w").unwrap();
+
+    let error = retrying(s3).put_stream(KEY, &source).await.unwrap_err();
+
+    assert!(s3db::backend::is_permanent(&error), "{error:#}");
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
+}
+
+/// The directory goes with what is in it, so the write is still owed.
+#[tokio::test]
+async fn a_queued_write_where_the_store_has_a_directory_lands_once_that_is_gone() {
+    let (fake, s3) = Fake::start(Endpoint::KeepsDirectories).await;
+    fake.store(BELOW, b"below");
+    let dir = tempfile::tempdir().unwrap();
+    let stack = spooling(Arc::clone(&s3), dir.path());
+    let spool = stack.spool.unwrap();
+    spool.enqueue(KEY, b"w".to_vec(), None).await.unwrap();
+
+    let report = spool.recover_pending().await.unwrap();
+    assert_eq!((report.still_pending, report.set_aside), (1, 0));
+
+    assert_eq!(s3.delete(BELOW).await.unwrap().confirmed, 1);
+    let report = spool.recover_pending().await.unwrap();
+    assert_eq!((report.resolved, report.still_pending), (1, 0));
+    assert_eq!(fake.keys(), [KEY]);
+}
+
+/// Nothing can name the parts of a manifest that the store has turned down.
+#[tokio::test]
+async fn a_refused_blob_leaves_no_parts_behind() {
+    const FILES: Blob = Blob::new("files");
+    let (fake, s3) = Fake::start(Endpoint::KeepsDirectories).await;
+    // Where the manifest of `a` goes.
+    let manifest = "files/a.json";
+    fake.store(&format!("{manifest}/kid"), b"below");
+
+    let put = FILES.put(&*s3, &cipher(), "a", b"body", None).await;
+
+    let error = put.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
+    assert_eq!(fake.count(&format!("PUT {manifest}")), 1);
+    let parts: Vec<String> = fake.keys().into_iter().filter(|key| key.contains("/.parts/")).collect();
+    assert_eq!(parts, Vec::<String>::new());
+}

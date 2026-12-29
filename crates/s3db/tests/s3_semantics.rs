@@ -26,6 +26,8 @@ use tokio::net::{TcpListener, TcpStream};
 mod batch_deletes;
 #[path = "s3_semantics/conditional_put.rs"]
 mod conditional_put;
+#[path = "s3_semantics/directory_keys.rs"]
+mod directory_keys;
 #[path = "s3_semantics/expected_etag.rs"]
 mod expected_etag;
 #[path = "s3_semantics/hidden_copies.rs"]
@@ -92,6 +94,9 @@ enum Endpoint {
     /// another object's and reads it back, but leaves it out of every listing, unless the
     /// prefix goes through a directory below that object. `If-Match` on `DELETE` is ignored.
     HidesNested,
+    /// A `PUT` for a key that others are stored below is turned down, as some MinIO versions do
+    /// for a key that is a directory to them.
+    KeepsDirectories,
     /// Listings are empty, whatever is stored.
     ListsNothing,
     /// Every key of a batch delete fails with this code.
@@ -234,6 +239,15 @@ impl Fake {
         etag(version)
     }
 
+    fn has_below(&self, key: &str) -> bool {
+        let below = format!("{key}/");
+        self.objects
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|stored| stored.starts_with(&below))
+    }
+
     fn keys(&self) -> Vec<String> {
         self.objects.lock().unwrap().keys().cloned().collect()
     }
@@ -346,6 +360,9 @@ impl Fake {
                 if request.key.contains("rejected") || request.key.split('/').any(|part| part.len() > 255) =>
             {
                 return error(status, code);
+            }
+            Endpoint::KeepsDirectories if request.method == "PUT" && self.has_below(&request.key) => {
+                return error(409, "XMinioObjectExistsAsDirectory");
             }
             Endpoint::DeniesProbes if request.key.contains("s3-delete-probe") => return error(403, "AccessDenied"),
             Endpoint::DeniesDeletingProbes if request.method == "DELETE" && request.key.contains("s3-delete-probe") => {

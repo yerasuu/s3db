@@ -152,6 +152,10 @@ bytes, since `.json` follows it. The same goes for an index value that ends its 
 [the write spool](cache-and-spool.md#write-spool)). RustFS also turns down empty, `.`
 and `..` parts and some control characters.
 
+Some MinIO versions turn down a write to a key that other objects lie below (`par` next to `par/kid`) with
+`409 XMinioObjectExistsAsDirectory`. It fails with `ErrorKind::Refused` and isn't retried. One queued with `enqueue`
+stays queued, and lands on a later `recover_pending` once those objects are deleted.
+
 **MinIO doesn't list a key that lies below another object's key**, although it stores it and reads it back
 (RELEASE.2025-09-07, with one drive and with four). With `par.json` and `par.json/kid.json` in a bucket, whichever is
 written first, every listing leaves out the second. Whatever goes by listings then misses that entry: backups,

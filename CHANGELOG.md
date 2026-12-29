@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### MinIO
+
+- **A write to a key that MinIO has a directory at is no longer retried as a passing conflict.** Some MinIO versions
+  answer `409 XMinioObjectExistsAsDirectory` for `par` while `par/kid` is stored. `put_cas` and `put_stream` now fail
+  with `ErrorKind::Refused` at once, and it no longer counts against the circuit breaker. One queued with `enqueue`
+  stays queued, with a warning, until the objects below it are deleted.
+
 ### Data loss on some S3 servers
 
 - **A server that accepts several simultaneous conditional writes is refused.** Some S3-compatible servers check

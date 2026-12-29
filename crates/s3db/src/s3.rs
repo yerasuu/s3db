@@ -99,6 +99,11 @@
 //! [`Backend::put_cas`] is about the key, the write counts as refused as well,
 //! so nothing tries it again.
 //!
+//! Some MinIO versions answer a write to a key that others are stored below (`p/par` next to
+//! `p/par/kid`) with `409 XMinioObjectExistsAsDirectory`. It fails with
+//! [`crate::ErrorKind::Refused`] and isn't retried, though it can succeed once those objects
+//! are deleted.
+//!
 //! MinIO also leaves out of its listings a key below another object's key
 //! (`p/par.json/kid.json` next to `p/par.json`), though it stores it and reads it
 //! back. [`Backend::hides_nested_keys`] finds that out, once for each [`S3Backend`],
@@ -519,7 +524,11 @@ impl S3Backend {
             Err(err) => {
                 let permanent = status_is_permanent(&err);
                 let rejected = permanent && rejects_key(key, &err);
+                let clashes = is_directory_there(&err);
                 let err = anyhow::Error::new(err).context(format!("couldn't write {key} to S3"));
+                if clashes {
+                    return Err(crate::backend::clash(err));
+                }
                 if rejected {
                     return Err(crate::backend::refused(err));
                 }
@@ -1000,7 +1009,11 @@ impl Backend for S3Backend {
                 // An answer that arrives with the limit still counts.
                 biased;
                 sent = request.send() => {
-                    sent.with_context(|| format!("uploading {key} to S3"))?;
+                    sent.map_err(|err| {
+                        let clashes = is_directory_there(&err);
+                        let err = anyhow::Error::new(err).context(format!("uploading {key} to S3"));
+                        if clashes { crate::backend::clash(err) } else { err }
+                    })?;
                     break;
                 }
                 limit = watch.unanswered() => limit,
@@ -1196,6 +1209,13 @@ fn rejects_key<E: ProvideErrorMetadata>(key: &str, err: &SdkError<E, HttpRespons
         (Some(400), Some("InvalidArgument")) => is_risky_as_path(key),
         _ => false,
     }
+}
+
+/// Whether a write was turned down because other keys make a directory of this one, as some
+/// MinIO versions answer. It is a 409, which would otherwise be retried for as long as those
+/// objects are there. Not for good: MinIO drops a directory along with what is in it.
+fn is_directory_there<E: ProvideErrorMetadata>(err: &SdkError<E, HttpResponse>) -> bool {
+    raw_status(err) == Some(409) && err.code() == Some("XMinioObjectExistsAsDirectory")
 }
 
 /// Checked here so that the answer doesn't depend on reaching the endpoint.

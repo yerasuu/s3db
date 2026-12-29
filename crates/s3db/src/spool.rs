@@ -125,7 +125,8 @@
 //!
 //! A write below a key that the `files` engine has an object at (`a.json/b` with an
 //! `a.json`), or that a transaction is writing, is refused too, but stays queued: it can
-//! land once that object is deleted or the transaction undone.
+//! land once that object is deleted or the transaction undone. So is one to a key that a
+//! MinIO server says is a directory of others, until those are deleted.
 //!
 //! # What 0.8.x left queued
 //!
