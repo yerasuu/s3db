@@ -283,6 +283,16 @@
   - `order/counter` grows from 32 to 48 bytes, and its number jumps once, to the microseconds since 1970. 0.8.x can go
     on using the file, but starts from one again if it is deleted while only that version runs: upgrade every process
     that shares the directory.
+- **A write that 0.8.x left queued is no longer dropped for its number alone.** If that version had lost
+  `order/counter` and started again from one, a write it queued then had a lower number than an older change of its key,
+  and `recover_pending` dropped it and counted it in `RecoveryReport::resolved` if the key was gone. Unless the spool
+  directory shows that the key was written or deleted after it, it is now set aside in `rejected`, with a warning.
+  - For the same reason, an update from `enqueue` is set aside instead of replacing the value of such a write that had
+    landed, unless that one was recorded first.
+- **An older copy of `order/counter` put back no longer makes a new write or delete pass for an older one.** A queued
+  write could be dropped, or replaced by one queued before it, and a delete could leave a creation of another process
+  queued, which brought the key back. The next change of a key that has a higher number recorded now corrects the
+  counter. Still don't put one back: a number that couldn't be recorded isn't noticed, and 0.8.x doesn't look.
 
 ### Breaking changes
 

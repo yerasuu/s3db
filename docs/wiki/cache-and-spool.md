@@ -154,8 +154,9 @@ Up to 0.8.1 every failed write was queued. Two things to do:
 - **Look for code that counted on it.** A write that fails is now yours to repeat, or to `enqueue`.
 - **Before upgrading, call `recover_pending` with 0.8.x** until `still_pending` and `skipped_files` are zero, if you want
   what is queued delivered. What is left there is not applied by the new version, because its callers were told that it
-  had failed: `recover_pending` sets it aside in `rejected`, unless it had landed or its key was deleted since. Nothing
-  is lost, but somebody has to look at the files. Upgrade every process that shares the directory.
+  had failed: `recover_pending` sets it aside in `rejected`, unless it had landed or its key is known to have been
+  deleted since. Nothing is lost, but somebody has to look at the files. Upgrade every process that shares the
+  directory.
 
 ## Other helpers
 

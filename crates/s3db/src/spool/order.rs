@@ -5,8 +5,9 @@
 //! queue of another that is running:
 //!
 //! - `counter`: the last number given to a write, so no clock is needed to tell which of
-//!   two came later. If it is lost, the next number is above all those in the logs, or a write
-//!   queued then would be dropped as older than what its key has been through.
+//!   two came later. If it is lost, or below what the log of a key has, as an older copy of it
+//!   is, the next number is above all those in the logs, or a write queued then would be dropped
+//!   as older than what its key has been through.
 //! - `<SHA-256 of a key>.log`, only for keys with queued writes: one line for
 //!   each, with what it takes to recognise its value in the store.
 
@@ -51,6 +52,12 @@ pub(super) struct Left {
     /// Whether the key was there when it was sent, so that it can't be a creation that is
     /// still owed.
     has_met_another: bool,
+    /// See [`PendingWrite::accepted`]. Only the number of one that was is known to be above
+    /// those recorded before it.
+    accepted: bool,
+    /// Which line of the log was the first of this write.
+    #[serde(skip)]
+    at: usize,
 }
 
 impl Left {
@@ -60,6 +67,7 @@ impl Left {
             order: pending.order,
             expected_etag: pending.expected_etag.clone(),
             digest: digest(&pending.body),
+            accepted: pending.accepted,
             ..Left::default()
         }
     }
@@ -98,15 +106,33 @@ enum Line {
 #[derive(Debug, Default)]
 pub(super) struct Past {
     left: BTreeMap<String, Left>,
-    settled: u64,
+    /// The number of each [`Line::Settled`], and which line it is.
+    settled: Vec<(usize, u64)>,
     landed: HashSet<String>,
 }
 
 impl Past {
-    /// Whether the key has been through a state newer than `pending`, which can only undo
-    /// it by now.
+    /// Whether the key has been through a state newer than `pending`, going by the numbers. For one
+    /// that wasn't accepted, [`Self::is_overtaken`] tells whether they can be believed.
     pub(super) fn is_behind(&self, pending: &PendingWrite) -> bool {
-        pending.order < self.settled
+        self.settled.iter().any(|(_, order)| pending.order < *order)
+    }
+
+    /// Whether the key is sure to have been through a state newer than `pending`, and not only to
+    /// have a higher number recorded: 0.8.x may have started the counter again before queueing it.
+    /// So the change has to come after it in the log too. The delivery of a queued write doesn't
+    /// count, as that one may have been queued earlier.
+    pub(super) fn is_overtaken(&self, op_id: &str, pending: &PendingWrite) -> bool {
+        // This version never gives a number below one that the log of the key has.
+        if pending.accepted {
+            return self.is_behind(pending);
+        }
+        let Some(own) = self.left.get(op_id) else {
+            return false;
+        };
+        self.settled.iter().any(|(at, order)| {
+            *at > own.at && pending.order < *order && self.left.values().all(|left| left.order != *order)
+        })
     }
 
     /// Whether the store has confirmed the write, or was seen to hold its value, and only its
@@ -130,12 +156,16 @@ impl Past {
     /// The write that `pending`, an update, has to go on top of, if `stored` is what one queued before
     /// it left, and only such writes have replaced the version that `pending` was to
     /// replace. Anybody else's is a conflict as any other.
-    pub(super) fn under(&self, pending: &PendingWrite, stored: &[u8]) -> Option<&str> {
+    ///
+    /// So is that of one that 0.8.x queued, unless it was recorded first: its number may be lower
+    /// only because that version started the counter again, and it would be the newer one.
+    pub(super) fn under(&self, op_id: &str, pending: &PendingWrite, stored: &[u8]) -> Option<&str> {
         let digest = digest(stored);
+        let own = self.left.get(op_id)?;
         let found = self
             .left
             .values()
-            .find(|left| left.order < pending.order && left.digest == digest)?;
+            .find(|left| left.order < pending.order && (left.accepted || left.at < own.at) && left.digest == digest)?;
         let mut left = found;
         loop {
             if left.expected_etag == pending.expected_etag {
@@ -219,9 +249,17 @@ impl Order {
         Ok(Counter { file, path })
     }
 
-    /// A number higher than any given before in this directory, by any process.
-    pub(super) fn next(&self) -> Result<u64> {
-        self.lock()?.next(&self.dir())
+    /// A number for a change of `keys`, higher than any given before in this directory, by any
+    /// process.
+    pub(super) fn next(&self, keys: &[String]) -> Result<u64> {
+        let mut counter = self.lock()?;
+        // Only of these keys, as numbers are never compared between two, and all the logs
+        // would be too much to read each time.
+        let mut recorded = 0;
+        for key in keys {
+            recorded = recorded.max(highest_in(&self.log(key))?);
+        }
+        counter.next(&self.dir(), recorded)
     }
 
     /// [`Self::next`] if any write to one of `keys` was left queued: only then is there
@@ -229,7 +267,7 @@ impl Order {
     pub(super) fn next_if_left(&self, keys: &[String]) -> Result<Option<u64>> {
         for key in keys {
             if self.has_left(key)? {
-                return self.next().map(Some);
+                return self.next(keys).map(Some);
             }
         }
         Ok(None)
@@ -249,12 +287,13 @@ impl Order {
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
         let mut past = Past::default();
-        for line in lines(&log) {
+        for (at, line) in lines(&log).enumerate() {
             match line {
                 Line::Left(left) => {
-                    past.left.insert(left.op_id.clone(), left);
+                    let first = past.left.get(&left.op_id).map_or(at, |known| known.at);
+                    past.left.insert(left.op_id.clone(), Left { at: first, ..left });
                 }
-                Line::Settled(order) => past.settled = past.settled.max(order),
+                Line::Settled(order) => past.settled.push((at, order)),
                 Line::Landed(op_id) => {
                     past.landed.insert(op_id);
                 }
@@ -409,8 +448,9 @@ struct Counter {
 
 impl Counter {
     /// On disk before it returns: if a power cut could take it back, a write queued after
-    /// it would get the number of an older one.
-    fn next(&mut self, dir: &Path) -> Result<u64> {
+    /// it would get the number of an older one. `recorded` is the highest number that the keys it
+    /// is for have in their logs.
+    fn next(&mut self, dir: &Path, recorded: u64) -> Result<u64> {
         let context = || format!("numbering a write in {}", self.path.display());
         let mut slots = Vec::new();
         self.file.read_to_end(&mut slots).with_context(context)?;
@@ -431,7 +471,8 @@ impl Counter {
             .take(2)
             .any(|slot| read_slot(slot).is_none() && slot.iter().any(|byte| *byte != 0));
         let floor = match last {
-            Some(last) if is_checked && !has_damage => last,
+            // Below what is recorded, somebody has put back an older copy.
+            Some(last) if is_checked && !has_damage && last >= recorded => last,
             _ => last.unwrap_or(0).max(highest_recorded(dir)?).max(micros_since_1970()),
         };
         // Never over the last one, which counts if this is cut short.
@@ -467,15 +508,24 @@ fn highest_recorded(dir: &Path) -> Result<u64> {
         if path.extension().is_none_or(|extension| extension != EXTENSION) {
             continue;
         }
-        let log = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        let numbers = lines(&log).map(|line| match line {
-            Line::Left(left) => left.order,
-            Line::Settled(order) => order,
-            Line::Landed(_) => 0,
-        });
-        highest = numbers.fold(highest, u64::max);
+        highest = highest.max(highest_in(&path)?);
     }
     Ok(highest)
+}
+
+/// The highest number in a log, zero if there is none.
+fn highest_in(path: &Path) -> Result<u64> {
+    let log = match std::fs::read(path) {
+        Ok(log) => log,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let numbers = lines(&log).map(|line| match line {
+        Line::Left(left) => left.order,
+        Line::Settled(order) => order,
+        Line::Landed(_) => 0,
+    });
+    Ok(numbers.max().unwrap_or(0))
 }
 
 /// Where a counter goes on from if it has to start again, for the numbers that no log has: that

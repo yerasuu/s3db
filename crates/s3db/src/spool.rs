@@ -97,7 +97,12 @@
 //! damaged, `enqueue` fails with an error that says so instead of queuing out of order. Once it
 //! is deleted, as that error says to, numbers go on above every one that the directory has
 //! recorded, and above the microseconds since 1970, for those that it couldn't record. That is
-//! the only use of a clock here. Don't put back an older copy of the counter.
+//! the only use of a clock here.
+//!
+//! Don't put back an older copy of the counter either. This version notices when it is to number a
+//! change of a key that has a higher number recorded, and goes on as above. It can't notice a
+//! number that wasn't recorded, and 0.8.x doesn't look: a delete through that version could then
+//! leave an older creation queued, and that would be delivered.
 //!
 //! # Writes set aside
 //!
@@ -140,7 +145,10 @@
 //! error or died before having an answer. Applying those now is what this version is not to do,
 //! so a sweep sets them aside, each with a warning, unless it finds that they had landed (the
 //! key or its history has that value) or that the key was deleted since through the same
-//! directory. Nothing is lost and nothing is applied by itself: see the section above for
+//! directory. That version may have started the numbers again, so a higher one isn't enough for
+//! that: if the directory doesn't tell which came first, the write is set aside. For the same
+//! reason an update from [`SpooledBackend::enqueue`] doesn't go over the value of such a write that
+//! had landed, unless that one was recorded first, and is set aside instead. Nothing is lost and nothing is applied by itself: see the section above for
 //! what to do with the files. To have them delivered as before, run `recover_pending` with
 //! 0.8.x, until nothing is left, before upgrading.
 //!
@@ -436,7 +444,7 @@ impl WriteSpool {
             let write_txn = db.begin_write().context("beginning spool write transaction")?;
             // Inside the transaction, so that `Order::forget` never misses a write that has
             // its number and isn't in the table yet.
-            pending.order = order.next()?;
+            pending.order = order.next(std::slice::from_ref(&pending.key))?;
             let serialized = rmp_serde::to_vec_named(&pending).context("serializing pending write")?;
             let size = serialized.len() as u64;
             let mut queued = queued_bytes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1114,7 +1122,10 @@ impl SpooledBackend {
             }
             if is_behind {
                 return Ok(match &stored {
-                    None => Self::outdated(key),
+                    None if past.is_overtaken(op_id, pending) => Self::outdated(key),
+                    None => Redone::SetAside(
+                        "0.8.x or older left it queued, and it can't be told whether its key was written or deleted before or after",
+                    ),
                     Some((body, _)) if pending.accepted && !creates && past.was_queued(body) => Self::outdated(key),
                     Some(_) => Redone::SetAside("its key has been written since"),
                 });
@@ -1138,7 +1149,7 @@ impl SpooledBackend {
             }
             let under = stored
                 .as_ref()
-                .and_then(|(body, etag)| Some((etag.as_str(), past.under(pending, body)?)));
+                .and_then(|(body, etag)| Some((etag.as_str(), past.under(op_id, pending, body)?)));
             let expected_etag = match under {
                 Some((etag, below)) => {
                     // Before it is sent, or a crash would leave the next one without a way to
