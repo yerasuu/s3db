@@ -15,6 +15,11 @@
     that version.
 - **A deadline that no sweep can finish says how to change it.** If the copy did say that a sweep had begun deleting
   the entry, those calls failed with `ErrorKind::Conflict` however often they were tried. They now fail as above.
+- **`restore_collection` no longer succeeds on an entry that a running sweep then deletes.** It happened if `MoveTimes`
+  died halfway, a sweep had claimed the entry, and the copy of the deadline was damaged: the restore replaced the copy
+  and left the claim. It now stops that sweep first, also if the original record of the deadline is damaged. If that
+  one is of a newer version, the restore fails with `ErrorKind::Config`: restore with that version. If the `files`
+  engine can't tell its version number, it fails with `ErrorKind::Corrupt` until `repair-counters` is run.
 
 ### Indexes on MinIO
 

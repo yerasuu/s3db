@@ -25,7 +25,7 @@
 
 use super::{
     CLAIMED_FOR_PURGE_MS, CLEARED_MS, Claim, NEVER_MS, ReverseMarker, Twin, create_due, drop_replaced_due, due_key,
-    expiry_at_prefix,
+    expiry_at_prefix, put_cleared,
 };
 use crate::backend::{Backend, Cas, is_clash};
 use crate::cipher::Cipher;
@@ -175,12 +175,7 @@ pub(super) async fn give_up_original(
             Ok(Err(_)) => {}
             // It was something else that couldn't be read.
             Ok(Ok(_)) => return Err(unreadable),
-            Err(newer) => {
-                return Err(newer.context(format!(
-                    "{name}: an expiry sweep of a newer version may be deleting this entry. Change its deadline with \
-                     that version"
-                )));
-            }
+            Err(newer) => return Err(left_to_newer(name, newer)),
         }
         // After the original, whose claim is then on this version or one before it.
         let entry_etag = backend.get_uncached(&entry_key).await?.1;
@@ -223,6 +218,53 @@ pub(super) async fn give_up_original(
         "{}: kept changing while its deadline was being changed, try again",
         hashed.key
     )
+}
+
+/// `error`, that an original is of a newer version, for a call that has to change the deadline.
+fn left_to_newer(name: &str, error: anyhow::Error) -> anyhow::Error {
+    error.context(format!(
+        "{name}: an expiry sweep of a newer version may be deleting this entry. Change its deadline with that version"
+    ))
+}
+
+/// Writes that there is no deadline over the record of `name` at the usual key, which has
+/// `copy_etag` and can't be read, for a restore.
+///
+/// It may have been a copy, and a sweep may have claimed the original. While that claim stands,
+/// the sweep takes the restored entry for the one that was due. So what is written is a copy too,
+/// of the original as it is now: the deadline can't be changed then until the original is out of
+/// the way, and no sweep goes by the original if this dies here. It may be of an earlier deadline.
+///
+/// An original that can't be read is written over here, without the two calls of
+/// [`give_up_original`]: every delete already sent is of a version that the restore replaces.
+///
+/// # Errors
+///
+/// Among others, if the original is of a newer version. Nothing is written then.
+pub(super) async fn replace_damaged_copy(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    name: &str,
+    copy_etag: &str,
+) -> Result<()> {
+    let prefix = expiry_at_prefix(collection);
+    let [usual, hashed] = [Layout::Usual, Layout::Hashed].map(|layout| RecordKey::new(&prefix, name, layout));
+    let (sealed, original_etag) = backend.get_uncached(&hashed.key).await?;
+    let Some(original_etag) = original_etag else {
+        let _ = put_cleared(backend, cipher, &usual, copy_etag, (false, None)).await?;
+        return Ok(());
+    };
+    let original =
+        open_readable::<ReverseMarker>(&hashed.key, &sealed, cipher).map_err(|newer| left_to_newer(name, newer))?;
+    let fenced = original.as_ref().is_ok_and(|original| original.fenced);
+    let twin = Some(Twin::CopyOf(original_etag.clone()));
+    let written = put_cleared(backend, cipher, &usual, copy_etag, (fenced, twin)).await?;
+    // After a conflict in either, the change of the deadline goes by what is there.
+    if written == Cas::Ok && original.is_err() {
+        let _ = hashed.put_here(backend, cipher, &moved(), Some(&original_etag)).await?;
+    }
+    Ok(())
 }
 
 /// What the deadline of `name` is, for `marker` from its record. If that is a copy, it only

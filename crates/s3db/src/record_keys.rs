@@ -82,11 +82,6 @@ impl<'a> RecordKey<'a> {
         }
     }
 
-    /// The key of the other [`Layout`].
-    pub(crate) fn other(&self) -> &str {
-        &self.other
-    }
-
     /// Runs `call`, which reads this key or creates it. At the usual one it fails so that
     /// [`needs_hashed`] is `true` if a local engine has the record at the hashed one.
     pub(crate) async fn run<F: Future>(&self, call: F) -> F::Output {

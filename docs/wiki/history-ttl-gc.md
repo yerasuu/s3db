@@ -90,7 +90,8 @@ let report = ttl::expire_due(b, &cipher, &NOTES, SystemTime::now(), &ExpiryConfi
   `failures` each time. To keep the entry, read it and `put` it again with the same value, after the error; otherwise
   `delete` it. Then repeat the call, which replaces the damaged record. Don't delete the record: that cancels the
   deadline while a delete may still be on its way. If the error says that the sweep is of a newer version, change the
-  deadline with that version: this one doesn't touch what it can't understand.
+  deadline with that version: this one doesn't touch what it can't understand. If the copy that `move-times` made is
+  what is damaged, a restore replaces it and stops any sweep of that entry, unless the original is of a newer version.
 
 ## Garbage collection
 

@@ -3,7 +3,9 @@
 //! on with the rest, and none takes it for one that is done with.
 #![allow(deprecated)]
 
-use s3db::backup::{BackupOptions, Destination, RestoreOptions, Source, backup_collection, restore_collection};
+use s3db::backup::{
+    BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
+};
 use s3db::cipher::SALT_LEN;
 use s3db::compat::{
     ApplyOptions, CheckOptions, CheckReport, HashedIndex, Issue, Severity, Step, StepOutcome, apply, check,
@@ -13,7 +15,7 @@ use s3db::key_rotation::{KeyRing, forget_key, get_or_create_keyring, reencrypt, 
 use s3db::maintenance::MaintenanceScanner;
 use s3db::metrics::NoopMetrics;
 use s3db::migrate::{migrate_entries, migrate_history, schema_state};
-use s3db::ttl::set_expiry;
+use s3db::ttl::{expiry_of, set_expiry};
 use s3db::{
     Backend, Blob, Cas, Cipher, Collection, CompressionStrategy, ErrorKind, GcConfig, IndexHasher, LocalBackend,
     LocalEngine, LocalParams, MIN_ORPHAN_PART_AGE, MultiIndex, PurgeState, ResilienceConfig, Rewrite, SecondaryIndex,
@@ -572,6 +574,54 @@ async fn a_backup_is_only_restored_if_what_matters_can_be_read() {
         assert_eq!(restored.is_ok(), is_restored, "{key}: {restored:?}");
         assert_eq!(keys(&to, "notes/").await.is_empty(), !is_restored);
     }
+}
+
+/// The original of a deadline may have the claim of a sweep. It can't be written over like that,
+/// and the sweep would go on once it is repaired.
+#[tokio::test]
+async fn a_restore_waits_for_the_original_of_a_damaged_deadline_to_be_repaired() {
+    const NAME: &str = "a.json/b";
+    const USUAL: &str = "notes/.expiry-at/a.json/b.json";
+    let dir = tempfile::tempdir().unwrap();
+    let cipher = cipher();
+    let later = UNIX_EPOCH + Duration::from_secs(8_000_000_000);
+    // With the deadline of `a` in its way, that of the other one is at its hashed key.
+    let clashing = files(&dir.path().join("clashing"));
+    for name in ["a", NAME] {
+        set_expiry(&clashing, &cipher, &NOTES, name, later).await.unwrap();
+    }
+    let hashed = keys(&clashing, "notes/.expiry-at/.by-hash/").await.remove(0);
+
+    let bucket = dir.path().join("bucket");
+    let (backend, backups) = (files(&bucket), files(&dir.path().join("backups")));
+    put(&backend, &cipher, &NOTES, NAME, 1).await;
+    set_expiry(&backend, &cipher, &NOTES, NAME, later).await.unwrap();
+    let (from, to) = (Source::new(&backend, &cipher), Destination::new(&backups, &cipher));
+    let backed_up = backup_collection(from, to, &NOTES, "monday", BackupOptions::default()).await;
+    backed_up.unwrap();
+    put(&backend, &cipher, &NOTES, NAME, 2).await;
+    for key in [USUAL, &hashed] {
+        let etag = backend.get(key).await.unwrap().1;
+        let put = backend.put_cas(key, b"damaged".to_vec(), etag.as_deref()).await;
+        assert_eq!(put.unwrap(), Cas::Ok);
+    }
+    damage(&bucket, &hashed);
+    let restore = async || {
+        let (from, to) = (Source::new(&backups, &cipher), Destination::new(&backend, &cipher));
+        let options = RestoreOptions::default().on_existing(OnExisting::Overwrite);
+        restore_collection(from, to, &NOTES, "monday", options).await
+    };
+
+    let error = restore().await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+    assert!(format!("{error:#}").contains(&hashed), "{error:#}");
+    assert_eq!(get(&backend, &cipher, NAME).await, Some(2));
+
+    let _ = backend.repair_counters().await.unwrap();
+    restore().await.unwrap();
+    assert_eq!(get(&backend, &cipher, NAME).await, Some(1));
+    let deadline = expiry_of(&backend, &cipher, &NOTES, NAME).await.unwrap();
+    assert_eq!(deadline, Some(later));
 }
 
 /// It was taken for deleted, and the backup said that it was whole.

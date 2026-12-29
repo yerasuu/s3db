@@ -943,6 +943,143 @@ async fn a_restore_over_a_damaged_copy_does_not_bring_back_its_original() {
     }
 }
 
+/// Another version of the entry in a backup, to be restored with that deadline.
+async fn back_up_another(cipher: &Cipher, backed_up: Option<u64>, root: &Path) -> Arc<Faulty> {
+    let (source, _) = Faulty::new(&root.join("source"));
+    let put = REPOS.put(source.as_ref(), cipher, NAME, &2, None).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+    change(source.as_ref(), cipher, backed_up).await.unwrap();
+    back_up(source.as_ref(), cipher, root).await
+}
+
+/// The sweep would take the restored entry for the one that was due, written again since: it is
+/// only its claim, on the original, that tells it to stop.
+#[tokio::test]
+async fn a_sweep_deletes_nothing_restored_over_a_damaged_copy() {
+    for what in ["intact"].into_iter().chain(REPLACEABLE) {
+        for backed_up in [Some(BACKED_UP), None] {
+            for is_soft in [true, false] {
+                let case = format!("original: {what}, {backed_up:?}, soft: {is_soft}");
+                let dir = tempfile::tempdir().unwrap();
+                let (backend, cipher, _) = copied(dir.path()).await;
+                let stored = back_up_another(&cipher, backed_up, dir.path()).await;
+                set(backend.as_ref(), &cipher, 4).await;
+                // It has the keys that the restore doesn't.
+                let theirs = Cipher::from_key(&[9; 32], CipherAlgorithm::default());
+                let sweeping = theirs.with_retired_keys([cipher.as_ref()]).unwrap();
+                let sweeping = if what == "another key" {
+                    &sweeping
+                } else {
+                    cipher.as_ref()
+                };
+                let (other, other_cipher) = (backend.sibling(), cipher.clone());
+                let copy = async move { die_after_copying(&other, &other_cipher, async {}).await };
+                backend.next(Op::Put, HASHED_DEADLINE, Fault::After(Box::pin(copy)));
+                let (other, other_cipher) = (backend.sibling(), cipher.clone());
+                let restored = async move {
+                    let other = other.as_ref();
+                    overwrite(other, USUAL_DEADLINE, b"damaged".to_vec()).await;
+                    // The claim is sealed with another key already then.
+                    if !["intact", "another key"].contains(&what) {
+                        let hashed = hashed_deadline(other).await;
+                        overwrite(other, &hashed, unreadable(what, &other_cipher, &hashed)).await;
+                    }
+                    restore(stored.as_ref(), other, &other_cipher).await;
+                };
+                let entry = REPOS.key(NAME).unwrap();
+                backend.next(Op::DeleteCas, &entry, Fault::After(Box::pin(restored)));
+
+                let config = ExpiryConfig::default().with_soft(is_soft);
+                let _ = expire_due(backend.as_ref(), sweeping, &REPOS, at(4), &config).await;
+
+                assert!(!backend.has_faults(), "{case}");
+                for _ in 0..2 {
+                    let (kept, _) = REPOS.get::<u32>(backend.as_ref(), &cipher, NAME).await.unwrap();
+                    assert_eq!(kept, Some(2), "{case}: deleted");
+                    assert_eq!(deadline(backend.as_ref(), &cipher).await, backed_up.map(at), "{case}");
+                    assert!(sweep_at_4(backend.as_ref(), &cipher).await.is_complete(), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// The original has a deadline that is due. The one that was damaged may have been a later one.
+#[tokio::test]
+async fn a_restore_over_a_damaged_copy_that_dies_anywhere_expires_nothing() {
+    for what in ["intact"].into_iter().chain(REPLACEABLE) {
+        let mut after = 1;
+        loop {
+            let case = format!("original: {what}, write {after}");
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher, _) = copied(dir.path()).await;
+            let stored = back_up_another(&cipher, Some(BACKED_UP), dir.path()).await;
+            die_after_copying(&backend, &cipher, async {}).await;
+            if what != "intact" {
+                let hashed = hashed_deadline(backend.as_ref()).await;
+                overwrite(backend.as_ref(), &hashed, unreadable(what, &cipher, &hashed)).await;
+            }
+            overwrite(backend.as_ref(), USUAL_DEADLINE, b"damaged".to_vec()).await;
+            let dying = Dying::new(backend.clone(), after, true);
+            let (from, to) = (Source::new(stored.as_ref(), &cipher), Destination::new(&dying, &cipher));
+            let options = RestoreOptions::default().on_existing(OnExisting::Overwrite);
+            let restored = restore_collection(from, to, &REPOS, "daily", options).await;
+            if !dying.is_dead() {
+                restored.unwrap();
+                break;
+            }
+
+            let config = ExpiryConfig::default().with_soft(false);
+            let swept = expire_due(backend.as_ref(), &cipher, &REPOS, at(1_000), &config).await;
+            // A damaged record is a failure of its own there.
+            let _ = swept.unwrap();
+
+            assert!(is_there(backend.as_ref()).await, "{case}: deleted");
+            if what == "intact" {
+                restore(stored.as_ref(), backend.as_ref(), &cipher).await;
+                assert_eq!(deadline(backend.as_ref(), &cipher).await, Some(at(BACKED_UP)), "{case}");
+            }
+            after += 1;
+        }
+        assert!(after > 5, "{what}: it has more writes than that");
+    }
+}
+
+/// The version that wrote it may be sweeping, and the restore can't stop it.
+#[tokio::test]
+async fn a_restore_over_a_damaged_copy_leaves_an_original_of_a_newer_version() {
+    for backed_up in [Some(BACKED_UP), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher, _) = copied(dir.path()).await;
+        let stored = back_up_another(&cipher, backed_up, dir.path()).await;
+        die_after_copying(&backend, &cipher, async {}).await;
+        let hashed = hashed_deadline(backend.as_ref()).await;
+        let newer = unreadable("newer format", &cipher, &hashed);
+        overwrite(backend.as_ref(), &hashed, newer.clone()).await;
+        overwrite(backend.as_ref(), USUAL_DEADLINE, b"damaged".to_vec()).await;
+
+        for _ in 0..2 {
+            let (from, to) = (
+                Source::new(stored.as_ref(), &cipher),
+                Destination::new(backend.as_ref(), &cipher),
+            );
+            let options = RestoreOptions::default().on_existing(OnExisting::Overwrite);
+            let refused = restore_collection(from, to, &REPOS, "daily", options).await;
+            let error = refused.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{backed_up:?}: {error:#}");
+        }
+
+        let (kept, _) = REPOS.get::<u32>(backend.as_ref(), &cipher, NAME).await.unwrap();
+        assert_eq!(kept, Some(1), "{backed_up:?}");
+        assert_eq!(backend.get(&hashed).await.unwrap().0, newer, "{backed_up:?}");
+        assert_eq!(
+            backend.get(USUAL_DEADLINE).await.unwrap().0,
+            b"damaged",
+            "{backed_up:?}"
+        );
+    }
+}
+
 /// By a call that found the copy, before the original is out of the way.
 #[tokio::test]
 async fn a_deadline_changed_after_it_is_copied_stays_changed() {
