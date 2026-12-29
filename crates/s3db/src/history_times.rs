@@ -483,23 +483,46 @@ impl Collection {
     }
 
     /// Deletes whatever is stored as the times of a `version` that is gone, at either
-    /// key, whether it can be read or not. Tries both and returns the first error.
-    pub(crate) async fn forget_any_times(&self, backend: &dyn Backend, name: &str, version: &str) -> Result<()> {
-        let mut outcome = Ok(());
+    /// key, whether it can be read or not. Tries both, and returns why each one that may
+    /// still be there without its version is.
+    pub(crate) async fn forget_any_times(
+        &self,
+        backend: &dyn Backend,
+        name: &str,
+        version: &str,
+    ) -> Result<Vec<anyhow::Error>> {
+        let mut left = Vec::new();
         for key in [
             self.history_timestamp_key(name, version)?,
             self.short_timestamp_key(name, version)?,
         ] {
             let read = backend.get_uncached(&key).await;
-            let forgotten = match TimeRecord::of(key, read) {
-                Ok(found) if found.is_there() => self.forget_time(backend, name, version, found).await.map(|_| ()),
-                Ok(_) => Ok(()),
-                Err(error) if is_refused(&error) => Ok(()),
+            let forgotten = match TimeRecord::of(key.clone(), read) {
+                Ok(found) if found.is_there() => self.forget_time(backend, name, version, found).await,
+                Ok(_) => continue,
+                Err(error) if is_refused(&error) => continue,
                 Err(error) => Err(error),
             };
-            outcome = outcome.and(forgotten);
+            let is_over = match forgotten {
+                Ok(Cas::Ok) => Ok(()),
+                Ok(Cas::Conflict) => self.ensure_not_left(backend, name, version, &key).await,
+                Err(error) => Err(error),
+            };
+            left.extend(is_over.err());
         }
-        outcome
+        Ok(left)
+    }
+
+    /// An error if there is a time at `key` and not the `version` it is of.
+    async fn ensure_not_left(&self, backend: &dyn Backend, name: &str, version: &str, key: &str) -> Result<()> {
+        let record = TimeRecord::of(key.to_string(), backend.get_uncached(key).await)?;
+        if record.is_there() && !self.is_archived(backend, name, version).await? {
+            crate::error::fail!(
+                Conflict,
+                "{key}: another one was written while it was being removed, and it was left there"
+            );
+        }
+        Ok(())
     }
 
     /// [`Self::forget_times`] for one record, without the cipher and so without knowing

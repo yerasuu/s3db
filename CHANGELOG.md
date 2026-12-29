@@ -67,6 +67,8 @@
   - `gc::sweep` leaves one only for a version that a sweep had to date itself, instead of the whole record and a warning
     each time, or whose record is damaged. The others still go with a plain delete, so that pruning leaves nothing
     behind. What that can still lose is in [Conditional deletes](docs/wiki/configuration-and-backends.md#conditional-deletes).
+- **`forget_history_version` logs a warning if it leaves the time of the version** because somebody wrote it again
+  meanwhile, without the version. It said nothing. With two records left, it now warns of both.
 - **`GcReport::history_times_unreadable` and `history_times_newer_format` count each record that can't be read.** Of a
   version with two, as after moving a bucket between stores, only one was counted. Nor was one of a newer version that
   a sweep ran into after failing to remove the old one: that report could pass for complete.

@@ -1,5 +1,5 @@
 //! The time of an archived version that goes on an endpoint without conditional deletes:
-//! what a restore writes meanwhile stays.
+//! what a restore writes meanwhile stays, and what is left there is told.
 
 use super::*;
 use s3db::{GcReport, gc};
@@ -188,5 +188,71 @@ async fn forgetting_a_version_leaves_a_marker_only_without_conditional_deletes()
         assert_eq!(archived.time().await, None);
         assert!(!archived.forget().await);
         assert_eq!(archived.prune(Duration::ZERO).await, GcReport::default());
+    }
+}
+
+/// How many warnings the collections log.
+#[derive(Clone, Default)]
+struct Warnings(Arc<AtomicUsize>);
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "s3db::collection" && *metadata.level() == tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Somebody writes a time of the version again, alone or with the version, at one key or
+/// at both.
+#[tokio::test]
+async fn forgetting_a_version_tells_of_each_time_that_it_leaves_without_it() {
+    for endpoint in [UNCONDITIONAL[0], UNCONDITIONAL[1], Endpoint::Aws] {
+        for (is_twice, is_restored, expected) in [(false, false, 1), (true, false, 2), (false, true, 0)] {
+            let archived = Archived::new(endpoint).await;
+            let short = archived.time_key.replace(".meta.json", ".time");
+            let mut keys = vec![&archived.time_key];
+            if is_twice {
+                archived.fake.store(&short, b"any");
+                keys.push(&short);
+            }
+            for key in &keys {
+                let written = if is_restored {
+                    Mishap::StoreAll(archived.backed_up.clone())
+                } else {
+                    Mishap::Write(b"newer".to_vec())
+                };
+                archived.fake.next(&format!("CHANGE {key}"), written);
+            }
+            let warnings = Warnings::default();
+            let _guard = log_capture::set_default(warnings.clone());
+
+            assert!(archived.forget().await);
+
+            assert_eq!(
+                warnings.0.load(Ordering::Relaxed),
+                expected,
+                "{is_twice}, {is_restored}"
+            );
+            for key in keys {
+                assert!(stored(&archived.fake, key).is_some_and(|body| body != MARKER));
+            }
+            if is_restored {
+                archived.assert_restored().await;
+            } else {
+                // As the documentation says, another call removes them.
+                assert!(!archived.forget().await);
+                assert_eq!(warnings.0.load(Ordering::Relaxed), expected);
+                assert_eq!(archived.prune(Duration::ZERO).await, GcReport::default());
+            }
+        }
     }
 }

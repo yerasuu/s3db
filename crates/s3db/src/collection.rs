@@ -2076,7 +2076,10 @@ impl Collection {
     ///
     /// Failing to remove the time record is no error: it holds nothing of the
     /// value, and calling this again removes it, as does [`crate::gc::sweep`] with
-    /// [`crate::GcConfig::history_max_age`].
+    /// [`crate::GcConfig::history_max_age`] if it can be read. The same goes for one that
+    /// somebody else writes meanwhile without the version, as a newer version of this crate
+    /// may: it is left there. Each record left shows as a warning in the log, under the
+    /// target `s3db::collection`.
     ///
     /// # Errors
     ///
@@ -2085,7 +2088,7 @@ impl Collection {
     /// [`crate::gc::sweep`] can still tell its age and tries again.
     pub async fn forget_history_version(&self, backend: &dyn Backend, name: &str, version: &str) -> Result<bool> {
         let was_there = self.forget_archive(backend, name, version).await?;
-        if let Err(error) = self.forget_any_times(backend, name, version).await {
+        for error in self.forget_any_times(backend, name, version).await? {
             tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't remove the time of an archived version that is gone");
         }
         Ok(was_there)
