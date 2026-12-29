@@ -10,7 +10,8 @@
 | `r2` | `R2Params` | Cloudflare R2 |
 | `local` | `LocalParams` | a directory on this machine |
 
-The S3 and R2 drivers are tested against simulated behaviour, not against the real services. Try your own setup.
+The S3 and R2 drivers are tested against simulated behaviour, not against the real services. Try your own setup: see
+[testing against your server](#testing-against-your-server).
 
 `build_backend(&BackendConfig)` returns the bare driver. For a remote store see
 [cache, spool and resilience](cache-and-spool.md).
@@ -325,3 +326,38 @@ flush_even_if_small = true
 Tag errors no retry can fix with `s3db::backend::permanent`. A decorator should forward `evict`, `get_uncached`,
 `as_atomic`, `as_range` and above all `as_spool`, or [key rotation](encryption-and-key-rotation.md) will not see the
 spool underneath. See the trait's rustdoc for the contract of each method.
+
+## Testing against your server
+
+`crates/s3db/tests/real_s3.rs` runs the `s3` driver against a real S3-compatible server: conditional writes and
+deletes, ranges, listings, streaming (with the `streaming` feature), a transaction and a GC sweep. Its tests are
+ignored unless asked for, and then they fail if a variable is missing. They read these and nothing else: no `AWS_*`
+variable or profile.
+
+| Variable | Meaning |
+|---|---|
+| `S3DB_REAL_S3_ENDPOINT` | required, there is no default |
+| `S3DB_REAL_S3_BUCKET` | required, an existing bucket, unversioned |
+| `S3DB_REAL_S3_ACCESS_KEY_ID`, `S3DB_REAL_S3_SECRET_ACCESS_KEY` | required |
+| `S3DB_REAL_S3_REGION` | optional |
+| `S3DB_REAL_S3_ALLOW_HTTP` | `1` to accept an `http://` endpoint |
+
+Requests are path-style. Each test keeps its keys below a random `s3db-test-<id>/` prefix and deletes what it wrote,
+also when it fails; a run that is killed leaves them there. The driver's own checks write and delete under
+`.conf/s3-delete-probe/`, outside that prefix. Use a bucket kept for tests all the same.
+
+With a throwaway RustFS, reachable from this machine only and gone when stopped:
+
+```sh
+podman run -d --rm --name s3db-rustfs -p 127.0.0.1:9000:9000 --tmpfs /data:mode=1777 \
+  -e RUSTFS_ACCESS_KEY=s3dbtest -e RUSTFS_SECRET_KEY=s3dbtest-secret docker.io/rustfs/rustfs:latest
+# Once it answers, make the bucket.
+curl --fail --retry 30 --retry-all-errors --retry-delay 1 --aws-sigv4 aws:amz:us-east-1:s3 \
+  --user s3dbtest:s3dbtest-secret -X PUT http://127.0.0.1:9000/s3db-test
+
+S3DB_REAL_S3_ENDPOINT=http://127.0.0.1:9000 S3DB_REAL_S3_ALLOW_HTTP=1 S3DB_REAL_S3_BUCKET=s3db-test \
+S3DB_REAL_S3_ACCESS_KEY_ID=s3dbtest S3DB_REAL_S3_SECRET_ACCESS_KEY=s3dbtest-secret \
+  cargo test -p s3db --all-features --test real_s3 -- --ignored
+
+podman stop s3db-rustfs
+```
