@@ -56,6 +56,18 @@
   one is of a newer version, the restore fails with `ErrorKind::Config`: restore with that version. If the `files`
   engine can't tell its version number, it fails with `ErrorKind::Corrupt` until `repair-counters` is run.
 
+### Archived versions
+
+- **The time of a version restored while it is being removed is no longer lost on R2 and MinIO.** Where deletes can't be
+  conditional, a plain delete could take the time that `restore_collection` had just written, and the version was left
+  with a damaged one or the one a sweep had given it. `forget_history_version`, `forget_deleted_history` and `gc::sweep`
+  now replace a record that a restore could write over by the same 20-byte marker as deleting an entry does.
+  - **`forget_history_version` and `forget_deleted_history` leave one marker there for each version**, which reads and
+    listings take for nothing. AWS S3 and the local drivers leave nothing, as before.
+  - `gc::sweep` leaves one only for a version that a sweep had to date itself, instead of the whole record and a warning
+    each time, or whose record is damaged. The others still go with a plain delete, so that pruning leaves nothing
+    behind. What that can still lose is in [Conditional deletes](docs/wiki/configuration-and-backends.md#conditional-deletes).
+
 ### Indexes on MinIO
 
 - **`ShardedIndex::complete_rebalance` no longer ends a rebalance with claims left behind.** With an object at exactly

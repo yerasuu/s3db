@@ -40,6 +40,9 @@ them: `list_deleted_names`, `forget_deleted_history` (all deleted entries), `for
 [leave some out of listings](configuration-and-backends.md#looking-for-hidden-entries), it makes two more requests for
 each name it gives, and fails if one gets no answer.
 
+On R2 and MinIO each version forgotten leaves
+[a marker](configuration-and-backends.md#conditional-deletes) of 20 bytes, whose key has the name of the entry.
+
 ## Point-in-time reads
 
 ```rust

@@ -354,11 +354,17 @@ the condition. Where it doesn't:
 - A delete that v0.7.1 or older had refused there is still owed, and the first `gc::sweep` carries it out unless the
   entry has been written since. `restore` the name before that to keep it; `list_tombstones` has it as
   `PurgeState::Pending`.
-- Where `gc::sweep` had to date an archived version itself, having found no record of when it was archived, pruning
-  that version leaves the small record behind, with a warning in the log.
+- The record of when a version was archived is replaced by a marker too where a restore could be writing another over
+  it: in `forget_history_version` and `forget_deleted_history`, and in `gc::sweep` if a sweep had to date the version
+  itself or the record is damaged.
+- `gc::sweep` removes any other of those records with a plain delete, or the history of an entry that is often replaced
+  would never stop growing. If a restore brings the version back at that moment, the sweep puts back the time it had
+  read. Two things can still be lost: that time, if the process dies before putting it back, and what a newer version of
+  s3db wrote in the record meanwhile. So don't restore a backup, nor run a newer version, while an older one sweeps.
 - What markers cost:
-  - They stay until their key is created again: one small object for each entry deleted, each key released, and a lock
-    for every key ever given to `run_update`. Such a delete is a `PUT`, and creating over a marker takes two `PUT`s and
+  - They stay until their key is created again: one small object for each entry deleted, each key released, each
+    archived version removed with `forget_history_version` or `forget_deleted_history`, and a lock for every key ever
+    given to `run_update`. Such a delete is a `PUT`, and creating over a marker takes two `PUT`s and
     a `HEAD`.
   - A listing still goes through them. With endpoints whose etags aren't the MD5 of the body it also takes a `HEAD` and
     a `GET` for each.

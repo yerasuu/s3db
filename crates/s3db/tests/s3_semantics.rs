@@ -40,6 +40,8 @@ mod hidden_exists;
 mod hidden_keys;
 #[path = "s3_semantics/hidden_migrations.rs"]
 mod hidden_migrations;
+#[path = "s3_semantics/history_times.rs"]
+mod history_times;
 mod log_capture;
 #[path = "s3_semantics/markers.rs"]
 mod markers;
@@ -129,6 +131,7 @@ struct Response {
 }
 
 /// What goes wrong with a request, given as `METHOD key`, or as how that starts and a `*`.
+/// `CHANGE key` is a `PUT` or a `DELETE`, whichever comes first.
 enum Mishap {
     /// Another writer stores this first.
     Write(Vec<u8>),
@@ -136,6 +139,8 @@ enum Mishap {
     WriteAt(String),
     /// Another writer stores this at this other key first.
     StoreAt(String, Vec<u8>),
+    /// Another writer stores all of these first.
+    StoreAll(Vec<(String, Vec<u8>)>),
     /// Somebody deletes the object at this other key first.
     VanishAt(String),
     /// Somebody deletes the object first.
@@ -213,7 +218,9 @@ impl Fake {
 
     fn take_mishap(&self, request: &str) -> Option<Mishap> {
         let mut mishaps = self.mishaps.lock().unwrap();
+        let changed = request.strip_prefix("PUT ").or(request.strip_prefix("DELETE "));
         let hit = mishaps.iter().position(|(on, _)| match on.strip_suffix('*') {
+            None if on.starts_with("CHANGE ") => on.strip_prefix("CHANGE ") == changed,
             Some(start) => request.starts_with(start),
             None => on == request,
         })?;
@@ -283,6 +290,11 @@ impl Fake {
             }
             if let Some(Mishap::StoreAt(key, body)) = &mishap {
                 self.store(key, body);
+            }
+            if let Some(Mishap::StoreAll(objects)) = &mishap {
+                for (key, body) in objects {
+                    self.store(key, body);
+                }
             }
             if matches!(mishap, Some(Mishap::Vanish)) {
                 self.objects.lock().unwrap().remove(&request.key);

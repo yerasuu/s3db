@@ -19,8 +19,21 @@
 //!
 //! The version always goes before its time says so. One that is there with a time that
 //! somebody was removing has been restored since, and is pruned anew.
+//!
+//! # What a plain delete can take
+//!
+//! Without conditional deletes, whatever is written between the last look at a time and its
+//! delete goes with it. So a time that somebody may write another over is replaced by a
+//! marker instead, see [`delete_or_mark`]: one that a sweep made up or that can't be read,
+//! which gives way to a backup's, or one that nobody has opened to tell. The marker stays.
+//!
+//! Any other goes with a plain delete, or each version ever pruned would leave a marker,
+//! and the history of an entry that is often replaced would never stop growing. This
+//! release writes no other time over such a one. If its version is back by then, the time is
+//! put back as it was read. What a later release had written there in between is lost, as
+//! is the time itself if the process dies before it is back.
 
-use crate::backend::{Backend, Cas, is_permanent, is_refused};
+use crate::backend::{Backend, Cas, delete_marking, delete_or_mark, is_permanent, is_refused};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, HistoryTimestamp, StoredTimes};
 use crate::error::is_corrupt;
@@ -48,6 +61,9 @@ pub(crate) struct TimeRecord {
     /// Why the store can't give the object it has, as the `files` engine if the
     /// version counter is damaged.
     pub(crate) damage: Option<anyhow::Error>,
+    /// Whether a restore may write another over it. `true` until it has been opened and
+    /// says when its version was archived.
+    pub(crate) gives_way: bool,
     /// The one at the other key, if it is known to be there: a damaged one that this is
     /// read in place of, or what [`Collection::with_second_time`] found. Without its
     /// version it says nothing, so it goes with this one.
@@ -70,6 +86,7 @@ impl TimeRecord {
             sealed,
             etag,
             damage,
+            gives_way: true,
             other: None,
             unreadable_other: None,
         })
@@ -272,7 +289,8 @@ impl Collection {
     /// either, so this version doesn't go live again. Whoever replaced it had stored
     /// its archive before that, so the one missing now was removed on purpose. Only a
     /// time that a sweep made up gives way to the backup's, which a plain delete could
-    /// take: that one stays, and it is an error.
+    /// take: a marker replaces that one. On a store that can't do that either it stays,
+    /// and it is an error.
     pub(crate) async fn forget_times(
         &self,
         backend: &dyn Backend,
@@ -337,7 +355,12 @@ impl Collection {
         let Some(etag) = etag else {
             return (Remover::Another, Ok(()));
         };
-        let refusal = match backend.delete_cas(key, etag).await {
+        let deleted = if found.gives_way {
+            delete_marking(backend, key, etag).await
+        } else {
+            backend.delete_cas(key, etag).await
+        };
+        let refusal = match deleted {
             Ok(Cas::Ok) => return (Remover::Us, Ok(())),
             Ok(Cas::Conflict) => return self.who_changed_time(backend, cipher, (name, version), key).await,
             Err(error) if is_permanent(&error) => error,
@@ -368,7 +391,7 @@ impl Collection {
                 Err(error) => return (Remover::Another, Err(error)),
             }
         }
-        if times.first_seen_at_ms.is_some() {
+        if found.gives_way {
             return (Remover::Us, Err(refusal));
         }
         (Remover::Us, delete_confirmed(backend, key).await)
@@ -473,15 +496,18 @@ impl Collection {
     /// [`Cas::Conflict`] if there may be another at its key by now, which it left there
     /// without looking at what it says.
     ///
-    /// Where a plain delete has to do, the value is looked for before it too, and the
-    /// time left alone if it is back, or if it isn't any more as it was `found`. Only what
-    /// is written between that last look and the delete can be lost.
+    /// One that [`TimeRecord::gives_way`] is replaced by a marker where there is no
+    /// conditional delete. Where a plain delete has to do, for any other or on a backend
+    /// that has no markers either, the value is looked for before it too, and the time left
+    /// alone if it is back, or if it isn't any more as it was `found`. Only what is written
+    /// between that last look and the delete can be lost.
     async fn forget_time(&self, backend: &dyn Backend, name: &str, version: &str, found: TimeRecord) -> Result<Cas> {
         let TimeRecord {
             key,
             sealed,
             etag,
             damage,
+            gives_way,
             other: _,
             unreadable_other: _,
         } = found;
@@ -496,10 +522,18 @@ impl Collection {
                 read => read.map(|_| Cas::Conflict),
             };
         };
-        let deleted = match backend.delete_cas(&key, &etag).await {
+        let deleted = if gives_way {
+            delete_or_mark(backend, &key, &etag).await
+        } else {
+            match backend.delete_cas(&key, &etag).await {
+                Err(error) if is_permanent(&error) => Ok(None),
+                deleted => deleted.map(Some),
+            }
+        };
+        let deleted = match deleted {
             // The time of whoever brought the version back, or nothing.
-            Ok(Cas::Conflict) => return Ok(Cas::Conflict),
-            Err(error) if is_permanent(&error) => {
+            Ok(Some(Cas::Conflict)) => return Ok(Cas::Conflict),
+            Ok(None) => {
                 if self.is_archived(backend, name, version).await? {
                     return Ok(Cas::Conflict);
                 }
@@ -509,7 +543,8 @@ impl Collection {
                 }
                 delete_confirmed(backend, &key).await.map(|()| Cas::Ok)
             }
-            deleted => deleted,
+            Ok(Some(Cas::Ok)) => Ok(Cas::Ok),
+            Err(error) => Err(error),
         };
         // Also after an error, which may only be a lost reply.
         if self.is_archived(backend, name, version).await? {

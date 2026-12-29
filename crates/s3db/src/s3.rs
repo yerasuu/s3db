@@ -58,7 +58,8 @@
 //! Where there is no conditional delete, what this crate deletes at a key that is used
 //! again is replaced, with `If-Match`, by a marker: the 20 bytes `s3db deleted object` and
 //! a newline. That is an entry or a blob, expired ones included, a key of a transaction
-//! being undone, a lock and an index claim, and whatever a caller deletes with
+//! being undone, a lock and an index claim, the time of an archived version if a restore
+//! could be writing another over it, and whatever a caller deletes with
 //! [`crate::delete_object_cas`]. A plain delete could take what somebody else had just
 //! written there. This driver takes a marker for no object: reads don't find it, listings
 //! leave it out, and a create replaces it. That costs a create that conflicts one more

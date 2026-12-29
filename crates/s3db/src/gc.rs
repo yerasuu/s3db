@@ -159,6 +159,13 @@ pub struct GcReport {
     /// does, which takes one more write for each version. If that sweep dies before it
     /// returns, no other counts the version.
     ///
+    /// On such a store, if a restored backup brings the version back while the record is
+    /// being deleted, it gets the time that the sweep had read. It is left without one if the
+    /// sweep dies right then, and what a newer version of this crate wrote in the record at
+    /// that moment is lost. The drivers `s3` and `r2` replace a record that the restore could
+    /// have written over, one that a sweep made up or that is damaged, by a marker that stays
+    /// (see [`crate::delete_object_cas`]).
+    ///
     /// A record whose version is gone already counts too, unless a sweep has written that
     /// in it: an interrupted sweep left it, or [`Collection::forget_history_version`]. A
     /// version that a call to that one removes at the same time may count as well.

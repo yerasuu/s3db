@@ -241,7 +241,8 @@ pub(crate) fn is_before_creating() -> bool {
 /// writing something over the object that it takes for none from then on. For a key that is
 /// used again: an entry, the manifest of a blob, an index claim. One that never is has no
 /// newer write to lose, and that something would stay there for good, so the records with
-/// a key of their own keep getting the error and go with a plain delete.
+/// a key of their own keep getting the error and go with a plain delete. The time of an
+/// archived version is in between: see [`crate::history_times`].
 ///
 /// Not a method of [`Backend`], as in [`before_creating`]. If a decorator from outside
 /// this crate runs the call in another task, the driver doesn't see this and refuses.

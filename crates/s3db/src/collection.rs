@@ -196,7 +196,10 @@ impl StoredTimes {
             return StoredTimes::NewerFormat(of_record(error, key));
         }
         match open_json::<HistoryTimestamp>(key, (sealed.clone(), etag.clone()), cipher) {
-            Ok((times, _)) => StoredTimes::Found { times, record },
+            Ok((times, _)) => {
+                record.gives_way = times.first_seen_at_ms.is_some();
+                StoredTimes::Found { times, record }
+            }
             Err(error) => StoredTimes::Damaged {
                 error: ErrorKind::Corrupt.tag(error),
                 record,
@@ -2064,10 +2067,12 @@ impl Collection {
     /// for one version at the same time may both answer `true`.
     ///
     /// If restoring a backup brings that version back meanwhile, it keeps its time.
-    /// One exception: on a store without conditional deletes, where a sweep had given
-    /// the version a time for want of its own, it is left with that one if the restore
-    /// brings back both the version and its time while the delete of the time is on its
-    /// way. That takes a delete slower than the restore's three or more requests.
+    /// For that, on an endpoint without conditional deletes (R2, MinIO) the time record is
+    /// replaced by a marker, which reads and listings take for nothing and which stays: see
+    /// [`crate::delete_object_cas`]. A [`Backend`] from outside this crate without
+    /// [`Backend::delete_cas`] gets a plain delete. What is written there while that one is
+    /// on its way is lost, and if the version came back too, its time is the one it had
+    /// before.
     ///
     /// Failing to remove the time record is no error: it holds nothing of the
     /// value, and calling this again removes it, as does [`crate::gc::sweep`] with
@@ -2463,6 +2468,9 @@ impl Collection {
     /// is there stay, those of an earlier life of its name included:
     /// [`Self::forget_history_version`] removes them one by one. Safe beside other writers:
     /// if a name is created again meanwhile, nothing archived since is removed.
+    ///
+    /// On an endpoint without conditional deletes (R2, MinIO), each version removed leaves
+    /// the small marker that [`Self::forget_history_version`] tells of.
     ///
     /// ```
     /// use s3db::{Backend, Cipher, Collection};
