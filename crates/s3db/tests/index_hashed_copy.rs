@@ -846,6 +846,42 @@ async fn a_rehash_that_left_entries_behind_is_not_cleared() {
     }
 }
 
+/// What it held isn't known, so it may be the one that the new index has.
+#[tokio::test]
+async fn a_damaged_entry_of_an_earlier_secret_may_hold_the_same_as_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = bucket(dir.path());
+    let c = cipher();
+    let old = emails(Segment::Hashed(hasher(&b).await));
+    for value in ["ana", "joe"] {
+        assert!(old.claim_once(&b, &c, value, &1u32).await.unwrap());
+    }
+    let next = IndexHasher::begin_rehash(&b, &c).await.unwrap();
+    assert_eq!(drop_values(&b, &c, "users.index/").await, 2);
+    let new = emails(Segment::Hashed(
+        IndexHasher::complete_rehash(&b, &c, &next).await.unwrap(),
+    ));
+    assert!(new.claim_once(&b, &c, "ana", &1u32).await.unwrap());
+    let damaged = old.key("ana").unwrap();
+    let (_, etag) = b.get(&damaged).await.unwrap();
+    let put = b.put_cas(&damaged, b"damaged".to_vec(), etag.as_deref()).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+
+    let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+    assert_eq!(
+        old.resolve::<u32>(&b, &c, "joe").await.unwrap().0,
+        Some(1),
+        "{report:?}"
+    );
+    assert_eq!(report.missing, [old.key("joe").unwrap()]);
+    assert_eq!(report.skipped, [damaged]);
+
+    // With one more that holds the same, none can be missing.
+    assert!(new.claim_once(&b, &c, "joe", &1u32).await.unwrap());
+    let report = new.clear_unhashed(&b, &c, Segment::Raw, "ana").await.unwrap();
+    assert_eq!((report.deleted, report.missing.len()), (1, 0), "{report:?}");
+}
+
 /// Without its epoch record, the claims a sharded index has left can't be found.
 #[tokio::test]
 async fn a_sharded_index_made_again_in_part_keeps_the_rest_and_its_epoch() {

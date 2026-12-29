@@ -108,6 +108,13 @@ aren't affected.
   that read fails.
 - `claim_op` of a hashed index whose root is a single part ending in `.json`, such as `users.json`, is no longer refused.
 
+### Indexes
+
+- **`clear_unhashed` counts a damaged entry of an earlier hash secret as one that may hold the same as the others.** It
+  left them out of the comparison by number of the entries that don't say their value, so one that the index didn't have
+  could pass for present and be deleted. Those that may be missing now stay, in `missing`. The damaged ones were in
+  `skipped` already: with them repaired or deleted, the next run compares the rest again.
+
 ### Spool
 
 - Sealing a set-aside write again (`key_rotation::reencrypt`, and `compat::apply` with `Step::ResealOlderFormats`,

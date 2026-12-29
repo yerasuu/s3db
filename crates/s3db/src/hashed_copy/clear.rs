@@ -174,6 +174,8 @@ struct Earlier {
     epoch: Option<String>,
     /// Entries kept or not confirmed as deleted.
     left: bool,
+    /// Entries that don't open: each may hold the same as any other.
+    unreadable: i64,
     /// How many more entries it has of each kind than the hashed index. Only for
     /// the kinds with some entry that doesn't say its value: the others can be
     /// looked for, without counting.
@@ -184,7 +186,7 @@ impl Earlier {
     /// Counts the entries that have to be compared by their number.
     fn count(&mut self) {
         for entry in self.entries.iter().filter(|entry| entry.hashed_key.is_none()) {
-            self.excess.insert(entry.print, 0);
+            self.excess.insert(entry.print, self.unreadable);
         }
         for entry in &self.entries {
             if let Some(excess) = self.excess.get_mut(&entry.print) {
@@ -618,6 +620,7 @@ impl<'a> Clear<'a> {
             Held::Unreadable => {
                 report.skipped.push(key.to_string());
                 secret.left = true;
+                secret.unreadable += 1;
             }
         }
         Ok(())
