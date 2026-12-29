@@ -42,6 +42,8 @@ single attempt. `RetryBackend` (part of the stack above) retries and re-reads to
 driver from `build_backend`, re-read before retrying. If an attempt gets no answer and a later one is refused for good
 (a credential revoked in between), `RetryBackend` reads the key back: `Cas::Ok` if the write or delete landed,
 otherwise `ErrorKind::Unconfirmed`, not `Refused`. From it, `Refused` means that nothing was done.
+The same goes for `delete_many`, with the bare driver too. An `Ok` from it isn't enough: when a request fails after
+others of the same call, its keys only count as unconfirmed, so call `ensure_complete` on the outcome.
 `MetricsRecorder` (two methods, `counter` and `gauge`) connects your own metrics system.
 
 ## Cache

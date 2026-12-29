@@ -47,6 +47,12 @@
 //! later pages of a listing keep the SDK's, since a retry from above starts the
 //! whole listing again.
 //!
+//! [`Backend::delete_many`] fails with a permanent error only if nothing was deleted. When
+//! the SDK repeats a batch that got no answer and the repeated one is turned down for good,
+//! the error is [`ErrorKind::Unconfirmed`]. When a request fails after others of the same
+//! call (one carries 1000 keys at most), there is no error: [`DeleteOutcome`] counts what
+//! was confirmed, and the rest as unconfirmed.
+//!
 //! # Markers
 //!
 //! Where there is no conditional delete, what this crate deletes at a key that is used
@@ -100,6 +106,7 @@
 //! refuses to create an entry with such a name, and [`crate::key_rotation::forget_key`]
 //! refuses too. [`Backend::put_cas`] doesn't look: don't write such keys with it.
 
+mod attempts;
 mod conditional_put;
 mod expected_etag;
 mod marker;
@@ -119,12 +126,13 @@ use aws_sdk_s3::config::{
     timeout::TimeoutConfig,
 };
 use aws_sdk_s3::error::ProvideErrorMetadata;
+use aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput;
 #[cfg(feature = "streaming")]
 use aws_sdk_s3::operation::get_object::GetObjectOutput;
 use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
 use aws_sdk_s3::operation::list_objects_v2::builders::ListObjectsV2FluentBuilder;
 use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::EncodingType;
+use aws_sdk_s3::types::{Delete, EncodingType, ObjectIdentifier};
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::result::SdkError;
 use bytes::Bytes;
@@ -520,6 +528,46 @@ impl S3Backend {
         }
     }
 
+    /// One `DeleteObjects`, of at most [`DELETE_BATCH_SIZE`] keys.
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::delete_many`] on this driver says.
+    async fn delete_batch(&self, keys: &[&String]) -> Result<DeleteObjectsOutput> {
+        let objects: Vec<ObjectIdentifier> = keys
+            .iter()
+            .map(|k| {
+                ObjectIdentifier::builder()
+                    .key(k.as_str())
+                    .build()
+                    .expect("ObjectIdentifier with a non-empty key is always valid")
+            })
+            .collect();
+        let delete = Delete::builder()
+            .set_objects(Some(objects))
+            .build()
+            .context("building the delete request")?;
+        let attempts = attempts::Attempts::default();
+        let req = self
+            .client
+            .delete_objects()
+            .bucket(&self.bucket)
+            .delete(delete)
+            .customize()
+            .interceptor(attempts.clone());
+        Self::leave_retries_above(req).send().await.map_err(|err| {
+            let permanent = status_is_permanent(&err);
+            let err = anyhow::Error::new(err).context("deleting objects from S3");
+            match permanent {
+                true if attempts.is_repeated() => {
+                    crate::resilience::in_doubt(&format!("a repeated delete of {} keys", keys.len()), &err)
+                }
+                true => crate::backend::permanent(err),
+                false => err,
+            }
+        })
+    }
+
     /// Overrides for a conditional request sending `body_len` bytes: one
     /// attempt only. When a write lands but its response is lost, an SDK retry
     /// meets the object that write just stored and gets a 412, which reaches
@@ -773,6 +821,15 @@ impl Backend for S3Backend {
         }
     }
 
+    /// Sent in requests of up to 1000 keys, after those of the keys that go on their own.
+    /// Once one of them has been sent, the first batch that fails ends the call without an
+    /// `Err`: its keys and those not sent yet are left unconfirmed.
+    ///
+    /// # Errors
+    ///
+    /// If the first request is a batch and fails. A permanent error means that nothing was
+    /// deleted: it is [`ErrorKind::Unconfirmed`] instead if the SDK had sent the request
+    /// before, as an attempt without an answer may have been carried out.
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome> {
         // The batch request names its keys in XML; one XML can't carry would
         // get the whole batch rejected, so it goes on its own, in the URL.
@@ -783,34 +840,31 @@ impl Backend for S3Backend {
             outcome.attempted += one.attempted;
             outcome.confirmed += one.confirmed;
         }
-        for chunk in batched.chunks(DELETE_BATCH_SIZE) {
-            outcome.attempted += chunk.len();
-            let objects: Vec<aws_sdk_s3::types::ObjectIdentifier> = chunk
-                .iter()
-                .map(|k| {
-                    aws_sdk_s3::types::ObjectIdentifier::builder()
-                        .key(k.as_str())
-                        .build()
-                        .expect("ObjectIdentifier with a non-empty key is always valid")
-                })
-                .collect();
-            let delete = aws_sdk_s3::types::Delete::builder()
-                .set_objects(Some(objects))
-                .build()
-                .context("building the delete request")?;
-            let req = self
-                .client
-                .delete_objects()
-                .bucket(&self.bucket)
-                .delete(delete)
-                .customize();
-            let out = match Self::leave_retries_above(req).send().await {
+        for (index, chunk) in batched.chunks(DELETE_BATCH_SIZE).enumerate() {
+            let out = match self.delete_batch(chunk).await {
                 Ok(out) => out,
+                Err(err) if outcome.attempted == 0 => return Err(err),
+                // An error would hide what the earlier requests deleted. It would also have a
+                // retry from above send their keys again, which may hold newer objects by now.
                 Err(err) => {
-                    let permanent = status_is_permanent(&err);
-                    return tag_if(permanent, Err(err).context("deleting objects from S3"));
+                    let left = &batched[index * DELETE_BATCH_SIZE..];
+                    if !is_permanent(&err) {
+                        for key in left {
+                            crate::backend::report_transient_delete(key);
+                        }
+                    }
+                    tracing::warn!(
+                        target: "s3db::s3",
+                        confirmed = outcome.confirmed,
+                        left = left.len(),
+                        cause = %crate::redact::cause(err.as_ref()),
+                        "a batch delete from S3 stopped halfway"
+                    );
+                    outcome.attempted += left.len();
+                    return Ok(outcome);
                 }
             };
+            outcome.attempted += chunk.len();
             outcome.confirmed += out.deleted().len();
             for err in out.errors() {
                 if err.code().is_some_and(is_transient_key_error) {

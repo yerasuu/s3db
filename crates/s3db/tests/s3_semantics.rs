@@ -22,6 +22,8 @@ use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "s3_semantics/batch_deletes.rs"]
+mod batch_deletes;
 #[path = "s3_semantics/conditional_put.rs"]
 mod conditional_put;
 #[path = "s3_semantics/expected_etag.rs"]

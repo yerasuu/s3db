@@ -119,6 +119,15 @@
   that error.
 - **Creating an empty object isn't reported as done when the key is absent.** It could be, if the object was deleted
   while a write without an answer was being repeated.
+- **`delete_many` on S3 and R2 no longer reports a delete that may have happened as refused**, also without the
+  resilience stack:
+  - If the SDK repeated a batch that got no answer and the repeated one was turned down for good, the error is
+    `ErrorKind::Unconfirmed`, not `Refused`.
+  - If a request fails after others of the same call, as with more than 1000 keys, it returns `Ok` with the keys of that
+    request and of those not sent as unconfirmed, whatever the failure. It was an error that didn't say that the others
+    were gone. Check `DeleteOutcome::ensure_complete`, and the log for the cause.
+  - `RetryBackend` then repeats only those keys. It repeated the whole call, and could delete what had been written
+    since at the keys already deleted.
 
 ### Breaking changes
 

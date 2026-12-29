@@ -527,6 +527,12 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// [`Self::delete`] on purpose (see [`DeleteOutcome`]'s doc comment) —
     /// there's no reason one of the two should be able to report what
     /// happened and the other not.
+    ///
+    /// # Errors
+    ///
+    /// Some of `keys` may be gone all the same. A driver mustn't give a [`permanent`] error
+    /// once any of them may have been deleted: it is read as "nothing was done". It returns
+    /// the rest as unconfirmed, or fails with [`ErrorKind::Unconfirmed`].
     async fn delete_many(&self, keys: &[String]) -> Result<DeleteOutcome>;
     /// Compare-and-delete: removes `key` only while its etag is still
     /// `expected_etag`, atomically with that check. [`Cas::Conflict`] when it

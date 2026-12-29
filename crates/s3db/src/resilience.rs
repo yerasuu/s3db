@@ -290,7 +290,7 @@ fn is_final(err: &anyhow::Error) -> bool {
 /// [`crate::ErrorKind::Unconfirmed`] for `err`, the last thing known of a write or delete
 /// that an earlier attempt may have carried out. Only its text is kept: still marked as
 /// permanent it would read as "nothing was done", which holds for the last attempt alone.
-fn in_doubt(what: &str, err: &anyhow::Error) -> anyhow::Error {
+pub(crate) fn in_doubt(what: &str, err: &anyhow::Error) -> anyhow::Error {
     crate::error::ErrorKind::Unconfirmed.tag(anyhow::anyhow!("couldn't tell whether {what} landed: {err:#}"))
 }
 
