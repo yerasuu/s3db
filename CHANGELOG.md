@@ -93,6 +93,14 @@ aren't affected.
   near 4 GiB in a local log could overflow too (a panic in debug builds).
 - `s3db-inspect verify`: on 32-bit targets, a forged block length in an SSTable could overflow (a panic in debug
   builds). The block is reported as cut short.
+- **A log left by v0.4.0 or older is refused with encryption disabled too when a row in it passes for a sealed
+  record.** Past about 1.5 KB, a row with the right bytes could be read as one, and the table opened with other rows
+  than the ones written. The log is refused with `ErrorKind::Corrupt` and kept.
+  - Without encryption nothing in the file proves which of the two formats it has, so two cases remain. A log cut short
+    in its first write, or whose rows were made to pass for sealed records right up to its end, is still read as a
+    sealed one. And a log begun by v0.4.1 to v0.7.1 that a crash cut short can be refused, if by chance it also reads as
+    a clear one. That takes certain sizes of the first row, and with them happens to about one log in 30,000, or one in
+    256 at worst.
 
 ### Upgrade check
 
@@ -187,17 +195,6 @@ aren't affected.
 - `GET /collections/{name}/{entry}` no longer drops map entries whose keys read the same as text, such as the integer
   `1` and the string `"1"`: only one of them was in the answer. The others are now there as `"1 <2>"`, `"1 <3>"` and so
   on. Maps without such keys are answered as before.
-
-### LSM tables
-
-- **A log left by v0.4.0 or older is refused with encryption disabled too when a row in it passes for a sealed
-  record.** Past about 1.5 KB, a row with the right bytes could be read as one, and the table opened with other rows
-  than the ones written. The log is refused with `ErrorKind::Corrupt` and kept.
-  - Without encryption nothing in the file proves which of the two formats it has, so two cases remain. A log cut short
-    in its first write, or whose rows were made to pass for sealed records right up to its end, is still read as a
-    sealed one. And a log begun by v0.4.1 to v0.7.1 that a crash cut short can be refused, if by chance it also reads as
-    a clear one. That takes certain sizes of the first row, and with them happens to about one log in 30,000, or one in
-    256 at worst.
 
 ## v0.8.0 - 2026-12-27
 
