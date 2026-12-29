@@ -49,6 +49,16 @@
 - **`reindex` is refused in the same way** if an object at the key of the collection's directory, such as `users`, or its
   marker, hides entries: it was complete with none indexed. On stores that hide keys it also logs a warning, since
   those hidden by another entry aren't seen, nor any in a collection whose suffix has no dot.
+- **`migrate_entries` and `migrate_history` no longer record a migration that didn't see every entry**, because of an
+  object at the collection's directory, such as `users`, or at `users/.history`, or the marker of a deleted one. The
+  entries kept the old shape for good, and were read as the new one, often with empty fields and no error. It is now
+  `ErrorKind::Refused`, also halfway, and the migration stays unfinished: delete that object and run it again. To find
+  out, they may write and remove a small object there, only on stores that hide keys.
+  - Entries hidden by another one (`a.json/b` next to `a`), or by an object at a directory within the collection, still
+    aren't seen, and only a warning is logged: look for them with `Collection::find_hidden` first.
+  - A migration that an earlier version recorded that way isn't run again. If `entries_rewritten` in `schema_state` is
+    lower than it should be on such a store, migrate to one more version, with a transform that keeps what is already
+    in the new shape.
 - **`IndexHasher::get_or_create` refuses to create a secret in a bucket that already holds objects**
   (`ErrorKind::Refused`), besides its encryption config: hashed entries that MinIO doesn't list may need one that was
   lost, and with another their values could be claimed again. A bucket that has its secret isn't affected. If no index

@@ -112,6 +112,10 @@ let report = migrate_history(b, &cipher, &PEOPLE, 1, "split name", split).await?
 - `baseline(.., version, note)` marks a collection as already at a version without rewriting. It refuses while a
   migration is unfinished. Progress is kept in a stored cursor.
   `abandon_migration` gives up an unfinished one, leaving the collection half rewritten.
+- **On MinIO, look for [hidden entries](configuration-and-backends.md#looking-for-hidden-entries) first.** A migration is
+  refused (`ErrorKind::Refused`), and stays unfinished, if an object at the key of the collection's directory hides its
+  entries, but it can't tell of those hidden by another entry (`a.json/b` next to `a`): it logs a warning and leaves them
+  in the old shape.
 
 ## Buckets and configs from older releases
 

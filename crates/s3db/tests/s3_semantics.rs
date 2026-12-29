@@ -33,6 +33,8 @@ mod hidden_entries;
 mod hidden_exists;
 #[path = "s3_semantics/hidden_keys.rs"]
 mod hidden_keys;
+#[path = "s3_semantics/hidden_migrations.rs"]
+mod hidden_migrations;
 mod log_capture;
 #[path = "s3_semantics/markers.rs"]
 mod markers;

@@ -15,7 +15,7 @@ fn cipher() -> Cipher {
 }
 
 #[track_caller]
-fn assert_refused<T: std::fmt::Debug>(result: anyhow::Result<T>, case: &str) {
+pub(super) fn assert_refused<T: std::fmt::Debug>(result: anyhow::Result<T>, case: &str) {
     let error = match result {
         Ok(done) => panic!("{case}: {done:?}"),
         Err(error) => error,
@@ -28,23 +28,23 @@ fn assert_refused<T: std::fmt::Debug>(result: anyhow::Result<T>, case: &str) {
 }
 
 #[track_caller]
-fn assert_no_witness(fake: &Fake) {
+pub(super) fn assert_no_witness(fake: &Fake) {
     let keys = fake.keys();
     assert!(!keys.iter().any(|key| key.contains("witness")), "{keys:?}");
 }
 
 /// What hides everything below a key.
 #[derive(Clone, Copy, Debug)]
-enum Above {
+pub(super) enum Above {
     Object,
     /// What is left of a deleted one, which reads as absent.
     Marker,
 }
 
 impl Above {
-    const ALL: [Above; 2] = [Above::Object, Above::Marker];
+    pub(super) const ALL: [Above; 2] = [Above::Object, Above::Marker];
 
-    async fn put(self, fake: &Fake, s3: &dyn Backend, key: &str) {
+    pub(super) async fn put(self, fake: &Fake, s3: &dyn Backend, key: &str) {
         let etag = fake.store(key, b"mine");
         if matches!(self, Above::Marker) {
             assert_eq!(s3db::delete_object_cas(s3, key, &etag).await.unwrap(), Cas::Ok);
@@ -53,7 +53,7 @@ impl Above {
     }
 }
 
-async fn delete(s3: &dyn Backend, key: &str) {
+pub(super) async fn delete(s3: &dyn Backend, key: &str) {
     s3.delete(key).await.unwrap().ensure_complete().unwrap();
 }
 

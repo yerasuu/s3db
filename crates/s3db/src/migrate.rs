@@ -81,11 +81,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod listing;
 pub(crate) mod rewrites;
 
-/// Entry names listed at a time, so a large collection's names are never all
-/// in memory at once.
-const MIGRATE_PAGE: usize = 200;
+/// Entries left alone, at most, between two saves of the cursor.
+const UNSAVED_ENTRIES: usize = 200;
 
 /// CAS attempts per entry before it's recorded as conflicted.
 const MAX_ENTRY_ATTEMPTS: usize = 3;
@@ -280,10 +280,19 @@ impl Stored {
         let Some(progress) = self.state.in_progress.as_ref().filter(|_| self.page_cursor) else {
             return Ok(());
         };
-        let after = progress.last_name.as_deref();
-        let (left, _) = collection.list_names_page(backend, after, 1).await?;
-        let Some(next) = left.first() else {
-            return Ok(());
+        let mut after = match &progress.last_name {
+            Some(name) => Some(collection.key(name)?),
+            None => None,
+        };
+        let next = loop {
+            let (left, next_after) = listing::entry_names(backend, collection, after.as_deref()).await?;
+            if let Some(next) = left.into_iter().next() {
+                break next;
+            }
+            if next_after.is_none() {
+                return Ok(());
+            }
+            after = next_after;
         };
         crate::error::fail!(
             Conflict,
@@ -472,6 +481,17 @@ pub async fn abandon_migration(
 ///
 /// # Errors
 ///
+/// [`ErrorKind::Refused`] if the store left entries out of a listing, or may have, as
+/// MinIO does with a whole collection while there is an object at its prefix (`users`), or what a
+/// conditional delete left of one: they would keep the old shape for good. The migration stays
+/// unfinished, with what it had rewritten. Delete that object and run it again. To find
+/// out, this may write and remove a small object in the collection, only where
+/// [`Backend::hides_nested_keys`].
+///
+/// **It can't tell of an entry hidden by another one** (`a.json/b` next to `a`), or by an object
+/// at a directory within the collection. On such a store it logs a warning, and may be
+/// recorded as applied without them. Look for those with [`Collection::find_hidden`] first.
+///
 /// Refuses, with nothing rewritten, if a migration for another version is
 /// unfinished, or if one started by s3db 0.6.3 or older still has entries left.
 /// Those versions recorded progress once per 200 entries, so some of what is
@@ -504,7 +524,7 @@ where
         return Ok(MigrationReport::default());
     }
     stored.ensure_resumable(backend, collection).await?;
-    crate::nesting::warn_if_hidden(backend, "this migration").await;
+    crate::nesting::warn_if_hidden(backend, listing::WHAT).await;
     let Stored {
         mut state,
         etag: state_etag,
@@ -570,6 +590,9 @@ where
 ///
 /// # Errors
 ///
+/// [`ErrorKind::Refused`] if the store left archives out of a listing, or may have, as with
+/// the entries in [`migrate_entries`]. Here the object that hides them is at `<prefix>/.history`.
+///
 /// Refuses, with nothing rewritten, if the entries haven't reached `version`
 /// yet, if they are halfway through a migration `migrate_entries` refuses to
 /// resume, if a history pass for another version is unfinished, or if one for a
@@ -611,7 +634,7 @@ where
         return Ok(MigrationReport::default());
     }
     stored.ensure_resumable(backend, collection).await?;
-    crate::nesting::warn_if_hidden(backend, "this migration").await;
+    crate::nesting::warn_if_hidden(backend, listing::WHAT).await;
     let Stored {
         mut state,
         etag: state_etag,
@@ -684,15 +707,19 @@ async fn ensure_no_older_archives(
         return Ok(());
     };
     let mut unreadable = None;
-    for name in collection.list_history_names(backend).await? {
-        for etag in collection.list_versions(backend, &name).await? {
-            let archived_at_ms = match collection.stored_times(backend, cipher, &name, &etag).await? {
+    let mut after = None;
+    loop {
+        let (archives, next_after) = listing::archive_keys(backend, collection, after.as_deref()).await?;
+        // A key this crate didn't write tells no date.
+        for archive in archives.iter().filter_map(|key| collection.history_object(key)) {
+            let name = archive.name;
+            let archived_at_ms = match collection.stored_times(backend, cipher, name, archive.version).await? {
                 StoredTimes::Found { times, .. } if times.first_seen_at_ms.is_none() => Some(times.archived_at_ms),
                 StoredTimes::Found { .. } | StoredTimes::Missing => None,
                 // Not refused for yet: another archive may be known to be too old,
                 // which says more than this.
                 StoredTimes::Damaged { error, .. } | StoredTimes::NewerFormat(error) => {
-                    unreadable.get_or_insert((name.clone(), error));
+                    unreadable.get_or_insert((name.to_string(), error));
                     continue;
                 }
             };
@@ -708,6 +735,10 @@ async fn ensure_no_older_archives(
                     skipped.version,
                 );
             }
+        }
+        match next_after {
+            Some(next) => after = Some(next),
+            None => break,
         }
     }
     let Some((name, error)) = unreadable else {
@@ -738,6 +769,7 @@ impl Target {
         }
     }
 
+    /// `after` is an object key, as the one returned to go on from.
     async fn page(
         self,
         backend: &dyn Backend,
@@ -745,20 +777,8 @@ impl Target {
         after: Option<&str>,
     ) -> Result<(Vec<String>, Option<String>)> {
         match self {
-            Target::Entries => collection.list_names_page(backend, after, MIGRATE_PAGE).await,
-            Target::History => {
-                let prefix = format!("{}/.history/", collection.prefix);
-                let page = backend.list_page(&prefix, after, MIGRATE_PAGE).await?;
-                let archives = page
-                    .entries
-                    .into_iter()
-                    .map(|(key, _size)| key)
-                    // A `.meta.json` companion holds when the version was
-                    // archived, not a value of the caller's type.
-                    .filter(|key| key.ends_with(".json") && !key.ends_with(".meta.json"))
-                    .collect();
-                Ok((archives, page.next_after))
-            }
+            Target::Entries => listing::entry_names(backend, collection, after).await,
+            Target::History => listing::archive_keys(backend, collection, after).await,
         }
     }
 }
@@ -806,19 +826,20 @@ where
         }
     }
 
-    let mut after = progress.last_name.clone();
+    let mut after = match &progress.last_name {
+        Some(name) => Some(record.target.object_key(collection, name)?),
+        None => None,
+    };
     loop {
         let (names, next_after) = record.target.page(record.backend, collection, after.as_deref()).await?;
-        let mut unsaved = false;
-        for entry in names {
-            if !step(record, &mut progress, &mut report, collection, entry, transform).await? {
-                return Ok((report, None));
+        for some in names.chunks(UNSAVED_ENTRIES) {
+            for entry in some {
+                if !step(record, &mut progress, &mut report, collection, entry.clone(), transform).await? {
+                    return Ok((report, None));
+                }
             }
-            unsaved = true;
-        }
-        // Every rewrite already stored the cursor on its way in. This is for
-        // a page of entries left alone, which are safe to look at again.
-        if unsaved {
+            // Every rewrite already stored the cursor on its way in. This is for
+            // entries left alone, which are safe to look at again.
             record.save_progress(&progress).await?;
         }
 

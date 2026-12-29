@@ -1393,12 +1393,15 @@ async fn whatever_goes_by_a_listing_warns_that_it_may_not_be_whole() {
             .await
             .unwrap();
         let keep = |value: u32| Ok(s3db::Rewrite::Write(value));
-        let _ = s3db::migrate::migrate_entries(s3.as_ref(), &cipher, &NOTES, 1, "one", keep)
-            .await
-            .unwrap();
-        let _ = s3db::migrate::migrate_history(s3.as_ref(), &cipher, &NOTES, 1, "one", keep)
-            .await
-            .unwrap();
+        let entries = s3db::migrate::migrate_entries(s3.as_ref(), &cipher, &NOTES, 1, "one", keep).await;
+        let history = s3db::migrate::migrate_history(s3.as_ref(), &cipher, &NOTES, 1, "one", keep).await;
+        if endpoint == Endpoint::ListsNothing {
+            // Not even what they store to check it with.
+            assert_refused(entries);
+            history.unwrap_err();
+        } else {
+            assert!(entries.unwrap().is_clean() && history.unwrap().is_clean());
+        }
 
         let warnings = warnings.0.lock().unwrap();
         assert_eq!(warnings.len(), if said.is_some() { 5 } else { 0 }, "{warnings:?}");

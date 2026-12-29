@@ -171,12 +171,15 @@ migrations and `reencrypt`, after which `forget_key` used to drop the key it sti
   object and run it again. The step `HashIndexes` of `compat::apply` ends as `Failed` then.
 - **`reindex` is refused too** if entries of the collection aren't listed, for the same reason: an object at `users`, for
   the collection `users`. What it had indexed stays.
+- **`migrate_entries` and `migrate_history` are refused too**, also halfway, if entries or archived versions aren't
+  listed because of an object, or the marker of a deleted one, at `users` or at `users/.history`. The migration isn't
+  recorded as applied: delete the object with `Backend::delete` and run it again, and it goes on from where it was.
 - **`IndexHasher::get_or_create` creates no secret in a bucket that already holds objects**, besides its encryption
   config: there may be hashed entries that aren't listed, of a secret that was lost. Put the last copy back or, if no
   index was ever hashed there, call `get_or_create_unchecked`. `begin_rehash` takes a generation up to 16 million
   higher, at random, so as not to get the one of such entries.
-- **To see that a directory of an index, or of a collection for `reindex`, is listed whole**, s3db writes a small object in it whose name begins with
-  `U+10FFFD` and `s3db-listing-witness-`, and removes it. One left by a process that died is ignored, and safe to delete.
+- **To see that a directory of an index, or of a collection for `reindex` and migrations, is listed whole**, s3db writes
+  a small object in it whose name begins with `U+10FFFD` and `s3db-listing-witness-`, and removes it. One left by a process that died is ignored, and safe to delete.
 - **`copy_to_hashed` and `rehash` of a `MultiIndex`** are also refused, with nothing copied, if a member they would copy
   has such a name, `a.json/b` (since 0.8.1): add it under another one and remove it first. One that is hidden already
   they can't see, so they log a warning. Look for those as below before `clear_unhashed` or `complete_rehash`.
@@ -256,6 +259,10 @@ directory of an index.
   on MinIO's disks, as above, before `clear_unhashed` or `complete_rehash`.
 - `reindex` only logs a warning, and can report that it is complete, for entries hidden by another one, or by an object or
   a marker at a directory within the collection, and for any in a collection whose suffix has no dot.
+- `migrate_entries` too only logs a warning, and can record the migration as applied, for entries hidden by another one, or
+  by an object or a marker at a directory within the collection. They keep the old shape and are read as the new one.
+  Look for them as above before migrating. In a collection whose suffix has no dot, it doesn't notice an object at the
+  collection's directory that is created and deleted again while the last entries are listed.
 
 Since 0.8.1 these ask for the exact key, so a hidden entry isn't taken for a missing one: `object_exists`,
 `list_deleted_names`, `forget_deleted_history`, and `restore_collection` and `restore_blobs` with `OnExisting::Refuse`.
