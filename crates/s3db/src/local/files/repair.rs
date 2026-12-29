@@ -151,12 +151,7 @@ impl FilesBackend {
         };
         if mode == Mode::Repair {
             let version = self.version_after(key, None).await?;
-            in_one_step(move || {
-                replace_file(&rev_path, version.to_string().as_bytes())?;
-                drop(lock_file);
-                Ok(())
-            })
-            .await?;
+            in_one_step(move || lock_file.change(|| replace_file(&rev_path, version.to_string().as_bytes()))).await?;
         }
         Ok(Some(fault))
     }

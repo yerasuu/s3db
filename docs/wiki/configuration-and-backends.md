@@ -292,6 +292,10 @@ such a store, don't remove the history of what `list_deleted_names` gives withou
 - Versions are kept in `<key>.s3dbrev`: see [version counters](#version-counters-of-the-files-engine).
 - A write whose future is dropped, or whose process dies, is stored whole or not at all. In the second case the old
   value may have a new etag: a `put_cas` with the one from before is then a `Cas::Conflict`, so read again.
+- If a write or delete dies, or fails, before its directory is synced, the next call on that key syncs it before it
+  answers, and fails if that can't be done. So what is read isn't lost with the power afterwards. Other reads don't
+  sync. A listing does the same for the objects it gives, but one that such a delete removed is missing from it
+  although a power loss can still bring it back. What a process of release 0.8.1 or older leaves that way isn't noticed.
 
 ## Conditional writes
 

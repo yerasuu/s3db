@@ -10,10 +10,19 @@
 //! So the calls of one backend queue up for a key without a thread, in the order they came,
 //! and only the first in line deals with the file. Another process, or another backend in
 //! this one, can have locked that: it is tried again and again, with a nap in between.
+//!
+//! The lock file also says whether the files of its key may not be on disk for good. Who
+//! changes them holds the lock until they are, but a process that dies in between lets go
+//! of it, and what it left can be read and then lost with the power. So [`KeyLock::change`]
+//! leaves [`UNSYNCED`] in the file while it runs, and [`KeyLock::settle`] makes up for the
+//! sync if that is still there. It needs no sync of its own: a dead process leaves it to
+//! the others all the same, and after a power loss all there is to read is on disk.
 
+use crate::durable_dir;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::fs::{File, TryLockError};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -25,6 +34,9 @@ const WHOLE: u32 = 1 << 20;
 const QUEUES: usize = 1024;
 /// How long to leave a file that another process has locked before trying again.
 const NAP: Duration = Duration::from_millis(5);
+/// All there is in the lock file of a key whose last change may not be on disk. A zero, as
+/// that is also what some file systems leave of a file that the power went during.
+const UNSYNCED: &[u8] = &[0];
 /// Closes when the nap under way ends.
 static NAPPING: Mutex<Option<watch::Receiver<()>>> = Mutex::new(None);
 
@@ -38,8 +50,77 @@ pub(super) enum Mode {
 #[derive(Debug)]
 pub(super) struct KeyLock {
     // Declared first, so that the next in the queue finds the file unlocked.
-    _file: File,
-    _turn: Turn,
+    file: File,
+    turn: Turn,
+}
+
+impl KeyLock {
+    /// Runs `change`, which has to sync what it does to the files of the key, and lets go of
+    /// the lock. Needs the exclusive one.
+    pub(super) fn change(self, change: impl FnOnce() -> Result<()>) -> Result<()> {
+        // Anything else in there is an object that an old release stored under that name.
+        if self.file.metadata().context("checking a lock file")?.len() == 0 {
+            // `settle` may have read it to the end, and this would leave a hole before.
+            let mut file = &self.file;
+            match file.rewind().and_then(|()| file.write_all(UNSYNCED)) {
+                // Deleting has to work on a full disk.
+                Err(e) if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) => {}
+                marked => marked.context("marking a lock file")?,
+            }
+        }
+        change()?;
+        // Done either way: if it stays, all it costs is a sync.
+        let _ = clear(&self.file);
+        Ok(())
+    }
+
+    /// Whether whoever changed the files of the key last may not have got to sync them.
+    pub(super) fn is_unsynced(&self) -> Result<bool> {
+        is_unsynced(&self.file).context("checking a lock file")
+    }
+
+    /// Syncs the directory of `lock_path`, the file of this lock, and with it what was left
+    /// unsynced there.
+    pub(super) fn settle(&self, lock_path: &Path) -> Result<()> {
+        let dir = lock_path.parent().context("lock file has no parent directory")?;
+        durable_dir::sync_if_possible(dir).with_context(|| {
+            format!(
+                "syncing {}, where a write that didn't get to its end may not be on disk",
+                dir.display()
+            )
+        })?;
+        // Only a process that may write there can spare the next one the sync. Readers
+        // that share the lock can do this at once: each has synced by then.
+        let _ = match self.turn.mode {
+            Mode::Exclusive => clear(&self.file),
+            Mode::Shared => OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(lock_path)
+                .and_then(|file| clear(&file)),
+        };
+        Ok(())
+    }
+}
+
+fn is_unsynced(mut file: &File) -> std::io::Result<bool> {
+    if file.metadata()?.len() != UNSYNCED.len() as u64 {
+        return Ok(false);
+    }
+    let mut found = Vec::with_capacity(UNSYNCED.len());
+    file.rewind()?;
+    file.read_to_end(&mut found)?;
+    Ok(found == UNSYNCED)
+}
+
+fn clear(file: &File) -> std::io::Result<()> {
+    if is_unsynced(file)? { file.set_len(0) } else { Ok(()) }
+}
+
+/// [`KeyLock::is_unsynced`] for a listing, which takes no locks. One that can't be told is
+/// not: a listing says what is there, whatever becomes of the lock files.
+pub(super) fn looks_unsynced(lock_path: &Path) -> bool {
+    std::fs::metadata(lock_path).is_ok_and(|found| found.is_file() && found.len() == UNSYNCED.len() as u64)
 }
 
 /// The place at the head of a key's queue.
@@ -94,10 +175,7 @@ impl Turn {
         while !try_lock(&file, self.mode).with_context(context)? {
             nap().await?;
         }
-        Ok(KeyLock {
-            _file: file,
-            _turn: self,
-        })
+        Ok(KeyLock { file, turn: self })
     }
 }
 

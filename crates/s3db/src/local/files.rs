@@ -24,6 +24,12 @@
 //! body under the version of the old one (see [`FilesBackend::store`]). Releases up to
 //! 0.7.1 wrote the body first, and nothing tells an object that one of them left like that.
 //!
+//! Nor is anything read that a power loss could still take back. A write holds the lock
+//! until its files and their directory are synced, and the next call on the key makes up for
+//! one that died before that, or couldn't: see [`locks`]. Only then does a read sync. A
+//! listing does the same for the objects it gives, but doesn't notice one that is missing
+//! because of a delete that ended that way.
+//!
 //! No call is cut in the middle of a change by dropping its future either: see
 //! [`in_one_step`].
 //!
@@ -537,15 +543,13 @@ impl FilesBackend {
             in_one_step(move || durable_dirs.create(&dir)).await?;
         }
         let mut options = OpenOptions::new();
-        options.create(true).truncate(false).write(true);
+        options.create(true).truncate(false).read(true).write(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let file = options
             .open(lock_path)
             .map_err(|e| path_error(e, lock_path, "opening"))?;
-        turn.lock(file)
-            .await
-            .with_context(|| format!("locking {}", lock_path.display()))
+        lock_settled(turn, file, lock_path).await
     }
 
     /// Locks `key` for an operation that has nothing to do when it isn't
@@ -561,15 +565,11 @@ impl FilesBackend {
         let turn = self.queues.turn(&lock_path, mode).await?;
         let mut options = OpenOptions::new();
         match mode {
-            Mode::Exclusive => options.write(true),
+            Mode::Exclusive => options.read(true).write(true),
             Mode::Shared => options.read(true),
         };
         match options.open(&lock_path) {
-            Ok(file) => turn
-                .lock(file)
-                .await
-                .with_context(|| format!("locking {}", lock_path.display()))
-                .map(Some),
+            Ok(file) => lock_settled(turn, file, &lock_path).await.map(Some),
             // Every write creates the lock file first, so without one the key
             // was either never written or was copied here without it. Below
             // another key's file there is nothing either.
@@ -623,10 +623,10 @@ impl FilesBackend {
             if data_path.is_dir() {
                 return Err(clash_for_good(in_the_way));
             }
-            replace_file(&rev_path, version.to_string().as_bytes())?;
-            put_in_place(staged, &data_path)?;
-            drop(lock_file);
-            Ok(())
+            lock_file.change(|| {
+                replace_file(&rev_path, version.to_string().as_bytes())?;
+                put_in_place(staged, &data_path)
+            })
         })
         .await
     }
@@ -637,14 +637,12 @@ impl FilesBackend {
         let data_path = self.data_path(key);
         let rev_path = self.rev_path(key);
         in_one_step(move || {
-            remove_if_present(&data_path)?;
-            remove_if_present(&rev_path)?;
-            // Without this a power loss can bring a confirmed delete back.
-            if let Some(dir) = data_path.parent() {
-                fsync_dir(dir)?;
-            }
-            drop(lock_file);
-            Ok(())
+            lock_file.change(|| {
+                remove_if_present(&data_path)?;
+                remove_if_present(&rev_path)?;
+                // Without this a power loss can bring a confirmed delete back.
+                data_path.parent().map_or(Ok(()), fsync_dir)
+            })
         })
         .await
     }
@@ -751,12 +749,7 @@ impl FilesBackend {
         };
         if recorded != Some(floor) {
             let floor_path = self.rev_path(FLOOR_KEY);
-            in_one_step(move || {
-                replace_file(&floor_path, floor.to_string().as_bytes())?;
-                drop(lock_file);
-                Ok(())
-            })
-            .await?;
+            in_one_step(move || lock_file.change(|| replace_file(&floor_path, floor.to_string().as_bytes()))).await?;
         }
         Ok(floor)
     }
@@ -992,6 +985,20 @@ async fn in_one_step<T: Send + 'static>(change: impl FnOnce() -> Result<T> + Sen
     tokio::task::spawn_blocking(change)
         .await
         .context("a change to the files didn't get to its end")?
+}
+
+/// Locks `file`, the one at `lock_path`, and makes sure that what is there of its key stays
+/// there, whatever became of the last write.
+async fn lock_settled(turn: Turn, file: File, lock_path: &Path) -> Result<KeyLock> {
+    let lock_file = turn
+        .lock(file)
+        .await
+        .with_context(|| format!("locking {}", lock_path.display()))?;
+    if !lock_file.is_unsynced()? {
+        return Ok(lock_file);
+    }
+    let lock_path = lock_path.to_path_buf();
+    in_one_step(move || lock_file.settle(&lock_path).map(|()| lock_file)).await
 }
 
 /// Creates the file in `dir` that a write fills. Its path can be too long where that
@@ -1412,6 +1419,7 @@ fn walk_dir<'a>(
             }
         }
         found.sort_unstable_by(|(a, ..), (b, ..)| a.cmp(b));
+        let mut unsynced = false;
         for (key, is_dir, entry) in found {
             if out.len() >= scan.cap {
                 break;
@@ -1426,8 +1434,24 @@ fn walk_dir<'a>(
             if reserved && !counters.contains(&key) {
                 continue;
             }
-            let size = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
+            let path = entry.path();
+            // Together, since most of the time goes in getting to a thread that may block.
+            let (size, looks_unsynced) = tokio::task::spawn_blocking(move || {
+                let size = std::fs::symlink_metadata(&path).map_or(0, |found| found.len());
+                (size, locks::looks_unsynced(&with_suffix(&path, LOCK_SUFFIX)))
+            })
+            .await
+            .context("checking a listed file panicked")?;
+            unsynced |= looks_unsynced;
             out.push((key, size));
+        }
+        if unsynced {
+            // After reading the directory, so that this covers every name found in it.
+            let dir = dir.to_path_buf();
+            in_one_step(move || {
+                durable_dir::sync_if_possible(&dir).with_context(|| format!("syncing {}", dir.display()))
+            })
+            .await?;
         }
         Ok(())
     })

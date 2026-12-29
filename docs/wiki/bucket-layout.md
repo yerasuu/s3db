@@ -66,7 +66,8 @@ Your own collections may live under `.conf/` as long as they avoid those prefixe
 ## Local directories
 
 The `redb` engine keeps everything in `s3db.redb`. The `files` engine uses one file per key, with `<key>.s3dbrev`
-(version) and `<key>.s3dblock` (lock).
+(version) and `<key>.s3dblock` (lock). The lock file is empty, except for one zero byte
+while a write is under way, or after one that may not be on disk yet.
 
 On the `files` engine, two names such as `a` and `a.json/b` can't both keep their creation time and deadline at the
 usual key; one goes to a hashed key that only local engines read. After copying such a bucket to another store, and

@@ -71,6 +71,11 @@
 
 ### Local drivers
 
+- **The `files` engine no longer gives out a write or delete that a power loss could still undo.** If a process died, or
+  got an error, after changing the files of a key and before syncing their directory, others could read the result, act
+  on it, and find it gone after a power loss. The next call on that key now syncs the directory first, and fails if it
+  can't. Other reads don't sync and cost the same; a write and a listing do slightly more work. A delete left that way
+  can still be missing from a listing, and what a process of 0.8.1 or older leaves isn't noticed.
 - **A file system that refuses to sync directories, such as an SMB share, is now warned about.** With either engine, the
   write spool or the log of an LSM table there, a power loss can take away files whose write was confirmed. Creating
   them there already failed, but those that existed were used without a word. They still work: move them to a local
