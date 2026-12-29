@@ -396,6 +396,38 @@ async fn a_restore_leaves_a_copy_whose_original_cannot_be_read() {
     }
 }
 
+/// The copy says that there is none, and the original has been given one since.
+#[tokio::test]
+async fn a_deadline_set_while_a_cancelled_one_was_copied_can_be_cancelled() {
+    for is_run_again in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher, _) = copied(dir.path()).await;
+        // One with a fence is never deleted, only written over.
+        rewrite(backend.as_ref(), &cipher, |record| {
+            record.insert("fenced".into(), true.into());
+        })
+        .await;
+        clear_expiry(backend.as_ref(), &cipher, &REPOS, NAME).await.unwrap();
+        let (other, other_cipher) = (backend.sibling(), cipher.clone());
+        let change = async move { set(other.as_ref(), &other_cipher, 500).await };
+        die_after_copying(&backend, &cipher, change).await;
+        assert_eq!(deadline(backend.as_ref(), &cipher).await, Some(at(500)));
+
+        clear_expiry(backend.as_ref(), &cipher, &REPOS, NAME).await.unwrap();
+
+        assert_eq!(deadline(backend.as_ref(), &cipher).await, None, "{is_run_again}");
+        if is_run_again {
+            assert!(move_times(backend.as_ref(), &cipher).await.is_complete());
+        }
+        let config = ExpiryConfig::default();
+        let swept = expire_due(backend.as_ref(), &cipher, &REPOS, at(1_000), &config).await;
+        assert!(swept.unwrap().is_complete(), "{is_run_again}");
+        let (entry, _) = REPOS.get::<u32>(backend.as_ref(), &cipher, NAME).await.unwrap();
+        assert!(entry.is_some(), "{is_run_again}: deleted");
+        assert_eq!(deadline(backend.as_ref(), &cipher).await, None, "{is_run_again}");
+    }
+}
+
 /// By a call that found the copy, before the original is out of the way.
 #[tokio::test]
 async fn a_deadline_changed_after_it_is_copied_stays_changed() {

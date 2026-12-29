@@ -63,6 +63,8 @@
   decides. Copies that earlier runs left are covered too.
 - Restoring a backup gives a deleted entry its deadline back also where such a copy is left. The copy passed for a
   deadline the collection had, so the one in the backup was skipped and the entry, once restored, never expired.
+- `clear_expiry` cancels a deadline that was set exactly while `Step::MoveTimes` copied the record of a cancelled one, if
+  that run died right after the copy. It returned `Ok` without cancelling anything, and `expire_due` deleted the entry.
 
 - **A dropped or failed `get_stream` no longer touches the destination.** The `files`, `redb`, `s3` and `r2` drivers
   wrote into it: a call cancelled by a timeout could go on to truncate or overwrite what a retry to the same path had

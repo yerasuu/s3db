@@ -734,7 +734,9 @@ async fn cancel_deadline(backend: &dyn Backend, cipher: &Cipher, collection: &Co
         } = find_deadline(backend, collection, name, Read::Uncached).await?;
         let (current, etag) = open_record::<ReverseMarker>(&reverse.key, (sealed, etag), cipher)?;
         let Some(etag) = etag else { return Ok(()) };
-        if current.expires_at_ms == CLEARED_MS {
+        // A copy that says so is written over all the same: what it was copied from may have
+        // been given a deadline since, which counts until the copy stops being one.
+        if current.expires_at_ms == CLEARED_MS && !matches!(current.twin, Some(Twin::CopyOf(_))) {
             // Only where that is conditional, see `CLEARED_MS`.
             if !current.fenced && current.twin.is_none() {
                 let _ = backend.delete_cas(&reverse.key, &etag).await;
