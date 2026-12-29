@@ -22,6 +22,7 @@ use crate::error::ErrorKind;
 use crate::index::{IndexKey, SecondaryIndex, Segment};
 use crate::index_hash::{HashedEntry, IndexHasher};
 use crate::multi_index::MultiIndex;
+use crate::nesting::ensure_index_listed;
 use crate::payload::{StoredObject, read_object};
 use anyhow::Result;
 
@@ -100,6 +101,9 @@ impl SecondaryIndex {
     /// [`crate::ErrorKind::Conflict`] when its [`IndexHasher`] is neither the
     /// bucket's nor the one of the rehash under way: before anything is copied, or
     /// at the end if that changed meanwhile.
+    ///
+    /// [`crate::ErrorKind::Refused`], before anything is copied, where the store may leave
+    /// entries of this index out of its listings: see [`Self::put_raw`].
     ///
     /// Before anything is copied, when `known` has no entry that opens under the
     /// name `from` gives it, which is also how an index with no entries, or
@@ -315,6 +319,7 @@ impl<'a> HashedCopy<'a> {
 
     async fn run(&self, backend: &dyn Backend, cipher: &Cipher, known: &[u8]) -> Result<HashedCopyReport> {
         self.hasher.ensure_in_use(backend, cipher).await?;
+        ensure_index_listed(backend, self.root, self.kind).await?;
         let old = self.from.directory(self.root, self.kind);
         let new = Segment::Hashed(self.hasher.clone()).directory(self.root, self.kind);
         self.require_known(backend, cipher, &old, known).await?;

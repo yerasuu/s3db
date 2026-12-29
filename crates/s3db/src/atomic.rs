@@ -208,6 +208,12 @@ pub async fn put_with_index<T: Serialize, P: Serialize>(
     let row_sealed = cipher.seal(&row_key, &encode(&row_key, row.value)?, CompressionStrategy::None)?;
 
     let index_key = pointer.index.key(pointer.raw)?;
+    if pointer.expected_etag.is_none()
+        && pointer.index.may_nest()
+        && may_create(backend, &index_key).await? == Cas::Conflict
+    {
+        return Ok(BatchOutcome::Conflict);
+    }
     let place = (index_key.as_str(), pointer.raw.as_bytes());
     let index_sealed = pointer.index.seal(cipher, place, pointer.pointer)?;
 

@@ -41,6 +41,25 @@ pub(crate) fn may_nest(prefix: &str, name: &str, suffix: &str) -> bool {
     in_prefix || name.match_indices('/').any(|(end, _)| is_key(&name[..end]))
 }
 
+/// [`may_nest`] for the members of the index `root`/`kind`, or for its values if `member`
+/// is empty. Never because of the value: that is one part of the key, and what is above it
+/// is the application's own.
+pub(crate) fn index_may_nest(root: &str, kind: &str, member: &str) -> bool {
+    may_nest(&format!("{root}/{kind}"), member, ENTRY_SUFFIX)
+}
+
+/// Before an index is copied or moved by what the store lists of it.
+///
+/// # Errors
+///
+/// As [`ensure_listed`]: the entries left out would be lost with the old layout.
+pub(crate) async fn ensure_index_listed(backend: &dyn Backend, root: &str, kind: &str) -> Result<()> {
+    if index_may_nest(root, kind, "") {
+        ensure_listed(backend, &format!("{root}/{kind}/")).await?;
+    }
+    Ok(())
+}
+
 /// [`may_nest`] for a key whose collection isn't known.
 pub(crate) fn key_may_nest(key: &str) -> bool {
     // Applications have collections there too.

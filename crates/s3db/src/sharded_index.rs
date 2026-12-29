@@ -68,6 +68,7 @@ use crate::hashed_copy::{RehashReport, UnhashedClearReport};
 use crate::index::Segment;
 use crate::index_hash::{HashedEntry, MARK};
 use crate::metrics::{MetricsRecorder, escape_label_value};
+use crate::nesting::{ensure_index_listed, index_may_nest, may_create};
 use crate::payload::{
     decode, delete_unchanged, encode, get_cached_record, get_record_or_default, list_all_keys, put_json,
 };
@@ -350,6 +351,9 @@ impl ShardedIndex {
     ///
     /// The outcome is unknown: `raw` may or may not be claimed. Resolve it
     /// before deciding anything.
+    ///
+    /// Not so for [`crate::ErrorKind::Refused`], which claimed nothing: it would be an entry
+    /// that the store may leave out of its listings, see [`crate::SecondaryIndex::put_raw`].
     pub async fn claim_once<T: Serialize>(
         &self,
         backend: &dyn Backend,
@@ -366,6 +370,7 @@ impl ShardedIndex {
         let mut epoch = self.current_epoch(backend, cipher, Read::Uncached).await?;
         let mut own = OwnWrites {
             value,
+            may_nest: index_may_nest(&self.root, &self.kind, ""),
             hashes: Vec::new(),
             taken: false,
         };
@@ -771,7 +776,9 @@ impl ShardedIndex {
     ///
     /// [`crate::ErrorKind::Refused`] on a [`Backend`] from outside this crate without
     /// [`Backend::delete_cas`]: [`Self::complete_rebalance`] could never finish there. The
-    /// index goes on working with the shards it has.
+    /// index goes on working with the shards it has. The same where the store may leave its
+    /// claims out of its listings, see [`Self::claim_once`]; there a rebalance begun by an
+    /// earlier version stays in flight too, with every claim reachable.
     pub async fn begin_rebalance(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         let (mut epoch, etag) = self.stored_epoch(backend, cipher, Read::Uncached).await?;
         if epoch.prev_prefix_bits.is_some() {
@@ -791,6 +798,7 @@ impl ShardedIndex {
                 1u32 << MAX_PREFIX_BITS
             );
         }
+        ensure_index_listed(backend, &self.root, &self.kind).await?;
         self.check_conditional_delete(backend).await?;
         epoch.prev_prefix_bits = Some(epoch.prefix_bits);
         epoch.prefix_bits = epoch.prefix_bits.saturating_add(1).min(MAX_PREFIX_BITS);
@@ -847,6 +855,8 @@ impl ShardedIndex {
         let Some(prev_bits) = epoch.prev_prefix_bits else {
             return Ok(());
         };
+        // A claim that isn't listed would be out of reach once the old layout is over.
+        ensure_index_listed(backend, &self.root, &self.kind).await?;
         let old_shard_count = 1u32 << prev_bits;
 
         // Copy in passes rather than once: a claimant that read the epoch
@@ -1110,6 +1120,8 @@ async fn read_uncached(backend: &dyn Backend, key: &str) -> Result<Option<(Vec<u
 struct OwnWrites<'a> {
     /// The caller's value, serialized.
     value: &'a [u8],
+    /// Whether they may be below the key of another entry, see [`crate::nesting`].
+    may_nest: bool,
     hashes: Vec<String>,
     /// A rebalance took one of them before it could be withdrawn. It either
     /// moved it, and the entry in the current layout is this claim's, or
@@ -1147,7 +1159,8 @@ async fn claim_key(
 ) -> Result<Claimed> {
     let mut reservation = None;
     for _ in 0..MAX_UPDATE_ATTEMPTS {
-        if backend.put_cas(key, sealed.to_vec(), reservation.as_deref()).await? == Cas::Ok {
+        let is_taken = reservation.is_none() && own.may_nest && may_create(backend, key).await? == Cas::Conflict;
+        if !is_taken && backend.put_cas(key, sealed.to_vec(), reservation.as_deref()).await? == Cas::Ok {
             return Ok(Claimed::Now);
         }
         reservation = match read_uncached(backend, key).await? {

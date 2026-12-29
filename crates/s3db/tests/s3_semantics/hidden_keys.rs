@@ -6,7 +6,8 @@ use s3db::backup::{
     BackupOptions, BlobSource, Destination, RestoreOptions, Source, backup_blobs, backup_collection, restore_blobs,
     restore_collection,
 };
-use s3db::{DeleteOutcome, LocalBackend, MultiIndex, Update};
+use s3db::index_hash::IndexHasher;
+use s3db::{DeleteOutcome, LocalBackend, MultiIndex, SecondaryIndex, Update};
 
 const NOTES: Collection = Collection::new("notes");
 /// `a` and `a.json/b` have separate directories here, but not the records about them.
@@ -133,6 +134,113 @@ async fn other_names_with_json_in_them_are_as_good_as_ever() {
     assert_eq!(txn::run(s3, cipher, ops).await.unwrap(), Cas::Ok);
     assert_eq!(BY_FILE.members(s3, cipher, "a.json").await.unwrap(), ["ana", "bo"]);
     assert_eq!(probes(&fake), 0);
+}
+
+/// The same as a collection with such a prefix: `notes/par.json` is the key of an entry.
+#[tokio::test]
+async fn an_index_whose_entries_would_not_be_listed_takes_no_new_ones() {
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let (s3, cipher) = (s3.as_ref(), &cipher());
+    let hasher = IndexHasher::get_or_create(s3, cipher).await.unwrap();
+    let before = fake.keys();
+    let value = &"ana".to_string();
+    for (root, kind) in [("notes/par.json", "mail"), ("idx", "mail.json")] {
+        for segment in [Segment::Raw, Segment::Base64, Segment::Hashed(hasher.clone())] {
+            let unique = SecondaryIndex::new(root, kind, segment.clone());
+            assert_refused(unique.claim_once(s3, cipher, "a", value).await);
+            assert_refused(unique.claim_once_typed(s3, cipher, &7u64, value).await);
+            assert_refused(unique.confirm_claim(s3, cipher, "a", value).await);
+            assert_refused(txn::run(s3, cipher, vec![unique.claim_op("a", value).unwrap()]).await);
+            let put = unique.put_op("a", value, None).unwrap();
+            assert_refused(run_update(s3, cipher, vec![put]).await);
+
+            let multi = MultiIndex::new(root, kind, segment.clone());
+            assert_refused(multi.add_member(s3, cipher, "a", "ana").await);
+            let add = multi.add_op("a", "ana", &()).unwrap();
+            assert_refused(txn::run(s3, cipher, vec![add]).await);
+            let put = multi.put_op("a", "ana", &(), None).unwrap();
+            assert_refused(run_update(s3, cipher, vec![put]).await);
+
+            let sharded = ShardedIndex::new(root, kind, segment);
+            assert_refused(sharded.claim_once(s3, cipher, "a", value).await);
+            assert_refused(sharded.begin_rebalance(s3, cipher).await);
+        }
+    }
+    assert_eq!(fake.keys(), before);
+    assert_eq!(probes(&fake), 2, "one probe, of two objects, for all of them");
+}
+
+#[tokio::test]
+async fn index_roots_that_hide_nothing_are_as_good_as_ever() {
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let (s3, cipher) = (s3.as_ref(), &cipher());
+    let hasher = IndexHasher::get_or_create(s3, cipher).await.unwrap();
+    // Nobody's entries are at the root of the bucket.
+    for (root, kind) in [("users.json", "mail"), ("users.index", "mail")] {
+        for segment in [Segment::Raw, Segment::Hashed(hasher.clone())] {
+            let index = SecondaryIndex::new(root, kind, segment);
+            assert!(index.claim_once(s3, cipher, "a.json", &1u32).await.unwrap());
+            let op = index.claim_op("b.json", &1u32).unwrap();
+            assert_eq!(txn::run(s3, cipher, vec![op]).await.unwrap(), Cas::Ok);
+        }
+    }
+    assert_eq!(probes(&fake), 0);
+
+    let (_fake, s3) = Fake::start(Endpoint::Aws).await;
+    let index = SecondaryIndex::new("notes/par.json", "mail", Segment::Raw);
+    assert!(index.claim_once(s3.as_ref(), cipher, "a", &1u32).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_claim_already_stored_can_still_be_replaced_and_released() {
+    let (_fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let (s3, cipher) = (s3.as_ref(), &cipher());
+    let index = SecondaryIndex::new("notes/par.json", "mail", Segment::Raw);
+    let stored = put_json(s3, &index.key("a").unwrap(), &1u32, None, cipher).await;
+    assert_eq!(stored.unwrap(), Cas::Ok);
+
+    assert!(!index.claim_once(s3, cipher, "a", &2u32).await.unwrap());
+    assert!(index.confirm_claim(s3, cipher, "a", &1u32).await.unwrap());
+    let (_, etag) = index.resolve::<u32>(s3, cipher, "a").await.unwrap();
+    let put = index.put_raw(s3, cipher, "a", &2u32, etag.as_deref()).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+    index.release(s3, "a").await.unwrap();
+    assert_refused(index.claim_once(s3, cipher, "a", &1u32).await);
+
+    let sharded = ShardedIndex::new("notes/par.json", "nick", Segment::Raw);
+    let stored = put_json(s3, "notes/par.json/nick/0/a.json", &1u32, None, cipher).await;
+    assert_eq!(stored.unwrap(), Cas::Ok);
+    assert!(!sharded.claim_once(s3, cipher, "a", &2u32).await.unwrap());
+    assert_eq!(sharded.resolve::<u32>(s3, cipher, "a").await.unwrap().0, Some(1));
+}
+
+/// These go by listings: an entry the store leaves out would be lost with the old layout.
+#[tokio::test]
+async fn an_index_is_not_moved_where_its_entries_may_be_hidden() {
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let (s3, cipher) = (s3.as_ref(), &cipher());
+    let hasher = IndexHasher::get_or_create(s3, cipher).await.unwrap();
+    let plain = SecondaryIndex::new("notes/par.json", "mail", Segment::Raw);
+    let stored = put_json(s3, &plain.key("so.me").unwrap(), &1u32, None, cipher).await;
+    assert_eq!(stored.unwrap(), Cas::Ok);
+    let hashed = SecondaryIndex::new("notes/par.json", "mail", Segment::Hashed(hasher.clone()));
+    let before = fake.keys();
+    assert_refused(hashed.copy_to_hashed(s3, cipher, Segment::Raw, "so.me").await);
+    assert_eq!(fake.keys(), before);
+
+    // A rebalance that an earlier version began.
+    let sharded = ShardedIndex::new("notes/par.json", "nick", Segment::Raw);
+    let epoch = serde_json::json!({ "epoch": 1, "prefix_bits": 1, "prev_prefix_bits": 0 });
+    for (key, value) in [("0/a.json", serde_json::json!(1)), (".shard-epoch.json", epoch)] {
+        let stored = put_json(s3, &format!("notes/par.json/nick/{key}"), &value, None, cipher).await;
+        assert_eq!(stored.unwrap(), Cas::Ok);
+    }
+    assert_refused(sharded.complete_rebalance(s3, cipher).await);
+    assert_eq!(sharded.resolve::<u32>(s3, cipher, "a").await.unwrap().0, Some(1));
+
+    let next = IndexHasher::begin_rehash(s3, cipher).await.unwrap();
+    let rehashed = SecondaryIndex::new("notes/par.json", "mail", Segment::Hashed(next));
+    assert_refused(rehashed.rehash(s3, cipher).await);
 }
 
 #[tokio::test]

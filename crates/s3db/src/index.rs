@@ -18,6 +18,7 @@ use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, cas_backoff};
 use crate::error::ErrorKind;
 use crate::index_hash::{HashedEntry, IndexHasher};
 use crate::naming::validate_segment;
+use crate::nesting::{index_may_nest, may_create};
 use crate::payload::{decode, delete_confirmed, delete_unchanged, encode, get_json, get_json_uncached};
 use crate::range::as_range;
 use crate::reindex::{Entities, ReindexReport};
@@ -271,6 +272,14 @@ impl SecondaryIndex {
     /// caller that already has an etag in hand (e.g. reclaiming after its
     /// own liveness check) and wants the real [`Cas`] outcome rather than a
     /// collapsed bool.
+    ///
+    /// # Errors
+    ///
+    /// Besides a failed write, [`ErrorKind::Refused`] when it would create an entry that
+    /// the store may leave out of its listings, as MinIO does below the key of another
+    /// object: the root or the kind of this index has a part, other than the root's first,
+    /// that ends in `.json`. The same goes for every claim. One already stored can still be
+    /// replaced and released.
     pub async fn put_raw<T: Serialize>(
         &self,
         backend: &dyn Backend,
@@ -283,6 +292,11 @@ impl SecondaryIndex {
             .await
     }
 
+    /// Whether its entries may be below the key of another one, see [`crate::nesting`].
+    pub(crate) fn may_nest(&self) -> bool {
+        index_may_nest(self.root, self.kind, "")
+    }
+
     /// Writes the entry of the value `raw`, which is at `key`.
     async fn put<T: Serialize>(
         &self,
@@ -292,6 +306,9 @@ impl SecondaryIndex {
         value: &T,
         expected_etag: Option<&str>,
     ) -> Result<Cas> {
+        if expected_etag.is_none() && self.may_nest() && may_create(backend, key).await? == Cas::Conflict {
+            return Ok(Cas::Conflict);
+        }
         let sealed = self.seal(cipher, (key, raw), value)?;
         backend.put_cas(key, sealed, expected_etag).await
     }
@@ -310,11 +327,11 @@ impl SecondaryIndex {
     /// serialized.
     pub fn claim_op<T: Serialize>(&self, raw: &str, value: &T) -> Result<TxnOp> {
         let key = self.key(raw)?;
-        match self.segment {
-            // A value is a single part, and the rest of the key is the application's own.
-            Segment::Raw | Segment::Base64 => Ok(TxnOp::create(key, value)?.with_may_nest(false)),
+        let op = match self.segment {
+            Segment::Raw | Segment::Base64 => TxnOp::create(key, value),
             Segment::Hashed(_) => TxnOp::create_entry(key, raw.as_bytes(), value),
-        }
+        }?;
+        Ok(op.with_may_nest(self.may_nest()))
     }
 
     /// [`Self::put_raw`] as one of the writes of a [`crate::run_update`] batch.
@@ -325,7 +342,7 @@ impl SecondaryIndex {
     pub fn put_op<T: Serialize>(&self, raw: &str, value: &T, expected_etag: Option<&str>) -> Result<UpdateOp> {
         let key = self.key(raw)?;
         let indexed = matches!(self.segment, Segment::Hashed(_)).then_some(raw.as_bytes());
-        Ok(UpdateOp::of_entry(key, indexed, value, expected_etag)?.with_may_nest(false))
+        Ok(UpdateOp::of_entry(key, indexed, value, expected_etag)?.with_may_nest(self.may_nest()))
     }
 
     pub async fn resolve<T: DeserializeOwned + Default>(

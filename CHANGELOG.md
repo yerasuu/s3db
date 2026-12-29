@@ -39,6 +39,18 @@
   - A write like that left in a spool by an earlier version is set aside in `rejected/` rather than sent.
   - A `Backend` of your own that sends the etag in a header has to check it itself.
 
+### Keys on MinIO
+
+Only where the store leaves an object below another one's key out of its listings, as MinIO does. AWS S3 and RustFS
+aren't affected.
+
+- **An index under the key of an entry takes no new claims or members** (`ErrorKind::Refused`), as a collection there
+  already didn't: one whose root, first part apart, or kind has a part that ends in `.json`, such as `notes/par.json`.
+  This covers `SecondaryIndex`, `MultiIndex` and `ShardedIndex`, their transaction ops and `reindex`. What is stored can
+  still be read, replaced and released. `copy_to_hashed`, `rehash` and rebalances of such an index are refused too:
+  they go by listings, and would lose what isn't listed. Move it to another root with `reindex`.
+- `claim_op` of a hashed index whose root is a single part ending in `.json`, such as `users.json`, is no longer refused.
+
 ### Spool
 
 - Sealing a set-aside write again (`key_rotation::reencrypt`, and `compat::apply` with `Step::ResealOlderFormats`,

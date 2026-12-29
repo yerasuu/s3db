@@ -8,6 +8,7 @@ use crate::cipher::Cipher;
 use crate::index::{SecondaryIndex, Segment};
 use crate::index_hash::IndexHasher;
 use crate::multi_index::MultiIndex;
+use crate::nesting::ensure_index_listed;
 use crate::sharded_index::{self, ShardedIndex};
 use anyhow::Result;
 
@@ -68,6 +69,9 @@ impl SecondaryIndex {
     /// [`crate::ErrorKind::Conflict`] when its hasher isn't the one of the rehash
     /// under way, also if that was completed or abandoned while this ran. And when
     /// the bucket can't be read or written: what was copied stays copied.
+    /// [`crate::ErrorKind::Refused`], copying nothing, where the store may leave entries of
+    /// this index out of its listings: see [`Self::put_raw`]. To change the secret then,
+    /// claim its values in an index with another root.
     pub async fn rehash(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<RehashReport> {
         let next = hasher_of(&self.segment, self.root, self.kind)?;
         let index = Rehash::new(backend, cipher, (self.root, self.kind), next).await?;
@@ -142,6 +146,7 @@ impl<'a> Rehash<'a> {
 
     /// Goes over the entries in use, laid out as `from`.
     pub(crate) async fn run(&self, from: Layout<'_>, to: To<'_>) -> Result<RehashReport> {
+        ensure_index_listed(self.backend, self.root, self.kind).await?;
         let old = self.current().directory(self.root, self.kind);
         let mut report = RehashReport::default();
         let mut after: Option<String> = None;

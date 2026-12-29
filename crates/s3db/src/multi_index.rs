@@ -47,7 +47,7 @@ use crate::cipher::{Cipher, CompressionStrategy};
 use crate::collection::Collection;
 use crate::index::Segment;
 use crate::naming::validate_path;
-use crate::nesting::{ENTRY_SUFFIX, may_create, may_nest};
+use crate::nesting::{index_may_nest, may_create};
 use crate::payload::{SweepReport, delete_confirmed, encode, get_json, sweep_prefix};
 use crate::reindex::{Entities, ReindexReport};
 use crate::txn::TxnOp;
@@ -126,6 +126,11 @@ impl MultiIndex {
         Ok(format!("{}{member}.json", self.members_prefix(raw)?))
     }
 
+    /// Whether the entry of `member` may be below the key of another, see [`crate::nesting`].
+    fn may_nest(&self, member: &str) -> bool {
+        index_may_nest(&self.root, &self.kind, member)
+    }
+
     /// Records that `member` has `raw`, with `payload` alongside it.
     /// Idempotent: adding an existing membership overwrites its payload
     /// rather than failing.
@@ -133,6 +138,13 @@ impl MultiIndex {
     /// Tries a create first (one request in the common case, since a
     /// membership is usually new) and only pays for the read when the entry
     /// already exists.
+    ///
+    /// # Errors
+    ///
+    /// Besides a failed request, [`crate::ErrorKind::Refused`] when it would create an entry
+    /// that the store may leave out of its listings, as MinIO does below the key of another
+    /// object: a part of `member` before a `/`, or one of the root or the kind other than
+    /// the root's first, ends in `.json`.
     pub async fn add<T: Serialize>(
         &self,
         backend: &dyn Backend,
@@ -145,7 +157,7 @@ impl MultiIndex {
         let plain = self.segment.entry(raw.as_bytes(), encode(&key, payload)?)?;
         let mut expected: Option<String> = None;
         for attempt in 0..MAX_ADD_ATTEMPTS {
-            let cas = if expected.is_none() && may_nest("", member, ENTRY_SUFFIX) {
+            let cas = if expected.is_none() && self.may_nest(member) {
                 may_create(backend, &key).await?
             } else {
                 Cas::Ok
@@ -189,7 +201,7 @@ impl MultiIndex {
             Segment::Raw | Segment::Base64 => TxnOp::create(key, payload),
             Segment::Hashed(_) => TxnOp::create_entry(key, raw.as_bytes(), payload),
         }?;
-        Ok(op.with_may_nest(may_nest("", member, ENTRY_SUFFIX)))
+        Ok(op.with_may_nest(self.may_nest(member)))
     }
 
     /// The write of a membership for a [`crate::run_update`] batch, over the one
@@ -208,7 +220,7 @@ impl MultiIndex {
         let key = self.entry_key(raw, member)?;
         let indexed = matches!(self.segment, Segment::Hashed(_)).then_some(raw.as_bytes());
         let op = UpdateOp::of_entry(key, indexed, payload, expected_etag)?;
-        Ok(op.with_may_nest(may_nest("", member, ENTRY_SUFFIX)))
+        Ok(op.with_may_nest(self.may_nest(member)))
     }
 
     /// Adds every membership the entries of `collection` have, for an index that was

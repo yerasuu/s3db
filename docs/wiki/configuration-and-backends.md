@@ -150,6 +150,10 @@ migrations and `reencrypt`, after which `forget_key` used to drop the key it sti
   a collection or blob prefix with such a part other than its first, such as `notes/par.json`. Entries already stored
   can be read, overwritten and deleted, but not restored after that. A backup kept there has such names under the hash
   of the name.
+- **So is a new claim or member of an index** whose root has such a part other than its first, or whose kind has one
+  (since 0.8.1). The indexed value doesn't matter. `copy_to_hashed`, `rehash` and rebalances of that index are refused
+  too, since they go by listings. Claims already stored can be read, replaced and released. To move it, `reindex` into
+  one with another root.
 - **`forget_key` always refuses**, since nothing can tell whether there is a hidden entry from before. `reencrypt`,
   backups and migrations log a warning. To drop a key: run `scan_key_usage`, look for hidden entries as below, and call
   `forget_key_unchecked`.
@@ -169,8 +173,8 @@ find /mnt/drive*/my-bucket -name xl.meta -printf '%P\n' | sed 's|/xl.meta$||' | 
 
 Read each one with the name it has, write it under another, and delete it, all before a key is forgotten.
 
-**Not covered**: keys you write yourself with `Backend::put_cas`, `put_json` or a `WriteCoalescer`, prefixes under
-`.json/` for an index or a `Table`, and a key given to `TxnOp::create` or `UpdateOp::create` for a collection whose
+**Not covered**: keys you write yourself with `Backend::put_cas`, `put_json` or a `WriteCoalescer`, a
+`Table` whose root is under a `.json/`, and a key given to `TxnOp::create` or `UpdateOp::create` for a collection whose
 suffix isn't `.json`. Nor is an entry `par` refused where a `par.json/kid` from an earlier version is, which it hides.
 Don't put a key below `<another key>/`.
 
