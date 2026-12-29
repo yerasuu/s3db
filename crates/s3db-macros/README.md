@@ -98,11 +98,11 @@ A method of your own with the same name wins; `Entity::put(&value, ..)` is then 
 ## Links
 
 - [`s3db` on crates.io](https://crates.io/crates/s3db), [API reference](https://docs.rs/s3db)
-- [Entities and collections](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/entities-and-collections.md)
-- [Queries and indexes](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/queries-and-indexes.md)
-- [Changelog](https://github.com/yerasuu/s3db/blob/v0.8.0/CHANGELOG.md)
+- [Entities and collections](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/entities-and-collections.md)
+- [Queries and indexes](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/queries-and-indexes.md)
+- [Changelog](https://github.com/yerasuu/s3db/blob/v0.8.1/CHANGELOG.md)
 
 ## Licence
 
-[MPL-2.0](https://github.com/yerasuu/s3db/blob/v0.8.0/LICENSE). Versions up to 0.7.1 were published under
+[MPL-2.0](https://github.com/yerasuu/s3db/blob/v0.8.1/LICENSE). Versions up to 0.7.1 were published under
 AGPL-3.0-or-later.

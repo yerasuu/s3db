@@ -1,6 +1,22 @@
 # Changelog
 
-## Unreleased
+## v0.8.1 - 2026-12-29
+
+A patch release over 0.8.0: nothing to convert, and no change of the storage format.
+
+### Check before upgrading
+
+- **`s3` and `r2`: whoever writes needs write access to `.conf/s3-delete-probe/`**, and delete access or one small object
+  stays there for each backend that writes. Without it every write fails. A server that ignores conditional writes is
+  now refused. See [Security](#security).
+- **`get_stream` writes to a `.s3db-download-*` file and renames it over the destination.** The destination's directory
+  has to take new files and have room for both; hard links, ACLs and extended attributes of a replaced file are lost.
+  See [Downloads](#downloads).
+- **On MinIO**, some new index claims and members, LSM tables and transaction creates are refused, and `clear_unhashed`
+  now keeps entries that it used to delete. See [Keys on MinIO](#keys-on-minio).
+- **Reads by key that weren't made before, on any store**: `object_exists`, `list_deleted_names`, and the two restores
+  with `OnExisting::Refuse`. The credentials need read access, and a read that fails fails the call.
+- **`files`**: listings under a prefix with a `.` directory, such as `dir/./`, are now empty.
 
 ### Setting a bucket up
 
@@ -127,6 +143,26 @@ aren't affected.
   of the old one. Where they can't be kept the call fails and that file is left as it was. A file already taken over
   has to be given back by hand (`chown`).
 
+### Downloads
+
+- **A dropped or failed `get_stream` no longer touches the destination.** The `files`, `redb`, `s3` and `r2` drivers
+  wrote into it: a call cancelled by a timeout could go on to truncate or overwrite what a retry to the same path had
+  downloaded, and a failed one left part of an object there. The object now goes to a `.s3db-download-*` file next to
+  the destination, renamed over it once whole.
+  - The destination's directory has to accept new files, and have room for the object while the old file is there.
+  - A replaced file keeps its permissions (the `files` driver still gives it those of the stored file) and, on Unix,
+    its owner and group as far as the process may set them, but not its hard links, ACLs or other extended attributes.
+    Links are followed.
+  - A handle already open on the destination keeps the old file and its content: open it again to read the new one.
+  - Pipes, devices, open descriptors by name (`/dev/stdout`, `/dev/fd/N`, `/proc/self/fd/N`) and, on Linux, files that
+    are a mount point themselves are written to directly as before, without this protection.
+  - A process killed during a download leaves its `.s3db-download-*` file. s3db never removes one, as it can't tell it
+    from a download still running: delete them when nothing is downloading into that directory.
+  - The `.s3db-download-*` file is never open to more users than the finished one, from its creation on. With `files`
+    that is the stored file's mode, 0600 unless you changed it, also while an existing file is being replaced.
+  - `files`: a destination directory that isn't there is still `ErrorKind::NotFound`, and the message now names the
+    destination instead of the key.
+
 ### Local drivers
 
 - `files`: a listing under a prefix with a `.` directory, such as `dir/./`, gave stored files back under that spelling
@@ -153,6 +189,10 @@ aren't affected.
     sealed one. And a log begun by v0.4.1 to v0.7.1 that a crash cut short can be refused, if by chance it also reads as
     a clear one. That takes certain sizes of the first row, and with them happens to about one log in 30,000, or one in
     256 at worst.
+- **A directory created for an LSM log is synced before it is used.** `Table::open` synced the missing parents of the
+  log only after creating them all, and never again: after a sync that failed, or a process that died in between, the
+  next open took them as they were, and a power loss could take the log with its acknowledged writes. Each directory is
+  now synced before the next is created, and one that can't be synced is removed and the open fails.
 
 ### Upgrade check
 
@@ -213,29 +253,6 @@ aren't affected.
   entry, or failed with "an expiry sweep is currently purging this entry" when that sweep had already given up.
 - Restoring a backup over such a copy that is damaged no longer lets the old deadline come back. With no deadline in the
   backup it did at once, otherwise when the restored one was cancelled, and `expire_due` could delete the entry.
-
-- **A dropped or failed `get_stream` no longer touches the destination.** The `files`, `redb`, `s3` and `r2` drivers
-  wrote into it: a call cancelled by a timeout could go on to truncate or overwrite what a retry to the same path had
-  downloaded, and a failed one left part of an object there. The object now goes to a `.s3db-download-*` file next to
-  the destination, renamed over it once whole.
-  - The destination's directory has to accept new files, and have room for the object while the old file is there.
-  - A replaced file keeps its permissions (the `files` driver still gives it those of the stored file) and, on Unix,
-    its owner and group as far as the process may set them, but not its hard links, ACLs or other extended attributes.
-    Links are followed.
-  - A handle already open on the destination keeps the old file and its content: open it again to read the new one.
-  - Pipes, devices, open descriptors by name (`/dev/stdout`, `/dev/fd/N`, `/proc/self/fd/N`) and, on Linux, files that
-    are a mount point themselves are written to directly as before, without this protection.
-  - A process killed during a download leaves its `.s3db-download-*` file. s3db never removes one, as it can't tell it
-    from a download still running: delete them when nothing is downloading into that directory.
-  - The `.s3db-download-*` file is never open to more users than the finished one, from its creation on. With `files`
-    that is the stored file's mode, 0600 unless you changed it, also while an existing file is being replaced.
-  - `files`: a destination directory that isn't there is still `ErrorKind::NotFound`, and the message now names the
-    destination instead of the key.
-
-- **A directory created for an LSM log is synced before it is used.** `Table::open` synced the missing parents of the
-  log only after creating them all, and never again: after a sync that failed, or a process that died in between, the
-  next open took them as they were, and a power loss could take the log with its acknowledged writes. Each directory is
-  now synced before the next is created, and one that can't be synced is removed and the open fails.
 
 ### REST browser
 

@@ -22,7 +22,7 @@ Not good for:
 - Queries, joins or server-side filtering: you read by name, list a collection, or keep an index.
 - Low latency or high write rates: every operation is one or more requests to the store, and R2 takes about one write
   per second to the same key.
-- Transactions that need isolation: readers can see them half done (see [below](https://github.com/yerasuu/s3db/blob/v0.8.0/crates/s3db/README.md#what-080-does-not-guarantee)).
+- Transactions that need isolation: readers can see them half done (see [below](https://github.com/yerasuu/s3db/blob/v0.8.1/crates/s3db/README.md#what-081-does-not-guarantee)).
 - Hiding metadata: object names, sizes, times and unhashed index values stay visible to whoever hosts the bucket.
 - Large data: one object holds 256 KiB, a `Blob` 64 MiB by default, and bigger files need the `streaming` feature,
   which gives raw bytes without compare-and-swap.
@@ -100,7 +100,7 @@ in clear text. Protect the file.
 | `local` | a directory | `engine = "redb"` (recommended), or `"files"`, deprecated but **still the default when omitted** |
 
 Limits and quirks of each, MinIO and RustFS included:
-[configuration and backends](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/configuration-and-backends.md).
+[configuration and backends](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/configuration-and-backends.md).
 
 **On S3 or R2, wrap the backend in the resilience stack** (retries, circuit breaker, throttling, cache, and a local
 write-intent spool):
@@ -117,7 +117,7 @@ let backend = stack.backend; // use this everywhere
 Its cache makes **reads stale across processes** for up to 30 s. A compare-and-swap on a stale etag still conflicts,
 but never decide anything on a plain `get` (a permission check, a check before a `delete`): set `ttl_ms = 0` or use a
 backend without the cache. See
-[cache, spool and resilience](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/cache-and-spool.md).
+[cache, spool and resilience](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/cache-and-spool.md).
 
 ## Concepts
 
@@ -154,7 +154,7 @@ let names = USERS.list_names(b).await?;
 
 History is on by default and **grows without bound** until `GcConfig::history_max_age` is set and garbage collection
 runs; `without_history()` turns it off. **A delete is not erasure.** More:
-[entities and collections](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/entities-and-collections.md).
+[entities and collections](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/entities-and-collections.md).
 
 ### `#[derive(Entity)]` and indexes
 
@@ -179,7 +179,7 @@ let found = Account::find_by_email(b, &cipher, "ana@example.org").await?;
 Writing **doesn't maintain indexes**: claim after `put`, release before changing a value or deleting. An indexed value
 is part of an object name, readable by anyone who can list the bucket, unless the index is hashed
 (`#[entity(index(segment = "hashed"))]`). Backups don't include indexes. More:
-[queries and indexes](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/queries-and-indexes.md).
+[queries and indexes](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/queries-and-indexes.md).
 
 ### Transactions
 
@@ -197,7 +197,7 @@ txn::recover_stale(b, &cipher, Duration::from_secs(300)).await?; // undoes what 
 
 `txn::run` creates only; `run_update` mixes creates and updates and has its own recovery, `recover_stale_updates`.
 Neither keeps history. More:
-[transactions](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/transactions.md).
+[transactions](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/transactions.md).
 
 ### Blobs
 
@@ -211,7 +211,7 @@ let (bytes, etag) = PAGES.get(&backend, &Arc::new(cipher.clone()), "home").await
 ```
 
 A write that dies halfway leaves parts that only `sweep_all_orphan_parts` removes. More:
-[blobs and streaming](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/blobs-and-streaming.md).
+[blobs and streaming](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/blobs-and-streaming.md).
 
 ### LSM tables
 
@@ -228,7 +228,7 @@ table.flush().await?; // only now are the rows in the bucket
 A table has one writer (`WriterAccess::Leased` enforces it across machines). With `Acknowledge::InLocalLog`,
 **losing the machine loses every row not flushed**; `InBucket` publishes before returning, at three or four requests
 per flush. Typed columns, secondary indexes, compaction and log recovery:
-[LSM tables](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/lsm-tables.md).
+[LSM tables](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/lsm-tables.md).
 
 ### Maintenance and operations
 
@@ -238,11 +238,11 @@ report of what was left: check `is_complete()`.
 
 | Task | Call | Guide |
 |---|---|---|
-| Expiry, tombstones, history pruning | `ttl::set_ttl`, `MaintenanceScanner` | [history, expiry and GC](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/history-ttl-gc.md) |
-| Backup, restore, schema migrations | `backup`, `migrate` | [backup and migration](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/backup-restore-migration.md) |
-| Encryption modes, key rotation | `bootstrap`, `key_rotation` | [encryption](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/encryption-and-key-rotation.md) |
-| Classify failures | `ErrorKind::of` | [errors](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/errors.md) |
-| Look at a bucket | `s3db-inspect`, `rest::serve` | [command line](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/command-line-tools.md), [REST](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/rest-browser.md) |
+| Expiry, tombstones, history pruning | `ttl::set_ttl`, `MaintenanceScanner` | [history, expiry and GC](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/history-ttl-gc.md) |
+| Backup, restore, schema migrations | `backup`, `migrate` | [backup and migration](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/backup-restore-migration.md) |
+| Encryption modes, key rotation | `bootstrap`, `key_rotation` | [encryption](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/encryption-and-key-rotation.md) |
+| Classify failures | `ErrorKind::of` | [errors](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/errors.md) |
+| Look at a bucket | `s3db-inspect`, `rest::serve` | [command line](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/command-line-tools.md), [REST](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/rest-browser.md) |
 
 ## Guarantees and limits
 
@@ -253,19 +253,19 @@ report of what was left: check `is_complete()`.
 when the call returns. LSM rows follow the `Acknowledge` you choose. An `Err` from a write **may still have been
 applied** (the reply was lost), and with the spool it may be delivered later: read before retrying.
 
-### What 0.8.0 does not guarantee
+### What 0.8.1 does not guarantee
 
 - **What readers see during a transaction.** Except on the `redb` engine, a transaction is all-or-nothing in how it
   ends, not in what others read meanwhile: some keys can appear without the others, and `txn::run` can show values
   that are undone later. See
-  [what readers see](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/transactions.md#what-readers-see-meanwhile).
+  [what readers see](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/transactions.md#what-readers-see-meanwhile).
 - **Queued creations across machines.** A creation left in the spool can bring back a key that was deleted meanwhile
   from another machine or through another spool directory. Left for 0.9.0.
 - **Hidden keys on MinIO.** MinIO leaves a key that lies below another object's key (`par.json/kid.json` next to
   `par.json`) out of listings, so backups, migrations and key rotation would miss it. s3db refuses to create such
   names there and `forget_key` always refuses, but entries stored by earlier versions, and keys you write yourself,
   are not covered. See
-  [keys on MinIO and RustFS](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/configuration-and-backends.md#minio-and-rustfs-through-s3).
+  [keys on MinIO and RustFS](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/configuration-and-backends.md#minio-and-rustfs-through-s3).
 - **Real S3 and R2.** Both drivers are tested against simulations only. Try your own setup before trusting it with
   data.
 - **Point-in-time backups.** Entries in a backup can be from different instants of the run.
@@ -283,7 +283,7 @@ confidentiality.
 
 - **sees** object names, indexed values (unless hashed), sizes, timestamps and expiry deadlines. Put nothing secret in
   a name, a prefix, a member or an unhashed index value. Full list:
-  [what stays visible](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/encryption-and-key-rotation.md#what-stays-visible);
+  [what stays visible](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/encryption-and-key-rotation.md#what-stays-visible);
 - can **delete** objects, hide them, or put back an **older version** of one, without being detected;
 - can **empty the bucket**, which `get_or_create_cipher` then initializes again as a new one, with no error. After the
   first run, open with `open_cipher` or `open_pinned_cipher`, which never create one.
@@ -311,31 +311,31 @@ Also:
   same data key. Use key rotation.
 - Passphrases are **not Unicode-normalised**: normalise non-ASCII ones (NFC or NFKC) yourself, always the same way.
 - AES-256-GCM must not seal more than 2^32 times under one key, and the count is per process. Read
-  [the nonce limit](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/encryption-and-key-rotation.md#aes-256-gcm-nonce-limit)
+  [the nonce limit](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/encryption-and-key-rotation.md#aes-256-gcm-nonce-limit)
   before choosing it.
 - **Errors and reports quote entry names and object keys**, indexed values included. Don't log them or return them to
   clients if those are private.
 - `rest::serve` has **no authentication** and serves decrypted data: keep it on loopback.
 
 To report a vulnerability, see
-[SECURITY.md](https://github.com/yerasuu/s3db/blob/v0.8.0/SECURITY.md).
+[SECURITY.md](https://github.com/yerasuu/s3db/blob/v0.8.1/SECURITY.md).
 
 ## Upgrading
 
 Every release reads what the ones before it wrote, back to v0.1.0, but older releases can't read everything this one
 writes. Coming from 0.7.x, read
-[upgrading to 0.8.0](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/upgrading/0.8.0.md) **before the first write**.
+[upgrading to 0.8.0](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/upgrading/0.8.0.md) **before the first write**.
 To check and convert a bucket, see
-[upgrading from older releases](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/upgrading-from-older-releases.md).
+[upgrading from older releases](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/upgrading-from-older-releases.md).
 
 ## Links
 
-- [Wiki](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/README.md)
+- [Wiki](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/README.md)
 - [API reference](https://docs.rs/s3db)
-- [Changelog](https://github.com/yerasuu/s3db/blob/v0.8.0/CHANGELOG.md)
+- [Changelog](https://github.com/yerasuu/s3db/blob/v0.8.1/CHANGELOG.md)
 - [`s3db-crypto`](https://crates.io/crates/s3db-crypto), [`s3db-macros`](https://crates.io/crates/s3db-macros)
 
 ## Licence
 
-[MPL-2.0](https://github.com/yerasuu/s3db/blob/v0.8.0/LICENSE): a program that uses this crate may be closed source;
+[MPL-2.0](https://github.com/yerasuu/s3db/blob/v0.8.1/LICENSE): a program that uses this crate may be closed source;
 changes to its own files stay open. Versions up to 0.7.1 were published under AGPL-3.0-or-later.

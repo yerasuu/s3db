@@ -115,11 +115,11 @@ means the whole object was good. `open_stream_verified` checks everything before
 ## Links
 
 - [API reference](https://docs.rs/s3db-crypto)
-- [Encryption in `s3db`](https://github.com/yerasuu/s3db/blob/v0.8.0/docs/wiki/encryption-and-key-rotation.md)
-- [Changelog](https://github.com/yerasuu/s3db/blob/v0.8.0/CHANGELOG.md)
-- [Reporting a vulnerability](https://github.com/yerasuu/s3db/blob/v0.8.0/SECURITY.md)
+- [Encryption in `s3db`](https://github.com/yerasuu/s3db/blob/v0.8.1/docs/wiki/encryption-and-key-rotation.md)
+- [Changelog](https://github.com/yerasuu/s3db/blob/v0.8.1/CHANGELOG.md)
+- [Reporting a vulnerability](https://github.com/yerasuu/s3db/blob/v0.8.1/SECURITY.md)
 
 ## Licence
 
-[MPL-2.0](https://github.com/yerasuu/s3db/blob/v0.8.0/LICENSE). Versions up to 0.7.1 were published under
+[MPL-2.0](https://github.com/yerasuu/s3db/blob/v0.8.1/LICENSE). Versions up to 0.7.1 were published under
 AGPL-3.0-or-later.
