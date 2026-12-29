@@ -1,8 +1,11 @@
 //! Times of archived versions that a newer version of s3db writes again while a sweep is
-//! removing them. They stay, and the sweep can't claim that it finished.
+//! removing them, or that can't be read by then. They stay, and the sweep can't claim that
+//! it finished.
 
 use crate::faulty::{Fault, Faulty, Op};
-use crate::history_undated::{WIDGETS, exists, overwritten, remove, sweep_older_than, time_key, value_key};
+use crate::history_undated::{
+    WIDGETS, exists, overwrite, overwritten, remove, sweep_older_than, time_key, unreadable, value_key,
+};
 use crate::tombstone_forgets::store;
 use crate::tombstone_races::record;
 use futures::future::BoxFuture;
@@ -180,4 +183,65 @@ async fn a_sweep_reports_a_second_time_that_a_newer_version_has_just_written() {
             assert!(!exists(backend.as_ref(), &time_key(&version)).await, "{conditional}");
         }
     }
+}
+
+/// Another process leaves at `key` what this version can't read.
+fn spoil(backend: &Arc<Faulty>, cipher: &Arc<Cipher>, key: &str) -> BoxFuture<'static, ()> {
+    let (other, cipher, key) = (backend.sibling(), cipher.clone(), key.to_string());
+    Box::pin(async move { overwrite(other.as_ref(), &key, unreadable("another key", &cipher, &key)).await })
+}
+
+fn assert_damage_reported(backend: &Faulty, report: &GcReport, case: &str) {
+    assert!(!backend.has_faults(), "{case}: the race was never set up");
+    let unreadable = (report.history_times_unreadable, report.history_times_newer_format);
+    assert_eq!(unreadable, (1, 0), "{case}: {report:?}");
+    assert!(!report.is_complete(), "{case}");
+}
+
+#[tokio::test]
+async fn a_sweep_reports_a_time_that_stops_being_readable_during_its_removal() {
+    for conditional in [true, false] {
+        for is_second in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher) = Faulty::new(dir.path());
+            let version = overwritten(backend.as_ref(), &cipher).await;
+            let key = if is_second {
+                date_twice(&backend, &cipher, &version).await
+            } else {
+                time_key(&version)
+            };
+            let (op, at) = if is_second && !conditional {
+                (Op::Get, value_key(&version))
+            } else {
+                (removal(conditional), key.clone())
+            };
+            backend.next(op, &at, Fault::After(spoil(&backend, &cipher, &key)));
+
+            let store = store(backend.clone(), conditional);
+            let report = sweep_older_than(store.as_ref(), &cipher, Duration::ZERO).await;
+
+            let case = format!("{conditional}, {is_second}");
+            assert_damage_reported(&backend, &report, &case);
+            assert!(exists(backend.as_ref(), &key).await, "{case}");
+        }
+    }
+}
+
+/// Nor can the store give it, which it says instead of answering what is there.
+#[tokio::test]
+async fn a_sweep_reports_a_time_that_the_store_stops_giving_during_its_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let version = overwritten(backend.as_ref(), &cipher).await;
+    let key = time_key(&version);
+    let (faulty, spoiled, at) = (backend.clone(), spoil(&backend, &cipher, &key), key.clone());
+    let stops = async move {
+        spoiled.await;
+        faulty.next(Op::Get, &at, Fault::Corrupt);
+    };
+    backend.next(Op::DeleteCas, &key, Fault::After(Box::pin(stops)));
+
+    let report = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+
+    assert_damage_reported(&backend, &report, "refused");
 }

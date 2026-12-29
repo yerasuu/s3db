@@ -179,7 +179,7 @@ pub struct GcReport {
     /// Records of when a version was archived that can't be read because they are
     /// damaged or sealed under another key. They stay as they are, and so does the
     /// version of each, if there still is one: nothing tells its age. Every sweep
-    /// counts them again.
+    /// counts them again. One that got so while this sweep was removing it is here too.
     ///
     /// [`Collection::forget_history_version`] removes such a record and its version,
     /// for good. The full keys are in the log at debug level.
@@ -755,15 +755,18 @@ async fn date_version(
     Ok(false)
 }
 
-/// What [`Collection::forget_times`] left of the time of a version. One that a newer
-/// version of this crate wrote meanwhile stays for good, so the sweep isn't complete.
+/// What [`Collection::forget_times`] left of the time of a version. One that can't be
+/// read, or not by this version of the crate, stays for good, so the sweep isn't complete.
 fn note_time_left(collection: &Collection, name: &str, left: Result<()>, report: &mut GcReport) {
     let Err(error) = left else { return };
-    if unreadable_record(&error).is_some() {
+    if unreadable_record(&error).is_none() {
+        warn_time_left(collection, name, &error);
+    } else if is_corrupt(&error) {
+        report.history_times_unreadable += 1;
+        warn_unreadable_time(collection, name, &error);
+    } else {
         report.history_times_newer_format += 1;
         warn_newer_time(collection, name, &error);
-    } else {
-        warn_time_left(collection, name, &error);
     }
 }
 

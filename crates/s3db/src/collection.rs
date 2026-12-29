@@ -201,6 +201,16 @@ impl StoredTimes {
             },
         }
     }
+
+    /// Fails if there is a time that can't be read, for a caller that leaves it there: the
+    /// error has it as its [`crate::error::unreadable_record`].
+    pub(crate) fn ensure_readable(self) -> Result<()> {
+        match self {
+            StoredTimes::Missing | StoredTimes::Found { .. } => Ok(()),
+            StoredTimes::Damaged { error, record } => Err(of_record(error, &record.key)),
+            StoredTimes::NewerFormat(error) => Err(error),
+        }
+    }
 }
 
 /// One archived value, on its way to an archive.

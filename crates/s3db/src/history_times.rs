@@ -23,10 +23,9 @@
 use crate::backend::{Backend, Cas, is_permanent, is_refused};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, HistoryTimestamp, StoredTimes};
-use crate::error::{is_corrupt, of_record};
+use crate::error::is_corrupt;
 use crate::naming::validate_segment;
 use crate::payload::{delete_confirmed, put_json};
-use crate::record_format::ensure_known;
 use crate::tombstones::random_claimant;
 use anyhow::Result;
 
@@ -81,8 +80,8 @@ impl TimeRecord {
 pub(crate) struct ForgottenTimes {
     /// Whether it is for this call to say that the version was pruned.
     pub(crate) is_ours: bool,
-    /// Why the time may still be there. With an
-    /// [`crate::error::unreadable_record`], a newer version of this crate wrote it.
+    /// Why the time may still be there. With an [`crate::error::unreadable_record`], it
+    /// was written meanwhile by a newer version of this crate, or can't be read by now.
     pub(crate) left: Result<()>,
 }
 
@@ -276,7 +275,7 @@ impl Collection {
             let key = other.key.clone();
             match self.forget_time(backend, name, version, *other).await {
                 Ok(Cas::Ok) => {}
-                // One of a later release doesn't go with this version, so `found` needn't
+                // One that can't be read doesn't go with this version, so `found` needn't
                 // wait for it.
                 Ok(Cas::Conflict) => {
                     (_, other_left) = self.who_changed_time(backend, cipher, (name, version), &key).await;
@@ -343,8 +342,8 @@ impl Collection {
             // release may have written it since.
             match backend.get_uncached(key).await {
                 Ok((_, Some(current))) if current == *etag => {}
-                Ok(_) => return self.who_changed_time(backend, cipher, (name, version), key).await,
-                Err(error) => return (Remover::Another, Err(error)),
+                Err(error) if !is_corrupt(&error) => return (Remover::Another, Err(error)),
+                Ok(_) | Err(_) => return self.who_changed_time(backend, cipher, (name, version), key).await,
             }
         } else {
             match self.claim_time(backend, cipher, (times, key, etag)).await {
@@ -387,9 +386,8 @@ impl Collection {
         written.map(|_| false)
     }
 
-    /// Who is behind the time at `key` not being as it was read. One that a newer
-    /// version of this crate wrote meanwhile stays, which is an error: nothing else
-    /// tells the sweep that it left something.
+    /// Who is behind the time at `key` not being as it was read. One that can't be read by
+    /// now stays, which is an error: nothing else tells the sweep that it left something.
     async fn who_changed_time(
         &self,
         backend: &dyn Backend,
@@ -397,20 +395,17 @@ impl Collection {
         (name, version): (&str, &str),
         key: &str,
     ) -> (Remover, Result<()>) {
-        let sealed = match backend.get_uncached(key).await {
-            Ok((sealed, Some(_))) => sealed,
-            Ok((_, None)) => return (Remover::Another, Ok(())),
+        let record = match TimeRecord::of(key.to_string(), backend.get_uncached(key).await) {
+            Ok(record) if record.is_there() => record,
+            Ok(_) => return (Remover::Another, Ok(())),
             Err(error) => return (Remover::Another, Err(error)),
         };
-        // One that doesn't open says nothing of its format: the next sweep counts it.
-        let newer = match cipher.open(key, &sealed).map(|plain| ensure_known(key, &plain)) {
-            Ok(Err(error)) => Err(of_record(error, key)),
-            Ok(Ok(())) | Err(_) => Ok(()),
-        };
+        let left = StoredTimes::open(record, cipher).ensure_readable();
         match self.is_archived(backend, name, version).await {
-            Ok(true) => (Remover::Restored, newer),
-            Ok(false) => (Remover::Another, newer),
-            Err(error) => (Remover::Another, Err(error)),
+            Ok(true) => (Remover::Restored, left),
+            Ok(false) => (Remover::Another, left),
+            // The sweep counts `left`, and only logs this one.
+            Err(error) => (Remover::Another, left.and(Err(error))),
         }
     }
 
