@@ -3,7 +3,7 @@
 use anyhow::{Result, bail};
 use futures::future::BoxFuture;
 use s3db::cipher::SALT_LEN;
-use s3db::{Backend, Cas, Cipher, DeleteOutcome, LocalBackend, LocalEngine, LocalParams};
+use s3db::{Backend, Cas, Cipher, DeleteOutcome, ErrorKind, LocalBackend, LocalEngine, LocalParams};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +21,8 @@ pub enum Op {
 pub enum Fault {
     /// Nothing reaches the storage.
     Fail,
+    /// As [`Fault::Fail`], and says that the object is there and can't be given.
+    Corrupt,
     /// The request is applied and its reply is lost, as an S3 timeout does.
     LandThenFail,
     /// The request is applied and answered with a conflict, as by a client that
@@ -107,6 +109,10 @@ impl Faulty {
         match fault {
             None => Ok(Reply::Kept),
             Some(Fault::Fail) => bail!("injected {op:?} failure on {key}"),
+            Some(Fault::Corrupt) => {
+                let error = anyhow::anyhow!("injected damage on {key}");
+                Err(ErrorKind::Corrupt.tag(error))
+            }
             Some(Fault::LandThenFail) => Ok(Reply::Lost),
             Some(Fault::LandThenConflict) => Ok(Reply::Conflict),
             Some(Fault::After(other)) => {

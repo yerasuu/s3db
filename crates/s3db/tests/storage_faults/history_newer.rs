@@ -2,7 +2,7 @@
 //! removing them. They stay, and the sweep can't claim that it finished.
 
 use crate::faulty::{Fault, Faulty, Op};
-use crate::history_undated::{overwritten, remove, sweep_older_than, time_key, value_key};
+use crate::history_undated::{WIDGETS, overwritten, remove, sweep_older_than, time_key, value_key};
 use crate::tombstone_forgets::store;
 use crate::tombstone_races::record;
 use futures::future::BoxFuture;
@@ -84,5 +84,61 @@ async fn a_sweep_reports_a_time_it_made_up_that_a_newer_version_has_just_written
 
         assert_eq!(report.history_versions_dated, 0, "{conditional}");
         assert_left(&backend, &cipher, &report, &key, &format!("{conditional}")).await;
+    }
+}
+
+/// Without a conditional delete, a removal that somebody else began is finished by a plain
+/// one, with no write before it that would notice.
+#[tokio::test]
+async fn a_removal_begun_by_another_sweep_is_not_finished_on_what_a_newer_version_wrote() {
+    // One that a sweep made up is never deleted there, but it is not to be ignored either.
+    for is_made_up in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        let version = overwritten(backend.as_ref(), &cipher).await;
+        let key = time_key(&version);
+        let store = store(backend.clone(), false);
+        if is_made_up {
+            remove(backend.as_ref(), &key).await;
+            let dated = sweep_older_than(store.as_ref(), &cipher, Duration::ZERO).await;
+            assert_eq!(dated.history_versions_dated, 1);
+        } else {
+            backend.next(Op::Delete, &key, Fault::Fail);
+        }
+        let begun = sweep_older_than(store.as_ref(), &cipher, Duration::ZERO).await;
+        assert_eq!(begun.history_versions_pruned, 1);
+        assert!(record(backend.as_ref(), &cipher, &key).await["removed_by"].is_string());
+        // It is looked for once its time has been read.
+        let upgrade = upgrade(&backend, &cipher, &key);
+        backend.next(Op::Get, &value_key(&version), Fault::After(upgrade));
+
+        let report = sweep_older_than(store.as_ref(), &cipher, Duration::ZERO).await;
+
+        assert_left(&backend, &cipher, &report, &key, &format!("{is_made_up}")).await;
+    }
+}
+
+/// Neither where the store couldn't give what was there when it was read.
+#[tokio::test]
+async fn forgetting_a_version_leaves_a_time_that_a_newer_version_has_just_written() {
+    for is_damaged in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        let version = overwritten(backend.as_ref(), &cipher).await;
+        let key = time_key(&version);
+        if is_damaged {
+            backend.next(Op::Get, &key, Fault::Corrupt);
+        }
+        // It is looked for right before a plain delete.
+        let upgrade = upgrade(&backend, &cipher, &key);
+        backend.next(Op::Get, &value_key(&version), Fault::After(upgrade));
+
+        let store = store(backend.clone(), false);
+        let was_there = WIDGETS.forget_history_version(store.as_ref(), "a", &version).await;
+
+        assert!(was_there.unwrap());
+        assert!(!backend.has_faults(), "{is_damaged}: the race was never set up");
+        let left = record(backend.as_ref(), &cipher, &key).await;
+        assert_eq!(left["format"], 99, "{is_damaged}");
     }
 }

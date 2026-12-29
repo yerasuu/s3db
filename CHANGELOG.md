@@ -93,6 +93,9 @@ aren't affected.
 
 - `gc::sweep` counts in `history_times_newer_format` the time of an archived version that a newer version of s3db wrote
   while the sweep was removing it. It stayed, and the report could be complete.
+- On stores without conditional deletes (R2, MinIO), `gc::sweep` and `Collection::forget_history_version` no longer
+  delete the time of an archived version that a newer version of s3db has just written. The sweep did if an earlier one
+  had begun to remove that time and failed, or if the version had two.
 - `gc::sweep` returns the error when the store fails to give the tombstone of an earlier delete, as it did for that of
   the last one. The rest of the sweep still runs. Before, nothing told of it, and the report could be complete.
 - `GcReport::unreadable` has the record that keeps an unconfirmed delete from being finished: that of what a migration or

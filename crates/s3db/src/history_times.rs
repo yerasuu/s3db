@@ -328,7 +328,15 @@ impl Collection {
                 };
             }
         };
-        if !is_counted {
+        if is_counted {
+            // No write of this call has told that it is still as it was read, and a later
+            // release may have written it since.
+            match backend.get_uncached(key).await {
+                Ok((_, Some(current))) if current == *etag => {}
+                Ok(_) => return self.who_changed_time(backend, cipher, (name, version), key).await,
+                Err(error) => return (Remover::Another, Err(error)),
+            }
+        } else {
             match self.claim_time(backend, cipher, (times, key, etag)).await {
                 Ok(true) => {}
                 Ok(false) => return self.who_changed_time(backend, cipher, (name, version), key).await,
@@ -440,9 +448,8 @@ impl Collection {
     /// what it says, nor telling whether it was this call that deleted it.
     ///
     /// Where a plain delete has to do, the value is looked for before it too, and the
-    /// time left alone if it is back. A restore stores the value first, so the time can
-    /// only be the backup's by the delete if all of that restore of the version happens
-    /// between the two requests.
+    /// time left alone if it is back, or if it isn't any more as it was `found`. Only what
+    /// is written between that last look and the delete can be lost.
     async fn forget_time(&self, backend: &dyn Backend, name: &str, version: &str, found: TimeRecord) -> Result<()> {
         let TimeRecord {
             key,
@@ -456,13 +463,21 @@ impl Collection {
             if damage.is_none() || self.is_archived(backend, name, version).await? {
                 return Ok(());
             }
-            return delete_confirmed(backend, &key).await;
+            // Whoever wrote one that can be read by now may be a later release.
+            return match backend.get_uncached(&key).await {
+                Err(error) if is_corrupt(&error) => delete_confirmed(backend, &key).await,
+                read => read.map(|_| ()),
+            };
         };
         let deleted = match backend.delete_cas(&key, &etag).await {
             // The time of whoever brought the version back, or nothing.
             Ok(Cas::Conflict) => return Ok(()),
             Err(error) if is_permanent(&error) => {
                 if self.is_archived(backend, name, version).await? {
+                    return Ok(());
+                }
+                // As the conditional delete would: a later release may have written it.
+                if backend.get_uncached(&key).await?.1.as_ref() != Some(&etag) {
                     return Ok(());
                 }
                 delete_confirmed(backend, &key).await
