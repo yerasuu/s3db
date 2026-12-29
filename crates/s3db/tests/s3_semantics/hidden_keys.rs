@@ -112,6 +112,47 @@ async fn a_transaction_that_would_create_one_writes_nothing() {
     assert!(fake.keys().is_empty(), "{:?}", fake.keys());
 }
 
+/// All that is known of the collection is what its key ends in.
+#[tokio::test]
+async fn a_raw_key_of_a_collection_with_another_suffix_is_refused_as_its_put_is() {
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let (s3, cipher) = (s3.as_ref(), &cipher());
+    let long = Collection::new_with_suffix("long", ".cfg.bin");
+    let conf = Collection::new_with_suffix(".conf/plain", ".cfg");
+    let below = Collection::new_with_suffix("plain/par.cfg", ".cfg");
+    for (collection, name) in [
+        (&PLAIN, "par.cfg/kid"),
+        (&PLAIN, "a/par.cfg/b/kid"),
+        (&long, "par.cfg.bin/kid"),
+        (&conf, "par.cfg/kid"),
+        (&below, "kid"),
+    ] {
+        assert_refused(collection.put(s3, cipher, name, &1u32, None).await);
+        let key = collection.key(name).unwrap();
+        assert_refused(txn::run(s3, cipher, vec![TxnOp::create(key.clone(), &1u32).unwrap()]).await);
+        assert_refused(run_update(s3, cipher, vec![UpdateOp::create(key, &1u32).unwrap()]).await);
+    }
+    assert!(fake.keys().is_empty(), "{:?}", fake.keys());
+    assert_eq!(probes(&fake), 2);
+
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let s3 = s3.as_ref();
+    let nested = Collection::new_with_suffix("nested", "/.conf/config.toml");
+    let first = Collection::new_with_suffix("first.cfg", ".cfg");
+    for key in [
+        PLAIN.key("par.cfg").unwrap(),
+        PLAIN.key("a.txt/b").unwrap(),
+        nested.key("par.toml/kid").unwrap(),
+        first.key("a").unwrap(),
+        // Versions, not suffixes.
+        "releases/v1.0/v2.0".to_string(),
+    ] {
+        let ops = vec![TxnOp::create(key, &1u32).unwrap()];
+        assert_eq!(txn::run(s3, cipher, ops).await.unwrap(), Cas::Ok);
+    }
+    assert_eq!(probes(&fake), 0);
+}
+
 /// None of these can be below an entry, though parts of their keys end in `.json`.
 #[tokio::test]
 async fn other_names_with_json_in_them_are_as_good_as_ever() {

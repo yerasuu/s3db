@@ -64,6 +64,9 @@ pub(crate) async fn ensure_index_listed(backend: &dyn Backend, root: &str, kind:
 pub(crate) fn key_may_nest(key: &str) -> bool {
     // Applications have collections there too.
     let key = key.strip_prefix(".conf/").unwrap_or(key);
+    if below_own_suffix(key) {
+        return true;
+    }
     key.match_indices('/').any(|(end, _)| {
         let above = &key[..end];
         above.ends_with(ENTRY_SUFFIX)
@@ -72,6 +75,32 @@ pub(crate) fn key_may_nest(key: &str) -> bool {
             && !key[end + 1..].starts_with('.')
             && !above.split('/').any(|component| component.starts_with('.'))
     })
+}
+
+/// Whether `key` is below one that ends as it does itself, which is what a collection with
+/// that suffix refuses. Its last extension stands for the suffix: longer ones end in it too.
+/// A suffix without a dot can't be told from the name.
+fn below_own_suffix(key: &str) -> bool {
+    // The first part is of the prefix, where a collection takes any.
+    let Some((_, key)) = key.split_once('/') else {
+        return false;
+    };
+    let Some((parents, last)) = key.rsplit_once('/') else {
+        return false;
+    };
+    // No name has a component starting with a dot, so with one the suffix begins there or
+    // before, and no part of a name ends in it.
+    if key.split('/').any(|component| component.starts_with('.')) {
+        return false;
+    }
+    let Some((_, extension)) = last.rsplit_once('.') else {
+        return false;
+    };
+    // `v1.0/v2.0` are versions.
+    extension.contains(|c: char| c.is_ascii_alphabetic())
+        && parents
+            .split('/')
+            .any(|part| part.strip_suffix(extension).is_some_and(|rest| rest.ends_with('.')))
 }
 
 /// Call it before creating `key`, for which one of the above is `true`. [`Cas::Conflict`]

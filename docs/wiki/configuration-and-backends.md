@@ -156,6 +156,10 @@ migrations and `reencrypt`, after which `forget_key` used to drop the key it sti
   one with another root.
 - **A new LSM table** with such a root is refused too (since 0.8.1). One with a manifest or a lease in the bucket opens
   and is written as before; `Table::read_log` returns the rows of one that was never flushed.
+- **A key given to `TxnOp::create` or `UpdateOp::create`** is judged without knowing its collection: refused if a part
+  before a `/` ends in `.json` or, since 0.8.1 and not counting the first part, has the extension of the key itself
+  (`plain/par.cfg/kid.cfg`). An extension without letters doesn't count (`v1.0/v2.0`). For a suffix such as
+  `/config.toml` that also refuses names like `a.toml`, which hide nothing: `Entity::create_op` takes them.
 - **`forget_key` always refuses**, since nothing can tell whether there is a hidden entry from before. `reencrypt`,
   backups and migrations log a warning. To drop a key: run `scan_key_usage`, look for hidden entries as below, and call
   `forget_key_unchecked`.
@@ -175,9 +179,9 @@ find /mnt/drive*/my-bucket -name xl.meta -printf '%P\n' | sed 's|/xl.meta$||' | 
 
 Read each one with the name it has, write it under another, and delete it, all before a key is forgotten.
 
-**Not covered**: keys you write yourself with `Backend::put_cas`, `put_json` or a `WriteCoalescer`, and a key given to `TxnOp::create` or `UpdateOp::create` for a collection whose
-suffix isn't `.json`. Nor is an entry `par` refused where a `par.json/kid` from an earlier version is, which it hides.
-Don't put a key below `<another key>/`.
+**Not covered**: keys you write yourself with `Backend::put_cas`, `put_json` or a `WriteCoalescer`, and a key given to
+`TxnOp::create` or `UpdateOp::create` for a collection whose suffix is empty or has no dot. Nor is an entry `par`
+refused where a `par.json/kid` from an earlier version is, which it hides. Don't put a key below `<another key>/`.
 
 ### `files` engine
 

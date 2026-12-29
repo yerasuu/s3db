@@ -52,6 +52,11 @@ aren't affected.
 - **A new LSM table with such a root** (`Table::open`, `SecondaryLsmIndex::open`, `WriterLease::acquire`) is refused.
   One that has a manifest or a lease in the bucket opens and is written as before. If a table was never flushed, all it
   has is its local log: `Table::read_log` returns the rows, to put them in a table with another root.
+- **`TxnOp::create` and `UpdateOp::create` with a key of a collection whose suffix isn't `.json`** are refused as its
+  `put` is: `plain/par.cfg/kid.cfg`. All they have is the key, so they go by its extension, and refuse any key with a
+  part before a `/`, other than the first, that has the same one. That includes a few that hide nothing, such as
+  `sites/a.toml/config.toml` where the suffix is `/config.toml`: `Entity::create_op`, which knows the suffix, takes
+  them.
 - `claim_op` of a hashed index whose root is a single part ending in `.json`, such as `users.json`, is no longer refused.
 
 ### Spool
