@@ -377,7 +377,9 @@ final, condicionado a uso real.
 Tres requisitos, que sustituyen al «fuera de alcance» de la parte 1:
 
 1. `s3db` tiene que servir como base de datos para cualquier tipo de trabajo, con una sola condición: que el backend
-   sea S3, R2 o local (`files`, `redb`). Sigue sin haber servicio de coordinación ni proceso aparte.
+   sea S3, R2 o local (`files`, `redb`). Sigue sin haber servicio de coordinación ni proceso aparte. (El 2026-12-29 se
+   decidió que el motor nuevo no admite `files`: queda para las colecciones de hoy y para migrarlas. Donde esta parte
+   habla de `files` como backend del motor nuevo, ya no vale.)
 2. Sea cual sea la velocidad de lectura y de escritura, no se pierde ningún dato. Lo que se pide escribir queda
    escrito, o quien lo pidió recibe un error. Nada desaparece por el camino sin avisar.
 3. Los datos no se desordenan. El orden lo da la posición en el registro de commits, nunca un reloj. Un lector ve un
@@ -598,7 +600,9 @@ Si el proceso muere con un `PUT` en vuelo, ese registro puede llegar a crearse o
 en su posición, que nadie confirmó a quien lo pidió. Para ese caso está la **clave de idempotencia**: quien llama
 puede dar una a su transacción; se guarda como fila de una tabla de sistema, creada en la misma transacción con la
 condición de no existir. Repetir la transacción con la misma clave devuelve «ya se aplicó, en la posición tal» en vez
-de aplicarla otra vez. Las claves caducan por distancia en el registro, no por tiempo.
+de aplicarla otra vez. Las claves caducan por distancia en el registro, no por tiempo. También se aceptan las que
+traiga un cliente de la aplicación, con una garantía más débil: repetida demasiado tarde, se puede aplicar dos veces
+([especificación, 6.3](s3db-commit-log.md#63-claves-de-idempotencia)).
 
 ### 5.5 Recortar el registro sin abrir un hueco
 
@@ -921,6 +925,13 @@ Tomadas:
 | D5 | (a) `Collection` se reimplementa sobre el motor nuevo |
 | D8 | (a) Restos permanentes, pequeños, al recortar el registro |
 | D9 | (a) Un modelo en Rust dentro del repositorio, que corre en CI |
+
+Y el 2026-12-29, sobre preguntas de la especificación:
+
+- Restos en todos los drivers en la primera versión (D8); antes de plantear otro mecanismo de recorte para `redb`, se
+  mide.
+- El motor nuevo no admite `files`, que queda para las colecciones de hoy y para migrarlas.
+- Se aceptan claves de idempotencia de los clientes de la aplicación, con garantía más débil.
 
 Siguen abiertas D6, D7, D10, D11 y D12, y las
 [preguntas de la especificación](s3db-commit-log.md#15-preguntas-para-el-dueño). La tabla conserva las opciones que

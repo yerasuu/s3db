@@ -22,6 +22,14 @@
 | D8 | Los registros recortados dejan un resto permanente |
 | D9 | El protocolo lo comprueba un modelo en Rust que corre con `cargo test` |
 
+Y el 2026-12-29:
+
+- **Restos en todos los drivers** en la primera versión, también en `redb`. Antes de plantear otro mecanismo de recorte
+  para `redb`, se mide.
+- **El motor nuevo no admite `files`.** El driver sigue para las colecciones de hoy y para migrarlas.
+- **Se aceptan claves de idempotencia de los clientes de la aplicación**, con una garantía más débil
+  ([sección 6.3](#63-claves-de-idempotencia)).
+
 D6, D7, D10, D11 y D12 siguen abiertas. Donde una de ellas haría falta, el texto deja un parámetro sin valor.
 
 ## 2. Claves
@@ -37,9 +45,8 @@ D6, D7, D10, D11 y D12 siguen abiertas. Donde una de ellas haría falta, el text
 - **LSN**: entero de 64 bits. El primero es 1; 0 es «antes de todo». Se escribe con 20 dígitos y ceros a la izquierda.
   En `log/`, los 16 primeros son un directorio y los 4 últimos el nombre: LSN 123456 es `log/0000000000000012/3456`.
   El orden de las claves sigue siendo el de los LSN.
-- **Por qué `log/` va partido.** Los restos no se borran nunca. En `files`, un solo directorio acabaría con millones
-  de ficheros (tres por clave, con `.s3dbrev` y `.s3dblock`), y MinIO guarda cada objeto como un directorio. Así cada
-  uno tiene 10 000 claves como mucho.
+- **Por qué `log/` va partido.** Los restos no se borran nunca, y MinIO guarda cada objeto como un directorio: uno
+  solo acabaría con millones de entradas. Así cada uno tiene 10 000 claves como mucho.
 - **`sst/` y `blob/`**: los 20 dígitos son el LSN que conocía el proceso al subir el objeto, y los 32 hex son 128 bits
   aleatorios. Un nombre no se usa dos veces. El LSN solo sirve para no tomar por abandonado lo que se acaba de subir
   (sección 9); no ordena nada.
@@ -47,7 +54,7 @@ D6, D7, D10, D11 y D12 siguen abiertas. Donde una de ellas haría falta, el text
 ### 2.1 Ninguna clave queda debajo de otra
 
 MinIO guarda `a/b` aunque exista `a`, y deja una de las dos fuera de los listados
-(`Backend::hides_nested_keys`). `files` no puede tener las dos. El esquema lo evita por construcción: cada clave tiene
+(`Backend::hides_nested_keys`). El esquema lo evita por construcción: cada clave tiene
 una profundidad fija, los directorios (`log`, `log/<16 dígitos>`, `ckpt`, `sst`, `blob`) nunca son el nombre de un
 objeto, y ningún nombre de objeto se continúa con `/`. No hay texto de quien llama en ninguna clave: los nombres de
 tabla y las claves de fila van dentro de los objetos.
@@ -55,7 +62,7 @@ tabla y las claves de fila van dentro de los objetos.
 Queda lo que haya por encima de la raíz, que es de la aplicación:
 
 - La raíz se valida al abrir: de 1 a 8 partes separadas por `/`, cada una de 1 a 64 caracteres `[A-Za-z0-9_-]`. Sin
-  puntos no puede ser la clave de una entrada (`….json`) ni un fichero auxiliar de `files`.
+  puntos no puede ser la clave de una entrada (`….json`).
 - Al crear la base se leen la raíz y cada prefijo suyo. Si alguno es un objeto, `Refused`.
 - Alguien puede escribir ese objeto después. Por eso **ningún listado decide nada por sí solo** (regla L).
 
@@ -65,16 +72,20 @@ un error; no puede hacer que una base con datos parezca vacía.
 
 ## 3. Qué tiene que dar cada driver
 
-| # | Requisito | S3, R2, MinIO | `redb` | `files` |
-|---|---|---|---|---|
-| R1 | Crear solo si no existe, atómico entre procesos: de dos creaciones simultáneas, una falla | `If-None-Match: *`. Ya se sondea en la primera escritura (`s3/conditional_put.rs`) y sin él no se escribe | Transacción | `flock` por clave, en una sola máquina |
-| R2 | Sustituir solo si no cambió | `If-Match` en `PUT`, sondeado igual. Solo lo usa el recorte | Transacción | `flock` y contador |
-| R3 | Tras un `Ok`, y tras un «ya existe», cualquier `get` de cualquier proceso ve el objeto entero | Consistencia fuerte de S3 y de R2 por la API S3; nunca a través de un dominio con caché | Sí | Sí |
-| R4 | `Ok` solo si es duradero | El `200` | Commit con durabilidad inmediata, que es la de por defecto | `fsync` del fichero y de su directorio |
-| R5 | Lo que devuelve un `get` es duradero | Sí | Por comprobar en F2 | **No siempre**, ver abajo |
-| R6 | Borrar sin condición una clave | Sí | Sí | Sí |
-| R7 | Distinguir «no se escribió» de «no se sabe» | Tabla de la sección 5.2 | Sí | Un error después del `rename` es «no se sabe» |
-| R8 | `get` de una clave ausente lo dice, sin confundirla con un fallo | Hace falta `s3:ListBucket`: sin él, S3 contesta `403` | Sí | Sí |
+El motor nuevo **no admite `files`**: ese driver queda para las colecciones de hoy y para migrarlas. Además de estar
+obsoleto, no cumple R5 sin trabajo añadido y gasta tres ficheros por cada resto. Abrir o crear una base sobre él tiene
+que fallar.
+
+| # | Requisito | S3, R2, MinIO | `redb` |
+|---|---|---|---|
+| R1 | Crear solo si no existe, atómico entre procesos: de dos creaciones simultáneas, una falla | `If-None-Match: *`. Ya se sondea en la primera escritura (`s3/conditional_put.rs`) y sin él no se escribe | Transacción |
+| R2 | Sustituir solo si no cambió | `If-Match` en `PUT`, sondeado igual. Solo lo usa el recorte | Transacción |
+| R3 | Tras un `Ok`, y tras un «ya existe», cualquier `get` de cualquier proceso ve el objeto entero | Consistencia fuerte de S3 y de R2 por la API S3; nunca a través de un dominio con caché | Sí |
+| R4 | `Ok` solo si es duradero | El `200` | Commit con durabilidad inmediata, que es la de por defecto |
+| R5 | Lo que devuelve un `get` es duradero | Sí | Por comprobar en F2 |
+| R6 | Borrar sin condición una clave | Sí | Sí |
+| R7 | Distinguir «no se escribió» de «no se sabe» | Tabla de la sección 5.2 | Sí |
+| R8 | `get` de una clave ausente lo dice, sin confundirla con un fallo | Hace falta `s3:ListBucket`: sin él, S3 contesta `403` | Sí |
 
 **No hace falta borrado condicional.** Lo único que se borra son objetos `sst/`, `blob/` y `ckpt/`, y un borrado que
 llega tarde nunca hace daño: los dos primeros no repiten nombre, y un punto de control solo se borra cuando hay otro
@@ -91,13 +102,6 @@ Consecuencias para el código que ya existe:
 - Tampoco pasa por `SpooledBackend` ni `WriteCoalescer`.
 - Un `put_cas(…, None)` que pierde hace hoy un `HEAD` de más en S3, por si hay una marca. Con varios escritores, F2
   debería tener una creación que no lo haga (rendimiento).
-
-**R5 en `files`.** `put_cas` hace `rename` y después `fsync` del directorio, con el cerrojo cogido
-(`local/files.rs`, `put_in_place`). Si el proceso muere entre los dos, el cerrojo se suelta y otro proceso lee un
-registro que un corte de luz aún puede borrar. Ese otro no puede contestar `Ok` a un reintento con clave de
-idempotencia, ni escribir detrás, apoyándose en él. Regla: en `files`, un proceso que lee un registro que no creó
-sincroniza su directorio antes de contestar o confirmar nada que dependa de él. Además, hay sistemas de ficheros en los
-que sincronizar un directorio no está permitido, y `durable_dir.rs` lo da por bueno: ahí no hay R4.
 
 **El bucket** no puede tener reglas de ciclo de vida que borren objetos, ni otra herramienta que limpie por
 antigüedad: borrar un resto vuelve a abrir su posición.
@@ -143,7 +147,7 @@ Cada transacción:
 
 | Campo | Tipo | |
 |---|---|---|
-| `key` | opcional | clave de idempotencia: 16 bytes y el LSN en que se creó |
+| `key` | opcional | clave de idempotencia: 16 bytes y, si la creó `s3db`, el LSN en que se creó; una ajena no lo lleva |
 | `writes` | lista | tabla (u32), clave, y valor o borrado. **Una vez por clave**: la última escritura de la transacción |
 | `data` | opcional | si no cabe: nombre de un objeto en formato SST, longitud, SHA-256, y por cada tabla la clave menor, la mayor y el número de filas |
 
@@ -309,19 +313,48 @@ Dentro de una sesión, las transacciones se validan y se envían en orden. Si un
 
 ### 6.3 Claves de idempotencia
 
-La clave lleva **el LSN en que se creó**, `c`, además de sus 16 bytes. Quien llama la guarda antes del primer intento
-y la repite entera.
+Hay dos clases de clave, con garantías distintas: la **propia**, que crea `s3db`, y la **ajena**, que trae un cliente
+de la aplicación (una cabecera HTTP, por ejemplo). Son espacios separados: una ajena nunca coincide con una propia
+aunque tengan los mismos 16 bytes. Las dos se recuerdan en `keys` durante el mismo número de posiciones.
+
+La clave propia lleva **el LSN en que se creó**, `c`, además de sus 16 bytes. Quien llama la guarda antes del primer
+intento y la repite entera.
 
 Al validar, con el estado hasta `n`:
 
 1. Si está en `keys`: ya se aplicó. `Ok` con aquella posición, sin escribir nada.
-2. Si `c + 1 < keys_since`: `KeyTooOld`. No se escribe, y no se puede saber si un intento anterior lo hizo.
-3. Si no: nunca se aplicó. Se escribe, con la clave.
+2. Si es propia y `c + 1 < keys_since`: `KeyTooOld`. No se escribe, y no se puede saber si un intento anterior lo hizo.
+3. Si no: se escribe, con la clave. Con una propia, es seguro que nunca se había aplicado; con una ajena, solo que no
+   se ha aplicado desde `keys_since`.
 
 Al aplicar cada posición `n`, `keys_since` pasa a ser el mayor entre el que había y `n − key_window + 1`, y se olvidan
 las claves de posiciones anteriores. Un intento previo solo pudo escribirse en una posición mayor que `c`, así que el
 paso 2 rechaza justo cuando pudo haberse olvidado, también si `key_window` creció entre medias. Sin él, un reintento
 que llega tarde se aplicaría por segunda vez en silencio.
+
+**Clave ajena.** No lleva `c`, porque el cliente la elige sin conocer el registro, así que el paso 2 no se le puede
+aplicar: una clave olvidada y una nueva se ven igual. Sea `m` la posición en que se aplicó el primer intento y `w` el
+menor `key_window` que haya regido desde `m`. Quien llama puede contar con esto:
+
+- Un intento que vaya a una posición `p ≤ m + w` no se aplica: recibe `Ok` con la posición `m`. Vale también para
+  intentos simultáneos desde varios procesos: compiten por la posición, y el que pierde revalida (sección 5.1) y
+  encuentra la clave.
+- Más allá, el intento **puede aplicarse otra vez, sin error y sin aviso**: recibe `Ok` con una posición nueva, como si
+  fuera la primera vez. Pasa con `p > m + w` si `key_window` no ha cambiado.
+- La distancia son **commits de la base, no tiempo**, y los cuentan todos los que escriben. La biblioteca no promete
+  ningún plazo en segundos.
+- «Muy tardío» es cualquier intento que se valide tarde, no solo una petición que el cliente repite tarde: también uno
+  que esperó en la cola de un proceso parado y que, al volver, salta a un punto de control (sección 5.3).
+- Un `Unknown` sigue significando lo mismo para **aquel intento** (sección 5.4): solo puede estar en su `lsn`. Lo que
+  no está garantizado es que la repetición no lo aplique de nuevo, si llega fuera de la ventana.
+
+Quien no pueda aceptar un segundo efecto no puede fiarse solo de una clave ajena: usa una propia (la crea antes del
+primer intento y la guarda junto a la del cliente) o pone en la misma transacción una condición que no caduca, como
+crear si no existe una fila con la clave del cliente (sección 6.1). Esa fila la conserva la aplicación.
+
+La clave identifica la petición, no su contenido: dos transacciones distintas con la misma clave, dentro de la ventana,
+son para `s3db` la misma, y la segunda no se escribe. Que una clave ajena no se repita entre clientes o entre
+operaciones es cosa de la aplicación. Cómo se valida el texto del cliente y se reduce a 16 bytes se fija en F3.
 
 ## 7. Leer
 
@@ -392,6 +425,9 @@ Solo con un punto de control **almacenado** `C`, y en este orden:
 El orden entre los `m` da igual para la corrección. De menor a mayor, y anotando hasta dónde se llegó, el siguiente
 proceso encuentra dónde seguir con una búsqueda por bisección. Dejar los últimos registros sin recortar evita que los
 procesos lentos tengan que volver a un punto de control (rendimiento).
+
+Los restos se dejan en todos los drivers, también en `redb`, donde una transacción permitiría borrar sin dejar nada.
+Ese segundo mecanismo de recorte solo se plantea después de medir lo que cuestan los restos.
 
 Las tres condiciones son «una vez cierto, siempre cierto»: que haya un punto de control más nuevo, que `flushed` pase
 de `m`, que la posición sea un registro. Por eso no importa cuánto se retrase una petición de recorte o de borrado.
@@ -533,6 +569,7 @@ procesos o de commits. Además:
 - La retención `K` mayor que cero y la lista `retired`: con cero, un objeto se puede borrar en cuanto deja de hacer
   falta.
 - El resto que no se puede abrir (4.3), `Noop` y la compactación entre niveles.
+- Las claves de idempotencia ajenas (6.3): el modelo solo tiene las propias, y solo las repite el proceso que las creó.
 - Las subidas de objetos son un solo paso. Una que llega tarde solo deja un objeto que nadie nombra.
 
 ## 14. Qué corrige del roadmap
@@ -552,7 +589,7 @@ procesos o de commits. Además:
    además el rango de claves por tabla.
 8. **7, candidatos.** «Su autor lo ve al leer el registro» falla si esos registros ya se recortaron: quien salta a un
    punto de control tiene que dar por perdido lo que subió.
-9. **5.1, claves.** `log/<LSN>` en un solo directorio no aguanta restos permanentes en `files`; y un nombre solo
+9. **5.1, claves.** `log/<LSN>` en un solo directorio no aguanta restos permanentes en MinIO; y un nombre solo
    aleatorio en `sst/` no deja distinguir lo abandonado de lo que se está subiendo.
 10. **5.6, «función pura del prefijo».** Solo si ninguna opción que afecte al estado vive en la configuración del
     proceso.
@@ -561,23 +598,20 @@ procesos o de commits. Además:
     poder abrirse. De ahí la cabecera en claro de 4.3.
 13. **D8, un argumento más a favor de los restos.** La alternativa de comprobar tras cada commit solo protegía al
     escritor. Un lector atrasado también confunde una posición borrada con el final, y se queda ahí sin saberlo.
-14. **D8, su coste en local.** La cuenta de 31 millones al año es a un commit por segundo. Con `redb` o `files` un
+14. **D8, su coste en local.** La cuenta de 31 millones al año es a un commit por segundo. Con `redb` un
     commit tarda milisegundos, y puede haber cien veces más.
 15. **2.2, `files`.** Que `put_cas` sincronice antes de contestar no basta: otro proceso puede leer lo que aún no es
-    duradero (R5).
+    duradero (R5). Es uno de los motivos por los que el motor nuevo no lo admite.
 16. **G3, un índice por operación.** Sobra: con cada clave una vez por transacción, basta el de la transacción.
 
 ## 15. Preguntas para el dueño
 
-1. **Restos en los backends locales.** En `redb`, un commit puede comprobar en la misma transacción un «suelo» del
-   registro, y entonces se podrían borrar los registros sin dejar nada. Son dos maneras de recortar en vez de una.
-   ¿Restos en todos (lo que dice D8), o suelo donde el driver dé transacciones? Recomendación: restos en F2, y medir.
-2. **El motor nuevo sobre `files`.** Está marcado como obsoleto, gasta tres ficheros por resto y no cumple R5 sin
-   trabajo añadido. ¿Se admite, o las bases nuevas en local son solo `redb`?
-3. **`key_window`.** ¿Qué valor inicial? Cuanto mayor, más tarde se puede repetir una transacción y más grande es el
-   punto de control. Se puede cambiar después. Conviene decidirlo con la retención (D11).
-4. **Claves de idempotencia ajenas.** Quien recibe una clave de su propio cliente (una cabecera HTTP) no tiene el LSN
-   de su creación. ¿Basta con ofrecer las creadas por `s3db`, o hace falta admitir las ajenas con una garantía menor?
+1. **`key_window`.** ¿Qué valor inicial? Cuanto mayor, más tarde se puede repetir una transacción y más grande es el
+   punto de control. Es también toda la protección de una clave de idempotencia ajena. Se puede cambiar después.
+   Conviene decidirlo con la retención (D11).
+
+Contestadas el 2026-12-29 (sección 1): restos en todos los drivers, `files` fuera del motor nuevo y claves ajenas
+admitidas.
 
 ## 16. Lo que no se ha comprobado
 
