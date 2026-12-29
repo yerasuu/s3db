@@ -37,7 +37,8 @@
 - A manifest whose flush count has no successor (forged or damaged) is refused with `ErrorKind::Corrupt`. The next
   flush overflowed on it: a panic in debug builds, and a count back at zero in release ones.
 - On 32-bit targets, a damaged or forged length in an SSTable is refused with `ErrorKind::Corrupt`. The bloom filter
-  and block lengths could overflow (a panic), and a footer length over 4 GiB was cut to its low half.
+  and block lengths could overflow (a panic), and a footer length over 4 GiB was cut to its low half. A value length
+  near 4 GiB in a local log could overflow too (a panic in debug builds).
 
 ### Upgrade check
 

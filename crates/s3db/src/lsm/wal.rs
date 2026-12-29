@@ -1166,7 +1166,9 @@ fn parse_record(buf: &[u8]) -> Option<(usize, Record)> {
     match tag {
         TAG_PUT => {
             let value_len = u32::from_le_bytes(rest.get(0..4)?.try_into().ok()?) as usize;
-            let value = rest.get(4..4 + value_len)?.to_vec();
+            // The stored length is not vouched for, and near `u32::MAX` the end of
+            // the value overflows a 32-bit `usize`.
+            let value = rest.get(4..4usize.checked_add(value_len)?)?.to_vec();
             Some((1 + 4 + key_len + 4 + value_len, Record::Row(key, MemValue::Put(value))))
         }
         TAG_DELETE => Some((1 + 4 + key_len, Record::Row(key, MemValue::Tombstone))),

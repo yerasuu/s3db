@@ -390,3 +390,20 @@ async fn a_record_too_large_for_a_log_frame_is_invalid_input() {
     let written = table.put(b"a".to_vec(), vec![0; 64 * 1024 * 1024]).await;
     assert_kind(&written.unwrap_err(), ErrorKind::InvalidInput);
 }
+
+/// On 32 bits the end of the second value overflows: it has to be refused, not
+/// added up.
+#[tokio::test]
+async fn a_log_in_the_clear_with_a_value_length_past_any_file_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(backend(&dir.path().join("store")));
+    let wal = dir.path().join("t.wal");
+    // Put, key length, key, value length, value: as v0.4.0 wrote them.
+    let mut log = b"\0\x01\0\0\0a\x01\0\0\0v".to_vec();
+    log.extend_from_slice(b"\0\x01\0\0\0b\xff\xff\xff\xff");
+    std::fs::write(&wal, &log).unwrap();
+    let config = TableConfig::new(store, Cipher::disabled(), "t", wal.clone());
+    let opened = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog).await;
+    assert_kind(&opened.map(drop).unwrap_err(), ErrorKind::Corrupt);
+    assert_eq!(std::fs::read(&wal).unwrap(), log);
+}
