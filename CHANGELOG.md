@@ -25,6 +25,11 @@
   of the old one. Where they can't be kept the call fails and that file is left as it was. A file already taken over
   has to be given back by hand (`chown`).
 
+### LSM tables
+
+- A manifest whose flush count has no successor (forged or damaged) is refused with `ErrorKind::Corrupt`. The next
+  flush overflowed on it: a panic in debug builds, and a count back at zero in release ones.
+
 ### REST browser
 
 - `GET /collections` no longer lists index roots such as `users.index`: names ending in `.index` with no

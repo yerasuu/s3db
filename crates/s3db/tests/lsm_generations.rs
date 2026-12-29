@@ -5,6 +5,7 @@ use anyhow::{Result, bail};
 mod forged_log;
 
 use s3db::lsm::{Acknowledge, WriterAccess, WriterLease};
+use s3db::payload::put_json;
 use s3db::{
     Backend, Cas, Cipher, DeleteOutcome, ErrorKind, LocalBackend, LocalEngine, LocalParams, Table, TableConfig,
 };
@@ -727,4 +728,80 @@ async fn a_log_from_before_the_lease_was_deleted_is_refused_after_another_writer
         drop(table);
         assert!(a.open_as("a").await.is_err(), "flushed: {flushed}");
     }
+}
+
+/// The stored manifest of a table that has had `flushes` of them: without
+/// encryption anyone who can write to the bucket can store one.
+async fn store_flush_count(backend: &dyn Backend, flushes: u64) {
+    #[derive(serde::Serialize)]
+    struct Manifest {
+        sstables: [(); 0],
+        generation: Generation,
+    }
+    #[derive(serde::Serialize)]
+    struct Generation {
+        flushes: u64,
+        flush_id: [u8; 16],
+        writer: u64,
+    }
+    let manifest = Manifest {
+        sstables: [],
+        generation: Generation {
+            flushes,
+            flush_id: [1; 16],
+            writer: 0,
+        },
+    };
+    let stored = put_json(backend, MANIFEST, &manifest, None, &Cipher::disabled()).await;
+    assert_eq!(stored.unwrap(), Cas::Ok);
+}
+
+fn clear_config(bucket: &Arc<Bucket>, dir: &Path) -> TableConfig {
+    TableConfig::new(bucket.clone(), Cipher::disabled(), "t", dir.join("t.wal"))
+}
+
+#[tokio::test]
+async fn a_flush_count_with_no_successor_is_refused_as_damaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path());
+    store_flush_count(bucket.as_ref(), u64::MAX).await;
+
+    let writer = Table::open(
+        clear_config(&bucket, dir.path()),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await;
+    let error = writer.map(drop).unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+    let reader = Table::open_read_only(clear_config(&bucket, dir.path())).await;
+    let read = match reader {
+        Ok(table) => table.get(b"a").await.map(drop),
+        Err(error) => Err(error),
+    };
+    let error = read.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+}
+
+/// The flush before the last number would store the one that is refused above.
+#[tokio::test]
+async fn a_flush_does_not_store_a_count_that_would_be_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(dir.path());
+    store_flush_count(bucket.as_ref(), u64::MAX - 1).await;
+    let table = Table::open(
+        clear_config(&bucket, dir.path()),
+        WriterAccess::SingleProcess,
+        Acknowledge::InLocalLog,
+    )
+    .await
+    .unwrap();
+    put(&table, "a", "1").await;
+    let before = stored_manifest(&bucket).await;
+
+    let error = table.flush().await.map(drop).unwrap_err();
+
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+    assert_eq!(stored_manifest(&bucket).await, before);
+    assert_eq!(get(&table, "a").await.as_deref(), Some("1"));
 }

@@ -1244,7 +1244,7 @@ impl Table {
             manifest.sstables.push(entry.clone());
             // Another writer's flush may have come in between, or one of this
             // handle's own that it was told had failed.
-            let flushes = manifest.generation.flushes + 1;
+            let flushes = manifest::flushes_after(manifest.generation.flushes)?;
             if let Err(replaced) = manifest::ensure_not_replaced(&self.root, &manifest, self.writer) {
                 self.stop_writing().await;
                 self.state.lock().await.progress.shut_out();

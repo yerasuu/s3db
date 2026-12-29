@@ -93,7 +93,7 @@ impl Generation {
         let mut flush_id = [0; 16];
         getrandom::fill(&mut flush_id).context("generating a flush id")?;
         Ok(Generation {
-            flushes: flushes + 1,
+            flushes: flushes_after(flushes)?,
             flush_id,
             writer,
         })
@@ -101,6 +101,20 @@ impl Generation {
 
     pub(crate) fn is_same_flush(&self, other: &Self) -> bool {
         self.flush_id == other.flush_id
+    }
+}
+
+/// [`Generation::flushes`] once one more has been made. `u64::MAX` has no
+/// successor, so no flush stores it and [`load`] refuses it: only a forged or
+/// damaged manifest gets anywhere near.
+pub(crate) fn flushes_after(flushes: u64) -> Result<u64> {
+    match flushes.checked_add(1).filter(|&next| next < u64::MAX) {
+        Some(next) => Ok(next),
+        None => crate::error::fail!(
+            Corrupt,
+            "the manifest is at flush {flushes}, which leaves none after it: no table flushes that often, so the \
+             stored one is damaged"
+        ),
     }
 }
 
@@ -145,6 +159,12 @@ pub(crate) async fn load(backend: &dyn Backend, cipher: &Cipher, root: &str) -> 
             foreign.key
         );
     }
+    crate::error::check!(
+        Corrupt,
+        manifest.generation.flushes < u64::MAX,
+        "{key} is at flush {}, which no table gets to: it is damaged",
+        manifest.generation.flushes
+    );
     Ok((manifest, etag))
 }
 
