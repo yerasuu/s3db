@@ -28,6 +28,11 @@
 //! [below](#markers)). The credentials need write and delete access to that prefix,
 //! and a process that dies halfway leaves the object behind, which is safe to delete.
 //!
+//! An expected etag has to name one version. `*`, a list of etags and anything else that
+//! `If-Match` would take for more than that, or for no condition, is refused with
+//! [`ErrorKind::InvalidInput`] by [`Backend::put_cas`] and [`Backend::delete_cas`], and
+//! nothing is sent.
+//!
 //! The SDK retries transient failures on its own, except for the conditional
 //! calls ([`Backend::put_cas`], [`Backend::delete_cas`]), which get a single
 //! attempt and report a lost response as an error, not as a conflict with
@@ -92,6 +97,7 @@
 //! refuses too. [`Backend::put_cas`] doesn't look: don't write such keys with it.
 
 mod conditional_put;
+mod expected_etag;
 mod marker;
 #[cfg(feature = "streaming")]
 mod upload;
@@ -655,9 +661,10 @@ impl Backend for S3Backend {
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         ensure_fits(key)?;
-        // Only a new key: one stored before this was checked stays writable.
-        if expected_etag.is_none() {
-            ensure_listable(key)?;
+        match expected_etag {
+            Some(etag) => expected_etag::ensure_one_version(key, etag)?,
+            // Only a new key: one stored before this was checked stays writable.
+            None => ensure_listable(key)?,
         }
         self.ensure_conditional_put()
             .await
@@ -704,7 +711,10 @@ impl Backend for S3Backend {
     /// `Conflict` like a mismatched etag: the version the caller meant to
     /// delete is not there either way.
     async fn delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
+        // Asked before the etag is checked: a permanent error without it means that there is
+        // no conditional delete, and `delete_unchanged` would go on to a plain one.
         let may_mark = crate::backend::may_mark_deleted();
+        expected_etag::ensure_one_version(key, expected_etag)?;
         let is_conditional = match self.has_conditional_delete().await {
             // Not allowed to probe. A marker is right on any endpoint.
             Err(error) if may_mark && is_permanent(&error) => false,

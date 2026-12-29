@@ -69,9 +69,9 @@ pub fn permanent(err: anyhow::Error) -> anyhow::Error {
     })
 }
 
-/// [`permanent`], for a key or a value the store can never hold: a write the
-/// driver didn't send, or a request the store turned down for that. Nothing is
-/// left to find out about it, or to replay.
+/// [`permanent`], for a key or a value the store can never hold, or an expected etag that
+/// no version can have: a write the driver didn't send, or a request the store turned
+/// down for that. Nothing is left to find out about it, or to replay.
 pub(crate) fn refused(err: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(Permanent {
         error: err,
@@ -502,6 +502,12 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// shared network filesystem) must still give this real CAS semantics,
     /// not best-effort — this is what stops one concurrent writer from
     /// silently clobbering another.
+    ///
+    /// `expected_etag` may come from outside the application and names one version,
+    /// compared as it is. A driver that sends it in a header must not let `*` or a list
+    /// through, which `If-Match` takes for any version or for several: `s3` and `r2`
+    /// refuse them with [`ErrorKind::InvalidInput`]. To the `local` engines they are etags
+    /// that no object has, so a [`Cas::Conflict`]. The same goes for [`Self::delete_cas`].
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas>;
     /// Best-effort delete: missing-already isn't an error (the caller's
     /// goal, "this key is gone", already holds), and a single key's own

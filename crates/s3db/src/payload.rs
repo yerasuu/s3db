@@ -400,8 +400,9 @@ pub async fn delete_object(backend: &dyn Backend, key: &str) -> Result<DeleteOut
 /// # Errors
 ///
 /// [`ErrorKind::Refused`], with nothing deleted, if the backend has no conditional delete of
-/// any kind. After a failure of the store `key` may be gone or not, as the reply may be all
-/// that was lost: read it again before deciding anything. [`crate::RetryBackend`] tries
+/// any kind. [`ErrorKind::InvalidInput`], from the `s3` and `r2` drivers, if `expected_etag`
+/// can't be the etag of one version, like `*`. After a failure of the store `key` may be gone
+/// or not, as the reply may be all that was lost: read it again before deciding anything. [`crate::RetryBackend`] tries
 /// again and then does that by itself, and takes a key it finds gone for its own delete.
 pub async fn delete_object_cas(backend: &dyn Backend, key: &str, expected_etag: &str) -> Result<Cas> {
     delete_marking(backend, key, expected_etag).await

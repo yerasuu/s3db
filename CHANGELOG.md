@@ -23,6 +23,14 @@
     tells whether it would be safe. Read-only users aren't affected.
   - If the check gets no answer, that write fails with the error and the next one checks again.
   - A bucket that was written to through such a server may have lost updates already, which nothing can tell now.
+- **An expected etag of `*` no longer matches any version.** The `s3` and `r2` drivers sent the etag given to `put_cas`,
+  `delete_cas` or `delete_object_cas` as it came, and in `If-Match` a `*` is met by whatever is stored, and a list of
+  etags by any of them. An application that takes the etag from its own clients let them overwrite or delete a version
+  they had never read. Both drivers now refuse those, an empty etag and anything else that can't name one version with
+  `ErrorKind::InvalidInput`, and send nothing. Etags as servers give them out, quoted or not, weak or multipart, work
+  as before. The local engines were never affected: there it is a `Cas::Conflict`.
+  - A write like that left in a spool by an earlier version is set aside in `rejected/` rather than sent.
+  - A `Backend` of your own that sends the etag in a header has to check it itself.
 
 ### Spool
 

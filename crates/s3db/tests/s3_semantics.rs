@@ -23,6 +23,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 #[path = "s3_semantics/conditional_put.rs"]
 mod conditional_put;
+#[path = "s3_semantics/expected_etag.rs"]
+mod expected_etag;
 #[path = "s3_semantics/hidden_keys.rs"]
 mod hidden_keys;
 mod log_capture;
@@ -125,6 +127,14 @@ struct Fake {
     writes: AtomicUsize,
     /// `METHOD key` of every request, in order.
     seen: Mutex<Vec<String>>,
+}
+
+/// As the lenient servers take an `If-Match`: a list, and `*` with quotes or without.
+fn is_met(if_match: &str, current: Option<&str>) -> bool {
+    if_match
+        .split(',')
+        .map(str::trim)
+        .any(|named| Some(named) == current || named.trim_start_matches("W/").trim_matches('"') == "*")
 }
 
 impl Fake {
@@ -284,7 +294,8 @@ impl Fake {
         let if_match = match (self.endpoint, request.method.as_str()) {
             (Endpoint::DeletesAnyway | Endpoint::DeniesDeletingProbes | Endpoint::HidesNested, "DELETE") => None,
             (Endpoint::IgnoresIfMatch, "PUT") => None,
-            _ => request.headers.get("if-match"),
+            // Empty, it is as good as absent to a server that only looks at its value.
+            _ => request.headers.get("if-match").filter(|named| !named.is_empty()),
         };
         let must_be_absent =
             request.headers.contains_key("if-none-match") && self.endpoint != Endpoint::IgnoresIfNoneMatch;
@@ -306,7 +317,7 @@ impl Fake {
                 None => error(404, "NoSuchKey"),
             },
             "PUT" | "DELETE" if if_match.is_some() && current.is_none() => error(404, "NoSuchKey"),
-            "PUT" | "DELETE" if if_match.is_some() && current.as_ref() != if_match => failed_condition,
+            "PUT" | "DELETE" if if_match.is_some_and(|named| !is_met(named, current.as_deref())) => failed_condition,
             "PUT" if must_be_absent && current.is_some() => failed_condition,
             "PUT" => Response {
                 status: 200,

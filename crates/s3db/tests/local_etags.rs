@@ -407,3 +407,22 @@ async fn a_lost_version_from_before_the_clock_was_set_back_is_not_reissued() {
         assert!(new > version, "{how}, damaged {is_damaged}: {new} after {version}");
     }
 }
+
+/// What `If-Match` takes for any version, or for several, is to these engines an etag that
+/// nothing has.
+#[tokio::test]
+async fn a_wildcard_matches_no_version() {
+    for engine in ENGINES {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = open(dir.path(), engine);
+        assert_eq!(backend.put_cas("k", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
+        let current = etag(&backend, "k").await;
+        for wildcard in ["*", "\"*\"", "", &format!("{current}, *"), &format!("{current},0")] {
+            assert_refused(&backend, "k", wildcard, b"v", &format!("{engine:?}/{wildcard}")).await;
+            assert_eq!(
+                backend.put_cas("absent", b"v".to_vec(), Some(wildcard)).await.unwrap(),
+                Cas::Conflict
+            );
+        }
+    }
+}
