@@ -28,6 +28,8 @@ mod hidden_keys;
 mod log_capture;
 #[path = "s3_semantics/markers.rs"]
 mod markers;
+#[path = "s3_semantics/object_cas.rs"]
+mod object_cas;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Endpoint {

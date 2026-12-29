@@ -40,16 +40,24 @@ PAGES.delete(b, &cipher, "home").await?;
 For one typed object at a key of your choice (no history, no collection):
 
 ```rust
-use s3db::{count_prefix, delete_object, delete_prefix, get_json, object_exists, put_json};
+use s3db::{count_prefix, delete_object, delete_object_cas, delete_prefix, get_json, object_exists, put_json};
 
 put_json(b, "raw/one.json", &42u32, None, &cipher).await?;   // (backend, key, value, expected_etag, cipher)
 let (n, etag): (u32, _) = get_json(b, "raw/one.json", &cipher).await?; // default and None if absent
 let exists = object_exists(b, "raw/one.json").await?;
+if let Some(etag) = &etag {
+    // Only the version just read. `Cas::Conflict`: changed or deleted since, and left alone.
+    let deleted = delete_object_cas(b, "raw/one.json", etag).await?;
+}
 delete_object(b, "raw/one.json").await?.ensure_complete()?;
 
 let usage = count_prefix(b, "pages/").await?;                // usage.objects, usage.bytes
 delete_prefix(b, "pages/").await?;                           // returns a SweepReport
 ```
+
+`delete_object` deletes whatever is there; `delete_object_cas` only the version you read, on every built-in driver. On
+R2 and MinIO it leaves a small object that reads and listings take for none, see
+[conditional deletes](configuration-and-backends.md#conditional-deletes).
 
 `get_json_uncached` and `object_exists` ask the store itself, past every cache. `Backend::list_page(prefix, after,
 limit)` is a portable, stateless cursor (a key, not an opaque token) that `delete_prefix`, `count_prefix` and

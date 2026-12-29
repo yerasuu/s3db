@@ -4,7 +4,7 @@
 //! [`put_json`] is MessagePack now, but the function names/signatures stay
 //! the same, so nothing above this module noticed the switch.
 
-use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, delete_or_mark};
+use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, delete_marking, delete_or_mark};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::error::{ErrorKind, UnreadableObject, is_corrupt, of_record, undecodable};
 use crate::index_hash::HashedEntry;
@@ -351,6 +351,60 @@ pub(crate) async fn put_json_plain<T: Serialize>(
 /// Deleting it again is safe unless somebody else could have written it since.
 pub async fn delete_object(backend: &dyn Backend, key: &str) -> Result<DeleteOutcome> {
     backend.delete(key).await
+}
+
+/// Deletes `key` only while its etag is still `expected_etag`, the one it was read with.
+/// [`Cas::Conflict`] if it has changed or gone since, and then it is left as it is. Works
+/// on R2, MinIO and other endpoints without conditional deletes too, where
+/// [`Backend::delete_cas`] fails.
+///
+/// Where etags are a hash of the body, as on S3, the same bytes written again are the same
+/// version.
+///
+/// ```
+/// use s3db::{Backend, Cas, delete_object_cas};
+///
+/// /// `false` if somebody wrote it or deleted it in between: read again and decide.
+/// async fn drop_if_empty(backend: &dyn Backend, key: &str) -> anyhow::Result<bool> {
+///     let (body, etag) = backend.get(key).await?;
+///     match etag {
+///         Some(etag) if body.is_empty() => Ok(delete_object_cas(backend, key, &etag).await? == Cas::Ok),
+///         _ => Ok(false),
+///     }
+/// }
+/// ```
+///
+/// # What is left at the key
+///
+/// Nothing, where the store can delete on condition: the local engines and AWS S3. On other
+/// endpoints the `s3` and `r2` drivers replace the object, with `If-Match`, by a marker:
+/// the 20 bytes `s3db deleted object` and a newline. Through those drivers the key is then
+/// absent: [`Backend::get`] gives no etag, [`Backend::get_range`] and the streaming reads
+/// fail with [`ErrorKind::NotFound`], listings and [`object_exists`] leave it out, and a
+/// [`Backend::put_cas`] that expects no object creates it again.
+///
+/// - The marker stays until the key is written or deleted again, and listings still go
+///   through it. For keys that are never used again and that nobody else can be
+///   writing, [`delete_object`] leaves nothing behind.
+/// - Other tools, presigned URLs and s3db 0.7.x see an object of 20 bytes.
+/// - Where [`Backend::hides_nested_keys`] is `true`, a marker at `a` keeps `a/b` out of the
+///   listings, as the object did.
+/// - An object stored with exactly those 20 bytes counts as absent from the start.
+///
+/// # Backends from outside this crate
+///
+/// This calls [`Backend::delete_cas`], so a driver has to implement that and a decorator to
+/// forward it. A decorator that forwards it from another task gets the error that
+/// `delete_cas` gives by itself on those endpoints.
+///
+/// # Errors
+///
+/// [`ErrorKind::Refused`], with nothing deleted, if the backend has no conditional delete of
+/// any kind. After a failure of the store `key` may be gone or not, as the reply may be all
+/// that was lost: read it again before deciding anything. [`crate::RetryBackend`] tries
+/// again and then does that by itself, and takes a key it finds gone for its own delete.
+pub async fn delete_object_cas(backend: &dyn Backend, key: &str, expected_etag: &str) -> Result<Cas> {
+    delete_marking(backend, key, expected_etag).await
 }
 
 /// [`delete_object`] for leftovers that something else copes with or deletes

@@ -219,7 +219,11 @@ the condition. Where it doesn't:
   a failed `txn::run`, the locks of `run_update` and index claims, moved ones included. So a write that lands meanwhile
   is never deleted unseen. The `s3`/`r2` drivers take a marker for no object: reads don't find it, listings leave it
   out and a create replaces it.
-- A direct call to `Backend::delete_cas` returns an error and deletes nothing.
+- A direct call to `Backend::delete_cas` returns an error and deletes nothing. For your own raw keys use
+  `delete_object_cas(backend, key, &etag)`: it deletes on condition where the endpoint can and leaves a marker where it
+  can't. It goes through every decorator of this crate; a decorator of your own has to forward `delete_cas`, in the same
+  task.
+- An object of your own with exactly the body of a marker counts as absent.
 - A delete that v0.7.1 or older had refused there is still owed, and the first `gc::sweep` carries it out unless the
   entry has been written since. `restore` the name before that to keep it; `list_tombstones` has it as
   `PurgeState::Pending`.

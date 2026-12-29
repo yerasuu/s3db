@@ -24,9 +24,9 @@
 //! `.conf/s3-delete-probe/`, sends a `DELETE` with a wrong `If-Match` for it,
 //! and removes it. If the endpoint doesn't refuse that, every `delete_cas`
 //! fails with a permanent error and deletes nothing, except those of what this crate
-//! deletes at keys that are used again (see [below](#markers)). The credentials need
-//! write and delete access to that prefix, and a process that dies halfway
-//! leaves the object behind, which is safe to delete.
+//! deletes at keys that are used again and of [`crate::delete_object_cas`] (see
+//! [below](#markers)). The credentials need write and delete access to that prefix,
+//! and a process that dies halfway leaves the object behind, which is safe to delete.
 //!
 //! The SDK retries transient failures on its own, except for the conditional
 //! calls ([`Backend::put_cas`], [`Backend::delete_cas`]), which get a single
@@ -43,11 +43,12 @@
 //! Where there is no conditional delete, what this crate deletes at a key that is used
 //! again is replaced, with `If-Match`, by a marker: the 20 bytes `s3db deleted object` and
 //! a newline. That is an entry or a blob, expired ones included, a key of a transaction
-//! being undone, a lock and an index claim. A plain delete could take what somebody
-//! else had just written there. This driver takes a marker for no object: reads don't
-//! find it, listings leave it out, and a create replaces it. That costs a create that
-//! conflicts one more request, to look at what is there, and a listing one or two for
-//! each marker if the endpoint's etags aren't the MD5 of the body.
+//! being undone, a lock and an index claim, and whatever a caller deletes with
+//! [`crate::delete_object_cas`]. A plain delete could take what somebody else had just
+//! written there. This driver takes a marker for no object: reads don't find it, listings
+//! leave it out, and a create replaces it. That costs a create that conflicts one more
+//! request, to look at what is there, and a listing one or two for each marker if the
+//! endpoint's etags aren't the MD5 of the body.
 //!
 //! A marker stays until its key is created or deleted again, as removing it safely would
 //! take the delete that is missing. s3db 0.7.x and other tools see it as an object. To

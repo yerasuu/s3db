@@ -4,8 +4,8 @@
 
 use anyhow::{Result, anyhow};
 use s3db::{
-    Backend, CacheConfig, CachedBackend, Cas, DeleteOutcome, LocalBackend, LocalEngine, LocalParams, RequestCache,
-    RetryBackend,
+    Backend, CacheConfig, CachedBackend, Cas, DeleteOutcome, ErrorKind, LocalBackend, LocalEngine, LocalParams,
+    RequestCache, RetryBackend, delete_object_cas,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -245,4 +245,45 @@ async fn a_backend_without_conditional_delete_fails_and_keeps_the_key() {
         "a permanent error is not retried"
     );
     assert_eq!(store.get("k").await.unwrap().0, b"v1");
+}
+
+/// The free function for raw keys asks the same of a store that has conditional deletes,
+/// and fails like the method on one that has none: it never turns into a plain delete.
+#[tokio::test]
+async fn delete_object_cas_keeps_to_the_etag_on_every_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    for (engine, store) in engines(dir.path()) {
+        assert_eq!(
+            delete_object_cas(&*store, "k", "1").await.unwrap(),
+            Cas::Conflict,
+            "{engine}"
+        );
+        assert_eq!(store.put_cas("k", b"v1".to_vec(), None).await.unwrap(), Cas::Ok);
+        let stale = etag(&*store, "k").await.unwrap();
+        assert_eq!(store.put_cas("k", b"v2".to_vec(), Some(&stale)).await.unwrap(), Cas::Ok);
+        assert_eq!(
+            delete_object_cas(&*store, "k", &stale).await.unwrap(),
+            Cas::Conflict,
+            "{engine}"
+        );
+
+        let current = etag(&*store, "k").await.unwrap();
+        let err = delete_object_cas(&External(Arc::clone(&store)), "k", &current)
+            .await
+            .unwrap_err();
+        assert_eq!(ErrorKind::of(&err), ErrorKind::Refused, "{engine}: {err:#}");
+        assert_eq!(store.get("k").await.unwrap().0, b"v2", "{engine}");
+
+        assert_eq!(
+            delete_object_cas(&*store, "k", &current).await.unwrap(),
+            Cas::Ok,
+            "{engine}"
+        );
+        assert!(store.list_prefix("").await.unwrap().is_empty(), "{engine}");
+        assert_eq!(
+            delete_object_cas(&*store, "k", &current).await.unwrap(),
+            Cas::Conflict,
+            "{engine}"
+        );
+    }
 }

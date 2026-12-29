@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Raw objects
+
+- **`delete_object_cas(backend, key, etag)`**, new: deletes an object only while it is still the version you read, also
+  on R2, MinIO and other endpoints without conditional deletes, where a direct `Backend::delete_cas` fails. There it
+  leaves the same 20-byte marker as deleting an entry does: reads and listings take it for no object, and a create
+  replaces it. It works through every decorator of this crate, and nothing changes for a `Backend` of your own.
+
 ### Security
 
 - **A server that ignores conditional writes is refused.** Everything s3db promises when several writers meet rests on

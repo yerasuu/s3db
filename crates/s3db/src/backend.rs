@@ -535,9 +535,10 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// lock/transaction as [`Self::put_cas`]. `s3`/`r2` send `DeleteObject`
     /// with `If-Match`, after checking once that the endpoint honours it: on
     /// one that doesn't, which R2 isn't documented to, this is the same
-    /// permanent error as the provided body. This crate's own deletes of entries,
-    /// blobs and index claims work there all the same: they replace the object, with
-    /// `If-Match`, by a marker of 20 bytes that both drivers take for no object.
+    /// permanent error as the provided body. [`crate::delete_object_cas`] works there
+    /// all the same, and so do this crate's own deletes of entries, blobs and index
+    /// claims: they replace the object, with `If-Match`, by a marker of 20 bytes that
+    /// both drivers take for no object.
     ///
     /// # Errors
     ///
