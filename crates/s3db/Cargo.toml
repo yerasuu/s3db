@@ -110,3 +110,7 @@ http-body-util = "0.1"
 # (and any other type whose Serialize depends on `is_human_readable`) does:
 # serialize as raw bytes in MessagePack.
 serde_bytes = "0.11"
+# Only `tests/commit_log_model`, which checks every interleaving of the protocol
+# in `docs/s3db-commit-log.md`: the search in parallel, and the steps that lead to
+# a broken guarantee.
+stateright = "0.31"
