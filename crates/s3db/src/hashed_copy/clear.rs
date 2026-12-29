@@ -40,7 +40,9 @@ pub struct UnhashedClearReport {
     /// those whose name is that of two values, one of them typed, unless the
     /// hashed index has both. Also the entries of a hash secret newer than any
     /// the bucket knows of, as when an older copy of [`crate::INDEX_HASH_KEY`]
-    /// was put back.
+    /// was put back. And the epoch record of a sharded index while claims are left next to
+    /// it, or may be: also when the store stopped listing them meanwhile, as MinIO does once
+    /// there is an object above them. Run it again without that object.
     pub skipped: Vec<String>,
 }
 
@@ -508,15 +510,27 @@ impl<'a> Clear<'a> {
                 return Ok(());
             }
         };
-        // Sorts after the directories of the hashed names and before every shard.
-        let before_shards = format!("{directory}0");
+        // Sorts after the directories of the hashed names and before every shard, and before
+        // an object called as one, which would keep its claims out of the listing.
+        let before_shards = format!("{directory}/");
         let claims = self.backend.list_page(directory, Some(&before_shards), 1).await?;
-        if !claims.entries.is_empty() {
+        if !claims.entries.is_empty() || !self.is_listed(&epoch, directory).await? {
             report.skipped.push(epoch);
         } else if report.delete(self.backend, &epoch, &etag).await == Deletion::Changed {
             report.unconfirmed += 1;
         }
         Ok(())
+    }
+
+    /// Whether a listing of `directory` has `epoch`, its epoch record. Where
+    /// [`Backend::hides_nested_keys`], an object created above the directory takes all of it
+    /// out of the listings, and then finding no claims says nothing. Ask after looking for
+    /// them: before, the object could still come in between.
+    async fn is_listed(&self, epoch: &str, directory: &str) -> Result<bool> {
+        // The key without its extension sorts right before it.
+        let before = epoch.trim_end_matches(".json");
+        let page = self.backend.list_page(directory, Some(before), 1).await?;
+        Ok(page.entries.first().is_some_and(|(key, _size)| key == epoch))
     }
 
     async fn twin(&self, key: &str, name: &str, names: Names) -> Result<Twin> {

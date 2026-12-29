@@ -739,7 +739,9 @@ impl ShardedIndex {
     /// What is deleted and what is kept, as in
     /// [`crate::SecondaryIndex::clear_unhashed`]. The epoch record goes once no
     /// claim is seen next to it: one that a writer of the old layout makes right
-    /// after that can't be found any more.
+    /// after that can't be found any more. It stays, in
+    /// [`UnhashedClearReport::skipped`], if the store no longer lists it either: where
+    /// [`Backend::hides_nested_keys`], claims could be there all the same.
     ///
     /// # Errors
     ///

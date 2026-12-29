@@ -285,6 +285,68 @@ async fn an_index_is_not_moved_where_its_entries_may_be_hidden() {
     assert_refused(rehashed.rehash(s3, cipher).await);
 }
 
+/// Without its epoch record, the claims that the store stopped listing can't be found.
+#[tokio::test]
+async fn an_epoch_record_stays_when_claims_are_hidden_while_an_index_is_cleared() {
+    const DIRECTORY: &str = "notes/par.json";
+    let cipher = &cipher();
+    // Above the whole index, as the entry `par` of `notes` is, and above one shard.
+    for above in [DIRECTORY.to_string(), format!("{DIRECTORY}/0")] {
+        // Made where nothing is hidden, since claims there are refused by now.
+        let (made, aws) = Fake::start(Endpoint::Aws).await;
+        let aws = aws.as_ref();
+        let old = ShardedIndex::new("notes", "par.json", Segment::Raw);
+        let values: Vec<String> = (0..12).map(|n| format!("v{n:02}")).collect();
+        for value in &values {
+            assert!(old.claim_once(aws, cipher, value, &1u32).await.unwrap());
+        }
+        old.begin_rebalance(aws, cipher).await.unwrap();
+        old.complete_rebalance(aws, cipher).await.unwrap();
+        let shard = format!("{DIRECTORY}/0/");
+        let in_shard: Vec<String> = made.keys().into_iter().filter(|key| key.starts_with(&shard)).collect();
+        assert!(
+            in_shard.len() > PAGE,
+            "the last one has to be on a later page: {in_shard:?}"
+        );
+        let hidden = in_shard.last().unwrap()[shard.len()..].trim_end_matches(".json");
+        let hasher = IndexHasher::get_or_create(aws, cipher).await.unwrap();
+        let new = ShardedIndex::new("notes", "par.json", Segment::Hashed(hasher));
+        for value in values.iter().filter(|value| *value != hidden) {
+            assert!(new.claim_once(aws, cipher, value, &1u32).await.unwrap());
+        }
+        let known = values.iter().find(|value| *value != hidden).unwrap();
+
+        let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+        let s3 = s3.as_ref();
+        for (key, (body, _)) in made.objects.lock().unwrap().iter() {
+            fake.store(key, body);
+        }
+        // Deleting the first claim, with the rest of the shard still to be listed.
+        fake.next(&format!("PUT {}", in_shard[0]), Mishap::WriteAt(above.clone()));
+        let report = new.clear_unhashed(s3, cipher, Segment::Raw, known).await.unwrap();
+        assert!(fake.keys().contains(&above), "it never got to hide anything");
+        assert_eq!(
+            report.skipped,
+            [format!("{DIRECTORY}/.shard-epoch.json")],
+            "{above}: {report:?}"
+        );
+        assert!(!report.is_complete());
+
+        let reader = ShardedIndex::new("notes", "par.json", Segment::Raw);
+        let found = reader.resolve::<u32>(s3, cipher, hidden).await.unwrap().0;
+        assert_eq!(found, Some(1), "{above}");
+
+        // Once nothing hides them, the next run sees what this one didn't.
+        s3.delete(&above).await.unwrap().ensure_complete().unwrap();
+        let report = new.clear_unhashed(s3, cipher, Segment::Raw, known).await.unwrap();
+        assert_eq!(
+            report.missing,
+            [in_shard.last().unwrap().clone()],
+            "{above}: {report:?}"
+        );
+    }
+}
+
 /// An index `idx/file` that an earlier version filled, in a store that hides nested keys.
 /// `0` and `z` come before and after `a.json/b` in its listing.
 async fn filled(segment: Segment, cipher: &Cipher) -> (Arc<Fake>, Arc<dyn Backend>) {

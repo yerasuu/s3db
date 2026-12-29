@@ -110,6 +110,8 @@ struct Response {
 enum Mishap {
     /// Another writer stores this first.
     Write(Vec<u8>),
+    /// Another writer stores something at this other key first.
+    WriteAt(String),
     /// Somebody deletes the object first.
     Vanish,
     /// It is carried out and answered with a `500`.
@@ -230,6 +232,9 @@ impl Fake {
             let mishap = self.take_mishap(&format!("{} {}", request.method, request.key));
             if let Some(Mishap::Write(body)) = &mishap {
                 self.store(&request.key, body);
+            }
+            if let Some(Mishap::WriteAt(key)) = &mishap {
+                self.store(key, b"other");
             }
             if matches!(mishap, Some(Mishap::Vanish)) {
                 self.objects.lock().unwrap().remove(&request.key);

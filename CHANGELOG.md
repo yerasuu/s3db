@@ -85,6 +85,11 @@ aren't affected.
 - **`restore_collection` with `OnExisting::Refuse` no longer writes over a hidden entry.** Once the entry that hid it was
   deleted, the collection could look empty, and the restore replaced the value without archiving it. It is now
   `ErrorKind::Conflict`, with nothing written, if any entry of the backup is there, for one more read of each.
+- **`ShardedIndex::clear_unhashed` no longer deletes the epoch record of claims that became hidden while it ran.** If an
+  object above them was created meanwhile, such as the entry `par` of `notes` for an index `notes/par.json`, the rest of
+  the old claims were no longer listed: it took them for gone, reported that all was done, and without the record they
+  couldn't be found. The record now stays and is in `skipped`, for one more listing. Run it again once that object is
+  gone.
 - **`object_exists` finds a hidden object**, and `Collection::forget_history_version` says `true` for a hidden version
   that it removed. Both said there was none. When the listing doesn't show a key with a `/`, `object_exists` now reads it
   too, on any store: one more `GET` for an absent object, for which the credentials need read access, and an error if
