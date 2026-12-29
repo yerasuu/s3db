@@ -1,12 +1,11 @@
 # El registro de commits: especificación
 
-> **Estado: especificación de la fase F1, sin implementar.** Dice qué tiene que hacer el motor de la 0.9.0 en el
-> bucket y en qué orden. El porqué del diseño y las garantías G1 a G6 están en la
-> [parte 2 del roadmap](s3db-fulldb-roadmap.md#parte-2-alcance-ampliado); donde este documento dice otra cosa, vale
-> este, y la [sección 14](#14-qué-corrige-del-roadmap) lo recoge.
->
-> Un modelo en Rust comprueba el protocolo: `crates/s3db/tests/commit_log_model/`. Qué cubre y qué no, en la
-> [sección 13](#13-el-modelo).
+> **Estado: especificación de la fase F1, completada para implementar F2.** No hay código todavía; los pasos están en el
+> [plan de F2](s3db-f2-plan.md). Dice qué tiene que hacer el motor de la 0.9.0 en el bucket y en qué orden. Lo elegido
+> sin preguntar al dueño está en la [sección 15](#15-preguntas-para-el-dueño). El porqué del diseño y las garantías G1 a
+> G6 están en la [parte 2 del roadmap](s3db-fulldb-roadmap.md#parte-2-alcance-ampliado); donde este documento dice otra
+> cosa, vale este, y la [sección 14](#14-qué-corrige-del-roadmap) lo recoge.  Un modelo en Rust comprueba el protocolo:
+> `crates/s3db/tests/commit_log_model/`. Qué cubre y qué no, en la [sección 13](#13-el-modelo).
 
 «Tiene que» marca una regla de la que depende alguna garantía. Lo que es solo rendimiento lo dice.
 
@@ -21,6 +20,7 @@
 | D5 | `Collection` irá sobre este motor (F7). Aquí no cambia nada |
 | D8 | Los registros recortados dejan un resto permanente |
 | D9 | El protocolo lo comprueba un modelo en Rust que corre con `cargo test` |
+| D10 | El motor va en un módulo nuevo en la 0.9.0. La API de hoy queda obsoleta y se retira en la 0.10.0 |
 
 Y el 2026-12-29:
 
@@ -32,7 +32,7 @@ Y el 2026-12-29:
   ([sección 6.3](#63-claves-de-idempotencia)). Repetir una con otro contenido, dentro de la ventana, es un error
   ([sección 6.4](#64-la-huella-de-una-petición-ajena)).
 
-D6, D7, D10, D11 y D12 siguen abiertas. Donde una de ellas haría falta, el texto deja un parámetro sin valor.
+D6, D7, D11 y D12 siguen abiertas. Donde una de ellas haría falta, el texto deja un parámetro sin valor.
 
 ## 2. Claves
 
@@ -40,7 +40,7 @@ D6, D7, D10, D11 y D12 siguen abiertas. Donde una de ellas haría falta, el text
 <raíz>/FORMAT                         se crea una vez y no se reescribe
 <raíz>/log/<16 dígitos>/<4 dígitos>   un registro, o su resto, por posición
 <raíz>/ckpt/<20 dígitos>              punto de control tras esa posición
-<raíz>/sst/<20 dígitos>-<32 hex>.sst  filas ordenadas, inmutables
+<raíz>/sst/<20 dígitos>-<32 hex>.sst  filas ordenadas, inmutables: las SST y los datos de una transacción grande
 <raíz>/blob/<20 dígitos>-<32 hex>     parte de un valor grande, inmutable
 ```
 
@@ -52,6 +52,8 @@ D6, D7, D10, D11 y D12 siguen abiertas. Donde una de ellas haría falta, el text
 - **`sst/` y `blob/`**: los 20 dígitos son el LSN que conocía el proceso al subir el objeto, y los 32 hex son 128 bits
   aleatorios. Un nombre no se usa dos veces. El LSN solo sirve para no tomar por abandonado lo que se acaba de subir
   (sección 9); no ordena nada.
+- **Dentro de los objetos los nombres van sin raíz ni directorio** (`<20 dígitos>-<32 hex>.sst`). Al descodificar se
+  comprueba que tienen esa forma exacta antes de componer una clave con ellos; si no, `Corrupt`.
 
 ### 2.1 Ninguna clave queda debajo de otra
 
@@ -76,8 +78,13 @@ un error; no puede hacer que una base con datos parezca vacía.
 
 El motor nuevo **no admite `files`**: ese driver solo sirve a la API de hoy, y sus datos pasan a `redb` antes de que
 esta se retire ([roadmap, 10](s3db-fulldb-roadmap.md#10-formato-y-migración-desde-080)). Además de estar obsoleto, no
-cumple R5 sin trabajo añadido y gasta tres ficheros por cada resto. Abrir o crear una base sobre él tiene que fallar, y
-el error tiene que nombrar la herramienta que pasa los datos a `redb`.
+cumple R5 sin trabajo añadido y gasta tres ficheros por cada resto. Abrir o crear una base sobre él tiene que fallar con
+`Config`, y el error tiene que nombrar `s3db-local-migrate`, que pasa los datos a `redb`.
+
+Mirar el tipo del backend no basta: `as_any` de un decorador devuelve el decorador. El `get` de `FORMAT` con el que
+empiezan abrir y crear lleva una marca local a la tarea, como `before_creating` en `backend.rs`, y `FilesBackend` la
+rechaza al verla. No la ve si un decorador ajeno pasa la llamada a otra tarea, y un driver ajeno que incumpla la tabla
+no se detecta: el motor no lo puede saber.
 
 | # | Requisito | S3, R2, MinIO | `redb` |
 |---|---|---|---|
@@ -85,7 +92,7 @@ el error tiene que nombrar la herramienta que pasa los datos a `redb`.
 | R2 | Sustituir solo si no cambió | `If-Match` en `PUT`, sondeado igual. Solo lo usa el recorte | Transacción |
 | R3 | Tras un `Ok`, y tras un «ya existe», cualquier `get` de cualquier proceso ve el objeto entero | Consistencia fuerte de S3 y de R2 por la API S3; nunca a través de un dominio con caché | Sí |
 | R4 | `Ok` solo si es duradero | El `200` | Commit con durabilidad inmediata, que es la de por defecto |
-| R5 | Lo que devuelve un `get` es duradero | Sí | Por comprobar en F2 |
+| R5 | Lo que devuelve un `get` es duradero | Sí | Sí, leído en `redb` 5.0.1: mientras un commit no está sincronizado, los demás procesos ven el anterior. F2 lo prueba con varios procesos |
 | R6 | Borrar sin condición una clave | Sí | Sí |
 | R7 | Distinguir «no se escribió» de «no se sabe» | Tabla de la sección 5.2 | Sí |
 | R8 | `get` de una clave ausente lo dice, sin confundirla con un fallo | Hace falta `s3:ListBucket`: sin él, S3 contesta `403` | Sí |
@@ -107,11 +114,18 @@ Consecuencias para el código que ya existe:
   `s3/marker.rs`: `put_cas(…, None)` crea encima de una marca, y la posición volvería a quedar libre.
 - **Lecturas con `get_uncached`.** Una caché que recuerde «no existe» para `log/<siguiente>` dejaría al lector parado
   en una base que avanza.
-- **El `PUT` de un registro no pasa por `RetryBackend`.** Para reconocer su escritura compara el cuerpo guardado con el
-  enviado, y un registro ya recortado no se parece. El confirmador hace sus propios reintentos (sección 5.2).
-- Tampoco pasa por `SpooledBackend` ni `WriteCoalescer`.
-- Un `put_cas(…, None)` que pierde hace hoy un `HEAD` de más en S3, por si hay una marca. Con varios escritores, F2
-  debería tener una creación que no lo haga (rendimiento).
+- **El motor no se fía de un `Conflict`, venga de donde venga**: siempre lee la posición (sección 5.1). Recibe un
+  `Arc<dyn Backend>` y no puede saber qué decoradores trae. `RetryBackend` reconoce su escritura comparando el cuerpo
+  guardado con el enviado, y un registro ya recortado no se parece: contesta `Conflict` a quien sí escribió. Con la
+  lectura es correcto, y por eso se admite, aunque no hace falta: el confirmador ya reintenta (sección 5.2).
+- **«No se envió» necesita una marca interna.** El error del cortacircuitos es `Unconfirmed`, igual que «no se sabe».
+  `ThrottledBackend` lo marca, y **`RetryBackend` tiene que quitar la marca si un intento anterior de la misma llamada
+  quedó sin saberse**: hoy devuelve el error del último intento, y ese puede ser el cortacircuitos abierto después de
+  un `PUT` que sí llegó. Sin la marca, el motor lo trata como «no se sabe», que es lo seguro.
+- **Crear en `log/` no busca marcas de borrado.** Un `put_cas(…, None)` que pierde hace hoy un `HEAD` de más en S3. En
+  `log/` no las hay nunca. Además, si ese `HEAD` falla con un `4xx`, el `412` que lo provocó se pierde y el error parece
+  un rechazo definitivo. F2 lo evita con otra marca local a la tarea; un driver que no la vea sigue siendo correcto,
+  salvo por ese error, y más lento.
 
 **El bucket** no puede tener reglas de ciclo de vida que borren objetos, ni otra herramienta que limpie por
 antigüedad: borrar un resto vuelve a abrir su posición.
@@ -119,8 +133,9 @@ antigüedad: borrar un resto vuelve a abrir su posición.
 ## 4. Qué hay dentro
 
 Todo objeto se sella con `Cipher`, con su propia clave como dato autenticado. Los que no son SST ni `blob` llevan
-dentro un mapa MessagePack con nombres de campo, descodificado con `msgpack.rs` (rechaza lo que sobra). Un campo
-desconocido es un error salvo que esta tabla diga lo contrario: quien no entiende un registro no puede aplicarlo.
+dentro un mapa MessagePack con nombres de campo, descodificado con `msgpack.rs`, que rechaza los bytes que sobran
+detrás. Un campo desconocido es un error (`deny_unknown_fields`: `msgpack.rs` no lo comprueba): quien no entiende un
+registro no puede aplicarlo. La codificación exacta está en la [sección 4.6](#46-codificación).
 
 ### 4.1 `FORMAT`
 
@@ -131,12 +146,18 @@ desconocido es un error salvo que esta tabla diga lo contrario: quien no entiend
 | `key_window` | u64 | valor inicial: durante cuántas posiciones se recuerda una clave de idempotencia (sección 6.3) |
 | `retention` | u64 | valor inicial de `K`: durante cuántas posiciones se guarda lo sustituido (sección 9) |
 
+Los dos últimos son 1 como mínimo.
+
 Crear una base:
 
 1. `get FORMAT`. Si está, usarlo.
 2. Si no está, y existe `log/<1>` o hay algo en `ckpt/`: `Corrupt`. Se ha perdido `FORMAT`; crear otro escondería los
    datos.
-3. Crearlo si no existe. Si ya existe, o no se sabe, volver a 1.
+3. Crearlo si no existe. Si ya existe, o no se sabe, volver a 1, con las esperas de la sección 5.7. Tras 8 vueltas,
+   `Unconfirmed`. Un error definitivo del almacén termina en cuanto llega.
+
+Abrir sin crear da `NotFound` en el paso 2 si tampoco hay registro ni punto de control. Quien espera encontrar una base
+tiene que usar esa: con la raíz mal escrita, la otra crea una vacía.
 
 Las opciones que cambian el estado que resulta del registro, como estas dos, tienen que estar aquí, y sus cambios en el
 registro (`Options`, sección 4.4), nunca en la configuración del proceso: dos procesos con valores distintos tendrían
@@ -159,7 +180,7 @@ Cada transacción:
 |---|---|---|
 | `key` | opcional | clave de idempotencia: 16 bytes y, si la creó `s3db`, el LSN en que se creó; una ajena lleva en su lugar la huella de la petición, 16 bytes (sección 6.4) |
 | `writes` | lista | tabla (u32), clave, y valor o borrado. **Una vez por clave**: la última escritura de la transacción |
-| `data` | opcional | si no cabe: nombre de un objeto en formato SST, longitud, SHA-256, y por cada tabla la clave menor, la mayor y el número de filas |
+| `data` | opcional | si no cabe: nombre de un objeto en formato SST, longitud, longitud y SHA-256 de su pie sellado, y por cada tabla la clave menor, la mayor y el número de filas. Entonces `writes` va vacía |
 
 El **orden** de un dato es `(LSN, índice de su transacción en el registro)`. No hace falta un índice por operación,
 porque una transacción escribe cada clave una vez. Esa pareja es también la **versión** de la fila.
@@ -168,8 +189,15 @@ Con `data`, los datos se suben antes que el registro, con respuesta `Ok`, y el r
 claves menor y mayor existe porque los demás escritores necesitan saber qué tocó la transacción para validar las suyas:
 si el rango no se cruza con lo que leyeron, siguen; si se cruza, leen el objeto o dan `Conflict`.
 
-El umbral es un parámetro (partida: 64 KiB por transacción, 1 MiB por registro). Un registro no está sujeto a
-`MAX_OBJECT_BYTES`.
+**El SHA-256 es el del pie, no el del objeto.** Una lectura por rangos no puede comprobar un resumen del objeto entero.
+El pie lleva el de cada bloque (sección 4.7), así que el registro responde de todo sin descargarlo.
+
+**Cuánto cabe.** Una transacción cuyos `writes` codificados pasan de 64 KiB va en `data`. Un registro se cierra al
+llegar a 1 MiB o a 1 000 transacciones: la que no cabe, y las que van detrás, esperan al siguiente, sin adelantarse. La
+primera entra siempre. El resumen de `data` cuenta para el tamaño. Son parámetros de quien escribe, no del formato:
+quien lee admite cualquiera. Un registro no está sujeto a `MAX_OBJECT_BYTES`.
+
+Las escrituras de una tabla que no existe hacen el registro `Corrupt`: pasarlas por alto sería perderlas en silencio.
 
 ### 4.3 Resto
 
@@ -190,10 +218,20 @@ sustituye.
 |---|---|---|---|
 | `Tables` | `from`, `to`, `remove`, `add` | `from` es el `flushed` actual, `from ≤ to <` su propia posición, y todo `remove` está vivo | Las SST `add` entran. Las `remove`, y los objetos `data` de los registros `from+1` a `to`, pasan a retirados en esta posición. `flushed = to`. Una compactación tiene `from = to` |
 | `Candidates` | nombres | siempre | De cada nombre **que nada nombra en esta posición**, nadie lo podrá nombrar después |
-| `Options` | `key_window`, `retention` | siempre | Los valores nuevos rigen desde esta posición |
+| `CreateTable` | `name` | el nombre está libre | La tabla recibe el identificador `next_table`, que sube en uno |
+| `Options` | `key_window`, `retention` | los dos son 1 o más | Los valores nuevos rigen desde esta posición |
 | `Noop` | — | siempre | Ninguno. Ocupa la posición (sección 5.4) |
 
-Los cambios de catálogo (crear tabla o índice) se definen en F2 con la misma forma.
+**Orden dentro de un registro**: primero `edits`, en su orden, y después `txns`. Una transacción puede escribir en una
+tabla creada en el mismo registro. F2 no mezcla: cada registro que escribe lleva transacciones o un solo cambio. Quien
+aplica admite las dos cosas.
+
+**Tablas.** Una fila las nombra por su identificador, un u32 que empieza en 1 y no se usa dos veces. Quien llama usa el
+nombre; si el manejador no lo conoce, sigue la cola una vez, porque pudo crearla otro proceso, y si tampoco está da
+`NotFound` antes de poner nada en la cola. Crear una que ya existe es `Ok`, también si otro proceso ganó la carrera. En
+F2 no se pueden borrar ni renombrar. Los índices llegan en F5, con su propio cambio. La forma del nombre y el máximo de
+tablas los comprueba el autor (sección 4.8), nunca quien aplica: dos versiones con límites distintos tendrían estados
+distintos.
 
 El **autor** comprueba que su cambio vale justo antes de cada intento, contra el estado hasta la posición anterior. Si
 ya no vale, no lo envía. Como leyó todo lo anterior, en un registro correcto no hay cambios que no valgan; quien
@@ -209,7 +247,8 @@ guarda, sin las filas que aún están solo en el registro:
 | `requires`, `database`, `applied` | `applied = n` |
 | `flushed` | `F`: las filas de los registros 1 a `F` están en SST; las de `F+1` en adelante, solo en `log/` |
 | `digest` | SHA-256 de los bytes del registro `n`, para seguir la cadena `previous` |
-| `tables`, `sst` | catálogo; SST vivas con su nivel, tamaño, rango de claves y rango de versiones |
+| `next_table`, `tables` | siguiente identificador de tabla; las que hay, con el suyo |
+| `sst` | SST vivas con su nivel, tamaño, pie, filas, rango de claves y rango de versiones |
 | `retired` | SST y objetos `data` que ya no hacen falta, con la posición en que dejaron de hacerla |
 | `options` | `key_window` y `retention` vigentes |
 | `keys`, `keys_since` | claves de idempotencia recordadas, con la posición y el índice de su transacción y, si son ajenas, su huella; y la posición desde la que están todas |
@@ -221,6 +260,89 @@ después de `F`, así que siempre hay alguno.
 Es función del prefijo del registro y de nada más: dos procesos que calculen el de `n` obtienen el mismo contenido
 (los bytes sellados difieren por el nonce).
 
+### 4.6 Codificación
+
+Estructuras: mapa con los campos en el orden de esta tabla. `bin` es el tipo binario de MessagePack, no una lista de
+números (que es lo que hace `serde` con un `Vec<u8>`), y se rechaza la lista. Los de 16 y 32 bytes tienen esa longitud
+exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fija.
+
+| Objeto | Campos |
+|---|---|
+| `FORMAT` | `format` u32, `database` bin 16, `key_window` u64, `retention` u64 |
+| Registro | `requires` u32, `database` bin 16, `lsn` u64, `id` bin 16, `previous` bin 32, `txns`, `edits` |
+| Transacción | `key` opcional, `writes`: lista de `[tabla u32, clave bin, valor bin o nil]`, `data` opcional |
+| Clave de idempotencia | `{own: {id bin 16, created u64}}` o `{client: {id bin 16, request bin 16}}` |
+| `data` | `name` texto, `bytes` u64, `footer` u32, `digest` bin 32, `tables`: lista de `[tabla, menor, mayor, filas u64]` |
+| SST | `name` texto, `level` u8, `bytes` u64, `footer` u32, `digest` bin 32, `rows` u64, `min` y `max` `[tabla, clave]`, `oldest` y `newest` `[LSN, índice u32]` |
+| Cambio | `{tables: {from, to, remove: [nombre], add: [SST]}}`, `{candidates: {names}}`, `{create_table: {name}}`, `{options: {key_window, retention}}` o el texto `noop` |
+| Punto de control | `requires`, `database`, `applied`, `flushed`, `digest` bin 32, `next_table` u32, `tables`: lista de `{id, name}`, `sst`: lista de SST, `retired`: lista de `{name, at u64}`, `options: {key_window, retention}`, `keys_since` u64, `keys`: lista de `{at: [LSN, índice], key}` |
+| Resto, parte sellada | `database` bin 16, `lsn` u64, `id` bin 16 |
+
+- **Orden de las listas**, estricto y sin repetidos: `writes` y `data.tables` por tabla y clave; `tables` por
+  identificador; `sst` por nivel y nombre; `retired` por posición y nombre; `keys` por `at`; `remove` y `names` por
+  nombre. Las claves se comparan byte a byte. Quien lee da `Corrupt` si no se cumple.
+- **«El mismo contenido»** de dos puntos de control (sección 8.2) es que lo que hay dentro del sello, una vez abierto,
+  sea igual byte a byte. Por eso importan el orden y que los enteros vayan en su forma más corta, como los escribe
+  `rmp-serde`.
+- **Qué va en el dato autenticado**: la clave del objeto; en un resto, la clave y `#remnant`; en las SST, sección 4.7.
+- **Compresión**: `CompressionStrategy::None` en `FORMAT`, registros y restos; `auto(4096)` en puntos de control y SST.
+  La cabecera del sello dice cuál se usó, así que se puede cambiar sin tocar el formato.
+
+**Un formato más nuevo se reconoce antes de descodificar.** Primero se leen solo `requires`, `database`, `lsn`, `id` y
+`previous` de un registro (`requires` y `database` de un punto de control, `format` y `database` de `FORMAT`), pasando
+por alto lo demás; ninguna versión futura puede cambiarlos de nombre ni de tipo. Si `requires` es mayor que la versión
+conocida, `Config`. Solo después se descodifica entero y en estricto. Al revés, un campo nuevo parecería daño. Añadir un
+campo obliga a subir `requires`; F2 escribe 1.
+
+### 4.7 Formato SST
+
+Es el encuadre de `lsm/sstable.rs`, con otras filas. Lo usan las SST y los objetos `data`.
+
+```
+bloque i   longitud del sellado (u32, little endian) ‖ sellado(clave#block<i>, filas)
+…
+pie        sellado(clave#footer, longitud del filtro (u32, little endian) ‖ filtro ‖ índice)
+final      longitud del pie sellado (u64, little endian), 8 bytes
+```
+
+- **Filas** de un bloque: lista MessagePack de `[tabla u32, clave bin, LSN u64, índice u32, valor bin o nil]`. `nil` es
+  un borrado; un valor vacío no lo es.
+- **Orden**: por tabla, clave y versión, la versión de mayor a menor. El formato admite varias versiones de una clave,
+  que F4 necesita para el historial; F2 escribe una sola, la última hasta `to`. Un lector se queda con la mayor que no
+  pase de su instantánea.
+- **Índice**: mapa con `format` u32 (1), `database` bin 16, `rows` u64 y `blocks`, lista de `{first: [tabla, clave],
+  last: [tabla, clave], offset u64, len u32, digest bin 32}`. `offset` y `len` son los del sellado, sin su longitud
+  delante; `digest` es el SHA-256 de esos bytes. Los numera `i` desde 0. Las versiones de una clave pueden seguir en el
+  bloque siguiente.
+- **Filtro**: el Bloom de `lsm/bloom.rs`, con su marca, sobre la tabla en 4 bytes big endian y la clave detrás. Aquí un
+  filtro sin marca es `Corrupt`: ninguna SST de este motor es anterior a ella.
+- **Tamaños**, parámetros de quien escribe: un bloque se cierra al llegar a 64 KiB de claves y valores, y una fila mayor
+  va sola; una SST, a 64 MiB, siempre entre dos claves. Un vaciado puede dar varias. Una SST no puede estar vacía.
+- **Leer una clave**: `get_range` del pie con `bytes` y `footer`, que da el estado; comprobar su `digest`; mirar el
+  filtro; `get_range` del bloque y comprobar el suyo. El pie se guarda en memoria. Todo lo que no cuadre, `Corrupt`.
+- **Objetos `data`**: el objeto se sube antes de saber su posición, así que LSN e índice van a 0 en todas sus filas, y
+  valen los de la transacción que lo nombra. Una SST con un LSN 0 es `Corrupt`, y un `data` con otro que 0, también. No
+  entra entero en memoria: se lee como una SST más, y el vaciado copia sus filas ya con su versión.
+- **Niveles**: un vaciado añade en el 0, donde los rangos se pueden solapar. Los demás son de F4.
+
+### 4.8 Límites
+
+Se comprueban **al aceptar** una operación, y dan `InvalidInput` sin escribir nada. No se comprueban al leer: así se
+pueden subir después sin que una versión anterior tome por daño lo que escribe otra.
+
+| Qué | Límite |
+|---|---|
+| Nombre de tabla | de 1 a 64 caracteres `[A-Za-z0-9_-]`; distingue mayúsculas |
+| Tablas de una base | 4 096 |
+| Clave de una fila | de 1 a 1 024 bytes cualesquiera |
+| Valor | de 0 bytes a 1 MiB |
+| Transacción | 16 MiB sumando claves y valores, y 10 000 escrituras y condiciones |
+| Transacción sin escrituras | no se admite en F2 |
+| Cola de un manejador | 64 MiB y 10 000 transacciones, contando la que está en vuelo. Configurable, no por debajo de 16 MiB |
+
+Llena la cola, quien llama espera sitio hasta su plazo y entonces recibe `Overloaded`. La cola y la espera para llenar
+un lote son opciones del proceso, no de la base: no cambian el estado que resulta del registro (sección 4.1).
+
 ## 5. Escribir
 
 Cada proceso tiene un confirmador por base, con el estado hasta `n`, el último registro que conoce, y **a lo sumo un
@@ -229,7 +351,7 @@ registro en vuelo**, siempre para `n+1`.
 ### 5.1 El ciclo
 
 ```
-con las transacciones de la cola, hasta llenar un lote o agotar la espera:
+con las transacciones de la cola, hasta llenar un lote o agotar la espera (5 ms de partida, configurable):
   1. validar cada una contra el estado en n Y contra las anteriores del mismo lote  (sección 6)
   2. registro R = {id nuevo, lsn n+1, previous, transacciones que valen}; sellarlo y guardar esos bytes
   3. crear log/<n+1> con esos bytes, si no existe
@@ -238,7 +360,7 @@ con las transacciones de la cola, hasta llenar un lote o agotar la espera:
   4. get log/<n+1>
        no está             → esperar y volver a 3, con LOS MISMOS bytes
        error               → esperar y repetir 4
-       registro con id de R, o resto con id de R → 6
+       los bytes enviados, registro con id de R, o resto con id de R → 6
        registro de otro    → 5
        resto de otro       → sección 5.3
   5. aplicar el registro ajeno (n pasa a n+1); retirar del lote lo que diga la sección 5.4;
@@ -254,6 +376,8 @@ con las transacciones de la cola, hasta llenar un lote o agotar la espera:
 - **El lote se valida contra sí mismo.** Dos transacciones del mismo registro que leyeron la misma fila y la
   escriben chocan igual que si fueran de procesos distintos.
 - Al perder se revalida **todo** lo que lee o tiene condición.
+- **La cola es estricta**: nada adelanta a lo que llegó antes. Si la primera transacción espera una lectura (sección 6),
+  las demás esperan con ella, y las que perdieron una posición vuelven delante, en su orden.
 
 ### 5.2 Qué significa cada respuesta a la creación
 
@@ -262,10 +386,11 @@ con las transacciones de la cola, hasta llenar un lote o agotar la espera:
 | `200` | Escrito | Paso 6 |
 | `412` | No escrito, pero otro intento pudo serlo | Paso 4 |
 | `409`, `429`, `408`, `5xx`, sin respuesta, conexión cortada | No se sabe | Paso 4 y repetir con retardo creciente |
-| Otro `4xx`, `501` | No escrito | Si **ningún** intento anterior de estos bytes quedó sin saberse: error definitivo a todo el lote. Si alguno quedó, paso 4 |
-| No se llegó a enviar (cortacircuitos, driver que lo rechaza) | No escrito | Como la anterior |
+| Otro `4xx`, `501` (`backend::is_permanent`) | No escrito | Si **ningún** intento anterior de estos bytes quedó sin saberse: `Refused`, definitivo, a todo el lote. Si alguno quedó, paso 4 |
+| No se llegó a enviar, con la marca de la sección 3 | No escrito | Como la anterior, con `Unavailable` |
 
 Un `503 Slow Down` se trata como «no se sabe», aunque S3 no suela aplicar lo que rechaza así: cuesta un `get`.
+Todo error que no lleve una de las dos marcas es «no se sabe».
 
 ### 5.3 Quedarse atrás del recorte
 
@@ -283,7 +408,8 @@ El confirmador encuentra en `n+1` el resto de otro. Los registros que se saltó 
 
 Al agotarse su plazo:
 
-- Si su transacción estaba en la cola: `Unavailable`, definitivo. Se retira.
+- Si su transacción estaba en la cola: `Unavailable`, definitivo. Se retira. También si estuvo en un registro que perdió
+  su posición y espera al siguiente: aquel ya no puede escribirse. Está en vuelo desde que se envía el primer `PUT`.
 - Si va en el registro en vuelo: `Unknown { lsn, record }`, con el LSN `n+1` y el `id`. El confirmador sigue con el
   ciclo. Si pierde `n+1`, **esa transacción no pasa a la posición siguiente**: se retira del lote.
 
@@ -294,20 +420,74 @@ ya podría haberla repetido.
 resto), se escribió; si tiene otro, no se escribió ni se escribirá; si no hay nada, aún puede llegar. Quien necesite
 cerrarlo confirma un `Noop`: al ocupar la posición, la pregunta queda contestada.
 
+Para eso, el proceso que pregunta tiene que haber llegado a `lsn − 1`. Si la cola termina antes, `Corrupt`: quien lo
+intentó había leído hasta ahí. Un resto que no se puede abrir deja la respuesta en `Unknown`. `lsn` y `record` tienen
+que poder guardarse y volver a construirse, o no se podría preguntar desde otro proceso.
+
+**Soltar el futuro de un commit** es dejar de esperar sin leer la respuesta: en la cola, se retira; en vuelo, sigue su
+curso y no pasa a otra posición. El confirmador corre en su propia tarea, así que nadie se lo lleva por delante.
+
 ### 5.5 Muerte del proceso
 
 No hay nada que recuperar. Un `PUT` en vuelo llega o no; si llega, es un commit válido en su posición. El proceso nuevo
 abre la base (sección 7.1) y sigue. Los objetos subidos y no nombrados los recoge la sección 9.
 
+Soltar el último manejador es lo mismo: el confirmador para y un `PUT` en vuelo llega o no. Si el confirmador muere solo
+(su ejecutor se apaga), quien espera recibe `Unknown` si su transacción estaba en vuelo, con `lsn` y `record`, y
+`Unavailable` si no.
+
+### 5.6 Cuándo deja de insistir el confirmador
+
+El ciclo no puede ser infinito, y tampoco puede dar por fallido lo que no sabe. Con `R` enviado y sin resolver, la
+posición está **en duda**.
+
+| Qué encuentra en el paso 4 | Las del lote en vuelo | Las de la cola | Después |
+|---|---|---|---|
+| Un error pasajero | Esperan a su plazo | Esperan a su plazo | Repite, sección 5.7 |
+| Un error definitivo (credencial revocada) | `Unknown`, ya | `Refused`: no se enviaron | En duda |
+| Un objeto que no abre, y no son los bytes enviados | `Unknown`, ya | `Corrupt` | En duda |
+| Un registro de otro `id` con `requires` más nuevo | `Config`, definitivo: la posición es de otro | `Config` | Resuelto, pero no puede seguir |
+| Un registro de otro `id`, dañado o que rompe la cadena | `Corrupt`, definitivo, por lo mismo | `Corrupt` | Igual |
+| Un resto que no abre | `Unknown` | Siguen por la sección 5.3 | Resuelto |
+
+- **En duda, sin nadie esperando, se para.** No sigue pidiendo al almacén por su cuenta. La siguiente llamada que
+  necesite el registro (`commit`, lectura al día, vaciado, aclarar un `Unknown`) empieza por el paso 4, con los mismos
+  bytes. Nunca se propone otro registro para una posición en duda: habría que reconocer dos `id`.
+- **Los errores no se quedan pegados al manejador.** Cada llamada vuelve a leer, y si el almacén ya contesta, sigue. Las
+  lecturas sobre la instantánea que ya se tiene funcionan mientras tanto.
+- Una transacción a la que se contestó `Unknown` no pasa a otra posición, sea cual sea el motivo (sección 5.4).
+
+### 5.7 Esperas
+
+Retardo aleatorio entre 0 y un máximo que empieza en 50 ms y se dobla hasta 3,2 s (`full_jitter_backoff`, con el
+exponente limitado a 6; `cas_backoff` se queda en 1,3 s, poco para un almacén que limita el ritmo). Se aplica a:
+
+- **El confirmador**, entre intentos sobre la misma posición. El primer `get` tras un `PUT` sin respuesta va sin espera.
+  No hay número máximo: lo acota el plazo de quien espera. Al ganar o perder la posición, vuelve a empezar.
+- **Volver al paso 2 al abrir** (sección 7.1): 8 vueltas, como mucho.
+- **Subir una SST o un objeto `data`**: 5 intentos, cada uno **con otro nombre**. Uno sin respuesta puede llegar tarde;
+  no lo nombra nadie y es un abandonado más (sección 9). Agotados, `Unavailable`.
+
+Perder una posición no espera: algún otro ha avanzado.
+
 ## 6. Validar
 
-El estado conoce, para cada clave, la versión de su última escritura.
+El estado conoce, para cada clave, la versión de su última escritura. **Tras un vaciado eso no está en memoria**: hay
+que leerlo de las SST, y la lectura puede tardar y fallar.
+
+- Se hace antes de construir `R`, nunca con `R` en vuelo. La cola es estricta, así que las de detrás esperan.
+- Lo leído vale para `n`; al aplicar cada registro posterior se corrige con sus escrituras. Revalidar no lee otra vez.
+- Un error pasajero se repite (sección 5.7) hasta el plazo: `Unavailable`. Uno definitivo es `Refused`, y una SST dañada
+  o que falta, `Corrupt`. Los tres son definitivos, porque la transacción no se ha enviado, y solo afectan a ella.
+- Una condición sobre un objeto `data` de otra transacción aún sin vaciar se comprueba igual, leyéndolo.
 
 ### 6.1 Conflictos
 
 Para una transacción con instantánea `s` que iría en la posición `p`:
 
-- **Condición** (crear si no existe, sustituir la versión `v`): se comprueba contra el estado justo antes de ella.
+- **Condición** (crear si no existe, sustituir la versión `v`): se comprueba contra el estado justo antes de ella. Una
+  fila borrada no existe: crear vale, y sustituir la versión del borrado es `Conflict`. Se puede poner sobre una clave
+  que la transacción no escribe.
 - **Serializable**: ninguna clave ni rango que leyó lo escribió nadie en `(s, p)`, incluidas las anteriores del lote.
   Leer una clave ausente cuenta como leerla. Un recorrido cuenta como el rango pedido, no como las filas que dio.
 - **Instantánea**: ninguna clave **que escribe habiéndola leído** la escribió nadie en `(s, p)`.
@@ -315,6 +495,10 @@ Para una transacción con instantánea `s` que iría en la posición `p`:
 
 Una transacción que solo lee no va al registro. Es serializable, en la posición de su instantánea; para que además vea
 lo último, tiene que empezar con una lectura al día (sección 7.3).
+
+**Para F3 y F4.** Comprobar qué se escribió en `(s, p)` exige que esas versiones sigan ahí. Una transacción con
+instantánea `s < n − K`, siendo `K` la retención vigente, recibe `SnapshotTooOld` al confirmar, y la compactación no
+puede quitar un borrado ni una versión sustituida en una posición mayor que `n − K`. En F2 no hay ni lo uno ni lo otro.
 
 ### 6.2 Sesiones ordenadas
 
@@ -435,14 +619,14 @@ Cómo se valida el texto del cliente y se reduce a 16 bytes se fija en F3.
 2. Listar `ckpt/` y tomar el mayor, `C`. Si no hay, `C = 0`, con el estado vacío.
 3. `get ckpt/<C>`. Si ya no está, volver a 2.
 4. Leer los registros `flushed+1` a `C`, en paralelo. Un resto entre ellos dice que hay otro punto de control más nuevo:
-   volver a 2. Un hueco: `Corrupt`. Comprobar la cadena `previous` hasta `digest`.
+   volver a 2. Un hueco: `Corrupt`. Comprobar la cadena `previous` hasta `digest`. Hasta 16 lecturas a la vez.
 5. Desde `C+1`, leer y aplicar hasta la primera posición que no está. Un resto: volver a 2.
 6. Listar una clave de `log/` detrás de esa posición. Si hay alguna y la posición sigue vacía, falta un registro:
    `Corrupt`.
 
-Volver a 2 tiene que dar un punto de control mayor que el anterior. Si no lo da (repetido con espera unas cuantas
-veces), `Corrupt`: hay un resto que nada cubre, o el listado esconde claves. Así, una base cuyo listado no enseña nada
-acaba en un error y no en una base vacía, porque `log/<1>` es un resto.
+Volver a 2 tiene que dar un punto de control mayor que el anterior. Si no lo da en 8 vueltas (sección 5.7), `Corrupt`:
+hay un resto que nada cubre, o el listado esconde claves. Así, una base cuyo listado no enseña nada acaba en un error y
+no en una base vacía, porque `log/<1>` es un resto.
 
 ### 7.2 Seguir la cola
 
@@ -455,6 +639,9 @@ Con el estado en `n`, `get log/<n+1>`:
 
 **Un resto no es un registro vacío**, y un hueco no es un resto: el primero obliga a volver a un punto de control.
 
+**En F2 nadie sigue la cola en segundo plano.** El estado de un manejador avanza cuando confirma, cuando lee al día, y
+con el mantenimiento o al aclarar un `Unknown`. Un seguimiento continuo llegará con `subscribe` (F6).
+
 ### 7.3 Instantáneas
 
 - **Seguida**: el estado que el proceso tenga. Sin peticiones.
@@ -464,8 +651,15 @@ Con el estado en `n`, `get log/<n+1>`:
 Una instantánea es una copia del estado: nombra sus SST y tiene en memoria las filas de los registros `flushed+1` a
 `n`. Se lee mezclando las dos cosas, y de cada clave vale la versión mayor.
 
-**Un objeto que falta es `SnapshotTooOld`**, nunca una SST vacía. Solo puede faltar porque un registro posterior lo
-retiró, así que al leer la cola siempre hay algo después de `n`. Si no lo hay, el objeto se perdió: `Corrupt`.
+**Un objeto que falta es un error**, nunca una SST vacía. Para saber cuál, se sigue la cola **después** de ver que
+falta, y se mira el estado nuevo:
+
+- Ya no está entre los vivos ni en `retired`: lo borró la limpieza. `SnapshotTooOld`.
+- Sigue ahí: nadie podía borrarlo. `Corrupt`.
+
+No basta con que el registro haya avanzado: una base con escrituras avanza siempre, y un objeto perdido parecería una
+lectura atrasada que conviene repetir. En F2 no se borra ningún objeto, así que siempre es `Corrupt`. «Falta» es
+`NotFound` de `get_range`; cualquier otro error es de la lectura.
 
 ## 8. Vaciar, guardar puntos de control y recortar
 
@@ -478,6 +672,10 @@ Con el estado en `n`: subir como SST las filas de los registros `flushed+1` a `t
 confirmar `Tables { from: flushed, to, … }` por el ciclo de la sección 5. Si al perder una posición `flushed` cambió, o
 el objeto subido es candidato (sección 9), se abandona.
 
+Se sube fuera del confirmador, que solo recibe el cambio ya preparado y comprueba si vale antes de cada intento. Sin
+nada que vaciar no escribe. Mientras nadie vacíe, las filas de los registros se acumulan en memoria y abrir los lee
+todos: el freno de la [sección 9.1 del roadmap](s3db-fulldb-roadmap.md#91-contrapresión) es de F4.
+
 ### 8.2 Punto de control
 
 Con el estado en `n`: crear `ckpt/<n>` si no existe. Es **almacenado** cuando la respuesta es `200`, o cuando un `get`
@@ -487,15 +685,18 @@ Uno que llega tarde, cuando ya se borró, no hace daño: quien lo cargue encuent
 
 ### 8.3 Recortar
 
-Solo con un punto de control **almacenado** `C`, y en este orden:
+Solo con un punto de control **almacenado** `C`, y en este orden. En la práctica, el último que este manejador creó,
+comparó con el suyo o cargó al abrir; sin ninguno, no se recorta.
 
 1. Para cada LSN `m ≤ flushed(C)` que aún sea un registro: sustituirlo por su resto con `If-Match` del etag leído. Si
-   no coincide, otro lo recortó.
+   no coincide, se vuelve a leer: tiene que ser ya un resto. Si es un registro o no hay nada, `Corrupt`, y se para.
 2. Borrar los puntos de control anteriores a `C`. **El más nuevo no se borra nunca.**
 
-El orden entre los `m` da igual para la corrección. De menor a mayor, y anotando hasta dónde se llegó, el siguiente
-proceso encuentra dónde seguir con una búsqueda por bisección. Dejar los últimos registros sin recortar evita que los
-procesos lentos tengan que volver a un punto de control (rendimiento).
+El orden entre los `m` da igual para la corrección. Se recorta de menor a mayor, en tandas de 16 a la vez, sin empezar
+una hasta que la anterior son todo restos. El siguiente proceso encuentra dónde seguir con una búsqueda por bisección y
+retrocede 16, porque la última tanda pudo quedar a medias. Una petición muy atrasada puede dejar un resto suelto más
+allá; en el peor caso queda algún registro sin recortar, que solo ocupa sitio. Dejar los últimos registros sin recortar
+evita que los procesos lentos tengan que volver a un punto de control (rendimiento).
 
 Los restos se dejan en todos los drivers, también en `redb`, donde una transacción permitiría borrar sin dejar nada.
 Ese segundo mecanismo de recorte solo se plantea después de medir lo que cuestan los restos.
@@ -508,6 +709,10 @@ de `m`, que la posición sea un registro. Por eso no importa cuánto se retrase 
 **Regla N.** Un registro solo puede nombrar un objeto que esté vivo en el estado anterior, o que subió su propio autor,
 no nombró nunca, y no ha salido en ningún `Candidates` desde que lo subió, habiendo leído el autor todos los registros
 desde entonces.
+
+El estado no guarda los candidatos. Los apunta cada escritor mientras lee registros, y solo si tiene subidas sin
+nombrar; quien salta a un punto de control no los ha visto, y por eso las olvida (sección 5.3). **F2 aplica `Candidates`
+y cumple la regla N, pero no escribe ninguno ni borra objetos**: eso es F4.
 
 - **Retirados.** Un objeto entra en `retired` en la posición `m` en que deja de hacer falta. Sale de la lista al
   aplicar la posición `m + K`, siendo `K` la retención (D11, abierta), y quien aplica ese registro haciendo
@@ -531,12 +736,19 @@ subida larga. En una base parada no avanza, y lo abandonado espera.
 | `Conflict`, `Aborted` | No | No | `Conflict` |
 | `InvalidInput` | No | No | `InvalidInput` |
 | `Overloaded` | No | No | `Overloaded` |
-| `Unavailable` | No | No | falta: `Unconfirmed` abarca también lo que no se sabe |
+| `Unavailable` | No | No | falta: `Unconfirmed` abarca también lo que no se sabe. Se añade |
+| `Refused`: el almacén lo rechaza y lo volverá a rechazar | No | No | `Refused` |
+| `Config`: base de un formato más nuevo, o sobre `files` | No | No | `Config` |
+| `NotFound`: no hay esa base o esa tabla | No | No | `NotFound` |
 | `KeyTooOld` | Este intento, no. Uno anterior, no se sabe | No | falta |
 | `KeyReused { lsn }` | Este intento, no. En `lsn` está otra petición con la misma clave | No | falta: `InvalidInput` y `Conflict` no lo distinguen |
 | `Unknown { lsn, record }` | No se sabe | Solo en `lsn` | `Unconfirmed` |
 | `SnapshotTooOld` | — | — | `Conflict` |
 | `Corrupt` | No | No | `Corrupt` |
+
+Son `anyhow::Error`, como en el resto de la biblioteca, y se distinguen con `ErrorKind::of`. `Unknown` es además un tipo
+que se saca con `downcast_ref`, porque hacen falta sus dos datos; no puede quedar debajo de `ErrorKind::tag`, que lo
+taparía. Ningún error lleva claves de fila ni valores.
 
 ## 11. Lo que detecta y lo que no
 
@@ -547,6 +759,15 @@ subida larga. En una base parada no avanza, y lo abandonado espera.
   crear una base nueva con otro `database`, o un proceso que siguiera abierto escribiría detrás de un estado que ya no
   existe.
 - **Un objeto cambiado** no abre, con cifrado. Sin cifrado, `previous` detecta un registro cambiado si hay otro detrás.
+  Una SST o un `data` cambiados se detectan también sin cifrado, por los `digest`, mientras el registro o el punto de
+  control que los nombra sea de fiar.
+
+**La rotación de claves de hoy no sirve aquí.** `key_rotation::reencrypt` recorre el bucket entero y vuelve a sellar
+cada objeto en su sitio. Eso cambia los bytes de los registros y rompe la cadena `previous`: la base no se podría abrir.
+Hasta que F7 rote de otra forma, `reencrypt`, y la reescritura a un formato actual que comparte su recorrido, se niegan
+(`Refused`) **antes de escribir nada** si el listado tiene alguna clave con la forma `<raíz>/log/<16 dígitos>/<4
+dígitos>`. `forget_key` no necesita cambios: ya se niega si algo sigue sellado con la clave o no se puede leer, y un
+resto cuenta como lo segundo.
 
 ## 12. Coste
 
@@ -652,6 +873,7 @@ procesos o de commits. Además:
 - La retención `K` mayor que cero y la lista `retired`: con cero, un objeto se puede borrar en cuanto deja de hacer
   falta.
 - El resto que no se puede abrir (4.3), `Noop` y la compactación entre niveles.
+- Las tablas y sus identificadores, y las paradas de la sección 5.6: que el confirmador espere en duda y siga después.
 - Cambiar `key_window` con la base en marcha, y que coincidan las huellas de dos peticiones distintas (6.4).
 - Que una clave propia la repita un proceso distinto del que la creó. Las ajenas sí llegan a varios.
 - Las subidas de objetos son un solo paso. Una que llega tarde solo deja un objeto que nadie nombra.
@@ -690,24 +912,51 @@ procesos o de commits. Además:
 17. **5.4, dónde se guardan las claves de idempotencia.** «Como fila de una tabla de sistema, creada con la condición de
     no existir» no sirve para olvidarlas por distancia, ni para distinguir una repetición (`Ok`) de otra petición con
     la misma clave (`KeyReused`): las dos serían la misma condición rota. Van en el estado, en `keys`.
+18. **5.7, seguir la cola «en segundo plano».** En F2 no hay ninguna tarea que lo haga (sección 7.2).
+19. **13, el reparto entre F2 y F4.** El recorte del registro pasa a F2: sin él no se puede probar de verdad al escritor
+    que se queda atrás (G6 y sección 5.3). La compactación, el borrado de objetos y la contrapresión siguen en F4.
 
 ## 15. Preguntas para el dueño
 
-1. **`key_window`.** ¿Qué valor inicial? Cuanto mayor, más tarde se puede repetir una transacción y más grande es el
-   punto de control. Es también toda la protección de una clave de idempotencia ajena. Se puede cambiar después.
-   Conviene decidirlo con la retención (D11).
-2. **La petición, como parámetro obligatorio.** Para dar error cuando una clave ajena llega con otro contenido, la
-   aplicación tiene que entregar también los bytes de la petición (sección 6.4). ¿Vale esa interfaz? La alternativa,
-   resumir lo que se escribe, no le pide nada, pero da un error falso al repetir cualquier petición cuyo resultado
-   dependa de lo que se leyó.
+### Pendiente de confirmar por el dueño
 
-Contestadas el 2026-12-29 (sección 1): restos en todos los drivers, `files` fuera del motor nuevo y migrado a `redb`,
-claves ajenas admitidas, y error si se repiten con otro contenido.
+Son las elecciones hechas para poder implementar F2 que se ven desde fuera. Cada una es la opción más fácil de cambiar
+después, y todas se pueden cambiar sin coste hasta publicar la 0.9.0. Conviene contestarlas antes de integrar los pasos
+S1 y S2 del [plan](s3db-f2-plan.md).
+
+| # | Elección | Por qué, y qué otra cosa se podría hacer |
+|---|---|---|
+| P1 | El módulo se llama `s3db::db`, y el tipo principal, `Database`. No se reexportan en la raíz | `lsm::Table` sigue existiendo en la 0.9.0 |
+| P2 | Claves y valores son bytes, sin capa de tipos | Una capa con `serde` se puede poner encima; quitarla, no |
+| P3 | El plazo es un argumento obligatorio de lo que confirma: `commit`, `create_table`, `flush` y `settle` | Un valor por defecto en el manejador esconde cuándo sale `Unknown` |
+| P4 | Se añade `ErrorKind::Unavailable`, y `Unknown` se saca con `downcast_ref`. Se puede reconstruir a partir de sus dos datos | Un `enum` propio de resultados sería más explícito, y distinto del resto de la biblioteca |
+| P5 | El mantenimiento son tres llamadas: `flush`, `checkpoint` y `trim` | Una sola, `maintain`, se puede añadir encima |
+| P6 | Se abre con `Arc<dyn Backend>`, con los decoradores que traiga. Con `files` debajo, `Config` | Exigir el driver desnudo quitaría la caché y las métricas |
+| P7 | Los límites de la [sección 4.8](#48-límites): clave de 1 KiB, valor de 1 MiB, transacción de 16 MiB y 10 000 operaciones, 4 096 tablas | Subirlos no rompe a nadie; bajarlos, sí |
+| P8 | La cola (64 MiB, 10 000 transacciones) y la espera del lote (5 ms) son opciones del proceso, con esos valores por defecto | Dependen del almacén y del tráfico, y no afectan al formato |
+| P9 | `create_table` de una que ya existe es `Ok` | Repetirlo tras un `Unknown` no da un error falso |
+| P10 | Una condición «no existe» se cumple sobre una fila borrada | Es lo que hace la API de hoy con una entrada borrada |
+| P11 | Al crear una base hay que dar `key_window` y `retention`; no hay valor por defecto | Ver la pregunta siguiente |
+| P12 | `reencrypt` se niega en un bucket con una base del motor nuevo, hasta F7 | Saltarse sus objetos dejaría creer que la rotación terminó |
+| P13 | El recorte del registro se adelanta de F4 a F2 | Dejarlo en F4 deja sin probar la parte más delicada |
+
+### Pregunta abierta
+
+**`key_window` y retención (D11).** ¿Qué valores iniciales? Cuanto mayor `key_window`, más tarde se puede repetir una
+transacción y más grande es el punto de control. Es también toda la protección de una clave de idempotencia ajena. Se
+pueden cambiar después. No bloquea F2 (P11); hace falta antes de publicar.
+
+### Contestadas
+
+El 2026-12-29 (sección 1): restos en todos los drivers, `files` fuera del motor nuevo y migrado a `redb`, claves ajenas
+admitidas, error si se repiten con otro contenido, la petición como parámetro obligatorio con una clave ajena
+(sección 6.4), y D10, módulo nuevo.
 
 ## 16. Lo que no se ha comprobado
 
 - F0 no ha terminado al escribir esto. El protocolo no depende de sus medidas, pero sí su rendimiento: si R2 cuenta los
   intentos fallidos contra su límite por clave, los que pierden una posición recibirán `429` en vez de `412`. Es
   correcto, y lento.
-- R5 en `redb` con varios procesos.
+- R5 en `redb` con varios procesos: leído en su código, sin probar.
+- Los tamaños de bloque, de SST, de lote y las esperas: son puntos de partida, sin medir.
 - Los tamaños y costes de la sección 12.

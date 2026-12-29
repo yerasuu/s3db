@@ -876,9 +876,9 @@ en `rtx`.
 |---|---|---|---|
 | F0 | Medidas en S3 y R2 reales (latencias de `PUT`, `GET`, creación condicional; comportamiento de R2 cuando varios compiten por una clave). Arreglos que no esperan (sección 14) | — | P |
 | F1 ✅ | [Especificación](s3db-commit-log.md) del protocolo y modelo verificable: commit, carrera, resultado desconocido, recorte con restos, candidatos a borrar, puntos de control, lector | F0 | M |
-| F2 | Núcleo: formato, confirmador con commit en grupo, seguimiento de la cola, puntos de control, lecturas por instantánea, tablas clave-valor con secuencia por fila. Durabilidad antes de confirmar | F1 | G |
+| F2 | Núcleo ([plan](s3db-f2-plan.md)): formato, confirmador con commit en grupo, seguimiento de la cola, puntos de control, recorte del registro, lecturas por instantánea, tablas clave-valor con secuencia por fila. Durabilidad antes de confirmar | F1 | G |
 | F3 | Transacciones entre tablas, validación, niveles de aislamiento, claves de idempotencia, sesiones ordenadas | F2 | M |
-| F4 | Compactación por niveles en flujo, recorte del registro, borrado sin relojes, retención de historial, contrapresión | F2 | G |
+| F4 | Compactación por niveles en flujo, borrado sin relojes, retención de historial, contrapresión | F2 | G |
 | F5 | Índices secundarios en la misma transacción, creación en línea, comprobador | F3 | M |
 | F6 | Recorridos en flujo, paginación, proyección, agregados, `subscribe` | F2 (F4 para rendimiento) | M |
 | F7 | Colecciones, historial, TTL, blobs, copias de seguridad y rotación de claves sobre el motor nuevo. Herramienta de migración desde 0.8.0, sobre `s3`, `r2` y `redb`; de `files` se pasa antes a `redb` (sección 10) | F3, F4, F5 | XG |
@@ -937,6 +937,7 @@ Tomadas:
 | D5 | (a) `Collection` se reimplementa sobre el motor nuevo. Es la única implementación que queda: la de hoy se retira con su API |
 | D8 | (a) Restos permanentes, pequeños, al recortar el registro |
 | D9 | (a) Un modelo en Rust dentro del repositorio, que corre en CI |
+| D10 | (a) Módulo nuevo en la 0.9.0; la API de hoy, obsoleta y retirada en la 0.10.0 |
 
 Y el 2026-12-29, sobre preguntas de la especificación:
 
@@ -947,7 +948,7 @@ Y el 2026-12-29, sobre preguntas de la especificación:
 - Se aceptan claves de idempotencia de los clientes de la aplicación, con garantía más débil. Repetir una con otro
   contenido, mientras se recuerda, es un error y no se pasa por alto.
 
-Siguen abiertas D6, D7, D10, D11 y D12, y las
+Siguen abiertas D6, D7, D11 y D12, y las
 [preguntas de la especificación](s3db-commit-log.md#15-preguntas-para-el-dueño). La tabla conserva las opciones que
 había en cada una:
 
