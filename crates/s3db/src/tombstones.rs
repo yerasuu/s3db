@@ -67,7 +67,7 @@ use crate::backend::{Backend, Cas, is_permanent, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone};
-use crate::error::is_corrupt;
+use crate::error::{is_corrupt, of_record};
 use crate::migrate::digest;
 use crate::naming::validate_path;
 use crate::payload::{delete_confirmed, delete_unchanged, encode, list_all_keys, put_json};
@@ -225,6 +225,11 @@ impl Filed {
     ///
     /// A shared key may be another delete's by now, if a release up to v0.7.1 still
     /// writes to the bucket: that one stays, and it is `false` too.
+    ///
+    /// # Errors
+    ///
+    /// Also if a later release has written it since it was read. It stays then, and the
+    /// error has it as its [`crate::error::unreadable_record`].
     pub(crate) async fn remove(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<bool> {
         self.remove_as(backend, cipher, &random_claimant()?).await
     }
@@ -283,10 +288,19 @@ impl Filed {
         crate::error::fail!(Conflict, "{}: it kept changing while it was being removed", self.key)
     }
 
-    /// What is at its key by now. `None` if that isn't the tombstone of the same delete.
+    /// What is at its key by now, for a call that is to remove that instead. `None` if it
+    /// isn't the tombstone of the same delete. An error if a later release wrote it, since
+    /// this one can't tell what it says: the delete may be owed again.
     async fn read_again(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<Option<Filed>> {
         // A sweep may only have settled it, or `reencrypt` sealed it again.
-        let current = read(backend, cipher, &self.key).await?;
+        let current = match read(backend, cipher, &self.key).await? {
+            Some(Filed {
+                is_newer: true,
+                record: Err(error),
+                ..
+            }) => return Err(of_record(error, &self.key)),
+            current => current,
+        };
         Ok(current.filter(|current| !self.is_shared || self.is_same_delete(current)))
     }
 
@@ -335,9 +349,11 @@ impl Filed {
             // release or another key may read if this call dies.
             Err(_) => us,
         };
-        // A shared key may hold a later delete by now. What could come after this
-        // look is only one by an older release, which aren't to run any more.
-        if self.is_shared && backend.get_uncached(&self.key).await?.1.as_deref() != Some(etag) {
+        // No write of this call has told that it is still as it was read. A shared key may
+        // hold a later delete by now, and a later release may have written any of them.
+        // What could come after this look at a shared key is only one by an older release,
+        // which aren't to run any more.
+        if backend.get_uncached(&self.key).await?.1.as_deref() != Some(etag) {
             return Ok(Attempt::Changed);
         }
         delete_confirmed(backend, &self.key).await?;

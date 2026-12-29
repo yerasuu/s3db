@@ -632,10 +632,9 @@ async fn sweep_tombstones(
         } else {
             filed.forget(backend, cipher).await
         };
-        match was_removed(collection, name, removed) {
+        match was_removed(collection, name, removed, report, unreadable) {
             Some(was_removed) => report.tombstones_replaced += usize::from(was_removed && !is_moved),
             None => {
-                report.tombstones_forget_failed += 1;
                 leave_earlier(collection, filings, filed, unreadable);
                 is_alone = false;
             }
@@ -653,21 +652,35 @@ async fn sweep_tombstones(
         && !last.is_pending()
         && is_older(tombstone.deleted_at_ms, config.tombstone_purge_age)
     {
-        match was_removed(collection, name, last.forget(backend, cipher).await) {
-            Some(was_removed) => report.tombstones_forgotten += usize::from(was_removed),
-            None => report.tombstones_forget_failed += 1,
+        let removed = last.forget(backend, cipher).await;
+        if was_removed(collection, name, removed, report, unreadable) == Some(true) {
+            report.tombstones_forgotten += 1;
         }
     }
     first_failure.map_or(Ok(()), Err)
 }
 
 /// Whether it was this call that removed a tombstone. `None` if it may still be there,
-/// which is not an error of the sweep.
-fn was_removed(collection: &Collection, name: &str, removed: Result<bool>) -> Option<bool> {
+/// which is not an error of the sweep: it is in the `report`, or in `unreadable` if a newer
+/// version of this crate has just written it.
+fn was_removed(
+    collection: &Collection,
+    name: &str,
+    removed: Result<bool>,
+    report: &mut GcReport,
+    unreadable: &mut Unreadable,
+) -> Option<bool> {
     match removed {
         Ok(was_removed) => Some(was_removed),
         Err(error) => {
-            warn_tombstone_left(collection, name, &error);
+            // Its key may be that of the copy of the one that was to go.
+            if let Some(UnreadableObject { key, .. }) = unreadable_record(&error) {
+                let error = error.context(format!("reading a tombstone of {name}"));
+                leave_tombstone(collection, key, &error, unreadable);
+            } else {
+                report.tombstones_forget_failed += 1;
+                warn_tombstone_left(collection, name, &error);
+            }
             None
         }
     }

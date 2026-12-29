@@ -34,6 +34,7 @@ mod snapshots;
 mod spool_replay;
 mod tombstone_forgets;
 mod tombstone_marks;
+mod tombstone_newer;
 mod tombstone_races;
 mod tombstones;
 mod ttl;

@@ -69,6 +69,10 @@
 - With `history_max_age`, `gc::sweep` returns the error when the store fails to give the time of an archived version that
   is already gone, or to say that the version is. The rest of the sweep still runs. Before, it only showed in the log,
   and the report could be complete.
+- A tombstone that a newer version of s3db writes exactly while `gc::sweep` removes it for its age, or for a later
+  delete, is no longer deleted. It stays and is in `GcReport::unreadable`, as any other of a newer version.
+  `Collection::restore`, `Collection::forget_tombstone` and `restore_collection` leave it too, and fail with
+  `ErrorKind::Config`. The two that restore have brought the entry back by then.
 
 ### Expiry
 

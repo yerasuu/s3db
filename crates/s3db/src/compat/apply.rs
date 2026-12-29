@@ -5,6 +5,7 @@ use super::move_times::move_times;
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::collection::Collection;
+use crate::error::unreadable_record;
 use crate::gc::GcConfig;
 use crate::index::{SecondaryIndex, Segment};
 use crate::key_rotation::{ReencryptReport, SkipReason, reseal_older_formats};
@@ -546,7 +547,13 @@ async fn move_tombstones(backend: &dyn Backend, cipher: &Cipher, unmigrated: &mu
         if !matches!(Kind::of(&key), Some(Kind::Tombstone { is_shared: true, .. })) {
             continue;
         }
-        let moved = move_shared(backend, cipher, &key).await;
+        let moved = match move_shared(backend, cipher, &key).await {
+            // Nothing that running this again changes, nor a reason to leave the others.
+            Err(error) if unreadable_record(&error).is_some() => {
+                Ok(Moved::Left("a newer version of s3db has just written it or its copy"))
+            }
+            moved => moved,
+        };
         match moved.with_context(|| format!("moving {key}"))? {
             Moved::Done => changed += 1,
             Moved::Vanished => {}
