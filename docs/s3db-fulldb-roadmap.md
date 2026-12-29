@@ -596,13 +596,14 @@ nunca aparece más tarde en una posición distinta. Si se agota el plazo de quie
 el confirmador sigue resolviendo esa posición antes de aceptar nada más. Las transacciones que aún estaban en cola
 reciben `Unavailable`, que es definitivo: no se enviaron.
 
-Si el proceso muere con un `PUT` en vuelo, ese registro puede llegar a crearse o no. Si se crea, es un commit válido,
-en su posición, que nadie confirmó a quien lo pidió. Para ese caso está la **clave de idempotencia**: quien llama
-puede dar una a su transacción; se guarda como fila de una tabla de sistema, creada en la misma transacción con la
-condición de no existir. Repetir la transacción con la misma clave devuelve «ya se aplicó, en la posición tal» en vez
-de aplicarla otra vez. Las claves caducan por distancia en el registro, no por tiempo. También se aceptan las que
-traiga un cliente de la aplicación, con una garantía más débil: repetida demasiado tarde, se puede aplicar dos veces
-([especificación, 6.3](s3db-commit-log.md#63-claves-de-idempotencia)).
+Si el proceso muere con un `PUT` en vuelo, ese registro puede llegar a crearse o no. Si se crea, es un commit válido, en
+su posición, que nadie confirmó a quien lo pidió. Para ese caso está la **clave de idempotencia**: quien llama puede dar
+una a su transacción, que se guarda en el mismo registro y se recuerda en el estado de la base. Repetir la transacción
+con la misma clave devuelve «ya se aplicó, en la posición tal» en vez de aplicarla otra vez. Las claves caducan por
+distancia en el registro, no por tiempo. También se aceptan las que traiga un cliente de la aplicación, con una garantía
+más débil: repetida demasiado tarde, se puede aplicar dos veces ([especificación,
+6.3](s3db-commit-log.md#63-claves-de-idempotencia)). Si una de estas llega con otra petición mientras se recuerda, es un
+error: junto a ella se guarda una huella de la petición ([6.4](s3db-commit-log.md#64-la-huella-de-una-petición-ajena)).
 
 ### 5.5 Recortar el registro sin abrir un hueco
 
@@ -943,7 +944,8 @@ Y el 2026-12-29, sobre preguntas de la especificación:
   mide.
 - El motor nuevo no admite `files`. Quien lo use migra a `redb` antes de que se retire la API de hoy; no se mantiene
   una segunda implementación de `Collection` (sección 10).
-- Se aceptan claves de idempotencia de los clientes de la aplicación, con garantía más débil.
+- Se aceptan claves de idempotencia de los clientes de la aplicación, con garantía más débil. Repetir una con otro
+  contenido, mientras se recuerda, es un error y no se pasa por alto.
 
 Siguen abiertas D6, D7, D10, D11 y D12, y las
 [preguntas de la especificación](s3db-commit-log.md#15-preguntas-para-el-dueño). La tabla conserva las opciones que

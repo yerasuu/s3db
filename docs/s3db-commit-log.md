@@ -29,7 +29,8 @@ Y el 2026-12-29:
 - **El motor nuevo no admite `files`.** Quien use ese driver pasa a `redb` antes de que se retire la API de hoy. No se
   mantiene una segunda implementación de `Collection` para él.
 - **Se aceptan claves de idempotencia de los clientes de la aplicación**, con una garantía más débil
-  ([sección 6.3](#63-claves-de-idempotencia)).
+  ([sección 6.3](#63-claves-de-idempotencia)). Repetir una con otro contenido, dentro de la ventana, es un error
+  ([sección 6.4](#64-la-huella-de-una-petición-ajena)).
 
 D6, D7, D10, D11 y D12 siguen abiertas. Donde una de ellas haría falta, el texto deja un parámetro sin valor.
 
@@ -156,7 +157,7 @@ Cada transacción:
 
 | Campo | Tipo | |
 |---|---|---|
-| `key` | opcional | clave de idempotencia: 16 bytes y, si la creó `s3db`, el LSN en que se creó; una ajena no lo lleva |
+| `key` | opcional | clave de idempotencia: 16 bytes y, si la creó `s3db`, el LSN en que se creó; una ajena lleva en su lugar la huella de la petición, 16 bytes (sección 6.4) |
 | `writes` | lista | tabla (u32), clave, y valor o borrado. **Una vez por clave**: la última escritura de la transacción |
 | `data` | opcional | si no cabe: nombre de un objeto en formato SST, longitud, SHA-256, y por cada tabla la clave menor, la mayor y el número de filas |
 
@@ -211,7 +212,7 @@ guarda, sin las filas que aún están solo en el registro:
 | `tables`, `sst` | catálogo; SST vivas con su nivel, tamaño, rango de claves y rango de versiones |
 | `retired` | SST y objetos `data` que ya no hacen falta, con la posición en que dejaron de hacerla |
 | `options` | `key_window` y `retention` vigentes |
-| `keys`, `keys_since` | claves de idempotencia recordadas, con la posición y el índice de su transacción; y la posición desde la que están todas |
+| `keys`, `keys_since` | claves de idempotencia recordadas, con la posición y el índice de su transacción y, si son ajenas, su huella; y la posición desde la que están todas |
 
 **`F` y `n` son distintos, y los dos importan.** Un punto de control en `n` no permite recortar hasta `n`, sino hasta
 `F`; y quien lo carga tiene que leer además los registros `F+1` a `n`. El propio registro del `Tables` que fija `F` va
@@ -331,7 +332,8 @@ intento y la repite entera.
 
 Al validar, con el estado hasta `n`:
 
-1. Si está en `keys`: ya se aplicó. `Ok` con aquella posición, sin escribir nada.
+1. Si está en `keys`: ya se aplicó. `Ok` con aquella posición, sin escribir nada. Si es ajena y su huella no es la
+   guardada, `KeyReused`: es otra petición.
 2. Si es propia y `c + 1 < keys_since`: `KeyTooOld`. No se escribe, y no se puede saber si un intento anterior lo hizo.
 3. Si no: se escribe, con la clave. Con una propia, es seguro que nunca se había aplicado; con una ajena, solo que no
    se ha aplicado desde `keys_since`.
@@ -345,7 +347,8 @@ que llega tarde se aplicaría por segunda vez en silencio.
 aplicar: una clave olvidada y una nueva se ven igual. Sea `m` la posición en que se aplicó el primer intento y `w` el
 menor `key_window` que haya regido desde `m`. Quien llama puede contar con esto:
 
-- Un intento que vaya a una posición `p ≤ m + w` no se aplica: recibe `Ok` con la posición `m`. Vale también para
+- Un intento que vaya a una posición `p ≤ m + w` no se aplica: recibe `Ok` con la posición `m`, o `KeyReused` si pide
+  otra cosa. Vale también para
   intentos simultáneos desde varios procesos: compiten por la posición, y el que pierde revalida (sección 5.1) y
   encuentra la clave.
 - Más allá, el intento **puede aplicarse otra vez, sin error y sin aviso**: recibe `Ok` con una posición nueva, como si
@@ -361,9 +364,68 @@ Quien no pueda aceptar un segundo efecto no puede fiarse solo de una clave ajena
 primer intento y la guarda junto a la del cliente) o pone en la misma transacción una condición que no caduca, como
 crear si no existe una fila con la clave del cliente (sección 6.1). Esa fila la conserva la aplicación.
 
-La clave identifica la petición, no su contenido: dos transacciones distintas con la misma clave, dentro de la ventana,
-son para `s3db` la misma, y la segunda no se escribe. Que una clave ajena no se repita entre clientes o entre
-operaciones es cosa de la aplicación. Cómo se valida el texto del cliente y se reduce a 16 bytes se fija en F3.
+**Repetida dentro del mismo lote.** Si la clave de una transacción coincide con la de otra que va delante en el mismo
+registro, todavía no hay respuesta que dar, ni `Ok` ni `KeyReused`: aquella puede perder la posición y acabar en
+`Conflict`. La segunda espera en la cola y se valida otra vez cuando se resuelva el registro.
+
+**La misma clave con otro contenido.** Una clave propia identifica la transacción y nada más: la crea `s3db` y repetirla
+con otra cosa es un error de quien llama, que no se detecta. Con una ajena sí, porque la elige alguien de fuera: si
+está en `keys` con otra huella, la respuesta es `KeyReused { lsn }`, con la posición de la primera. No se escribe nada,
+es definitivo y termina la sesión como cualquier otro fallo (sección 6.2). Se comprueba en el paso 1, antes que los
+conflictos. Vale mientras se recuerde la clave: más allá de la ventana, la petición distinta se aplica como nueva.
+
+### 6.4 La huella de una petición ajena
+
+**Qué se resume: la petición, no lo que se escribe.** La aplicación entrega, junto a la clave, los bytes que definen lo
+que pidió su cliente. `s3db` no puede sacarlos de la transacción: lo que se escribe puede salir de lo que se leyó, de un
+reloj o de un identificador aleatorio, y al repetir la petición sería distinto. Un cliente que repite «resta 10» porque
+no le llegó la respuesta recibiría un error en vez del `Ok` que le corresponde. Por lo mismo, la aplicación:
+
+- Incluye la operación, sus parámetros y quién la pide (en HTTP: método, ruta, cuerpo y usuario).
+- Deja fuera lo que cambia de un intento a otro: fecha, identificador de traza, firma, número de intento.
+- Los da iguales byte a byte cada vez. Si su cliente puede reordenar los campos, los normaliza ella.
+
+El parámetro es obligatorio con una clave ajena, y vacío es `InvalidInput`: sin él, dos peticiones distintas volverían
+a parecer la misma sin que nadie lo supiera.
+
+```
+huella = primeros 16 bytes de SHA-256(
+    "s3db client request v1\0" ‖ longitud de la clave (u64, big endian) ‖ clave del cliente ‖ petición )
+```
+
+- **La clave entra entera**, como la dio el cliente y ya validada, no reducida a 16 bytes. Si dos claves distintas se
+  redujeran a los mismos, saldría un error y no un `Ok` ajeno. Y dos peticiones iguales con claves distintas no tienen
+  la misma huella, así que no se pueden emparejar.
+- **La longitud delante** evita que parte de la clave se tome por petición.
+- **16 bytes** bastan: solo se compara con la huella guardada bajo esa misma clave, y que dos distintas coincidan por
+  azar tiene una probabilidad de 2⁻¹²⁸. Fabricar dos peticiones que coincidan cuesta unas 2⁶⁴ pruebas, y solo sirve
+  para que la segunda no se escriba.
+
+**Dónde se guarda.** En el registro, junto a la clave de la transacción (sección 4.2), y en `keys` del estado y del
+punto de control (sección 4.5), y se olvida a la vez que la clave. El resto no la lleva: quien se queda atrás del
+recorte la encuentra en el punto de control.
+
+**Qué cuesta.** Ninguna petición más al almacén. Un SHA-256 de la petición, una vez por llamada. Unos 30 bytes, con el
+nombre del campo, por transacción con clave ajena en el registro, y otros tantos por clave recordada en cada punto de
+control: con `key_window` de 10 000 y una clave por commit, unos 300 KB (cálculo, no medida). No se comprimen.
+
+**Qué deja ver.**
+
+- **Con cifrado, nada.** La huella solo existe dentro de objetos sellados. Mide siempre lo mismo y no se comprime, así
+  que el tamaño del objeto no dice nada de la petición; que hay una clave ajena sí puede notarse en él.
+- **Sin cifrado**, quien lea el bucket ve la huella. No puede invertirla, pero sí **confirmar una suposición** si conoce
+  la clave del cliente y la petición tiene pocas posibilidades. Importa cuando la petición lleva algo que no se escribe
+  en la base, como una contraseña. La aplicación tiene que dejarlo fuera, o entregar un HMAC hecho con un secreto suyo
+  que no esté en el bucket.
+- **No lleva ninguna clave derivada de la de cifrado.** Al rotarla, las huellas guardadas dejarían de coincidir y cada
+  repetición legítima daría `KeyReused`. Y un secreto guardado en `FORMAT` no protegería de nadie: quien puede leer la
+  huella puede leer también el secreto.
+- **Ni la huella, ni la petición, ni la clave salen** en errores, en el log ni en `Debug`. `KeyReused` lleva solo la
+  posición.
+- `KeyReused` y un `Ok` repetido revelan que la clave ya se usó. Si dos clientes pudieran usar la misma, uno sabría del
+  otro: que una clave no se repita entre clientes es cosa de la aplicación, por ejemplo poniendo delante quién la manda.
+
+Cómo se valida el texto del cliente y se reduce a 16 bytes se fija en F3.
 
 ## 7. Leer
 
@@ -471,6 +533,7 @@ subida larga. En una base parada no avanza, y lo abandonado espera.
 | `Overloaded` | No | No | `Overloaded` |
 | `Unavailable` | No | No | falta: `Unconfirmed` abarca también lo que no se sabe |
 | `KeyTooOld` | Este intento, no. Uno anterior, no se sabe | No | falta |
+| `KeyReused { lsn }` | Este intento, no. En `lsn` está otra petición con la misma clave | No | falta: `InvalidInput` y `Conflict` no lo distinguen |
 | `Unknown { lsn, record }` | No se sabe | Solo en `lsn` | `Unconfirmed` |
 | `SnapshotTooOld` | — | — | `Conflict` |
 | `Corrupt` | No | No | `Corrupt` |
@@ -612,15 +675,22 @@ procesos o de commits. Además:
 15. **2.2, `files`.** Que `put_cas` sincronice antes de contestar no basta: otro proceso puede leer lo que aún no es
     duradero (R5). Es uno de los motivos por los que el motor nuevo no lo admite.
 16. **G3, un índice por operación.** Sobra: con cada clave una vez por transacción, basta el de la transacción.
+17. **5.4, dónde se guardan las claves de idempotencia.** «Como fila de una tabla de sistema, creada con la condición de
+    no existir» no sirve para olvidarlas por distancia, ni para distinguir una repetición (`Ok`) de otra petición con
+    la misma clave (`KeyReused`): las dos serían la misma condición rota. Van en el estado, en `keys`.
 
 ## 15. Preguntas para el dueño
 
 1. **`key_window`.** ¿Qué valor inicial? Cuanto mayor, más tarde se puede repetir una transacción y más grande es el
    punto de control. Es también toda la protección de una clave de idempotencia ajena. Se puede cambiar después.
    Conviene decidirlo con la retención (D11).
+2. **La petición, como parámetro obligatorio.** Para dar error cuando una clave ajena llega con otro contenido, la
+   aplicación tiene que entregar también los bytes de la petición (sección 6.4). ¿Vale esa interfaz? La alternativa,
+   resumir lo que se escribe, no le pide nada, pero da un error falso al repetir cualquier petición cuyo resultado
+   dependa de lo que se leyó.
 
-Contestadas el 2026-12-29 (sección 1): restos en todos los drivers, `files` fuera del motor nuevo y claves ajenas
-admitidas.
+Contestadas el 2026-12-29 (sección 1): restos en todos los drivers, `files` fuera del motor nuevo y migrado a `redb`,
+claves ajenas admitidas, y error si se repiten con otro contenido.
 
 ## 16. Lo que no se ha comprobado
 
