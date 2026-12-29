@@ -275,3 +275,97 @@ async fn a_sweep_reports_a_second_time_that_cannot_be_read() {
         }
     }
 }
+
+/// The request that fails says nothing of what is there by then.
+#[tokio::test]
+async fn a_sweep_that_fails_to_remove_a_time_reports_what_a_newer_version_wrote() {
+    for conditional in [true, false] {
+        for is_second in [true, false] {
+            if is_second && !conditional {
+                continue; // it is looked at again before the only request that changes it
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher) = Faulty::new(dir.path());
+            let version = overwritten(backend.as_ref(), &cipher).await;
+            let key = if is_second {
+                date_twice(&backend, &cipher, &version).await
+            } else {
+                time_key(&version)
+            };
+            let (faulty, upgraded, at) = (backend.clone(), upgrade(&backend, &cipher, &key), key.clone());
+            let fails = async move {
+                upgraded.await;
+                faulty.next(removal(conditional), &at, Fault::Fail);
+            };
+            // The version goes between the reading of its times and their removal.
+            backend.next(Op::Delete, &value_key(&version), Fault::After(Box::pin(fails)));
+
+            let store = store(backend.clone(), conditional);
+            let report = sweep_older_than(store.as_ref(), &cipher, Duration::ZERO).await;
+
+            let case = format!("{conditional}, {is_second}");
+            assert_left(&backend, &cipher, &report, &key, &case).await;
+        }
+    }
+}
+
+/// The sweep would put its time back, and finds that one.
+#[tokio::test]
+async fn a_sweep_reports_the_time_of_a_newer_version_that_brought_the_version_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let version = overwritten(backend.as_ref(), &cipher).await;
+    let (value, key) = (value_key(&version), time_key(&version));
+    let (sealed, _) = backend.get(&value).await.unwrap();
+    let (other, other_cipher, at) = (backend.sibling(), cipher.clone(), key.clone());
+    let back = value.clone();
+    let comes_back = async move {
+        assert_eq!(other.put_cas(&back, sealed, None).await.unwrap(), Cas::Ok);
+        let newer = unreadable("newer format", &other_cipher, &at);
+        assert_eq!(other.put_cas(&at, newer, None).await.unwrap(), Cas::Ok);
+    };
+    // First looked for once its time is gone.
+    backend.next(Op::Get, &value, Fault::After(Box::pin(comes_back)));
+
+    let report = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+
+    assert!(!backend.has_faults(), "the race was never set up");
+    assert_eq!(report.history_times_newer_format, 1, "{report:?}");
+    assert!(exists(backend.as_ref(), &value).await && exists(backend.as_ref(), &key).await);
+}
+
+/// Whether that is what keeps the sweep from dating the version, or the version is gone
+/// once it has.
+#[tokio::test]
+async fn a_sweep_reports_a_newer_time_found_where_it_dates_a_version() {
+    for is_gone in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        let version = overwritten(backend.as_ref(), &cipher).await;
+        let (value, key) = (value_key(&version), time_key(&version));
+        remove(backend.as_ref(), &key).await;
+        let (faulty, other_cipher, at) = (backend.clone(), cipher.clone(), key.clone());
+        let writes = async move {
+            let newer = unreadable("newer format", &other_cipher, &at);
+            let other = faulty.sibling();
+            if !is_gone {
+                assert_eq!(other.put_cas(&at, newer, None).await.unwrap(), Cas::Ok);
+                return;
+            }
+            let goes = async move {
+                remove(other.as_ref(), &value).await;
+                overwrite(other.as_ref(), &at, newer).await;
+            };
+            // Looked for again after the write that this runs before.
+            faulty.next(Op::Get, "widgets/.history/a/*", Fault::After(Box::pin(goes)));
+        };
+        backend.next(Op::Put, &key, Fault::After(Box::pin(writes)));
+
+        let report = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+
+        assert!(!backend.has_faults(), "{is_gone}: the race was never set up");
+        assert_eq!(report.history_times_newer_format, 1, "{is_gone}: {report:?}");
+        assert_eq!(report.history_versions_dated, 0, "{is_gone}");
+        assert!(exists(backend.as_ref(), &key).await, "{is_gone}");
+    }
+}

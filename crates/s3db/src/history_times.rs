@@ -89,6 +89,12 @@ pub(crate) struct ForgottenTimes {
     pub(crate) left: Result<()>,
 }
 
+/// [`StoredTimes::ensure_readable`] of what is at `key` by now.
+async fn ensure_readable_at(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<()> {
+    let record = TimeRecord::of(key.to_string(), backend.get_uncached(key).await)?;
+    StoredTimes::open(record, cipher).ensure_readable()
+}
+
 /// Who removed the time of a version.
 enum Remover {
     Us,
@@ -287,9 +293,10 @@ impl Collection {
                 }
                 // With `found` still there, the next sweep counts it.
                 Err(error) => {
+                    let left = ensure_readable_at(backend, cipher, &key).await;
                     return ForgottenTimes {
                         is_ours: false,
-                        left: Err(error),
+                        left: left.and(Err(error)),
                     };
                 }
             }
@@ -336,9 +343,13 @@ impl Collection {
             Err(error) if is_permanent(&error) => error,
             // Only the reply may be lost, and then no other sweep finds anything to count.
             Err(error) => {
-                return match backend.get_uncached(key).await {
-                    Ok((_, None)) => (Remover::Us, Ok(())),
-                    Ok((_, Some(_))) | Err(_) => (Remover::Another, Err(error)),
+                return match TimeRecord::of(key.clone(), backend.get_uncached(key).await) {
+                    Ok(record) if !record.is_there() => (Remover::Us, Ok(())),
+                    Ok(record) => {
+                        let left = StoredTimes::open(record, cipher).ensure_readable();
+                        (Remover::Another, left.and(Err(error)))
+                    }
+                    Err(_) => (Remover::Another, Err(error)),
                 };
             }
         };
@@ -382,13 +393,14 @@ impl Collection {
         // The write may have landed and only its reply be lost, which a client that
         // sends it again by itself gets a conflict for.
         let read = TimeRecord::of(key.to_string(), backend.get_uncached(key).await);
-        if let Ok(record) = read
-            && let StoredTimes::Found { times: stored, .. } = StoredTimes::open(record, cipher)
-            && stored.removed_by == claimed.removed_by
-        {
-            return Ok(true);
+        let stored = read.map(|record| StoredTimes::open(record, cipher));
+        match (stored, written) {
+            (Ok(StoredTimes::Found { times: stored, .. }), _) if stored.removed_by == claimed.removed_by => Ok(true),
+            (_, Ok(_)) => Ok(false),
+            // What is there may be why, and says more to the sweep than the failure.
+            (Ok(stored), Err(error)) => stored.ensure_readable().and(Err(error)),
+            (Err(_), Err(error)) => Err(error),
         }
-        written.map(|_| false)
     }
 
     /// Who is behind the time at `key` not being as it was read. One that can't be read by
@@ -428,8 +440,10 @@ impl Collection {
                 removed_by: None,
                 ..times.clone()
             };
-            // A conflict is a time the version has already.
-            let _ = put_json(backend, key, &times, None, cipher).await?;
+            // A conflict is a time the version has already, which may be a later release's.
+            if put_json(backend, key, &times, None, cipher).await? == Cas::Conflict {
+                return ensure_readable_at(backend, cipher, key).await;
+            }
         }
         Ok(())
     }

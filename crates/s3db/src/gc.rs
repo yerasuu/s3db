@@ -736,6 +736,9 @@ async fn date_version(
         .store_times(backend, cipher, (name, version), &first_seen, None)
         .await?;
     if stored == Cas::Conflict {
+        // That one was written since the sweep looked, so nothing else counts it.
+        let found = collection.stored_times(backend, cipher, name, version).await?;
+        note_time_left(collection, name, found.ensure_readable(), report);
         return Ok(false);
     }
     // Whoever removes the version from here on finds this time, and takes it along. One
@@ -743,15 +746,17 @@ async fn date_version(
     if collection.is_archived(backend, name, version).await? {
         return Ok(true);
     }
-    if let StoredTimes::Found { times, record } = collection.stored_times(backend, cipher, name, version).await?
-        && times == first_seen
-    {
-        // Not counted here: that is for whoever removed the version.
-        let forgotten = collection
-            .forget_times(backend, cipher, (name, version), (&times, record), false)
-            .await;
-        note_time_left(collection, name, forgotten.left, report);
-    }
+    let left = match collection.stored_times(backend, cipher, name, version).await? {
+        StoredTimes::Found { times, record } if times == first_seen => {
+            // Not counted as pruned here: that is for whoever removed the version.
+            let forgotten = collection
+                .forget_times(backend, cipher, (name, version), (&times, record), false)
+                .await;
+            forgotten.left
+        }
+        stored => stored.ensure_readable(),
+    };
+    note_time_left(collection, name, left, report);
     Ok(false)
 }
 
