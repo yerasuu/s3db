@@ -19,7 +19,7 @@ S0 → S1 → S2 → S3 → S4 → S5 → S6 → S7 ┐
 | S2 ✅ | Commits de una transacción, lectura del registro, instantáneas | M–G | S1 |
 | S3 ✅ | Los tres resultados | M | S2 |
 | S4 ✅ | Commit en grupo y condiciones | M | S3 |
-| S5 | Vaciar a SST y leer mezclando | G | S4 |
+| S5 ✅ | Vaciar a SST y leer mezclando | G | S4 |
 | S6 | Puntos de control | M | S5 |
 | S7 | Recorte y el escritor que se queda atrás | M | S6 |
 | S8 | Transacciones grandes en un objeto aparte | M | S5 |
@@ -71,7 +71,7 @@ nombres salen del reloj. Se copia su encuadre de bloques y pie (sección 4.7), n
 - *Varios procesos en `redb`*: como `tests/redb_processes.rs`.
 
 **Superficie pública.** Lo marcado con `[PUB]` está pendiente del dueño
-([sección 15](s3db-commit-log.md#15-preguntas-para-el-dueño), P1 a P13). Se puede empezar sin la respuesta; conviene
+([sección 15](s3db-commit-log.md#15-preguntas-para-el-dueño), P1 a P14). Se puede empezar sin la respuesta; conviene
 tenerla antes de integrar S1 y S2.
 
 ## 3. Los pasos
@@ -129,8 +129,7 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
   perdida, conflicto con uno mismo y errores pasajeros en `log/<n>`: aplicado una vez; lo mismo con `RetryBackend` y
   `CachedBackend` encima; muerte antes y después de cada petición; varios procesos en `redb`, matando al que escribe, y
   lo confirmado sigue ahí (R5); perder una creación en S3 no envía un `HEAD`.
-- **Hasta S6** encontrar un resto es `Config`, y `Unconfirmed` para un commit que quería esa posición. Todo `Tables` que
-  valga es `Config`, lleve SST o no.
+- **Hasta S6** encontrar un resto es `Config`, y `Unconfirmed` para un commit que quería esa posición.
 
 ### S3. Los tres resultados ✅
 
@@ -172,10 +171,11 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
   incrementos; se conserva el orden de quien envía; plazo agotado para parte de un lote en vuelo; cola llena; muerte en
   cada paso con un lote.
 
-### S5. Vaciar a SST y leer mezclando
+### S5. Vaciar a SST y leer mezclando ✅
 
 - **Qué**: secciones 4.7, 6 (leer SST para validar), 7.3 y 8.1. Sin compactación.
-- **Ficheros**: `src/db/{sst,flush,state,snapshot,committer}.rs`, `src/lsm/mod.rs` (visibilidad), `tests/db/flush.rs`,
+- **Ficheros**: `src/db/{sst,flush,state,snapshot,committer}.rs`, `src/db/rows.rs` (las filas en memoria),
+  `src/db/lookup.rs` (buscar en las SST), `src/lsm/mod.rs` (visibilidad), `tests/db/{flush,flush_faults,sst}.rs`,
   `tests/db/format_bytes.rs`.
 - **Público**: `[PUB] Database::flush(timeout) -> bool`: `false` si no había nada que vaciar o se adelantó otro. Puede
   dar `Unknown`, como todo lo que confirma.

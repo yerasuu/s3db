@@ -1,6 +1,9 @@
 //! Reads as of one position of the log, section 7.3 of `docs/s3db-commit-log.md`.
 
-use super::state::{Shared, Tables, no_table};
+use super::log::Log;
+use super::lookup::Failure;
+use super::state::{View, no_table};
+use crate::error::ErrorKind;
 use anyhow::Result;
 use std::sync::Arc;
 
@@ -47,54 +50,77 @@ impl std::fmt::Debug for Row {
 
 /// The database after one of its commits. It never changes, whoever writes meanwhile.
 ///
-/// The rows that are replaced while it exists stay in memory for it, so don't keep one for
-/// longer than it is read.
+/// The rows that are replaced or flushed while it exists stay in memory for it, so don't keep one
+/// for longer than it is read.
 pub struct Snapshot {
-    state: Arc<Shared>,
-    lsn: u64,
-    tables: Arc<Tables>,
+    pub(super) log: Arc<Log>,
+    pub(super) view: View,
 }
 
 impl std::fmt::Debug for Snapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Snapshot")
-            .field("lsn", &self.lsn)
+            .field("lsn", &self.view.lsn)
             .finish_non_exhaustive()
     }
 }
 
 impl Snapshot {
-    pub(super) fn new(state: &Arc<Shared>) -> Self {
-        let (lsn, tables) = state.hold();
+    pub(super) fn new(log: &Arc<Log>) -> Self {
         Snapshot {
-            state: Arc::clone(state),
-            lsn,
-            tables,
+            log: Arc::clone(log),
+            view: log.state.hold(),
         }
     }
 
     /// The position of the last record it has, or 0 if there was none.
     #[must_use]
     pub fn lsn(&self) -> u64 {
-        self.lsn
+        self.view.lsn
     }
 
     /// The row of `key`, or `None` if there is none.
     ///
+    /// A row that [`Database::flush`](super::Database::flush) moved out of the log is read from the
+    /// store, and any other from memory. If the store fails, it goes on trying for some seconds.
+    ///
     /// # Errors
     ///
-    /// [`ErrorKind::NotFound`](crate::ErrorKind::NotFound) if `table` didn't exist as of this snapshot.
+    /// **None of them says that there is no row.** [`ErrorKind`](crate::ErrorKind):
+    ///
+    /// - `NotFound`: `table` didn't exist as of this snapshot.
+    /// - `Corrupt`: an object with rows is damaged, was replaced or is missing.
+    /// - `Conflict`: this snapshot is too old, and an object that it needs was deleted since. Take
+    ///   another one.
+    /// - `Unconfirmed`: the store kept failing.
+    /// - `Refused`: it turned the request down.
+    /// - `Config`: a newer version of this crate wrote what has to be read.
     pub async fn get(&self, table: &str, key: impl AsRef<[u8]>) -> Result<Option<Row>> {
-        let Some(id) = self.tables.id(table) else {
+        let Some(id) = self.view.tables.id(table) else {
             return Err(no_table(table));
         };
-        let row = self.state.row(self.lsn, id, key.as_ref());
-        Ok(row.map(|(version, value)| Row { value, version }))
+        let rows = [(id, key.as_ref())];
+        let row = match self.log.state.row(&self.view, rows[0]) {
+            Some(row) => Some(row),
+            None => {
+                let found = self.log.look_up(&self.view.ssts, &rows, |row| row.value.take());
+                let found = found.await.map_err(|failure| match failure {
+                    Failure::Other(error) => error,
+                    Failure::TooOld => ErrorKind::Conflict.tag(anyhow::anyhow!(
+                        "the snapshot of position {} is too old: an object that it needs was deleted",
+                        self.view.lsn
+                    )),
+                })?;
+                let row = found.into_iter().next().flatten();
+                row.map(|(version, value)| (version, value.map(|value| value.0)))
+            }
+        };
+        Ok(row.and_then(|(version, value)| value.map(|value| Row { value, version })))
     }
 }
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
-        self.state.release(self.lsn);
+        self.log.state.release(&self.view);
     }
 }

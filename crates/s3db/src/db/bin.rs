@@ -78,7 +78,7 @@ impl<'de, const N: usize> Deserialize<'de> for Fixed<N> {
 }
 
 /// Any number of bytes: a row key or a value, so without `Debug`.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Bin(pub(super) Vec<u8>);
 
 impl Serialize for Bin {

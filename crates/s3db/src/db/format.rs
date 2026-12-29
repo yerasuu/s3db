@@ -23,7 +23,7 @@ pub(super) struct Format {
     format: u32,
     pub(super) database: Id,
     pub(super) key_window: u64,
-    retention: u64,
+    pub(super) retention: u64,
 }
 
 impl Format {

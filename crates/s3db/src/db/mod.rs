@@ -1,10 +1,9 @@
 //! The new engine: a database over a log of commits shared by every process that writes to
 //! it.
 //!
-//! **Under construction, not for real data yet.** Rows are written and read by key. Nothing
-//! moves them out of the log yet, so a handle keeps all of them in memory, and opening a
-//! database reads every commit it ever had. The
-//! protocol is `docs/s3db-commit-log.md` in the repository.
+//! **Under construction, not for real data yet.** Rows are written and read by key. A handle
+//! keeps those that are only in the log in memory, until [`Database::flush`] moves them out of it.
+//! Opening a database still reads every commit it ever had. The protocol is `docs/s3db-commit-log.md` in the repository.
 //!
 //! A database is a root in a bucket: a prefix with everything of it below, next to
 //! whatever else the bucket holds. Nothing else may write or delete there, bucket
@@ -44,15 +43,19 @@ mod batch;
 mod bin;
 mod committer;
 mod error;
+mod flush;
 mod format;
 mod forms;
 mod keys;
 mod log;
+mod lookup;
 mod patience;
 mod presence;
 mod queue;
 mod record;
+mod rows;
 mod snapshot;
+mod sst;
 mod state;
 mod ticket;
 
@@ -252,13 +255,13 @@ impl Database {
             root: &root,
         };
         let (format, creator) = place.load(new).await?;
-        let log = Log {
+        let log = Arc::new(Log {
             backend,
             cipher,
             root,
             database: format.database,
-            state: Arc::new(Shared::new(format.key_window)),
-        };
+            state: Shared::new(format.key_window, format.retention),
+        });
         if creator != Creator::ThisCall {
             log.read_whole().await.map_err(|error| match creator {
                 // A refusal says that nothing was written.
@@ -323,6 +326,25 @@ impl Database {
         self.0.commit(batch, timeout).await
     }
 
+    /// Moves the rows that are only in the log to objects of their own, where they are read from
+    /// when they are needed. That frees their memory, in every handle once it learns of this one.
+    /// `false` if there were none, or if another process moved them first.
+    ///
+    /// Nothing does it by itself, so call it now and then where a database is written to. It doesn't
+    /// stop the commits, and what is committed meanwhile is left for the next one. Two at once are
+    /// fine, but one of them works in vain.
+    ///
+    /// It needs memory for 128 MiB more than the rows, and `timeout` is also for storing them all.
+    ///
+    /// # Errors
+    ///
+    /// As in [`Self::commit`]: with `Unconfirmed` they may have been moved, and with any other they
+    /// haven't. No row is lost either way, nor is there anything to repair: call this again. What was
+    /// stored in vain stays in the bucket for now.
+    pub async fn flush(&self, timeout: Duration) -> Result<bool> {
+        self.0.flush(timeout).await
+    }
+
     /// Whether the commit that ended in `unknown` is stored: `true` if it is, for good, and
     /// `false` if it isn't and never will be. Any handle on the same database can tell, of
     /// whatever process.
@@ -351,7 +373,7 @@ impl Database {
     /// of others up to the last one it has seen. It sends no request.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot::new(&self.0.log.state)
+        Snapshot::new(&self.0.log)
     }
 
     /// The database with every commit that anybody had confirmed when this was called.

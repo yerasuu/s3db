@@ -121,8 +121,7 @@ impl Inner {
     fn group(&self) -> (usize, bool) {
         let (mut count, mut bytes) = (0, 0);
         for ticket in self.tickets.range(..self.admitted).map(|(_, ticket)| ticket) {
-            let is_change = matches!(ticket.work, Work::CreateTable(_) | Work::Close(_));
-            if is_change || (count > 0 && bytes + ticket.size.stored > MAX_RECORD_BYTES) {
+            if ticket.work.is_change() || (count > 0 && bytes + ticket.size.stored > MAX_RECORD_BYTES) {
                 return (count, true);
             }
             bytes += ticket.size.stored;

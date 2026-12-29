@@ -5,6 +5,7 @@
 
 use super::format::FIRST_LSN;
 use super::forms::{MAX_ROOT_PARTS, is_root_part, root_fault};
+use super::record::SstName;
 use crate::error::fail;
 use anyhow::Result;
 
@@ -58,6 +59,11 @@ impl Root {
     /// The first record of the `nth` directory of the log.
     pub(super) fn first_of_directory(&self, nth: u64) -> String {
         self.log(nth.saturating_mul(LOG_DIRECTORY).max(FIRST_LSN))
+    }
+
+    /// The object with this name, which was checked or made here.
+    pub(super) fn sst(&self, name: &SstName) -> String {
+        format!("{}/sst/{}", self.0, name.as_str())
     }
 
     /// The prefix of every checkpoint.

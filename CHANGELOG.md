@@ -50,7 +50,12 @@
 - **Reads are of a `Snapshot`**, which never changes: `Database::snapshot` is what the handle knows, without any
   request, and `Database::latest` has every commit confirmed before the call. `Snapshot::get` returns a `Row`, with its
   value and the version that wrote it.
-- **It is not for real data yet.** Every row stays in memory, and opening a database reads its whole log.
+- **`Database::flush` moves the rows out of the log** to objects under `sst/`, which frees their memory. Reads and
+  conditions go on working on them, with a request or two each: `Snapshot::get` can now fail as `Unconfirmed`, `Refused`,
+  `Corrupt`, `Config` or `Conflict` (the snapshot is too old), and never says that there is no row because one of those
+  objects is damaged or missing. Nothing calls `flush` by itself.
+- **It is not for real data yet.** What isn't flushed stays in memory, opening a database reads its whole log, and
+  nothing merges or deletes what `flush` stores.
 - **It doesn't work on the `files` engine**, bare or under any decorator of this crate: it fails with
   `ErrorKind::Config`. Move those buckets to `redb` with `s3db-local-migrate`.
 - **The older tools don't take such a database for leftovers.** Backups don't include it: the

@@ -17,7 +17,7 @@ pub(super) struct Log {
     pub(super) cipher: Arc<Cipher>,
     pub(super) root: Root,
     pub(super) database: Id,
-    pub(super) state: Arc<Shared>,
+    pub(super) state: Shared,
 }
 
 impl Log {

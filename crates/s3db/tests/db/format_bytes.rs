@@ -195,25 +195,18 @@ async fn what_this_version_cannot_apply_is_an_error() {
         data: Some(data()),
         ..Txn::default()
     };
-    let flush = Edit::Tables {
-        from: 0,
-        to: 1,
-        remove: Vec::new(),
-        add: vec![sst(SST)],
-    };
-    for (txns, edits) in [(vec![with_data], Vec::new()), (Vec::new(), vec![flush])] {
-        let (_dir, backend, database) = with_table().await;
-        append(backend.as_ref(), txns, edits).await;
-        let error = database.latest().await.unwrap_err();
-        assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{error:#}");
-        assert_eq!(ErrorKind::of(&open(backend).await.unwrap_err()), ErrorKind::Config);
-        assert_eq!(database.snapshot().lsn(), 1);
-    }
+    let (_dir, backend, database) = with_table().await;
+    append(backend.as_ref(), vec![with_data], Vec::new()).await;
+    let error = database.latest().await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Config, "{error:#}");
+    assert_eq!(ErrorKind::of(&open(backend).await.unwrap_err()), ErrorKind::Config);
+    assert_eq!(database.snapshot().lsn(), 1);
 }
 
 #[tokio::test]
 async fn a_record_that_breaks_the_rules_is_damage() {
     type Forge = fn(&mut Record);
+    type Alter = fn(&mut Sst);
     let other_database: Forge = |record| record.database = ByteBuf::from([3; 16]);
     let other_position: Forge = |record| record.lsn = 3;
     let other_past: Forge = |record| record.previous = ByteBuf::from([3; 32]);
@@ -255,6 +248,18 @@ async fn a_record_that_breaks_the_rules_is_damage() {
         record.edits = vec![Edit::Candidates {
             names: vec![format!("../{SST}")],
         }];
+    };
+    let adds = |alter: Alter| {
+        move |record: &mut Record| {
+            let mut added = sst(SST);
+            alter(&mut added);
+            record.edits = vec![Edit::Tables {
+                from: 0,
+                to: 1,
+                remove: Vec::new(),
+                add: vec![added],
+            }];
+        }
     };
     let adds_a_part: Forge = |record| {
         record.edits = vec![Edit::Tables {
@@ -307,6 +312,23 @@ async fn a_record_that_breaks_the_rules_is_damage() {
         };
         sealed(&key(2), &extended)
     };
+    // What would make a read pass over an SST that has the row.
+    let descriptions: [(&str, Alter); 5] = [
+        ("an SST without rows", |sst| sst.rows = 0),
+        ("an SST with its keys the other way round", |sst| {
+            std::mem::swap(&mut sst.min, &mut sst.max);
+        }),
+        ("an SST with its versions the other way round", |sst| {
+            sst.oldest = (1, 1)
+        }),
+        ("an SST with a version 0", |sst| sst.oldest = (0, 0)),
+        ("an SST with later rows than it says", |sst| sst.newest = (2, 0)),
+    ];
+    for (what, alter) in descriptions {
+        let mut record = sound.clone();
+        adds(alter)(&mut record);
+        refused(&backend, &database, what, sealed(&key(2), &record), ErrorKind::Corrupt).await;
+    }
     refused(&backend, &database, "unknown field", extended(1), ErrorKind::Corrupt).await;
     refused(&backend, &database, "newer", extended(2), ErrorKind::Config).await;
 

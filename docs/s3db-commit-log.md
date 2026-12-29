@@ -238,7 +238,7 @@ sustituye.
 
 | Cambio | Campos | Vale si | Efecto |
 |---|---|---|---|
-| `Tables` | `from`, `to`, `remove`, `add` | `from` es el `flushed` actual, `from ≤ to <` su propia posición, y todo `remove` está vivo | Las SST `add` entran. Las `remove`, y los objetos `data` de los registros `from+1` a `to`, pasan a retirados en esta posición. `flushed = to`. Una compactación tiene `from = to` |
+| `Tables` | `from`, `to`, `remove`, `add` | `from` es el `flushed` actual, `from ≤ to <` su propia posición, todo `remove` está vivo y ningún `add` está vivo ni en `retired` | Las SST `add` entran. Las `remove`, y los objetos `data` de los registros `from+1` a `to`, pasan a retirados en esta posición. `flushed = to`. Una compactación tiene `from = to` |
 | `Candidates` | nombres | siempre | De cada nombre **que nada nombra en esta posición**, nadie lo podrá nombrar después |
 | `CreateTable` | `name` | el nombre está libre | La tabla recibe el identificador `next_table`, que sube en uno |
 | `Options` | `key_window`, `retention` | los dos son 1 o más | Los valores nuevos rigen desde esta posición |
@@ -258,6 +258,12 @@ distintos.
 El **autor** comprueba que su cambio vale justo antes de cada intento, contra el estado hasta la posición anterior. Si
 ya no vale, no lo envía. Como leyó todo lo anterior, en un registro correcto no hay cambios que no valgan; quien
 aplica uno así lo pasa por alto, igual en todos los procesos, y avisa en el log.
+
+**Un `Tables` que perdería filas es `Corrupt`**, no uno que no vale. Pasa si la última versión de una fila, con valor,
+es de un registro entre `from+1` y `to`, y ninguna SST de `add` la abarca con su rango de claves y su rango de versiones.
+Aplicarlo la sacaría de la memoria sin que nada más la nombre. Solo se mira la última versión que hay antes de esa
+posición: una sustituida la conservan unos procesos y otros no, y todos tienen que decidir lo mismo. Una fila borrada no
+cuenta, porque puede no quedar nada que tapar.
 
 ### 4.5 Estado y punto de control
 
@@ -303,6 +309,9 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
 - **Orden de las listas**, estricto y sin repetidos: `writes` y `data.tables` por tabla y clave; `tables` por
   identificador; `sst` y `add` por nivel y nombre; `retired` por posición y nombre; `keys` por `at`; `remove` y `names`
   por nombre. Las claves se comparan byte a byte. Quien lee da `Corrupt` si no se cumple.
+- **Lo que se dice de una SST** cumple `rows ≥ 1`, `min ≤ max`, `oldest ≤ newest`, el LSN de `oldest` no es 0 y el de
+  `newest` no pasa del `to` que la añade. Si no, `Corrupt`: las lecturas descartan una SST por esos rangos sin abrirla, y
+  uno mal puesto haría parecer que la fila no existe.
 - **«El mismo contenido»** de dos puntos de control (sección 8.2) es que lo que hay dentro del sello, una vez abierto,
   sea igual byte a byte. Por eso importan el orden y que los enteros vayan en su forma más corta, como los escribe
   `rmp-serde`.
@@ -338,10 +347,21 @@ final      longitud del pie sellado (u64, little endian), 8 bytes
   bloque siguiente.
 - **Filtro**: el Bloom de `lsm/bloom.rs`, con su marca, sobre la tabla en 4 bytes big endian y la clave detrás. Aquí un
   filtro sin marca es `Corrupt`: ninguna SST de este motor es anterior a ella.
-- **Tamaños**, parámetros de quien escribe: un bloque se cierra al llegar a 64 KiB de claves y valores, y una fila mayor
-  va sola; una SST, a 64 MiB, siempre entre dos claves. Un vaciado puede dar varias. Una SST no puede estar vacía.
+- **Tamaños**, parámetros de quien escribe: un bloque se cierra antes de pasar de 64 KiB, y una fila mayor va sola; una
+  SST, antes de pasar de 64 MiB, siempre entre dos claves. Se cuentan claves, valores y 32 bytes por fila: sin ellos,
+  muchas filas pequeñas darían un filtro y un objeto muy por encima del límite. Un vaciado puede dar varias. Una SST no
+  puede estar vacía.
+- **Lo que un lector admite**: un pie de hasta 256 MiB y un bloque de hasta 64 MiB, ya sellados. Más es `Corrupt`, sin
+  pedirlo: se leen enteros en memoria, y sin cifrado esos números los puede poner cualquiera.
 - **Leer una clave**: `get_range` del pie con `bytes` y `footer`, que da el estado; comprobar su `digest`; mirar el
-  filtro; `get_range` del bloque y comprobar el suyo. El pie se guarda en memoria. Todo lo que no cuadre, `Corrupt`.
+  filtro; `get_range` del bloque y comprobar el suyo. El pie se guarda en memoria. Todo lo que no cuadre, `Corrupt`:
+  - En el pie: `database`; `rows`, `min` y `max` iguales a los del registro; los bloques, uno detrás de otro desde el
+    principio hasta el pie, y en orden. Un `format` mayor es `Config`, y se mira antes de descodificar el resto.
+  - En el bloque: el orden, que empiece y acabe donde dice el índice, y versiones entre `oldest` y `newest`.
+  - Un rango que se sale del objeto (`InvalidInput` de `get_range`) también es `Corrupt`: el objeto está cortado.
+- **Qué SST se miran**: las que abarcan la clave, de mayor a menor `newest`. Se para al encontrar una versión que no sea
+  menor que el `newest` de la siguiente. No importa el nivel.
+- Los ocho bytes del final no los usa nadie que lea a partir de un registro, y no se comprueban.
 - **Objetos `data`**: el objeto se sube antes de saber su posición, así que LSN e índice van a 0 en todas sus filas, y
   valen los de la transacción que lo nombra. Una SST con un LSN 0 es `Corrupt`, y un `data` con otro que 0, también. No
   entra entero en memoria: se lee como una SST más, y el vaciado copia sus filas ya con su versión.
@@ -538,7 +558,14 @@ El estado conoce, para cada clave, la versión de su última escritura. **Tras u
 que leerlo de las SST, y la lectura puede tardar y fallar.
 
 - Se hace antes de construir `R`, nunca con `R` en vuelo. La cola es estricta, así que las de detrás esperan.
-- Lo leído vale para `n`; al aplicar cada registro posterior se corrige con sus escrituras. Revalidar no lee otra vez.
+- Lo leído vale para `n`; al aplicar cada registro posterior se corrige con sus escrituras. Revalidar no lee otra vez,
+  **salvo si `flushed` ha cambiado**: las filas de los registros que se vaciaron entre medias ya no están en memoria, y
+  lo leído antes no las tenía. Darlo por bueno pasaría por alto un commit confirmado. Una compactación no obliga a leer.
+- Las que van delante de la primera que tiene que leer se envían antes, como en la sección 6.1. Se lee para todas las
+  que esperan en el lote de una vez, y cada bloque una sola vez. Si algo falla, solo se insiste con lo que necesita la
+  primera: el error de otra le llegará cuando sea su turno.
+- Una SST que falta porque la limpieza la borró (sección 7.3) no es un error: el estado ya ha avanzado, y se valida
+  contra él.
 - Un error pasajero se repite (sección 5.7) hasta el plazo: `Unavailable`. Uno definitivo es `Refused`, y una SST dañada
   o que falta, `Corrupt`. Los tres son definitivos, porque la transacción no se ha enviado, y solo afectan a ella.
 - Una condición sobre un objeto `data` de otra transacción aún sin vaciar se comprueba igual, leyéndolo.
@@ -738,12 +765,17 @@ trabajan en balde.
 
 ### 8.1 Vaciar
 
-Con el estado en `n`: subir como SST las filas de los registros `flushed+1` a `to ≤ n`, cada una con su versión, y
+Primero se sigue la cola: un proceso que solo vacía no se enteraría nunca de lo que escriben los demás. Con el estado
+en `n`: subir como SST las filas de los registros `flushed+1` a `to ≤ n`, cada una con su versión, y
 confirmar `Tables { from: flushed, to, … }` por el ciclo de la sección 5. Si al perder una posición `flushed` cambió, o
 el objeto subido es candidato (sección 9), se abandona.
 
 Se sube fuera del confirmador, que solo recibe el cambio ya preparado y comprueba si vale antes de cada intento. Sin
-nada que vaciar no escribe. Mientras nadie vacíe, las filas de los registros se acumulan en memoria y abrir los lee
+filas que vaciar no escribe, aunque haya registros de otra clase: `flushed` no pasa de ellos hasta el siguiente vaciado
+con filas. De cada fila sube la última versión hasta `to`, borrados incluidos: pueden tapar una fila de otra SST.
+
+El nombre se apunta **antes** de enviar la subida, para no perderse un `Candidates` que se aplique mientras tanto. El
+plazo de quien llama cubre las dos cosas, subir y confirmar. Mientras nadie vacíe, las filas de los registros se acumulan en memoria y abrir los lee
 todos: el freno de la [sección 9.1 del roadmap](s3db-fulldb-roadmap.md#91-contrapresión) es de F4.
 
 ### 8.2 Punto de control
@@ -820,7 +852,8 @@ Son `anyhow::Error`, como en el resto de la biblioteca, y se distinguen con `Err
 que se saca con `downcast_ref`, porque hacen falta sus dos datos; no puede quedar debajo de `ErrorKind::tag`, que lo
 taparía. Ningún error lleva claves de fila ni valores.
 
-La tabla es de lo que confirma. En `settle` ningún error dice que no se escribiera: es `Unknown`, `Corrupt` si el
+`flush` es también algo que confirma: un error que no sea `Unknown` dice que ninguna fila se ha movido, aunque queden
+objetos subidos que nadie nombra. La tabla es de lo que confirma. En `settle` ningún error dice que no se escribiera: es `Unknown`, `Corrupt` si el
 registro no llega hasta esa posición, o `InvalidInput` si es la 0. Leer al día y abrir dan `Unconfirmed` cuando el
 almacén no contesta, sin `Unknown` dentro: ahí no hay nada escrito que aclarar.
 
@@ -873,6 +906,9 @@ base. Vuelven a mirar cada página antes de borrarla, porque al borrar un objeto
 | Commit que pierde `k` veces | `k+1` `PUT` y `k` `GET` |
 | Commit con una condición rota | 1 `GET` que contesta «no está», salvo que choque con otra de su registro |
 | Lectura al día | 1 `GET` que contesta «no está» |
+| Leer una fila vaciada | 1 `GET` del bloque por cada SST cuyo filtro no la descarta, hasta dar con la última versión. La primera vez, además, 1 `GET` del pie de cada SST que abarca la clave |
+| Commit con condiciones sobre filas vaciadas | Lo mismo que leerlas, y cada bloque una vez para todo el lote |
+| Vaciar | 1 `GET` que contesta «no está», 1 `PUT` por SST y 1 `PUT` |
 | Abrir | 3 `GET`, 2 listados y un `GET` por registro desde `flushed` |
 | Recorte | 1 `GET` y 1 `PUT` por registro, en segundo plano |
 
@@ -1036,6 +1072,7 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 | P11 | Al crear una base hay que dar `key_window` y `retention`; no hay valor por defecto | Ver la pregunta siguiente |
 | P12 | `reencrypt` se niega en un bucket con una base del motor nuevo, hasta F7 | Saltarse sus objetos dejaría creer que la rotación terminó |
 | P13 | El recorte del registro se adelanta de F4 a F2 | Dejarlo en F4 deja sin probar la parte más delicada |
+| P14 | `flush` devuelve `bool`: `false` si no había filas o se adelantó otro | Un informe con filas y bytes sería otro tipo público |
 
 ### Pregunta abierta
 

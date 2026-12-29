@@ -9,23 +9,24 @@ use super::batch::{Batch, Resolved, validate_table_name};
 use super::bin::{Digest, Id};
 use super::error::{Unknown, not_stored, same_failure};
 use super::log::Log;
+use super::lookup::{Failure, Ssts};
 use super::patience::{answered, is_definitive, pause};
 use super::queue::{Queue, Size, Step};
-use super::record::{Edit, Opened, Record, Txn, VERSION, is_remnant};
-use super::state::Tail;
-use super::ticket::{Ticket, Waiter, Work};
+use super::record::{At, Edit, Opened, Record, Txn, VERSION, is_remnant};
+use super::state::{Current, Flushed, Tail};
+use super::ticket::{Done, Flush, Ticket, Waiter, Work};
 use super::{Options, Version};
 use crate::backend::{Cas, is_permanent, is_unsent, never_deleted};
 use crate::error::{ErrorKind, check, fail};
 use anyhow::Result;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_TABLES: usize = 4096;
 
 pub(super) struct Committer {
-    pub(super) log: Log,
+    pub(super) log: Arc<Log>,
     queue: Arc<Queue>,
 }
 
@@ -77,8 +78,17 @@ enum Verdict {
     Gone,
 }
 
+/// What the first transaction without a [`Verdict`] is waiting for.
+enum Need {
+    Nothing,
+    /// The commits of others.
+    Log,
+    /// The rows that it has conditions on.
+    Ssts,
+}
+
 impl Committer {
-    pub(super) fn new(log: Log, options: Options) -> Self {
+    pub(super) fn new(log: Arc<Log>, options: Options) -> Self {
         Committer {
             log,
             queue: Arc::new(Queue::new(options)),
@@ -94,7 +104,8 @@ impl Committer {
     pub(super) async fn commit(self: &Arc<Self>, batch: Batch, timeout: Duration) -> Result<Version> {
         batch.validate()?;
         let size = batch.size();
-        self.submit(Work::Commit(batch), size).answer(timeout).await
+        let done = self.submit(Work::Commit(batch), size).answer(timeout).await?;
+        Ok(done.at)
     }
 
     pub(super) async fn settle(self: &Arc<Self>, unknown: Unknown, timeout: Duration) -> Result<bool> {
@@ -136,7 +147,7 @@ impl Committer {
         }
     }
 
-    fn submit(self: &Arc<Self>, work: Work, size: Size) -> Waiter {
+    pub(super) fn submit(self: &Arc<Self>, work: Work, size: Size) -> Waiter {
         let (waiter, needs_task) = self.queue.submit(work, size);
         if needs_task {
             let turn = Turn {
@@ -157,7 +168,7 @@ impl Committer {
 
     /// The change that `work` still needs after `tail`, if it is one. Looked at again after each
     /// lost position.
-    fn change(work: &Work, tail: &Tail) -> Result<Option<Edit>> {
+    fn change(&self, work: &Work, tail: &Tail) -> Result<Option<Edit>> {
         match work {
             Work::Close(lsn) if tail.applied < *lsn => Ok(Some(Edit::Noop)),
             Work::CreateTable(name) if tail.tables.id(name).is_none() => {
@@ -168,17 +179,28 @@ impl Committer {
                 );
                 Ok(Some(Edit::CreateTable { name: name.clone() }))
             }
-            Work::Close(_) | Work::CreateTable(_) | Work::Commit(_) | Work::Write(_) => Ok(None),
+            // Others may have moved the same rows, or be about to delete the objects.
+            Work::Flush(Flush { from, to, add })
+                if tail.flushed == *from && add.iter().all(|sst| self.log.state.may_name(&sst.name)) =>
+            {
+                Ok(Some(Edit::Tables {
+                    from: *from,
+                    to: *to,
+                    remove: Vec::new(),
+                    add: add.clone(),
+                }))
+            }
+            Work::Close(_) | Work::CreateTable(_) | Work::Flush(_) | Work::Commit(_) | Work::Write(_) => Ok(None),
         }
     }
 
     /// What becomes of each of `tickets`, in their order, in the record that goes by `name`. It
-    /// stops short at the first one that has to look for the commits of others: those behind it
-    /// can't overtake it. `looked` is as in [`Turn`].
-    fn judge(&self, tickets: &[Ticket], name: Unknown, looked: u64) -> Vec<Verdict> {
+    /// stops short at the first one that needs something from the store: those behind it can't
+    /// overtake it. `looked` is as in [`Turn`].
+    fn judge(&self, tickets: &[Ticket], name: Unknown, looked: u64) -> (Vec<Verdict>, Need) {
         let resolved = tickets.iter().filter_map(|ticket| match &ticket.work {
             Work::Write(resolved) => Some((ticket, resolved)),
-            Work::Commit(_) | Work::CreateTable(_) | Work::Close(_) => None,
+            _ => None,
         });
         let has_conditions = resolved.clone().any(|(_, resolved)| !resolved.conditions.is_empty());
         // Whether each row that the ones before write is there after them.
@@ -191,7 +213,9 @@ impl Committer {
                     // The version it would have is of a commit that nobody has been told of.
                     Some(is_there) => condition.version.is_none() && !is_there,
                     None => {
-                        let version = self.log.state.version(condition.table, &condition.key);
+                        let Current::Known(version) = self.log.state.version(condition.at(), condition.flushed) else {
+                            return (verdicts, Need::Ssts);
+                        };
                         if version != condition.version {
                             verdict = Verdict::Broken;
                             break;
@@ -204,7 +228,7 @@ impl Committer {
                 }
             }
             match verdict {
-                Verdict::Broken if ticket.number >= looked => return verdicts,
+                Verdict::Broken if ticket.number >= looked => return (verdicts, Need::Log),
                 Verdict::Holds if !ticket.caller.sends(name) => verdict = Verdict::Gone,
                 Verdict::Holds if has_conditions => {
                     let rows = writes.iter();
@@ -214,7 +238,7 @@ impl Committer {
             }
             verdicts.push(verdict);
         }
-        verdicts
+        (verdicts, Need::Nothing)
     }
 
     /// Sends `proposal` until its position is decided, for as long as anybody in `group` or in the
@@ -292,6 +316,36 @@ impl Committer {
     }
 }
 
+/// What the SSTs say of some rows, by table and key: the version, or `None` if it isn't there.
+type Versions = BTreeMap<(u32, Vec<u8>), Option<Version>>;
+
+/// The version of a row that is there, also counting one that was deleted as absent.
+fn present(found: Option<(Version, bool)>) -> Option<Version> {
+    found.and_then(|(version, is_there)| is_there.then_some(version))
+}
+
+impl Log {
+    /// The rows that `tickets` have conditions on and that only the SSTs can tell of, in order.
+    fn unread(&self, tickets: &[Ticket]) -> BTreeSet<(u32, Vec<u8>)> {
+        let resolved = tickets.iter().filter_map(|ticket| match &ticket.work {
+            Work::Write(resolved) => Some(resolved),
+            _ => None,
+        });
+        let conditions = resolved.flat_map(|resolved| &resolved.conditions);
+        conditions
+            .filter(|condition| matches!(self.state.version(condition.at(), condition.flushed), Current::InSsts))
+            .map(|condition| (condition.table, condition.key.clone()))
+            .collect()
+    }
+
+    /// The versions of `rows`, asking the store once for each thing.
+    async fn versions(&self, ssts: &Ssts, rows: &BTreeSet<(u32, Vec<u8>)>) -> Result<Versions> {
+        let at: Vec<At<'_>> = rows.iter().map(|(table, key)| (*table, key.as_slice())).collect();
+        let found = self.find(ssts, &at, |row| row.value.is_some()).await?;
+        Ok(rows.iter().cloned().zip(found.into_iter().map(present)).collect())
+    }
+}
+
 /// The task that commits. There is one at most.
 struct Turn {
     committer: Arc<Committer>,
@@ -347,11 +401,14 @@ impl Turn {
 
     async fn change(&mut self, ticket: Ticket) {
         let tail = self.committer.log.state.tail();
-        let edit = match Committer::change(&ticket.work, &tail) {
+        let edit = match self.committer.change(&ticket.work, &tail) {
             Ok(Some(edit)) => edit,
             Ok(None) => {
                 let lsn = tail.applied;
-                return ticket.caller.answer(Ok(Version { lsn, index: 0 }));
+                return ticket.caller.answer(Ok(Done {
+                    at: Version { lsn, index: 0 },
+                    is_written: false,
+                }));
             }
             Err(error) => return ticket.caller.answer(Err(error)),
         };
@@ -385,7 +442,7 @@ impl Turn {
                 return fail_each(tickets, not_stored(error));
             }
         };
-        let verdicts = committer.judge(&tickets, name, self.looked);
+        let (verdicts, need) = committer.judge(&tickets, name, self.looked);
         let behind = tickets.split_off(verdicts.len()).into_iter().chain(behind);
         let mut group = Group::default();
         let mut txns = Vec::with_capacity(tickets.len());
@@ -394,7 +451,7 @@ impl Turn {
                 Verdict::Holds => {
                     let writes = match &mut ticket.work {
                         Work::Write(resolved) => std::mem::take(&mut resolved.writes),
-                        Work::Commit(_) | Work::CreateTable(_) | Work::Close(_) => continue,
+                        _ => continue,
                     };
                     txns.push(Txn {
                         key: None,
@@ -408,11 +465,14 @@ impl Turn {
                 Verdict::Gone => {}
             }
         }
-        if group.sent.is_empty() {
-            self.look(behind).await;
-        } else {
+        if !group.sent.is_empty() {
             queue.give_back(behind);
-            self.send(&tail, name, txns, Vec::new(), group).await;
+            return self.send(&tail, name, txns, Vec::new(), group).await;
+        }
+        match need {
+            Need::Ssts => self.read(behind.collect()).await,
+            // Without a need, those behind have to find their tables.
+            Need::Log | Need::Nothing => self.look(behind).await,
         }
     }
 
@@ -460,6 +520,57 @@ impl Turn {
             }
             Err(error) => {
                 first.caller.answer(Err(not_stored(error)));
+                queue.give_back(tickets);
+            }
+        }
+    }
+
+    /// Reads what the SSTs have of the rows that `tickets` have conditions on: of those of the first
+    /// one, and of all the others if it can be done at once.
+    async fn read(&mut self, mut tickets: Vec<Ticket>) {
+        let Committer { log, queue } = self.committer.as_ref();
+        let (up_to, ssts) = log.state.ssts();
+        let all = log.unread(&tickets);
+        let Some((first, others)) = tickets.split_first_mut() else {
+            return;
+        };
+        let its = log.unread(std::slice::from_ref(first));
+        let read = async {
+            // Without insisting: what fails may be of no matter to the first one.
+            if let Ok(found) = log.versions(&ssts, &all).await {
+                return Ok(found);
+            }
+            let rows: Vec<At<'_>> = its.iter().map(|(table, key)| (*table, key.as_slice())).collect();
+            let found = log.look_up(&ssts, &rows, |row| row.value.is_some()).await?;
+            Ok(its.iter().cloned().zip(found.into_iter().map(present)).collect())
+        };
+        let read: Result<Versions, Failure> = tokio::select! {
+            biased;
+            read = read => read,
+            () = first.caller.gone() => return queue.give_back(tickets),
+        };
+        match read {
+            Ok(versions) => {
+                for ticket in std::iter::once(first).chain(others) {
+                    let Work::Write(resolved) = &mut ticket.work else {
+                        continue;
+                    };
+                    for condition in &mut resolved.conditions {
+                        // Only if it was asked for. That it isn't there is an answer too.
+                        if let Some(&version) = versions.get(&(condition.table, condition.key.clone())) {
+                            condition.flushed = Some(Flushed { up_to, version });
+                        }
+                    }
+                }
+                queue.give_back(tickets);
+            }
+            // The state has gone on, so the next time others are read.
+            Err(Failure::TooOld) => queue.give_back(tickets),
+            Err(Failure::Other(error)) => {
+                let mut tickets = tickets.into_iter();
+                if let Some(first) = tickets.next() {
+                    first.caller.answer(Err(not_stored(error)));
+                }
                 queue.give_back(tickets);
             }
         }
@@ -520,7 +631,10 @@ impl Turn {
             }
             for (index, ticket) in (0..).zip(sent) {
                 let lsn = name.lsn();
-                ticket.caller.answer(Ok(Version { lsn, index }));
+                ticket.caller.answer(Ok(Done {
+                    at: Version { lsn, index },
+                    is_written: true,
+                }));
             }
             for ticket in beaten {
                 ticket.caller.answer(Err(conflict()));

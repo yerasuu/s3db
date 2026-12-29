@@ -6,6 +6,7 @@ use super::Version;
 use super::batch::{Batch, Resolved};
 use super::error::Unknown;
 use super::queue::{Queue, Size};
+use super::record::Sst;
 use crate::error::ErrorKind;
 use anyhow::Result;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,6 +21,32 @@ pub(super) enum Work {
     CreateTable(String),
     /// Have something at this position, whatever it is.
     Close(u64),
+    /// Move rows out of the log.
+    Flush(Flush),
+}
+
+/// The rows of the records after `from` up to `to`, in SSTs that are stored.
+pub(super) struct Flush {
+    pub(super) from: u64,
+    pub(super) to: u64,
+    pub(super) add: Vec<Sst>,
+}
+
+impl Work {
+    /// Whether it takes a record for itself.
+    pub(super) fn is_change(&self) -> bool {
+        match self {
+            Work::Commit(_) | Work::Write(_) => false,
+            Work::CreateTable(_) | Work::Close(_) | Work::Flush(_) => true,
+        }
+    }
+}
+
+/// How a [`Work`] ended that didn't fail.
+pub(super) struct Done {
+    pub(super) at: Version,
+    /// `false` if there was no need to, or no use in it, by the time of its turn.
+    pub(super) is_written: bool,
 }
 
 enum Stage {
@@ -51,13 +78,13 @@ pub(super) struct Ticket {
 
 /// The side of the task.
 pub(super) struct Caller {
-    answer: oneshot::Sender<Result<Version>>,
+    answer: oneshot::Sender<Result<Done>>,
     stage: Shared,
 }
 
 /// The side of the caller. Dropping it is leaving without an answer.
 pub(super) struct Waiter {
-    answer: oneshot::Receiver<Result<Version>>,
+    answer: oneshot::Receiver<Result<Done>>,
     stage: Shared,
     queue: Arc<Queue>,
     number: u64,
@@ -117,7 +144,7 @@ impl Caller {
         !matches!(before, Stage::Gone)
     }
 
-    pub(super) fn answer(self, answer: Result<Version>) {
+    pub(super) fn answer(self, answer: Result<Done>) {
         // Nobody is there for it if they left meanwhile.
         let _ = self.answer.send(answer);
     }
@@ -125,7 +152,7 @@ impl Caller {
 
 impl Waiter {
     /// The answer, or what can be said without one after `timeout`, or if the task died.
-    pub(super) async fn answer(mut self, timeout: Duration) -> Result<Version> {
+    pub(super) async fn answer(mut self, timeout: Duration) -> Result<Done> {
         let answered = tokio::time::timeout(timeout, &mut self.answer).await;
         let cause = match answered {
             Ok(Ok(answer)) => return answer,

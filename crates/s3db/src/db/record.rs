@@ -80,19 +80,32 @@ pub(super) struct Data {
     tables: Vec<(u32, Bin, Bin, u64)>,
 }
 
-#[derive(Serialize, Deserialize)]
+/// What a record says of an SST, which is all that anybody goes by to read it.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Sst {
-    name: SstName,
-    level: u8,
-    bytes: u64,
-    footer: u32,
-    digest: Digest,
-    rows: u64,
-    min: (u32, Bin),
-    max: (u32, Bin),
-    oldest: (u64, u32),
-    newest: (u64, u32),
+    pub(super) name: SstName,
+    pub(super) level: u8,
+    /// Of the whole object.
+    pub(super) bytes: u64,
+    /// The length of its sealed footer, and the digest of it.
+    pub(super) footer: u32,
+    pub(super) digest: Digest,
+    pub(super) rows: u64,
+    pub(super) min: Place,
+    pub(super) max: Place,
+    pub(super) oldest: (u64, u32),
+    pub(super) newest: (u64, u32),
+}
+
+/// A table and a key in it, in the order that rows are stored in.
+pub(super) type Place = (u32, Bin);
+
+/// [`Place`] without owning it.
+pub(super) type At<'a> = (u32, &'a [u8]);
+
+pub(super) fn at(place: &Place) -> At<'_> {
+    (place.0, &place.1.0)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -118,12 +131,29 @@ pub(super) enum Edit {
 }
 
 /// `<20 digits>-<32 hex>.sst`. It becomes part of a key, so nothing else is taken.
-#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct SstName(String);
+
+impl SstName {
+    /// A new one, for whoever knows the log up to `lsn`.
+    pub(super) fn new(lsn: u64) -> Result<Self> {
+        Ok(SstName(format!("{lsn:020}-{:?}.sst", Id::random()?)))
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 /// An [`SstName`], or that of a part of a large value, which is the same without the `.sst`.
 #[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ObjectName(String);
+
+impl ObjectName {
+    pub(super) fn is(&self, sst: &SstName) -> bool {
+        self.0 == sst.0
+    }
+}
 
 fn is_object_name(name: &str) -> bool {
     name.split_once('-').is_some_and(|(lsn, random)| {
@@ -239,11 +269,21 @@ impl Txn {
     }
 }
 
+impl Sst {
+    /// `to` is the last position that it can have rows of. One that breaks this would be passed over
+    /// by reads that need it.
+    fn is_well_formed(&self, to: u64) -> bool {
+        self.rows > 0 && self.min <= self.max && self.oldest <= self.newest && self.oldest.0 > 0 && self.newest.0 <= to
+    }
+}
+
 impl Edit {
     fn is_well_formed(&self) -> bool {
         match self {
-            Edit::Tables { remove, add, .. } => {
-                remove.is_sorted_by(|a, b| a < b) && add.is_sorted_by(|a, b| (a.level, &a.name) < (b.level, &b.name))
+            Edit::Tables { to, remove, add, .. } => {
+                remove.is_sorted_by(|a, b| a < b)
+                    && add.is_sorted_by(|a, b| (a.level, &a.name) < (b.level, &b.name))
+                    && add.iter().all(|sst| sst.is_well_formed(*to))
             }
             Edit::Candidates { names } => names.is_sorted_by(|a, b| a < b),
             Edit::CreateTable { .. } | Edit::Options { .. } | Edit::Noop => true,

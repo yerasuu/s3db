@@ -3,8 +3,8 @@
 use super::Version;
 use super::bin::Bin;
 use super::queue::Size;
-use super::record::Write;
-use super::state::{Tables, no_table};
+use super::record::{At, Write};
+use super::state::{Flushed, Tables, no_table};
 use crate::error::check;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
@@ -89,6 +89,14 @@ pub(super) struct Condition {
     pub(super) key: Vec<u8>,
     /// `None` if there has to be no row.
     pub(super) version: Option<Version>,
+    /// What the SSTs say of the row, once they were read.
+    pub(super) flushed: Option<Flushed>,
+}
+
+impl Condition {
+    pub(super) fn at(&self) -> At<'_> {
+        (self.table, &self.key)
+    }
 }
 
 impl std::fmt::Debug for Batch {
@@ -229,11 +237,12 @@ impl Batch {
         let mut conditions = Vec::with_capacity(self.count_conditions());
         for (name, required) in self.conditions {
             let table = id(&name)?;
-            conditions.extend(
-                required
-                    .into_iter()
-                    .map(|(key, version)| Condition { table, key, version }),
-            );
+            conditions.extend(required.into_iter().map(|(key, version)| Condition {
+                table,
+                key,
+                version,
+                flushed: None,
+            }));
         }
         let by_id = self.writes.into_iter().map(|(name, rows)| Ok((id(&name)?, rows)));
         let by_id: BTreeMap<_, _> = by_id.collect::<Result<_>>()?;

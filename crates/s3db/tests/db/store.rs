@@ -10,6 +10,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
     Get,
+    /// Of part of an object.
+    Range,
     Put,
     /// Of a prefix, given as the key.
     List,
@@ -226,6 +228,6 @@ impl Backend for Store {
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
-        self.inner.get_range(key, offset, len).await
+        self.run(Op::Range, key, self.inner.get_range(key, offset, len)).await
     }
 }

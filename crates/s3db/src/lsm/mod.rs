@@ -40,7 +40,8 @@
 //! fixed at creation, not something that varies block to block.
 
 mod acknowledge;
-mod bloom;
+// The SSTs of `crate::db` have the same filter.
+pub(crate) mod bloom;
 pub mod compactor;
 pub mod lease;
 mod location;

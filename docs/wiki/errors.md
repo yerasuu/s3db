@@ -36,7 +36,7 @@ The enum is `#[non_exhaustive]`.
 
 ## Commits of `s3db::db`
 
-`Database::commit` and `create_table` take a timeout and end in one of three ways:
+`Database::commit`, `create_table` and `flush` take a timeout and end in one of three ways:
 
 | Result | Is it stored? |
 |---|---|
@@ -71,6 +71,10 @@ async fn is_committed(database: &Database, batch: Batch) -> anyhow::Result<bool>
   same `Unknown`, also if the store refuses the read.
 - `Conflict` is a condition of the batch (`require_absent`, `require_version`) that doesn't hold. Read the row again with
   `Database::latest`, and build another batch from it.
+- `flush` only moves rows that are stored already, so none is lost however it ends, and calling it again is always fine.
+- `Snapshot::get` reads flushed rows from the store. If it can't, it is an error and never `None`: `Corrupt` if an object
+  is damaged or missing, `Unconfirmed` if the store kept failing, and `Conflict` if the snapshot is so old that what it
+  needs was deleted. Take another snapshot then.
 - Don't repeat a commit that ended `Unconfirmed` without settling it, unless writing it twice is fine.
 - Dropping the call before it returns is like running out of time, without the error that tells which.
 
