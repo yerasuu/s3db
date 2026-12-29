@@ -22,6 +22,7 @@ Passphrases come only from the environment: `S3DB_PASSPHRASE` (for a keyring buc
 | `count <prefix>` | number of objects and bytes | no |
 | `get <key>` | decrypt one object, print as JSON | no |
 | `names <collection>` | entry names | no |
+| `hidden <collection> [--name <name>]... [--probe]` | look for [entries that MinIO leaves out of listings](configuration-and-backends.md#looking-for-hidden-entries) | probe objects, with `--probe` |
 | `schema <collection>` | migration state | no |
 | `verify <prefix>` | try to decrypt everything, report failures (large streams are only listed) | no |
 | `rm <key> --yes` | delete one object | yes |

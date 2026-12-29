@@ -140,4 +140,5 @@ let ready = probe.ready().await;
 
 `WriteCoalescer::write_confirmed` answers all the calls for a key within the window with one `put_cas` of the last
 value, so call it from several tasks at once: a loop that awaits each call joins nothing. After an error the value may
-have been stored (only the reply was lost), and is never stored later.
+have been stored (only the reply was lost), and is never stored later. It takes any key, also one that MinIO would
+[leave out of listings](configuration-and-backends.md#looking-for-hidden-entries).

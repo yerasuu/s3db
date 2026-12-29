@@ -8,6 +8,10 @@
 //!
 //! It stores the bytes it is given, as they are: seal them first (see
 //! [`crate::Cipher::seal`], with the key as AAD) or they are stored in plaintext.
+//!
+//! It takes any key as well. Where [`Backend::hides_nested_keys`], as on MinIO, one below
+//! another object's (`a.json/b.json` next to `a.json`) is stored and left out of listings, so
+//! backups and [`crate::key_rotation::reencrypt`] miss it.
 
 use crate::backend::{Backend, Cas};
 use crate::error::ErrorKind;

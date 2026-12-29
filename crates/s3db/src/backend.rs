@@ -508,6 +508,10 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// through, which `If-Match` takes for any version or for several: `s3` and `r2`
     /// refuse them with [`ErrorKind::InvalidInput`]. To the `local` engines they are etags
     /// that no object has, so a [`Cas::Conflict`]. The same goes for [`Self::delete_cas`].
+    ///
+    /// It takes any key the store does. Where [`Self::hides_nested_keys`], as on MinIO, one
+    /// below another object's (`a/b` next to `a`) is stored and left out of listings, so
+    /// whatever goes by them misses it.
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas>;
     /// Best-effort delete: missing-already isn't an error (the caller's
     /// goal, "this key is gone", already holds), and a single key's own

@@ -523,7 +523,8 @@ async fn purge_generation(
 /// suffix of the collection, can't be created, whether the other entry exists or not. The
 /// same goes for a prefix with such a part, other than its first. The first one costs five
 /// requests, to find out whether the store does that ([`Backend::hides_nested_keys`]); no
-/// other name costs anything.
+/// other name costs anything. An entry `par` can still be created where an earlier version
+/// stored a `par.json/kid`, which it hides: [`Collection::find_hidden`] looks for those.
 ///
 /// The clocks of the machines that write to a bucket have to agree to within the time
 /// between the writes they date. [`Self::version_timestamp`],
@@ -2337,7 +2338,7 @@ impl Collection {
     /// this collection's own bookkeeping rather than an entry. Shared by
     /// [`Self::list_names`] and [`Self::list_names_page`] so the two can't
     /// disagree about what counts as an entry.
-    fn name_from_key(&self, key: &str, scan_prefix: &str) -> Option<String> {
+    pub(crate) fn name_from_key(&self, key: &str, scan_prefix: &str) -> Option<String> {
         let rest = key.strip_prefix(scan_prefix)?;
         // Anything under this prefix whose first component starts with `.` is
         // this crate's own bookkeeping, never an entry: `validate_path`

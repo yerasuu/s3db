@@ -59,6 +59,9 @@ delete_prefix(b, "pages/").await?;                           // returns a SweepR
 R2 and MinIO it leaves a small object that reads and listings take for none, see
 [conditional deletes](configuration-and-backends.md#conditional-deletes).
 
+`put_json` takes any key, also one below another object's (`a.json/b.json` next to `a.json`), which MinIO stores and
+[leaves out of listings](configuration-and-backends.md#looking-for-hidden-entries). Don't create those.
+
 `get_json_uncached` and `object_exists` ask the store itself, past every cache. `Backend::list_page(prefix, after,
 limit)` is a portable, stateless cursor (a key, not an opaque token) that `delete_prefix`, `count_prefix` and
 everything above build on. The wire format is MessagePack, encrypted unless the cipher is

@@ -216,7 +216,7 @@ fn split_commas(list: &str) -> Vec<String> {
 }
 
 /// `<prefix>[,suffix=<suffix>][,hash-buckets=<n>]`.
-fn described_collection(spec: &str) -> Result<Collection> {
+pub fn described_collection(spec: &str) -> Result<Collection> {
     let mut parts = split_commas(spec).into_iter();
     let mut collection = collection(&parts.next().unwrap_or_default())?;
     for part in parts {
@@ -234,7 +234,7 @@ fn described_collection(spec: &str) -> Result<Collection> {
                     .context("hash-buckets takes a number above 0")?;
                 collection = collection.with_hash_prefix(buckets);
             }
-            _ => bail!("{part:?} in --collection {spec:?} is neither suffix=<suffix> nor hash-buckets=<n>"),
+            _ => bail!("{part:?} in the collection {spec:?} is neither suffix=<suffix> nor hash-buckets=<n>"),
         }
     }
     Ok(collection)

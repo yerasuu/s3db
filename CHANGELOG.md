@@ -68,6 +68,14 @@ aren't affected.
   part before a `/`, other than the first, that has the same one. That includes a few that hide nothing, such as
   `sites/a.toml/config.toml` where the suffix is `/config.toml`: `Entity::create_op`, which knows the suffix, takes
   them.
+- **`Collection::find_hidden` and `s3db-inspect hidden <collection>`**, new, look for entries that are hidden already,
+  and for those that would be once another is created: `par` can still be created where an earlier version stored a
+  `par.json/kid`, and hides it. They only read, except that `--probe` writes a few objects of its own to find out
+  whether the store hides any. MinIO tells of a hidden entry only to whoever knows its name, so they try the names you
+  give and those that archived versions and other records have, can miss others, and never call such a store clean. See
+  [looking for hidden entries](docs/wiki/configuration-and-backends.md#looking-for-hidden-entries).
+- Documented: `Backend::put_cas`, `put_json` and `WriteCoalescer` take any key, so they can create ones that such a store
+  hides, and `object_exists` is `false` for a hidden object.
 - `claim_op` of a hashed index whose root is a single part ending in `.json`, such as `users.json`, is no longer refused.
 
 ### Spool

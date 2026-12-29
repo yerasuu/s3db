@@ -26,19 +26,30 @@ pub(crate) const PROBE_PREFIX: &str = ".conf/s3-delete-probe";
 /// Whether an entry of `name` under `prefix` would be below the key another entry can have,
 /// with `suffix` being what the collection ends its keys in.
 pub(crate) fn may_nest(prefix: &str, name: &str, suffix: &str) -> bool {
+    prefixes_above(prefix, suffix).next().is_some() || names_above(name, suffix).next().is_some()
+}
+
+/// What `prefix` is below of, or is itself, that the key of another entry can be.
+pub(crate) fn prefixes_above<'a>(prefix: &'a str, suffix: &'a str) -> impl Iterator<Item = &'a str> {
     // Nobody's entries are at the root, nor among the backups, where one whose id ends in
     // `.json` is a directory like any other.
-    let prefix = match prefix.split_once('/') {
-        Some((_, rest)) if !prefix.starts_with(".conf/backups/") => rest,
-        _ => "",
-    };
-    let is_key = |above: &str| above.ends_with(ENTRY_SUFFIX) || above.ends_with(suffix);
-    // Without a suffix any name is a key, but a prefix is what the application chose, and
-    // refusing every entry under it would help nobody.
-    let in_prefix = prefix
-        .split('/')
-        .any(|part| part.ends_with(ENTRY_SUFFIX) || (!suffix.is_empty() && part.ends_with(suffix)));
-    in_prefix || name.match_indices('/').any(|(end, _)| is_key(&name[..end]))
+    let ends = prefix.match_indices('/').map(|(end, _)| end).chain([prefix.len()]);
+    ends.skip(1)
+        .filter(|_| !prefix.starts_with(".conf/backups/"))
+        .map(|end| &prefix[..end])
+        // Without a suffix any name is a key, but a prefix is what the application chose, and
+        // refusing every entry under it would help nobody.
+        .filter(move |above| {
+            let part = above.rsplit('/').next().unwrap_or(above);
+            part.ends_with(ENTRY_SUFFIX) || (!suffix.is_empty() && part.ends_with(suffix))
+        })
+}
+
+/// The beginnings of `name` that, after the same prefix, the key of another entry can end in.
+pub(crate) fn names_above<'a>(name: &'a str, suffix: &'a str) -> impl Iterator<Item = &'a str> {
+    name.match_indices('/')
+        .map(|(end, _)| &name[..end])
+        .filter(move |above| above.ends_with(ENTRY_SUFFIX) || above.ends_with(suffix))
 }
 
 /// [`may_nest`] for the members of the index `root`/`kind`, or for its values if `member`

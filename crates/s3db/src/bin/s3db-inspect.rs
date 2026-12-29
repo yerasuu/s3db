@@ -9,7 +9,8 @@
 //! and `compat apply`. The first four need `--yes` or `--apply`: `rm` deletes an
 //! object, `rebind` writes one back re-sealed, `migrate-bootstrap` rewrites
 //! `.conf/encryption.json` and `repair-counters` writes version counters. `compat apply` runs the steps of
-//! [`s3db::compat::apply`], and deletes only with `--delete`.
+//! [`s3db::compat::apply`], and deletes only with `--delete`. `hidden --probe` writes and
+//! removes objects of its own, and touches no other.
 //!
 //! The commands that decrypt open single-key buckets and `key_rotation` ones,
 //! told apart by their `.conf/encryption.json`. A bucket without that object is
@@ -46,6 +47,19 @@ commands:
   count <prefix>          how many objects, and how many bytes
   get <key>               decrypt one object and print it as JSON
   names <collection>      entry names of a Collection (skips its bookkeeping)
+  hidden <collection> [--name <name>]... [--probe]
+                          entries that a store such as MinIO leaves out of its
+                          listings (`par.json/kid` once there is `par`), and
+                          those that it would. <collection> as for --collection
+                          below, or the prefix of a Blob. Such a store only tells
+                          of a hidden entry by its name, so not all can be found:
+                          it tries each --name, and those it still finds in
+                          archived versions and other records. It only reads.
+                          With --probe it first finds out whether the store hides
+                          any, for which it writes a few small objects under
+                          .conf/s3-delete-probe/ and removes them. Exits with 0
+                          only if it hides none, 1 if it found any entry or
+                          failed, 2 if it found none and there may be some
   schema <collection>     a Collection's migration bookkeeping
   verify <prefix>         try to decrypt everything under a prefix, report what fails
                           (large stream-sealed objects are listed, not checked)
@@ -200,6 +214,7 @@ async fn run() -> Result<()> {
         "count" => count(&backend, operands).await,
         "get" => get(&backend, encryption, operands).await,
         "names" => names(&backend, operands).await,
+        "hidden" => hidden(&backend, operands).await,
         "schema" => schema(&backend, encryption, operands).await,
         "verify" => verify(&backend, encryption, operands).await,
         "rm" => rm(&backend, operands).await,
@@ -437,6 +452,54 @@ async fn names(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
     }
     println!("{total} entry name(s)");
     Ok(())
+}
+
+/// See [`Collection::find_hidden`].
+async fn hidden(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
+    let collection = compat::described_collection(operand(operands, 0, "<collection>")?)?;
+    let mut names = Vec::new();
+    // The `local` engines know the answer without writing anything.
+    let mut asks = backend.as_any().is::<LocalBackend>();
+    let mut flags = operands[1..].iter();
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "--name" => names.push(flags.next().context("--name needs a value")?.as_str()),
+            "--probe" => asks = true,
+            other => bail!("hidden doesn't take {other:?}\n{USAGE}"),
+        }
+    }
+    let store_hides = match asks {
+        true => Some(backend.hides_nested_keys().await?),
+        false => None,
+    };
+    let report = collection.find_hidden(backend.as_ref(), &names, store_hides).await?;
+    if report.is_clean() {
+        println!("nothing to check: this store lists every object");
+        return Ok(());
+    }
+    for name in &report.hidden {
+        println!("HIDDEN {}", printable(name));
+    }
+    for entry in &report.at_risk {
+        println!(
+            "AT RISK {}: hidden by an object at {}",
+            printable(&entry.name),
+            printable(&entry.hidden_by.join(" or "))
+        );
+    }
+    println!("{} hidden, {} at risk", report.hidden.len(), report.at_risk.len());
+    println!(
+        "{}",
+        match report.store_hides {
+            Some(true) =>
+                "NOT CONCLUSIVE: this store hides entries, and there may be others whose name nothing here tells",
+            _ =>
+                "NOT CONCLUSIVE: it isn't known whether this store hides entries (--probe finds out). If it does, there \
+                 may be others whose name nothing here tells",
+        }
+    );
+    let found = !report.hidden.is_empty() || !report.at_risk.is_empty();
+    std::process::exit(if found { 1 } else { 2 });
 }
 
 async fn schema(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[String]) -> Result<()> {

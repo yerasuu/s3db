@@ -172,8 +172,33 @@ migrations and `reencrypt`, after which `forget_key` used to drop the key it sti
 write two small objects under `.conf/s3-delete-probe/`, list them and remove them, five requests in all. If that fails,
 so does the creation or `forget_key`. AWS S3 and RustFS list both keys, and nothing changes there.
 
-Only MinIO's disks tell which entries are hidden. This prints their keys; give it the directory of the bucket on every
-drive:
+#### Looking for hidden entries
+
+`s3db-inspect hidden`, or `Collection::find_hidden` (since 0.8.1), looks through one collection. It reads and lists,
+and writes and deletes nothing. It reports:
+
+- **hidden** entries: stored, and left out of listings;
+- entries **at risk**: listed now, and hidden as soon as there is an object at one of the keys it gives. A
+  `par.json/kid` from an earlier version is one: creating `par` isn't refused, and hides it.
+
+```sh
+s3db-inspect --config s3.json hidden notes --probe --name par.json/kid
+```
+
+**Finding nothing doesn't mean that there is nothing.** MinIO shows a hidden object only to whoever asks for its exact
+key: listing `notes/par.json/` gives nothing either. So the check tries the names you give (`--name`), and those in the
+keys of archived versions, creation times, deadlines and blob parts that are still listed. An entry never overwritten
+usually has none of those. The result is therefore never clean on a store that hides keys (`is_clean()` is `false`, and
+the command says `NOT CONCLUSIVE` and exits with 2, or with 1 if it found any). The entries at risk are complete: run it
+before creating names that other entries may be below of.
+
+It doesn't find out by itself whether the store hides keys, because on `s3` and `r2` that takes writing: give it the
+answer of `Backend::hides_nested_keys`, or use `--probe`, which writes a few small objects under
+`.conf/s3-delete-probe/` and removes them. If the answer is no, there is nothing to check. Without it, the result isn't
+conclusive on any `s3` or `r2` bucket.
+
+Only MinIO's disks tell all the entries that are hidden. This prints their keys; give it the directory of the bucket on
+every drive:
 
 ```sh
 find /mnt/drive*/my-bucket -name xl.meta -printf '%P\n' | sed 's|/xl.meta$||' | sort -u |
@@ -183,9 +208,14 @@ find /mnt/drive*/my-bucket -name xl.meta -printf '%P\n' | sed 's|/xl.meta$||' | 
 
 Read each one with the name it has, write it under another, and delete it, all before a key is forgotten.
 
-**Not covered**: keys you write yourself with `Backend::put_cas`, `put_json` or a `WriteCoalescer`, and a key given to
-`TxnOp::create` or `UpdateOp::create` for a collection whose suffix is empty or has no dot. Nor is an entry `par`
-refused where a `par.json/kid` from an earlier version is, which it hides. Don't put a key below `<another key>/`.
+**Not covered**, so take care of these yourself:
+
+- **`Backend::put_cas`, `put_json` and `WriteCoalescer` can create keys that the store hides.** They take any key and
+  refuse none for this. Don't put one below `<another key>/`.
+- A key given to `TxnOp::create` or `UpdateOp::create` for a collection whose suffix is empty or has no dot.
+- An entry `par` isn't refused where a `par.json/kid` from an earlier version is, which it hides: that would take a
+  listing for each entry created. Look for those at risk, as above, and store them under another name first.
+- `object_exists` goes by a listing, so it is `false` for a hidden object.
 
 ### `files` engine
 

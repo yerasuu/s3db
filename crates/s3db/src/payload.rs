@@ -253,6 +253,11 @@ fn ensure_shallow(key: &str, plain: &[u8]) -> Result<()> {
 
 /// Compare-and-swap write of an object, encrypted before uploading.
 /// `expected_etag = None` means "must not exist yet".
+///
+/// It takes any key. Where [`Backend::hides_nested_keys`], as on MinIO, one below another
+/// object's (`a.json/b.json` next to `a.json`) is stored and left out of listings, so
+/// backups and [`crate::key_rotation::reencrypt`] miss it. [`crate::Collection::put`]
+/// refuses to create those.
 pub async fn put_json<T: Serialize>(
     backend: &dyn Backend,
     key: &str,
@@ -459,6 +464,9 @@ pub(crate) async fn delete_unchanged(backend: &dyn Backend, key: &str, etag: &st
 /// # Errors
 ///
 /// When the store can't be listed: whether there is an object isn't known.
+///
+/// Where [`Backend::hides_nested_keys`], it is `false` for an object that is there and that
+/// listings leave out. Reading it tells.
 pub async fn object_exists(backend: &dyn Backend, key: &str) -> Result<bool> {
     // A key sorts before every other that starts with it.
     let found = backend.list_page(key, None, 1).await?;

@@ -102,6 +102,16 @@ async fn lists_counts_and_decrypts() {
     assert!(schema.stdout.contains("version: 2"), "{}", schema.stdout);
 }
 
+/// A `local` bucket is known to list everything, so nothing is asked of it by writing.
+#[tokio::test]
+async fn hidden_has_nothing_to_check_in_a_local_bucket() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    let hidden = run(dir.path(), None, &["hidden", "widgets"]);
+    assert!(hidden.success, "{}", hidden.stderr);
+    assert!(hidden.stdout.contains("nothing to check"), "{}", hidden.stdout);
+}
+
 /// The engine is a property of the directory, and an operator mid-incident may
 /// not know which one it has.
 #[tokio::test]
