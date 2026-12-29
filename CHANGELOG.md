@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- **A server that ignores conditional writes is refused.** Everything s3db promises when several writers meet rests on
+  the server honouring `If-None-Match` and `If-Match` on `PUT`, and nothing checked it: one that ignores them answers
+  as if the condition had been met, and overwrote other writers' data without a sign. The `s3` and `r2` drivers now find
+  out before the first conditional write of each backend. Where either header is ignored every conditional write fails
+  with `ErrorKind::Refused`, says why, and writes nothing; reads go on working.
+  - It takes four requests, once for each backend: three small `PUT`s to a key of its own under
+    `.conf/s3-delete-probe/`, and its `DELETE`.
+  - **Check your credentials before upgrading**: whoever writes now needs write access to that prefix, and delete access
+    or one small object stays there for each backend that writes. Without write access every write fails, as nothing
+    tells whether it would be safe. Read-only users aren't affected.
+  - If the check gets no answer, that write fails with the error and the next one checks again.
+  - A bucket that was written to through such a server may have lost updates already, which nothing can tell now.
+
 ## v0.8.0 - 2026-12-27
 
 Coming from 0.7.1? [Upgrading to 0.8.0](docs/upgrading/0.8.0.md) lists every breaking change, by area. From 0.6.x or

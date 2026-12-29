@@ -4,12 +4,14 @@
 #[cfg(feature = "streaming")]
 use s3db::ErrorKind;
 use s3db::{Backend, BackendConfig, Cas, DeleteOutcome, RetryBackend, S3Params, build_backend};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::Semaphore;
 
+const PROBES: &str = "/b/.conf/s3-delete-probe/";
 const ETAG: &str = "\"stub-1\"";
 
 /// One request as the stub saw it, headers lowercased.
@@ -45,6 +47,8 @@ struct Stub {
     behaviour: Behaviour,
     seen: Mutex<Vec<Seen>>,
     object: Mutex<Option<Vec<u8>>>,
+    /// Those that a probe of the driver has written.
+    probes: Mutex<HashSet<String>>,
     /// One permit per request that reached the point it is described to
     /// stop at.
     arrived: Semaphore,
@@ -64,6 +68,7 @@ impl Stub {
             behaviour,
             seen: Mutex::new(Vec::new()),
             object: Mutex::new(object.map(<[u8]>::to_vec)),
+            probes: Mutex::default(),
             arrived: Semaphore::new(0),
             release: Semaphore::new(0),
         });
@@ -96,10 +101,13 @@ impl Stub {
 
     async fn serve(self: Arc<Self>, mut socket: TcpStream) {
         while let Some(request) = self.read_request(&mut socket).await {
-            // The driver's check for conditional deletes, on an object of its
-            // own: passed, and left out of what the tests count.
-            if request.head.contains("/b/.conf/s3-delete-probe/") {
-                let reply = match request.head.contains("\nif-match:") {
+            // The driver's checks for conditional writes and deletes, on objects
+            // of their own: passed, and left out of what the tests count.
+            if request.head.contains(PROBES) {
+                let target = request.head.split(' ').nth(1).unwrap().to_string();
+                let is_new = request.method == "PUT" && self.probes.lock().unwrap().insert(target);
+                let is_create = request.head.contains("\nif-none-match:");
+                let reply = match request.head.contains("\nif-match:") || (is_create && !is_new) {
                     true => status(412, "Precondition Failed", "PreconditionFailed"),
                     false => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_string(),
                 };
@@ -173,7 +181,7 @@ impl Stub {
         let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
         let method = head.split(' ').next().unwrap().to_ascii_uppercase();
         let len = header(&head, "content-length").unwrap_or(0);
-        if self.behaviour == Behaviour::PauseInRequestBody && method == "PUT" {
+        if self.behaviour == Behaviour::PauseInRequestBody && method == "PUT" && !head.contains(PROBES) {
             self.stop_here().await;
         }
         let mut body = vec![0; len];

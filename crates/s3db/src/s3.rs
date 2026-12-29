@@ -6,6 +6,16 @@
 //! from an account id instead of typed in by hand — same `aws-sdk-s3`
 //! client either way.
 //!
+//! Everything this crate promises rests on those two conditions, and a server that ignores
+//! them answers as if they had been met. So the first [`Backend::put_cas`] of each
+//! [`S3Backend`] finds out, whatever the endpoint: it creates a small object under
+//! `.conf/s3-delete-probe/`, tries to create it again and to replace it under a wrong etag,
+//! and removes it, four requests in all. If either attempt is stored, every `put_cas` fails
+//! with [`ErrorKind::Refused`] and writes nothing. If the endpoint can't be asked, that one
+//! write fails and the next one asks again. Reads never ask, nor does
+//! [`Backend::put_stream`], which has no condition. The credentials need write access to
+//! that prefix, and delete access or the object stays there.
+//!
 //! [`Backend::delete_cas`] is `DeleteObject` with `If-Match`, which AWS S3
 //! honours on general-purpose buckets. Other endpoints ignore the header,
 //! delete whatever is there and answer `204` exactly as if the etag had
@@ -80,6 +90,7 @@
 //! refuses to create an entry with such a name, and [`crate::key_rotation::forget_key`]
 //! refuses too. [`Backend::put_cas`] doesn't look: don't write such keys with it.
 
+mod conditional_put;
 mod marker;
 #[cfg(feature = "streaming")]
 mod upload;
@@ -145,7 +156,8 @@ const MAX_KEY_BYTES: usize = 1024;
 /// The longest part of a key between slashes that RustFS and MinIO take, each
 /// one being a directory on their disks.
 const MAX_SEGMENT_BYTES: usize = 255;
-/// Where [`S3Backend::probe_conditional_delete`] puts its objects.
+/// Where [`S3Backend::probe_conditional_delete`] and
+/// [`S3Backend::ensure_conditional_put`] put their objects.
 const DELETE_PROBE_PREFIX: &str = ".conf/s3-delete-probe";
 /// Shaped like a real etag, so that an endpoint which validates the header
 /// still has to compare it, and matching none.
@@ -156,6 +168,7 @@ pub struct S3Backend {
     bucket: String,
     /// See [`S3Backend::spool_owner`].
     spool_owner: String,
+    conditional_put: conditional_put::ConditionalPut,
     /// Whether `DELETE` honours `If-Match` here, once a probe has told.
     conditional_delete: OnceLock<bool>,
     /// [`Backend::hides_nested_keys`], once a probe has told.
@@ -172,6 +185,7 @@ impl std::fmt::Debug for S3Backend {
             .field("bucket", &self.bucket)
             .field("request_checksum_calculation", &config.request_checksum_calculation())
             .field("response_checksum_validation", &config.response_checksum_validation())
+            .field("conditional_put", &self.conditional_put)
             .field("conditional_delete", &self.conditional_delete)
             .field("hides_nested_keys", &self.hides_nested_keys)
             .finish_non_exhaustive()
@@ -357,6 +371,7 @@ impl S3Backend {
             client: Client::from_conf(builder.build()),
             bucket: bucket.to_string(),
             spool_owner: spool_owner(endpoint_url, bucket),
+            conditional_put: conditional_put::ConditionalPut::default(),
             conditional_delete: OnceLock::new(),
             hides_nested_keys: OnceLock::new(),
         })
@@ -641,6 +656,9 @@ impl Backend for S3Backend {
         if expected_etag.is_none() {
             ensure_listable(key)?;
         }
+        self.ensure_conditional_put()
+            .await
+            .with_context(|| format!("couldn't write {key} to S3"))?;
         let body = Bytes::from(body);
         if self.put_if(key, body.clone(), expected_etag).await? == Cas::Ok {
             return Ok(Cas::Ok);

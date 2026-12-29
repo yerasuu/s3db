@@ -21,6 +21,8 @@ use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "s3_semantics/conditional_put.rs"]
+mod conditional_put;
 #[path = "s3_semantics/hidden_keys.rs"]
 mod hidden_keys;
 #[path = "s3_semantics/markers.rs"]
@@ -36,8 +38,16 @@ enum Endpoint {
     DeletesAnyway,
     /// `If-Match` on `DELETE` is a `501 NotImplemented`.
     RefusesConditionalDelete,
-    /// As `DeletesAnyway`, and a `403` for whatever the driver tries that out with.
+    /// As `DeletesAnyway`, and a `403` for the delete the driver tries that out with.
+    DeniesDeletingProbes,
+    /// A `403` for everything under the prefix of the driver's probes.
     DeniesProbes,
+    /// `If-None-Match` on `PUT` is ignored.
+    IgnoresIfNoneMatch,
+    /// `If-Match` on `PUT` is ignored.
+    IgnoresIfMatch,
+    /// A failed condition of a `PUT` is this answer instead of a `412`.
+    ConflictIs(u16, &'static str),
     /// The first request is a `403`, the rest are answered as AWS does.
     DeniesFirstRequest,
     /// Listings are cut short with no `NextContinuationToken`.
@@ -51,7 +61,7 @@ enum Endpoint {
     /// Every request fails with this status and code.
     Fails(u16, &'static str),
     /// The first request fails with this status and code, the rest are
-    /// answered as AWS does.
+    /// answered as AWS does. The driver's check for conditional writes doesn't count.
     FailsOnce(u16, &'static str),
     /// Requests for a key with more than 255 bytes between slashes, as on
     /// RustFS and MinIO, or with "rejected" in it, fail with this status and code.
@@ -65,6 +75,9 @@ enum Endpoint {
     /// Every key of a batch delete fails with this code.
     KeyErrors(&'static str),
 }
+
+/// What the keys start with that the driver tries out conditional writes at.
+const PUT_PROBE: &str = ".conf/s3-delete-probe/put-";
 
 /// Keys the fake puts in one page of a listing.
 const PAGE: usize = 2;
@@ -83,14 +96,20 @@ struct Response {
     body: Vec<u8>,
 }
 
-/// What goes wrong with a request, given as `METHOD key`.
+/// What goes wrong with a request, given as `METHOD key`, or as how that starts and a `*`.
 enum Mishap {
     /// Another writer stores this first.
     Write(Vec<u8>),
+    /// Somebody deletes the object first.
+    Vanish,
     /// It is carried out and answered with a `500`.
     LoseReply,
     /// It is answered with a `500` and not carried out.
     Fail,
+    /// It is answered with this status and code and not carried out.
+    Answer(u16, &'static str),
+    /// Nothing, so that the next one is for the request after it.
+    Nothing,
 }
 
 struct Fake {
@@ -143,13 +162,20 @@ impl Fake {
 
     fn take_mishap(&self, request: &str) -> Option<Mishap> {
         let mut mishaps = self.mishaps.lock().unwrap();
-        let hit = mishaps.iter().position(|(on, _)| on == request)?;
+        let hit = mishaps.iter().position(|(on, _)| match on.strip_suffix('*') {
+            Some(start) => request.starts_with(start),
+            None => on == request,
+        })?;
         Some(mishaps.remove(hit).1)
     }
 
     /// Stores `body` as another writer would, and returns its etag.
     fn store(&self, key: &str, body: &[u8]) -> String {
-        let version = self.writes.fetch_add(1, Ordering::Relaxed);
+        // The driver's own must not move the etags that tests count on.
+        let version = match key.starts_with(PUT_PROBE) {
+            true => 0,
+            false => self.writes.fetch_add(1, Ordering::Relaxed),
+        };
         self.objects
             .lock()
             .unwrap()
@@ -170,6 +196,13 @@ impl Fake {
             .count()
     }
 
+    /// Whether the request being answered is the first, but for the driver's check for
+    /// conditional writes.
+    fn is_first(&self) -> bool {
+        let seen = self.seen.lock().unwrap();
+        seen.iter().filter(|request| !request.contains(PUT_PROBE)).count() == 1
+    }
+
     async fn serve(self: Arc<Self>, mut socket: TcpStream) {
         while let Some(request) = read_request(&mut socket).await {
             self.seen
@@ -180,8 +213,12 @@ impl Fake {
             if let Some(Mishap::Write(body)) = &mishap {
                 self.store(&request.key, body);
             }
+            if matches!(mishap, Some(Mishap::Vanish)) {
+                self.objects.lock().unwrap().remove(&request.key);
+            }
             let mut response = match mishap {
                 Some(Mishap::Fail) => error(500, "InternalError"),
+                Some(Mishap::Answer(status, code)) => error(status, code),
                 _ => self.answer(&request),
             };
             if matches!(mishap, Some(Mishap::LoseReply)) {
@@ -221,7 +258,12 @@ impl Fake {
                 return error(status, code);
             }
             Endpoint::DeniesProbes if request.key.contains("s3-delete-probe") => return error(403, "AccessDenied"),
-            Endpoint::FailsOnce(status, code) if self.count("") == 1 => return error(status, code),
+            Endpoint::DeniesDeletingProbes if request.method == "DELETE" && request.key.contains("s3-delete-probe") => {
+                return error(403, "AccessDenied");
+            }
+            Endpoint::FailsOnce(status, code) if !request.key.starts_with(PUT_PROBE) && self.is_first() => {
+                return error(status, code);
+            }
             _ => {}
         }
         if request.key.len() > 1024 {
@@ -237,8 +279,15 @@ impl Fake {
         let stored = self.objects.lock().unwrap().get(&request.key).cloned();
         let current = stored.as_ref().map(|(_, version)| etag(*version));
         let if_match = match (self.endpoint, request.method.as_str()) {
-            (Endpoint::DeletesAnyway | Endpoint::DeniesProbes | Endpoint::HidesNested, "DELETE") => None,
+            (Endpoint::DeletesAnyway | Endpoint::DeniesDeletingProbes | Endpoint::HidesNested, "DELETE") => None,
+            (Endpoint::IgnoresIfMatch, "PUT") => None,
             _ => request.headers.get("if-match"),
+        };
+        let must_be_absent =
+            request.headers.contains_key("if-none-match") && self.endpoint != Endpoint::IgnoresIfNoneMatch;
+        let failed_condition = match (self.endpoint, request.method.as_str()) {
+            (Endpoint::ConflictIs(status, code), "PUT") => error(status, code),
+            _ => error(412, "PreconditionFailed"),
         };
         match request.method.as_str() {
             _ if self.endpoint == Endpoint::DeniesFirstRequest && self.count("") == 1 => error(403, "AccessDenied"),
@@ -254,10 +303,8 @@ impl Fake {
                 None => error(404, "NoSuchKey"),
             },
             "PUT" | "DELETE" if if_match.is_some() && current.is_none() => error(404, "NoSuchKey"),
-            "PUT" | "DELETE" if if_match.is_some() && current.as_ref() != if_match => error(412, "PreconditionFailed"),
-            "PUT" if request.headers.contains_key("if-none-match") && current.is_some() => {
-                error(412, "PreconditionFailed")
-            }
+            "PUT" | "DELETE" if if_match.is_some() && current.as_ref() != if_match => failed_condition,
+            "PUT" if must_be_absent && current.is_some() => failed_condition,
             "PUT" => Response {
                 status: 200,
                 etag: Some(self.store(&request.key, &request.body)),

@@ -118,6 +118,7 @@ it is to go; `GcReport::tombstones_in_doubt` says what to do if it is to stay.
 - General purpose buckets only (directory buckets don't list in key order).
 - Use an unversioned bucket: in a versioned one, deleted and expired entries stay readable by version id.
 - The credentials need `s3:ListBucket` besides read, write and delete; without it every read of an absent key fails.
+- Whoever writes needs to write and delete under `.conf/s3-delete-probe/`: see [Conditional writes](#conditional-writes).
 - Keys of at most 1024 bytes; keys with characters XML 1.0 can't carry are refused.
 - `put_stream` uploads with one `PutObject`, so it stops at 5 GiB.
 
@@ -180,6 +181,31 @@ Don't put a key below `<another key>/`.
 - Versions are kept in `<key>.s3dbrev`: see [version counters](#version-counters-of-the-files-engine).
 - A write whose future is dropped, or whose process dies, is stored whole or not at all. In the second case the old
   value may have a new etag: a `put_cas` with the one from before is then a `Cas::Conflict`, so read again.
+
+## Conditional writes
+
+s3db keeps writers from overwriting each other with `If-None-Match: *` and `If-Match` on `PUT`. AWS S3 and R2 document
+both. A server that ignores them answers as if the condition had been met, and data is lost without a sign, so the
+`s3`/`r2` drivers check it on the first conditional write of each backend: they create a small object under
+`.conf/s3-delete-probe/`, try to create it again and to replace it under a wrong etag, and remove it. That is four
+requests, once per backend; writes that come meanwhile wait for it.
+
+- **If either attempt is accepted**, every conditional write of that backend fails with `ErrorKind::Refused` and writes
+  nothing. There is no setting to go on regardless. Use a server, or a version of it, that supports both headers, and
+  build the backend again. Reads, listings, plain deletes and `put_stream` work as before.
+- **If the check itself fails** (no answer, denied access), so does that write, and the next one checks again.
+- **The credentials of whoever writes need write access to that prefix**, however few others they are limited to. Without
+  delete access the check still works, but leaves one small object there for each backend that writes. A process that
+  dies halfway leaves one too. All of them are safe to delete.
+- Read-only users are never asked for anything: reading and listing don't check.
+- A write queued in the [spool](cache-and-spool.md#write-spool) stays there while the server is refused, and is delivered
+  once the same endpoint supports the headers.
+- If the server answers `429` (R2 takes one write per second to a key) or `409`, the check waits a second and asks
+  again, so the first write can take a few seconds.
+- The check covers the drivers of this crate. A `Backend` of your own has to give `put_cas` those semantics itself.
+
+What it can't see: a server that honours the headers for one request after another but not for two at the same time, or
+several servers behind one endpoint that differ.
 
 ## Conditional deletes
 

@@ -16,13 +16,15 @@ use tokio::net::TcpListener;
 /// The request lines and bodies the server has been sent.
 type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
-/// Answers the `n`th request with `reply(n)`: a status and a body.
+/// Answers the `n`th request with `reply(n)`: a status and a body. The driver's check for
+/// conditional writes is passed and isn't counted.
 async fn server(reply: impl Fn(usize) -> (u16, String) + Send + 'static) -> (S3Backend, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let seen = Seen::default();
     let log = seen.clone();
     tokio::spawn(async move {
+        let mut is_created = false;
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
@@ -44,12 +46,23 @@ async fn server(reply: impl Fn(usize) -> (u16, String) + Send + 'static) -> (S3B
                     break (head.lines().next().unwrap().to_string(), body.to_string());
                 }
             };
-            let n = {
-                let mut log = log.lock().unwrap();
-                log.push((line, body));
-                log.len() - 1
+            let (status, body) = if line.contains("/.conf/s3-delete-probe/put-") {
+                // Of its three writes to one key, the first creates it.
+                let status = if line.starts_with("PUT") && is_created {
+                    412
+                } else {
+                    200
+                };
+                is_created = line.starts_with("PUT");
+                (status, String::new())
+            } else {
+                let n = {
+                    let mut log = log.lock().unwrap();
+                    log.push((line, body));
+                    log.len() - 1
+                };
+                reply(n)
             };
-            let (status, body) = reply(n);
             let response = format!(
                 "HTTP/1.1 {status} x\r\ncontent-type: application/xml\r\ncontent-length: {}\r\n\
                  connection: close\r\n\r\n{body}",

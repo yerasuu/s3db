@@ -25,8 +25,9 @@ fn add_one(value: &mut u32) -> anyhow::Result<Update> {
     Ok(Update::Write)
 }
 
+/// Without those of the check for conditional writes.
 fn probes(fake: &Fake) -> usize {
-    fake.count("PUT .conf/s3-delete-probe/")
+    fake.count("PUT .conf/s3-delete-probe/") - fake.count(&format!("PUT {PUT_PROBE}"))
 }
 
 /// Refused because the store can't list it, and not for anything else.

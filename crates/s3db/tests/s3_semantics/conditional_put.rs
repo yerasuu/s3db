@@ -1,0 +1,223 @@
+//! A server that ignores the conditions of a `PUT` answers as if they had been met, and
+//! whoever wrote last wins without anybody knowing. It has to be found out before anything
+//! is written, and no other server may be taken for one.
+
+use super::*;
+
+const NOTES: Collection = Collection::new("notes");
+const IGNORING: [(Endpoint, &str); 2] = [
+    (Endpoint::IgnoresIfNoneMatch, "If-None-Match"),
+    (Endpoint::IgnoresIfMatch, "If-Match"),
+];
+
+fn probe_puts(fake: &Fake) -> usize {
+    fake.count(&format!("PUT {PUT_PROBE}"))
+}
+
+/// Has the first `earlier` writes of a probe go well, and then `mishap` with the next one.
+fn next_probe(fake: &Fake, earlier: usize, mishap: Mishap) {
+    let any = format!("PUT {PUT_PROBE}*");
+    for _ in 0..earlier {
+        fake.next(&any, Mishap::Nothing);
+    }
+    fake.next(&any, mishap);
+}
+
+#[track_caller]
+fn assert_refused<T: std::fmt::Debug>(result: anyhow::Result<T>, header: &str) {
+    let error = result.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
+    assert!(s3db::backend::is_permanent(&error), "{error:#}");
+    let text = format!("{error:#}");
+    assert!(text.contains("doesn't honour conditional writes"), "{text}");
+    assert!(text.contains(&format!("ignores {header} on PUT")), "{text}");
+}
+
+#[tokio::test]
+async fn a_server_that_ignores_either_condition_gets_no_write() {
+    for (endpoint, header) in IGNORING {
+        let (fake, s3) = Fake::start(endpoint).await;
+        let s3 = retrying(s3);
+        let etag = fake.store("k", b"theirs");
+        for (key, expected) in [("k", None), ("new", None), ("k", Some("\"v0\"")), ("k", Some(&*etag))] {
+            assert_refused(s3.put_cas(key, b"mine".to_vec(), expected).await, header);
+        }
+        assert_eq!(fake.keys(), ["k"], "nothing written, and the probe cleaned up");
+        assert_eq!(s3.get("k").await.unwrap(), (b"theirs".to_vec(), Some(etag)));
+        assert_eq!(fake.count("PUT k") + fake.count("PUT new"), 0);
+        assert_eq!(probe_puts(&fake), 3, "asked once, and the error isn't retried");
+    }
+}
+
+#[tokio::test]
+async fn nothing_built_on_conditional_writes_changes_such_a_bucket() {
+    for (endpoint, header) in IGNORING {
+        let (fake, s3) = Fake::start(endpoint).await;
+        let (s3, cipher) = (s3.as_ref(), &cipher());
+        let (_, good) = Fake::start(Endpoint::Aws).await;
+        assert_eq!(NOTES.put(&*good, cipher, "a", &1u32, None).await.unwrap(), Cas::Ok);
+        fake.store("notes/a.json", &good.get("notes/a.json").await.unwrap().0);
+
+        assert_refused(NOTES.put(s3, cipher, "b", &1u32, None).await, header);
+        assert_refused(NOTES.delete(s3, cipher, "a").await, header);
+        let create = || TxnOp::create("data/a".to_string(), &1u32).unwrap();
+        assert_refused(txn::run(s3, cipher, vec![create()]).await, header);
+        let create = UpdateOp::create("data/a".to_string(), &1u32).unwrap();
+        assert_refused(run_update(s3, cipher, vec![create]).await, header);
+        assert_eq!(fake.keys(), ["notes/a.json"]);
+        assert_eq!(NOTES.get::<u32>(s3, cipher, "a").await.unwrap().0, Some(1));
+    }
+}
+
+#[tokio::test]
+async fn concurrent_first_writes_share_one_probe() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    let writes = (0..20).map(|n| {
+        let s3 = s3.clone();
+        async move { s3.put_cas(&format!("k{n}"), b"v".to_vec(), None).await }
+    });
+    for written in futures::future::join_all(writes).await {
+        assert_eq!(written.unwrap(), Cas::Ok);
+    }
+    assert_eq!((probe_puts(&fake), fake.count("DELETE")), (3, 1));
+    assert_eq!(fake.keys().len(), 20, "{:?}", fake.keys());
+}
+
+#[tokio::test]
+async fn a_probe_that_fails_does_not_fail_the_writes_that_waited_for_it() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    next_probe(&fake, 0, Mishap::Fail);
+    let writes = (0..5).map(|n| {
+        let s3 = s3.clone();
+        async move { s3.put_cas(&format!("k{n}"), b"v".to_vec(), None).await }
+    });
+    let written = futures::future::join_all(writes).await;
+    assert_eq!(written.iter().filter(|written| written.is_err()).count(), 1);
+    assert_eq!(fake.keys().len(), 4, "{:?}", fake.keys());
+}
+
+/// Their credentials may not allow any write.
+#[tokio::test]
+async fn reading_asks_nothing() {
+    let (fake, s3) = Fake::start(Endpoint::IgnoresIfNoneMatch).await;
+    fake.store("k", b"v");
+    s3.get("k").await.unwrap();
+    s3.get_range("k", 0, 1).await.unwrap();
+    s3.list_prefix("").await.unwrap();
+    s3.list_page("", None, 10).await.unwrap();
+    assert_eq!(fake.count("PUT") + fake.count("DELETE"), 0);
+}
+
+/// Whichever of its requests fails: the write isn't sent, and the next one asks again.
+#[tokio::test]
+async fn a_probe_without_an_answer_is_neither_a_yes_nor_remembered() {
+    for earlier in 0..3 {
+        for mishap in [Mishap::Fail, Mishap::LoseReply] {
+            let (fake, s3) = Fake::start(Endpoint::Aws).await;
+            next_probe(&fake, earlier, mishap);
+            let error = s3.put_cas("k", b"v".to_vec(), None).await.unwrap_err();
+            assert!(!s3db::backend::is_permanent(&error), "{error:#}");
+            assert!(format!("{error:#}").contains("nothing was written"), "{error:#}");
+            assert!(fake.keys().is_empty(), "{:?}", fake.keys());
+
+            assert_eq!(s3.put_cas("k", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
+            assert_eq!(fake.keys(), ["k"]);
+            assert_eq!(probe_puts(&fake), earlier + 1 + 3);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_retry_gets_past_a_probe_that_failed() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    next_probe(&fake, 1, Mishap::Fail);
+    assert_eq!(retrying(s3).put_cas("k", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
+    assert_eq!(fake.count("PUT k"), 1);
+}
+
+#[tokio::test]
+async fn credentials_that_can_not_reach_the_probes_can_not_write() {
+    let (fake, s3) = Fake::start(Endpoint::DeniesProbes).await;
+    for asked in 1..3 {
+        let error = s3.put_cas("k", b"v".to_vec(), None).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(".conf/s3-delete-probe/") && text.contains("AccessDenied"),
+            "{text}"
+        );
+        assert_eq!(fake.count(""), asked, "one request, with nothing to clean up");
+    }
+}
+
+#[tokio::test]
+async fn credentials_that_can_not_delete_leave_one_object() {
+    let (fake, s3) = Fake::start(Endpoint::DeniesDeletingProbes).await;
+    for key in ["k", "l"] {
+        assert_eq!(s3.put_cas(key, b"v".to_vec(), None).await.unwrap(), Cas::Ok);
+    }
+    let keys = fake.keys();
+    assert_eq!(keys.len(), 3, "{keys:?}");
+    assert!(keys[0].starts_with(PUT_PROBE), "{keys:?}");
+}
+
+/// R2 takes one write per second to the same key, and AWS answers a `409` while another
+/// request for it is under way. Neither says anything about the condition.
+#[tokio::test]
+async fn an_answer_that_is_put_off_is_waited_for() {
+    for (status, code) in [(429, "TooManyRequests"), (409, "ConditionalRequestConflict")] {
+        for earlier in 0..3 {
+            let (fake, s3) = Fake::start(Endpoint::Aws).await;
+            next_probe(&fake, earlier, Mishap::Answer(status, code));
+            assert_eq!(s3.put_cas("k", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
+            assert_eq!(fake.keys(), ["k"]);
+        }
+        let (fake, s3) = Fake::start(Endpoint::IgnoresIfNoneMatch).await;
+        next_probe(&fake, 1, Mishap::Answer(status, code));
+        assert_refused(s3.put_cas("k", b"v".to_vec(), None).await, "If-None-Match");
+    }
+}
+
+#[tokio::test]
+async fn a_server_whose_failed_conditions_are_a_409_is_not_refused() {
+    let (fake, s3) = Fake::start(Endpoint::ConflictIs(409, "PreconditionFailed")).await;
+    assert_eq!(s3.put_cas("k", b"v".to_vec(), None).await.unwrap(), Cas::Ok);
+    assert_eq!(s3.put_cas("k", b"w".to_vec(), None).await.unwrap(), Cas::Conflict);
+    assert_eq!(fake.keys(), ["k"]);
+}
+
+/// The prefix is documented as safe to clean up, and the answer is kept for good.
+#[tokio::test]
+async fn a_probe_object_deleted_meanwhile_does_not_condemn_the_server() {
+    for earlier in 1..3 {
+        let (fake, s3) = Fake::start(Endpoint::Aws).await;
+        next_probe(&fake, earlier, Mishap::Vanish);
+        let put = retrying(s3).put_cas("k", b"v".to_vec(), None).await;
+        assert_eq!(put.unwrap(), Cas::Ok);
+        assert_eq!(fake.keys(), ["k"]);
+    }
+}
+
+/// The server can be upgraded, so the write is still owed.
+#[tokio::test]
+async fn a_write_refused_for_the_server_stays_queued() {
+    for (endpoint, header) in IGNORING {
+        let (fake, s3) = Fake::start(endpoint).await;
+        fake.store("taken", b"theirs");
+        let dir = tempfile::tempdir().unwrap();
+        let queued = leave_a_pending_write(s3.clone(), dir.path(), "k").await;
+        {
+            let spool = spooling(s3, dir.path());
+            assert_refused(spool.backend.put_cas("taken", b"v".to_vec(), None).await, header);
+            let report = spool.spool.unwrap().recover_pending().await.unwrap();
+            assert_eq!((report.resolved, report.set_aside, report.still_pending), (0, 1, 1));
+        }
+        assert_eq!(fake.keys(), ["taken"]);
+        assert_eq!(fake.objects.lock().unwrap()["taken"].0, b"theirs");
+
+        disown(&queued);
+        let (upgraded, s3) = Fake::start(Endpoint::Aws).await;
+        assert_eq!(recover(s3, dir.path()).await, (1, 0));
+        assert_eq!(upgraded.keys(), ["k"]);
+    }
+}

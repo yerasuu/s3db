@@ -54,7 +54,7 @@ Creation times and deadlines of names too long for the usual key are under `.by-
 | `.conf/snapshots/`, `.conf/snapshots-unreadable/` | read snapshot leases |
 | `.conf/backups/<id>/` | backups |
 | `.conf/reencrypted/` | records of `reencrypt` |
-| `.conf/s3-delete-probe/` | probe objects of the `s3`/`r2` drivers: conditional deletes, and listings of nested keys |
+| `.conf/s3-delete-probe/` | probe objects of the `s3`/`r2` drivers: conditional writes and deletes, and listings of nested keys |
 
 On stores without conditional deletes, an object holding just `s3db deleted object` and a newline is
 [a marker](configuration-and-backends.md#conditional-deletes): its key counts as absent.

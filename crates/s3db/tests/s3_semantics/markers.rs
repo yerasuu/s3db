@@ -172,10 +172,10 @@ async fn no_marker_is_left_where_the_etag_is_checked() {
     assert_eq!(stored(&fake, "data/a"), None);
 }
 
-/// A marker needs nothing of the probe, whose prefix the credentials may not reach.
+/// A marker needs nothing of the probe, which the credentials may not be allowed to finish.
 #[tokio::test]
 async fn a_refused_probe_does_not_bring_back_the_plain_delete() {
-    let (fake, s3) = Fake::start(Endpoint::DeniesProbes).await;
+    let (fake, s3) = Fake::start(Endpoint::DeniesDeletingProbes).await;
     die_halfway(&fake, &*s3).await;
     write_before_removal(&fake, "data/a", b"newer");
     assert_eq!(sweep(&*s3).await, 1);
