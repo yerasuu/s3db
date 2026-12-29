@@ -138,6 +138,12 @@
   `1` and the string `"1"`: only one of them was in the answer. The others are now there as `"1 <2>"`, `"1 <3>"` and so
   on. Maps without such keys are answered as before.
 
+### LSM tables
+
+- **A log left by v0.3.0 is refused with encryption disabled too, whatever its rows hold.** Past about 1.5 KB, a row
+  with the right bytes could be read as a sealed record, and the table opened with other rows than the ones written.
+  The log is refused with `ErrorKind::Corrupt` and kept.
+
 ## v0.8.0 - 2026-12-27
 
 Coming from 0.7.1? [Upgrading to 0.8.0](docs/upgrading/0.8.0.md) lists every breaking change, by area. From 0.6.x or

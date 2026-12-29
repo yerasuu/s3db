@@ -451,11 +451,15 @@ pub(super) async fn check_log(path: &Path, cipher: &Cipher, aad: &str, accept_lo
 /// v0.4.0 and older wrote records without sealing them. The first bytes of one
 /// read as the length of a frame longer than a small log, so it would pass for a
 /// torn tail and be cut off with every row in it. Its rows aren't read either:
-/// nothing vouches for them.
+/// nothing vouches for them. With encryption disabled a frame that opens vouches
+/// for nothing either: a row long enough can hold what passes for one, and
+/// replaying it would return rows nobody wrote.
 fn ensure_not_in_the_clear(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<()> {
     crate::error::check!(
         Corrupt,
-        next_frame(bytes).is_some_and(|frame| cipher.open(aad, frame.sealed).is_ok()) || !is_cleartext_log(bytes),
+        (cipher.mode() != EncryptionMode::Disabled
+            && next_frame(bytes).is_some_and(|frame| cipher.open(aad, frame.sealed).is_ok()))
+            || !is_cleartext_log(bytes),
         "WAL {} holds rows written in the clear, by s3db v0.4.0 or older: open the table with that release and \
          flush it, or move the file away to open the table without them",
         path.display()

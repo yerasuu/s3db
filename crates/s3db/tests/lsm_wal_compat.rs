@@ -181,3 +181,44 @@ async fn a_log_v0_3_0_left_is_refused_and_kept() {
         assert_eq!(std::fs::read(dir.path().join("events.wal")).unwrap(), left, "{mode}");
     }
 }
+
+/// Past about 1.5 KB the first bytes of a clear log are a length that fits in it,
+/// so it can't be told from a sealed one by being cut short. With encryption
+/// disabled nothing is authenticated either.
+#[tokio::test]
+async fn a_long_log_v0_3_0_left_is_refused_and_kept() {
+    for case in ["long", "delete_first", "lookalike"] {
+        let name = format!("v0.3.0/plain/{case}");
+        let whole = std::fs::read(fixture(&name).join("events.wal")).unwrap();
+        // Where the frame such a log seems to start with ends.
+        let boundary = 4 + u32::from_le_bytes(whole[..4].try_into().unwrap()) as usize;
+        assert!(whole.len() > boundary, "{case}");
+        // v0.3.0 only ever appended, so each of these is a log it left, or one a
+        // crash left of it. The one row of `lookalike` is not cut: a log without
+        // a single whole record holds nothing that was acknowledged.
+        let cuts = if case == "lookalike" {
+            0..0
+        } else {
+            boundary - 30..boundary + 31
+        };
+        let lengths = cuts.chain([whole.len()]);
+        for len in lengths {
+            for mode in MODES {
+                let dir = copy_of(&name);
+                let wal = dir.path().join("events.wal");
+                std::fs::write(&wal, &whole[..len]).unwrap();
+                let context = format!("{case}, {len} bytes, {mode}");
+                let refused = [
+                    open(dir.path(), mode).await.map(drop),
+                    Table::read_log(&config(dir.path(), mode)).await.map(drop),
+                ];
+                for result in refused {
+                    let error = result.expect_err(&context);
+                    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{context}: {error:#}");
+                    assert!(format!("{error:#}").contains("in the clear"), "{context}: {error:#}");
+                }
+                assert_eq!(std::fs::read(&wal).unwrap(), whole[..len], "{context}");
+            }
+        }
+    }
+}

@@ -154,7 +154,7 @@ async fn main() -> Result<()> {
     let gate = Arc::new(store::Gate::new(db.clone()));
     #[cfg(not(no_rotation))]
     let db: Arc<dyn Backend> = gate.clone();
-    let table = Table::open(TableConfig::new(db, cipher, ROOT, work.join("events.wal"))).await?;
+    let table = Table::open(TableConfig::new(db.clone(), cipher, ROOT, work.join("events.wal"))).await?;
 
     for n in 0..6 {
         put(&table, &format!("row-{n:02}"), &format!("value-{n:02}")).await?;
@@ -162,6 +162,45 @@ async fn main() -> Result<()> {
     table.delete(b"row-02".to_vec()).await?;
     put(&table, "row-00", "value-00-new").await?;
     keep_log(&work, &out.join("unflushed"))?;
+
+    // Read as framed, the first bytes of a clear log are a length of about
+    // 1.5 KB, so only logs past that can be taken for sealed ones.
+    #[cfg(no_rotation)]
+    {
+        let open = async |name: &str| -> Result<(Table, std::path::PathBuf)> {
+            let dir = work.join(name);
+            std::fs::create_dir_all(&dir)?;
+            let config = TableConfig::new(
+                db.clone(),
+                Cipher::disabled(),
+                format!("tables/{name}"),
+                dir.join("events.wal"),
+            );
+            Ok((Table::open(config).await?, dir))
+        };
+        for name in ["long", "delete_first", "lookalike"] {
+            let (table, dir) = open(name).await?;
+            match name {
+                "lookalike" => {
+                    // Byte 28 of the log, where a frame says how it was sealed,
+                    // says "not encrypted", a whole record of another row
+                    // follows, and zeros from where that frame would end.
+                    let mut value = vec![0u8; 2000];
+                    value[13..26].copy_from_slice(b"\xf0\0\x02\0\0\0zz\x01\0\0\0!");
+                    table.put(b"row-00".to_vec(), value).await?;
+                }
+                _ => {
+                    if name == "delete_first" {
+                        table.delete(b"row-99".to_vec()).await?;
+                    }
+                    for n in 0..100 {
+                        put(&table, &format!("row-{n:02}"), &format!("value-{n:02}")).await?;
+                    }
+                }
+            }
+            keep_log(&dir, &out.join(name))?;
+        }
+    }
 
     // Releases before v0.4.0 kept one log and never set it aside.
     #[cfg(not(no_rotation))]
