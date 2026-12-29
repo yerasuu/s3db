@@ -1510,6 +1510,9 @@ async fn a_queued_write_to_a_key_the_server_rejects_is_set_aside() {
     let dir = tempfile::tempdir().unwrap();
     let queued = disown(&leave_a_pending_write(down, dir.path(), &long).await);
 
+    // Numbering starts from the clock in a directory without a counter.
+    let order = serde_json::from_slice::<serde_json::Value>(&std::fs::read(&queued).unwrap()).unwrap()["order"].clone();
+
     let spool = spooling(s3, dir.path()).spool.unwrap();
     let report = spool.recover_pending().await.unwrap();
     assert_eq!((report.resolved, report.still_pending, report.set_aside), (0, 0, 1));
@@ -1524,7 +1527,7 @@ async fn a_queued_write_to_a_key_the_server_rejects_is_set_aside() {
     let body = base64::engine::general_purpose::STANDARD.encode(b"v");
     assert_eq!(
         kept,
-        serde_json::json!({ "store": store, "key": long, "expected_etag": null, "body": body, "order": 1 })
+        serde_json::json!({ "store": store, "key": long, "expected_etag": null, "body": body, "order": order })
     );
 
     let sent = fake.count("");
