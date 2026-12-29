@@ -92,7 +92,8 @@ aren't affected.
 ### Garbage collection
 
 - `gc::sweep` counts in `history_times_newer_format` the time of an archived version that a newer version of s3db wrote
-  while the sweep was removing it. It stayed, and the report could be complete.
+  while the sweep was removing it, also if that was the second of the two times of one version. It stayed, and the
+  report could be complete.
 - On stores without conditional deletes (R2, MinIO), `gc::sweep` and `Collection::forget_history_version` no longer
   delete the time of an archived version that a newer version of s3db has just written. The sweep did if an earlier one
   had begun to remove that time and failed, or if the version had two.

@@ -271,14 +271,24 @@ impl Collection {
         (times, mut found): (&HistoryTimestamp, TimeRecord),
         was_there: bool,
     ) -> ForgottenTimes {
-        if let Some(other) = found.other.take()
-            && let Err(error) = self.forget_time(backend, name, version, *other).await
-        {
-            // With `found` still there, the next sweep counts it.
-            return ForgottenTimes {
-                is_ours: false,
-                left: Err(error),
-            };
+        let mut other_left = Ok(());
+        if let Some(other) = found.other.take() {
+            let key = other.key.clone();
+            match self.forget_time(backend, name, version, *other).await {
+                Ok(Cas::Ok) => {}
+                // One of a later release doesn't go with this version, so `found` needn't
+                // wait for it.
+                Ok(Cas::Conflict) => {
+                    (_, other_left) = self.who_changed_time(backend, cipher, (name, version), &key).await;
+                }
+                // With `found` still there, the next sweep counts it.
+                Err(error) => {
+                    return ForgottenTimes {
+                        is_ours: false,
+                        left: Err(error),
+                    };
+                }
+            }
         }
         let is_counted = times.removed_by.is_some() && !was_there;
         let (remover, mut left) = self
@@ -298,7 +308,7 @@ impl Collection {
                 Remover::Another => false,
                 Remover::Restored => was_there,
             },
-            left,
+            left: other_left.and(left),
         }
     }
 
@@ -434,7 +444,7 @@ impl Collection {
         ] {
             let read = backend.get_uncached(&key).await;
             let forgotten = match TimeRecord::of(key, read) {
-                Ok(found) if found.is_there() => self.forget_time(backend, name, version, found).await,
+                Ok(found) if found.is_there() => self.forget_time(backend, name, version, found).await.map(|_| ()),
                 Ok(_) => Ok(()),
                 Err(error) if is_refused(&error) => Ok(()),
                 Err(error) => Err(error),
@@ -446,11 +456,13 @@ impl Collection {
 
     /// [`Self::forget_times`] for one record, without the cipher and so without knowing
     /// what it says, nor telling whether it was this call that deleted it.
+    /// [`Cas::Conflict`] if there may be another at its key by now, which it left there
+    /// without looking at what it says.
     ///
     /// Where a plain delete has to do, the value is looked for before it too, and the
     /// time left alone if it is back, or if it isn't any more as it was `found`. Only what
     /// is written between that last look and the delete can be lost.
-    async fn forget_time(&self, backend: &dyn Backend, name: &str, version: &str, found: TimeRecord) -> Result<()> {
+    async fn forget_time(&self, backend: &dyn Backend, name: &str, version: &str, found: TimeRecord) -> Result<Cas> {
         let TimeRecord {
             key,
             sealed,
@@ -461,33 +473,35 @@ impl Collection {
         let Some(etag) = etag else {
             // No conditional delete can land on a damaged one, nor could it go back.
             if damage.is_none() || self.is_archived(backend, name, version).await? {
-                return Ok(());
+                return Ok(Cas::Conflict);
             }
             // Whoever wrote one that can be read by now may be a later release.
             return match backend.get_uncached(&key).await {
-                Err(error) if is_corrupt(&error) => delete_confirmed(backend, &key).await,
-                read => read.map(|_| ()),
+                Err(error) if is_corrupt(&error) => delete_confirmed(backend, &key).await.map(|()| Cas::Ok),
+                read => read.map(|_| Cas::Conflict),
             };
         };
         let deleted = match backend.delete_cas(&key, &etag).await {
             // The time of whoever brought the version back, or nothing.
-            Ok(Cas::Conflict) => return Ok(()),
+            Ok(Cas::Conflict) => return Ok(Cas::Conflict),
             Err(error) if is_permanent(&error) => {
                 if self.is_archived(backend, name, version).await? {
-                    return Ok(());
+                    return Ok(Cas::Conflict);
                 }
                 // As the conditional delete would: a later release may have written it.
                 if backend.get_uncached(&key).await?.1.as_ref() != Some(&etag) {
-                    return Ok(());
+                    return Ok(Cas::Conflict);
                 }
-                delete_confirmed(backend, &key).await
+                delete_confirmed(backend, &key).await.map(|()| Cas::Ok)
             }
-            deleted => deleted.map(|_| ()),
+            deleted => deleted,
         };
         // Also after an error, which may only be a lost reply.
         if self.is_archived(backend, name, version).await? {
             // Under the same key, so what was sealed for it still opens.
-            let _ = backend.put_cas(&key, sealed, None).await?;
+            let put_back = backend.put_cas(&key, sealed, None).await?;
+            // Not over a failed delete, which may be why it is taken.
+            return deleted.map(|_| put_back);
         }
         deleted
     }

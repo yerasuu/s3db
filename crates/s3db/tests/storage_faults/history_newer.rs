@@ -2,7 +2,7 @@
 //! removing them. They stay, and the sweep can't claim that it finished.
 
 use crate::faulty::{Fault, Faulty, Op};
-use crate::history_undated::{WIDGETS, overwritten, remove, sweep_older_than, time_key, value_key};
+use crate::history_undated::{WIDGETS, exists, overwritten, remove, sweep_older_than, time_key, value_key};
 use crate::tombstone_forgets::store;
 use crate::tombstone_races::record;
 use futures::future::BoxFuture;
@@ -140,5 +140,44 @@ async fn forgetting_a_version_leaves_a_time_that_a_newer_version_has_just_writte
         assert!(!backend.has_faults(), "{is_damaged}: the race was never set up");
         let left = record(backend.as_ref(), &cipher, &key).await;
         assert_eq!(left["format"], 99, "{is_damaged}");
+    }
+}
+
+/// Gives `version` a second time, as moving a bucket between stores may, and returns its key.
+async fn date_twice(backend: &Faulty, cipher: &Cipher, version: &str) -> String {
+    let usual = time_key(version);
+    let short = usual.replace(".meta.json", ".time");
+    let copy = record(backend, cipher, &usual).await;
+    let stored = put_json(backend, &short, &copy, None, cipher).await;
+    assert_eq!(stored.unwrap(), Cas::Ok);
+    short
+}
+
+/// The usual one goes all the same, and the next sweep finds the other alone.
+#[tokio::test]
+async fn a_sweep_reports_a_second_time_that_a_newer_version_has_just_written() {
+    for conditional in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        let version = overwritten(backend.as_ref(), &cipher).await;
+        let short = date_twice(&backend, &cipher, &version).await;
+        let (op, at) = if conditional {
+            (Op::DeleteCas, short.clone())
+        } else {
+            // It is looked for right before a plain delete.
+            (Op::Get, value_key(&version))
+        };
+        backend.next(op, &at, Fault::After(upgrade(&backend, &cipher, &short)));
+        let store = store(backend.clone(), conditional);
+
+        for pruned in [1, 0] {
+            let report = sweep_older_than(store.as_ref(), &cipher, Duration::ZERO).await;
+
+            assert!(!backend.has_faults(), "{conditional}: the race was never set up");
+            assert_eq!(report.history_times_newer_format, 1, "{conditional}: {report:?}");
+            assert_eq!(report.history_versions_pruned, pruned, "{conditional}");
+            assert_eq!(record(backend.as_ref(), &cipher, &short).await["format"], 99);
+            assert!(!exists(backend.as_ref(), &time_key(&version)).await, "{conditional}");
+        }
     }
 }
