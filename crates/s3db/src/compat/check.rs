@@ -17,6 +17,7 @@ use crate::record_keys::{may_lack_room, name_in};
 use crate::sharded_index::open_claim;
 use crate::snapshot;
 use crate::tombstones::{Place, parse_key};
+use crate::txn_update::ensure_recoverable;
 use anyhow::Result;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -688,7 +689,10 @@ impl Scan {
             Kind::Update => {
                 let (era, mark) = era_of(V0_4_0, None);
                 self.detection.add(Family::UpdateTransactions, era, mark, key);
-                self.find(Issue::UnfinishedUpdates, "", key);
+                match ensure_recoverable(key, &plain) {
+                    Ok(()) => self.find(Issue::UnfinishedUpdates, "", key),
+                    Err(_) => self.find_unreadable(key),
+                }
             }
             // Its key has told already.
             Kind::SnapshotLease if snapshot::window_in_key(key).is_some() => {}

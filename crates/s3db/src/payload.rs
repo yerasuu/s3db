@@ -131,7 +131,7 @@ pub(crate) fn open_record<T: DeserializeOwned + Default>(
     Ok((decode_record(key, &open(key, &sealed, cipher)?)?, etag))
 }
 
-fn decode_record<T: DeserializeOwned>(key: &str, plain: &[u8]) -> Result<T> {
+pub(crate) fn decode_record<T: DeserializeOwned>(key: &str, plain: &[u8]) -> Result<T> {
     ensure_known(key, plain)?;
     decode(key, plain)
 }

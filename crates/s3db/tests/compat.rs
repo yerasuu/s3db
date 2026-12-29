@@ -460,6 +460,32 @@ async fn check_without_a_cipher_still_tells_formats_and_leftovers() {
     }
 }
 
+/// Recovery refuses these, so advising to run it would lead nowhere.
+#[tokio::test]
+async fn an_update_record_that_recovery_refuses_is_reported_as_unreadable() {
+    let (bucket, cipher) = open("v0.7.1/redb-aes", AES).await;
+    let db = bucket.db.as_ref();
+    let another = serde_json::json!({ "txn_id": "another", "status": "Committed", "started_at_ms": 1, "ops": [] });
+    let halved = serde_json::json!({ "txn_id": "halved" });
+    let forged = [
+        (".conf/txn-update/forged.json", another),
+        (".conf/txn-update/halved.json", halved),
+    ];
+    for (key, record) in &forged {
+        assert_eq!(s3db::put_json(db, key, record, None, &cipher).await.unwrap(), Cas::Ok);
+    }
+
+    let report = full_check(&bucket, &cipher).await;
+    let unreadable: Vec<_> = report
+        .of(Issue::UnreadableRecords)
+        .flat_map(|finding| &finding.examples)
+        .collect();
+    assert_eq!(unreadable, [forged[0].0, forged[1].0]);
+    let unfinished: Vec<_> = report.of(Issue::UnfinishedUpdates).collect();
+    assert_eq!(unfinished.len(), 1);
+    assert_eq!(unfinished[0].count, 1, "{unfinished:?}");
+}
+
 #[tokio::test]
 async fn buckets_that_need_no_reseal_say_so() {
     for (fixture, mode) in [

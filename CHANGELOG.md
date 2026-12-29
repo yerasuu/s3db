@@ -30,6 +30,12 @@
 - A manifest whose flush count has no successor (forged or damaged) is refused with `ErrorKind::Corrupt`. The next
   flush overflowed on it: a panic in debug builds, and a count back at zero in release ones.
 
+### Upgrade check
+
+- `compat::check` reports a record under `.conf/txn-update/` that `recover_stale_updates` would refuse, one that is
+  not what its key says or can't be decoded, as `UnreadableRecords`. It was `UnfinishedUpdates`, whose advice was to
+  run that recovery. Such a record is no longer a blocker for `compat::apply`.
+
 ### REST browser
 
 - `GET /collections` no longer lists index roots such as `users.index`: names ending in `.index` with no

@@ -144,7 +144,7 @@ use crate::index::Segment;
 use crate::naming::validate_segment;
 use crate::nesting::{key_may_nest, may_create};
 use crate::payload::{
-    delete_best_effort, delete_unchanged, encode, ensure_storable, get_record_or_default, list_all_keys,
+    decode_record, delete_best_effort, delete_unchanged, encode, ensure_storable, get_record_or_default, list_all_keys,
 };
 use crate::record_format::RecordFormat;
 use crate::spool::without_replay;
@@ -935,16 +935,27 @@ pub async fn recover_stale_updates(backend: &dyn Backend, cipher: &Cipher, max_a
     first_failure.map_or(Ok(recovered), Err)
 }
 
+/// What follows recovery releases locks and deletes a record by this id. In a bucket
+/// without encryption anyone who can write to it can store one with the id of another
+/// transaction, or a path such as `.locks/<name>`.
+fn ensure_own_key(key: &str, record: &UpdateRecord) -> Result<()> {
+    if record_key(&record.txn_id) != key {
+        crate::error::fail!(Corrupt, "{key} is not the record its key says");
+    }
+    Ok(())
+}
+
+/// Fails for a record that [`recover_stale_updates`] would refuse, so that
+/// [`crate::compat::check`] never sends anyone to run it on one.
+pub(crate) fn ensure_recoverable(key: &str, plain: &[u8]) -> Result<()> {
+    ensure_own_key(key, &decode_record(key, plain)?)
+}
+
 /// [`recover_stale_updates`] for one record. Returns whether it was finished.
 async fn recover_record(backend: &dyn Backend, cipher: &Cipher, key: &str, max_age_ms: u64) -> Result<bool> {
     let (record, etag) = get_record_or_default::<UpdateRecord>(backend, key, cipher).await?;
     let Some(etag) = etag else { return Ok(false) };
-    // What follows releases locks and deletes a record by this id. In a bucket without
-    // encryption anyone who can write to it can store one with the id of another
-    // transaction, or a path such as `.locks/<name>`.
-    if record_key(&record.txn_id) != key {
-        crate::error::fail!(Corrupt, "{key} is not the record its key says");
-    }
+    ensure_own_key(key, &record)?;
     if now_ms().saturating_sub(record.started_at_ms) <= max_age_ms {
         return Ok(false);
     }
