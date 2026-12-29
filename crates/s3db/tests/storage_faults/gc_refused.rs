@@ -7,9 +7,9 @@ use s3db::snapshot::forget_unreadable_leases;
 use s3db::{
     Backend, Cas, Cipher, Collection, ErrorKind, GcConfig, GcReport, PurgeState, ReadSnapshot, get_json, put_json,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const WIDGETS: Collection = Collection::new("widgets");
 const ENTRY: &str = "widgets/a.json";
@@ -410,5 +410,115 @@ async fn an_earlier_tombstone_the_store_does_not_return_is_an_error_of_the_sweep
         let again = sweep_now(&backend, &cipher).await;
         assert!(again.is_complete(), "{again:?}");
         assert_eq!(again.tombstones_replaced, usize::from(!is_last_going));
+    }
+}
+
+/// What is wrong with a record that a delete depends on.
+#[derive(Debug, Clone, Copy)]
+enum Unusable {
+    Damaged,
+    NewerFormat,
+}
+
+/// Puts such a record at `key`, whatever is there, and returns the error it is due.
+async fn spoil(backend: &Faulty, cipher: &Cipher, key: &str, how: Unusable) -> ErrorKind {
+    let (_, etag) = backend.get(key).await.unwrap();
+    let (stored, kind) = match how {
+        Unusable::Damaged => {
+            let stored = backend.put_cas(key, b"damaged".to_vec(), etag.as_deref()).await;
+            (stored, ErrorKind::Corrupt)
+        }
+        Unusable::NewerFormat => {
+            let newer = json!({ "format": 99 });
+            let stored = put_json(backend, key, &newer, etag.as_deref(), cipher).await;
+            (stored, ErrorKind::Config)
+        }
+    };
+    assert_eq!(stored.unwrap(), Cas::Ok);
+    kind
+}
+
+/// Leaves a delete owed that only one of these records keeps from being finished, and
+/// checks that sweeps say which one until it is gone.
+async fn assert_blocked_by(key: &str, how: Unusable) {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let b = backend.as_ref();
+    owe_a_delete(b, &cipher).await;
+    let key = if key == "time" {
+        let history = b.list_prefix("widgets/.history/a/").await.unwrap();
+        let mut keys = history.into_iter().map(|(key, _)| key);
+        keys.find(|key| key.ends_with(".meta.json")).unwrap()
+    } else {
+        // Somebody else's value: only the records tell that it isn't the deleted one.
+        let (_, etag) = b.get(ENTRY).await.unwrap();
+        let stored = put_json(b, ENTRY, &2u32, etag.as_deref(), &cipher).await;
+        assert_eq!(stored.unwrap(), Cas::Ok);
+        key.to_string()
+    };
+    let kind = spoil(b, &cipher, &key, how).await;
+
+    for _ in 0..2 {
+        let report = sweep_now(&backend, &cipher).await;
+        assert_eq!(
+            (report.tombstones_retried, report.tombstones_purged_now),
+            (1, 0),
+            "{key}"
+        );
+        let left: Vec<_> = report
+            .unreadable
+            .iter()
+            .map(|left| (left.key.as_str(), left.kind))
+            .collect();
+        assert_eq!(left, [(key.as_str(), kind)], "{how:?}");
+    }
+
+    b.delete(&key).await.unwrap().ensure_complete().unwrap();
+    let report = sweep_now(&backend, &cipher).await;
+    assert_eq!(report.tombstones_purged_now, 1, "{key}");
+    assert!(report.is_complete(), "{key}: {report:?}");
+}
+
+#[tokio::test]
+async fn a_record_that_keeps_a_delete_from_being_finished_is_reported() {
+    let recent = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+    for key in [
+        "widgets/.schema.json".to_string(),
+        format!("widgets/.rewrites/{recent:020}.json"),
+        "widgets/.rewrites/pruned.json".to_string(),
+        format!(".conf/reencrypted/{recent:020}.json"),
+        ".conf/reencrypted/pruned.json".to_string(),
+    ] {
+        for how in [Unusable::Damaged, Unusable::NewerFormat] {
+            assert_blocked_by(&key, how).await;
+        }
+    }
+}
+
+/// What the report advises, since without the record the entry would pass for another.
+#[tokio::test]
+async fn deleting_the_entry_again_finishes_a_delete_that_a_damaged_record_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let b = backend.as_ref();
+    owe_a_delete(b, &cipher).await;
+    let (_, etag) = b.get(ENTRY).await.unwrap();
+    let stored = put_json(b, ENTRY, &2u32, etag.as_deref(), &cipher).await;
+    assert_eq!(stored.unwrap(), Cas::Ok);
+    spoil(b, &cipher, ".conf/reencrypted/pruned.json", Unusable::Damaged).await;
+    assert_eq!(sweep_now(&backend, &cipher).await.unreadable.len(), 1);
+
+    assert_eq!(WIDGETS.delete(b, &cipher, "a").await.unwrap(), PurgeState::Purged);
+
+    let report = sweep_now(&backend, &cipher).await;
+    assert!(report.is_complete(), "{report:?}");
+    assert!(b.get(ENTRY).await.unwrap().1.is_none());
+}
+
+/// Damaged ones are passed over instead: what they say can be done without.
+#[tokio::test]
+async fn a_newer_time_that_keeps_a_delete_from_being_finished_is_reported() {
+    for key in ["widgets/.created/a.json", "time"] {
+        assert_blocked_by(key, Unusable::NewerFormat).await;
     }
 }

@@ -42,6 +42,10 @@
 
 - `gc::sweep` returns the error when the store fails to give the tombstone of an earlier delete, as it did for that of
   the last one. The rest of the sweep still runs. Before, nothing told of it, and the report could be complete.
+- `GcReport::unreadable` has the record that keeps an unconfirmed delete from being finished: that of what a migration or
+  `reencrypt` rewrote, damaged or written by a newer version of s3db, or a newer version's of when the entry was created
+  or archived. Until now such a delete only counted in `tombstones_retried`, sweep after sweep, and nothing in the
+  report said why.
 
 ### REST browser
 

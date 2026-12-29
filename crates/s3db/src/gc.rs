@@ -199,8 +199,8 @@ pub struct GcReport {
     /// be rid of one that it leaves, delete its object under `.conf/snapshots/`: the
     /// full key is in the log at debug level.
     pub snapshot_leases_unreadable_expired: usize,
-    /// Tombstones and entries that can't be read, each once and sorted by key. Every sweep
-    /// has them again until they are repaired or deleted.
+    /// Tombstones, entries and some records about them that can't be read, each once and
+    /// sorted by key. Every sweep has them again until they are repaired or deleted.
     ///
     /// The sweep pruned nothing of the history of a name if the tombstone of its last
     /// delete is here, which alone says the version that [`Collection::restore`] needs, or
@@ -210,16 +210,21 @@ pub struct GcReport {
     /// also when it is only sealed under a key that the cipher doesn't have. Any other
     /// shows only with [`GcConfig::history_max_age`] set, and if the store can't give it.
     ///
+    /// So does a record of this crate's: what a migration or
+    /// [`crate::key_rotation::reencrypt`] rewrote, or when an entry was created or a version
+    /// archived. Don't delete a damaged one of a rewrite: without it the entry may pass for
+    /// somebody else's value, and stay. Delete the entry again instead, if it is to go.
+    ///
     /// The tombstone of an earlier delete is here only if it is still there. A sweep
     /// removes it by itself once the last delete is finished, unless a newer version of
     /// this crate wrote it or the store can't give it.
     ///
-    /// A tombstone that a newer version of this crate wrote is here too, as
+    /// A tombstone or record that a newer version of this crate wrote is here too, as
     /// [`crate::ErrorKind::Config`]: leave that one alone and sweep with that version.
     /// [`Collection::list_tombstones`] says the name of a tombstone whose error doesn't.
     ///
-    /// The times of archived versions and the snapshot leases that can't be read are
-    /// not here, but in the counts above.
+    /// Any other time of an archived version that can't be read is not here, nor is a
+    /// snapshot lease: they are in the counts above.
     pub unreadable: Vec<UnreadableObject>,
 }
 
@@ -261,8 +266,9 @@ type Unreadable = BTreeMap<String, UnreadableObject>;
 /// over.
 ///
 /// An object that is stored and can't be read is not an error, and doesn't stop the
-/// rest either: a damaged tombstone or entry is in [`GcReport::unreadable`], and the
-/// record of when a version was archived, or a snapshot lease, in a count of its own.
+/// rest either: a damaged tombstone or entry, or a record that kept a delete from being
+/// finished, is in [`GcReport::unreadable`], and any other record of when a version was
+/// archived, or a snapshot lease, in a count of its own.
 /// Nor is a tombstone whose delete or removal the backend refuses, or an archived
 /// version it doesn't remove or date. All of them show in the log too, as a warning,
 /// and with any the report is not [complete](GcReport::is_complete). A time without a
@@ -570,8 +576,11 @@ async fn sweep_tombstones(
                 is_last_settled |= filings.current().is_some_and(|(last, _)| last.key == filed.key);
             }
             Retried::InDoubt => report.tombstones_in_doubt += 1,
-            Retried::Unreadable => {
-                // It may be a record about the entry instead, so the entry is looked at.
+            // Several deletes may be waiting for one record.
+            Retried::Unreadable(Some(record)) => {
+                unreadable.entry(record.key.clone()).or_insert(record);
+            }
+            Retried::Unreadable(None) => {
                 let entry_key = collection.key(name)?;
                 if let Some(error) = entry_damage(backend, cipher, &entry_key).await {
                     leave_entry(name, entry_key, error, unreadable);

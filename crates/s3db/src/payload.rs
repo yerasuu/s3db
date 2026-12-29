@@ -6,7 +6,7 @@
 
 use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, delete_or_mark};
 use crate::cipher::{Cipher, CompressionStrategy};
-use crate::error::{ErrorKind, UnreadableObject, is_corrupt, undecodable};
+use crate::error::{ErrorKind, UnreadableObject, is_corrupt, of_record, undecodable};
 use crate::index_hash::HashedEntry;
 use crate::record_format::{ensure_known, is_newer_record};
 use anyhow::{Context, Result, bail};
@@ -107,6 +107,23 @@ pub(crate) async fn get_record_or_default<T: DeserializeOwned + Default>(
     cipher: &Cipher,
 ) -> Result<(T, Option<String>)> {
     open_record(key, backend.get_uncached(key).await?, cipher)
+}
+
+/// [`get_record_or_default`], where the error for a record that is there and can't be read
+/// also says which one it is: see [`crate::error::unreadable_record`].
+pub(crate) async fn get_named_record_or_default<T: DeserializeOwned + Default>(
+    backend: &dyn Backend,
+    key: &str,
+    cipher: &Cipher,
+) -> Result<(T, Option<String>)> {
+    let stored = backend.get_uncached(key).await.map_err(|error| {
+        if is_corrupt(&error) {
+            of_record(error, key)
+        } else {
+            error
+        }
+    })?;
+    open_record(key, stored, cipher).map_err(|error| of_record(error, key))
 }
 
 /// [`get_record_or_default`] where an answer from a cache will do.

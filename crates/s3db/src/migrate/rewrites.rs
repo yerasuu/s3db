@@ -38,7 +38,7 @@ use crate::cipher::{Cipher, EncryptionMode};
 use crate::clock::now_ms;
 use crate::collection::{Collection, Tombstone};
 use crate::local::{is_unnumbered, is_version_number};
-use crate::payload::{StoredObject, get_record_or_default, list_all_keys, put_json, read_object};
+use crate::payload::{StoredObject, get_named_record_or_default, list_all_keys, put_json, read_object};
 use crate::record_format::{RecordFormat, decode_readable};
 use crate::tombstones::Filed;
 use anyhow::Result;
@@ -243,7 +243,7 @@ pub(crate) async fn lineage(
 ) -> Result<Lineage> {
     let replaced = deleted.etag;
     let current = digest(sealed);
-    let (state, _) = get_record_or_default::<SchemaState>(backend, &state_key(collection), cipher).await?;
+    let (state, _) = get_named_record_or_default::<SchemaState>(backend, &state_key(collection), cipher).await?;
     let mut rewrites = in_cursor(state);
     rewrites.retain(|rewrite| rewrite.name == name);
     // The first is for a cursor from before v0.8.0, which has no digests of what
@@ -257,7 +257,7 @@ pub(crate) async fn lineage(
         return Ok(Lineage::Rewritten);
     }
     for key in migration_records(backend, collection).await? {
-        let (stored, _) = get_record_or_default::<Rewritten>(backend, &key, cipher).await?;
+        let (stored, _) = get_named_record_or_default::<Rewritten>(backend, &key, cipher).await?;
         rewrites.extend(stored.rewrites.into_iter().filter(|rewrite| rewrite.name == name));
     }
     if made_of(&rewrites, replaced).contains(current.as_str()) {
@@ -266,7 +266,7 @@ pub(crate) async fn lineage(
     let was_migrated = !rewrites.is_empty();
     let is_rewrite = |rewrites: &[PendingRewrite]| rewrites.iter().any(|rewrite| rewrite.new_sealed.contains(&current));
     for key in reencrypted_since(backend, deleted.live_at_ms).await? {
-        let (stored, _) = get_record_or_default::<Rewritten>(backend, &key, cipher).await?;
+        let (stored, _) = get_named_record_or_default::<Rewritten>(backend, &key, cipher).await?;
         rewrites.extend(stored.rewrites.into_iter().filter(|rewrite| rewrite.name == entry_key));
     }
     if made_of(&rewrites, replaced).contains(current.as_str()) {
@@ -279,7 +279,7 @@ pub(crate) async fn lineage(
     let may_lack_first = is_rewrite(&rewrites);
     if may_lack_first {
         for key in reencrypted_until(backend, deleted.live_at_ms).await? {
-            let (stored, _) = get_record_or_default::<Rewritten>(backend, &key, cipher).await?;
+            let (stored, _) = get_named_record_or_default::<Rewritten>(backend, &key, cipher).await?;
             rewrites.extend(stored.rewrites.into_iter().filter(|rewrite| rewrite.name == entry_key));
         }
         if made_of(&rewrites, replaced).contains(current.as_str()) {

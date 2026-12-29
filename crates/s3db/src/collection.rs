@@ -7,7 +7,7 @@ use crate::backend::{Backend, Cas, delete_marking, is_permanent};
 use crate::batch_loader::{BatchLoader, MemoryBudget};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
-use crate::error::{ErrorKind, is_corrupt};
+use crate::error::{ErrorKind, UnreadableObject, is_corrupt, of_record, unreadable_record};
 use crate::history_times::{TimeRecord, dated_version};
 use crate::migrate::rewrites::{Deleted, Lineage, lineage};
 use crate::naming::{ensure_creatable, validate_path};
@@ -191,7 +191,7 @@ impl StoredTimes {
         if let Ok(plain) = cipher.open(key, sealed)
             && let Err(error) = ensure_known(key, &plain)
         {
-            return StoredTimes::NewerFormat(error);
+            return StoredTimes::NewerFormat(of_record(error, key));
         }
         match open_json::<HistoryTimestamp>(key, (sealed.clone(), etag.clone()), cipher) {
             Ok((times, _)) => StoredTimes::Found { times, record },
@@ -397,7 +397,7 @@ pub(crate) enum SoftPurge {
 }
 
 /// How one more attempt at a delete that is owed ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Retried {
     /// The version it is for is gone, and this call recorded it.
     Settled,
@@ -407,9 +407,9 @@ pub(crate) enum Retried {
     /// Owed, and trying again won't change that: nothing tells whether what is there
     /// now is that version, rewritten.
     InDoubt,
-    /// Owed, and something stored that it takes to tell can't be read: the entry, or a
-    /// record about it.
-    Unreadable,
+    /// Owed, and something stored that it takes to tell can't be read: this record, or
+    /// what is `None`, most likely the entry.
+    Unreadable(Option<UnreadableObject>),
 }
 
 /// The body of an object whose etag the store can't give, empty if there is none.
@@ -830,7 +830,7 @@ impl Collection {
     ) -> Result<(Option<CreatedAt>, Found<'a>)> {
         let found = self.find_creation(backend, name).await?;
         let record = match cipher.open(&found.at.key, &found.sealed) {
-            Ok(plain) => decode_readable(&found.at.key, &plain)?,
+            Ok(plain) => decode_readable(&found.at.key, &plain).map_err(|error| of_record(error, &found.at.key))?,
             Err(_) => None,
         };
         Ok((record, found))
@@ -1887,10 +1887,10 @@ impl Collection {
             Ok(retried) => retried,
             Err(e) => {
                 tracing::warn!(target: "s3db::collection", collection = %self.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(e.as_ref()), "couldn't retry a pending purge");
-                if is_corrupt(&e) {
-                    Retried::Unreadable
-                } else {
-                    Retried::Owed
+                match unreadable_record(&e) {
+                    Some(record) => Retried::Unreadable(Some(record)),
+                    None if is_corrupt(&e) => Retried::Unreadable(None),
+                    None => Retried::Owed,
                 }
             }
         };

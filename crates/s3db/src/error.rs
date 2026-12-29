@@ -202,6 +202,31 @@ impl UnreadableObject {
     }
 }
 
+/// Context that says which of this crate's own records can't be read, for a caller that
+/// has to report it and only gets the error of something that depended on it.
+#[derive(Debug)]
+struct UnreadableRecord {
+    key: String,
+}
+
+impl std::fmt::Display for UnreadableRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "reading the record {}", self.key)
+    }
+}
+
+/// Adds to `err` that it is why the record at `key` can't be read. Not for a store that
+/// failed to answer, which says nothing of the record.
+pub(crate) fn of_record(err: anyhow::Error, key: &str) -> anyhow::Error {
+    err.context(UnreadableRecord { key: key.to_string() })
+}
+
+/// The record that [`of_record`] said `err` is about, if it did.
+pub(crate) fn unreadable_record(err: &anyhow::Error) -> Option<UnreadableObject> {
+    let UnreadableRecord { key } = find(err)?;
+    Some(UnreadableObject::new(key.clone(), err))
+}
+
 /// Whether `err` says that something is stored and can't be read, which no other
 /// attempt changes, instead of the store failing to answer.
 pub(crate) fn is_corrupt(err: &anyhow::Error) -> bool {
