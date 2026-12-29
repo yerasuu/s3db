@@ -78,7 +78,7 @@
 //! first to be delivered stays and the others are set aside. For this:
 //!
 //! - Every queued write gets a number from a counter in the `order` directory of the spool,
-//!   which all the processes that share it take turns to raise. No clock has a say.
+//!   which all the processes that share it take turns to raise. No clock has a say while it is there.
 //! - It also leaves a line in that directory, in a file for its key: its number, the etag it
 //!   expects and the SHA-256 of its body, as nobody can look into the queue of a running
 //!   process. A sweep goes by it to tell what an earlier write left from what anybody else
@@ -94,7 +94,10 @@
 //!   into (see below): one may hold the write that explains it.
 //!
 //! Don't delete the `order` directory while anything is queued. If the counter is ever
-//! damaged, `enqueue` fails with an error that says so instead of queuing out of order.
+//! damaged, `enqueue` fails with an error that says so instead of queuing out of order. Once it
+//! is deleted, as that error says to, numbers go on above every one that the directory has
+//! recorded, and above the microseconds since 1970, for those that it couldn't record. That is
+//! the only use of a clock here. Don't put back an older copy of the counter.
 //!
 //! # Writes set aside
 //!

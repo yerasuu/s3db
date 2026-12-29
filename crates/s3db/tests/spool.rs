@@ -601,8 +601,8 @@ async fn a_write_queued_after_a_delivered_one_is_still_delivered() {
     assert_eq!((report.resolved, report.still_pending, report.set_aside), (2, 0, 0));
 }
 
-/// Deleting a damaged counter, as its error says to, starts the numbers again, and a write
-/// can then get that of one delivered before.
+/// Deleting a damaged counter, as its error says to, started the numbers again, and a write
+/// could then get that of one delivered before. See `spool_counter` too.
 #[tokio::test]
 async fn a_write_with_the_number_of_a_delivered_one_is_still_delivered() {
     let dir = tempfile::tempdir().unwrap();

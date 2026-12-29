@@ -192,6 +192,16 @@
   just then. If the key had been deleted meanwhile from a machine that doesn't share the spool directory, the next
   `recover_pending` created it again, unless its history showed the value. If it had been written instead, the delivered
   write was set aside in `rejected`. Now only its record is cleared.
+- **A write queued after deleting a damaged `order/counter` is no longer lost.** The error of a damaged counter says to
+  delete it, and the numbers that tell which write is newer then started again from one. If the directory still had the
+  order of an earlier write to the same key, as while another process has its queue open, the new write was taken for
+  older, dropped and counted in `RecoveryReport::resolved`. In the same way, a delete could fail to supersede what
+  another process had queued before it. Numbers now go on above all those recorded, also if only the last one is
+  damaged.
+  - A counter that 0.8.x started again is corrected when this version first queues a write or numbers a delete.
+  - `order/counter` grows from 32 to 48 bytes, and its number jumps once, to the microseconds since 1970. 0.8.x can go
+    on using the file, but starts from one again if it is deleted while only that version runs: upgrade every process
+    that shares the directory.
 
 ### Breaking changes
 

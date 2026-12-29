@@ -5,7 +5,8 @@
 //! queue of another that is running:
 //!
 //! - `counter`: the last number given to a write, so no clock is needed to tell which of
-//!   two came later.
+//!   two came later. If it is lost, the next number is above all those in the logs, or a write
+//!   queued then would be dropped as older than what its key has been through.
 //! - `<SHA-256 of a key>.log`, only for keys with queued writes: one line for
 //!   each, with what it takes to recognise its value in the store.
 
@@ -20,12 +21,19 @@ use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const ORDER_DIR: &str = "order";
 const COUNTER: &str = "counter";
 const EXTENSION: &str = "log";
 /// A number and its complement, which tells one that was written whole.
 const SLOT_LEN: usize = 16;
+/// Where [`CHECKED`] is.
+const CHECKED_AT: usize = 2 * SLOT_LEN;
+/// Follows the two slots of a counter that isn't below any number recorded. One that 0.8.x
+/// has started again doesn't have it. That version leaves it alone and goes on counting, as it
+/// isn't a number with its complement.
+const CHECKED: &[u8; SLOT_LEN] = b"s3db-order-floor";
 
 /// A queued write, without its value.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -70,6 +78,13 @@ impl Left {
     }
 }
 
+/// The lines of a log. One that a power cut left halfway says nothing, like the empty ones
+/// between.
+fn lines(log: &[u8]) -> impl Iterator<Item = Line> {
+    log.split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+}
+
 #[derive(Serialize, Deserialize)]
 enum Line {
     /// The last one of each op id counts.
@@ -95,7 +110,7 @@ impl Past {
 
     /// Whether the store has confirmed the write, or was seen to hold its value, and only its
     /// record is left in the queue. By its own line and not by its number alone, which one
-    /// queued after the counter was deleted can share with an older one.
+    /// queued after 0.8.x started the counter again can share with an older one.
     pub(super) fn has_landed(&self, op_id: &str) -> bool {
         self.left.get(op_id).is_some_and(|left| left.has_landed)
     }
@@ -232,20 +247,18 @@ impl Order {
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
         let mut past = Past::default();
-        for line in log.split(|byte| *byte == b'\n') {
-            // One that a power cut left halfway says nothing, like the empty ones between.
-            match serde_json::from_slice(line) {
-                Ok(Line::Left(left)) => {
+        for line in lines(&log) {
+            match line {
+                Line::Left(left) => {
                     past.left.insert(left.op_id.clone(), left);
                 }
-                Ok(Line::Settled(order)) => {
+                Line::Settled(order) => {
                     past.settled = past.settled.max(order);
                     // Zero is no number: every write queued by an earlier version has it.
                     for left in past.left.values_mut().filter(|left| order > 0 && left.order == order) {
                         left.has_landed = true;
                     }
                 }
-                Err(_) => {}
             }
         }
         Ok(past)
@@ -401,22 +414,68 @@ impl Counter {
                 self.path.display()
             );
         }
-        let next = last.unwrap_or(0) + 1;
+        let is_checked = slots.get(CHECKED_AT..) == Some(CHECKED);
+        // The number of a damaged slot may have been given, and then be the last one.
+        let has_damage = slots
+            .as_chunks()
+            .0
+            .iter()
+            .take(2)
+            .any(|slot| read_slot(slot).is_none() && slot.iter().any(|byte| *byte != 0));
+        let floor = match last {
+            Some(last) if is_checked && !has_damage => last,
+            _ => last.unwrap_or(0).max(highest_recorded(dir)?).max(micros_since_1970()),
+        };
         // Never over the last one, which counts if this is cut short.
-        let slot = next % 2 * SLOT_LEN as u64;
-        self.file
-            .seek(SeekFrom::Start(slot))
-            .and_then(|_| {
-                self.file
-                    .write_all(&[next.to_le_bytes(), (!next).to_le_bytes()].concat())
-            })
-            .and_then(|()| self.file.sync_data())
-            .with_context(context)?;
+        let step = 1 + (floor - last.unwrap_or(0)) % 2;
+        let next = floor
+            .checked_add(step)
+            .with_context(|| format!("no number is left above those recorded in {}", dir.display()))?;
+        let slot = [next.to_le_bytes(), (!next).to_le_bytes()].concat();
+        write_at(&mut self.file, next % 2 * SLOT_LEN as u64, &slot).with_context(context)?;
+        // Only once the number is on disk, or a power cut could leave it beside a lower one.
+        if !is_checked {
+            write_at(&mut self.file, CHECKED_AT as u64, CHECKED).with_context(context)?;
+        }
         if last.is_none() {
             durable_dir::sync_dir(dir).with_context(context)?;
         }
         Ok(next)
     }
+}
+
+fn write_at(file: &mut File, at: u64, bytes: &[u8]) -> std::io::Result<()> {
+    file.seek(SeekFrom::Start(at))?;
+    file.write_all(bytes)?;
+    file.sync_data()
+}
+
+/// The highest number in the logs in `dir`, of any store, as they all share the counter.
+fn highest_recorded(dir: &Path) -> Result<u64> {
+    let listing = || format!("listing {}", dir.display());
+    let mut highest = 0;
+    for entry in std::fs::read_dir(dir).with_context(listing)? {
+        let path = entry.with_context(listing)?.path();
+        if path.extension().is_none_or(|extension| extension != EXTENSION) {
+            continue;
+        }
+        let log = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        let numbers = lines(&log).map(|line| match line {
+            Line::Left(left) => left.order,
+            Line::Settled(order) => order,
+        });
+        highest = numbers.fold(highest, u64::max);
+    }
+    Ok(highest)
+}
+
+/// Where a counter goes on from if it has to start again, for the numbers that no log has: that
+/// of a write on its way to the store, or of a queued one whose line couldn't be written.
+/// Each number takes a sync, so they never catch up with the microseconds. If the clock is
+/// wrong, what the logs have still counts.
+fn micros_since_1970() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    u64::try_from(since.as_micros()).unwrap_or(0)
 }
 
 fn read_slot(slot: &[u8; SLOT_LEN]) -> Option<u64> {
