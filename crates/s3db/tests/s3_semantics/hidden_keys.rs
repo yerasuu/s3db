@@ -347,6 +347,80 @@ async fn an_epoch_record_stays_when_claims_are_hidden_while_an_index_is_cleared(
     }
 }
 
+/// Three entries of an earlier secret that hold the same and don't say their value, all but
+/// the first of them in the index in use too. Returns their keys, in order, and the object
+/// that hides the last one.
+async fn earlier_entries(s3: &dyn Backend, cipher: &Cipher, index: &str) -> (Vec<String>, String, Segment) {
+    let first = Segment::Hashed(IndexHasher::get_or_create(s3, cipher).await.unwrap());
+    let next = IndexHasher::begin_rehash(s3, cipher).await.unwrap();
+    let current = Segment::Hashed(IndexHasher::complete_rehash(s3, cipher, &next).await.unwrap());
+    let key = |segment: &Segment, value: &str| match index {
+        "unique" => SecondaryIndex::new("notes", "par.json", segment.clone()).key(value),
+        _ => MultiIndex::new("notes", "par.json", segment.clone()).entry_key(value, "ana"),
+    };
+    let mut old: Vec<(String, &str)> = ["a", "b", "c"].map(|v| (key(&first, v).unwrap(), v)).into();
+    old.sort();
+    for (n, (old_key, value)) in old.iter().enumerate() {
+        // Stored directly, as those without their value were.
+        let kept = (n > 0).then(|| key(&current, value).unwrap());
+        for key in [Some(old_key.clone()), kept].into_iter().flatten() {
+            assert_eq!(put_json(s3, &key, &1u32, None, cipher).await.unwrap(), Cas::Ok);
+        }
+    }
+    let last = &old[2].0;
+    let above = match index {
+        "unique" => "notes/par.json",
+        _ => last.rsplit_once('/').unwrap().0,
+    };
+    (
+        old.iter().map(|(key, _)| key.clone()).collect(),
+        above.to_string(),
+        current,
+    )
+}
+
+/// Without the hidden one, those listed are as many as the index in use has, and the first
+/// one, which it doesn't have, would pass for present.
+#[tokio::test]
+async fn entries_of_an_earlier_secret_are_not_counted_where_some_may_be_hidden() {
+    let cipher = &cipher();
+    for (index, endpoint) in [
+        ("unique", Endpoint::HidesNested),
+        ("multi", Endpoint::HidesNested),
+        ("unique", Endpoint::Aws),
+        ("multi", Endpoint::Aws),
+    ] {
+        let hides = endpoint == Endpoint::HidesNested;
+        let (fake, s3) = Fake::start(endpoint).await;
+        let s3 = s3.as_ref();
+        let (old, above, current) = earlier_entries(s3, cipher, index).await;
+        let clear = async |value| match index {
+            "unique" => {
+                let index = SecondaryIndex::new("notes", "par.json", current.clone());
+                index.clear_unhashed(s3, cipher, Segment::Raw, value).await
+            }
+            _ => {
+                let index = MultiIndex::new("notes", "par.json", current.clone());
+                index.clear_unhashed(s3, cipher, Segment::Raw, value).await
+            }
+        };
+        // The second one is read while its page, the first, is gone over, and the third is on
+        // the next.
+        fake.next(&format!("GET {}", old[1]), Mishap::WriteAt(above.clone()));
+        // Any of the three may be the first one, which is refused.
+        let report = match clear("a").await {
+            Ok(report) => report,
+            Err(_) => clear("b").await.unwrap(),
+        };
+        assert!(fake.keys().contains(&above), "it never got to hide anything");
+        let (first, _etag) = get_json::<u32>(s3, &old[0], cipher).await.unwrap();
+        assert_eq!((first, report.deleted), (1, 0), "{index}: {report:?}");
+        assert!(!report.is_complete(), "{index}: {report:?}");
+        let listed = if hides { &old[..2] } else { &old[..] };
+        assert_eq!(report.missing, listed, "{index}: {report:?}");
+    }
+}
+
 /// An index `idx/file` that an earlier version filled, in a store that hides nested keys.
 /// `0` and `z` come before and after `a.json/b` in its listing.
 async fn filled(segment: Segment, cipher: &Cipher) -> (Arc<Fake>, Arc<dyn Backend>) {

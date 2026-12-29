@@ -94,6 +94,11 @@ aren't affected.
   backup's was only noticed when its turn came, with others already written, and one with the same contents failed the
   call though it needed nothing. The first is now refused with nothing written and the second taken for restored, for
   one more read of each blob of the backup that isn't listed.
+- **`clear_unhashed` no longer deletes an entry of an earlier hash secret that the index doesn't have**, in any of the
+  three indexes. Entries that don't say their value, as builds from before v0.8.0 left them, are compared by how many
+  hold the same: with one of them hidden the count was short, and another that was missing passed for present. On such a
+  store they now all stay, in `missing`, along with those that hold the same. Once you know that none is needed, give
+  that list to `Backend::delete_many`.
 - **`object_exists` finds a hidden object**, and `Collection::forget_history_version` says `true` for a hidden version
   that it removed. Both said there was none. When the listing doesn't show a key with a `/`, `object_exists` now reads it
   too, on any store: one more `GET` for an absent object, for which the credentials need read access, and an error if

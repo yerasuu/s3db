@@ -7,6 +7,7 @@ use crate::cipher::Cipher;
 use crate::collection::MAX_UPDATE_ATTEMPTS;
 use crate::index::Segment;
 use crate::index_hash::{HashedEntry, IndexHasher, generation_of};
+use crate::nesting::warn_if_hidden;
 use crate::payload::{StoredObject, delete_unchanged, read_object};
 use crate::sharded_index::{ShardedIndex, open_claim};
 use anyhow::Result;
@@ -30,7 +31,8 @@ pub struct UnhashedClearReport {
     /// of a rehash begun meanwhile: those keys may still be there. Run it again.
     pub unconfirmed: u64,
     /// Keys of entries the hashed index doesn't have. Of an earlier secret, also all
-    /// those that hold the same as one that doesn't say its value and may be missing.
+    /// those that hold the same as one that doesn't say its value and may be missing: where
+    /// [`Backend::hides_nested_keys`], as on MinIO, that is every one that doesn't say it.
     /// [`crate::index_hash::HashedEntry`] has the value of those that say it.
     pub missing: Vec<String>,
     /// Keys of entries whose value the hashed index has with something else
@@ -292,7 +294,12 @@ impl<'a> Clear<'a> {
         let mut earlier = self.clear_plain(names, &mut report).await?;
         if !earlier.is_empty() {
             earlier.values_mut().for_each(Earlier::count);
-            if earlier.values().any(|secret| !secret.excess.is_empty()) {
+            // One that isn't listed isn't counted either, and another that is missing would
+            // pass for present. Looking for what hides it now wouldn't tell: it can have come
+            // and gone during the listing. Not compared, all of them count as missing.
+            if earlier.values().any(|secret| !secret.excess.is_empty())
+                && !warn_if_hidden(self.backend, "clearing this index").await
+            {
                 self.compare_with_current(&mut earlier).await?;
             }
             for (directory, secret) in earlier {

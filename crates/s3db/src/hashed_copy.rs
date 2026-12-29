@@ -154,7 +154,9 @@ impl SecondaryIndex {
     ///   when that resolves here to the same. One without its value is deleted when
     ///   this index has at least as many entries that hold the same, so an index
     ///   made again only in part keeps them. That says that none is missing by
-    ///   count, not which values they are of: resolve some more first.
+    ///   count, not which values they are of: resolve some more first. Where
+    ///   [`Backend::hides_nested_keys`], as on MinIO, some may not be counted, so it is
+    ///   kept, in [`UnhashedClearReport::missing`].
     /// - An entry of a rehash that begins while this runs is never deleted, also
     ///   when the rehash is completed meanwhile. It is left for another run, in
     ///   [`UnhashedClearReport::unconfirmed`].
