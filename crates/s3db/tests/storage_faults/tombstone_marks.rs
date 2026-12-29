@@ -387,6 +387,9 @@ impl Counting {
 
 #[async_trait::async_trait]
 impl Backend for Counting {
+    async fn hides_nested_keys(&self) -> anyhow::Result<bool> {
+        self.0.hides_nested_keys().await
+    }
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

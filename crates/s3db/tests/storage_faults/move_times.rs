@@ -110,6 +110,12 @@ impl Dying {
 
 #[async_trait::async_trait]
 impl Backend for Dying {
+    // As a decorator has to: the provided body would write objects of its own to find out,
+    // which these tests would count as writes of the operation.
+    async fn hides_nested_keys(&self) -> Result<bool> {
+        self.inner.hides_nested_keys().await
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
