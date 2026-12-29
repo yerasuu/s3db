@@ -229,6 +229,9 @@
   just then. If the key had been deleted meanwhile from a machine that doesn't share the spool directory, the next
   `recover_pending` created it again, unless its history showed the value. If it had been written instead, the delivered
   write was set aside in `rejected`. Now only its record is cleared.
+  - This goes by the write itself, not by its number, which two writes to one key can share if 0.8.x lost
+    `order/counter` and started again from one. So one that 0.8.x delivered isn't recognised this way: it is handled as
+    any other that is still queued.
 - **A write queued after deleting a damaged `order/counter` is no longer lost.** The error of a damaged counter says to
   delete it, and the numbers that tell which write is newer then started again from one. If the directory still had the
   order of an earlier write to the same key, as while another process has its queue open, the new write was taken for

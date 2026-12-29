@@ -210,3 +210,79 @@ async fn damaged_records_never_lower_the_next_number() {
     assert!(format!("{refused:#}").contains("no number is left"), "{refused:#}");
     assert_eq!(sweep(&process).await, (0, 0, 0), "nothing was queued");
 }
+
+/// Runs `queue`, and then has the counter give out the numbers it took once more, as 0.8.x does
+/// after starting again.
+async fn repeating_numbers(s: &Setup, queue: impl Future<Output = anyhow::Result<()>>) {
+    let before = std::fs::read(s.counter()).unwrap();
+    queue.await.unwrap();
+    std::fs::write(s.counter(), before).unwrap();
+}
+
+/// How many lines the order of `k` has for each number, or the tests below prove nothing.
+fn assert_shares_a_number(s: &Setup) {
+    let lines: Vec<String> = logs(&s.order())
+        .iter()
+        .flat_map(|log| {
+            let text = std::fs::read_to_string(log).unwrap();
+            text.lines().map(str::to_string).collect::<Vec<_>>()
+        })
+        .collect();
+    let number = |line: &String| {
+        let line: serde_json::Value = serde_json::from_str(line).ok()?;
+        line.get("Left")?.get("order")?.as_u64()
+    };
+    let numbers: Vec<u64> = lines.iter().filter_map(number).collect();
+    let distinct: std::collections::HashSet<&u64> = numbers.iter().collect();
+    assert_eq!(distinct.len() + 1, numbers.len(), "{lines:?}");
+}
+
+#[tokio::test]
+async fn a_write_that_shares_its_number_with_a_delivered_one_is_set_aside() {
+    for creates in [true, false] {
+        let s = Setup::new();
+        let etag = if creates { None } else { s.first_version().await };
+        let first = s.busy_process(1).await;
+        repeating_numbers(&s, first.enqueue("k", b"first".to_vec(), etag.as_deref())).await;
+        let second = s.process();
+        second.enqueue("k", b"second".to_vec(), etag.as_deref()).await.unwrap();
+        assert_shares_a_number(&s);
+
+        assert_eq!(sweep(&first).await, (2, 0, 0), "creates: {creates}");
+        // Its file would be too new for the other to tell whose value the key has.
+        drop(first);
+
+        assert_eq!(sweep(&second).await, (0, 1, 0), "creates: {creates}");
+        assert_eq!(s.value().await.as_deref(), Some(&b"first"[..]), "creates: {creates}");
+    }
+}
+
+#[tokio::test]
+async fn a_write_that_shares_its_number_with_a_delivered_one_is_stored_if_the_key_is_free() {
+    let s = Setup::new();
+    let first = s.busy_process(1).await;
+    repeating_numbers(&s, first.enqueue("k", b"first".to_vec(), None)).await;
+    let second = s.process();
+    second.enqueue("k", b"second".to_vec(), None).await.unwrap();
+    assert_shares_a_number(&s);
+    assert_eq!(sweep(&first).await, (2, 0, 0));
+    s.store.delete("k").await.unwrap().ensure_complete().unwrap();
+
+    assert_eq!(sweep(&second).await, (1, 0, 0));
+
+    assert_eq!(s.value().await.as_deref(), Some(&b"second"[..]));
+}
+
+/// Then only one queued write has the number, and it still isn't the one that was stored.
+#[tokio::test]
+async fn a_write_that_shares_its_number_with_one_that_was_not_queued_is_set_aside() {
+    let s = Setup::new();
+    let queued = s.busy_process(1).await;
+    repeating_numbers(&s, queued.enqueue("k", b"queued".to_vec(), None)).await;
+    let put = s.process().put_cas("k", b"direct".to_vec(), None).await.unwrap();
+    assert_eq!(put, Cas::Ok);
+
+    assert_eq!(sweep(&queued).await, (1, 1, 0), "the resolved one is of `other`");
+
+    assert_eq!(s.value().await.as_deref(), Some(&b"direct"[..]));
+}

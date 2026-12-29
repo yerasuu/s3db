@@ -51,9 +51,6 @@ pub(super) struct Left {
     /// Whether the key was there when it was sent, so that it can't be a creation that is
     /// still owed.
     has_met_another: bool,
-    /// See [`Past::has_landed`]. Told by where its line is in the file.
-    #[serde(skip)]
-    has_landed: bool,
 }
 
 impl Left {
@@ -89,9 +86,12 @@ fn lines(log: &[u8]) -> impl Iterator<Item = Line> {
 enum Line {
     /// The last one of each op id counts.
     Left(Left),
-    /// The key holds, or held, what the change with this number left there: one that wasn't
-    /// queued, or the queued write that has it in a line before this one.
+    /// The key holds, or held, what a change with this number left there. It doesn't tell which:
+    /// 0.8.x may have given the number twice, and one that wasn't queued has no other line.
     Settled(u64),
+    /// The queued write with this op id was delivered. 0.8.x passes over the line, as over any it
+    /// can't read, so its `Settled` goes with it.
+    Landed(String),
 }
 
 /// What is known of the writes to one key.
@@ -99,6 +99,7 @@ enum Line {
 pub(super) struct Past {
     left: BTreeMap<String, Left>,
     settled: u64,
+    landed: HashSet<String>,
 }
 
 impl Past {
@@ -109,10 +110,11 @@ impl Past {
     }
 
     /// Whether the store has confirmed the write, or was seen to hold its value, and only its
-    /// record is left in the queue. By its own line and not by its number alone, which one
-    /// queued after 0.8.x started the counter again can share with an older one.
+    /// record is left in the queue. Only by its op id: a write taken for landed is dropped without
+    /// a word, and its number may also be that of another, queued or not, if 0.8.x started
+    /// the counter again. One that 0.8.x delivered isn't known here, and is sent or set aside.
     pub(super) fn has_landed(&self, op_id: &str) -> bool {
-        self.left.get(op_id).is_some_and(|left| left.has_landed)
+        self.landed.contains(op_id)
     }
 
     pub(super) fn has_met_another(&self, op_id: &str) -> bool {
@@ -252,12 +254,9 @@ impl Order {
                 Line::Left(left) => {
                     past.left.insert(left.op_id.clone(), left);
                 }
-                Line::Settled(order) => {
-                    past.settled = past.settled.max(order);
-                    // Zero is no number: every write queued by an earlier version has it.
-                    for left in past.left.values_mut().filter(|left| order > 0 && left.order == order) {
-                        left.has_landed = true;
-                    }
+                Line::Settled(order) => past.settled = past.settled.max(order),
+                Line::Landed(op_id) => {
+                    past.landed.insert(op_id);
                 }
             }
         }
@@ -283,6 +282,15 @@ impl Order {
     /// Records that `key` is in a state that the writes queued before `order` are older
     /// than. Of no use, and not done, if none was left queued.
     pub(super) fn settle(&self, key: &str, order: u64) -> Result<()> {
+        self.append_if_left(key, [Line::Settled(order)])
+    }
+
+    /// Records that `key` got the value of the queued write `op_id`, whose number is `order`.
+    pub(super) fn land(&self, key: &str, op_id: &str, order: u64) -> Result<()> {
+        self.append_if_left(key, [Line::Landed(op_id.to_string()), Line::Settled(order)])
+    }
+
+    fn append_if_left(&self, key: &str, lines: impl IntoIterator<Item = Line>) -> Result<()> {
         if !self.has_left(key)? {
             return Ok(());
         }
@@ -291,7 +299,7 @@ impl Order {
         if !self.has_left(key)? {
             return Ok(());
         }
-        self.append(key, [Line::Settled(order)])
+        self.append(key, lines)
     }
 
     /// With the lock held, or a sweep could be removing the file.
@@ -463,6 +471,7 @@ fn highest_recorded(dir: &Path) -> Result<u64> {
         let numbers = lines(&log).map(|line| match line {
             Line::Left(left) => left.order,
             Line::Settled(order) => order,
+            Line::Landed(_) => 0,
         });
         highest = numbers.fold(highest, u64::max);
     }
@@ -503,6 +512,15 @@ impl WriteSpool {
         let settled = self.ordering(move |known| owned.iter().try_for_each(|key| known.settle(key, order)));
         if let Err(e) = settled.await {
             tracing::warn!(target: "s3db::spool", cause = %crate::redact::cause(e.as_ref()), "couldn't record that a key has moved on, an older queued write may still be tried on it");
+        }
+    }
+
+    /// Records that the queued write `op_id` was delivered. A failure is only logged, as in
+    /// [`Self::settle`].
+    pub(super) async fn land(&self, op_id: &str, pending: &PendingWrite) {
+        let (op_id, key, order) = (op_id.to_string(), pending.key.clone(), pending.order);
+        if let Err(e) = self.ordering(move |known| known.land(&key, &op_id, order)).await {
+            tracing::warn!(target: "s3db::spool", key = %crate::redact::key(&pending.key), cause = %crate::redact::cause(e.as_ref()), "couldn't record that a queued write was delivered, it or an older one may still be tried on its key");
         }
     }
 }

@@ -1109,7 +1109,7 @@ impl SpooledBackend {
                 Err(e) => return Err(e),
             };
             if stored.as_ref().is_some_and(|(body, _)| *body == pending.body) {
-                self.spool.settle(&[key.to_string()], pending.order).await;
+                self.spool.land(op_id, pending).await;
                 return Ok(Redone::Settled);
             }
             if is_behind {
@@ -1158,7 +1158,7 @@ impl SpooledBackend {
             };
             match self.inner.put_cas(key, pending.body.clone(), expected_etag).await {
                 Ok(Cas::Ok) => {
-                    self.spool.settle(&[key.to_string()], pending.order).await;
+                    self.spool.land(op_id, pending).await;
                     return Ok(Redone::Settled);
                 }
                 Err(e) if !(creates && crate::backend::is_unexplained_conflict(&e)) => return Err(e),
