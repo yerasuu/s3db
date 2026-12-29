@@ -13,7 +13,7 @@
 //!    on every hashed index: [`crate::SecondaryIndex::rehash`],
 //!    [`crate::MultiIndex::rehash`] and [`crate::ShardedIndex::rehash`] (on
 //!    `<field>_index(&next)` with `#[derive(Entity)]`). The entries go to a
-//!    directory of their own (`.h1-2/` for the second secret), next to the ones in
+//!    directory of their own (usually `.h1-2/` for the second secret), next to the ones in
 //!    use. Nothing in the bucket says which indexes there are: that is for the
 //!    application to know.
 //! 4. Look at each [`crate::RehashReport`]. An entry without its value, as those of
@@ -44,7 +44,9 @@ use super::{
     random_secret, read, store,
 };
 use crate::backend::{Backend, Cas};
+use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::cipher::Cipher;
+use crate::encryption_conf::is_probe;
 use crate::error::ErrorKind;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
@@ -62,7 +64,9 @@ impl IndexHasher {
     /// Starting one lists the whole bucket, for a generation that no index has
     /// entries of. The record alone doesn't tell: if an older copy of it was put
     /// back, it doesn't know the secrets there were since, and theirs would mix
-    /// with the new ones.
+    /// with the new ones. Where [`Backend::hides_nested_keys`], as on MinIO, the listing
+    /// doesn't tell either, so the generation is up to 16 million higher, at random: one in as
+    /// many is the chance that it is that of some hidden entries.
     ///
     /// # Errors
     ///
@@ -75,8 +79,14 @@ impl IndexHasher {
             }
             // After reading the record, whose etag then vouches that nobody has
             // begun a rehash since: its entries wouldn't be in this listing.
-            let in_use = generations_in_use(backend).await?;
-            let generation = (stored.newest()..=u32::MAX)
+            let in_use = list_generations(backend).await?.in_use;
+            let newest = stored.newest();
+            // Whatever isn't known to be all listed may have entries of the next ones.
+            let from = match backend.hides_nested_keys().await {
+                Ok(false) => newest,
+                Ok(true) | Err(_) => newest.checked_add(random_gap()?).unwrap_or(newest),
+            };
+            let generation = (from..=u32::MAX)
                 .skip(1)
                 .find(|generation| !in_use.contains(generation))
                 .context("this bucket has used up its index hash generations")?;
@@ -222,20 +232,42 @@ impl IndexHasher {
     }
 }
 
-/// The generations with something in their directory, in any index. A forged
-/// name counts: it makes a rehash skip that number, and keeps a bucket without a
-/// secret from getting one until it is deleted.
-pub(super) async fn generations_in_use(backend: &dyn Backend) -> Result<HashSet<u32>> {
-    let mut in_use = HashSet::new();
+/// How much higher than the last one a generation can be that nothing vouches for. There is
+/// room for 256 of these.
+const MAX_GAP: u32 = 1 << 24;
+
+fn random_gap() -> Result<u32> {
+    let mut bytes = [0u8; 4];
+    getrandom::fill(&mut bytes).context("choosing an index hash generation (system RNG)")?;
+    Ok(u32::from_be_bytes(bytes) % MAX_GAP)
+}
+
+/// What a listing of the bucket says of the secrets it has had.
+#[derive(Default)]
+pub(super) struct Generations {
+    /// Those with something in their directory, in any index. A forged
+    /// name counts: it makes a rehash skip that number, and keeps a bucket without a
+    /// secret from getting one until it is deleted.
+    pub(super) in_use: HashSet<u32>,
+    /// Whether there is an object that an index can be below of, whose entries wouldn't be
+    /// listed where [`Backend::hides_nested_keys`]. The one that hides them is, or
+    /// another above it is, unless it is what is left of a deleted one.
+    pub(super) may_hide: bool,
+}
+
+pub(super) async fn list_generations(backend: &dyn Backend) -> Result<Generations> {
+    let mut found = Generations::default();
     let mut after: Option<String> = None;
     loop {
         let page = backend.list_page("", after.as_deref(), PAGE_KEYS).await?;
         for (key, _size) in &page.entries {
-            in_use.extend(key.split('/').filter_map(generation_of));
+            found.in_use.extend(key.split('/').filter_map(generation_of));
+            // What a bucket has before the secret is made.
+            found.may_hide |= key != ENCRYPTION_META_KEY && !is_probe(key);
         }
         match page.next_after {
             Some(next) => after = Some(next),
-            None => return Ok(in_use),
+            None => return Ok(found),
         }
     }
 }

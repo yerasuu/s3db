@@ -146,7 +146,9 @@ A hashed index has no `resolve_range`. A passphrase change doesn't touch the sec
 `reencrypt` writes it again under the new key. A backup doesn't include it, as it doesn't include indexes. Without it
 no hashed entry can be found, so keep a copy of that object, and a new one after each rehash or key
 rotation. If it goes missing, both `IndexHasher::open` and `get_or_create` fail rather than use another one over the
-entries there are: put the copy back.
+entries there are: put the copy back. On MinIO, which may not list those entries, `get_or_create` creates a secret only
+in a bucket that holds nothing but its encryption config. To hash the first index of any other, call
+`get_or_create_unchecked`.
 With no copy every hashed index is lost: stop the writers, delete everything under the `.h1/` and `.h1-<n>/` directories
 of every index, call `get_or_create`, and make the indexes again with `reindex`.
 

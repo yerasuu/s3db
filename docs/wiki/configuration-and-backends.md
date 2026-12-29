@@ -161,6 +161,10 @@ migrations and `reencrypt`, after which `forget_key` used to drop the key it sti
   `Backend::delete`, which removes a marker too, and complete it again.
 - **`ShardedIndex::clear_unhashed` keeps the epoch record**, in `skipped`, while a shard may have claims that aren't
   listed, for the same reason.
+- **`IndexHasher::get_or_create` creates no secret in a bucket that already holds objects**, besides its encryption
+  config: there may be hashed entries that aren't listed, of a secret that was lost. Put the last copy back or, if no
+  index was ever hashed there, call `get_or_create_unchecked`. `begin_rehash` takes a generation up to 16 million
+  higher, at random, so as not to get the one of such entries.
 - **To see that a directory of an index is listed whole**, s3db writes a small object in it whose name begins with
   `U+10FFFD` and `s3db-listing-witness-`, and removes it. One left by a process that died is ignored, and safe to delete.
 - **`copy_to_hashed` and `rehash` of a `MultiIndex`** are also refused, with nothing copied, if a member they would copy
@@ -228,8 +232,6 @@ Read each one with the name it has, write it under another, and delete it, all b
 have not been reproduced. Until then, on such a store, don't create an object of your own at, or above, a directory of
 an index.
 
-- `IndexHasher::get_or_create` and `begin_rehash` don't see hidden hashed entries. A lost secret would be replaced
-  instead of refused, and a rehash could be given the generation of hidden entries.
 - A rebalanced `ShardedIndex` whose epoch record is lost reads as never rebalanced if its claims are hidden, instead of
   failing with `ErrorKind::Corrupt`: their values can then be claimed again.
 - `clear_unhashed` of a `SecondaryIndex` or `MultiIndex` can report that it is complete while old entries that became

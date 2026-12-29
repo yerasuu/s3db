@@ -458,7 +458,7 @@ async fn an_epoch_record_stays_when_a_claim_was_hidden_for_a_moment() {
     let late = fake.keys().into_iter().find(|key| key.contains("/0/")).unwrap();
     let value = late.rsplit_once('/').unwrap().1.trim_end_matches(".json");
     let claim = s3.get(&late).await.unwrap().0;
-    let hasher = IndexHasher::get_or_create(s3, cipher).await.unwrap();
+    let hasher = IndexHasher::get_or_create_unchecked(s3, cipher).await.unwrap();
     let new = ShardedIndex::new(root, kind, Segment::Hashed(hasher));
     for value in &values {
         assert!(new.claim_once(s3, cipher, value, &1u32).await.unwrap());
@@ -488,7 +488,7 @@ async fn an_epoch_record_stays_when_a_deleted_object_hides_a_shard() {
     let (root, kind, above) = ("users.index", "email", "users.index/email/0");
     let (fake, s3, values) = two_shards((root, kind), false, cipher).await;
     let s3 = s3.as_ref();
-    let hasher = IndexHasher::get_or_create(s3, cipher).await.unwrap();
+    let hasher = IndexHasher::get_or_create_unchecked(s3, cipher).await.unwrap();
     let new = ShardedIndex::new(root, kind, Segment::Hashed(hasher));
     assert!(new.claim_once(s3, cipher, &values[0], &1u32).await.unwrap());
     for key in fake.keys().iter().filter(|key| key.contains("/email/1/")) {
@@ -498,6 +498,93 @@ async fn an_epoch_record_stays_when_a_deleted_object_hides_a_shard() {
     assert_eq!(s3db::delete_object_cas(s3, above, &etag).await.unwrap(), Cas::Ok);
     let report = new.clear_unhashed(s3, cipher, Segment::Raw, &values[0]).await.unwrap();
     assert_eq!(report.skipped, ["users.index/email/.shard-epoch.json"], "{report:?}");
+}
+
+/// With another secret, every value could be claimed again.
+#[tokio::test]
+async fn a_lost_index_secret_is_not_replaced_where_its_entries_may_be_hidden() {
+    let cipher = &cipher();
+    let above = "users.index/email";
+    for endpoint in [Endpoint::HidesNested, Endpoint::Aws] {
+        let hides = endpoint == Endpoint::HidesNested;
+        let (fake, s3) = Fake::start(endpoint).await;
+        let s3 = s3.as_ref();
+        let hasher = IndexHasher::get_or_create(s3, cipher).await.unwrap();
+        let index = SecondaryIndex::new("users.index", "email", Segment::Hashed(hasher));
+        assert!(index.claim_once(s3, cipher, "ana", &1u32).await.unwrap());
+        fake.store(above, b"mine");
+        let secret = s3.get(".conf/index-hash.json").await.unwrap().0;
+        s3.delete(".conf/index-hash.json")
+            .await
+            .unwrap()
+            .ensure_complete()
+            .unwrap();
+
+        let error = IndexHasher::get_or_create(s3, cipher).await.unwrap_err();
+        let kind = if hides { ErrorKind::Refused } else { ErrorKind::NotFound };
+        assert_eq!(ErrorKind::of(&error), kind, "{error:#}");
+        assert_eq!(
+            format!("{error:#}").contains("get_or_create_unchecked"),
+            hides,
+            "{error:#}"
+        );
+        assert!(!fake.keys().contains(&".conf/index-hash.json".to_string()));
+
+        // What it takes to go on: the secret back, or the word of the caller, which doesn't
+        // count against what is listed.
+        fake.store(".conf/index-hash.json", &secret);
+        assert_eq!(IndexHasher::get_or_create(s3, cipher).await.unwrap().generation(), 1);
+        s3.delete(".conf/index-hash.json")
+            .await
+            .unwrap()
+            .ensure_complete()
+            .unwrap();
+        s3.delete(above).await.unwrap().ensure_complete().unwrap();
+        let error = IndexHasher::get_or_create_unchecked(s3, cipher).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::NotFound, "{error:#}");
+        assert!(s3db::delete_prefix(s3, "users.index/").await.unwrap().is_complete());
+        fake.store("users/ana.json", b"entry");
+        assert_eq!(
+            IndexHasher::get_or_create_unchecked(s3, cipher)
+                .await
+                .unwrap()
+                .generation(),
+            1
+        );
+    }
+}
+
+/// Where a bucket is set up, there is nothing yet that could hide anything.
+#[tokio::test]
+async fn an_index_secret_is_created_next_to_the_encryption_config_alone() {
+    let (_fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let s3 = s3.as_ref();
+    let cipher = s3db::bootstrap::get_or_create_cipher(s3, "secret").await.unwrap();
+    assert_eq!(IndexHasher::get_or_create(s3, &cipher).await.unwrap().generation(), 1);
+}
+
+/// With an older copy of the record put back, the next generation has been used already.
+#[tokio::test]
+async fn a_rehash_does_not_get_the_generation_of_hidden_entries() {
+    let cipher = &cipher();
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let s3 = s3.as_ref();
+    IndexHasher::get_or_create(s3, cipher).await.unwrap();
+    let older = s3.get(".conf/index-hash.json").await.unwrap().0;
+    let second = IndexHasher::begin_rehash(s3, cipher).await.unwrap();
+    let used = second.generation();
+    let index = SecondaryIndex::new("users.index", "email", Segment::Hashed(second.clone()));
+    let key = index.key("ana").unwrap();
+    assert_eq!(put_json(s3, &key, &1u32, None, cipher).await.unwrap(), Cas::Ok);
+    let _ = IndexHasher::complete_rehash(s3, cipher, &second).await.unwrap();
+    fake.store("users.index/email", b"mine");
+
+    fake.store(".conf/index-hash.json", &older);
+    let next = IndexHasher::begin_rehash(s3, cipher).await.unwrap();
+    assert_ne!(next.generation(), used);
+    assert!(next.generation() > 1);
+    let now = IndexHasher::complete_rehash(s3, cipher, &next).await.unwrap();
+    assert_eq!(now.generation(), next.generation());
 }
 
 /// Three entries of an earlier secret that hold the same and don't say their value, all but
@@ -629,7 +716,7 @@ async fn a_member_that_would_not_be_listed_is_not_copied_nor_any_other() {
     for (segment, encoded) in [(Segment::Raw, "so.me"), (Segment::Base64, "c28ubWU")] {
         let (fake, s3) = filled(segment.clone(), cipher).await;
         let s3 = s3.as_ref();
-        let hasher = IndexHasher::get_or_create(s3, cipher).await.unwrap();
+        let hasher = IndexHasher::get_or_create_unchecked(s3, cipher).await.unwrap();
         let hashed = MultiIndex::new("idx", "file", Segment::Hashed(hasher));
         let before = fake.keys();
         assert_refused(hashed.copy_to_hashed(s3, cipher, segment.clone(), "so.me").await);
@@ -655,7 +742,7 @@ async fn a_nested_member_copied_already_does_not_stop_a_copy() {
     let cipher = &cipher();
     let (_fake, s3) = filled(Segment::Raw, cipher).await;
     let s3 = s3.as_ref();
-    let hasher = IndexHasher::get_or_create(s3, cipher).await.unwrap();
+    let hasher = IndexHasher::get_or_create_unchecked(s3, cipher).await.unwrap();
     let hashed = MultiIndex::new("idx", "file", Segment::Hashed(hasher));
     let key = hashed.entry_key("so.me", "a.json/b").unwrap();
     // As a build from before entries had their value left it: the copy adds it.

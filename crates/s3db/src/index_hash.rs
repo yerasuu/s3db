@@ -33,7 +33,8 @@
 //! Without the secret no hashed entry can be found again, and one created in its
 //! place finds none of them: every lookup would miss with no error, and a unique
 //! value could be claimed a second time. So both calls fail when it is missing
-//! and hashed entries are left: put its last copy back. If there is none, those
+//! and hashed entries are left, or may be, in a store that doesn't list them all: put its
+//! last copy back. If there is none, those
 //! entries are lost: with the writers stopped, delete everything in the `.h1/` and
 //! `.h1-<generation>/` directories of every index, make a secret with
 //! [`IndexHasher::get_or_create`], and fill the indexes with `reindex`.
@@ -79,6 +80,13 @@ const MAX_ATTEMPTS: u32 = 5;
 
 /// The generation a bucket's first secret has. Its entries live in `.h1/`.
 const FIRST_GENERATION: u32 = 1;
+
+/// What to do about hashed entries that the store may leave out of its listings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unlisted {
+    Refuse,
+    Ignore,
+}
 
 type Secret = Zeroizing<Vec<u8>>;
 
@@ -145,20 +153,51 @@ impl IndexHasher {
     /// secret but has hashed entries: see [Deleting it](self#deleting-it). Also when
     /// `cipher` doesn't encrypt, since the secret would be stored in the clear, and
     /// when what is stored doesn't open with it or isn't a secret.
+    ///
+    /// [`crate::ErrorKind::Refused`], with nothing created, when the bucket has no secret,
+    /// holds anything besides its encryption config, and is in a store that
+    /// [hides nested keys](Backend::hides_nested_keys), as MinIO does: there may be hashed
+    /// entries that it doesn't list. Create the secret right after the encryption config, or
+    /// see [`Self::get_or_create_unchecked`]. If the store can't be asked, the error is that one.
     pub async fn get_or_create(backend: &dyn Backend, cipher: &Cipher) -> Result<Self> {
+        Self::open_or_create(backend, cipher, Unlisted::Refuse).await
+    }
+
+    /// [`Self::get_or_create`] for a bucket that never had a hashed index, or whose hashed
+    /// entries were all deleted, on a store that [hides nested keys](Backend::hides_nested_keys).
+    /// That is for the caller to know: only the disks of the store can tell.
+    ///
+    /// If there are hidden ones, and their secret was lost, none can be found with the new one
+    /// and their values can be claimed again.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::get_or_create`], also when hashed entries are listed, but not because
+    /// some may be hidden.
+    pub async fn get_or_create_unchecked(backend: &dyn Backend, cipher: &Cipher) -> Result<Self> {
+        Self::open_or_create(backend, cipher, Unlisted::Ignore).await
+    }
+
+    async fn open_or_create(backend: &dyn Backend, cipher: &Cipher, unlisted: Unlisted) -> Result<Self> {
         ensure_encrypted(cipher)?;
         for _ in 0..MAX_ATTEMPTS {
             if let Some((stored, _etag)) = read(backend, cipher).await? {
                 return current(&stored);
             }
-            let in_use = rehash::generations_in_use(backend).await?;
-            if !in_use.is_empty() {
+            let listed = rehash::list_generations(backend).await?;
+            let may_be_hidden =
+                listed.in_use.is_empty() && listed.may_hide && unlisted == Unlisted::Refuse && hides(backend).await?;
+            if !listed.in_use.is_empty() || may_be_hidden {
                 // Another instance may have created the secret since it was read,
                 // and these be the first entries made with it.
                 if let Some((stored, _etag)) = read(backend, cipher).await? {
                     return current(&stored);
                 }
-                return Err(lost(&in_use));
+                return Err(if may_be_hidden {
+                    maybe_lost()
+                } else {
+                    lost(&listed.in_use)
+                });
             }
             let stored = Stored {
                 format: RecordFormat::CURRENT,
@@ -187,8 +226,8 @@ impl IndexHasher {
         current(&open_stored(backend, cipher).await?)
     }
 
-    /// Which of the bucket's secrets this is: `1` for the first, one more after
-    /// each rehash. The entries of generation `1` live in `.h1/` and those of a
+    /// Which of the bucket's secrets this is: `1` for the first, and a higher one after
+    /// each rehash, usually the next. The entries of generation `1` live in `.h1/` and those of a
     /// later one in `.h1-<generation>/`, so two generations never mix.
     pub fn generation(&self) -> u32 {
         self.generation
@@ -307,6 +346,21 @@ fn lost(in_use: &HashSet<u32>) -> anyhow::Error {
          {generations:?}). A new one would find none of them, and their values could be claimed again: put the last copy \
          of {INDEX_HASH_KEY} back. If there is none, delete what is in the `.h1/` and `.h1-<generation>/` directories of \
          every index, create the secret then, and make the indexes again with reindex"
+    ))
+}
+
+async fn hides(backend: &dyn Backend) -> Result<bool> {
+    backend.hides_nested_keys().await.with_context(|| {
+        format!("{INDEX_HASH_KEY} wasn't created: couldn't tell whether the store lists every entry hashed with an earlier one")
+    })
+}
+
+fn maybe_lost() -> anyhow::Error {
+    ErrorKind::Refused.tag(anyhow::anyhow!(
+        "{INDEX_HASH_KEY} does not exist, and this bucket holds objects in a store that, as MinIO does, leaves an object \
+         below another one's key out of its listings. If an index was ever hashed here, its entries may be there all the \
+         same, and a new secret would find none of them: put the last copy of {INDEX_HASH_KEY} back. If none was, call \
+         IndexHasher::get_or_create_unchecked"
     ))
 }
 

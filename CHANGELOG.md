@@ -25,6 +25,13 @@
 - **`ShardedIndex::clear_unhashed` deletes the epoch record only after checking each shard the same way.** An object
   created above the claims and deleted again while they were being looked for, or the marker of a deleted one, made it
   delete the record with claims left, which nothing finds without it. It is now in `skipped`.
+- **`IndexHasher::get_or_create` refuses to create a secret in a bucket that already holds objects**
+  (`ErrorKind::Refused`), besides its encryption config: hashed entries that MinIO doesn't list may need one that was
+  lost, and with another their values could be claimed again. A bucket that has its secret isn't affected. If no index
+  was ever hashed there, call **`IndexHasher::get_or_create_unchecked`**, new.
+- **`IndexHasher::begin_rehash` takes a generation up to 16 million higher**, at random, instead of the next one, which
+  hidden entries could have if an older copy of the secret was put back. The directories are named accordingly:
+  `.h1-7340212/` instead of `.h1-2/`.
 
 ## v0.8.1 - 2026-12-29
 

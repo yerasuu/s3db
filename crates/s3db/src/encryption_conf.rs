@@ -164,7 +164,7 @@ pub(crate) async fn ensure_safe_to_initialize(
 
 /// Whether `key` is an object this crate writes only to find out how a store
 /// behaves, and which holds nothing of anybody's.
-fn is_probe(key: &str) -> bool {
+pub(crate) fn is_probe(key: &str) -> bool {
     key.strip_prefix(PROBE_PREFIX).is_some_and(|rest| rest.starts_with('/'))
 }
 
