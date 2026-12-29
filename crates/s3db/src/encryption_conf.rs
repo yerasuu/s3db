@@ -54,6 +54,7 @@
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::cipher::CompressionStrategy;
+use crate::nesting::PROBE_PREFIX;
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -105,9 +106,13 @@ pub(crate) enum Initialization {
 ///
 /// Only ever reached when `.conf/encryption.json` is absent, which for a
 /// healthy deployment happens exactly once, against an empty bucket. A bucket
-/// that isn't empty may be a large one that lost its config, so this asks for
-/// a single short page: one object is enough to refuse, and the rest of the
-/// page only makes the error more useful.
+/// that isn't empty may be a large one that lost its config, so this stops at
+/// the first page with an object in it: one is enough to refuse, and the rest of
+/// the page only makes the error more useful.
+///
+/// Probe objects don't count. An instance starting at the same time writes one
+/// before it stores the config, and one left behind (a process that died, or
+/// credentials that can't delete) would block initialization for ever.
 pub(crate) async fn ensure_safe_to_initialize(
     backend: &dyn Backend,
     policy: BootstrapPolicy,
@@ -116,13 +121,24 @@ pub(crate) async fn ensure_safe_to_initialize(
     if policy == BootstrapPolicy::AllowNonEmptyBucket {
         return Ok(Initialization::Safe);
     }
-    let existing = backend
-        .list_page("", None, 3)
-        .await
-        .context("listing the bucket to check whether it is safe to initialize encryption")?;
-    if existing.entries.is_empty() {
-        return Ok(Initialization::Safe);
-    }
+    let mut after: Option<String> = None;
+    let mut limit = 3;
+    let existing = loop {
+        let mut page = backend
+            .list_page("", after.as_deref(), limit)
+            .await
+            .context("listing the bucket to check whether it is safe to initialize encryption")?;
+        page.entries.retain(|(key, _)| !is_probe(key));
+        if !page.entries.is_empty() {
+            break page.entries;
+        }
+        let Some(next) = page.next_after else {
+            return Ok(Initialization::Safe);
+        };
+        after = Some(next);
+        // Nothing bounds how many were left behind.
+        limit = 1000;
+    };
     // The listing is later than the caller's read, so these objects can be the
     // config, and the first writes, of an instance that started at the same
     // time. Read again rather than looked for in the page, which is too short to
@@ -134,7 +150,7 @@ pub(crate) async fn ensure_safe_to_initialize(
     if etag.is_some() {
         return Ok(Initialization::AlreadyDone);
     }
-    let sample: Vec<&str> = existing.entries.iter().map(|(key, _)| key.as_str()).collect();
+    let sample: Vec<&str> = existing.iter().map(|(key, _)| key.as_str()).collect();
     crate::error::fail!(
         Config,
         "refusing to initialize bucket encryption: {config_key} does not exist, but the bucket \
@@ -144,6 +160,12 @@ pub(crate) async fn ensure_safe_to_initialize(
          in use for something else first, in which case pass \
          BootstrapPolicy::AllowNonEmptyBucket to say so explicitly."
     )
+}
+
+/// Whether `key` is an object this crate writes only to find out how a store
+/// behaves, and which holds nothing of anybody's.
+fn is_probe(key: &str) -> bool {
+    key.strip_prefix(PROBE_PREFIX).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Refuses to wrap a key under an empty passphrase: the salt sits next to the

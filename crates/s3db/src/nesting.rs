@@ -21,7 +21,7 @@ pub(crate) const ENTRY_SUFFIX: &str = ".json";
 
 /// Below here so that credentials limited to some prefixes need no other for this probe,
 /// and [`crate::compat`] of any release knows what one that was cut short left behind.
-const PROBE_PREFIX: &str = ".conf/s3-delete-probe";
+pub(crate) const PROBE_PREFIX: &str = ".conf/s3-delete-probe";
 
 /// Whether an entry of `name` under `prefix` would be below the key another entry can have,
 /// with `suffix` being what the collection ends its keys in.

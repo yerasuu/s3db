@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Setting a bucket up
+
+- **Probe objects no longer stop encryption being set up.** `get_or_create_cipher` and `get_or_create_keyring` took
+  what is under `.conf/s3-delete-probe/` for data and refused with `ErrorKind::Config`: one of two instances starting
+  at once on an empty bucket could fail, and a probe object left behind blocked initialization until it was removed by
+  hand. Any other object is still refused.
+
 ### Ranged reads
 
 - **`get_range` on the `s3` and `r2` drivers fails as on the local ones**: `ErrorKind::NotFound` for a missing key and

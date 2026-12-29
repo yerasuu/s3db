@@ -133,6 +133,54 @@ async fn refusing_a_populated_bucket_does_not_list_all_of_it() {
     assert!(listed <= 3, "listed {listed} objects to find out there is one");
 }
 
+async fn store(backend: &dyn Backend, key: &str) {
+    assert_eq!(backend.put_cas(key, b"x".to_vec(), None).await.unwrap(), Cas::Ok);
+}
+
+/// More than one listing page of what a probe leaves behind when its process dies
+/// or may not delete.
+async fn leave_probes(backend: &dyn Backend) {
+    for i in 0..1005 {
+        store(backend, &format!(".conf/s3-delete-probe/put-{i:032x}")).await;
+    }
+}
+
+/// A probe object is also what an instance starting at the same time has in the
+/// bucket before it stores the config.
+#[tokio::test]
+async fn probe_objects_do_not_stop_a_bucket_being_set_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let single = backend(&dir.path().join("single"));
+    leave_probes(&single).await;
+    get_or_create_cipher(&single, "pw").await.unwrap();
+    open_cipher(&single, "pw").await.unwrap();
+
+    let keyring = backend(&dir.path().join("keyring"));
+    leave_probes(&keyring).await;
+    get_or_create_keyring(&keyring, "pw", &HashMap::new()).await.unwrap();
+    assert!(keyring.get(CONFIG_KEY).await.unwrap().1.is_some());
+}
+
+#[tokio::test]
+async fn an_object_next_to_probe_objects_is_still_refused() {
+    for real in [".conf/s3-delete-probe", ".conf/s3-delete-probez", "users/alice.json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend(dir.path());
+        // The redb engine holds a key and keys below it side by side.
+        leave_probes(&backend).await;
+        store(&backend, real).await;
+
+        let err = get_or_create_cipher(&backend, "pw").await.unwrap_err();
+        assert_eq!(ErrorKind::of(&err), ErrorKind::Config, "{err:#}");
+        assert!(format!("{err:#}").contains(&format!("{real:?}")), "{err:#}");
+        let err = get_or_create_keyring(&backend, "pw", &HashMap::new())
+            .await
+            .unwrap_err();
+        assert_eq!(ErrorKind::of(&err), ErrorKind::Config, "{err:#}");
+        assert!(backend.get(CONFIG_KEY).await.unwrap().1.is_none());
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Setup {
     SingleKey,
