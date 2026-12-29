@@ -443,6 +443,96 @@ async fn an_epoch_record_stays_when_claims_are_hidden_while_an_index_is_cleared(
     }
 }
 
+#[track_caller]
+fn assert_corrupt<T: std::fmt::Debug>(result: anyhow::Result<T>) {
+    let error = result.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
+}
+
+/// Taken for one that was never rebalanced, all its values would be free.
+#[tokio::test]
+async fn an_index_that_lost_its_epoch_record_is_told_when_its_claims_are_hidden() {
+    let cipher = &cipher();
+    for (above, how) in [
+        ("users.index/email", "object"),
+        ("users.index/email/1", "object"),
+        ("users.index/email", "marker"),
+    ] {
+        let (fake, s3, _) = two_shards(("users.index", "email"), false, cipher).await;
+        let s3 = s3.as_ref();
+        let epoch = "users.index/email/.shard-epoch.json";
+        let record = s3.get(epoch).await.unwrap().0;
+        s3.delete(epoch).await.unwrap().ensure_complete().unwrap();
+        let in_shard_1 = fake.keys().into_iter().find(|key| key.contains("/email/1/")).unwrap();
+        let value = in_shard_1.rsplit_once('/').unwrap().1.trim_end_matches(".json");
+        let etag = fake.store(above, b"mine");
+        if how == "marker" {
+            assert_eq!(s3db::delete_object_cas(s3, above, &etag).await.unwrap(), Cas::Ok);
+        }
+        let before = fake.keys();
+
+        // Each on its own: what one of them learns isn't what makes the next one fail.
+        let index = || ShardedIndex::new("users.index", "email", Segment::Raw);
+        assert_corrupt(index().claim_once(s3, cipher, value, &2u32).await);
+        assert_corrupt(index().release(s3, cipher, value).await);
+        assert_refused(index().claim_once(s3, cipher, "new", &2u32).await);
+        assert_refused(index().begin_rebalance(s3, cipher).await);
+        if how == "object" {
+            // Not on a marker, which only shows to who may write.
+            assert_corrupt(index().resolve::<u32>(s3, cipher, value).await);
+            let shared = index();
+            assert_eq!(shared.resolve::<u32>(s3, cipher, "new").await.unwrap().0, None);
+            assert_corrupt(shared.claim_once(s3, cipher, value, &2u32).await);
+        }
+        assert_eq!(fake.keys(), before, "{above}");
+
+        fake.store(epoch, &record);
+        assert!(!index().claim_once(s3, cipher, value, &2u32).await.unwrap());
+        assert_eq!(index().resolve::<u32>(s3, cipher, value).await.unwrap().0, Some(1));
+    }
+}
+
+/// It can't be told from one that was, but each of its claims can.
+#[tokio::test]
+async fn a_hidden_index_that_was_never_rebalanced_still_answers() {
+    let cipher = &cipher();
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let s3 = s3.as_ref();
+    let index = ShardedIndex::new("users.index", "email", Segment::Raw);
+    assert!(index.claim_once(s3, cipher, "ana", &1u32).await.unwrap());
+    assert!(index.claim_once(s3, cipher, "bo", &1u32).await.unwrap());
+    fake.store("users.index/email", b"mine");
+    let index = ShardedIndex::new("users.index", "email", Segment::Raw);
+    assert_eq!(index.resolve::<u32>(s3, cipher, "ana").await.unwrap().0, Some(1));
+    assert_eq!(index.resolve::<u32>(s3, cipher, "eva").await.unwrap().0, None);
+    assert!(!index.claim_once(s3, cipher, "ana", &2u32).await.unwrap());
+    index.release(s3, cipher, "ana").await.unwrap();
+    assert_eq!(index.resolve::<u32>(s3, cipher, "ana").await.unwrap().0, None);
+    assert_refused(index.claim_once(s3, cipher, "ana", &2u32).await);
+    s3.delete("users.index/email").await.unwrap().ensure_complete().unwrap();
+    assert!(index.claim_once(s3, cipher, "ana", &2u32).await.unwrap());
+}
+
+#[tokio::test]
+async fn an_index_with_no_claims_yet_is_not_taken_for_a_hidden_one() {
+    let cipher = &cipher();
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let s3 = s3.as_ref();
+    let index = ShardedIndex::new("users.index", "email", Segment::Raw);
+    assert_eq!(index.resolve::<u32>(s3, cipher, "ana").await.unwrap().0, None);
+    assert_eq!(fake.count("PUT "), 0, "reading writes nothing");
+    index.release(s3, cipher, "ana").await.unwrap();
+    index.begin_rebalance(s3, cipher).await.unwrap();
+    index.complete_rebalance(s3, cipher).await.unwrap();
+    let index = ShardedIndex::new("users.index", "nick", Segment::Raw);
+    assert!(index.claim_once(s3, cipher, "ana", &1u32).await.unwrap());
+    assert!(
+        !fake.keys().iter().any(|key| key.contains("witness")),
+        "{:?}",
+        fake.keys()
+    );
+}
+
 /// What hides the claims is there only while they are looked for.
 #[tokio::test]
 async fn an_epoch_record_stays_when_a_claim_was_hidden_for_a_moment() {

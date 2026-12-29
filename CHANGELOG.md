@@ -25,6 +25,11 @@
 - **`ShardedIndex::clear_unhashed` deletes the epoch record only after checking each shard the same way.** An object
   created above the claims and deleted again while they were being looked for, or the marker of a deleted one, made it
   delete the record with claims left, which nothing finds without it. It is now in `skipped`.
+- **A rebalanced `ShardedIndex` that lost its epoch record is `ErrorKind::Corrupt` also when its claims aren't listed**,
+  because of an object at the directory of the index (`users.index/email`) or of a shard. It read as never rebalanced,
+  and its values could be claimed again. As one that really never was looks the same, new claims and `begin_rebalance`,
+  `rehash` and `clear_unhashed` are `ErrorKind::Refused` in both until the object is deleted; what is claimed can
+  still be resolved and released. The first call on an index that lists nothing yet makes a few more requests.
 - **`IndexHasher::get_or_create` refuses to create a secret in a bucket that already holds objects**
   (`ErrorKind::Refused`), besides its encryption config: hashed entries that MinIO doesn't list may need one that was
   lost, and with another their values could be claimed again. A bucket that has its secret isn't affected. If no index

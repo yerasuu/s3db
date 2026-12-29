@@ -161,6 +161,11 @@ migrations and `reencrypt`, after which `forget_key` used to drop the key it sti
   `Backend::delete`, which removes a marker too, and complete it again.
 - **`ShardedIndex::clear_unhashed` keeps the epoch record**, in `skipped`, while a shard may have claims that aren't
   listed, for the same reason.
+- **A `ShardedIndex` without an epoch record takes no new claims** while an object at its directory, such as
+  `users.index/email`, or at that of a shard keeps its claims out of the listings (`ErrorKind::Refused`): it may have been
+  rebalanced and have lost the record. `begin_rebalance`, `rehash` and `clear_unhashed` are refused too. A value that is
+  claimed resolves and can be released or, if it is where only a rebalance puts it, fails with `ErrorKind::Corrupt`.
+  Delete the object, and restore the record if it was lost.
 - **`IndexHasher::get_or_create` creates no secret in a bucket that already holds objects**, besides its encryption
   config: there may be hashed entries that aren't listed, of a secret that was lost. Put the last copy back or, if no
   index was ever hashed there, call `get_or_create_unchecked`. `begin_rehash` takes a generation up to 16 million
@@ -232,8 +237,9 @@ Read each one with the name it has, write it under another, and delete it, all b
 have not been reproduced. Until then, on such a store, don't create an object of your own at, or above, a directory of
 an index.
 
-- A rebalanced `ShardedIndex` whose epoch record is lost reads as never rebalanced if its claims are hidden, instead of
-  failing with `ErrorKind::Corrupt`: their values can then be claimed again.
+- `ShardedIndex::resolve` gives `None`, and no error, for the values of a rebalanced index that lost its epoch record, if
+  a deleted object left [a marker](#conditional-deletes) at the index's directory: it reads as absent, and a read
+  doesn't write to find out. `claim_once` and `release` do, and fail.
 - `clear_unhashed` of a `SecondaryIndex` or `MultiIndex` can report that it is complete while old entries that became
   hidden during the run are still there. None is deleted wrongly.
 

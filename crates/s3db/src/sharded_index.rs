@@ -129,6 +129,12 @@ impl ShardEpoch {
     }
 }
 
+/// Whether `name`, right below the directory of an index, is what a shard's is called.
+fn is_shard_name(name: &str) -> bool {
+    let width = usize::from(MAX_PREFIX_BITS.div_ceil(4));
+    (1..=width).contains(&name.len()) && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// The directory, ending in `/`, of `shard` in the index that has its own at `directory`.
 fn shard_directory(directory: &str, shard: u32, prefix_bits: u8) -> String {
     let width = prefix_bits.div_ceil(4).max(1) as usize;
@@ -167,6 +173,29 @@ impl Read {
             Read::Uncached => backend.get_uncached(key).await,
         }
     }
+}
+
+/// Who asks for the epoch, for when the record is missing and the store may not list the
+/// claims that would tell why.
+#[derive(Clone, Copy)]
+enum Asker<'a> {
+    /// About to claim this value, or having just done so.
+    Claim(&'a str),
+    /// Looking for this one.
+    Lookup(&'a str),
+    /// All that the index has is at stake.
+    Index,
+    /// Only counts what it is shown.
+    Count,
+}
+
+/// What an index without an epoch record is.
+enum Unrecorded {
+    NeverRebalanced,
+    /// There are claims that only a rebalance puts where they are.
+    RecordLost,
+    /// Some may be there that aren't listed.
+    Unknown,
 }
 
 pub struct ShardedIndex {
@@ -262,20 +291,34 @@ impl ShardedIndex {
     /// to report a claim, a lookup or a release confirms it against
     /// [`Self::fetch_epoch`] first. A cached epoch that shows a rebalance in
     /// flight isn't used at all, since that state is about to change.
-    async fn current_epoch(&self, backend: &dyn Backend, cipher: &Cipher, read: Read) -> Result<ShardEpoch> {
+    async fn current_epoch(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        read: Read,
+        asker: Asker<'_>,
+    ) -> Result<ShardEpoch> {
         if let Some((fetched_at, epoch)) = *self.epoch_cache.lock().unwrap()
             && fetched_at.elapsed() < self.epoch_cache_ttl
             && epoch.prev_prefix_bits.is_none()
         {
             return Ok(epoch);
         }
-        self.fetch_epoch(backend, cipher, read).await
+        self.fetch_epoch(backend, cipher, read, asker).await
     }
 
     /// The epoch as stored right now, refreshing this handle's cache on the way.
-    async fn fetch_epoch(&self, backend: &dyn Backend, cipher: &Cipher, read: Read) -> Result<ShardEpoch> {
-        let (epoch, _etag) = self.stored_epoch(backend, cipher, read).await?;
-        *self.epoch_cache.lock().unwrap() = Some((Instant::now(), epoch));
+    async fn fetch_epoch(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        read: Read,
+        asker: Asker<'_>,
+    ) -> Result<ShardEpoch> {
+        let (epoch, etag) = self.stored_epoch(backend, cipher, read, asker).await?;
+        // Without a record, and not sure of what that means, this holds for one value only.
+        let is_known = etag.is_some() || self.unsharded_at.lock().unwrap().is_some();
+        *self.epoch_cache.lock().unwrap() = is_known.then(|| (Instant::now(), epoch));
         Ok(epoch)
     }
 
@@ -307,45 +350,130 @@ impl ShardedIndex {
     /// then it was lost, and going on without it would offer them all again.
     ///
     /// That takes a listing, so it is only looked into once per cache TTL.
+    ///
+    /// Where the store may not list the claims, what is known of a value comes from reading
+    /// each key it could have.
     async fn stored_epoch(
         &self,
         backend: &dyn Backend,
         cipher: &Cipher,
         read: Read,
+        asker: Asker<'_>,
     ) -> Result<(ShardEpoch, Option<String>)> {
         let mut found = self.read_epoch(backend, cipher, read).await?;
-        let checked = *self.unsharded_at.lock().unwrap();
-        if found.1.is_none() && checked.is_some_and(|at| at.elapsed() < self.epoch_cache_ttl) {
+        if found.1.is_some() {
+            *self.unsharded_at.lock().unwrap() = None;
             return Ok(found);
         }
-        if found.1.is_none() && self.has_sharded_claims(backend).await? {
+        let checked = *self.unsharded_at.lock().unwrap();
+        if checked.is_some_and(|at| at.elapsed() < self.epoch_cache_ttl) {
+            return Ok(found);
+        }
+        let state = self.unrecorded_state(backend, read, asker).await?;
+        let is_lost = match (&state, asker) {
+            (Unrecorded::NeverRebalanced, _) => false,
+            (Unrecorded::RecordLost, _) => true,
+            (Unrecorded::Unknown, Asker::Claim(raw) | Asker::Lookup(raw)) => {
+                self.is_in_some_shard(backend, read, raw).await?
+            }
+            (Unrecorded::Unknown, Asker::Index | Asker::Count) => false,
+        };
+        let is_refused = match (&state, asker) {
+            (Unrecorded::Unknown, Asker::Index) => true,
+            // One that is there already can be told of, and replaced or released.
+            (Unrecorded::Unknown, Asker::Claim(raw)) if !is_lost => {
+                read.get(backend, &self.key_for(raw, 0)?).await?.1.is_none()
+            }
+            _ => false,
+        };
+        if is_lost || is_refused {
             // The first rebalance may have begun since that read.
             found = self.read_epoch(backend, cipher, Read::Uncached).await?;
-            if found.1.is_none() {
-                crate::error::fail!(
-                    Corrupt,
-                    "{} is missing, and there are claims only a rebalanced index has: \
-                     without it they can't be found, restore it from a backup",
-                    self.epoch_key()
-                );
-            }
         }
-        *self.unsharded_at.lock().unwrap() = found.1.is_none().then(Instant::now);
+        if found.1.is_none() && is_lost {
+            crate::error::fail!(
+                Corrupt,
+                "{} is missing, and there are claims only a rebalanced index has: \
+                 without it they can't be found, restore it from a backup",
+                self.epoch_key()
+            );
+        }
+        if found.1.is_none() && is_refused {
+            crate::error::fail!(
+                Refused,
+                "{}/{} has no epoch record, and this store, as MinIO does, leaves its claims out of its listings, so \
+                 whether it was ever rebalanced can't be told. Delete the object at {:?}, or those at its shards, \
+                 such as {:?}, also if they seem to be gone, since what a conditional delete leaves there hides them \
+                 too. If the record was lost, restore it from a backup",
+                self.root,
+                self.kind,
+                self.directory().trim_end_matches('/'),
+                self.shard_prefix(0, 0).trim_end_matches('/')
+            );
+        }
+        *self.unsharded_at.lock().unwrap() =
+            (found.1.is_none() && matches!(state, Unrecorded::NeverRebalanced)).then(Instant::now);
         Ok(found)
     }
 
     /// Whether any claim lies outside shard `0` of the layout an index starts
-    /// with.
-    async fn has_sharded_claims(&self, backend: &dyn Backend) -> Result<bool> {
+    /// with, as far as the store lists them.
+    ///
+    /// Where [`Backend::hides_nested_keys`], an object at the directory of the index, or of a
+    /// shard, keeps the claims below it out of the listing.
+    async fn unrecorded_state(&self, backend: &dyn Backend, read: Read, asker: Asker<'_>) -> Result<Unrecorded> {
         let root = self.directory();
         // `/` is the character right before `0`, so everything in `0/` sorts
         // before this and every other shard, `00/` included, after it.
         let after = format!("{root}00");
         let page = backend.list_page(&root, Some(&after), LOST_EPOCH_SCAN_KEYS).await?;
-        Ok(page
+        if page
             .entries
             .iter()
-            .any(|(key, _size)| self.is_sharded_claim(key, &root)))
+            .any(|(key, _size)| self.is_sharded_claim(key, &root))
+        {
+            return Ok(Unrecorded::RecordLost);
+        }
+        let hides_a_shard = page
+            .entries
+            .iter()
+            .any(|(key, _size)| key.strip_prefix(&root).is_some_and(is_shard_name));
+        // Anything that is listed there shows that nothing hides the directory itself.
+        let is_shown = !page.entries.is_empty() || !backend.list_page(&root, None, 1).await?.entries.is_empty();
+        if is_shown && !hides_a_shard {
+            return Ok(Unrecorded::NeverRebalanced);
+        }
+        let may_be_hidden = match (read, asker) {
+            // Asking the store takes writing, and whoever only reads may not be allowed to.
+            (Read::Cached, _) | (_, Asker::Count) => {
+                hides_a_shard || read.get(backend, root.trim_end_matches('/')).await?.1.is_some()
+            }
+            // Without an answer nothing is known either.
+            _ if matches!(backend.hides_nested_keys().await, Ok(false)) => false,
+            // An index with no claims yet looks the same as one whose claims are hidden.
+            _ => hides_a_shard || list_whole(backend, &root, None).await?.is_none(),
+        };
+        Ok(if may_be_hidden {
+            Unrecorded::Unknown
+        } else {
+            Unrecorded::NeverRebalanced
+        })
+    }
+
+    /// Whether there is a claim of `raw` where only a rebalanced layout has it.
+    async fn is_in_some_shard(&self, backend: &dyn Backend, read: Read, raw: &str) -> Result<bool> {
+        let mut seen = vec![self.key_for(raw, 0)?];
+        for bits in 1..=MAX_PREFIX_BITS {
+            let key = self.key_for(raw, bits)?;
+            if seen.contains(&key) {
+                continue;
+            }
+            if read.get(backend, &key).await?.1.is_some() {
+                return Ok(true);
+            }
+            seen.push(key);
+        }
+        Ok(false)
     }
 
     /// Whether `key` is where some rebalanced layout keeps the segment it names:
@@ -384,6 +512,11 @@ impl ShardedIndex {
     ///
     /// Not so for [`crate::ErrorKind::Refused`], which claimed nothing: it would be an entry
     /// that the store may leave out of its listings, see [`crate::SecondaryIndex::put_raw`].
+    /// Also in an index without an epoch record whose claims a store that
+    /// [hides nested keys](Backend::hides_nested_keys) leaves out because of an object at its
+    /// directory, or at that of a shard: whether it was ever rebalanced can't be told.
+    /// [`crate::ErrorKind::Corrupt`] if it was, as far as the claims show, and the record is
+    /// lost. That is no claim either.
     pub async fn claim_once<T: Serialize>(
         &self,
         backend: &dyn Backend,
@@ -397,7 +530,9 @@ impl ShardedIndex {
     /// [`Self::claim_once`] with the caller's value already serialized.
     async fn claim_encoded(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str, value: &[u8]) -> Result<bool> {
         let plain = self.segment.entry(raw.as_bytes(), value.to_vec())?;
-        let mut epoch = self.current_epoch(backend, cipher, Read::Uncached).await?;
+        let mut epoch = self
+            .current_epoch(backend, cipher, Read::Uncached, Asker::Claim(raw))
+            .await?;
         let mut own = OwnWrites {
             value,
             may_nest: index_may_nest(&self.root, &self.kind, ""),
@@ -418,7 +553,9 @@ impl ShardedIndex {
                     // claim found here reached the old key: refusing it without
                     // looking would leave the segment held by nobody.
                     let held = holds_own_write(backend, cipher, &key, &own).await?;
-                    let now = self.fetch_epoch(backend, cipher, Read::Uncached).await?;
+                    let now = self
+                        .fetch_epoch(backend, cipher, Read::Uncached, Asker::Claim(raw))
+                        .await?;
                     if now.prefix_bits == epoch.prefix_bits {
                         return Ok(held);
                     }
@@ -436,7 +573,10 @@ impl ShardedIndex {
             let sealed = cipher.seal(&key, &plain, CompressionStrategy::None)?;
             // Before the epoch, which then confirms that nothing had moved yet.
             let claimed = claim_key(backend, cipher, &key, &sealed, &own).await?;
-            let now = match self.fetch_epoch(backend, cipher, Read::Uncached).await {
+            let now = match self
+                .fetch_epoch(backend, cipher, Read::Uncached, Asker::Claim(raw))
+                .await
+            {
                 Ok(now) => now,
                 Err(err) => {
                     // The caller is about to be told this failed, so don't
@@ -512,6 +652,14 @@ impl ShardedIndex {
     /// record on top of the entry's: neither a miss nor a hit counts until it
     /// confirms that the right layout was searched. On an abandoned one, what
     /// is found can be a claim that is about to be refused.
+    ///
+    /// # Errors
+    ///
+    /// Among others [`crate::ErrorKind::Corrupt`] when the index was rebalanced and its epoch
+    /// record is lost. Where [`Backend::hides_nested_keys`], as on MinIO, and an object at its
+    /// directory keeps all claims out of the listings, that is only found out for a `raw` that is
+    /// claimed, and not at all if that object was itself deleted and left a marker, see
+    /// [`crate::delete_object_cas`].
     pub async fn resolve<T: DeserializeOwned + Default>(
         &self,
         backend: &dyn Backend,
@@ -542,10 +690,10 @@ impl ShardedIndex {
         raw: &str,
         read: Read,
     ) -> Result<Option<Entry>> {
-        let mut epoch = self.current_epoch(backend, cipher, read).await?;
+        let mut epoch = self.current_epoch(backend, cipher, read, Asker::Lookup(raw)).await?;
         for _ in 0..MAX_EPOCH_CHANGES {
             let found = self.find(backend, cipher, raw, epoch, read).await?;
-            let now = self.fetch_epoch(backend, cipher, read).await?;
+            let now = self.fetch_epoch(backend, cipher, read, Asker::Lookup(raw)).await?;
             if now.prefix_bits == epoch.prefix_bits {
                 return Ok(found);
             }
@@ -603,7 +751,9 @@ impl ShardedIndex {
     ///
     /// When it is the layout record: without it no value has a place.
     async fn unreadable_place(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str) -> Result<String> {
-        let epoch = self.fetch_epoch(backend, cipher, Read::Uncached).await?;
+        let epoch = self
+            .fetch_epoch(backend, cipher, Read::Uncached, Asker::Lookup(raw))
+            .await?;
         for key in self.lookup_keys(raw, epoch)? {
             let is_unreadable = match read_uncached(backend, &key).await {
                 Ok(stored) => stored.is_some_and(|(sealed, _)| open_entry(cipher, &key, &sealed).is_err()),
@@ -688,7 +838,9 @@ impl ShardedIndex {
     /// `raw` may still be claimed: the epoch or the entry couldn't be read, so
     /// there was no telling which keys to delete, or a delete didn't land.
     pub async fn release(&self, backend: &dyn Backend, cipher: &Cipher, raw: &str) -> Result<()> {
-        let mut epoch = self.fetch_epoch(backend, cipher, Read::Uncached).await?;
+        let mut epoch = self
+            .fetch_epoch(backend, cipher, Read::Uncached, Asker::Lookup(raw))
+            .await?;
         // What is being released, kept across retries so that starting over
         // doesn't delete a claim somebody else made after this one was freed.
         let mut releasing = None;
@@ -697,7 +849,9 @@ impl ShardedIndex {
                 let found = self.stored(backend, cipher, raw, epoch).await?;
                 // Same as in `resolve`: only on the current layout is it sure
                 // to be the claim to release.
-                let now = self.fetch_epoch(backend, cipher, Read::Uncached).await?;
+                let now = self
+                    .fetch_epoch(backend, cipher, Read::Uncached, Asker::Lookup(raw))
+                    .await?;
                 if now.prefix_bits != epoch.prefix_bits {
                     epoch = now;
                     continue;
@@ -716,7 +870,9 @@ impl ShardedIndex {
                     release_entry(backend, cipher, &key, releasing).await?;
                 }
             }
-            let now = self.fetch_epoch(backend, cipher, Read::Uncached).await?;
+            let now = self
+                .fetch_epoch(backend, cipher, Read::Uncached, Asker::Lookup(raw))
+                .await?;
             if now.prefix_bits == epoch.prefix_bits {
                 return Ok(());
             }
@@ -741,7 +897,7 @@ impl ShardedIndex {
         let next = hasher_of(&self.segment, &self.root, &self.kind)?;
         let rehash = Rehash::new(backend, cipher, (&self.root, &self.kind), next).await?;
         let old = ShardedIndex::new(self.root.as_str(), self.kind.as_str(), rehash.current());
-        let (epoch, etag) = old.stored_epoch(backend, cipher, Read::Uncached).await?;
+        let (epoch, etag) = old.stored_epoch(backend, cipher, Read::Uncached, Asker::Index).await?;
         if epoch.prev_prefix_bits.is_none() {
             let report = rehash
                 .run(Layout::Sharded(&old, epoch.prefix_bits), To::Sharded(self))
@@ -786,7 +942,7 @@ impl ShardedIndex {
         from: Segment,
         known: &str,
     ) -> Result<UnhashedClearReport> {
-        let (epoch, _etag) = self.stored_epoch(backend, cipher, Read::Uncached).await?;
+        let (epoch, _etag) = self.stored_epoch(backend, cipher, Read::Uncached, Asker::Index).await?;
         if epoch.prev_prefix_bits.is_some() {
             crate::error::fail!(
                 Conflict,
@@ -810,10 +966,10 @@ impl ShardedIndex {
     /// [`crate::ErrorKind::Refused`] on a [`Backend`] from outside this crate without
     /// [`Backend::delete_cas`]: [`Self::complete_rebalance`] could never finish there. The
     /// index goes on working with the shards it has. The same where the store may leave its
-    /// claims out of its listings, see [`Self::claim_once`]; there a rebalance begun by an
-    /// earlier version stays in flight too, with every claim reachable.
+    /// claims out of its listings, or does so now, see [`Self::claim_once`]; there a rebalance
+    /// begun by an earlier version stays in flight too, with every claim reachable.
     pub async fn begin_rebalance(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
-        let (mut epoch, etag) = self.stored_epoch(backend, cipher, Read::Uncached).await?;
+        let (mut epoch, etag) = self.stored_epoch(backend, cipher, Read::Uncached, Asker::Index).await?;
         if epoch.prev_prefix_bits.is_some() {
             crate::error::fail!(
                 Conflict,
@@ -893,7 +1049,7 @@ impl ShardedIndex {
     }
 
     async fn empty_old_layout(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
-        let (epoch, etag) = self.stored_epoch(backend, cipher, Read::Uncached).await?;
+        let (epoch, etag) = self.stored_epoch(backend, cipher, Read::Uncached, Asker::Index).await?;
         let Some(prev_bits) = epoch.prev_prefix_bits else {
             return Ok(());
         };
@@ -1032,7 +1188,7 @@ impl ShardedIndex {
         cipher: &Cipher,
         metrics: &dyn MetricsRecorder,
     ) -> Result<Vec<usize>> {
-        let epoch = self.current_epoch(backend, cipher, Read::Cached).await?;
+        let epoch = self.current_epoch(backend, cipher, Read::Cached, Asker::Count).await?;
         let shard_count = 1u32 << epoch.prefix_bits;
         let mut counts = Vec::with_capacity(shard_count as usize);
         let kind = escape_label_value(&self.kind);
@@ -1068,7 +1224,7 @@ impl ShardedIndex {
         metrics: &dyn MetricsRecorder,
         threshold: usize,
     ) -> Result<bool> {
-        let epoch = self.current_epoch(backend, cipher, Read::Cached).await?;
+        let epoch = self.current_epoch(backend, cipher, Read::Cached, Asker::Count).await?;
         if epoch.prev_prefix_bits.is_some() {
             return Ok(false); // already migrating, don't stack another
         }
