@@ -297,7 +297,7 @@ impl Table {
     /// fails, before touching the log, if [`TableConfig::root`] is invalid or
     /// the lease was acquired for another root.
     ///
-    /// A new table is [`ErrorKind::Refused`](crate::ErrorKind::Refused) where the store would
+    /// A new table is [`ErrorKind::Refused`] where the store would
     /// leave its objects out of its listings, as MinIO does below the key of another object: a
     /// part of the root other than the first ends in `.json`. One already stored opens. If all
     /// that a table has is a local log, [`Self::read_log`] returns its rows.
@@ -435,10 +435,10 @@ impl Table {
     ///
     /// # Errors
     ///
-    /// - [`ErrorKind::NotFound`](crate::ErrorKind::NotFound) if there is no log.
-    /// - [`ErrorKind::Conflict`](crate::ErrorKind::Conflict) while a handle has it
+    /// - [`ErrorKind::NotFound`] if there is no log.
+    /// - [`ErrorKind::Conflict`] while a handle has it
     ///   open, a replaced one included: drop that one first.
-    /// - [`ErrorKind::Corrupt`](crate::ErrorKind::Corrupt), returning no row, if it
+    /// - [`ErrorKind::Corrupt`], returning no row, if it
     ///   is damaged before its end, or is from another [`TableConfig::root`] or key.
     ///   [`Self::salvage_log`] returns the rows around damage.
     ///
@@ -469,7 +469,7 @@ impl Table {
     /// # Errors
     ///
     /// Those of [`Self::read_log`], except that a log is only
-    /// [`ErrorKind::Corrupt`](crate::ErrorKind::Corrupt) if nothing in it can be
+    /// [`ErrorKind::Corrupt`] if nothing in it can be
     /// read, as with one from another [`TableConfig::root`] or key.
     pub async fn salvage_log(config: &TableConfig) -> Result<SalvagedLog> {
         super::wal::salvage_log(&config.wal_path, &config.cipher, &super::wal::wal_aad(&config.root))
@@ -661,7 +661,7 @@ impl Table {
     /// read and deleted.
     ///
     /// With [`Acknowledge::InBucket`], also whenever the row couldn't be published. An
-    /// [`ErrorKind::Unconfirmed`](crate::ErrorKind::Unconfirmed) means that it may still
+    /// [`ErrorKind::Unconfirmed`] means that it may still
     /// be later, and any other kind that it won't.
     pub async fn put(&self, key: LsmKey, value: Vec<u8>) -> Result<()> {
         self.ensure_key_fits(&key)?;
@@ -879,7 +879,7 @@ impl Table {
     /// meanwhile: a write is only there with all those acknowledged before it. In a
     /// process that isn't the writer, it is that of the last flush.
     ///
-    /// Fails with an [`ErrorKind::Conflict`](crate::ErrorKind::Conflict) if another
+    /// Fails with an [`ErrorKind::Conflict`] if another
     /// writer has opened the table and this handle still has rows in the range that it
     /// couldn't flush: the table never had both.
     pub async fn scan(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Result<Vec<(LsmKey, Vec<u8>)>> {
@@ -1329,7 +1329,7 @@ impl Table {
     /// run from a separate maintenance process that never writes through
     /// this `Table` handle at all, with [`super::compact`].
     ///
-    /// Fails with an [`ErrorKind::Conflict`](crate::ErrorKind::Conflict), changing
+    /// Fails with an [`ErrorKind::Conflict`], changing
     /// nothing, once another writer has opened the table.
     pub async fn compact(&self) -> Result<CompactionReport> {
         self.ensure_writable().await?;

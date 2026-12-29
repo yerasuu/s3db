@@ -1,4 +1,4 @@
-//! Keeps the deletes that were under way while [`super::reencrypt`] rewrote
+//! Keeps the deletes that were under way while [`super::reencrypt()`] rewrote
 //! their entries.
 
 use crate::backend::Backend;

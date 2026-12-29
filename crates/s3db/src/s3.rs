@@ -148,7 +148,7 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 /// takes as long to give up on: the SDK's stalled-stream protection doesn't
 /// notice it, because such a body is handed to the connection in one piece.
 /// Nor does it watch over the wait that follows a body sent whole, which for a
-/// streamed file [`upload::Watch`] cuts short.
+/// streamed file `upload::Watch` cuts short.
 const MIN_UPLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
 /// `DeleteObjects` caps out at 1000 keys per request — chunking here used to
 /// fall out for free from deleting one `ListObjectsV2` page at a time (a
@@ -567,7 +567,7 @@ pub(crate) fn spool_owner_in(name: &str) -> Option<&str> {
 ///
 /// The attempt timeout can't tell sending the body from waiting for the answer,
 /// so a large body sent quickly leaves its whole allowance to the wait.
-/// [`Backend::put_stream`] adds [`upload::Watch`] for that.
+/// [`Backend::put_stream`] adds `upload::Watch` for that.
 ///
 /// `read_timeout` is left unset on purpose. It measures the same wait as the
 /// attempt timeout, but the HTTP client keeps a separate connection pool per

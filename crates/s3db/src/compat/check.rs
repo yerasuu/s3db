@@ -150,11 +150,11 @@ pub enum Issue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Severity {
-    /// [`apply`](super::apply) rewrites nothing while it is there.
+    /// [`apply`](super::apply()) rewrites nothing while it is there.
     Blocker,
     /// Something only the caller can do: `advice` says what.
     Action,
-    /// [`apply`](super::apply) can deal with it, and nothing breaks if it doesn't.
+    /// [`apply`](super::apply()) can deal with it, and nothing breaks if it doesn't.
     Optional,
     /// Dealt with by the ordinary calls of this release as they come to it.
     Info,
@@ -171,7 +171,7 @@ pub struct Finding {
     pub count: u64,
     /// Up to [`MAX_EXAMPLES`] keys, or paths of spool files.
     pub examples: Vec<String>,
-    /// The step of [`apply`](super::apply) that deals with it, if one does.
+    /// The step of [`apply`](super::apply()) that deals with it, if one does.
     pub fixed_by: Option<Step>,
     pub advice: &'static str,
 }
@@ -233,7 +233,7 @@ impl CheckReport {
             .filter(|finding| finding.severity == Severity::Blocker)
     }
 
-    /// The steps of [`apply`](super::apply) that would find something to do, in
+    /// The steps of [`apply`](super::apply()) that would find something to do, in
     /// the order it runs them.
     pub fn plan(&self) -> Vec<Step> {
         Step::ALL
@@ -242,7 +242,7 @@ impl CheckReport {
             .collect()
     }
 
-    /// Whether nothing is left to do, by [`apply`](super::apply) or by hand.
+    /// Whether nothing is left to do, by [`apply`](super::apply()) or by hand.
     pub fn is_clean(&self) -> bool {
         self.findings.iter().all(|finding| finding.severity == Severity::Info)
     }
@@ -254,7 +254,7 @@ impl CheckReport {
 
 /// Reads the bucket behind `backend` and reports which releases wrote what it
 /// holds and what that asks for. **Writes nothing**: it is the dry run of
-/// [`apply`](super::apply).
+/// [`apply`](super::apply()).
 ///
 /// With `cipher`, the crate's own records are opened too. Without one, only
 /// what needs no key is found: the encryption config, key names and the
@@ -275,7 +275,7 @@ impl CheckReport {
 /// checked like any other. Not so under a prefix that is this crate's own, such as
 /// `.conf/backups/` or `.conf/txn/`: a backup holds the same records as a
 /// collection, so there the two can't be told apart, and neither [`check`] nor
-/// [`apply`](super::apply) takes anything for a collection's.
+/// [`apply`](super::apply()) takes anything for a collection's.
 ///
 /// # Errors
 ///
@@ -295,7 +295,7 @@ pub async fn check(backend: &dyn Backend, cipher: Option<&Cipher>, options: &Che
 }
 
 /// [`check`] without what only reading objects that aren't records would find,
-/// none of which blocks [`apply`](super::apply).
+/// none of which blocks [`apply`](super::apply()).
 pub(super) async fn check_records(backend: &dyn Backend, cipher: &Cipher) -> Result<CheckReport> {
     Ok(scan(backend, Some(cipher), false).await?.finish())
 }
@@ -456,7 +456,7 @@ impl Scan {
 
     /// What is stored at `key`, `None` if it is gone. One that the store can't give
     /// is a finding, and is looked into all the same: an unfinished operation blocks
-    /// [`apply`](super::apply) whatever is wrong with its record.
+    /// [`apply`](super::apply()) whatever is wrong with its record.
     async fn stored_record(&mut self, backend: &dyn Backend, key: &str, size: u64) -> Result<Option<Vec<u8>>> {
         match read_object(backend, key).await? {
             StoredObject::Gone => Ok(None),

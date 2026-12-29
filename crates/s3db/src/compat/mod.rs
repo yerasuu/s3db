@@ -9,10 +9,10 @@
 //! differently, formats that are still read but weaker than the current ones,
 //! and leftovers nothing reads any more.
 //!
-//! - [`check`] reads a bucket and writes nothing. It says which releases wrote
+//! - [`check()`] reads a bucket and writes nothing. It says which releases wrote
 //!   what is there ([`Detection`], by [`Family`] and [`Era`], also for a bucket
 //!   several releases wrote to) and what that asks for ([`Finding`]).
-//! - [`apply`] runs the [`Step`]s chosen, each of them an operation the crate
+//! - [`apply()`] runs the [`Step`]s chosen, each of them an operation the crate
 //!   already had. It refuses to rewrite while something is unfinished, deletes
 //!   nothing unless told to, reports what it couldn't bring up to date, and is
 //!   resumed by running it again.
@@ -83,7 +83,7 @@
 //! from there object by object to S3, R2 or any other store has it there too, where that
 //! entry seems to have no creation time nor deadline, and never expires.
 //!
-//! [`check`] reports them as [`Issue::TimesAtHashedKeys`], and [`Step::MoveTimes`] moves
+//! [`check()`] reports them as [`Issue::TimesAtHashedKeys`], and [`Step::MoveTimes`] moves
 //! them to their usual keys. It never runs unless asked for:
 //!
 //! 1. **On the copy, before anything uses it.** Every one of them has room there. This is

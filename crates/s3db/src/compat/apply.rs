@@ -321,10 +321,10 @@ impl ApplyReport {
     }
 }
 
-/// Runs the steps in `options` over the bucket behind `backend`. [`check`](super::check) says
+/// Runs the steps in `options` over the bucket behind `backend`. [`check`](super::check()) says
 /// beforehand what they would find, without writing.
 ///
-/// **Order.** The recovery steps first. Then a preflight: [`check`](super::check) again, and
+/// **Order.** The recovery steps first. Then a preflight: [`check`](super::check()) again, and
 /// if any [`Severity::Blocker`](super::Severity::Blocker) is left (a
 /// transaction too young to be taken for abandoned, a migration or a restore
 /// halfway, records of a later release) the remaining steps are

@@ -46,7 +46,7 @@
 //!    disk under the old key, where the next step doesn't see it. A log that no
 //!    longer opens can't be flushed: get its rows with
 //!    [`crate::lsm::Table::read_log`] before the last step.
-//! 4. [`reencrypt`], again if its report isn't complete. It also seals again the
+//! 4. [`reencrypt()`], again if its report isn't complete. It also seals again the
 //!    writes that the spool of the backend it gets has set aside (see
 //!    [`crate::spool`]), so run it once from every machine that has a spool. A
 //!    decorator of your own has to forward [`Backend::as_spool`] for that.
@@ -615,7 +615,7 @@ async fn load_keyring(
 /// Promotes a brand-new key (derived from `new_passphrase`) to active and
 /// retires the current one. Existing objects sealed under the old key stay
 /// readable through a new [`KeyRing::cipher`], which has to replace the one in
-/// use; [`reencrypt`] moves them to the new key. Returns the new key's id. The
+/// use; [`reencrypt()`] moves them to the new key. Returns the new key's id. The
 /// bucket's fingerprint changes with the key: an application that pins it has to
 /// store [`KeyRing::fingerprint`] again afterwards. Fails, changing nothing, if
 /// another process rotated since `ring` was loaded (reload it first) or if the
@@ -728,7 +728,7 @@ impl KeyUsageReport {
 
 /// Scans every object under `prefix` (`""` for the whole bucket), reporting how
 /// many still need the retired key `key_id`. [`forget_key`] does this itself;
-/// it is for finding out beforehand, or how far along [`reencrypt`] is. It goes by
+/// it is for finding out beforehand, or how far along [`reencrypt()`] is. It goes by
 /// what the store lists, which isn't everything where [`Backend::hides_nested_keys`].
 ///
 /// Each object is opened with its own key as AAD, the way everything in this
@@ -736,7 +736,7 @@ impl KeyUsageReport {
 /// backups, [`Cipher::seal_stream`] objects and LSM SSTables, whose blocks and
 /// footer are checked one by one. `.conf/encryption.json` isn't encrypted and
 /// isn't counted. The writes that a spool set aside are checked too, and the queued
-/// ones counted, if it is the one under `backend`, as for [`reencrypt`]. It waits for
+/// ones counted, if it is the one under `backend`, as for [`reencrypt()`]. It waits for
 /// the writes in progress through `backend` to end. No other data outside the bucket is
 /// seen: the local log of an [`crate::lsm::Table`] and the spools of other backends.
 ///
@@ -868,7 +868,7 @@ pub(crate) async fn stream_start(backend: &dyn Backend, key: &str) -> Option<Vec
 /// Changing nothing: when writes are queued in the spool (deliver them with
 /// [`crate::SpooledBackend::recover_pending`]), when a file of it can't be looked into
 /// yet, when an object, or a write that the
-/// spool set aside, needs the key or can't be opened with any other ([`reencrypt`]
+/// spool set aside, needs the key or can't be opened with any other ([`reencrypt()`]
 /// takes care of the former, [`forget_key_unchecked`] is for when the latter are
 /// known not to matter), when another process rotated since `ring` was loaded, or when the stored config
 /// doesn't authenticate.

@@ -154,12 +154,12 @@ struct ReverseMarker {
     /// deleted, only cleared, and every write keeps the flag.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     fenced: bool,
-    /// Only while [`move_deadline`] is at it, or if it died there.
+    /// Only while [`move_deadline()`] is at it, or if it died there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     twin: Option<Twin>,
 }
 
-/// What a record says of the one at the other key of its name, see [`move_deadline`].
+/// What a record says of the one at the other key of its name, see [`move_deadline()`].
 ///
 /// One at the usual key with a twin is written over with [`CLEARED_MS`] and never deleted,
 /// on any store: the one at the hashed key would count again.

@@ -36,7 +36,7 @@ pub enum Acknowledge {
     ///
     /// # Errors
     ///
-    /// The [`ErrorKind`](crate::ErrorKind) says what became of the write:
+    /// The [`ErrorKind`] says what became of the write:
     ///
     /// - [`Unconfirmed`](crate::ErrorKind::Unconfirmed): it isn't known to be in the
     ///   bucket and **may be published already, or later**. Unless the local log is what
