@@ -5,12 +5,14 @@ use crate::commit::{WAIT, one, read, with_table};
 use crate::commit_faults::{rival, through_store};
 use crate::log::{Edit, Record, create_table, key, next, records, sealed};
 use crate::open::open;
-use crate::store::{Dying, Fault, Op, Store, put};
+use crate::store::{Dying, Fault, Op, Store, put, redb};
 use anyhow::{Error, Result};
 use s3db::backend::is_permanent;
-use s3db::db::{Database, Unknown, Version};
+use s3db::db::{Database, NewDatabase, Options, Unknown, Version};
 use s3db::metrics::NoopMetrics;
-use s3db::{Backend, Cas, ErrorKind, ResilienceConfig, RetryBackend, ThrottledBackend, build_resilient_backend};
+use s3db::{
+    Backend, Cas, Cipher, ErrorKind, ResilienceConfig, RetryBackend, ThrottledBackend, build_resilient_backend,
+};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -307,7 +309,40 @@ async fn what_is_found_in_the_position_decides_who_is_in_doubt() {
     }
 }
 
-/// Its bytes are what the next record has the digest of.
+/// Without encryption nothing else tells that it isn't the value that was asked for.
+#[tokio::test(start_paused = true)]
+async fn an_own_record_that_was_altered_is_not_taken_for_the_one_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = redb(dir.path());
+    let cipher = Arc::new(Cipher::disabled());
+    let store = Store::over(&backend);
+    let new = NewDatabase::new(1000, 100);
+    let database = Database::open_or_create(store.clone(), Arc::clone(&cipher), "app/main", new, Options::default());
+    let database = database.await.unwrap();
+    database.create_table("t", WAIT).await.unwrap();
+
+    let alter = |body: &mut Vec<u8>| {
+        let sent = b"requested";
+        let at = body.windows(sent.len()).position(|bytes| bytes == sent).unwrap();
+        body[at] = b'R';
+    };
+    store.next(Op::Put, &key(2), Fault::AlterThenFail(alter));
+    let (altered, next) = tokio::join!(
+        database.commit(one("t", "k", "requested"), WAIT),
+        database.commit(one("t", "next", "v"), WAIT),
+    );
+    assert_eq!(unknown(&altered.unwrap_err()).lsn(), 2);
+    assert_eq!(next.unwrap().lsn(), 3);
+
+    // The next record follows what is stored, so the log can still be read.
+    let reopened = Database::open(backend, cipher, "app/main", Options::default());
+    for snapshot in [database.snapshot(), reopened.await.unwrap().snapshot()] {
+        assert_eq!(snapshot.lsn(), 3);
+        assert_eq!(read(&snapshot, "t", "k").await.unwrap(), "Requested");
+    }
+}
+
+/// Its bytes are what the next record has the digest of. That it says the same isn't looked at.
 #[tokio::test(start_paused = true)]
 async fn an_own_record_that_was_sealed_again_is_followed_as_it_is() {
     let (_dir, backend, store, database) = through_store().await;
@@ -320,7 +355,9 @@ async fn an_own_record_that_was_sealed_again_is_followed_as_it_is() {
         assert_eq!(other.put_cas(&key(2), body, etag.as_deref()).await.unwrap(), Cas::Ok);
     };
     store.next(Op::Get, &key(2), Fault::After(Box::pin(seal_again)));
-    assert_eq!(database.commit(one("t", "k", "v"), WAIT).await.unwrap().lsn(), 2);
+    let error = unknown(&database.commit(one("t", "k", "v"), WAIT).await.unwrap_err());
+    assert_eq!(error.lsn(), 2);
+    assert!(database.settle(&error, WAIT).await.unwrap());
     database.commit(one("t", "k", "w"), WAIT).await.unwrap();
     assert_eq!(open(backend).await.unwrap().snapshot().lsn(), 3);
 }

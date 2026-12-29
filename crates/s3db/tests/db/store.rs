@@ -23,6 +23,8 @@ pub enum Fault {
     Refuse,
     /// The request is applied and its reply is lost.
     LandThenFail,
+    /// Something else than what was sent is stored, and the reply is lost. Of a write only.
+    AlterThenFail(fn(&mut Vec<u8>)),
     /// The request is applied twice, and the reply is the second one: a proxy that repeats it.
     /// Of a write only.
     Twice,
@@ -168,7 +170,7 @@ impl Store {
                 other.await;
                 request.await
             }
-            Some(Fault::Twice | Fault::Strand) => panic!("{op:?} is no write"),
+            Some(Fault::AlterThenFail(_) | Fault::Twice | Fault::Strand) => panic!("{op:?} is no write"),
         }
     }
 }
@@ -187,8 +189,13 @@ impl Backend for Store {
         self.run(Op::Get, key, self.inner.get(key)).await
     }
 
-    async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
+    async fn put_cas(&self, key: &str, mut body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         match self.hit(Op::Put, key) {
+            Some(Fault::AlterThenFail(alter)) => {
+                alter(&mut body);
+                let _ = self.inner.put_cas(key, body, expected_etag).await?;
+                bail!("injected altered write to {key}")
+            }
             Some(Fault::Strand) => {
                 self.state.lock().unwrap().stranded = Some((key.to_string(), body));
                 bail!("injected write on its way to {key}")

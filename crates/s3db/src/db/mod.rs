@@ -240,7 +240,8 @@ impl Database {
     /// - `Config`: a newer version of this crate writes to the database.
     /// - `Corrupt`: the log can't be read, by damage.
     /// - `Unconfirmed`: `timeout` was over with a request on its way, the store turned one down
-    ///   after another without an answer, or what is stored in its place can't be read.
+    ///   after another without an answer, or what is stored in its place can't be read or isn't
+    ///   what was sent.
     pub async fn commit(&self, batch: Batch, timeout: Duration) -> Result<Version> {
         self.0.commit(batch, timeout).await
     }
@@ -252,6 +253,9 @@ impl Database {
     /// If nothing is in its position yet, this puts a record without changes there, so that it
     /// can't arrive any more. If it was this handle that sent it, and couldn't find out, it is
     /// sent again instead, and ends stored unless somebody else gets there first.
+    ///
+    /// It goes by the identifier of the record. If something altered the record in the store,
+    /// which encryption prevents, it is still `true`.
     ///
     /// # Errors
     ///

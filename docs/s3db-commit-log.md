@@ -380,7 +380,8 @@ con las transacciones de la cola, hasta llenar un lote o agotar la espera (5 ms 
   4. get log/<n+1>
        no está             → esperar y volver a 3, con LOS MISMOS bytes
        error               → esperar y repetir 4
-       los bytes enviados, registro con id de R, o resto con id de R → 6
+       los bytes enviados, o resto con id de R → 6
+       registro con id de R y otros bytes → aplicar lo guardado; Unknown a cada transacción
        registro de otro    → 5
        resto de otro       → sección 5.3
   5. aplicar el registro ajeno (n pasa a n+1); retirar del lote lo que diga la sección 5.4;
@@ -393,6 +394,9 @@ con las transacciones de la cola, hasta llenar un lote o agotar la espera (5 ms 
 - **El `get` es tan concluyente como el `PUT`.** Una vez hay algo en `n+1`, eso no cambia salvo para convertirse en su
   resto. Tras un `429` o un `409` conviene preguntar con `get` antes de repetir el `PUT`: en R2 el límite de una
   escritura por segundo y clave no afecta a las lecturas.
+- **El `id` de R con otros bytes no es un `Ok`.** Alguien cambió lo guardado, y el valor puede no ser el que se pidió;
+  sin cifrado, nada más lo delata. La posición queda resuelta y el siguiente encadena con los bytes guardados. No se
+  mira si dice lo mismo. `settle` solo conoce el `id`, así que contesta `true`.
 - **El lote se valida contra sí mismo.** Dos transacciones del mismo registro que leyeron la misma fila y la
   escriben chocan igual que si fueran de procesos distintos.
 - Al perder se revalida **todo** lo que lee o tiene condición.
@@ -479,14 +483,15 @@ posición está **en duda**.
 | Un error pasajero | Esperan a su plazo | Esperan a su plazo | Repite, sección 5.7 |
 | Un error definitivo (credencial revocada) | `Unknown`, ya | `Refused`: no se enviaron | En duda |
 | Nada, y el `PUT` que llevó aquí se rechazó con un error definitivo, tras otro sin saberse | `Unknown`, ya: repetirlo daría lo mismo | `Refused` | En duda |
+| Un registro con el `id` de `R` y otros bytes | `Unknown`, ya: puede no decir lo que se pidió (sección 5.1) | Siguen | Resuelto |
 | Un objeto que no abre, y no son los bytes enviados | `Unknown`, ya | `Corrupt` | En duda |
 | Un registro de otro `id` con `requires` más nuevo | `Config`, definitivo: la posición es de otro | `Config` | Resuelto, pero no puede seguir |
 | Un registro de otro `id`, dañado o que rompe la cadena | `Corrupt`, definitivo, por lo mismo | `Corrupt` | Igual |
 | Un resto que no abre | `Unknown` | Siguen por la sección 5.3 | Resuelto |
 
 «Un error definitivo» es también el que dice que no hay permiso, venga con la clase que venga: a las de la cola les
-llega como `Refused`, o `Config` o `Corrupt` si es eso. Un registro con el `id` de `R` y otros bytes es `R`, y el
-`previous` del siguiente es el resumen de los bytes **guardados**.
+llega como `Refused`, o `Config` o `Corrupt` si es eso. El `previous` del siguiente es siempre el resumen de los bytes
+**guardados**, también si no son los enviados.
 
 Seguir la cola para encontrar una tabla (sección 4.4) ocurre antes de enviar nada: si el almacén no contesta en los 8
 intentos de la sección 5.7, es `Unavailable`, nunca `Unknown`. Quien espera por ello retiene la cola, y si se va, deja de

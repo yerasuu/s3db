@@ -88,6 +88,9 @@ struct Proposal {
 /// How a position ended for a [`Proposal`].
 enum Fate {
     Won,
+    /// It has a record with this one's identifier and other bytes, which is applied by now. What
+    /// it says may not be what was asked for.
+    Altered,
     /// It has the record of somebody else, which is applied by now.
     Lost,
     /// It has the record of somebody else, which can't be applied: nobody can write any more.
@@ -307,10 +310,10 @@ impl Committer {
             Ok(opened) => opened,
             Err(error) => return Fate::InDoubt(error),
         };
-        // Also its own record if the bytes differ, since the next one has the digest of these.
+        // Also its own record, since the next one has the digest of what is stored.
         let applied = self.log.apply(key, &opened, name.lsn(), stored);
         match (opened.id() == name.id(), applied) {
-            (true, Ok(())) => Fate::Won,
+            (true, Ok(())) => Fate::Altered,
             (true, Err(error)) => Fate::InDoubt(error),
             (false, Ok(())) => Fate::Lost,
             // The position is taken for good, so there is no doubt about this one.
@@ -420,6 +423,10 @@ impl Turn {
             Fate::Blocked(error) => {
                 self.fail_all(&error);
                 Some(error)
+            }
+            Fate::Altered => {
+                self.in_doubt = None;
+                return Outcome::Failed(name.because("its record was altered, and may say something else"));
             }
             Fate::NotSent(error) => Some(not_stored(error)),
             Fate::Lost => None,
