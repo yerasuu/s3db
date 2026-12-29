@@ -36,8 +36,12 @@ Errors are `{"error": "..."}` with status 400, 403, 404, 409, 500 or 503; detail
 
 Limits:
 
-- Collections are discovered as the first path segment of every key that doesn't start with `.`, so index roots such
-  as `users.index` are listed too, and `/collections` scans the whole bucket.
+- Collections are discovered as the first path segment of every key that doesn't start with `.`, and `/collections`
+  scans the whole bucket.
+- Index roots are left out of `/collections`: a segment ending in `.index` with no `<segment>/<name>.json` right under
+  it. An index with a root named otherwise is listed. A collection of yours named `*.index` is wrongly left out if none
+  of its entries sits right under it: all its names contain `/`, or it uses hash prefixes, or it has no live entry.
+  Its routes by name work all the same.
 - Every collection is read as `Collection::new(name)`: suffix `.json`, no hash prefix, single-segment prefix. Others
   are listed wrongly or not at all.
 - Entry names containing `/` must be percent-encoded.

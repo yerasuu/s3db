@@ -5,7 +5,7 @@
 
 use s3db::{
     Backend, Cas, Cipher, Collection, CompressionStrategy, DeleteOutcome, ErrorKind, LocalBackend, LocalEngine,
-    LocalParams,
+    LocalParams, SecondaryIndex, Segment,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -403,4 +403,71 @@ async fn maps_nested_up_to_the_limit_are_served() {
     let response = get(addr, "/collections/users/maps", Some("localhost")).await;
 
     assert!(response.starts_with("HTTP/1.1 200"), "{response:.300}");
+}
+
+/// The index layouts put their pointers under `<root>/<kind>/`, which is no
+/// collection to browse, but `.index` is also a name anyone may give one.
+#[tokio::test]
+async fn index_roots_are_not_listed_as_collections() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = serving(dir.path()).await;
+    let backend = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().to_string(),
+        LocalEngine::Files,
+    ));
+    let cipher = Cipher::derive("rest surface test", &[3u8; 16]).unwrap();
+    for root in ["users.index", "by_email"] {
+        assert!(
+            SecondaryIndex::new(root, "email", Segment::Raw)
+                .claim_once(&backend, &cipher, "a@example.org", &"alice".to_string())
+                .await
+                .unwrap()
+        );
+    }
+    let entry = "value".to_string();
+    let put = Collection::new("jobs.index")
+        .put(&backend, &cipher, "first", &entry, None)
+        .await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+
+    let listed = get(addr, "/collections", Some("localhost")).await;
+    assert_eq!(
+        body(&listed),
+        serde_json::json!({ "collections": ["by_email", "jobs.index", "users"] })
+    );
+
+    // Only the listing leaves it out.
+    let entries = get(addr, "/collections/users.index", Some("localhost")).await;
+    assert_eq!(body(&entries)["entries"], serde_json::json!(["email/a@example.org"]));
+    let pointer = get(
+        addr,
+        "/collections/users.index/email%2Fa@example.org",
+        Some("localhost"),
+    )
+    .await;
+    assert_eq!(body(&pointer), serde_json::json!("alice"));
+}
+
+/// The listing is read page by page, and the only entry that tells a collection
+/// from an index root can sort after every page of nested ones.
+#[tokio::test]
+async fn an_entry_on_a_later_page_keeps_its_collection_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = serving(dir.path()).await;
+    let backend = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().to_string(),
+        LocalEngine::Files,
+    ));
+    // More keys than one page of the server's holds. Listing reads no bodies.
+    let nested = (0..600).map(|i| format!("late.index/a/{i:04}.json"));
+    for key in nested.chain(["late.index/z.json".to_string()]) {
+        assert_eq!(backend.put_cas(&key, vec![0], None).await.unwrap(), Cas::Ok);
+    }
+
+    let listed = get(addr, "/collections", Some("localhost")).await;
+
+    assert_eq!(
+        body(&listed),
+        serde_json::json!({ "collections": ["late.index", "users"] })
+    );
 }

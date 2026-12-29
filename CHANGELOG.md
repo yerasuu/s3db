@@ -27,6 +27,9 @@
 
 ### REST browser
 
+- `GET /collections` no longer lists index roots such as `users.index`: names ending in `.index` with no
+  `<name>/<entry>.json` directly under them. A collection so named whose entry names all contain `/`, or that uses hash
+  prefixes, is left out too; reading it by name works as before.
 - `GET /collections/{name}/{entry}` converts stored strings without an internal `expect`. No stored value was found
   to reach it, so responses don't change.
 - `GET /collections/{name}/{entry}` no longer drops map entries whose keys read the same as text, such as the integer

@@ -29,7 +29,9 @@
 //!
 //! Every collection is read as a plain [`Collection::new`] one (`.json` suffix,
 //! no hash prefix), so one declared otherwise is listed wrongly or not at all.
-//! A root starting with `.` (`.conf/users`, say) never appears.
+//! A root starting with `.` (`.conf/users`, say) never appears, nor does one
+//! taken for an index root, see `discover_collections`. Reading by name is not
+//! restricted that way.
 
 use crate::backend::Backend;
 use crate::cipher::Cipher;
@@ -48,7 +50,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -186,28 +188,41 @@ fn host_is_allowed(host: &str, bound: IpAddr) -> bool {
         .is_ok_and(|ip| ip.is_loopback() || ip == bound || bound.is_unspecified())
 }
 
-/// The bucket's top-level path segments, minus anything starting with `.`.
+/// The bucket's top-level path segments, minus anything starting with `.` and
+/// minus index roots.
+///
+/// An index root is told by its name, ending in `.index` as the derive macro
+/// names it, and by holding no `<root>/<name>.json`: indexes only write under
+/// `<root>/<kind>/`, while a collection someone named `users.index` has its
+/// entries right under it. The walk sees every page before judging, so an entry
+/// listed after the index-like keys still counts, at no further request.
+///
 /// Walks every key in the bucket once per call — acceptable for an
 /// admin/debug endpoint, wrong for anything called often, which this isn't.
 async fn discover_collections(backend: &dyn Backend) -> Result<Vec<String>> {
-    let mut names = BTreeSet::new();
+    // Each segment, with whether an entry sits right under it.
+    let mut roots = BTreeMap::new();
     let mut after: Option<String> = None;
     loop {
         let page = backend.list_page("", after.as_deref(), PAGE).await?;
         for (key, _size) in &page.entries {
-            if let Some(top) = key.split('/').next()
-                && !top.is_empty()
-                && !top.starts_with('.')
-            {
-                names.insert(top.to_string());
+            let (top, rest) = key.split_once('/').unwrap_or((key, ""));
+            if top.is_empty() || top.starts_with('.') {
+                continue;
             }
+            let direct = !rest.contains('/') && !rest.starts_with('.') && rest.ends_with(".json");
+            *roots.entry(top.to_string()).or_insert(false) |= direct;
         }
         match page.next_after {
             Some(next) => after = Some(next),
             None => break,
         }
     }
-    Ok(names.into_iter().collect())
+    Ok(roots
+        .into_iter()
+        .filter(|(name, direct)| *direct || !name.ends_with(".index"))
+        .map(|(name, _)| name)
+        .collect())
 }
 
 async fn list_collections(State(state): State<AppState>) -> Result<Json<CollectionsBody>, ApiError> {
