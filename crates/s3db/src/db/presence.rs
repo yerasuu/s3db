@@ -2,7 +2,7 @@
 
 use super::format::FIRST_LSN;
 use super::forms::{may_be_format, root_of_data, root_of_format};
-use super::keys::{Root, may_begin_with, may_end_in};
+use super::keys::{Root, may_begin_with, may_end_in, root_of_directory};
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::collection::Collection;
@@ -10,7 +10,7 @@ use crate::error::ErrorKind;
 use crate::nesting::PAGE_KEYS;
 use crate::payload::{StoredObject, read_object};
 use anyhow::Result;
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 /// Far more than any `FORMAT` takes, so that a large object with that name isn't downloaded.
 const MAX_FORMAT_BYTES: u64 = 64 * 1024;
@@ -74,8 +74,9 @@ pub(crate) fn trace_in_value(key: &str, plain: &[u8]) -> Option<Trace> {
 /// By reading what is stored: the object at `key`, of `size` bytes, if it is called `FORMAT`.
 ///
 /// `may_hide` is whether the store may leave objects below another one's key out of its
-/// listings. A database whose root is `key` is looked for by name then. One further below
-/// can't be found, and nothing that goes by the same listing touches it either.
+/// listings. A database whose root is `key`, or one of whose directories is, is looked for by
+/// name then. One further below can't be found, and nothing that goes by the same listing
+/// touches it either.
 pub(crate) async fn trace_in_store(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -90,10 +91,17 @@ pub(crate) async fn trace_in_store(
     {
         return Ok(Some(found));
     }
-    match Root::new(key) {
-        Ok(root) if may_hide => trace_by_name(backend, cipher, &root).await,
-        _ => Ok(None),
+    if !may_hide {
+        return Ok(None);
     }
+    for root in [Some(key), root_of_directory(key)].into_iter().flatten() {
+        if let Ok(root) = Root::new(root)
+            && let Some(found) = trace_by_name(backend, cipher, &root).await?
+        {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
 }
 
 async fn trace_by_name(backend: &dyn Backend, cipher: &Cipher, root: &Root) -> Result<Option<Trace>> {
@@ -108,41 +116,120 @@ async fn trace_by_name(backend: &dyn Backend, cipher: &Cipher, root: &Root) -> R
     })
 }
 
-/// The objects, each with its size, of the databases whose root is the key of an object in
-/// `objects`, the listing of `prefix`, or is `prefix` itself. Only for a store that may leave
-/// them out of that listing; those that are in it aren't given again. It may give some that
-/// don't exist.
+/// What a listing left out of the databases that it, or its prefix, tells of.
+#[derive(Default)]
+pub(crate) struct Hidden {
+    /// Objects that the listing doesn't have, each with its size. Some may not exist.
+    pub(crate) objects: Vec<(String, u64)>,
+    /// Directories, each ending in `/`, with objects that can't be listed, or that may have some.
+    pub(crate) directories: Vec<String>,
+}
+
+/// What `objects`, the listing of `prefix`, leaves out of the databases whose root is the key of
+/// one of them or is `prefix` itself, and of those that have any of their own objects in it, or
+/// another one at one of their directories. Only for a store that may leave them out.
 pub(crate) async fn hidden_objects(
     backend: &dyn Backend,
     cipher: &Cipher,
     prefix: &str,
     objects: &[(String, u64)],
-) -> Result<Vec<(String, u64)>> {
+) -> Result<Hidden> {
+    let keys = || objects.iter().map(|(key, _)| key.as_str());
     // The object above it isn't under a prefix that ends in `/`.
     let named = prefix.strip_suffix('/');
-    let mut hidden = Vec::new();
-    for key in objects.iter().map(|(key, _)| key.as_str()).chain(named) {
-        let Ok(root) = Root::new(key) else {
-            continue;
-        };
+    let covered: BTreeSet<&str> = keys().chain(named).filter(|key| Root::new(key).is_ok()).collect();
+    let inside = |key| {
+        root_of_directory(key)
+            .or_else(|| root_of_format(key))
+            .or_else(|| root_of_data(key))
+    };
+    let shown: BTreeSet<&str> = keys().chain(named).filter_map(inside).collect();
+
+    let mut hidden = Hidden::default();
+    for name in covered.union(&shown) {
+        let root = Root::new(name)?;
         if trace_by_name(backend, cipher, &root).await?.is_none() {
             continue;
         }
-        // Their size only matters for large ones, which these aren't.
-        let mut found = vec![(root.format(), 0), (root.log(FIRST_LSN), 0)];
-        // An object only hides what is below it from a listing that begins at it or above.
-        for directory in root.directories() {
-            found.extend(backend.list_prefix(&directory).await?);
+        let of_root = format!("{name}/");
+        let mut seen: BTreeSet<String> = keys()
+            .filter(|key| key.starts_with(&of_root))
+            .map(str::to_string)
+            .collect();
+        if covered.contains(name) {
+            // An object only hides what is below it from a listing that begins at it or above.
+            for directory in root.directories() {
+                for (key, size) in backend.list_prefix(&directory).await? {
+                    if seen.insert(key.clone()) {
+                        hidden.objects.push((key, size));
+                    }
+                }
+            }
+            // Their size only matters for large ones, which these aren't.
+            for key in [root.format(), root.log(FIRST_LSN)] {
+                if !seen.contains(&key) {
+                    hidden.objects.push((key, 0));
+                }
+            }
         }
-        hidden.append(&mut found);
-    }
-    if !hidden.is_empty() {
-        let listed: HashSet<&str> = objects.iter().map(|(key, _)| key.as_str()).collect();
-        hidden.retain(|(key, _)| !listed.contains(key.as_str()));
-        hidden.sort_unstable();
-        hidden.dedup_by(|a, b| a.0 == b.0);
+        let unlisted = unlisted_directories(backend, &root, prefix, &seen).await?;
+        hidden.directories.extend(unlisted);
     }
     Ok(hidden)
+}
+
+/// The directories of the database at `root` that the listing of `prefix` can't show whole.
+/// `seen` has the keys below `root` that are known.
+async fn unlisted_directories(
+    backend: &dyn Backend,
+    root: &Root,
+    prefix: &str,
+    seen: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let mut unlisted = BTreeSet::new();
+    let named = prefix.strip_suffix('/').map(str::to_string);
+    let below = seen.iter().cloned().chain(named);
+    let inside = below.filter(|key| root_of_directory(key) == Some(root.as_str()));
+    let directories: BTreeSet<String> = inside.map(|key| format!("{key}/")).chain(root.directories()).collect();
+    for directory in directories {
+        // Any other is of no matter to what was asked for.
+        if !directory.starts_with(prefix) {
+            continue;
+        }
+        let key = directory.trim_end_matches('/');
+        // Whatever it holds: a database has no object there.
+        if seen.contains(key) || !matches!(read_object(backend, key).await?, StoredObject::Gone) {
+            unlisted.insert(directory);
+        }
+    }
+
+    // What a conditional delete leaves at a directory hides as much and reads as absent. The
+    // log has no gaps and its records are never deleted, so the first one of each of its
+    // directories tells whether there is something to list.
+    let records = root.records();
+    if unlisted.contains(&records) || !records.starts_with(prefix) {
+        return Ok(unlisted);
+    }
+    for nth in 0.. {
+        let first = root.first_of_directory(nth);
+        let Some((directory, _)) = first.rsplit_once('/') else {
+            break;
+        };
+        let directory = format!("{directory}/");
+        if unlisted.contains(&directory) || seen.iter().any(|key| key.starts_with(&directory)) {
+            continue;
+        }
+        if matches!(read_object(backend, &first).await?, StoredObject::Gone) {
+            break;
+        }
+        // Again, because it may have been written since.
+        let listed = backend.list_prefix(&records).await?;
+        if !listed.iter().any(|(key, _)| key.starts_with(&directory)) {
+            unlisted.insert(directory);
+            break;
+        }
+    }
+    Ok(unlisted)
 }
 
 /// Any database in the whole bucket, or what is left of one. `may_hide` is as for

@@ -1359,6 +1359,131 @@ async fn a_refusal_to_forget_a_key_names_the_hidden_database() {
     assert!(format!("{error:#}").contains("s3db::db"), "{error:#}");
 }
 
+/// An object of the application at a directory of a database, under the key in use.
+async fn cover(s3: &dyn Backend, ring: &KeyRing, key: &str) {
+    let put = put_json(s3, key, &1u32, None, &ring.cipher().unwrap()).await;
+    assert_eq!(put.unwrap(), Cas::Ok);
+}
+
+/// A database at `app/main` with records in two directories of its log, all under a key that
+/// was then retired.
+async fn database_with_records() -> (Arc<Fake>, Arc<dyn Backend>, KeyRing, String) {
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let mut ring = get_or_create_keyring(s3.as_ref(), "p1", &HashMap::new()).await.unwrap();
+    let old = ring.active_key_id().to_string();
+    create_database(&s3, &ring).await;
+    for record in ["0000000000000000/0001", "0000000000000001/0000"] {
+        let key = format!("app/main/log/{record}");
+        let cipher = ring.cipher().unwrap();
+        fake.store(
+            &key,
+            &cipher.seal(&key, b"a record", CompressionStrategy::None).unwrap(),
+        );
+    }
+    rotate(s3.as_ref(), &mut ring, "p2").await.unwrap();
+    (fake, s3, ring, old)
+}
+
+/// Those records may need the key, and the rest of the database, listed as ever, may not.
+#[tokio::test]
+async fn a_scan_reports_the_directories_of_a_database_that_are_hidden() {
+    for (above, hidden) in [
+        ("app/main/log", "app/main/log/"),
+        ("app/main/log/0000000000000000", "app/main/log/0000000000000000/"),
+        ("app/main/log/0000000000000001", "app/main/log/0000000000000001/"),
+        ("app/main/ckpt", "app/main/ckpt/"),
+        ("app/main/sst", "app/main/sst/"),
+        ("app/main/blob", "app/main/blob/"),
+    ] {
+        let (_fake, s3, ring, old) = database_with_records().await;
+        let s3 = s3.as_ref();
+        let usage = scan_key_usage(s3, &ring, &old, "").await.unwrap();
+        assert_eq!(usage.still_encrypted_under_this_key, 3, "{usage:?}");
+        assert!(usage.unreadable.is_empty(), "{usage:?}");
+
+        cover(s3, &ring, above).await;
+        for prefix in ["", "app/main/", hidden] {
+            let usage = scan_key_usage(s3, &ring, &old, prefix).await.unwrap();
+            assert_eq!(usage.unreadable, [hidden], "{above} from {prefix:?}");
+        }
+        // One at the root too, which hides the object that hides the directory.
+        cover(s3, &ring, "app/main").await;
+        let usage = scan_key_usage(s3, &ring, &old, "").await.unwrap();
+        assert_eq!(usage.unreadable, [hidden], "{above} below another");
+
+        let error = forget_key(s3, &ring, &old).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
+        let message = format!("{error:#}");
+        for part in ["\"app/main\"", "keep the retired passphrase"] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
+}
+
+/// What a conditional delete leaves in this store reads as absent, and hides as much.
+#[tokio::test]
+async fn a_scan_reports_the_records_that_a_deleted_object_hides() {
+    for (above, hidden) in [
+        ("app/main/log", "app/main/log/0000000000000000/"),
+        ("app/main/log/0000000000000001", "app/main/log/0000000000000001/"),
+    ] {
+        let (fake, s3, ring, old) = database_with_records().await;
+        let s3 = s3.as_ref();
+        let etag = fake.store(above, b"mine");
+        assert_eq!(s3db::delete_object_cas(s3, above, &etag).await.unwrap(), Cas::Ok);
+        assert_eq!(s3.get(above).await.unwrap().1, None);
+        let usage = scan_key_usage(s3, &ring, &old, "").await.unwrap();
+        assert_eq!(usage.unreadable.len(), 1, "{above}: {usage:?}");
+        assert!(hidden.starts_with(&usage.unreadable[0]), "{above}: {usage:?}");
+    }
+}
+
+/// With nothing else left of the database in the listing, that object is all that tells of it.
+#[tokio::test]
+async fn what_is_left_of_a_database_is_found_below_an_object_at_its_log() {
+    for above in ["app/main/log", "app/main/log/0000000000000000"] {
+        let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+        let s3 = s3.as_ref();
+        let mut ring = get_or_create_keyring(s3, "p1", &HashMap::new()).await.unwrap();
+        let old = ring.active_key_id().to_string();
+        let record = "app/main/log/0000000000000000/0001";
+        let sealed = ring
+            .cipher()
+            .unwrap()
+            .seal(record, b"a record", CompressionStrategy::None);
+        fake.store(record, &sealed.unwrap());
+        rotate(s3, &mut ring, "p2").await.unwrap();
+        cover(s3, &ring, above).await;
+
+        let usage = scan_key_usage(s3, &ring, &old, "").await.unwrap();
+        assert_eq!(usage.unreadable, [format!("{above}/")], "{usage:?}");
+        let error = forget_key(s3, &ring, &old).await.unwrap_err();
+        assert!(format!("{error:#}").contains("\"app/main\""), "{error:#}");
+        let error = reencrypt(s3, &ring, u64::MAX).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
+        let options = ApplyOptions::default().with_steps([Step::ResealOlderFormats]);
+        let report = apply(s3, &ring.cipher().unwrap(), &options).await.unwrap();
+        assert_eq!(report.blocked_by[0].issue, Issue::NewEngineDatabase, "{report:?}");
+        assert!(matches!(report.steps[0].1, StepOutcome::Refused { .. }), "{report:?}");
+    }
+}
+
+/// Neither is of a database, so neither keeps a rotation from ending.
+#[tokio::test]
+async fn an_entry_called_as_a_directory_of_a_database_is_as_good_as_any() {
+    let (_fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let s3 = s3.as_ref();
+    let mut ring = get_or_create_keyring(s3, "p1", &HashMap::new()).await.unwrap();
+    let old = ring.active_key_id().to_string();
+    for key in ["app/main/log", "app/other/sst"] {
+        cover(s3, &ring, key).await;
+    }
+    rotate(s3, &mut ring, "p2").await.unwrap();
+    assert!(reencrypt(s3, &ring, u64::MAX).await.unwrap().is_complete());
+    let usage = scan_key_usage(s3, &ring, &old, "").await.unwrap();
+    assert!(usage.is_unused(), "{usage:?}");
+}
+
 /// The object above goes, as it is all that is listed, and then the database is.
 #[tokio::test]
 async fn a_database_that_a_delete_uncovers_is_left_alone() {

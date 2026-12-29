@@ -3,6 +3,7 @@
 //! No key is ever below another one, which MinIO would leave out of listings: each has a
 //! fixed depth, and none of the directories under the root is the name of an object.
 
+use super::format::FIRST_LSN;
 use super::forms::{MAX_ROOT_PARTS, is_root_part, root_fault};
 use crate::error::fail;
 use anyhow::Result;
@@ -54,10 +55,27 @@ impl Root {
         ["log", "ckpt", "sst", "blob"].map(|directory| format!("{}/{directory}/", self.0))
     }
 
+    /// The first record of the `nth` directory of the log.
+    pub(super) fn first_of_directory(&self, nth: u64) -> String {
+        self.log(nth.saturating_mul(LOG_DIRECTORY).max(FIRST_LSN))
+    }
+
     /// The prefix of every checkpoint.
     pub(super) fn checkpoints(&self) -> String {
         format!("{}/ckpt/", self.0)
     }
+}
+
+/// The root of the database that `key` would be a directory of. The database never has an
+/// object there itself: one would hide what is in the directory where nested keys are hidden.
+pub(super) fn root_of_directory(key: &str) -> Option<&str> {
+    let (above, last) = key.rsplit_once('/')?;
+    let root = match last {
+        "log" | "ckpt" | "sst" | "blob" => above,
+        _ if last.len() == 16 && last.bytes().all(|byte| byte.is_ascii_digit()) => above.strip_suffix("/log")?,
+        _ => return None,
+    };
+    root_fault(root).is_none().then_some(root)
 }
 
 /// Whether the key of an object of a database can begin with `prefix`. Not exact: `true` for

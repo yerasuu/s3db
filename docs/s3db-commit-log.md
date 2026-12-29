@@ -848,7 +848,10 @@ nombra la base y dice que se conserve la contraseña retirada, porque `reencrypt
 esconde claves se niega siempre, y remite a `scan_key_usage`: este busca por su nombre las bases cuya raíz es la clave de
 un objeto listado, y mira todos sus objetos con listados que empiezan en `log/`, `ckpt/`, `sst/` y `blob/`, que MinIO sí
 da. **Una base en `app/main` con un objeto en `app` no se puede encontrar sin saber su raíz**: solo sale al dar
-`app/main/` como prefijo. `s3db-inspect rebind` se niega con un objeto de una base, por la misma razón que `reencrypt`.
+`app/main/` como prefijo. Un objeto en un directorio de la base (`<raíz>/log`, `<raíz>/log/<16 dígitos>`, `ckpt`, `sst`,
+`blob`) esconde lo que hay dentro, y ese directorio cuenta como ilegible. En `log/` se pide además por su nombre el primer
+registro de cada directorio, porque lo que deja un borrado condicional esconde igual y se lee como ausente; en los otros
+tres eso no se detecta. `s3db-inspect rebind` se niega con un objeto de una base, por la misma razón que `reencrypt`.
 
 **Una colección puede tomar los objetos de una base por entradas suyas** si su sufijo es vacío, o puede ser el final de
 una de esas claves, y la base está bajo su prefijo. `backup_collection`, `restore_collection` y `migrate_entries` se

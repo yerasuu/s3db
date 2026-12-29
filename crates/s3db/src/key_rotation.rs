@@ -695,6 +695,10 @@ pub struct KeyUsageReport {
     /// telling what they need: damaged, never sealed by this crate, or sealed
     /// with an AAD other than their own key. Also those that the store has and can't
     /// give, as the `files` engine if the `.s3dbrev` of the object is damaged.
+    ///
+    /// Where [`Backend::hides_nested_keys`], one that ends in `/` is a directory of a database of
+    /// [`crate::db`], such as `app/main/log/`, whose objects the store leaves out of its listings
+    /// because of an object at `app/main/log`. They may need the key. It isn't in `checked`.
     pub unreadable: Vec<String>,
     /// Files with a write that the spool set aside (see [`crate::spool`]) and this
     /// key sealed. Not counted in the fields above, which are about objects.
@@ -736,7 +740,9 @@ impl KeyUsageReport {
 ///
 /// There, a database of [`crate::db`] is still found if the object that hides it is right at
 /// its root. If that is further up, as `app` for a database at `app/main`, it is only found
-/// with its root and a `/` as the prefix, `app/main/`: scan each of them that way too.
+/// with its root and a `/` as the prefix, `app/main/`: scan each of them that way too. If it is
+/// at a directory of the database, as `app/main/log`, that directory is in
+/// [`unreadable`](KeyUsageReport::unreadable).
 ///
 /// Each object is opened with its own key as AAD, the way everything in this
 /// crate is sealed: entries and all the records around them, indexes, blobs,
@@ -803,7 +809,9 @@ async fn usage_of_stored(
     if may_hide {
         // Without the key, a database is lost whole.
         let hidden = hidden_objects(backend, &ring.cipher()?, prefix, &objects).await?;
-        objects.extend(hidden);
+        objects.extend(hidden.objects);
+        // Nothing can tell what is in them, so they count as what can't be opened does.
+        report.unreadable.extend(hidden.directories);
     }
     for (key, size) in objects {
         if key == ENCRYPTION_CONFIG_KEY {

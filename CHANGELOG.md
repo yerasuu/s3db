@@ -93,6 +93,11 @@
   the error of `forget_key` told to lost the database. One below an object further up, at `app/main` with an object at
   `app`, can only be found by its name: scan with `app/main/` as the prefix too. To know what the store does, the scan
   may write a few small objects under `.conf/s3-delete-probe/` and remove them, as `forget_key` does.
+- **`scan_key_usage` reports the directories of such a database that the store hides**, as `app/main/log/` with an object
+  at `app/main/log`, in `unreadable`. It said that the key was unused though the records there could need it, and
+  forgetting it then lost them. It also reports the log if what hides it is what a conditional delete left. Where only
+  hidden records are left of a database and there is an object at its `log`, `forget_key` now names it, and `reencrypt`
+  and the reseal of `compat::apply` refuse the bucket.
 - **`forget_key` names the database in its errors and says to keep the retired passphrase**, instead of telling to run
   `reencrypt`, which refuses such a bucket.
 - **`s3db-inspect rebind` refuses the objects of such a database**, also without `--apply`. Each record has the digest of

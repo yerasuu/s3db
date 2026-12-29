@@ -212,7 +212,8 @@ migrations and `reencrypt`, after which `forget_key` used to drop the key it sti
 - **`forget_key` always refuses**, since nothing can tell whether there is a hidden entry from before. `reencrypt`,
   backups, migrations and `scan_key_usage` log a warning. To drop a key:
   1. Run `scan_key_usage` for the whole bucket (`""`). It also finds a database of `s3db::db` that is hidden by an object
-     right at its root.
+     right at its root. If the object is at one of its directories, as `app/main/log`, that directory is in `unreadable`,
+     ending in `/`.
   2. **If your application has such databases, run it again for each one, with its root and a `/` as the prefix**, such as
      `app/main/`. With an object at `app`, that database is in no other listing, and nothing can find it without its
      name. The error of `forget_key` names one only if it found it.
