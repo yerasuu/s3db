@@ -107,6 +107,10 @@ aren't affected.
   too, on any store: one more `GET` for an absent object, for which the credentials need read access, and an error if
   that read fails.
 - `claim_op` of a hashed index whose root is a single part ending in `.json`, such as `users.json`, is no longer refused.
+- Known limits, left for 0.9.0, found by reading the code and not reproduced: a few rare cases of sharded index
+  rebalances, `clear_unhashed` and `IndexHasher` don't see hidden objects, and can end a rebalance, drop an epoch record,
+  replace a lost secret or report complete too early. See
+  [the list](docs/wiki/configuration-and-backends.md#looking-for-hidden-entries).
 
 ### Indexes
 

@@ -216,6 +216,23 @@ Read each one with the name it has, write it under another, and delete it, all b
 - An entry `par` isn't refused where a `par.json/kid` from an earlier version is, which it hides: that would take a
   listing for each entry created. Look for those at risk, as above, and store them under another name first.
 
+**Known limits**, left for 0.9.0. Each takes an unusual bucket or bad timing; they were found by reading the code and
+have not been reproduced. Until then, on such a store, don't create an object of your own at, or above, a directory of
+an index.
+
+- `ShardedIndex::complete_rebalance` can take an old shard for empty, and end the rebalance with claims left in it, if
+  your application has an object at exactly the key of that shard's directory, such as `users.index/email/0`: its
+  claims are then not listed.
+- `ShardedIndex::clear_unhashed` looks for claims and then for the epoch record, in two listings, before it deletes
+  the record. An object created above them before the first and deleted before the second makes it delete the record
+  with claims left.
+- `IndexHasher::get_or_create` and `begin_rehash` don't see hidden hashed entries. A lost secret would be replaced
+  instead of refused, and a rehash could be given the generation of hidden entries.
+- A rebalanced `ShardedIndex` whose epoch record is lost reads as never rebalanced if its claims are hidden, instead of
+  failing with `ErrorKind::Corrupt`: their values can then be claimed again.
+- `clear_unhashed` of a `SecondaryIndex` or `MultiIndex` can report that it is complete while old entries that became
+  hidden during the run are still there. None is deleted wrongly.
+
 Since 0.8.1 these ask for the exact key, so a hidden entry isn't taken for a missing one: `object_exists`,
 `list_deleted_names`, `forget_deleted_history`, and `restore_collection` and `restore_blobs` with `OnExisting::Refuse`.
 The two restores can't notice a hidden entry or blob that the backup doesn't have, and leave it alone. With 0.8.0 on
