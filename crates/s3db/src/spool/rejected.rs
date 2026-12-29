@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
+use std::fs::{File, Metadata};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
@@ -68,6 +69,9 @@ impl RejectedFile {
     /// Stores the same write with another body in place of the file, whole or not
     /// at all. `false`, with nothing done, if the file is no longer what was read: a
     /// person may be at it, and one they removed must not come back.
+    ///
+    /// The new file is owned as the old one was, or this fails with the old one as
+    /// it was: whoever runs the rewrite may not be who has to read the file.
     pub(crate) async fn replace_body(mut self, body: &[u8]) -> Result<bool> {
         self.write.body = BASE64.encode(body);
         tokio::task::spawn_blocking(move || {
@@ -76,7 +80,13 @@ impl RejectedFile {
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
                 Err(e) => Err(e).with_context(|| format!("reading {}", self.path.display())),
             };
-            store(&self.path, &self.write, unchanged)
+            // Of a link itself, as it is the link that gets replaced.
+            let old = match std::fs::symlink_metadata(&self.path) {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e).with_context(|| format!("reading {}", self.path.display())),
+            };
+            store(&self.path, &self.write, Some(&old), unchanged)
         })
         .await
         .context("rewriting a rejected write panicked")?
@@ -84,8 +94,14 @@ impl RejectedFile {
 }
 
 /// Puts `write` at `path` in one step, if `still_wanted` says so once the new
-/// contents are on disk. It is there for good when this returns `true`.
-fn store(path: &Path, write: &RejectedWrite, still_wanted: impl FnOnce() -> Result<bool>) -> Result<bool> {
+/// contents are on disk. It is there for good when this returns `true`. `replaced` is the
+/// file it takes the place of, if any, whose owner it gets.
+fn store(
+    path: &Path,
+    write: &RejectedWrite,
+    replaced: Option<&Metadata>,
+    still_wanted: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
     let dir = path.parent().context("a rejected write with no directory")?;
     let json = serde_json::to_vec(write).context("serializing a rejected write")?;
     // Created readable by its owner only, like the spool files.
@@ -100,8 +116,18 @@ fn store(path: &Path, write: &RejectedWrite, still_wanted: impl FnOnce() -> Resu
         tracing::debug!(target: "s3db::spool", path = %file.path().display(), error = %e, "couldn't lock an unfinished file");
     }
     file.write_all(&json)
-        .and_then(|()| file.as_file().sync_all())
         .with_context(|| format!("writing {}", file.path().display()))?;
+    if let Some(replaced) = replaced {
+        keep_access(file.as_file(), replaced).with_context(|| {
+            format!(
+                "keeping the owner of {}, which is left as it was: run this as the user of the application",
+                path.display()
+            )
+        })?;
+    }
+    file.as_file()
+        .sync_all()
+        .with_context(|| format!("syncing {}", file.path().display()))?;
     if !still_wanted()? {
         return Ok(false);
     }
@@ -110,6 +136,29 @@ fn store(path: &Path, write: &RejectedWrite, still_wanted: impl FnOnce() -> Resu
     // The name has to survive a power cut too.
     sync_dir(dir)?;
     Ok(true)
+}
+
+/// Gives `file` the owner, group and owner's permissions of `old`. Group and others get
+/// nothing even if `old` let them: with an ACL, the group bits say more than the group
+/// may do, and the ACL isn't copied.
+#[cfg(unix)]
+fn keep_access(file: &File, old: &Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+    let new = file.metadata()?;
+    // Only what differs: some file systems refuse any change of these.
+    if (new.uid(), new.gid()) != (old.uid(), old.gid()) {
+        fchown(file, Some(old.uid()), Some(old.gid()))?;
+    }
+    let mode = old.mode() & 0o600;
+    if new.mode() & 0o777 != mode {
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn keep_access(_file: &File, _old: &Metadata) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Deletes from `dir` what a process that died inside [`store`] left there. That is
@@ -190,7 +239,7 @@ impl WriteSpool {
                 other: serde_json::Map::new(),
             };
             std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-            store(&path, &write, || Ok(true))?;
+            store(&path, &write, None, || Ok(true))?;
             // The directory's own name included.
             sync_dir(&root)?;
             Ok(path)

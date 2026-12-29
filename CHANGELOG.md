@@ -17,6 +17,14 @@
   - If the check gets no answer, that write fails with the error and the next one checks again.
   - A bucket that was written to through such a server may have lost updates already, which nothing can tell now.
 
+### Spool
+
+- Sealing a set-aside write again (`key_rotation::reencrypt`, and `compat::apply` with `Step::ResealOlderFormats`,
+  as run by `s3db-inspect compat apply --spool`) no longer hands its file to the user who runs it: run as `root`, it
+  left the application unable to read it. On Unix the new file keeps the owner, the group and the owner's permissions
+  of the old one. Where they can't be kept the call fails and that file is left as it was. A file already taken over
+  has to be given back by hand (`chown`).
+
 ### REST browser
 
 - `GET /collections/{name}/{entry}` converts stored strings without an internal `expect`. No stored value was found

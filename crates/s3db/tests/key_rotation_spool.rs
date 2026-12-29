@@ -755,3 +755,43 @@ async fn a_damaged_write_is_known_by_its_name_or_its_start() {
     }
     forget_key(&backend, &ring, &old).await.unwrap();
 }
+
+/// A group of this process other than the one its new files get, if it has one.
+#[cfg(target_os = "linux")]
+fn another_group(of: u32) -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let groups = status.lines().find_map(|line| line.strip_prefix("Groups:")).unwrap();
+    let mut groups = groups.split_whitespace().map(|group| group.parse::<u32>().unwrap());
+    groups.find(|&group| group != of)
+}
+
+/// Run by `root`, a new file of its own would be one the application can't read. Without
+/// `root` only the group and the permissions can show that the old ones are kept.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sealing_a_set_aside_write_again_keeps_who_may_read_it() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ring, _, old_cipher) = rotated(dir.path()).await;
+    let root = dir.path().join("spool");
+    let file = root.join("rejected/0a.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, write_of(&old_cipher, b"v")).unwrap();
+    let group = another_group(std::fs::metadata(&file).unwrap().gid());
+    if group.is_some() {
+        chown(&file, None, group).unwrap();
+    }
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let before = std::fs::metadata(&file).unwrap();
+
+    let report = reencrypt(&SpooledBackend::new(store, &root), &ring, NO_LIMIT)
+        .await
+        .unwrap();
+
+    assert_eq!(report.set_aside_rewritten, 1);
+    let after = std::fs::metadata(&file).unwrap();
+    assert_ne!(after.ino(), before.ino());
+    assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+    assert_eq!(after.mode() & 0o777, 0o400);
+}

@@ -115,8 +115,9 @@ let report: RecoveryReport = spool.recover_pending().await?;
   its value, so let `GcConfig::history_max_age` outlast the time writes may stay queued.
 - While the store can't be reached an overwrite that keeps history fails before it is sent, so the spool holds nothing
   of it; creations are still spooled.
-- The files set aside stay sealed under the data key; `key_rotation::reencrypt` moves them to a new one. The `spool`
-  rustdoc says what is in each file and what to do with it.
+- The files set aside stay sealed under the data key; `key_rotation::reencrypt` moves them to a new one. On Unix each
+  keeps its owner and group, and the call fails on a file where it can't give them. The `spool` rustdoc says what is in
+  each file and what to do with it.
 - The spool affects [key rotation](encryption-and-key-rotation.md#key-rotation). See the `spool` rustdoc for the
   cases where a replay can bring back a deleted key.
 
