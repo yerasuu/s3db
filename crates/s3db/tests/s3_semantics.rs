@@ -27,6 +27,8 @@ mod conditional_put;
 mod expected_etag;
 #[path = "s3_semantics/hidden_entries.rs"]
 mod hidden_entries;
+#[path = "s3_semantics/hidden_exists.rs"]
+mod hidden_exists;
 #[path = "s3_semantics/hidden_keys.rs"]
 mod hidden_keys;
 mod log_capture;

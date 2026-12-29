@@ -215,7 +215,8 @@ Read each one with the name it has, write it under another, and delete it, all b
 - A key given to `TxnOp::create` or `UpdateOp::create` for a collection whose suffix is empty or has no dot.
 - An entry `par` isn't refused where a `par.json/kid` from an earlier version is, which it hides: that would take a
   listing for each entry created. Look for those at risk, as above, and store them under another name first.
-- `object_exists` goes by a listing, so it is `false` for a hidden object.
+- `Collection::list_deleted_names` goes by listings, so it takes a hidden entry with archived versions for a deleted
+  one. `object_exists` finds a hidden object (since 0.8.1; before, it said `false`).
 
 ### `files` engine
 

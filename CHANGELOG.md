@@ -75,7 +75,13 @@ aren't affected.
   give and those that archived versions and other records have, can miss others, and never call such a store clean. See
   [looking for hidden entries](docs/wiki/configuration-and-backends.md#looking-for-hidden-entries).
 - Documented: `Backend::put_cas`, `put_json` and `WriteCoalescer` take any key, so they can create ones that such a store
-  hides, and `object_exists` is `false` for a hidden object.
+  hides.
+- **`Collection::forget_deleted_history` no longer removes the archived versions of an entry that is there but hidden.**
+  It took it for a deleted one. The entry itself was never touched; versions already removed can't be brought back.
+- **`object_exists` finds a hidden object**, and `Collection::forget_history_version` says `true` for a hidden version
+  that it removed. Both said there was none. When the listing doesn't show a key with a `/`, `object_exists` now reads it
+  too, on any store: one more `GET` for an absent object, for which the credentials need read access, and an error if
+  that read fails. `Collection::list_deleted_names` still goes by listings alone, and can give a hidden entry.
 - `claim_op` of a hashed index whose root is a single part ending in `.json`, such as `users.json`, is no longer refused.
 
 ### Spool

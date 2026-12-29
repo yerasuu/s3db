@@ -54,6 +54,11 @@ async fn a_key_that_only_starts_others_does_not_exist() {
         for key in ["dir/a", "dir/ab", "dir/a.json/b", "dir/b"] {
             assert!(object_exists(&backend, key).await.unwrap(), "{engine:?} {key:?}");
         }
+        // Other ways to write the path of `dir/b`, and none that a file can have.
+        for key in ["dir//b", "dir/b/", "dir/../dir/b"] {
+            let found = object_exists(&backend, key).await;
+            assert!(!found.unwrap_or(false), "{engine:?} {key:?}");
+        }
     }
 }
 

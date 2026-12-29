@@ -4,7 +4,9 @@
 //! [`put_json`] is MessagePack now, but the function names/signatures stay
 //! the same, so nothing above this module noticed the switch.
 
-use crate::backend::{Backend, Cas, DeleteOutcome, ListPage, delete_marking, delete_or_mark};
+use crate::backend::{
+    Backend, Cas, DeleteOutcome, ListPage, before_creating, delete_marking, delete_or_mark, is_refused,
+};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::error::{ErrorKind, UnreadableObject, is_corrupt, of_record, undecodable};
 use crate::index_hash::HashedEntry;
@@ -447,9 +449,13 @@ pub(crate) async fn delete_unchanged(backend: &dyn Backend, key: &str, etag: &st
     Ok(Cas::Ok)
 }
 
-/// Whether something is stored at `key`, without reading it, which for a large object
-/// is all of it. It asks with a listing, so no cache answers and what another process
-/// has just written or deleted is seen.
+/// Whether something is stored at `key`. No cache answers, so what another process has just
+/// written or deleted is seen.
+///
+/// It asks with a listing, not to read a large object whole. Only if that doesn't show a key
+/// with a `/`, it reads the key as well: where [`Backend::hides_nested_keys`], as on MinIO,
+/// the object may be there all the same. So an absent object can take two requests, and one
+/// that listings leave out is read into memory.
 ///
 /// ```
 /// use s3db::{Backend, Collection, object_exists};
@@ -463,14 +469,29 @@ pub(crate) async fn delete_unchanged(backend: &dyn Backend, key: &str, etag: &st
 ///
 /// # Errors
 ///
-/// When the store can't be listed: whether there is an object isn't known.
-///
-/// Where [`Backend::hides_nested_keys`], it is `false` for an object that is there and that
-/// listings leave out. Reading it tells.
+/// When the store can't be listed, or the key not read after that: whether there is an
+/// object isn't known.
 pub async fn object_exists(backend: &dyn Backend, key: &str) -> Result<bool> {
     // A key sorts before every other that starts with it.
     let found = backend.list_page(key, None, 1).await?;
-    Ok(found.entries.first().is_some_and(|(first, _size)| first == key))
+    if found.entries.first().is_some_and(|(first, _size)| first == key) {
+        return Ok(true);
+    }
+    // Only an object at what comes before a `/` can hide this one.
+    if !key.contains('/') {
+        return Ok(false);
+    }
+    // Read whatever the store is, because finding out whether it hides any would write to it.
+    // As `before_creating`, since the `files` engine otherwise answers `a//b` with what is at
+    // `a/b`.
+    match before_creating(backend.get_uncached(key)).await {
+        Ok((_, etag)) => Ok(etag.is_some()),
+        // The store can't hold such a key.
+        Err(error) if is_refused(&error) => Ok(false),
+        Err(error) => Err(error.context(format!(
+            "{key} isn't listed, and couldn't be read to tell whether it is there"
+        ))),
+    }
 }
 
 /// [`Backend::list_prefix`], keys only — what most prefix-scans need.

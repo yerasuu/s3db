@@ -2396,6 +2396,9 @@ impl Collection {
     ///
     /// [`Self::list_tombstones`] gives the deletes themselves, which also has those with
     /// nothing archived.
+    ///
+    /// It goes by listings alone, so where [`Backend::hides_nested_keys`] it also gives an
+    /// entry that is there and that they leave out. [`crate::object_exists`] tells.
     pub async fn list_deleted_names(&self, backend: &dyn Backend) -> Result<Vec<String>> {
         let deleted = self.deleted_names(backend, |object| !object.is_timestamp).await?;
         Ok(deleted.into_iter().collect())

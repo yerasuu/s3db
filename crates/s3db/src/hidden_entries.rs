@@ -223,7 +223,7 @@ async fn is_hidden(backend: &dyn Backend, key: &str) -> Result<bool> {
     Ok(is_stored(backend, key).await? && !is_listed(backend, key).await? && is_stored(backend, key).await?)
 }
 
-/// Unlike [`crate::object_exists`], which goes by a listing.
+/// Unlike [`crate::object_exists`], without a listing first: [`is_hidden`] has its own.
 async fn is_stored(backend: &dyn Backend, key: &str) -> Result<bool> {
     Ok(backend.get_uncached(key).await?.1.is_some())
 }
