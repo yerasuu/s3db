@@ -51,14 +51,15 @@ impl Deref for SharedDatabase {
 
 impl SharedDatabase {
     /// Opens the database at `path`, creating it if it's missing or empty.
-    /// Blocks while another process is in a write transaction.
-    pub(super) fn create(path: &Path) -> Result<Self> {
+    /// Blocks while another process is in a write transaction. `cache` bounds the memory
+    /// that `redb` keeps pages in, its own default if `None`.
+    pub(super) fn create(path: &Path, cache: Option<usize>) -> Result<Self> {
         let old_versions_out = match SharedFlock::acquire(path)? {
             Guard::Held(flock) => Some(flock),
             Guard::NotNeeded => None,
-            Guard::Unknown => return Self::create_exclusive(path),
+            Guard::Unknown => return Self::create_exclusive(path, cache),
         };
-        match open(path, ConcurrencyMode::MultiWriter) {
+        match open(path, ConcurrencyMode::MultiWriter, cache) {
             Ok(db) => Ok(SharedDatabase {
                 db,
                 _old_versions_out: old_versions_out,
@@ -68,7 +69,7 @@ impl SharedDatabase {
             // refuse.
             Err(DatabaseError::Storage(StorageError::Unsupported)) => {
                 drop(old_versions_out);
-                Self::create_exclusive(path)
+                Self::create_exclusive(path, cache)
             }
             Err(e) => Err(explain(e)),
         }
@@ -76,16 +77,19 @@ impl SharedDatabase {
 
     /// One process at a time, which needs no guard: redb looks for old
     /// versions itself in this mode.
-    fn create_exclusive(path: &Path) -> Result<Self> {
+    fn create_exclusive(path: &Path, cache: Option<usize>) -> Result<Self> {
         Ok(SharedDatabase {
-            db: open(path, ConcurrencyMode::ExclusiveWriter).map_err(explain)?,
+            db: open(path, ConcurrencyMode::ExclusiveWriter, cache).map_err(explain)?,
             _old_versions_out: None,
         })
     }
 }
 
-fn open(path: &Path, mode: ConcurrencyMode) -> Result<Database, DatabaseError> {
+fn open(path: &Path, mode: ConcurrencyMode, cache: Option<usize>) -> Result<Database, DatabaseError> {
     let mut builder = Database::builder();
+    if let Some(bytes) = cache {
+        builder.set_cache_size(bytes);
+    }
     builder.set_concurrency_mode(mode);
     for _ in 1..LOCK_ATTEMPTS {
         match builder.create(path) {

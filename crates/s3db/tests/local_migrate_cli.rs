@@ -2,7 +2,7 @@
 //! process, against a real `Files`-format directory on disk.
 #![allow(deprecated)]
 
-use s3db::{Backend, Cas, FilesBackend, LocalEngine, LocalParams, RedbBackend};
+use s3db::{Backend, Cas, ErrorKind, FilesBackend, LocalEngine, LocalParams, RedbBackend};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -243,4 +243,64 @@ async fn migrate_goes_on_above_the_versions_that_were_lost() {
         let ahead = ahead.duration_since(UNIX_EPOCH).unwrap().as_micros();
         assert!(u128::from(version) > ahead, "{key}: {version}");
     }
+}
+
+/// It held two copies of the bucket, and is the only way off the `files` engine for a
+/// bucket of any size. The limit is on the memory the process may allocate, well above
+/// what one object and the database's cache take, and well below two copies.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn migrate_takes_less_memory_than_the_bucket() {
+    const OBJECTS: usize = 80;
+    // Just under a power of two, the size of page `redb` gives a value.
+    const SIZE: usize = 4 * 1024 * 1024 - 4096;
+    const LIMIT_KIB: usize = 256 * 1024;
+    // Under the build directory: `/tmp` is memory on some machines.
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let files = files_backend(dir.path());
+    for index in 0..OBJECTS {
+        let body = vec![index as u8; SIZE];
+        assert_eq!(files.put_cas(&format!("k/{index}"), body, None).await.unwrap(), Cas::Ok);
+    }
+
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(format!("ulimit -d {LIMIT_KIB} && exec \"$0\" \"$1\""))
+        .arg(env!("CARGO_BIN_EXE_s3db-local-migrate"))
+        .arg(dir.path())
+        // Both grow with the machine's cores.
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("MALLOC_ARENA_MAX", "2")
+        .output()
+        .expect("running s3db-local-migrate");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{:?}: {stderr}", out.status);
+    let redb = redb_backend(dir.path());
+    assert_eq!(redb.list_prefix("").await.unwrap().len(), OBJECTS);
+    let last = redb.get(&format!("k/{}", OBJECTS - 1)).await.unwrap().0;
+    assert!(last == vec![(OBJECTS - 1) as u8; SIZE]);
+}
+
+/// An object that can't be read once others are already in the transaction, as an
+/// interrupted run leaves it: nothing is committed, and the next run starts over.
+#[tokio::test]
+async fn a_migration_that_stops_halfway_commits_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = files_backend(dir.path());
+    for key in ["a", "b"] {
+        assert_eq!(files.put_cas(key, b"one".to_vec(), None).await.unwrap(), Cas::Ok);
+    }
+    let counter = std::fs::read(dir.path().join("b.s3dbrev")).unwrap();
+    std::fs::write(dir.path().join("b.s3dbrev"), b"garbage").unwrap();
+    let keys = || vec!["a".to_string(), "b".to_string()];
+
+    redb_backend(dir.path()).migrate_files(keys()).await.unwrap_err();
+
+    assert_eq!(files.get("a").await.unwrap().0, b"one");
+    redb_backend(dir.path()).get("a").await.unwrap_err();
+    std::fs::write(dir.path().join("b.s3dbrev"), counter).unwrap();
+    assert_eq!(redb_backend(dir.path()).migrate_files(keys()).await.unwrap(), 2);
+    let error = redb_backend(dir.path()).migrate_files(keys()).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{error:#}");
 }

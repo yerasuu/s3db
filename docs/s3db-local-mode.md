@@ -148,8 +148,9 @@ incompatible con un único `.redb` — no es cambio aditivo.
    formato local en vez de a un borrado.
 
 > *Today:* the tool is `s3db-local-migrate <bucket-directory> [--dry-run]`.
-> It bulk-loads into a fresh `s3db.redb`, reads every key back to verify it,
-> and leaves the old files in place. A dry run reads every key too, and fails
+> It copies one object at a time into a fresh `s3db.redb` in one write
+> transaction, reads every key back to verify it, and leaves the old files in
+> place. A dry run reads every key too, and fails
 > naming those that can't be read. `engine` still defaults to `files`,
 > which is deprecated.
 

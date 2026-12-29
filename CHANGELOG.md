@@ -19,6 +19,14 @@
   - A server that fails only now and then can still pass. See
     [Conditional writes](docs/wiki/configuration-and-backends.md#conditional-writes).
 
+### Migrating from `files`
+
+- **`s3db-local-migrate` no longer holds two copies of the bucket in memory.** It copies one object at a time, still in
+  a single write transaction, and checks each against its SHA-256 instead of a second copy of its body. Its memory now
+  grows with the number of keys and the size of the largest object. It reads each file twice.
+- New `RedbBackend::migrate_files`, which the tool uses: it copies `files` objects of the same directory into the
+  database that way.
+
 ### Expiry
 
 - **`set_expiry` and `clear_expiry` no longer succeed on an entry that is then deleted.** It happened if `MoveTimes`

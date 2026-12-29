@@ -73,4 +73,8 @@ old files untouched.
 2. Run with `--dry-run`: it reads everything and writes nothing.
 3. Run it, set `engine = "redb"`, check the application, then remove the old files yourself.
 
-It holds two copies of the bucket in memory. Going back to `files` loses what was written through `redb`.
+It copies one object at a time in a single write transaction: every key lands, or none. Its memory grows with the number
+of keys and the size of the largest object, not with the size of the bucket. It reads each file twice, and needs disk
+space for `s3db.redb` beside the old files. A run that is interrupted before the commit loads nothing: run it again.
+
+Going back to `files` loses what was written through `redb`.

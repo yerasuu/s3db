@@ -302,6 +302,43 @@ impl FilesBackend {
         with_suffix(&self.data_path(key), LOCK_SUFFIX)
     }
 
+    /// What [`Backend::get`] reads, without looking for `redb` data first: the migration
+    /// reads each object while the database it is filling is open, which that check can
+    /// take for one already in use. `key` must have been validated.
+    pub(super) async fn read_object(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
+        validate_key(key)?;
+        // Even if something is there: under an alias it is another key's object,
+        // which must not be taken for this one's.
+        if crate::backend::is_before_creating() {
+            ensure_creatable(key)?;
+        }
+        if let Some(batch) = crate::backend::committing() {
+            self.refuse_no_room(key).await?;
+            self.refuse_clash(key, &batch).await?;
+        }
+        self.refuse_at_second_key(key).await?;
+        let Some(lock_file) = self.lock_existing(key, Mode::Shared).await? else {
+            return Ok((Vec::new(), None));
+        };
+        let data_path = self.data_path(key);
+        let bytes = match fs::read(&data_path).await {
+            Ok(b) => b,
+            // A directory holds other keys: this one was deleted, or its
+            // creation failed on it, which leaves the lock file read above.
+            Err(e) if is_absent(&e) || e.kind() == std::io::ErrorKind::IsADirectory => {
+                drop(lock_file);
+                return Ok((Vec::new(), None));
+            }
+            Err(e) => return Err(e).with_context(|| format!("reading {}", data_path.display())),
+        };
+        let etag = match read_rev(&self.rev_path(key)).await? {
+            Some(version) => version.to_string(),
+            None => unnumbered_etag(&bytes),
+        };
+        drop(lock_file);
+        Ok((bytes, Some(etag)))
+    }
+
     /// The first `cap` objects under `prefix` that sort after `after`.
     async fn scan(&self, prefix: &str, after: Option<&str>, cap: usize) -> Result<Vec<(String, u64)>> {
         validate_key(prefix)?;
@@ -1060,36 +1097,7 @@ impl Backend for FilesBackend {
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
         validate_key(key)?;
         self.check_directory().await?;
-        // Even if something is there: under an alias it is another key's object,
-        // which must not be taken for this one's.
-        if crate::backend::is_before_creating() {
-            ensure_creatable(key)?;
-        }
-        if let Some(batch) = crate::backend::committing() {
-            self.refuse_no_room(key).await?;
-            self.refuse_clash(key, &batch).await?;
-        }
-        self.refuse_at_second_key(key).await?;
-        let Some(lock_file) = self.lock_existing(key, Mode::Shared).await? else {
-            return Ok((Vec::new(), None));
-        };
-        let data_path = self.data_path(key);
-        let bytes = match fs::read(&data_path).await {
-            Ok(b) => b,
-            // A directory holds other keys: this one was deleted, or its
-            // creation failed on it, which leaves the lock file read above.
-            Err(e) if is_absent(&e) || e.kind() == std::io::ErrorKind::IsADirectory => {
-                drop(lock_file);
-                return Ok((Vec::new(), None));
-            }
-            Err(e) => return Err(e).with_context(|| format!("reading {}", data_path.display())),
-        };
-        let etag = match read_rev(&self.rev_path(key)).await? {
-            Some(version) => version.to_string(),
-            None => unnumbered_etag(&bytes),
-        };
-        drop(lock_file);
-        Ok((bytes, Some(etag)))
+        self.read_object(key).await
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {

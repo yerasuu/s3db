@@ -11,13 +11,13 @@
 //!
 //! Reads every real key with [`FilesBackend`] (its own `list_prefix`
 //! already skips the CAS sidecars), leaves out what it lists that was never a
-//! key (temporary files, a database file), hands the rest to
-//! [`RedbBackend::bulk_load_with_etags`] for a single write transaction --
-//! either every key lands, or none do -- then reads every key back out of
-//! that fresh `redb` file and compares it byte-for-byte, etag included, against
-//! what was just read from `Files`, so a successful run means "confirmed
-//! identical," not just "the write transaction committed." Old per-key
-//! files are left untouched; this tool only ever adds `s3db.redb`, never
+//! key (temporary files, a database file), reads each of the rest once to name
+//! those that can't be, and hands them to [`RedbBackend::migrate_files`]: a
+//! single write transaction -- either every key lands, or none do -- after
+//! which every key is read back out of that fresh `redb` file and checked,
+//! etag included, against the SHA-256 of what was read from `Files`, so a
+//! successful run means "confirmed identical," not just "the write transaction
+//! committed." Old per-key files are left untouched; this tool only ever adds `s3db.redb`, never
 //! deletes anything, so a failed or aborted run leaves the bucket exactly
 //! as it found it. With `--dry-run` it reads all that a real run would, and names
 //! every key that can't be read, but writes nothing.
@@ -26,8 +26,9 @@
 //! switched to `engine = "redb"`. A write made while this runs can be missing
 //! from `s3db.redb` although the run reports success: the verification compares
 //! with what was read, not with the directory as it is by then. It takes no
-//! lock against writers, and holds two copies of the bucket in memory. Going
-//! back to `files` afterwards loses whatever was written through `redb`.
+//! lock against writers. Its memory grows with the number of keys and the size
+//! of the largest object, not with the size of the bucket. Going back to `files`
+//! afterwards loses whatever was written through `redb`.
 
 mod shared;
 
@@ -75,24 +76,13 @@ async fn migrate(root: &str, dry_run: bool) -> Result<()> {
         return Ok(());
     }
 
-    // All of them before giving up: each has to be repaired or removed by hand.
-    let mut entries = Vec::with_capacity(if dry_run { 0 } else { keys.len() });
+    // All of them before giving up, and before there is a database: each has to be
+    // repaired or removed by hand. One body at a time, here and below.
     let mut unreadable = 0;
     for (key, _size) in &keys {
-        match files.get(key).await.with_context(|| format!("reading {key}")) {
-            // Only counted by a dry run, which so takes no more memory than one object.
-            Ok(_) if dry_run => {}
-            Ok((body, etag)) => {
-                // An object that has no counter (lost, or a crash came before it) has an
-                // etag that isn't a number, and `redb` can only go on from one: it gives
-                // a new one.
-                let etag = etag.filter(|etag| etag.parse::<u64>().is_ok());
-                entries.push((key.clone(), body, etag));
-            }
-            Err(error) => {
-                unreadable += 1;
-                eprintln!("{}", printable(&format!("{error:#}")));
-            }
+        if let Err(error) = files.get(key).await.with_context(|| format!("reading {key}")) {
+            unreadable += 1;
+            eprintln!("{}", printable(&format!("{error:#}")));
         }
     }
     if unreadable > 0 {
@@ -101,9 +91,9 @@ async fn migrate(root: &str, dry_run: bool) -> Result<()> {
             keys.len()
         );
     }
-    let etag_floor = files.etag_floor().await.context("reading the etag floor")?;
 
     if dry_run {
+        files.etag_floor().await.context("reading the etag floor")?;
         println!(
             "dry run: would migrate {} key(s) into {root}/s3db.redb, nothing written",
             keys.len()
@@ -113,24 +103,8 @@ async fn migrate(root: &str, dry_run: bool) -> Result<()> {
 
     let redb = RedbBackend::new(&LocalParams::new(root.to_string(), LocalEngine::Redb));
     let migrated = redb
-        .bulk_load_with_etags(entries.clone(), etag_floor)
-        .await
-        .context("bulk-loading into redb")?;
-
-    for (key, original_body, original_etag) in &entries {
-        let (migrated_body, etag) = redb
-            .get(key)
-            .await
-            .with_context(|| format!("reading back {key} from the migrated redb file"))?;
-        let etag_kept = etag.is_some() && (original_etag.is_none() || &etag == original_etag);
-        if !etag_kept || &migrated_body != original_body {
-            bail!(
-                "verification failed: {key} doesn't read back identical from {root}/s3db.redb -- \
-                 old per-key files under {root} were left untouched, nothing was deleted, do not \
-                 switch `engine` to \"redb\" yet: move s3db.redb out of {root} to keep using them"
-            );
-        }
-    }
+        .migrate_files(keys.into_iter().map(|(key, _size)| key).collect())
+        .await?;
 
     println!("migrated and verified {migrated} key(s) into {root}/s3db.redb, byte-for-byte identical to the original");
     println!(

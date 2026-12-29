@@ -38,6 +38,8 @@
 //! arbitrary `[start, end)` bound — the primitive
 //! [`crate::index::SecondaryIndex::resolve_range`] uses.
 
+mod migration;
+
 use super::shared_database::SharedDatabase;
 use super::{DB_FILENAME, MAX_VERSION, clock_version, files, next_version};
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
@@ -58,6 +60,11 @@ use tokio::sync::OnceCell;
 
 const TABLE: TableDefinition<&str, (u64, &[u8])> = TableDefinition::new("s3db");
 const FLOOR_TABLE: TableDefinition<(), u64> = TableDefinition::new("s3db_etag_floor");
+
+/// The page cache of a database opened to be filled. Its transaction is as big as the
+/// bucket, and what doesn't fit here is written out before the commit: with `redb`'s own
+/// default, 1 GiB, that is how much memory a migration could take.
+const MIGRATION_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Whether opening a database that holds nothing yet may ignore what the
 /// `files` engine left in the directory: only the migration off it may.
@@ -211,7 +218,9 @@ impl RedbBackend {
                     // valid redb database, and initializes a fresh one if
                     // it's missing or empty -- there's no separate
                     // "does this already exist" branch to write here.
-                    let db = SharedDatabase::create(&path).with_context(|| format!("opening {}", path.display()))?;
+                    let cache = (files_data == FilesData::Migrating).then_some(MIGRATION_CACHE_BYTES);
+                    let db =
+                        SharedDatabase::create(&path, cache).with_context(|| format!("opening {}", path.display()))?;
                     restrict_to_owner(&path)
                         .with_context(|| format!("restricting permissions on {}", path.display()))?;
                     // Its commits only sync the file, not its name. One that was there may be
@@ -270,41 +279,50 @@ impl RedbBackend {
         etag_floor: u64,
     ) -> Result<usize> {
         let db = self.open(FilesData::Migrating).await?.clone();
-        tokio::task::spawn_blocking(move || -> Result<usize> {
-            let write_txn = db.begin_write().context("beginning redb write transaction")?;
-            let mut inserted = 0;
-            {
-                let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
-                let existing = table.len().context("reading redb table size")?;
-                if existing > 0 {
-                    crate::error::fail!(
-                        Conflict,
-                        "refusing to bulk-load: this redb table already has {existing} row(s) -- \
-                         point the migration at a fresh location, or confirm this table is meant \
-                         to be overwritten before deleting it yourself"
-                    );
-                }
-                let mut floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
-                raise_floor(&mut floor, etag_floor)?;
-                for (key, body, etag) in &entries {
-                    let version = match etag {
-                        Some(etag) => etag
-                            .parse()
-                            .with_context(|| format!("{key}: etag {etag:?} is not a version number"))?,
-                        None => version_after(&table, &floor, key)?,
-                    };
-                    table
-                        .insert(key.as_str(), (version, body.as_slice()))
-                        .with_context(|| format!("writing {key}"))?;
-                    inserted += 1;
-                }
-            }
-            write_txn.commit().context("committing bulk load")?;
-            Ok(inserted)
-        })
-        .await
-        .context("redb bulk-load task panicked")?
+        tokio::task::spawn_blocking(move || load(&db, etag_floor, entries.into_iter().map(Ok)))
+            .await
+            .context("redb bulk-load task panicked")?
     }
+}
+
+/// Fills an empty table in one write transaction, taking one entry at a time. An entry
+/// that is an error ends it with nothing committed.
+fn load(
+    db: &SharedDatabase,
+    etag_floor: u64,
+    entries: impl Iterator<Item = Result<(String, Vec<u8>, Option<String>)>>,
+) -> Result<usize> {
+    let write_txn = db.begin_write().context("beginning redb write transaction")?;
+    let mut inserted = 0;
+    {
+        let mut table = write_txn.open_table(TABLE).context("opening redb table")?;
+        let existing = table.len().context("reading redb table size")?;
+        if existing > 0 {
+            crate::error::fail!(
+                Conflict,
+                "refusing to bulk-load: this redb table already has {existing} row(s) -- \
+                 point the migration at a fresh location, or confirm this table is meant \
+                 to be overwritten before deleting it yourself"
+            );
+        }
+        let mut floor = write_txn.open_table(FLOOR_TABLE).context("opening redb floor table")?;
+        raise_floor(&mut floor, etag_floor)?;
+        for entry in entries {
+            let (key, body, etag) = entry?;
+            let version = match etag {
+                Some(etag) => etag
+                    .parse()
+                    .with_context(|| format!("{key}: etag {etag:?} is not a version number"))?,
+                None => version_after(&table, &floor, &key)?,
+            };
+            table
+                .insert(key.as_str(), (version, body.as_slice()))
+                .with_context(|| format!("writing {key}"))?;
+            inserted += 1;
+        }
+    }
+    write_txn.commit().context("committing bulk load")?;
+    Ok(inserted)
 }
 
 /// Fails if what `key`, which has nothing, is for is at `second`, see
