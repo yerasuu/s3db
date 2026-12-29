@@ -10,8 +10,8 @@ use s3db::backup::{
 use s3db::compat::{ApplyOptions, ApplyReport, CheckOptions, Issue, Step, StepOutcome, apply, check};
 use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry};
 use s3db::{
-    Backend, Cas, Cipher, Collection, DeleteOutcome, ExpiryConfig, LocalBackend, LocalEngine, LocalParams, get_json,
-    list_all_keys, put_json,
+    Backend, Cas, Cipher, Collection, DeleteOutcome, ErrorKind, ExpiryConfig, ExpiryReport, LocalBackend, LocalEngine,
+    LocalParams, get_json, list_all_keys, put_json,
 };
 use serde_json::{Map, Value};
 use std::path::Path;
@@ -326,6 +326,10 @@ const BACKED_UP: u64 = 8_000_000_000;
 async fn back_up_deleted(backend: &dyn Backend, cipher: &Cipher, root: &Path) -> Arc<Faulty> {
     set(backend, cipher, BACKED_UP).await;
     REPOS.delete(backend, cipher, NAME).await.unwrap();
+    back_up(backend, cipher, root).await
+}
+
+async fn back_up(backend: &dyn Backend, cipher: &Cipher, root: &Path) -> Arc<Faulty> {
     let (stored, _) = Faulty::new(&root.join("backup"));
     let (from, to) = (Source::new(backend, cipher), Destination::new(stored.as_ref(), cipher));
     let backed_up = backup_collection(from, to, &REPOS, "daily", BackupOptions::default()).await;
@@ -425,6 +429,130 @@ async fn a_deadline_set_while_a_cancelled_one_was_copied_can_be_cancelled() {
         let (entry, _) = REPOS.get::<u32>(backend.as_ref(), &cipher, NAME).await.unwrap();
         assert!(entry.is_some(), "{is_run_again}: deleted");
         assert_eq!(deadline(backend.as_ref(), &cipher).await, None, "{is_run_again}");
+    }
+}
+
+const HASHED_DEADLINE: &str = "repos/.expiry-at/.by-hash/*";
+
+/// Gives the entry a deadline or cancels the one it has.
+async fn change(backend: &dyn Backend, cipher: &Cipher, to: Option<u64>) -> Result<()> {
+    match to {
+        Some(seconds) => set_expiry(backend, cipher, &REPOS, NAME, at(seconds)).await,
+        None => clear_expiry(backend, cipher, &REPOS, NAME).await,
+    }
+}
+
+/// That of `a`, at 5, is not due then.
+async fn sweep_at_4(backend: &dyn Backend, cipher: &Cipher) -> ExpiryReport {
+    let config = ExpiryConfig::default().with_soft(false);
+    expire_due(backend, cipher, &REPOS, at(4), &config).await.unwrap()
+}
+
+async fn is_there(backend: &dyn Backend) -> bool {
+    backend.get(&REPOS.key(NAME).unwrap()).await.unwrap().1.is_some()
+}
+
+/// The copy says that a sweep is deleting the entry, and that sweep has given up since.
+#[tokio::test]
+async fn a_copy_of_a_claim_given_back_does_not_keep_the_deadline_from_changing() {
+    for to in [Some(2_000), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher, _) = copied(dir.path()).await;
+        set(backend.as_ref(), &cipher, 4).await;
+        // A soft expiry gives back the claim on an entry that it can't archive.
+        overwrite(backend.as_ref(), &REPOS.key(NAME).unwrap(), b"damaged".to_vec()).await;
+        let (same, other, other_cipher) = (backend.clone(), backend.sibling(), cipher.clone());
+        let claimed = async move {
+            let copy = async move { die_after_copying(&other, &other_cipher, async {}).await };
+            same.next(Op::Put, HASHED_DEADLINE, Fault::After(Box::pin(copy)));
+        };
+        backend.next(Op::Put, HASHED_DEADLINE, Fault::After(Box::pin(claimed)));
+        let config = ExpiryConfig::default();
+        let swept = expire_due(backend.as_ref(), &cipher, &REPOS, at(4), &config).await;
+        assert_eq!(swept.unwrap().unarchivable, 1);
+        assert!(!backend.has_faults());
+        assert_eq!(deadline(backend.as_ref(), &cipher).await, Some(at(4)));
+
+        change(backend.as_ref(), &cipher, to).await.unwrap();
+
+        assert_eq!(deadline(backend.as_ref(), &cipher).await, to.map(at));
+        assert!(sweep_at_4(backend.as_ref(), &cipher).await.is_complete());
+        assert!(is_there(backend.as_ref()).await, "{to:?}: deleted");
+        assert_eq!(deadline(backend.as_ref(), &cipher).await, to.map(at));
+    }
+}
+
+/// The copy doesn't say so: the sweep claimed the original after it was copied.
+#[tokio::test]
+async fn a_deadline_does_not_change_behind_a_copy_while_a_sweep_deletes_the_entry() {
+    for to in [Some(2_000), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher, _) = copied(dir.path()).await;
+        set(backend.as_ref(), &cipher, 4).await;
+        let (other, other_cipher) = (backend.sibling(), cipher.clone());
+        let copy = async move { die_after_copying(&other, &other_cipher, async {}).await };
+        backend.next(Op::Put, HASHED_DEADLINE, Fault::After(Box::pin(copy)));
+        let (other, other_cipher) = (backend.sibling(), cipher.clone());
+        let late = async move {
+            let changed = change(other.as_ref(), &other_cipher, to).await;
+            let kind = changed.map_err(|error| ErrorKind::of(&error));
+            assert_eq!(kind, Err(ErrorKind::Conflict), "{to:?}");
+        };
+        let entry = REPOS.key(NAME).unwrap();
+        backend.next(Op::DeleteCas, &entry, Fault::After(Box::pin(late)));
+
+        assert!(sweep_at_4(backend.as_ref(), &cipher).await.is_complete());
+
+        assert!(!backend.has_faults());
+        assert!(!is_there(backend.as_ref()).await);
+        assert!(sweep_at_4(backend.as_ref(), &cipher).await.is_complete());
+        assert_eq!(deadline(backend.as_ref(), &cipher).await, None);
+        change(backend.as_ref(), &cipher, to).await.unwrap();
+        assert_eq!(deadline(backend.as_ref(), &cipher).await, to.map(at));
+    }
+}
+
+/// A sweep that found the original before it was copied claims nothing after the change.
+#[tokio::test]
+async fn a_sweep_deletes_nothing_once_a_copied_deadline_is_changed() {
+    for to in [Some(2_000), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher, _) = copied(dir.path()).await;
+        set(backend.as_ref(), &cipher, 4).await;
+        let (other, other_cipher) = (backend.sibling(), cipher.clone());
+        let copy_and_change = async move {
+            die_after_copying(&other, &other_cipher, async {}).await;
+            change(other.as_ref(), &other_cipher, to).await.unwrap();
+        };
+        backend.next(Op::Put, HASHED_DEADLINE, Fault::After(Box::pin(copy_and_change)));
+
+        for _ in 0..2 {
+            assert!(sweep_at_4(backend.as_ref(), &cipher).await.is_complete());
+            assert!(is_there(backend.as_ref()).await, "{to:?}: deleted");
+            assert_eq!(deadline(backend.as_ref(), &cipher).await, to.map(at));
+        }
+        assert!(!backend.has_faults());
+    }
+}
+
+/// The move can't be finished then, which is no reason to refuse a new deadline.
+#[tokio::test]
+async fn a_copy_whose_original_cannot_be_read_can_be_changed() {
+    for what in UNREADABLE {
+        for to in [Some(2_000), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher, _) = copied(dir.path()).await;
+            die_after_copying(&backend, &cipher, async {}).await;
+            let hashed = list_all_keys(backend.as_ref(), "repos/.expiry-at/.by-hash/")
+                .await
+                .unwrap();
+            overwrite(backend.as_ref(), &hashed[0], unreadable(what, &cipher, &hashed[0])).await;
+
+            for _ in 0..2 {
+                change(backend.as_ref(), &cipher, to).await.unwrap();
+                assert_eq!(deadline(backend.as_ref(), &cipher).await, to.map(at), "{what}");
+            }
+        }
     }
 }
 

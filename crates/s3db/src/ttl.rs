@@ -324,6 +324,36 @@ async fn find_deadline<'a>(
     record_keys::find(backend, &expiry_at_prefix(collection), name, how).await
 }
 
+/// [`find_deadline`] for a call that changes it, which can't go by a copy: a sweep that found
+/// the original before it was copied claims that one, gives its claim back or deletes the entry,
+/// and what is written over the copy doesn't stop it. Finishing the move does.
+///
+/// It is still a copy if the original can't be read. No sweep goes on over that one either, and
+/// failing would leave no way to change the deadline.
+async fn find_to_change<'a>(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    name: &'a str,
+) -> Result<Found<'a>> {
+    let found = find_deadline(backend, collection, name, Read::Uncached).await?;
+    let stored = (found.sealed.clone(), found.etag.clone());
+    let (marker, _) = open_record::<ReverseMarker>(&found.at.key, stored, cipher)?;
+    if !matches!(marker.twin, Some(Twin::CopyOf(_))) {
+        return Ok(found);
+    }
+    match move_deadline(backend, cipher, collection, name).await {
+        Ok(()) => find_deadline(backend, collection, name, Read::Uncached).await,
+        Err(error) if is_unreadable(&error) => Ok(found),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `error` is that of a record which is damaged, or of a newer version.
+fn is_unreadable(error: &anyhow::Error) -> bool {
+    matches!(ErrorKind::of(error), ErrorKind::Corrupt | ErrorKind::Config)
+}
+
 /// Schedules `name` for removal at or after `expires_at`.
 ///
 /// Re-scheduling is supported: the deadline this replaces no longer counts, and its
@@ -393,7 +423,7 @@ async fn store_deadline(
         // Looked up every time, not only read again: one that was cleared may have been
         // set at its other key since, and writing here too would leave a second one
         // that comes back when the first is cleared.
-        let mut found = find_deadline(backend, collection, name, Read::Uncached).await?;
+        let mut found = find_to_change(backend, cipher, collection, name).await?;
         if is_hashed && found.etag.is_none() {
             found.at = RecordKey::new(&expiry_at_prefix(collection), name, Layout::Hashed);
         }
@@ -731,11 +761,11 @@ async fn cancel_deadline(backend: &dyn Backend, cipher: &Cipher, collection: &Co
             at: reverse,
             sealed,
             etag,
-        } = find_deadline(backend, collection, name, Read::Uncached).await?;
+        } = find_to_change(backend, cipher, collection, name).await?;
         let (current, etag) = open_record::<ReverseMarker>(&reverse.key, (sealed, etag), cipher)?;
         let Some(etag) = etag else { return Ok(()) };
-        // A copy that says so is written over all the same: what it was copied from may have
-        // been given a deadline since, which counts until the copy stops being one.
+        // A copy that says so is written over all the same: what it was copied from can't be
+        // read now, and if that is put right it counts until the copy stops being one.
         if current.expires_at_ms == CLEARED_MS && !matches!(current.twin, Some(Twin::CopyOf(_))) {
             // Only where that is conditional, see `CLEARED_MS`.
             if !current.fenced && current.twin.is_none() {
@@ -827,7 +857,7 @@ pub(crate) async fn has_expiry_record(
     match what_counts(backend, cipher, collection, name, marker).await {
         Ok(marker) => Ok(marker.expires_at_ms != CLEARED_MS),
         // Damaged, or of a newer version. Failing would leave the restore unfinished for good.
-        Err(error) if matches!(ErrorKind::of(&error), ErrorKind::Corrupt | ErrorKind::Config) => Ok(true),
+        Err(error) if is_unreadable(&error) => Ok(true),
         Err(error) => Err(error),
     }
 }

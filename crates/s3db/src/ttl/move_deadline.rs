@@ -16,8 +16,8 @@
 //!
 //! The call of step 2 may even have cancelled the deadline before the copy was there. If the
 //! run dies then, only the copy is left, and no other run comes to it. So a copy never
-//! counts by itself: whoever reads one asks [`what_counts`], and a sweep finishes the move
-//! before it deletes anything.
+//! counts by itself: whoever reads one asks [`what_counts`], and whoever changes the deadline,
+//! or deletes the entry for it, finishes the move first.
 
 use super::{
     CLAIMED_FOR_PURGE_MS, CLEARED_MS, NEVER_MS, ReverseMarker, Twin, create_due, drop_replaced_due, due_key,
