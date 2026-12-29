@@ -245,3 +245,33 @@ async fn a_sweep_reports_a_time_that_the_store_stops_giving_during_its_removal()
 
     assert_damage_reported(&backend, &report, "refused");
 }
+
+/// It was there before the sweep, which goes by the usual one.
+#[tokio::test]
+async fn a_sweep_reports_a_second_time_that_cannot_be_read() {
+    for is_newer in [true, false] {
+        for is_orphan in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher) = Faulty::new(dir.path());
+            let version = overwritten(backend.as_ref(), &cipher).await;
+            let short = date_twice(&backend, &cipher, &version).await;
+            if is_newer {
+                upgrade(&backend, &cipher, &short).await;
+            } else {
+                spoil(&backend, &cipher, &short).await;
+            }
+            if is_orphan {
+                remove(backend.as_ref(), &value_key(&version)).await;
+            }
+
+            let report = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+
+            let case = format!("{is_newer}, {is_orphan}");
+            let unreadable = (report.history_times_unreadable, report.history_times_newer_format);
+            let expected = (usize::from(!is_newer), usize::from(is_newer));
+            assert_eq!(unreadable, expected, "{case}");
+            assert_eq!(report.history_versions_pruned, 1, "{case}");
+            assert!(exists(backend.as_ref(), &short).await, "{case}");
+        }
+    }
+}

@@ -52,6 +52,9 @@ pub(crate) struct TimeRecord {
     /// read in place of, or what [`Collection::with_second_time`] found. Without its
     /// version it says nothing, so it goes with this one.
     other: Option<Box<TimeRecord>>,
+    /// Why the one that [`Collection::with_second_time`] found can't be read. That one
+    /// stays when this one goes.
+    unreadable_other: Option<anyhow::Error>,
 }
 
 impl TimeRecord {
@@ -68,6 +71,7 @@ impl TimeRecord {
             etag,
             damage,
             other: None,
+            unreadable_other: None,
         })
     }
 
@@ -225,7 +229,7 @@ impl Collection {
 
     /// `found` with the time that the same version has at the short key, if that is
     /// another one that can be read. Left behind, it would be taken for that of one more
-    /// version by the next sweep.
+    /// version by the next sweep. One that can't be read is left, for the sweep to tell.
     pub(crate) async fn with_second_time(
         &self,
         backend: &dyn Backend,
@@ -238,8 +242,9 @@ impl Collection {
             return Ok(found);
         }
         let read = backend.get_uncached(&key).await;
-        if let StoredTimes::Found { record, .. } = StoredTimes::open(TimeRecord::of(key, read)?, cipher) {
-            found.other = Some(Box::new(record));
+        match StoredTimes::open(TimeRecord::of(key, read)?, cipher) {
+            StoredTimes::Found { record, .. } => found.other = Some(Box::new(record)),
+            stored => found.unreadable_other = stored.ensure_readable().err(),
         }
         Ok(found)
     }
@@ -270,7 +275,7 @@ impl Collection {
         (times, mut found): (&HistoryTimestamp, TimeRecord),
         was_there: bool,
     ) -> ForgottenTimes {
-        let mut other_left = Ok(());
+        let mut other_left = found.unreadable_other.take().map_or(Ok(()), Err);
         if let Some(other) = found.other.take() {
             let key = other.key.clone();
             match self.forget_time(backend, name, version, *other).await {
@@ -464,6 +469,7 @@ impl Collection {
             etag,
             damage,
             other: _,
+            unreadable_other: _,
         } = found;
         let Some(etag) = etag else {
             // No conditional delete can land on a damaged one, nor could it go back.

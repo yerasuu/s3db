@@ -95,6 +95,8 @@ aren't affected.
   while the sweep was removing it, also if that was the second of the two times of one version. It stayed, and the
   report could be complete. One that can't be read by then for being damaged, or sealed under another key, counts in
   `history_times_unreadable`.
+- `gc::sweep` counts in those two fields the second time of a version that it prunes by the first, when it can't read that
+  second one. It only did so in the next sweep.
 - On stores without conditional deletes (R2, MinIO), `gc::sweep` and `Collection::forget_history_version` no longer
   delete the time of an archived version that a newer version of s3db has just written. The sweep did if an earlier one
   had begun to remove that time and failed, or if the version had two.
