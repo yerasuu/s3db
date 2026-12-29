@@ -93,7 +93,7 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
   - `[PUB] Database::open_or_create(Arc<dyn Backend>, Arc<Cipher>, root, NewDatabase, Options)`.
   - `[PUB] Database::open(Arc<dyn Backend>, Arc<Cipher>, root, Options)`: `NotFound` si no hay base.
 - **Reglas**: si la base ya existe, `NewDatabase` no se aplica, y la documentación lo dice. Un prefijo de la raíz que es
-  un objeto da `Refused`. Falta `FORMAT` y hay `log/<1>` o algo en `ckpt/`: `Corrupt`, tras
+  un objeto da `Refused`. Falta `FORMAT` y hay algo en `log/` o en `ckpt/`: `Corrupt`, tras
   volver a leerlo. `format` mayor: `Config`.
 - **Pruebas**: crear y reabrir; dos procesos creando a la vez acaban con el mismo identificador; raíces no válidas;
   prefijo que es un objeto; `FORMAT` perdido; otra clave de cifrado; formato más nuevo con campos desconocidos da

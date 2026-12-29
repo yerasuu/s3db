@@ -170,15 +170,21 @@ impl Place<'_> {
         etag.map(|_| Format::open(&key, &sealed, self.cipher)).transpose()
     }
 
-    /// Whether the log or the checkpoints have anything. The first record is enough of the
-    /// log: once written it is there for good, itself or its remnant.
+    /// Whether the log or the checkpoints have anything. The log is listed too: an age-based
+    /// lifecycle rule or a partial restore can take the first record along with `FORMAT` and
+    /// leave later ones, which a new database would run into. The first record is still asked
+    /// for by name, since some stores leave keys out of listings.
     async fn has_data(&self) -> Result<bool> {
         let (_, first) = self.backend.get_uncached(&self.root.log(FIRST_LSN)).await?;
         if first.is_some() {
             return Ok(true);
         }
         let checkpoints = self.backend.list_page(&self.root.checkpoints(), None, 1).await?;
-        Ok(!checkpoints.entries.is_empty())
+        if !checkpoints.entries.is_empty() {
+            return Ok(true);
+        }
+        let records = self.backend.list_page(&self.root.records(), None, 1).await?;
+        Ok(!records.entries.is_empty())
     }
 
     /// Some stores leave the objects below another one out of listings.

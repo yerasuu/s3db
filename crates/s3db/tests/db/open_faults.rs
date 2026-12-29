@@ -27,6 +27,7 @@ async fn a_request_that_fails_once_is_repeated() {
         (Op::Get, FORMAT),
         (Op::Get, FIRST_RECORD),
         (Op::List, "app/main/ckpt/"),
+        (Op::List, "app/main/log/"),
         (Op::Get, "app"),
         (Op::Get, "app/main"),
         (Op::Put, FORMAT),
@@ -54,6 +55,7 @@ async fn a_refusal_ends_it_at_once() {
         (Op::Get, FORMAT),
         (Op::Get, FIRST_RECORD),
         (Op::List, "app/main/ckpt/"),
+        (Op::List, "app/main/log/"),
         (Op::Get, "app"),
         (Op::Put, FORMAT),
     ] {
@@ -148,9 +150,9 @@ async fn a_process_that_dies_creating_leaves_no_half_database() {
                 }
                 Ok(_) => {
                     assert!(store.requests() < request, "{dying:?} {request}");
-                    // Reading `FORMAT`, the first record, the checkpoints and the two keys
-                    // above it, and writing it.
-                    assert_eq!(request, 7);
+                    // Reading `FORMAT` and the first record, listing the checkpoints and the
+                    // records, reading the two keys above it, and writing it.
+                    assert_eq!(request, 8);
                     break;
                 }
             }

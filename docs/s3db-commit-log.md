@@ -156,9 +156,12 @@ Los dos últimos son 1 como mínimo.
 Crear una base:
 
 1. `get FORMAT`. Si está, usarlo.
-2. Si no está, y existe `log/<1>` o hay algo en `ckpt/`, **leer `FORMAT` otra vez**: entre las dos lecturas, otro
-   proceso pudo crear la base y escribir en ella. Si ahora está, usarlo. Si no, `Corrupt`: como va siempre antes que
-   todo lo demás, se ha perdido, y crear otro escondería los datos.
+2. Si no está, y existe `log/<1>` o hay algo en `ckpt/` o en `log/`, **leer `FORMAT` otra vez**: entre las dos
+   lecturas, otro proceso pudo crear la base y escribir en ella. Si ahora está, usarlo. Si no, `Corrupt`: como va
+   siempre antes que todo lo demás, se ha perdido, y crear otro escondería los datos.
+   `log/` se lista (una clave) porque una regla de ciclo de vida por antigüedad o una restauración a medias pueden
+   llevarse `FORMAT` y `log/<1>` y dejar registros posteriores; `log/<1>` se sigue pidiendo por su nombre porque un
+   almacén puede esconder claves en los listados.
 3. Mirar los prefijos de la raíz (sección 2.1) y crearlo si no existe. Si ya existe, o no se sabe, volver a 1, con las
    esperas de la sección 5.7.
 
@@ -168,8 +171,7 @@ del almacén termina en cuanto llega, tal cual, salvo que una creación anterior
 vale: o encuentra esa base o crea una.
 
 Abrir sin crear sigue los pasos 1 y 2, con las mismas vueltas, y da `NotFound` si tampoco hay registro ni punto de
-control. Quien espera encontrar una base
-tiene que usar esa: con la raíz mal escrita, la otra crea una vacía.
+control. Quien espera encontrar una base tiene que usar esa: con la raíz mal escrita, la otra crea una vacía.
 
 Las opciones que cambian el estado que resulta del registro, como estas dos, tienen que estar aquí, y sus cambios en el
 registro (`Options`, sección 4.4), nunca en la configuración del proceso: dos procesos con valores distintos tendrían

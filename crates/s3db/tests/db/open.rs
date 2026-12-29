@@ -198,7 +198,9 @@ async fn a_database_is_not_created_below_an_object() {
 
 #[tokio::test]
 async fn a_database_that_lost_its_format_is_not_created_again() {
-    for left in [FIRST_RECORD, "app/main/ckpt/00000000000000000007"] {
+    // The second one: whatever deletes by age takes the first record along with `FORMAT`.
+    let later = "app/main/log/0000000000000000/0002";
+    for left in [FIRST_RECORD, later, "app/main/ckpt/00000000000000000007"] {
         let dir = tempfile::tempdir().unwrap();
         let backend = redb(dir.path());
         put(backend.as_ref(), left, b"anything").await;
