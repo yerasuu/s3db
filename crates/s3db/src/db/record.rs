@@ -3,6 +3,7 @@
 
 use super::bin::{Bin, Digest, Id};
 use super::format::decode;
+use super::forms::REMNANT;
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::error::{ErrorKind, check};
 use anyhow::{Context, Result};
@@ -10,9 +11,6 @@ use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub(super) const VERSION: u32 = 1;
-
-/// What a trimmed record leaves in its place starts with this, in the clear.
-const REMNANT: &[u8; 16] = b"s3db remnant 1\n\0";
 
 pub(super) fn is_remnant(stored: &[u8]) -> bool {
     stored.starts_with(REMNANT)

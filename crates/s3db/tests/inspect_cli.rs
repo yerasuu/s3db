@@ -305,6 +305,31 @@ async fn rm_deletes_an_entry_called_format_with_the_key_that_tells_what_it_is() 
     assert!(bucket.get("app/FORMAT").await.unwrap().1.is_none());
 }
 
+/// A trimmed record keeps a header in the clear, and is sealed under a name of its own.
+#[tokio::test]
+async fn verify_opens_what_a_trimmed_record_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    let bucket = backend(dir.path());
+    let cipher = s3db::bootstrap::open_cipher(&bucket, PASSPHRASE).await.unwrap();
+    let key = "app/main/log/0000000000000000/0001";
+    let mut remnant = b"s3db remnant 1\n\0".to_vec();
+    let sealed = cipher.seal(&format!("{key}#remnant"), b"\x80", s3db::CompressionStrategy::None);
+    remnant.extend(sealed.unwrap());
+    assert_eq!(bucket.put_cas(key, remnant.clone(), None).await.unwrap(), Cas::Ok);
+
+    let healthy = run(dir.path(), Some(PASSPHRASE), &["verify", "app/"]);
+    assert!(healthy.success, "{}", healthy.stdout);
+
+    // The header proves nothing: at another position it doesn't open.
+    let moved = "app/main/log/0000000000000000/0002";
+    assert_eq!(bucket.put_cas(moved, remnant, None).await.unwrap(), Cas::Ok);
+    let damaged = run(dir.path(), Some(PASSPHRASE), &["verify", "app/"]);
+    assert!(!damaged.success);
+    assert!(damaged.stdout.contains(&format!("FAIL {moved}")), "{}", damaged.stdout);
+    assert!(damaged.stdout.contains("1 failed to decrypt"), "{}", damaged.stdout);
+}
+
 #[tokio::test]
 async fn an_unknown_command_explains_itself() {
     let dir = tempfile::tempdir().unwrap();

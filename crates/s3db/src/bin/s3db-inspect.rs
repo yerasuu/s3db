@@ -561,14 +561,21 @@ async fn verify(backend: &Arc<dyn Backend>, encryption: Encryption, operands: &[
                 continue;
             }
             checked += 1;
-            let opened = cipher.open(key, &sealed).map(drop).or_else(|e| {
-                // An SSTable seals its parts one by one, never the object as a whole.
-                if key.ends_with(".sst") {
-                    verify_sstable(&cipher, key, &sealed)
-                } else {
-                    Err(e)
+            let opened = match sealed.strip_prefix(forms::REMNANT) {
+                // What a trimmed record leaves: a header in the clear, and the rest sealed
+                // under a name of its own (section 4.3 of `docs/s3db-commit-log.md`).
+                Some(rest) if forms::root_of_data(key).is_some() => {
+                    cipher.open(&format!("{key}#remnant"), rest).map(drop)
                 }
-            });
+                _ => cipher.open(key, &sealed).map(drop).or_else(|e| {
+                    // An SSTable seals its parts one by one, never the object as a whole.
+                    if key.ends_with(".sst") {
+                        verify_sstable(&cipher, key, &sealed)
+                    } else {
+                        Err(e)
+                    }
+                }),
+            };
             if let Err(e) = opened {
                 failed += 1;
                 // The error quotes the key too.

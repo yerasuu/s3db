@@ -8,6 +8,8 @@ use serde::de::IgnoredAny;
 
 pub(super) const MAX_ROOT_PARTS: usize = 8;
 const MAX_ROOT_PART_LEN: usize = 64;
+/// What a trimmed record leaves in its place starts with this, in the clear.
+pub(super) const REMNANT: &[u8; 16] = b"s3db remnant 1\n\0";
 /// What a database has directly under its root. The root of another one there would put
 /// its objects among this one's records, or below an object of this one.
 const TAKEN: [&str; 5] = ["FORMAT", "log", "ckpt", "sst", "blob"];

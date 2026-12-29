@@ -53,6 +53,8 @@
 - **It is not for real data yet.** Every row stays in memory, and opening a database reads its whole log.
 - **It doesn't work on the `files` engine**, bare or under any decorator of this crate: it fails with
   `ErrorKind::Config`. Move those buckets to `redb` with `s3db-local-migrate`.
+- **`s3db-inspect verify` opens what a trimmed record of such a database leaves**, a remnant with a clear header, instead
+  of reporting it as damaged. Nothing trims yet.
 - **`key_rotation::reencrypt` and `Step::ResealOlderFormats` of `compat::apply` refuse a bucket that holds such a
   database**, or what is left of one, before changing any object: sealing its records again in place would break it.
   `reencrypt` fails with `ErrorKind::Refused`, and the step ends as `StepOutcome::Refused`. An object
