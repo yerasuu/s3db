@@ -21,6 +21,9 @@
 
 - `GET /collections/{name}/{entry}` converts stored strings without an internal `expect`. No stored value was found
   to reach it, so responses don't change.
+- `GET /collections/{name}/{entry}` no longer drops map entries whose keys read the same as text, such as the integer
+  `1` and the string `"1"`: only one of them was in the answer. The others are now there as `"1 <2>"`, `"1 <3>"` and so
+  on. Maps without such keys are answered as before.
 
 ## v0.8.0 - 2026-12-27
 

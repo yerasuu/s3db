@@ -303,3 +303,104 @@ async fn the_class_of_a_failure_picks_the_status_and_nothing_else_leaks() {
         assert!(!response.contains("internal detail"), "{name}: {response:?}");
     }
 }
+
+/// The JSON a response carries.
+fn body(response: &str) -> serde_json::Value {
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:.300}");
+    let (_, body) = response.split_once("\r\n\r\n").expect("a response has a body");
+    serde_json::from_str(body).unwrap()
+}
+
+/// A MessagePack map of already encoded keys and values.
+fn msgpack_map(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let mut out = vec![0xde];
+    out.extend((entries.len() as u16).to_be_bytes());
+    for (key, value) in entries {
+        out.extend(key);
+        out.extend(value);
+    }
+    out
+}
+
+fn msgpack_str(text: &str) -> Vec<u8> {
+    [&[0xd9, text.len() as u8], text.as_bytes()].concat()
+}
+
+/// MessagePack tells apart keys that read the same in JSON, and allows the same
+/// one twice. None of those entries may vanish from the answer.
+#[tokio::test]
+async fn map_keys_that_read_the_same_keep_all_their_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = serving(dir.path()).await;
+    let float = |f: f64| [&[0xcb], f.to_be_bytes().as_slice()].concat();
+    let keys = [
+        // The integer is stored first: the string still keeps the plain name.
+        vec![0x01],
+        msgpack_str("1"),
+        msgpack_str("1"),
+        // A name a renamed key would otherwise take.
+        msgpack_str("1 <2>"),
+        vec![0xc4, 1, 0],
+        msgpack_str("\"base64:AA==\""),
+        vec![0xc0],
+        float(f64::NAN),
+        float(f64::INFINITY),
+        vec![0x90],
+        msgpack_str("<array key 9>"),
+    ];
+    let entries: Vec<_> = keys
+        .into_iter()
+        .zip(0..)
+        .map(|(key, value)| (key, vec![value]))
+        .collect();
+    store_raw(dir.path(), "clash", &msgpack_map(&entries)).await;
+
+    let response = get(addr, "/collections/users/clash", Some("localhost")).await;
+
+    assert_eq!(
+        body(&response),
+        serde_json::json!({
+            "1": 1,
+            "1 <3>": 2,
+            "1 <4>": 0,
+            "1 <2>": 3,
+            "\"base64:AA==\"": 5,
+            "\"base64:AA==\" <2>": 4,
+            "null": 6,
+            "null <2>": 7,
+            "null <3>": 8,
+            "<array key 9>": 10,
+            "<array key 9> <2>": 9,
+        })
+    );
+}
+
+/// The most entries that can share a name, each needing another one.
+#[tokio::test]
+async fn many_keys_that_read_the_same_are_all_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = serving(dir.path()).await;
+    let entries = vec![(vec![0xc0], vec![0xc0]); usize::from(u16::MAX)];
+    store_raw(dir.path(), "many", &msgpack_map(&entries)).await;
+
+    let response = get(addr, "/collections/users/many", Some("localhost")).await;
+
+    let body = body(&response);
+    let map = body.as_object().unwrap();
+    assert_eq!(map.len(), entries.len());
+    assert!(map.contains_key("null <65535>"));
+}
+
+#[tokio::test]
+async fn maps_nested_up_to_the_limit_are_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = serving(dir.path()).await;
+    // {"a": {"a": ... nil}}
+    let mut plain: Vec<u8> = [0x81, 0xa1, b'a'].repeat(255);
+    plain.push(0xc0);
+    store_raw(dir.path(), "maps", &plain).await;
+
+    let response = get(addr, "/collections/users/maps", Some("localhost")).await;
+
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:.300}");
+}

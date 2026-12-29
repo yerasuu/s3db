@@ -47,7 +47,8 @@ use axum::routing::get;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -279,6 +280,8 @@ async fn get_entry(
 /// An integer outside the `i64`/`u64` range (possible in theory; msgpack
 /// goes up to a full u64 and that is already covered) falls back to its text
 /// form rather than silently losing precision by rounding to `f64`.
+///
+/// Map keys become text, named by [`key_names`].
 fn rmpv_to_json(value: rmpv::Value) -> serde_json::Value {
     use rmpv::Value as V;
     use serde_json::Value as J;
@@ -300,24 +303,65 @@ fn rmpv_to_json(value: rmpv::Value) -> serde_json::Value {
         ),
         V::Binary(bytes) => J::String(format!("base64:{}", BASE64.encode(bytes))),
         V::Array(items) => J::Array(items.into_iter().map(rmpv_to_json).collect()),
-        V::Map(entries) => {
-            let mut map = serde_json::Map::with_capacity(entries.len());
-            for (position, (k, v)) in entries.into_iter().enumerate() {
-                let key = match k {
-                    V::String(s) => s.into_str().unwrap_or_else(|| "<non-utf8 key>".to_string()),
-                    // Rendered as JSON, a key inside a key would be escaped
-                    // again at every level, doubling the answer each time.
-                    // Numbered so that two of them don't overwrite each other.
-                    V::Array(_) => format!("<array key {position}>"),
-                    V::Map(_) => format!("<map key {position}>"),
-                    other => rmpv_to_json(other).to_string(),
-                };
-                map.insert(key, rmpv_to_json(v));
-            }
-            J::Object(map)
-        }
+        V::Map(entries) => J::Object(
+            key_names(&entries)
+                .into_iter()
+                .zip(entries)
+                .map(|(name, (_, v))| (name, rmpv_to_json(v)))
+                .collect(),
+        ),
         V::Ext(tag, bytes) => J::String(format!("ext:{tag}:base64:{}", BASE64.encode(bytes))),
     }
+}
+
+/// The name of each entry's key in the JSON object, in the same order.
+///
+/// Keys MessagePack tells apart can read the same as text (`1` and `"1"`), and it
+/// allows one twice, while a JSON object would keep only the last. The first
+/// string key with a given text keeps it, or the first key if none is a string;
+/// the others get ` <2>`, ` <3>`... skipping any text another key reads as, so a
+/// key that clashes with nothing is never renamed.
+fn key_names(entries: &[(rmpv::Value, rmpv::Value)]) -> Vec<String> {
+    use rmpv::Value as V;
+
+    let texts: Vec<(String, bool)> = entries
+        .iter()
+        .enumerate()
+        .map(|(position, (key, _))| match key {
+            V::String(s) => (s.as_str().unwrap_or("<non-utf8 key>").to_string(), true),
+            // Rendered as JSON, a key inside a key would be escaped again at
+            // every level, doubling the answer each time.
+            V::Array(_) => (format!("<array key {position}>"), false),
+            V::Map(_) => (format!("<map key {position}>"), false),
+            other => (rmpv_to_json(other.clone()).to_string(), false),
+        })
+        .collect();
+    let reserved: HashSet<&str> = texts.iter().map(|(text, _)| text.as_str()).collect();
+    let mut names = vec![String::new(); texts.len()];
+    // The last number given to each text. It only grows, so however many keys
+    // clash, naming them all takes linear time.
+    let mut last: HashMap<&str, usize> = HashMap::with_capacity(reserved.len());
+    for strings in [true, false] {
+        for ((text, is_string), name) in texts.iter().zip(&mut names) {
+            if *is_string != strings {
+                continue;
+            }
+            *name = match last.entry(text) {
+                Entry::Vacant(free) => {
+                    free.insert(1);
+                    text.clone()
+                }
+                Entry::Occupied(mut taken) => loop {
+                    *taken.get_mut() += 1;
+                    let numbered = format!("{text} <{}>", taken.get());
+                    if !reserved.contains(numbered.as_str()) {
+                        break numbered;
+                    }
+                },
+            };
+        }
+    }
+    names
 }
 
 #[cfg(test)]

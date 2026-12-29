@@ -24,6 +24,14 @@ IP address for a wildcard bind. Host names other than `localhost` are refused.
 | `GET /collections/{name}?after=<entry>&limit=<n>` | `{"entries": [..], "next_after": ..}`; `limit` 1 to 500 |
 | `GET /collections/{name}/{entry}` | the value as JSON; bytes appear as `"base64:..."` |
 
+A JSON object's keys are text, so a map key that isn't a string is written as one: `1`, `true`, `null` (also a NaN or
+infinite float), bytes as `"base64:..."` including the quotes, and an array or map as `<array key N>` or `<map key N>`,
+`N` being its place in the stored map, from 0.
+
+Keys that then read the same, such as the integer `1` and the string `"1"`, are all kept. The first string key keeps the
+text (the first key, if none is a string); the others get ` <2>`, ` <3>` and so on, skipping any text another key of the
+map already has. A name ending that way may also be a stored string, so don't parse it to recover the key.
+
 Errors are `{"error": "..."}` with status 400, 403, 404, 409, 500 or 503; details go to the log only.
 
 Limits:
