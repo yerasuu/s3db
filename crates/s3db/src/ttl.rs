@@ -728,12 +728,27 @@ pub(crate) async fn restore_expiry(
         && let Err(error) = open_readable::<ReverseMarker>(&at.key, &sealed, cipher)?
     {
         tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "replacing a deadline that can't be read with the backup's");
-        let _ = put_cleared(backend, cipher, &at, &etag, (false, None)).await?;
+        let twin = twin_of_damaged(backend, &at).await?;
+        let _ = put_cleared(backend, cipher, &at, &etag, (false, twin)).await?;
     }
     match backed_up {
         Some(expires_at_ms) => set_expiry_ms(backend, cipher, collection, name, expires_at_ms).await,
         None => clear_expiry(backend, cipher, collection, name).await,
     }
+}
+
+/// The [`ReverseMarker::twin`] of what is written over the record at `at`, which can't tell its
+/// own. It may have been a copy whose original is still there and would count again.
+async fn twin_of_damaged(backend: &dyn Backend, at: &RecordKey<'_>) -> Result<Option<Twin>> {
+    if at.layout == Layout::Hashed {
+        return Ok(None);
+    }
+    let has_original = match backend.get_uncached(at.other()).await {
+        Ok((_, etag)) => etag.is_some(),
+        Err(error) if is_corrupt(&error) => true,
+        Err(error) => return Err(error),
+    };
+    Ok(has_original.then_some(Twin::Superseded))
 }
 
 /// Cancels `name`'s expiry, if it has one. Idempotent. After an `Ok`, no sweep

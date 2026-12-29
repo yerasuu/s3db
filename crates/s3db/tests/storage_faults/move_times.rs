@@ -556,6 +556,42 @@ async fn a_copy_whose_original_cannot_be_read_can_be_changed() {
     }
 }
 
+/// What the original says counts again if the record written over the copy is deleted.
+#[tokio::test]
+async fn a_restore_over_a_damaged_copy_does_not_bring_back_its_original() {
+    for what in UNREADABLE.into_iter().filter(|what| *what != "newer format") {
+        for backed_up in [Some(BACKED_UP), None] {
+            for is_run_again in [true, false] {
+                let case = format!("{what}, {backed_up:?}, run again: {is_run_again}");
+                let dir = tempfile::tempdir().unwrap();
+                let (backend, cipher, _) = copied(dir.path()).await;
+                let (source, _) = Faulty::new(&dir.path().join("source"));
+                let put = REPOS.put(source.as_ref(), &cipher, NAME, &2, None).await;
+                assert_eq!(put.unwrap(), Cas::Ok);
+                change(source.as_ref(), &cipher, backed_up).await.unwrap();
+                let stored = back_up(source.as_ref(), &cipher, dir.path()).await;
+                die_after_copying(&backend, &cipher, async {}).await;
+                let damaged = unreadable(what, &cipher, USUAL_DEADLINE);
+                overwrite(backend.as_ref(), USUAL_DEADLINE, damaged).await;
+
+                restore(stored.as_ref(), backend.as_ref(), &cipher).await;
+
+                assert_eq!(deadline(backend.as_ref(), &cipher).await, backed_up.map(at), "{case}");
+                clear_expiry(backend.as_ref(), &cipher, &REPOS, NAME).await.unwrap();
+                assert_eq!(deadline(backend.as_ref(), &cipher).await, None, "{case}");
+                if is_run_again {
+                    assert!(move_times(backend.as_ref(), &cipher).await.is_complete(), "{case}");
+                }
+                let config = ExpiryConfig::default();
+                let swept = expire_due(backend.as_ref(), &cipher, &REPOS, at(1_000), &config).await;
+                assert!(swept.unwrap().is_complete(), "{case}");
+                assert!(is_there(backend.as_ref()).await, "{case}: deleted");
+                assert_eq!(deadline(backend.as_ref(), &cipher).await, None, "{case}");
+            }
+        }
+    }
+}
+
 /// By a call that found the copy, before the original is out of the way.
 #[tokio::test]
 async fn a_deadline_changed_after_it_is_copied_stays_changed() {

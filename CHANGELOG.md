@@ -104,6 +104,8 @@
 - `set_expiry` and `clear_expiry` finish the move of a deadline that `Step::MoveTimes` has only copied before they change
   it. Going by the copy, they returned `Ok` while an `expire_due` that had begun before it was made went on to delete the
   entry, or failed with "an expiry sweep is currently purging this entry" when that sweep had already given up.
+- Restoring a backup over such a copy that is damaged no longer lets the old deadline come back. With no deadline in the
+  backup it did at once, otherwise when the restored one was cancelled, and `expire_due` could delete the entry.
 
 - **A dropped or failed `get_stream` no longer touches the destination.** The `files`, `redb`, `s3` and `r2` drivers
   wrote into it: a call cancelled by a timeout could go on to truncate or overwrite what a retry to the same path had
