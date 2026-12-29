@@ -53,7 +53,8 @@ delete_prefix(b, "pages/").await?;                           // returns a SweepR
 
 `get_json_uncached` and `object_exists` ask the store itself, past every cache. `Backend::list_page(prefix, after,
 limit)` is a portable, stateless cursor (a key, not an opaque token) that `delete_prefix`, `count_prefix` and
-everything above build on. The wire format is MessagePack, always encrypted except `.conf/encryption.json` itself.
+everything above build on. The wire format is MessagePack, encrypted unless the cipher is
+`EncryptionMode::Disabled`; `.conf/encryption.json` itself is never encrypted.
 
 ## Streaming
 

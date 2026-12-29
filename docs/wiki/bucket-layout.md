@@ -6,8 +6,9 @@ What the crate stores, by key. Useful for permissions, lifecycle rules, and know
 formats are internal: read and write them through the API. **Don't add lifecycle rules that delete objects**, and
 don't copy a `files`-engine bucket elsewhere without reading the note at the end.
 
-Everything is sealed except `.conf/encryption.json`, which holds salts and wrapped keys and is authenticated. In the
-table, `<hash>` is a plain SHA-256 of an entry name.
+With encryption on, values are sealed; `.conf/encryption.json`, which holds salts and wrapped keys and is
+authenticated, is not. With `EncryptionMode::Disabled` they are stored as plaintext. In the table, `<hash>` is a plain
+SHA-256 of an entry name.
 
 ## Collections (`<prefix>/`)
 

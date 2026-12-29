@@ -43,7 +43,7 @@
 | 23 | Done | `payload::put_json` seals with `CompressionStrategy::None`. |
 | 24 | Done | `KeyEntropy::HashPrefix`. |
 | 25 | Not implemented | There is no `IndexMode::Inline`. |
-| 26 | Done | `CacheConfig::max_entries`. |
+| 26 | Done | `CacheConfig::max_entries`, and `max_bytes` (256 MiB by default). |
 | 27 | Partial | `TypedCache<T>` is a standalone type; no `CacheMode`, not wired into `Collection`. |
 | 28 | Not implemented | The S3 driver sets a connect timeout but does not size a connection pool. |
 | 29 | Partial | `MemoryBudget` bounds `BatchLoader`; there is no `paginator.rs`. |
