@@ -252,6 +252,56 @@ async fn a_deadline_changed_while_it_is_copied_stays_changed() {
     }
 }
 
+/// By a call that found it where it was, and the run dies once its copy of the old one is
+/// there. That copy may even have a due marker, made after the call dropped the first one.
+#[tokio::test]
+async fn a_copy_of_a_deadline_changed_before_a_run_died_expires_nothing() {
+    for expected in [Some(2_000), None] {
+        for has_marker in [true, false] {
+            for is_run_again in [true, false] {
+                let case = format!("{expected:?}, marker: {has_marker}, run again: {is_run_again}");
+                let dir = tempfile::tempdir().unwrap();
+                let (backend, cipher, _) = copied(dir.path()).await;
+                let (other, other_cipher) = (backend.sibling(), cipher.clone());
+                let change = async move {
+                    match expected {
+                        Some(seconds) => set(other.as_ref(), &other_cipher, seconds).await,
+                        None => clear_expiry(other.as_ref(), &other_cipher, &REPOS, NAME).await.unwrap(),
+                    }
+                };
+                let dying = if has_marker {
+                    // The marker is looked for before it is copied, and made if it is gone.
+                    backend.next(Op::Get, "repos/.expiry/*", Fault::After(Box::pin(change)));
+                    2
+                } else {
+                    backend.next(Op::Put, USUAL_DEADLINE, Fault::After(Box::pin(change)));
+                    1
+                };
+                // The times of creation are moved first, in two writes.
+                let dying = Dying::new(backend.clone(), 2 + dying, true);
+                let options = ApplyOptions::default().with_steps([Step::MoveTimes]);
+                let died = apply(&dying, &cipher, &options).await;
+                assert!(dying.is_dead() && !backend.has_faults(), "{case}: {died:?}");
+                let usual = backend.get(USUAL_DEADLINE).await.unwrap();
+                assert!(usual.1.is_some(), "{case}: it died before the copy");
+
+                assert_eq!(deadline(backend.as_ref(), &cipher).await, expected.map(at), "{case}");
+                if is_run_again {
+                    assert!(move_times(backend.as_ref(), &cipher).await.is_complete(), "{case}");
+                }
+                for _ in 0..2 {
+                    let config = ExpiryConfig::default();
+                    let swept = expire_due(backend.as_ref(), &cipher, &REPOS, at(1_000), &config).await;
+                    assert!(swept.unwrap().is_complete(), "{case}");
+                    let (entry, _) = REPOS.get::<u32>(backend.as_ref(), &cipher, NAME).await.unwrap();
+                    assert!(entry.is_some(), "{case}: deleted");
+                    assert_eq!(deadline(backend.as_ref(), &cipher).await, expected.map(at), "{case}");
+                }
+            }
+        }
+    }
+}
+
 /// By a call that found the copy, before the original is out of the way.
 #[tokio::test]
 async fn a_deadline_changed_after_it_is_copied_stays_changed() {

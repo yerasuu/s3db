@@ -13,6 +13,11 @@
 //!
 //! What is stored tells which of these comes next, so a run that died is taken up by
 //! another one, and so is one by a second one at the same time.
+//!
+//! The call of step 2 may even have cancelled the deadline before the copy was there. If the
+//! run dies then, only the copy is left, and no other run comes to it. So a copy never
+//! counts by itself: whoever reads one asks [`what_counts`], and a sweep finishes the move
+//! before it deletes anything.
 
 use super::{
     CLAIMED_FOR_PURGE_MS, CLEARED_MS, NEVER_MS, ReverseMarker, Twin, create_due, drop_replaced_due, due_key,
@@ -114,6 +119,43 @@ pub(crate) async fn move_deadline(
         Conflict,
         "{}: kept changing while it was being moved, try again",
         hashed.key
+    )
+}
+
+/// What the deadline of `name` is, for `marker` from its record. If that is a copy, it only
+/// is what it says while the original is as it was copied, or out of the way.
+pub(super) async fn what_counts(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    name: &str,
+    mut marker: ReverseMarker,
+) -> Result<ReverseMarker> {
+    let prefix = expiry_at_prefix(collection);
+    let [usual, hashed] = [Layout::Usual, Layout::Hashed].map(|layout| RecordKey::new(&prefix, name, layout));
+    for _ in 0..MAX_UPDATE_ATTEMPTS {
+        let Some(Twin::CopyOf(copied)) = &marker.twin else {
+            return Ok(marker);
+        };
+        match get_record::<ReverseMarker>(backend, &hashed.key, cipher).await? {
+            Some((original, etag)) if etag == *copied || original.twin == Some(Twin::Moved) => return Ok(marker),
+            Some((original, _)) => return Ok(original),
+            None => {}
+        }
+        // Cancelled, unless the move was finished since the copy was read.
+        let cancelled = ReverseMarker {
+            expires_at_ms: CLEARED_MS,
+            ..Default::default()
+        };
+        match get_record::<ReverseMarker>(backend, &usual.key, cipher).await? {
+            Some((now, _)) if now.twin != marker.twin => marker = now,
+            _ => return Ok(cancelled),
+        }
+    }
+    crate::error::fail!(
+        Conflict,
+        "{}: kept changing while it was being read, try again",
+        usual.key
     )
 }
 

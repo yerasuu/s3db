@@ -47,6 +47,13 @@
   or archived. Until now such a delete only counted in `tombstones_retried`, sweep after sweep, and nothing in the
   report said why.
 
+### Expiry
+
+- An expiry cancelled or changed exactly while `compat::apply` with `Step::MoveTimes` copied it no longer comes back if
+  that run died right after the copy. `expiry_of` went on giving the old deadline, and `expire_due` could delete the
+  entry when it came. Now `expiry_of` and backups ignore such a copy, and `expire_due` finishes the move before it
+  decides. Copies that earlier runs left are covered too.
+
 ### REST browser
 
 - `GET /collections` no longer lists index roots such as `users.index`: names ending in `.index` with no

@@ -59,6 +59,7 @@
 mod move_deadline;
 
 pub(crate) use move_deadline::move_deadline;
+use move_deadline::what_counts;
 
 use crate::backend::{Backend, Cas, delete_marking, is_permanent};
 use crate::cipher::Cipher;
@@ -625,7 +626,8 @@ impl Deadline {
 
 /// `name`'s current deadline, or `None` if it has none. One `get`, and one more while a
 /// sweep is deleting the entry, or a few if that sweep is one of v0.6.3 or older, or if
-/// v0.7.1 was told that the entry never expires.
+/// v0.7.1 was told that the entry never expires, or if [`crate::compat::Step::MoveTimes`] is
+/// at it or died there.
 ///
 /// While a sweep is deleting the entry this is still the deadline that has passed,
 /// or [`UNIX_EPOCH`] if the sweep is one of v0.7.1 or older, which didn't store it.
@@ -648,6 +650,7 @@ pub async fn expiry_of(
     if etag.is_none() {
         return Ok(None);
     }
+    let marker = what_counts(backend, cipher, collection, name, marker).await?;
     Ok(match Deadline::of(backend, cipher, collection, name, &marker).await? {
         Deadline::None => None,
         Deadline::At(expires_at_ms) => UNIX_EPOCH.checked_add(Duration::from_millis(expires_at_ms)),
@@ -668,6 +671,7 @@ pub(crate) async fn expiry_to_back_up(
     if etag.is_none() {
         return Ok(None);
     }
+    let marker = what_counts(backend, cipher, collection, name, marker).await?;
     Ok(match Deadline::of(backend, cipher, collection, name, &marker).await? {
         Deadline::None => None,
         Deadline::At(expires_at_ms) => Some(ExpiryAt { expires_at_ms }),
@@ -1167,11 +1171,20 @@ async fn expire_one(
     let name = due.name.as_str();
     let entry_key = collection.key(name)?;
     let Found {
-        at: reverse,
+        at: mut reverse,
         sealed,
         etag,
     } = find_deadline(backend, collection, name, Read::Uncached).await?;
-    let (current, etag) = open_record::<ReverseMarker>(&reverse.key, (sealed, etag), cipher)?;
+    let (mut current, mut etag) = open_record::<ReverseMarker>(&reverse.key, (sealed, etag), cipher)?;
+    if matches!(current.twin, Some(Twin::CopyOf(_))) {
+        // What it was copied from may have been cancelled or changed since. Only looking
+        // would not do: a call that found that one before the copy was there can still
+        // cancel it, and the claim below is on the copy.
+        move_deadline(backend, cipher, collection, name).await?;
+        let found = find_deadline(backend, collection, name, Read::Uncached).await?;
+        reverse = found.at;
+        (current, etag) = open_record::<ReverseMarker>(&reverse.key, (found.sealed, found.etag), cipher)?;
+    }
     let Some(etag) = etag else {
         // Cleared, or never existed.
         return due
