@@ -53,5 +53,7 @@ The enum is `#[non_exhaustive]`.
 ## Error text is sensitive
 
 Errors and reports quote entry names and object keys, and under `Segment::Raw` or `Base64` an index key holds the
-indexed value. Don't log them or show them to clients if those are private. The library's own log lines (through
+indexed value (Base64 is reversible), and a rejected name or value may be quoted as it was given. This is on purpose,
+so that a failure says what it is about. Don't log them or show them to whoever made a request if those are private.
+The library's own log lines (through
 `tracing`) leave names out above debug level; the `s3db::detail` target has the whole error at debug level.

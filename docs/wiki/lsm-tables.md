@@ -37,7 +37,9 @@ table.release_lease().await;
 
 - `WriterAccess::Leased` takes a lease in the bucket, which keeps a second writer out across machines. Give each
   process its own holder id. Expiry goes by each machine's clock, so a wrong one can let a second writer in early.
-- `WriterAccess::SingleProcess` is for a table no other process ever writes.
+- `WriterAccess::SingleProcess` is for a table no other process ever writes, and needs no renewal. Opening with it
+  fails while the table has a live lease, or one that can't be read. It doesn't keep a later writer out.
+- Every other process reads through `Table::open_read_only`.
 - Clocks never decide which row is newer. Opening a table stores its writer in the manifest, with a conditional write,
   and from then on the store accepts no flush or compaction of an earlier one. That writer keeps acknowledging rows
   into its own log until its next `flush`, `compact` or `renew_lease`, which fails with `ErrorKind::Conflict`. The rows
@@ -85,8 +87,11 @@ produce again, or can afford to lose since the last flush.
 
   | `ErrorKind::of(&error)` | The write |
   |---|---|
-  | `Unconfirmed` | May be in the bucket already, or get there later: it is in the local log, this handle reads it, and the next write, `flush` or `tick` that works publishes it. Writing it again is safe if nobody has written that key since |
-  | Any other | Won't be published. Refused before it was logged, or (`Conflict`) another writer has the table and it is only in this one's log, for `Table::read_log` |
+  | `Unconfirmed` | May be in the bucket already, or get there later: it is in the local log, this handle reads it, and
+  the next write, `flush` or `tick` that works publishes it. Writing it again is safe if nobody has written that key
+  since |
+  | Any other | Won't be published. Refused before it was logged, or (`Conflict`) another writer has the table and it
+  is only in this one's log, for `Table::read_log` |
 
 - A write dropped halfway, by a timeout say, is like an `Unconfirmed` one.
 - A handle reads its own writes from the moment they are logged, before they are published.
@@ -143,13 +148,49 @@ by_status.table().flush().await?;
 
 ## The local log
 
-- Flush before moving a table to another machine. Once another writer has opened the table, `Table::open` refuses a
-  log with unflushed rows. `Table::read_log(&config)` returns them; compare before writing them again, then delete
-  the log files yourself.
-- A log that lost acknowledged records is refused. `TableConfig::accepting_lost_records` opens one that lost them at
-  its end; `Table::salvage_log` recovers around damage in the middle. Treat salvaged rows as possibly stale.
-- The log takes one handle at a time (advisory lock `<wal_path>.lock`; keep it). Filesystems without file locks have
-  no such protection.
-- Before [forgetting an encryption key](encryption-and-key-rotation.md#key-rotation), flush every table.
+Flush before handing a table over to another machine. A log left with unflushed rows is refused at `Table::open` once
+another writer has opened the table, because replaying it would put those rows over newer ones; move the file away to
+open the table without them.
+
+`Table::read_log(&config)` returns those rows without changing the log, once no handle has it open. Nothing says
+whether they are newer than the table's, so compare before writing them again:
+
+```rust
+let log = Table::read_log(&old_config).await?;
+if log.missing_records > 0 {
+    // The file lost that many acknowledged writes at its end: these rows may be out of date.
+}
+// `log.unreadable_bytes` alone is a write that a crash interrupted, which nobody was told had landed.
+let mut conflicts = Vec::new();
+for (key, value) in log.rows {
+    match (table.get(&key).await?, value) {
+        (None, MemValue::Put(bytes)) => table.put(key, bytes).await?,
+        (None, _) => {} // deleted, and the table doesn't have it
+        // An older value that this one replaces, or one written since: yours to decide.
+        (Some(current), value) => conflicts.push((key, current, value)),
+    }
+}
+table.flush().await?;
+```
+
+A key the table doesn't have may also have been deleted since. The library never removes a refused log: delete
+`wal_path` and `<wal_path>.rotating`, if there is one, when you no longer need them. Read it before `forget_key` drops
+the key it was written under. A log damaged before its end is an `ErrorKind::Corrupt` and returns nothing.
+`Table::salvage_log(&config)` is for that one: it returns the rows around the damage, and in `gaps` every place where
+something is missing, with how many acknowledged writes were there if the log says. Any of its rows may be older than
+one lost in a gap, so none should go back into the table unchecked. A log that has only lost acknowledged records at
+its end can also be opened as it is, with `TableConfig::accept_lost_records` (`accepting_lost_records()`, off by
+default): for a disk that confirms writes it doesn't keep.
+
+The log counts its records, so `Table::open` refuses one that lost acknowledged writes, wherever it was cut. Not
+noticed: the loss of only the last write when the power also went right after it, a log emptied, deleted or cut within
+its first bytes, and an older copy of the whole file. A log begun by v0.7.x or older has no count until the next flush.
+
+The WAL takes one writable handle at a time: a second `Table::open` on the same `wal_path`, in this process or another,
+fails until the first is dropped. The lock is an advisory one on a `<wal_path>.lock` file, which is left in place on
+purpose; do not delete it while the table is open. On a filesystem without file locks the table opens anyway, with a
+warning and without this check.
+
+Before [forgetting an encryption key](encryption-and-key-rotation.md#key-rotation), flush every table.
 
 `BackendRegistry` and `TableLocation` route tables to different backends; see the `lsm` rustdoc.

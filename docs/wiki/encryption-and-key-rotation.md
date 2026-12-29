@@ -28,7 +28,9 @@ let cipher = open_cipher(b, "second passphrase").await?;          // never creat
   undetected.
 - `change_passphrase` doesn't revoke a leaked passphrase: an old copy of `.conf/encryption.json` still unwraps the
   same data key. Use key rotation for that.
-- Passphrases are **not Unicode-normalised**. Normalise non-ASCII ones yourself, always the same way.
+- Passphrases are **not Unicode-normalised**: see [passphrases](#passphrases).
+- The fingerprint isn't secret and survives `change_passphrase`.
+- A pin doesn't detect older versions of individual objects being served.
 - A bucket that already has objects is refused unless you pass `BootstrapPolicy::AllowNonEmptyBucket` to
   `get_or_create_cipher_with_policy`.
 
@@ -44,22 +46,79 @@ let cipher = get_or_create_cipher_for(b, mode, "second passphrase").await?;
 `Disabled` stores plaintext with no tamper detection. It can't be turned on later in place; copy into a new bucket, as
 the `bootstrap` rustdoc describes. Each object records its algorithm, so a bucket can hold both.
 
-**AES-256-GCM limit:** one key must not seal more than 2^32 times. The count is per process and starts at zero; carry
-it over with `Cipher::nonces_issued` and `seed_nonces_issued`, adding up all writers, or stay with the default.
+**AES-256-GCM has a limit on seals per key**: see [the nonce limit](#aes-256-gcm-nonce-limit).
+
+The `bootstrap` and `cipher` rustdoc describe the framing, and how the algorithm can change without re-sealing
+everything.
 
 Compression is off for entries, blobs and streams; LSM blocks may be compressed.
 
+## Passphrases
+
+A passphrase is used as the UTF-8 bytes given: nothing is trimmed and **no Unicode normalisation** is applied. Text with
+non-ASCII characters can be written in more than one way that looks the same (`é` as one code point, or as `e` and a
+combining accent), and those derive different keys, so a passphrase typed on another system may not open the bucket.
+Normalise it, to NFC or NFKC, before every call that takes one, always the same way. For a bucket already created, the
+bytes used then are the passphrase. To move to the normalised form, call `bootstrap::change_passphrase` with the old
+bytes as the current passphrase. With a keyring, `rotate` to the normalised one; the old bytes stay needed, as the
+retired key's passphrase, until `reencrypt` and `forget_key` have removed that key.
+
+## AES-256-GCM nonce limit
+
+This only concerns AES-256-GCM. Its 96-bit nonce is random, so one key must not seal more than **2^32** (4,294,967,296)
+times; the default XChaCha20-Poly1305 has a 192-bit nonce and no limit is applied to it. A `Cipher` refuses to seal past
+2^32, but the count lives in memory: its clones share it, while every process, every restart and every `Cipher` built
+anew (another `get_or_create_cipher` or `KeyRing`) starts at zero. N writers can therefore seal N times as much under
+the same data key without any of them noticing. Every seal counts, among them each write attempt, the two that
+archiving a replaced value takes, each 4 MiB chunk of a
+stream and each LSM log record.
+
+To bound the total, persist `Cipher::nonces_issued` and restore it with `Cipher::seed_nonces_issued` before sealing
+anything, adding up all writers. Otherwise, if you can't estimate that the total stays far below the limit, use the
+default algorithm. `change_passphrase` keeps the data key, so it does not reset the total; a new data key does.
+
 ## What stays visible
 
-Whoever can list or write the bucket still:
+Values are encrypted and authenticated. The storage provider, or anyone who can access the bucket, still:
 
-- sees object names, prefixes, entry and member names, sizes, times, expiry deadlines and LSM table names;
-- sees indexed values under `Segment::Raw` or `Base64`, and value-sharing under `Hashed`
-  ([indexes](queries-and-indexes.md#hashed-indexes));
-- can delete or hide objects, or put back an older version of one, without detection.
+- **sees** object names, prefixes, entry and member names, indexed values, sizes, timestamps, expiry deadlines and LSM
+  table names;
+- can **delete** objects, hide them from listings, or put back an **older version** of one, without being detected;
+- can **empty the bucket**, which `get_or_create_cipher` then initializes again as a new one, with no error.
 
-Some bookkeeping keys carry a plain SHA-256 of a name, which anyone who guesses the name can confirm. See the
-[bucket layout](bucket-layout.md). Put nothing secret in a name, a prefix or an unhashed index value.
+Object keys are stored as they are, so listing the bucket shows:
+
+| Keys | What they show |
+|---|---|
+| `<prefix>/<name>.json` | collection prefix and entry name; blobs alike |
+| `<prefix>/.history/<name>/…`, `.created/` | which entries have archived versions or were created |
+| `<prefix>/.created/.by-hash/<hash>.json`, `.expiry-at/.by-hash/…` | the same as without the hash, but not the name: only for names with no room for `.json` after them, or on the `files` engine for one of two such as `a` and `a.json/b`, and a plain SHA-256 as below |
+| `<prefix>/.deleted/.by-hash/<hash>/<time>-<random>.json` | how many entries were deleted and when. The hash is a plain SHA-256 of the name: anyone who guesses the name can confirm it |
+| `<prefix>/.rewrites/<time>.json`, `.rewrites/pruned.json` | when a migration ran and roughly how many entries it rewrote |
+| `<prefix>/.expiry-at/<name>.json` | which entries expire, or did |
+| `<prefix>/.expiry/<deadline>/.by-hash/<hash>-<id>.json` | when they do. The hash is a plain SHA-256 of the name |
+| `<root>/<kind>/<value>.json` | each value in a `SecondaryIndex` or `ShardedIndex` (the latter under a shard directory) |
+| `<root>/<kind>/<value>/<member>.json` | every value of a `MultiIndex` with all its members: who is in which group |
+| `<root>/<kind>/.h1/<hash>.json`, `.h1/<hash>/<member>.json` | with `Segment::Hashed`: how many values an index has, which members share one and how many, but not the values |
+| `<prefix>/.parts/<name>/<time>-<random>/<part>` | when a blob was written and how many parts it has |
+| `<table>/sst/<time>-<random>.sst` | LSM table names and when each SSTable was written |
+| `.conf/reencrypted/<time>.json`, `.conf/reencrypted/pruned.json` | when `reencrypt` ran and roughly how many entries it rewrote |
+| `.conf/backups/<id>/…` | backup ids and, again, the prefixes and names they hold. A name with no room for `.json` after it, or on the `files` engine one of two such as `a` and `a.json/b`, is only there as its plain SHA-256, blobs included, except in `.history/` |
+| `.conf/txn-update/.locks/<key>.json` | which keys a transaction holds, including one a crash left locked |
+
+`Segment::Raw` is the value itself and `Segment::Base64` is reversible encoding, not a hash: neither hides the value,
+so an index on e-mail addresses lists every address. `#[derive(Entity)]` uses `Raw` unless told otherwise.
+`Segment::Hashed` keeps the values out of the names: see [hashed indexes](queries-and-indexes.md#hashed-indexes) for
+what it still leaves visible. The formats of the keys are in the [bucket layout](bucket-layout.md).
+
+Sizes are close to exact, but for hashed index entries. Entries, index values and blob parts are not compressed: a
+sealed object is the length of its MessagePack form plus 41 bytes. LSM blocks may be compressed, and an SSTable shows
+how many blocks it has and how long each is; row keys and values are sealed. Each sealed object also says in the clear
+which algorithm sealed it and whether it was compressed. `.conf/encryption.json` is not encrypted: salts, wrapped keys
+and, for a keyring, key ids and when each was retired. The provider also sees every request, so it knows which objects
+are read and written, and when.
+
+Put nothing secret in a name, a prefix, a member, or an index value that isn't hashed.
 
 ## Key rotation
 
@@ -98,6 +157,17 @@ The steps, in order:
 5. `forget_key`. It refuses while an object, a queued or set-aside write, or an unreadable spool file may still need
    the key. On MinIO it always refuses, because its listings can leave out an entry that needs the key: see
    [MinIO and RustFS](configuration-and-backends.md#minio-and-rustfs-through-s3).
+
+More on the spool and on failures:
+
+- `reencrypt` and `forget_key` look at the writes the spool of the backend you pass has set aside; their reports count
+  the ones still queued, and `forget_key` refuses while there are any. It also refuses while a file of that spool can't
+  be looked into, because another process has it open or it changed less than a minute ago (`unseen_files` in the
+  reports): stop the processes that share the directory first. Other spools' local files aren't covered.
+- If you wrap the stack in a `Backend` of your own, forward `Backend::as_spool` in it, or that spool goes unnoticed.
+- A log of an LSM table that no longer opens can be read with `Table::read_log`; do it before `forget_key` drops the
+  key it was written under.
+- A `rotate`, `forget_key` or `change_passphrase` that returns an error is never applied later by the spool.
 
 Losing a key that something still needs loses that data for good; `forget_key_unchecked` skips every check.
 

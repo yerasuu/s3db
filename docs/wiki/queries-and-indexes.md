@@ -107,7 +107,7 @@ hot.release(b, &cipher, "evt-1").await?;
 ```
 
 Rebalancing works on every built-in driver; a `Backend` of your own needs `delete_cas` for it. Behind a cache, `resolve`
-can lag another process by up to the cache TTL.
+can lag another process by up to the cache TTL; claims and releases read past the cache.
 
 ## Range queries
 
@@ -120,33 +120,113 @@ let range: Vec<(String, Pointer)> = BY_EMAIL.resolve_range(b, &cipher, "a", "c")
 
 ## Hashed indexes
 
-With `Segment::Hashed` the object name is an HMAC of the value under a per-bucket secret kept at
-`.conf/index-hash.json`. It hides the values; it does **not** hide which entries share a value, how many values or
-members there are, or member names.
+`Segment::Hashed` names each entry by a keyed hash of its value (HMAC-SHA256, 43 characters whatever the value's
+length) under a secret of the bucket, the `IndexHasher`, kept sealed at `.conf/index-hash.json`:
 
 ```rust
-use s3db::IndexHasher;
-
-let hasher = IndexHasher::get_or_create(b, &cipher).await?; // when setting the bucket up
+let hasher = IndexHasher::get_or_create(b, &cipher).await?; // setting the bucket up
 let hasher = IndexHasher::open(b, &cipher).await?;          // every later start: never creates one
 let by_email = SecondaryIndex::new("users.index", "email", Segment::Hashed(hasher.clone()));
 ```
 
-**Keep a copy of `.conf/index-hash.json`** (a new one after each rotation or rehash): backups don't include it, and
-without it no hashed entry can be found.
+With `#[entity(index(segment = "hashed"))]` the generated methods take the hasher after the cipher
+(`user.claim_email(b, &cipher, &hasher)`), and `User::email_index(&hasher)` takes the place of `EMAIL_INDEX`.
+What it does not hide:
 
-To convert an index that already has entries, stop its writers, then:
+- that two entries of one index have the same value, how many values there are and how many members each has: enough
+  to recognise the values of a field that has few of them, such as a state or a role;
+- member names and entry names, and when each entry was written, which ties a hash to the entry written with it;
+- the hash of a value to whoever can make the application index one of their choice and watch the bucket;
+- roughly how long a value is: the entry holds it, padded to a multiple of 256 bytes, so the size shows how many of
+  those blocks it takes;
+- anything to whoever holds the data key, since the secret and the values are sealed under it. After a data key leaked,
+  rotate it and then replace the secret, as below.
+
+A hashed index has no `resolve_range`. A passphrase change doesn't touch the secret, and after a key rotation
+`reencrypt` writes it again under the new key. A backup doesn't include it, as it doesn't include indexes. Without it
+no hashed entry can be found, so keep a copy of that object, and a new one after each rehash or key
+rotation. If it goes missing, both `IndexHasher::open` and `get_or_create` fail rather than use another one over the
+entries there are: put the copy back.
+With no copy every hashed index is lost: stop the writers, delete everything under the `.h1/` and `.h1-<n>/` directories
+of every index, call `get_or_create`, and make the indexes again with `reindex`.
+
+An index that already has entries moves in two steps, with its writers stopped: `copy_to_hashed`, on the hashed
+`SecondaryIndex` or `MultiIndex`, copies every entry to its hashed name, and once the application reads the hashed
+index, `clear_unhashed` deletes the old ones that have their copy. Both can be run again after an interruption.
 
 ```rust
+let by_email = SecondaryIndex::new("users.index", "email", Segment::Hashed(hasher));
 // The segment the entries have now, and a value one of them is known to have.
-let report = by_email.copy_to_hashed(b, &cipher, Segment::Raw, "alice@example.org").await?;
-assert!(report.is_complete());
-// Once the application reads the hashed index and you have checked several lookups:
-let report = by_email.clear_unhashed(b, &cipher, Segment::Raw, "alice@example.org").await?;
+let report = by_email.copy_to_hashed(b, &cipher, Segment::Raw, "ana@example.org").await?;
+// Later, with the same two:
+let report = by_email.clear_unhashed(b, &cipher, Segment::Raw, "ana@example.org").await?;
 ```
 
-`clear_unhashed` can't be undone. Replacing the secret after a leak (`IndexHasher::begin_rehash`, `rehash` on every
-index, `complete_rehash`, `clear_unhashed`) is described step by step in the `index_hash::rehash` rustdoc.
+Nothing stored says how the names were made, and with the wrong segment every value would be hashed wrong and every
+lookup would miss. So the copy is refused, with nothing written, unless the entry of the known value is found under the
+name that segment gives it. Take the value from the application's data, not from a listing, which shows names and not
+values. The entries of `claim_once_typed` are base64 whatever the segment: pass `Segment::Base64` and the typed value.
+The copy also refuses `Segment::Raw` when every name is one `Segment::Base64` could have given; an index whose values
+really look like that is made again with `reindex`. One under `Segment::Raw` that mixes typed keys and text takes two
+copies, since a name doesn't say which it is and neither copy can tell: from `Segment::Raw` with a text as the known
+value, and from `Segment::Base64` with a typed key. The second reports as `skipped` the texts that aren't base64.
+
+The copy leaves the old entries as they were. Before `clear_unhashed`, which can't be undone, check that:
+
+1. the report `is_complete()` and `checked` is about the number of entries the index should have;
+2. the hashed index resolves several values taken from the application's data (`resolve`, `resolve_typed`, or `members`
+   for a `MultiIndex`), of each kind it holds, and gives for each what the old index does.
+
+If a lookup misses, don't clear: the old index is intact, and what the copy made is all under `<root>/<kind>/.h1/`
+(`.h1-<n>/` after a rehash). Make the hashed index with `reindex` instead, once that directory is emptied.
+
+`clear_unhashed` deletes nothing unless the hashed index has the known value, and then only the entries whose value it
+has with the same stored for it. The others are left and listed in the report: `missing` (never copied, or released
+since), `conflicts` (it has the value with something else) and `skipped` (not entries of this index, or they don't open,
+or their name doesn't say which value it is). Don't run the copy again for a value released since, which would bring it
+back. Once you know that none is needed, pass the lists to `Backend::delete_many`.
+
+Under `Segment::Raw`, a name that is also valid base64, as every UUID and most hexadecimal digests are, can be a text
+or a typed key. In a `SecondaryIndex` it is deleted only if the hashed index has both, as after the two copies above,
+and is `skipped` otherwise. If nothing was ever claimed in the index with `claim_once_typed`, say so by calling
+`clear_unhashed_untyped` instead, which deletes those too once the hashed index has them.
+
+An old entry that a writer changes while it is being cleared is compared again and not lost.
+
+After a rehash, each old entry is compared with the new one by the value it holds; `from` doesn't matter for them. Those
+without their value (see below) are deleted when the new index has at least as many entries that hold the same, and
+otherwise all of those are listed in `missing`. Equal counts don't prove that the values are the same ones, so resolve
+several first. Clear before the writers are back if you can: what they release or change is reported from then on.
+`clear_unhashed` refuses to start while a rehash is under way, and leaves alone the entries of one that begins, or even
+ends, while it runs.
+
+A hashed entry holds its value inside the sealed object, which `index_hash::HashedEntry::parse` tells apart from what
+was stored for it. Entries of a 0.8.0 build from before that don't have it, nor do those written with `put_json` or
+`TxnOp::create` at the index's `key`: use `claim_op`, `add_op` or `put_op` of the index in a transaction instead. They
+resolve like any other. `reindex`, `copy_to_hashed` or writing them again through the index gives them their value, and
+`compat::check` with `sealed_formats` reports them as `Issue::HashedWithoutValue`.
+
+A new secret moves the entries by itself, those that no collection can give back included. With the writers stopped:
+
+```rust
+let next = IndexHasher::begin_rehash(b, &cipher).await?;
+// The same for every hashed index: nothing in the bucket says which there are.
+let by_email = SecondaryIndex::new("users.index", "email", Segment::Hashed(next.clone()));
+let report = by_email.rehash(b, &cipher).await?;
+// Once every index was moved and each report `is_complete()`:
+let hasher = IndexHasher::complete_rehash(b, &cipher, &next).await?;
+// The entries of the old secret:
+let report = by_email.clear_unhashed(b, &cipher, Segment::Raw, "ana@example.org").await?;
+```
+
+Until `complete_rehash` the old entries go on answering and nothing has changed for readers, so an interrupted rehash is
+simply run again. `complete_rehash` and `abandon_rehash` take the hasher so as never to end a rehash that somebody else
+began. What can't be moved is listed and stays where it is: `without_value` has to be claimed again, with `reindex` or
+your own claims, in the index of the new secret before completing. The `index_hash::rehash` module docs have all the
+steps.
+
+To move from the names in the clear, a `ShardedIndex` is made again with `reindex` instead, then `clear_unhashed`. The
+old names stay in the provider's logs and in the old versions of a versioned bucket.
 
 ## Rebuilding indexes
 

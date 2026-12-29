@@ -25,7 +25,8 @@ Included: live entries, archived versions, creation times, expiry deadlines, tom
 
 **Not included:** indexes, LSM tables, singletons and other raw objects, `.conf/encryption.json`,
 `.conf/index-hash.json`. It is not a point-in-time backup: entries may be from different instants of the run. A
-finished backup id is never written again; several collections may share one.
+finished backup id is never written again; several collections may share one. `backup_collection` refuses to copy a
+version whose archive time is damaged: delete the object its error names.
 
 ## Restore
 
@@ -45,8 +46,11 @@ let report = restore_collection(
 - A destination that has entries is refused unless `OnExisting::Overwrite`, which writes over same-named entries
   without archiving them and leaves the others.
 - **Keep writers out until it returns.** An interrupted restore continues when run again;
-  `abandon_restore` gives it up, leaving the collection half restored.
-- Then [rebuild the indexes](queries-and-indexes.md#rebuilding-indexes) before letting writers back.
+  `abandon_restore` gives it up, leaving the collection half restored, so that another backup can be restored over it
+  (for when its backup is damaged by then). A version whose archive time is damaged in the backup comes back without it.
+- Then [rebuild the indexes](queries-and-indexes.md#rebuilding-indexes) before letting writers back, and until then
+  lookups by an indexed value find nothing, and a unique value can be claimed by somebody else. Keep
+  `.conf/encryption.json` safe separately.
 
 ## Blobs
 
@@ -99,13 +103,15 @@ let report = migrate_history(b, &cipher, &PEOPLE, 1, "split name", split).await?
 
 - **Stop writers while it runs.** A lost race leaves the entry in `report.conflicted` and the migration unfinished;
   run it again.
-- `baseline(.., version, note)` marks a collection as already at a version without rewriting.
+- `baseline(.., version, note)` marks a collection as already at a version without rewriting. It refuses while a
+  migration is unfinished. Progress is kept in a stored cursor.
   `abandon_migration` gives up an unfinished one, leaving the collection half rewritten.
 
 ## Buckets and configs from older releases
 
 `s3db::compat` reports what older releases left in a bucket and brings it up to date. For what changed between
-versions and what to do, read [upgrading to 0.8.0](../upgrading/0.8.0.md).
+versions and what to do, read [upgrading to 0.8.0](../upgrading/0.8.0.md); for how to check and convert a bucket,
+[upgrading from older releases](upgrading-from-older-releases.md).
 
 ```rust
 use s3db::compat::{self, ApplyOptions, CheckOptions};

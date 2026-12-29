@@ -48,7 +48,7 @@ transactions, encryption, backups, the command-line tools and more.
 
 ## Security
 
-Read [what encryption does not protect](crates/s3db/README.md#what-encryption-does-not-protect) before choosing
+Read [what encryption does not protect](crates/s3db/README.md#security) before choosing
 s3db for sensitive data. To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## Design notes

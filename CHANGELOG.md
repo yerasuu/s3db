@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.8.0 - 2026-12-27
 
 Coming from 0.7.1? [Upgrading to 0.8.0](docs/upgrading/0.8.0.md) lists every breaking change, by area. From 0.6.x or
 0.7.0, start at [its section for you](docs/upgrading/0.8.0.md#coming-from-061-to-070).
@@ -615,7 +615,7 @@ These compile and then do something else. Check each one that applies.
     under `.conf/s3-delete-probe/`. If that fails, so does what needed to know, except that
     the calls that only warn go on. Other stores aren't affected, apart from those requests.
   - Not covered: keys written directly with `Backend::put_cas`, `put_json` or a
-    `WriteCoalescer`. See "Keys on MinIO and RustFS" in the README.
+    `WriteCoalescer`. See [keys on MinIO and RustFS](docs/wiki/configuration-and-backends.md#minio-and-rustfs-through-s3).
 
 - LSM tables: with two hosts whose clocks disagreed, or a lease holder whose clock was set
   back, an older row could end up over a newer one for good, with both flushes returning
@@ -803,7 +803,7 @@ These compile and then do something else. Check each one that applies.
   reply to its last delete was lost.
 - `abandon_restore` works on a store without conditional deletes (R2, MinIO). It
   always failed there, so a restore whose backup was damaged or gone could neither be
-  finished nor given up. It needs no setting.
+  finished nor given up.
 - `restore_collection` no longer fails because the backup has a damaged record of when
   a version was archived. One that opened but made no sense was only found halfway, and
   that restore could never be finished. The version now comes back without its time,
@@ -864,7 +864,8 @@ These compile and then do something else. Check each one that applies.
 - `SpooledBackend`: a write to a key that the server rejects, such as one with
   more than 255 bytes between slashes on RustFS or MinIO, is no longer queued. The
   caller got the error, but the write stayed in the spool for good, retried by
-  every `recover_pending`. Any other failed write is still queued.
+  every `recover_pending`. Other failed writes of a value are still queued; failed changes of
+  state aren't, see Security.
 - `SpooledBackend::recover_pending` sets aside a queued write that the store can
   never hold, instead of retrying it for ever or, if the key was over 1024 bytes,
   dropping it. It is moved to a JSON file in the `rejected` directory of the spool,
@@ -879,7 +880,7 @@ These compile and then do something else. Check each one that applies.
   - A blob refused for such a clash no longer comes back after the other one is deleted.
     `Blob::put` had removed its parts, but its manifest stayed queued, and
     `recover_pending` stored it: a blob that was listed and couldn't be read.
-  - Any other write below a stored object is still refused and queued: it is delivered by
+  - Any other write of a value below a stored object is still refused and queued: it is delivered by
     the first `recover_pending` after that object is deleted.
 - Those files follow a key rotation. `key_rotation::reencrypt` seals them again
   under the new data key, and `scan_key_usage` and `forget_key` check them, so a key
@@ -1170,8 +1171,7 @@ These compile and then do something else. Check each one that applies.
   the deleted value.
 
 - `gc::sweep` counts in `GcReport::tombstones_forgotten` only the tombstones it
-  removed. It also counted those whose delete was refused, as on a store without
-  conditional deletes. The refused ones are now
+  removed. It also counted those whose delete was refused. The refused ones are now
   in `tombstones_forget_failed`, with a warning in the log, and don't stop the sweep.
   Those that a later delete of the name left behind count apart, in
   `tombstones_replaced`.

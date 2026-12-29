@@ -22,7 +22,8 @@ let backend = stack.backend; // use this everywhere
 println!("{}", metrics.render_prometheus());
 ```
 
-Layers, outermost first: metrics, write spool, cache, retry, throttle with circuit breaker, driver. The spool is
+Layers, outermost first: `MeteredBackend -> SpooledBackend -> CachedBackend -> RetryBackend -> ThrottledBackend ->
+driver` (metrics, write spool, cache, retry, throttle with circuit breaker). The spool is
 added for every backend that isn't `local`, so `stack.spool` is `None` there.
 
 | `ResilienceConfig` | Default |
@@ -34,6 +35,10 @@ added for every backend that isn't `local`, so `stack.spool` is `None` there.
 | `cache` | see below |
 
 Reads, writes and listings each have their own concurrency budget and breaker. A `Cas::Conflict` is never retried.
+
+**An `Err` from a conditional write may still have been applied.** The S3/R2 driver gives `put_cas` and `delete_cas` a
+single attempt. `RetryBackend` (part of the stack above) retries and re-reads to recognise its own write; with the bare
+driver from `build_backend`, re-read before retrying.
 `MetricsRecorder` (two methods, `counter` and `gauge`) connects your own metrics system.
 
 ## Cache
@@ -49,6 +54,9 @@ It holds sealed bytes, never plaintext. **Reads can be stale across processes** 
 writes made elsewhere. A CAS write on a stale etag still conflicts, but don't decide anything (a permission check, a
 check before an unconditional delete) on a plain `get`: use `Backend::get_uncached`, `evict`, a backend without this
 cache, or `ttl_ms = 0`.
+
+**Upgrading from 0.6.3 or older with a `disk` cache:** those versions wrote their files straight into the cache `dir`.
+They are no longer removed, so delete them by hand once; the `s3db-cache-*` subdirectories are the current cache's.
 
 Two other caches, both opt-in:
 
@@ -103,6 +111,12 @@ let report: RecoveryReport = spool.recover_pending().await?;
   `Blob::put`, shard rebalancing, LSM flushes and leases, snapshot leases, `.conf/encryption.json` and
   `.conf/index-hash.json`. If one of those fails, call it again.
 - `s3`/`r2` backends may share a spool directory; any other backend needs its own.
+- A queued creation that had landed is not brought back after a `Collection::delete` as long as history still holds
+  its value, so let `GcConfig::history_max_age` outlast the time writes may stay queued.
+- While the store can't be reached an overwrite that keeps history fails before it is sent, so the spool holds nothing
+  of it; creations are still spooled.
+- The files set aside stay sealed under the data key; `key_rotation::reencrypt` moves them to a new one. The `spool`
+  rustdoc says what is in each file and what to do with it.
 - The spool affects [key rotation](encryption-and-key-rotation.md#key-rotation). See the `spool` rustdoc for the
   cases where a replay can bring back a deleted key.
 

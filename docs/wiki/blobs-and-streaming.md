@@ -31,6 +31,8 @@ PAGES.delete(b, &cipher, "home").await?;
   times, and then fails with `ErrorKind::Conflict`. The blob that was there stays whole.
 - Parts of a `put` cut off just as it replaced a blob stay until that blob is next written or deleted, and the next
   sweep removes them.
+- A blob whose manifest can't be read keeps its parts and is no error: check `is_complete()` of the `SweepReport`,
+  and its `unreadable`.
 - A blob has no history and no tombstone: `delete` is final. A `Blob::put` that fails is not spooled: call it again.
 
 ## Raw objects
@@ -49,7 +51,9 @@ let usage = count_prefix(b, "pages/").await?;                // usage.objects, u
 delete_prefix(b, "pages/").await?;                           // returns a SweepReport
 ```
 
-`get_json_uncached` reads past every cache.
+`get_json_uncached` and `object_exists` ask the store itself, past every cache. `Backend::list_page(prefix, after,
+limit)` is a portable, stateless cursor (a key, not an opaque token) that `delete_prefix`, `count_prefix` and
+everything above build on. The wire format is MessagePack, always encrypted except `.conf/encryption.json` itself.
 
 ## Streaming
 

@@ -79,6 +79,10 @@ let report = ttl::expire_due(b, &cipher, &NOTES, SystemTime::now(), &ExpiryConfi
   `ExpiryConfig::default().with_soft(false)` removes entries for good (their older history stays).
 - **A deadline belongs to the name**, not to the value: deleting or recreating an entry doesn't clear it.
 - Failures are in `report.failures`, not in the `Result`.
+- Expired entries take space until `GcConfig::history_max_age` prunes them, unless `soft` is `false`.
+- On an endpoint without conditional deletes (R2, MinIO), a name whose deadline was cancelled or carried out keeps a
+  small object under `.expiry-at/`, until it is given a deadline again. On any endpoint, a name keeps one from then on
+  if a process died while setting or cancelling its deadline and a sweep had to clean up after it.
 
 ## Garbage collection
 
@@ -91,7 +95,8 @@ assert!(report.is_complete());
 ```
 
 `sweep` retries pending deletes, removes old tombstones, prunes history past `history_max_age`, and deletes expired
-snapshot leases.
+snapshot leases. What it couldn't read or finish is no error: check `is_complete()` of each report, and
+`GcReport::unreadable`.
 
 | `GcConfig` field | Default |
 |---|---|
