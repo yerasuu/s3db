@@ -262,8 +262,8 @@ type Unreadable = BTreeMap<String, UnreadableObject>;
 /// # Errors
 ///
 /// When the store fails to list or to give something. A tombstone it doesn't give
-/// doesn't stop the rest of the sweep: the first such failure is returned once it is
-/// over.
+/// doesn't stop the rest of the sweep, nor does failing to tell whether the time of a
+/// version that is gone can go: the first such failure is returned once it is over.
 ///
 /// An object that is stored and can't be read is not an error, and doesn't stop the
 /// rest either: a damaged tombstone or entry, or a record that kept a delete from being
@@ -417,7 +417,7 @@ pub async fn sweep(
             }
             for version in history.orphan_times {
                 let id = (name.as_str(), version.as_str());
-                let forgotten = match collection.stored_times(backend, cipher, &name, &version).await {
+                let looked_at = match collection.stored_times(backend, cipher, &name, &version).await {
                     // The age is what keeps a record from the future, by the clock
                     // of another machine: a writer leaves such a one as it is.
                     // That of the live version is the next one to be moved up.
@@ -433,7 +433,10 @@ pub async fn sweep(
                             // doesn't count any.
                             Ok(forgotten) => {
                                 report.history_versions_pruned += usize::from(forgotten.is_ours);
-                                forgotten.left
+                                if let Err(error) = forgotten.left {
+                                    warn_time_left(collection, &name, &error);
+                                }
+                                Ok(())
                             }
                             Err(error) => Err(error),
                         }
@@ -451,8 +454,10 @@ pub async fn sweep(
                     }
                     Err(error) => Err(error),
                 };
-                if let Err(error) = forgotten {
+                // Unlike one that isn't removed, it may say something that has to be counted.
+                if let Err(error) = looked_at {
                     warn_time_left(collection, &name, &error);
+                    first_failure.get_or_insert(error);
                 }
             }
         }

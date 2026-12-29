@@ -64,6 +64,9 @@
   or remove the tombstone, the delete counts in `tombstones_retried` and not in `tombstones_purged_now`, and the next
   sweep records it. If a newer version of s3db has just written the tombstone, it is in `GcReport::unreadable`. If the
   store fails to give one that somebody else has just written, the sweep returns that error, once it is over.
+- With `history_max_age`, `gc::sweep` returns the error when the store fails to give the time of an archived version that
+  is already gone, or to say that the version is. The rest of the sweep still runs. Before, it only showed in the log,
+  and the report could be complete.
 
 ### Expiry
 

@@ -697,6 +697,37 @@ async fn a_time_the_store_does_not_answer_for_is_an_error() {
     assert!(time.is_err());
 }
 
+/// Unlike when the store only fails to remove it: here nothing tells what is left.
+#[tokio::test]
+async fn a_time_without_a_version_the_store_does_not_answer_for_fails_the_sweep_at_its_end() {
+    for asked in [time_key, value_key] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        let version = overwritten(backend.as_ref(), &cipher).await;
+        remove(backend.as_ref(), &value_key(&version)).await;
+        overwritten_after_a(backend.as_ref(), &cipher).await;
+        tick().await;
+
+        let asked = asked(&version);
+        backend.next(Op::Get, &asked, Fault::Fail);
+        let config = GcConfig::default().with_history_max_age(Some(Duration::ZERO));
+        let swept = sweep(backend.as_ref(), &cipher, &WIDGETS, &config).await;
+
+        assert!(
+            !backend.has_faults(),
+            "{asked}: the sweep never got to the injected fault"
+        );
+        let error = swept.expect_err("the report would say that it is complete");
+        assert!(format!("{error:#}").contains("injected"), "{error:#}");
+        assert!(exists(backend.as_ref(), &time_key(&version)).await, "{asked}");
+        let versions_of_b = WIDGETS.list_versions(backend.as_ref(), "b").await.unwrap();
+        assert!(versions_of_b.is_empty(), "{asked}: the sweep stopped halfway");
+        let next = sweep_older_than(backend.as_ref(), &cipher, Duration::ZERO).await;
+        assert!(next.is_complete(), "{asked}: {next:?}");
+        assert!(!exists(backend.as_ref(), &time_key(&version)).await, "{asked}");
+    }
+}
+
 /// The version a snapshot wants has its own time, and an older one a bad one.
 #[tokio::test]
 async fn a_snapshot_reads_past_a_damaged_time_but_not_past_a_newer_one() {
