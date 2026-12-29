@@ -4,7 +4,8 @@
 //! `fixtures/wal/generate/`: `unflushed` is a log no flush has touched,
 //! `interrupted` is what a process that died waiting for the store during a flush
 //! leaves (the log set aside and a newer one), and `after_flush` is a log that
-//! goes on from a flush, next to the bucket it flushed to. Each test works on a
+//! goes on from a flush, next to the bucket it flushed to. `clear_shape` is a
+//! sealed log that also reads as one written in the clear. Each test works on a
 //! copy.
 
 use s3db::{
@@ -219,6 +220,94 @@ async fn a_long_log_v0_3_0_left_is_refused_and_kept() {
                 }
                 assert_eq!(std::fs::read(&wal).unwrap(), whole[..len], "{context}");
             }
+        }
+    }
+}
+
+/// The sealed log whose bytes also read as records in the clear, and the rows in it.
+const CLEAR_SHAPE: &str = "v0.7.1/plain/clear_shape";
+
+fn clear_shape_rows() -> Vec<(Vec<u8>, Vec<u8>)> {
+    vec![(b"row-00".to_vec(), vec![b'x'; 217])]
+}
+
+fn clear_shape_log() -> Vec<u8> {
+    let log = std::fs::read(fixture(CLEAR_SHAPE).join("events.wal")).unwrap();
+    // A delete of a key of one byte, and the start of another record.
+    assert_eq!(log[..5], [1, 1, 0, 0, 0]);
+    assert!(log[6] < 2);
+    log
+}
+
+/// With encryption disabled only chance keeps a sealed log from reading as a
+/// clear one, so a log sealed to its end is taken for what it is.
+#[tokio::test]
+async fn a_sealed_log_that_reads_as_a_clear_one_is_recovered() {
+    clear_shape_log();
+    let dir = copy_of(CLEAR_SHAPE);
+    let contents = Table::read_log(&config(dir.path(), "plain")).await.unwrap();
+    assert_eq!((contents.unreadable_bytes, contents.missing_records), (0, 0));
+    for _ in 0..2 {
+        let table = open(dir.path(), "plain").await.unwrap();
+        assert_eq!(table.scan(None, None).await.unwrap(), clear_shape_rows());
+        table.flush().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_sealed_log_set_aside_that_reads_as_a_clear_one_is_recovered() {
+    clear_shape_log();
+    let dir = copy_of(CLEAR_SHAPE);
+    let wal = dir.path().join("events.wal");
+    std::fs::rename(&wal, dir.path().join("events.wal.rotating")).unwrap();
+    // The newer log is that of another table, but nothing binds a log to its
+    // table with encryption disabled.
+    std::fs::copy(fixture("v0.7.1/plain/unflushed").join("events.wal"), &wal).unwrap();
+    let contents = Table::read_log(&config(dir.path(), "plain")).await.unwrap();
+    assert_eq!((contents.unreadable_bytes, contents.missing_records), (0, 0));
+    for _ in 0..2 {
+        let table = open(dir.path(), "plain").await.unwrap();
+        assert_eq!(table.scan(None, None).await.unwrap(), owned(&UNFLUSHED));
+    }
+    // The older rows alone, which the newer ones replace above.
+    std::fs::remove_file(&wal).unwrap();
+    std::fs::copy(
+        fixture(CLEAR_SHAPE).join("events.wal"),
+        dir.path().join("events.wal.rotating"),
+    )
+    .unwrap();
+    let table = open(dir.path(), "plain").await.unwrap();
+    assert_eq!(table.scan(None, None).await.unwrap(), clear_shape_rows());
+}
+
+/// A crash during a later append leaves bytes over. Such a log is recovered like
+/// any other, unless it also reads as a clear one: then nothing tells which of the
+/// two it is, and refusing it keeps every row where the other choice could lose some.
+#[tokio::test]
+async fn a_torn_sealed_log_is_refused_only_if_it_reads_as_a_clear_one() {
+    let more = std::fs::read(fixture("v0.7.1/plain/unflushed").join("events.wal")).unwrap();
+    let whole = clear_shape_log();
+    for torn in [1, 3, 4, 20, 40, 51] {
+        for name in ["events.wal", "events.wal.rotating"] {
+            let context = format!("{torn} bytes over in {name}");
+            let dir = copy_of(CLEAR_SHAPE);
+            let wal = dir.path().join("events.wal");
+            std::fs::remove_file(&wal).unwrap();
+            let file = dir.path().join(name);
+
+            let mut log = whole.clone();
+            log.extend_from_slice(&more[..torn]);
+            std::fs::write(&file, &log).unwrap();
+            let error = open(dir.path(), "plain").await.map(drop).expect_err(&context);
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{context}: {error:#}");
+            assert!(format!("{error:#}").contains("in the clear"), "{context}: {error:#}");
+            assert_eq!(std::fs::read(&file).unwrap(), log, "{context}");
+
+            // The same with any other nonce.
+            log[4] = 0x5a;
+            std::fs::write(&file, &log).unwrap();
+            let table = open(dir.path(), "plain").await.expect(&context);
+            assert_eq!(table.scan(None, None).await.unwrap(), clear_shape_rows(), "{context}");
         }
     }
 }

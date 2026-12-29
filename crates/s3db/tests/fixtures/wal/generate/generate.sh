@@ -20,12 +20,12 @@ export TMPDIR="$work"
 mkdir -p "$TMPDIR"
 export CARGO_TARGET_DIR="$work/gen-target"
 
-# tag | cfg of what the release lacks | ciphers
+# tag | cfg of what the release lacks, or of a case only it writes | ciphers
 cases=(
   "v0.3.0|old_backend no_from_key no_rotation|plain"
   "v0.4.1|no_delete_cas|xchacha aes plain"
   "v0.6.3||xchacha aes plain"
-  "v0.7.1||xchacha aes plain"
+  "v0.7.1|clear_shape|xchacha aes plain"
 )
 
 for case in "${cases[@]}"; do

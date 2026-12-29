@@ -167,9 +167,14 @@ aren't affected.
 
 ### LSM tables
 
-- **A log left by v0.3.0 is refused with encryption disabled too, whatever its rows hold.** Past about 1.5 KB, a row
-  with the right bytes could be read as a sealed record, and the table opened with other rows than the ones written.
-  The log is refused with `ErrorKind::Corrupt` and kept.
+- **A log left by v0.4.0 or older is refused with encryption disabled too when a row in it passes for a sealed
+  record.** Past about 1.5 KB, a row with the right bytes could be read as one, and the table opened with other rows
+  than the ones written. The log is refused with `ErrorKind::Corrupt` and kept.
+  - Without encryption nothing in the file proves which of the two formats it has, so two cases remain. A log cut short
+    in its first write, or whose rows were made to pass for sealed records right up to its end, is still read as a
+    sealed one. And a log begun by v0.4.1 to v0.7.1 that a crash cut short can be refused, if by chance it also reads as
+    a clear one. That takes certain sizes of the first row, and with them happens to about one log in 30,000, or one in
+    256 at worst.
 
 ## v0.8.0 - 2026-12-27
 

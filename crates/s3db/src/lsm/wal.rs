@@ -451,20 +451,40 @@ pub(super) async fn check_log(path: &Path, cipher: &Cipher, aad: &str, accept_lo
 /// v0.4.0 and older wrote records without sealing them. The first bytes of one
 /// read as the length of a frame longer than a small log, so it would pass for a
 /// torn tail and be cut off with every row in it. Its rows aren't read either:
-/// nothing vouches for them. With encryption disabled a frame that opens vouches
-/// for nothing either: a row long enough can hold what passes for one, and
-/// replaying it would return rows nobody wrote.
+/// nothing vouches for them.
 fn ensure_not_in_the_clear(path: &Path, bytes: &[u8], cipher: &Cipher, aad: &str) -> Result<()> {
     crate::error::check!(
         Corrupt,
-        (cipher.mode() != EncryptionMode::Disabled
-            && next_frame(bytes).is_some_and(|frame| cipher.open(aad, frame.sealed).is_ok()))
-            || !is_cleartext_log(bytes),
+        !is_cleartext_log(bytes) || is_surely_sealed(bytes, cipher, aad),
         "WAL {} holds rows written in the clear, by s3db v0.4.0 or older: open the table with that release and \
          flush it, or move the file away to open the table without them",
         path.display()
     );
     Ok(())
+}
+
+/// Whether `log`, which reads as one in the clear, is a sealed one after all.
+///
+/// One frame that opens settles it, except with encryption disabled: there it
+/// vouches for nothing, and a clear row long enough can hold what passes for one.
+/// But with some lengths of its first record a sealed log reads as a clear one by
+/// chance too, once in 2^15 or even 2^8. So there it has to be frames right to its
+/// end, which a clear log only is if its rows were made for it.
+fn is_surely_sealed(log: &[u8], cipher: &Cipher, aad: &str) -> bool {
+    let mut rest = log;
+    while let Some(frame) = next_frame(rest) {
+        let Ok(record) = cipher.open(aad, frame.sealed) else {
+            return false;
+        };
+        if cipher.mode() != EncryptionMode::Disabled {
+            return true;
+        }
+        if parse_whole_record(&record).is_none() {
+            return false;
+        }
+        rest = &rest[frame.consumed..];
+    }
+    rest.is_empty()
 }
 
 /// Whether `log` is whole records of v0.4.0, the last one possibly cut short.

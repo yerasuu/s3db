@@ -202,6 +202,31 @@ async fn main() -> Result<()> {
         }
     }
 
+    // With encryption disabled nothing but chance keeps a sealed log from reading
+    // as a clear one. This one does: its length says "delete" and a key of one
+    // byte, and the nonce after it a second record. One log in 32768 is like that,
+    // so this takes some minutes.
+    #[cfg(clear_shape)]
+    if mode == "plain" {
+        let dir = work.join("clear_shape");
+        let log = dir.join("events.wal");
+        loop {
+            std::fs::create_dir_all(&dir)?;
+            let config = TableConfig::new(db.clone(), Cipher::disabled(), "tables/clear_shape", log.clone());
+            let table = Table::open(config).await?;
+            // A sealed length of 257.
+            put(&table, "row-00", &"x".repeat(217)).await?;
+            drop(table);
+            let bytes = std::fs::read(&log)?;
+            anyhow::ensure!(bytes[..4] == [1, 1, 0, 0], "the first frame has another length");
+            if bytes[4] == 0 && bytes[6] < 2 {
+                break;
+            }
+            std::fs::remove_dir_all(&dir)?;
+        }
+        keep_log(&dir, &out.join("clear_shape"))?;
+    }
+
     // Releases before v0.4.0 kept one log and never set it aside.
     #[cfg(not(no_rotation))]
     {
