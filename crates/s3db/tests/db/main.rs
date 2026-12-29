@@ -3,4 +3,5 @@
 
 mod open;
 mod open_faults;
+mod rotation;
 mod store;

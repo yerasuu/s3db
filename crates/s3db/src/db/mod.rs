@@ -24,6 +24,7 @@
 
 mod format;
 mod keys;
+mod presence;
 
 use crate::backend::Backend;
 use crate::cipher::Cipher;
@@ -31,6 +32,7 @@ use crate::error::check;
 use anyhow::Result;
 use format::{Id, Place};
 use keys::Root;
+pub(crate) use presence::refuse_databases;
 use std::sync::Arc;
 
 /// What is decided when a database is created, and stored in it: every process that opens

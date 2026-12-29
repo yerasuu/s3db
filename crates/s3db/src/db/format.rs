@@ -9,12 +9,12 @@ use crate::error::{ErrorKind, check, fail};
 use crate::msgpack;
 use crate::resilience::{full_jitter_backoff, in_doubt};
 use anyhow::{Context, Result};
-use serde::de::Visitor;
+use serde::de::{IgnoredAny, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::time::Duration;
 
 const VERSION: u32 = 1;
-const FIRST_LSN: u64 = 1;
+pub(super) const FIRST_LSN: u64 = 1;
 const MAX_TURNS: u32 = 8;
 /// Doubled up to 3.2 s by the last wait.
 const BASE_BACKOFF: Duration = Duration::from_millis(50);
@@ -109,6 +109,17 @@ impl Format {
         );
         Ok(stored)
     }
+}
+
+/// Whether `sealed`, stored at `key`, may be the `FORMAT` of a database: also one of a newer
+/// version, or that can't be read. `false` only for what certainly is something else, as an
+/// entry called `FORMAT` of a collection that adds nothing to its names.
+pub(super) fn may_be_format(key: &str, sealed: &[u8], cipher: &Cipher) -> bool {
+    let Ok(plain) = cipher.open(key, sealed) else {
+        return true;
+    };
+    // Without encryption, damage opens as well, and an entry is always a whole value.
+    decode::<AnyFormat>(key, &plain).is_ok() || decode::<IgnoredAny>(key, &plain).is_err()
 }
 
 fn decode<T: serde::de::DeserializeOwned>(key: &str, plain: &[u8]) -> Result<T> {

@@ -6,6 +6,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
 use crate::collection::{MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone, UPDATE_BASE_BACKOFF};
+use crate::db::refuse_databases;
 use crate::local::is_unnumbered;
 use crate::lsm::LeaseRecord;
 use crate::migrate::rewrites::prune::prune_reencrypted;
@@ -151,6 +152,12 @@ impl ReencryptReport {
 /// replaces a newer one. To them it is one more writer, and an operation that
 /// was in the middle of a read-modify-write may see a conflict.
 ///
+/// **It refuses a bucket that holds a database of [`crate::db`]**, at any root, before
+/// changing any object, with [`ErrorKind::Refused`](crate::ErrorKind::Refused): sealing the
+/// records of its log again in place would break it. So too with what is left of one, and
+/// with an object named `FORMAT` that no key in the ring opens, which may be of one. Keys
+/// can't be rotated in such a bucket yet.
+///
 /// An object that the store leaves out of its listings isn't seen, nor in the report. On
 /// a store that does that ([`Backend::hides_nested_keys`]) a warning is logged.
 ///
@@ -236,6 +243,8 @@ pub async fn reencrypt(backend: &dyn Backend, ring: &KeyRing, max_object_bytes: 
 /// here too. Of the queued writes only those in an older format count, and the spool
 /// files that can't be read or looked into, which may hold some.
 ///
+/// Refuses a bucket with a database of [`crate::db`] too, and for the same reason.
+///
 /// Objects in a current format are only read, and those that `cipher` can't
 /// open aren't reported unless they are in an older format. One that the store
 /// can't give always is, as its format can't be told.
@@ -256,16 +265,16 @@ async fn go_over_and_queue(
     max_object_bytes: u64,
     counts: Counts<'_>,
 ) -> Result<ReencryptReport> {
-    warn_if_hidden(backend, "this rewrite").await;
+    let may_hide = warn_if_hidden(backend, "this rewrite").await;
     // Before listing: one delivered from then on isn't in the list.
     let mut queued = queue::look_for(backend, counts).await?;
-    let mut report = go_over(backend, target, cipher, max_object_bytes).await?;
+    let mut report = go_over(backend, target, cipher, max_object_bytes, may_hide).await?;
     // As in `usage`, and for the same reason only once.
     if queued.files.is_empty() && !queued.not_seen.is_empty() {
         let later = queue::look_for(backend, counts).await?;
         if later.files.is_empty() && queued.may_have_landed(&later) {
             let earlier = report;
-            report = go_over(backend, target, cipher, max_object_bytes).await?;
+            report = go_over(backend, target, cipher, max_object_bytes, may_hide).await?;
             report.rewritten += earlier.rewritten;
             report.set_aside_rewritten += earlier.set_aside_rewritten;
         }
@@ -283,9 +292,12 @@ async fn go_over(
     target: Target<'_>,
     cipher: &Cipher,
     max_object_bytes: u64,
+    may_hide: bool,
 ) -> Result<ReencryptReport> {
     let listed_at_ms = now_ms();
     let objects = backend.list_prefix("").await?;
+    // Before anything that writes or deletes, `prune_reencrypted` included.
+    refuse_databases(backend, cipher, &objects, may_hide).await?;
     let mut rewrites = Rewrites::default();
     let held = Held::find(backend, cipher, &objects, &mut rewrites).await?;
     prune_reencrypted(backend, cipher, listed_at_ms, held.oldest_owed_ms).await;

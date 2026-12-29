@@ -61,6 +61,9 @@ pub enum Step {
     /// the queue with [`crate::SpooledBackend::recover_pending`] and run this again. So are the
     /// files that can't be looked into, because another process has them open or they
     /// changed less than a minute ago.
+    ///
+    /// It fails, without changing any object, in a bucket that holds a database of
+    /// [`crate::db`], as [`crate::key_rotation::reencrypt`] does.
     ResealOlderFormats,
     /// Deletes the records under `.conf/wal/`. Needs
     /// [`ApplyOptions::allow_delete`].

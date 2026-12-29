@@ -1159,6 +1159,41 @@ async fn an_answer_that_did_not_come_is_not_taken_for_a_good_one() {
     forget_key(s3, &ring, &old).await.unwrap();
 }
 
+/// Only an object of the application, right at its root, is listed.
+#[tokio::test]
+async fn a_hidden_database_is_found_by_name_before_sealing_again() {
+    for kept in ["FORMAT", "log/0000000000000000/0001"] {
+        let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+        let mut ring = get_or_create_keyring(s3.as_ref(), "p1", &HashMap::new()).await.unwrap();
+        let cipher = Arc::new(ring.cipher().unwrap());
+        let made = NOTES.put(s3.as_ref(), &cipher, "one", &1u32, None).await;
+        assert_eq!(made.unwrap(), Cas::Ok);
+        let root = "par/main";
+        match kept {
+            "FORMAT" => {
+                let new = s3db::db::NewDatabase::new(10, 10);
+                let options = s3db::db::Options::default();
+                s3db::db::Database::open_or_create(Arc::clone(&s3), cipher, root, new, options)
+                    .await
+                    .unwrap();
+            }
+            record => {
+                fake.store(&format!("{root}/{record}"), b"a record");
+            }
+        }
+        fake.store(root, b"of the application");
+        let listed = s3.list_prefix("").await.unwrap();
+        assert!(!listed.iter().any(|(key, _)| key.ends_with(kept)), "{listed:?}");
+        rotate(s3.as_ref(), &mut ring, "p2").await.unwrap();
+        let (before, _) = s3.get("notes/one.json").await.unwrap();
+
+        let error = reencrypt(s3.as_ref(), &ring, u64::MAX).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
+        assert!(format!("{error:#}").contains(root), "{error:#}");
+        assert_eq!(s3.get("notes/one.json").await.unwrap().0, before);
+    }
+}
+
 #[tokio::test]
 async fn a_listing_without_either_object_tells_nothing() {
     let (_fake, s3) = Fake::start(Endpoint::ListsNothing).await;

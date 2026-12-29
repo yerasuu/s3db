@@ -158,6 +158,13 @@ The steps, in order:
    the key. On MinIO it always refuses, because its listings can leave out an entry that needs the key: see
    [MinIO and RustFS](configuration-and-backends.md#minio-and-rustfs-through-s3).
 
+**A bucket with a database of the new engine (`s3db::db`) can't finish a rotation yet.** Each record of its log has the
+digest of the one before, so sealing one again in place would break it. `reencrypt` fails with `ErrorKind::Refused`,
+naming the root of the database, before changing any object, those of the rest of the bucket included; `compat::apply`
+does the same in `ResealOlderFormats`. It also refuses what is left of such a database, and an object
+`<something>/FORMAT` that no key opens, since it may be of one. After a `rotate`, keep the retired passphrase:
+`forget_key` refuses while anything there needs it.
+
 More on the spool and on failures:
 
 - `reencrypt` and `forget_key` look at the writes the spool of the backend you pass has set aside; their reports count

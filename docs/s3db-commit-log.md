@@ -776,9 +776,12 @@ taparía. Ningún error lleva claves de fila ni valores.
 **La rotación de claves de hoy no sirve aquí.** `key_rotation::reencrypt` recorre el bucket entero y vuelve a sellar
 cada objeto en su sitio. Eso cambia los bytes de los registros y rompe la cadena `previous`: la base no se podría abrir.
 Hasta que F7 rote de otra forma, `reencrypt`, y la reescritura a un formato actual que comparte su recorrido, se niegan
-(`Refused`) **antes de escribir nada** si el listado tiene alguna clave con la forma `<raíz>/log/<16 dígitos>/<4
-dígitos>`. `forget_key` no necesita cambios: ya se niega si algo sigue sellado con la clave o no se puede leer, y un
-resto cuenta como lo segundo.
+(`Refused`) **antes de escribir nada** si el listado tiene alguna clave con la forma exacta de las de `log/`, `ckpt/`,
+`sst/` o `blob/` bajo una raíz válida, o un `<raíz>/FORMAT` que no sea con certeza otra cosa: una colección sin sufijo
+puede tener una entrada con ese nombre, y solo se descarta si abre y no lleva el campo `format`. Donde el almacén puede
+esconder claves, `FORMAT` y `log/<1>` se piden además por su nombre bajo cada objeto que podría ser una raíz.
+`forget_key` no necesita cambios: ya se niega si algo sigue sellado con la clave o no se puede leer, y un resto cuenta
+como lo segundo.
 
 ## 12. Coste
 

@@ -21,6 +21,11 @@
   it; `Options` is what each process chooses.
 - **It doesn't work on the `files` engine**, bare or under any decorator of this crate: it fails with
   `ErrorKind::Config`. Move those buckets to `redb` with `s3db-local-migrate`.
+- **`key_rotation::reencrypt` and `Step::ResealOlderFormats` of `compat::apply` refuse a bucket that holds such a
+  database**, or what is left of one, before changing any object: sealing its records again in place would break it.
+  `reencrypt` fails with `ErrorKind::Refused`, and the step ends as `StepOutcome::Failed`; both name the root. An object
+  named `FORMAT` that can't be opened is taken for a database too. So for now the keys of such a bucket can't be
+  rotated to the end. Buckets without one are not affected.
 
 ### Data loss on some S3 servers
 

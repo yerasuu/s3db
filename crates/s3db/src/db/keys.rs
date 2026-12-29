@@ -73,3 +73,30 @@ impl Root {
         format!("{}/ckpt/", self.0)
     }
 }
+
+/// The root of the database that the object at `key` is of, by the form of the key alone.
+/// `None` for its `FORMAT`, a name that an entry of the application can have too.
+pub(super) fn root_of_data(key: &str) -> Option<&str> {
+    let (directory, name) = key.rsplit_once('/')?;
+    let (above, last) = directory.rsplit_once('/')?;
+    let root = match last {
+        "ckpt" if is_number(name, 20) => above,
+        "sst" if name.strip_suffix(".sst").is_some_and(is_unique_name) => above,
+        "blob" if is_unique_name(name) => above,
+        _ if is_number(last, 16) && is_number(name, 4) => above.strip_suffix("/log")?,
+        _ => return None,
+    };
+    Root::new(root).is_ok().then_some(root)
+}
+
+fn is_number(text: &str, digits: usize) -> bool {
+    text.len() == digits && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Whether `name` is `<20 digits>-<32 hex>`. The SSTables of [`crate::lsm`], also in an
+/// `sst/`, have fewer of both.
+fn is_unique_name(name: &str) -> bool {
+    name.split_once('-').is_some_and(|(lsn, random)| {
+        is_number(lsn, 20) && random.len() == 32 && random.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}

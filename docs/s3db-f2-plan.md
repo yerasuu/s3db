@@ -23,7 +23,7 @@ S0 → S1 → S2 → S3 → S4 → S5 → S6 → S7 ┐
 | S6 | Puntos de control | M | S5 |
 | S7 | Recorte y el escritor que se queda atrás | M | S6 |
 | S8 | Transacciones grandes en un objeto aparte | M | S5 |
-| G | `reencrypt` se niega ante el motor nuevo | P | S1 |
+| G ✅ | `reencrypt` se niega ante el motor nuevo | P | S1 |
 | S9 | Batería de aceptación | M | S7 y S8 |
 
 - S2 a S5 tocan todos el confirmador y el estado: uno detrás de otro.
@@ -219,7 +219,7 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
   `Candidates` fabricado se sube con otro; pie que no cuadra con `digest`, y LSN distinto de 0 dentro: `Corrupt`; otra
   transacción con una condición sobre una fila de ese objeto.
 
-### G. `reencrypt` se niega ante el motor nuevo
+### G. `reencrypt` se niega ante el motor nuevo ✅
 
 - **Por qué**: recorre el bucket entero (`key_rotation/reencrypt.rs`, `go_over`) y vuelve a sellar en su sitio.
   Cambiaría los bytes de los registros y rompería la cadena `previous`. Sección 11.
