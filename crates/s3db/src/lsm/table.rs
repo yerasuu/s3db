@@ -297,6 +297,11 @@ impl Table {
     /// fails, before touching the log, if [`TableConfig::root`] is invalid or
     /// the lease was acquired for another root.
     ///
+    /// A new table is [`ErrorKind::Refused`](crate::ErrorKind::Refused) where the store would
+    /// leave its objects out of its listings, as MinIO does below the key of another object: a
+    /// part of the root other than the first ends in `.json`. One already stored opens. If all
+    /// that a table has is a local log, [`Self::read_log`] returns its rows.
+    ///
     /// Also fails if the log is damaged before its end, or has fewer records than
     /// were acknowledged. Only a write that a crash interrupted is dropped.
     /// [`Self::salvage_log`] returns the rows that are left.

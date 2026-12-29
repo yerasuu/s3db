@@ -133,7 +133,7 @@ pub struct Manifest {
     pub generation: Generation,
 }
 
-fn manifest_key(root: &str) -> String {
+pub(super) fn manifest_key(root: &str) -> String {
     format!("{root}/MANIFEST.json")
 }
 

@@ -86,6 +86,7 @@
 use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
+use crate::nesting::{ENTRY_SUFFIX, may_create, may_nest};
 use crate::payload::{get_record_or_default, open_record};
 use crate::record_format::RecordFormat;
 use crate::spool::without_replay;
@@ -99,6 +100,22 @@ const MAX_STORE_ATTEMPTS: usize = 4;
 
 fn lease_key(root: &str) -> String {
     format!("{root}/WRITER-LEASE.json")
+}
+
+/// For a table without a stored lease, which is new unless it has a manifest: up to
+/// v0.7.1 there was no lease without [`WriterAccess::Leased`].
+///
+/// # Errors
+///
+/// A new one is refused where the store would leave its objects out of its listings, see
+/// [`crate::nesting`].
+async fn ensure_creatable(backend: &dyn Backend, root: &str) -> Result<()> {
+    if may_nest(root, "", ENTRY_SUFFIX) {
+        let _ = may_create(backend, &super::manifest::manifest_key(root))
+            .await
+            .with_context(|| format!("{root}: can't create a table with this root"))?;
+    }
+    Ok(())
 }
 
 /// The stored lease. Deliberately in the table's own prefix rather than under
@@ -271,6 +288,11 @@ impl WriterLease {
     /// over. That is the only way a crashed writer's table ever becomes
     /// writable again, and it is also why the TTL matters: see the module doc
     /// on why this is not a fence.
+    ///
+    /// # Errors
+    ///
+    /// Besides a live lease of someone else, [`ErrorKind::Refused`](crate::ErrorKind::Refused)
+    /// for a new table with a `root` that [`Table::open`](super::Table::open) refuses.
     pub async fn acquire(
         backend: &dyn Backend,
         cipher: &Cipher,
@@ -298,6 +320,8 @@ an LSM table supports one writer; open it read-only to read it",
                     existing.ttl_ms
                 );
             }
+        } else {
+            ensure_creatable(backend, root).await?;
         }
 
         let record = LeaseRecord {
@@ -324,6 +348,9 @@ an LSM table supports one writer; open it read-only to read it",
         let (existing, etag) = get_record_or_default::<LeaseRecord>(backend, &lease_key(root), cipher)
             .await
             .with_context(|| format!("{root}: couldn't tell whether the writer lease is held"))?;
+        if etag.is_none() {
+            ensure_creatable(backend, root).await?;
+        }
         let now = now_ms();
         if etag.is_some() && !existing.is_expired(now) {
             crate::error::fail!(

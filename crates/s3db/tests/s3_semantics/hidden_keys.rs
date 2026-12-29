@@ -7,6 +7,7 @@ use s3db::backup::{
     restore_collection,
 };
 use s3db::index_hash::IndexHasher;
+use s3db::lsm::{Acknowledge, Table, TableConfig, WriterAccess, WriterLease};
 use s3db::{DeleteOutcome, LocalBackend, MultiIndex, SecondaryIndex, Update};
 
 const NOTES: Collection = Collection::new("notes");
@@ -241,6 +242,49 @@ async fn an_index_is_not_moved_where_its_entries_may_be_hidden() {
     let next = IndexHasher::begin_rehash(s3, cipher).await.unwrap();
     let rehashed = SecondaryIndex::new("notes/par.json", "mail", Segment::Hashed(next));
     assert_refused(rehashed.rehash(s3, cipher).await);
+}
+
+/// `lsm/par.json` is the key of an entry, and `users.json` at the root of the bucket isn't.
+#[tokio::test]
+async fn a_table_whose_objects_would_not_be_listed_is_not_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let ttl = Duration::from_secs(60);
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let config = |root: &str| TableConfig::new(Arc::clone(&s3), cipher(), root, dir.path().join("table.wal"));
+    let open = |root| Table::open(config(root), WriterAccess::SingleProcess, Acknowledge::InLocalLog);
+    for root in ["lsm/par.json", "lsm/par.json/rows"] {
+        assert_refused(open(root).await.map(drop));
+        assert_refused(WriterLease::acquire(s3.as_ref(), &cipher(), root, "me", ttl).await);
+    }
+    assert!(fake.keys().is_empty(), "{:?}", fake.keys());
+    assert_eq!(probes(&fake), 2);
+    drop(open("users.json").await.unwrap());
+}
+
+#[tokio::test]
+async fn a_table_already_stored_can_still_be_opened_and_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = "lsm/par.json";
+    // Made where nothing is hidden, as an earlier version did anywhere.
+    let (from, s3) = Fake::start(Endpoint::Aws).await;
+    let config = |s3: &Arc<dyn Backend>, log: &str| {
+        let config = TableConfig::new(Arc::clone(s3), cipher(), root, dir.path().join(log));
+        Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog)
+    };
+    let table = config(&s3, "first.wal").await.unwrap();
+    table.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
+    table.flush().await.unwrap();
+    let keys: Vec<String> = from.keys().into_iter().filter(|key| key.starts_with(root)).collect();
+    // Up to v0.7.1 a table without a lease only had a manifest.
+    for with_lease in [true, false] {
+        let (to, copy) = Fake::start(Endpoint::HidesNested).await;
+        for key in keys.iter().filter(|key| with_lease || !key.ends_with("LEASE.json")) {
+            to.store(key, &s3.get(key).await.unwrap().0);
+        }
+        let table = config(&copy, &format!("{with_lease}.wal")).await.unwrap();
+        table.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
+        assert!(table.flush().await.unwrap().is_some());
+    }
 }
 
 #[tokio::test]

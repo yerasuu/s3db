@@ -154,6 +154,8 @@ migrations and `reencrypt`, after which `forget_key` used to drop the key it sti
   (since 0.8.1). The indexed value doesn't matter. `copy_to_hashed`, `rehash` and rebalances of that index are refused
   too, since they go by listings. Claims already stored can be read, replaced and released. To move it, `reindex` into
   one with another root.
+- **A new LSM table** with such a root is refused too (since 0.8.1). One with a manifest or a lease in the bucket opens
+  and is written as before; `Table::read_log` returns the rows of one that was never flushed.
 - **`forget_key` always refuses**, since nothing can tell whether there is a hidden entry from before. `reencrypt`,
   backups and migrations log a warning. To drop a key: run `scan_key_usage`, look for hidden entries as below, and call
   `forget_key_unchecked`.
@@ -173,8 +175,7 @@ find /mnt/drive*/my-bucket -name xl.meta -printf '%P\n' | sed 's|/xl.meta$||' | 
 
 Read each one with the name it has, write it under another, and delete it, all before a key is forgotten.
 
-**Not covered**: keys you write yourself with `Backend::put_cas`, `put_json` or a `WriteCoalescer`, a
-`Table` whose root is under a `.json/`, and a key given to `TxnOp::create` or `UpdateOp::create` for a collection whose
+**Not covered**: keys you write yourself with `Backend::put_cas`, `put_json` or a `WriteCoalescer`, and a key given to `TxnOp::create` or `UpdateOp::create` for a collection whose
 suffix isn't `.json`. Nor is an entry `par` refused where a `par.json/kid` from an earlier version is, which it hides.
 Don't put a key below `<another key>/`.
 
