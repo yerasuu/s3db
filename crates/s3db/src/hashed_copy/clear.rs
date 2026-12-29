@@ -376,9 +376,16 @@ impl<'a> Clear<'a> {
             }
             match page.next_after {
                 Some(next) => after = Some(next),
+                None if after.is_some() && page.entries.is_empty() => break,
                 None => return Ok(Names::Certain),
             }
         }
+        // There was more after the page before. Released meanwhile, or hidden by an object
+        // created above the index, and a text among it would have made the names uncertain.
+        Ok(match self.backend.hides_nested_keys().await {
+            Ok(false) => Names::Certain,
+            Ok(true) | Err(_) => Names::Mixed,
+        })
     }
 
     /// Whether the hashed index has an entry of `value`.

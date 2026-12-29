@@ -99,6 +99,9 @@ aren't affected.
   hold the same: with one of them hidden the count was short, and another that was missing passed for present. On such a
   store they now all stay, in `missing`, along with those that hold the same. Once you know that none is needed, give
   that list to `Backend::delete_many`.
+- **`SecondaryIndex::clear_unhashed` from `Segment::Base64` no longer takes a text for a typed key** when an object
+  created above the index hides, for a moment, the entries that tell it has both. If the text had been copied wrong, its
+  only right entry was deleted. Those entries are now in `skipped`.
 - **`object_exists` finds a hidden object**, and `Collection::forget_history_version` says `true` for a hidden version
   that it removed. Both said there was none. When the listing doesn't show a key with a `/`, `object_exists` now reads it
   too, on any store: one more `GET` for an absent object, for which the credentials need read access, and an error if

@@ -112,6 +112,8 @@ enum Mishap {
     Write(Vec<u8>),
     /// Another writer stores something at this other key first.
     WriteAt(String),
+    /// Somebody deletes the object at this other key first.
+    VanishAt(String),
     /// Somebody deletes the object first.
     Vanish,
     /// It is carried out and answered with a `500`.
@@ -238,6 +240,9 @@ impl Fake {
             }
             if matches!(mishap, Some(Mishap::Vanish)) {
                 self.objects.lock().unwrap().remove(&request.key);
+            }
+            if let Some(Mishap::VanishAt(key)) = &mishap {
+                self.objects.lock().unwrap().remove(key);
             }
             let mut response = match mishap {
                 Some(Mishap::Fail) => error(500, "InternalError"),

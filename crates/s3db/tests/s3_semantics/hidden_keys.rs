@@ -421,6 +421,42 @@ async fn entries_of_an_earlier_secret_are_not_counted_where_some_may_be_hidden()
     }
 }
 
+/// A text next to typed keys makes a name that decodes be of either.
+#[tokio::test]
+async fn a_text_hidden_while_an_index_is_looked_over_does_not_make_the_rest_typed_keys() {
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let (s3, cipher) = (s3.as_ref(), &cipher());
+    let hasher = IndexHasher::get_or_create(s3, cipher).await.unwrap();
+    let old = SecondaryIndex::new("notes", "par.json", Segment::Raw);
+    // `abcd` and `abce` decode, and `so.me`, on the third page after the hashed ones, doesn't.
+    for value in ["abcd", "abce", "so.me"] {
+        let key = old.key(value).unwrap();
+        assert_eq!(put_json(s3, &key, &1u32, None, cipher).await.unwrap(), Cas::Ok);
+    }
+    // What a copy that took them for encoded names makes.
+    let new = SecondaryIndex::new("notes", "par.json", Segment::Hashed(hasher));
+    let decoded: [[u8; 3]; 2] = [[0x69, 0xb7, 0x1d], [0x69, 0xb7, 0x1e]];
+    for value in &decoded {
+        let key = new.key_typed(value.as_slice());
+        assert_eq!(put_json(s3, &key, &1u32, None, cipher).await.unwrap(), Cas::Ok);
+    }
+    // Remembered, so that every listing from here on is of the index.
+    assert!(s3.hides_nested_keys().await.unwrap());
+    let above = "notes/par.json".to_string();
+    fake.next("GET ", Mishap::Nothing);
+    fake.next("GET ", Mishap::Nothing);
+    fake.next("GET ", Mishap::WriteAt(above.clone()));
+    fake.next("GET ", Mishap::VanishAt(above));
+    let report = new
+        .clear_unhashed(s3, cipher, Segment::Base64, decoded[0].as_slice())
+        .await
+        .unwrap();
+    assert!(fake.mishaps.lock().unwrap().is_empty());
+    assert_eq!(report.deleted, 0, "{report:?}");
+    assert_eq!(report.skipped.len(), 3, "{report:?}");
+    assert_eq!(old.resolve::<u32>(s3, cipher, "abcd").await.unwrap().0, Some(1));
+}
+
 /// An index `idx/file` that an earlier version filled, in a store that hides nested keys.
 /// `0` and `z` come before and after `a.json/b` in its listing.
 async fn filled(segment: Segment, cipher: &Cipher) -> (Arc<Fake>, Arc<dyn Backend>) {
