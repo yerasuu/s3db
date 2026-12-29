@@ -365,8 +365,12 @@ final, condicionado a uso real.
 
 > **Estado: propuesta, sin implementar.** Escrita el 2026-12-26 sobre el árbol de `develop` en `4becd818` (v0.8.0).
 > Es un documento para decidir: nada de lo que sigue está construido ni medido. Donde hay un número, se dice de dónde
-> sale; los que son estimación lo dicen. Las decisiones que tiene que tomar el dueño están en la
-> [sección 15](#15-decisiones-abiertas-para-el-dueño).
+> sale; los que son estimación lo dicen. Las decisiones del dueño, tomadas y abiertas, están en la
+> [sección 15](#15-decisiones-del-dueño).
+>
+> El protocolo de las secciones 5 y 7 tiene ya su [especificación](s3db-commit-log.md), comprobada con un modelo (fase
+> F1). Donde las dos difieren vale la especificación, que recoge
+> [qué corrige de aquí](s3db-commit-log.md#14-qué-corrige-del-roadmap).
 
 ## 1. Qué se pide ahora
 
@@ -527,6 +531,9 @@ objetivo «a single writer, multiple readers, and a single compactor»
 `await_durable` (<https://slatedb.io/docs/design/writes/>).
 
 ## 5. El registro de commits
+
+> La [especificación](s3db-commit-log.md) sustituye a esta sección en los detalles: claves, recorte, resultado
+> desconocido, caducidad de las claves de idempotencia y apertura.
 
 ### 5.1 Qué hay en el bucket
 
@@ -852,7 +859,7 @@ en `rtx`.
 | Fase | Qué construye | Depende de | Tamaño |
 |---|---|---|---|
 | F0 | Medidas en S3 y R2 reales (latencias de `PUT`, `GET`, creación condicional; comportamiento de R2 cuando varios compiten por una clave). Arreglos que no esperan (sección 14) | — | P |
-| F1 | Especificación del protocolo y modelo verificable: commit, carrera, resultado desconocido, recorte con restos, candidatos a borrar, puntos de control, lector | F0 | M |
+| F1 ✅ | [Especificación](s3db-commit-log.md) del protocolo y modelo verificable: commit, carrera, resultado desconocido, recorte con restos, candidatos a borrar, puntos de control, lector | F0 | M |
 | F2 | Núcleo: formato, confirmador con commit en grupo, seguimiento de la cola, puntos de control, lecturas por instantánea, tablas clave-valor con secuencia por fila. Durabilidad antes de confirmar | F1 | G |
 | F3 | Transacciones entre tablas, validación, niveles de aislamiento, claves de idempotencia, sesiones ordenadas | F2 | M |
 | F4 | Compactación por niveles en flujo, recorte del registro, borrado sin relojes, retención de historial, contrapresión | F2 | G |
@@ -901,7 +908,23 @@ tarea en el tablero:
 4. **`WriteCoalescer` confirma antes de almacenar** (puntos 4 y 17). Una variante que espere al almacén, o marcarlo
    como no apto cuando la escritura importa.
 
-## 15. Decisiones abiertas para el dueño
+## 15. Decisiones del dueño
+
+Tomadas:
+
+| # | Decisión |
+|---|---|
+| D1 | Una escritura está «escrita» solo cuando es duradera en el backend de su driver: en `s3` y `r2`, confirmada por el servidor; en `files` y `redb`, sincronizada a disco |
+| D2 | (a) Registro común con creación condicional, sin líder |
+| D3 | (a) Serializable por defecto; instantánea, como opción de cada transacción |
+| D4 | (a) Una base: una raíz, un backend |
+| D5 | (a) `Collection` se reimplementa sobre el motor nuevo |
+| D8 | (a) Restos permanentes, pequeños, al recortar el registro |
+| D9 | (a) Un modelo en Rust dentro del repositorio, que corre en CI |
+
+Siguen abiertas D6, D7, D10, D11 y D12, y las
+[preguntas de la especificación](s3db-commit-log.md#15-preguntas-para-el-dueño). La tabla conserva las opciones que
+había en cada una:
 
 | # | Decisión | Opciones y coste | Recomendación |
 |---|---|---|---|
@@ -926,7 +949,8 @@ tarea en el tablero:
 - Con qué frecuencia devuelve S3 `409` en creaciones condicionales simultáneas.
 - Cuánto puede tardar en aplicarse una petición que el cliente ya dio por perdida. El diseño no depende de una cota,
   pero conviene medirlo.
-- El protocolo de las secciones 5 y 7 está razonado a mano, no verificado.
+- El protocolo de las secciones 5 y 7 está comprobado por un modelo en escenarios pequeños, no demostrado. La
+  especificación dice [qué no cubre](s3db-commit-log.md#13-el-modelo).
 - No he revisado los motores locales con el mismo detalle que el LSM, en particular qué deja `files` si el proceso
   muere entre escribir el cuerpo y su contador (`local/files.rs:1120-1121`).
 - No he ejecutado ninguna prueba ni compilado nada para este documento.

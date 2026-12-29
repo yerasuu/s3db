@@ -58,6 +58,7 @@ differ from the code, the module documentation is right.
 
 - [`docs/s3db.md`](docs/s3db.md): faults of an earlier design and the fixes proposed (historical).
 - [`docs/s3db-fulldb-roadmap.md`](docs/s3db-fulldb-roadmap.md): the LSM engine over object storage.
+- [`docs/s3db-commit-log.md`](docs/s3db-commit-log.md): the protocol of the commit log planned for 0.9.0.
 - [`docs/s3db-local-mode.md`](docs/s3db-local-mode.md): the local mode backed by `redb`.
 
 ## License
