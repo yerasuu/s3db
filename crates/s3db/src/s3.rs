@@ -298,8 +298,9 @@ impl S3Backend {
             return Err(no_such_object(key));
         }
         if offset > size {
-            let err = anyhow::anyhow!("get_range: offset {offset} is past the end of the {size} bytes of {key}");
-            return Err(ErrorKind::InvalidInput.tag(crate::backend::permanent(err)));
+            return Err(past_the_end(anyhow::anyhow!(
+                "get_range: offset {offset} is past the end of the {size} bytes of {key}"
+            )));
         }
         Ok(Vec::new())
     }
@@ -621,9 +622,17 @@ impl Backend for S3Backend {
         let out = match Self::leave_retries_above(req).send().await {
             Ok(out) => out,
             Err(err) => {
-                // A range past the end of a marker is one of an object that isn't there.
-                if raw_status(&err) == Some(416) && self.marker_at(key).await?.is_some() {
+                if is_not_found(&err) {
                     return Err(no_such_object(key));
+                }
+                if raw_status(&err) == Some(416) {
+                    // A range past the end of a marker is one of an object that isn't there.
+                    if self.marker_at(key).await?.is_some() {
+                        return Err(no_such_object(key));
+                    }
+                    return Err(past_the_end(anyhow::Error::new(err).context(format!(
+                        "get_range: {len} bytes at offset {offset} are past the end of {key}"
+                    ))));
                 }
                 let permanent = status_is_permanent(&err);
                 return tag_if(
@@ -639,6 +648,16 @@ impl Backend for S3Backend {
         };
         if marker::has_size(size) && self.marker_at(key).await?.is_some() {
             return Err(no_such_object(key));
+        }
+        // S3 cuts a range at the end of the object instead of refusing it. An
+        // endpoint that ignored `Range` would otherwise have its first bytes
+        // taken for the ones at `offset`.
+        if let Some(size) = size.and_then(|size| u64::try_from(size).ok())
+            && end >= size
+        {
+            return Err(past_the_end(anyhow::anyhow!(
+                "get_range: {len} bytes at offset {offset} are past the end of the {size} bytes of {key}"
+            )));
         }
         let bytes = out
             .body
@@ -1144,6 +1163,12 @@ fn ensure_listable(key: &str) -> Result<()> {
 
 fn no_such_object(key: &str) -> anyhow::Error {
     ErrorKind::NotFound.tag(crate::backend::permanent(anyhow::anyhow!("{key} doesn't exist in S3")))
+}
+
+/// Classed as the local drivers class it: a caller that computed the range from a
+/// size it had listed tells by this that the object has changed since.
+fn past_the_end(err: anyhow::Error) -> anyhow::Error {
+    ErrorKind::InvalidInput.tag(crate::backend::permanent(err))
 }
 
 /// The key doesn't exist. A missing bucket answers 404 as well, but says

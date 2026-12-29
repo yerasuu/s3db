@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Ranged reads
+
+- **`get_range` on the `s3` and `r2` drivers fails as on the local ones**: `ErrorKind::NotFound` for a missing key and
+  `ErrorKind::InvalidInput` for a range past the end of the object. The first and a range starting past the end were
+  `ErrorKind::Refused`, one running past the end `ErrorKind::Other`, which `RetryBackend` retried. From an endpoint that
+  ignores `Range`, a range past the end could return the object's first bytes as if they were the ones asked for.
+
 ### Raw objects
 
 - **`delete_object_cas(backend, key, etag)`**, new: deletes an object only while it is still the version you read, also

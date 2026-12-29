@@ -595,6 +595,9 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// don't match what's actually stored. A `len` of zero is within that rule:
     /// it gives no bytes for an `offset` up to the object's size, and fails for
     /// a missing key or a larger `offset` like any other range.
+    ///
+    /// The built-in drivers fail with [`crate::ErrorKind::NotFound`] for a
+    /// missing key and [`crate::ErrorKind::InvalidInput`] past the end.
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>>;
     /// Uploads `source` (a file already on local disk, already-sealed
     /// ciphertext) to `key`, streaming — bounded memory regardless of the

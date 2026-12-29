@@ -98,6 +98,7 @@ struct Request {
 struct Response {
     status: u16,
     etag: Option<String>,
+    content_range: Option<String>,
     body: Vec<u8>,
 }
 
@@ -245,6 +246,9 @@ impl Fake {
             if let Some(etag) = response.etag {
                 out.push_str(&format!("ETag: {etag}\r\n"));
             }
+            if let Some(range) = response.content_range {
+                out.push_str(&format!("Content-Range: {range}\r\n"));
+            }
             if response.status != 204 {
                 out.push_str(&format!("Content-Length: {content_length}\r\n"));
             }
@@ -309,10 +313,14 @@ impl Fake {
                 error(501, "NotImplemented")
             }
             "GET" | "HEAD" => match stored {
-                Some((body, version)) => Response {
-                    status: 200,
-                    etag: Some(etag(version)),
-                    body,
+                Some((body, version)) => match request.headers.get("range") {
+                    Some(range) => ranged(&body, version, range),
+                    None => Response {
+                        status: 200,
+                        etag: Some(etag(version)),
+                        content_range: None,
+                        body,
+                    },
                 },
                 None => error(404, "NoSuchKey"),
             },
@@ -322,6 +330,7 @@ impl Fake {
             "PUT" => Response {
                 status: 200,
                 etag: Some(self.store(&request.key, &request.body)),
+                content_range: None,
                 body: Vec::new(),
             },
             "DELETE" => {
@@ -329,6 +338,7 @@ impl Fake {
                 Response {
                     status: 204,
                     etag: None,
+                    content_range: None,
                     body: Vec::new(),
                 }
             }
@@ -351,6 +361,7 @@ impl Fake {
         Response {
             status: 200,
             etag: None,
+            content_range: None,
             body: format!("<?xml version=\"1.0\"?><DeleteResult>{deleted}</DeleteResult>").into_bytes(),
         }
     }
@@ -401,6 +412,7 @@ impl Fake {
         Response {
             status: 200,
             etag: None,
+            content_range: None,
             body: body.into_bytes(),
         }
     }
@@ -415,6 +427,23 @@ fn is_hidden(keys: &[String], key: &str, prefix: &str) -> bool {
         .any(|above| above.len() >= walked.len() && keys.iter().any(|key| key == above))
 }
 
+/// `bytes=first-last` as S3 answers it: cut at the end of the object, and a
+/// `416` for one that starts at or past it.
+fn ranged(body: &[u8], version: usize, range: &str) -> Response {
+    let (first, last) = range.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+    let (first, last): (usize, usize) = (first.parse().unwrap(), last.parse().unwrap());
+    if first >= body.len() {
+        return error(416, "InvalidRange");
+    }
+    let end = body.len().min(last + 1);
+    Response {
+        status: 206,
+        etag: Some(etag(version)),
+        content_range: Some(format!("bytes {first}-{}/{}", end - 1, body.len())),
+        body: body[first..end].to_vec(),
+    }
+}
+
 fn etag(version: usize) -> String {
     format!("\"v{version}\"")
 }
@@ -423,6 +452,7 @@ fn error(status: u16, code: &str) -> Response {
     Response {
         status,
         etag: None,
+        content_range: None,
         body: format!("<?xml version=\"1.0\"?><Error><Code>{code}</Code><Message>fake</Message></Error>").into_bytes(),
     }
 }
@@ -660,6 +690,37 @@ async fn only_a_conditional_409_is_a_conflict() {
         let (_fake, s3) = Fake::start(Endpoint::Fails(409, code)).await;
         let result = s3.put_cas("k", b"v".to_vec(), None).await;
         assert!(result.is_err(), "{code}: {result:?}");
+    }
+}
+
+/// Whoever reads by a listed size tells an object that shrank or vanished since
+/// from a failing store by the class of the error.
+#[tokio::test]
+// The engine that fails as S3 should is the deprecated one as much as the other.
+#[allow(deprecated)]
+async fn a_range_fails_as_it_does_on_a_local_backend() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    fake.store("k", b"short");
+    fake.store("empty", b"");
+    let dir = tempfile::tempdir().unwrap();
+    let params = LocalParams::new(dir.path().to_string_lossy().into_owned(), LocalEngine::Files);
+    let files = s3db::FilesBackend::new(&params);
+    assert_eq!(files.put_cas("k", b"short".to_vec(), None).await.unwrap(), Cas::Ok);
+    assert_eq!(files.put_cas("empty", Vec::new(), None).await.unwrap(), Cas::Ok);
+    let backends: [&dyn Backend; 2] = [&files, &*s3];
+    for backend in backends {
+        assert_eq!(backend.get_range("k", 1, 4).await.unwrap(), b"hort");
+        for (key, offset, len, kind) in [
+            ("missing", 0, 4, ErrorKind::NotFound),
+            ("k", 0, 6, ErrorKind::InvalidInput),
+            ("k", 3, 3, ErrorKind::InvalidInput),
+            ("k", 5, 1, ErrorKind::InvalidInput),
+            ("k", 9, 1, ErrorKind::InvalidInput),
+            ("empty", 0, 1, ErrorKind::InvalidInput),
+        ] {
+            let error = backend.get_range(key, offset, len).await.unwrap_err();
+            assert_eq!(ErrorKind::of(&error), kind, "{key} {offset}+{len}: {error:#}");
+        }
     }
 }
 

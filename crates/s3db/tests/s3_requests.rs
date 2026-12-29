@@ -348,6 +348,15 @@ async fn an_empty_range_is_an_empty_result_within_the_object() {
     assert_eq!(seen.lock().unwrap().len(), 3);
 }
 
+/// The whole object, whatever was asked for: its bytes from the start would pass
+/// for the ones at `offset` when there are `len` of them.
+#[tokio::test]
+async fn an_ignored_range_past_the_end_is_not_answered_with_other_bytes() {
+    let (backend, _) = server(|_| (200, "short".to_string())).await;
+    let error = backend.get_range("k", 2, 5).await.unwrap_err();
+    assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{error:#}");
+}
+
 #[tokio::test]
 async fn an_empty_range_of_a_missing_key_is_not_found() {
     let (backend, seen) = server(|_| (404, "<Error><Code>NoSuchKey</Code></Error>".to_string())).await;
