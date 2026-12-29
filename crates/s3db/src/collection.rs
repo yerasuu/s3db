@@ -13,7 +13,7 @@ use crate::migrate::rewrites::{Deleted, Lineage, lineage};
 use crate::naming::{ensure_creatable, validate_path};
 use crate::nesting::may_create;
 use crate::payload::{
-    decode, delete_confirmed, encode, get_cached_record, get_json, get_json_uncached, get_record_or_default,
+    decode, delete_confirmed, encode, get_cached_record, get_json, get_json_uncached, get_named_record_or_default,
     list_all_keys, object_exists, open_json, open_record, put_json,
 };
 use crate::record_format::{RecordFormat, decode_readable, ensure_known};
@@ -410,6 +410,23 @@ pub(crate) enum Retried {
     /// Owed, and something stored that it takes to tell can't be read: this record, or
     /// what is `None`, most likely the entry.
     Unreadable(Option<UnreadableObject>),
+}
+
+/// Why a delete stays owed though the version it is for is gone.
+pub(crate) enum Unsettled {
+    /// The store didn't take the write or the removal of its tombstone. Another attempt
+    /// does it.
+    Unrecorded(anyhow::Error),
+    /// Somebody else wrote its tombstone meanwhile, and it can't be read.
+    Unread(anyhow::Error),
+}
+
+impl From<Unsettled> for anyhow::Error {
+    fn from(unsettled: Unsettled) -> Self {
+        match unsettled {
+            Unsettled::Unrecorded(error) | Unsettled::Unread(error) => error,
+        }
+    }
 }
 
 /// The body of an object whose etag the store can't give, empty if there is none.
@@ -1870,7 +1887,7 @@ impl Collection {
         name: &str,
         filings: &Filings,
         filed: &Filed,
-    ) -> Result<Retried> {
+    ) -> Result<Retried, Unsettled> {
         let Ok(tombstone) = &filed.record else {
             return Ok(Retried::Owed);
         };
@@ -1900,7 +1917,7 @@ impl Collection {
         let gone = retried == Retried::Settled;
         if gone && filings.is_doubtful(filed) {
             // Settled, it would count as the last delete, and it isn't.
-            if !filed.remove(backend, cipher).await? {
+            if !filed.remove(backend, cipher).await.map_err(Unsettled::Unrecorded)? {
                 return Ok(Retried::SettledElsewhere);
             }
         } else if gone {
@@ -1908,10 +1925,13 @@ impl Collection {
                 purge_state: PurgeState::Purged,
                 ..tombstone.clone()
             };
-            if without_replay(put_json(backend, &filed.key, &purged, filed.etag(), cipher)).await? == Cas::Conflict {
+            let recorded = without_replay(put_json(backend, &filed.key, &purged, filed.etag(), cipher)).await;
+            if recorded.map_err(Unsettled::Unrecorded)? == Cas::Conflict {
                 // Another sweep may have settled it, but a restore may also have
                 // undone the delete, or a later one removed it.
-                let (current, etag) = get_record_or_default::<Tombstone>(backend, &filed.key, cipher).await?;
+                let (current, etag) = get_named_record_or_default::<Tombstone>(backend, &filed.key, cipher)
+                    .await
+                    .map_err(Unsettled::Unread)?;
                 let is_settled = etag.is_some() && current.purge_state == PurgeState::Purged;
                 return Ok(if is_settled {
                     Retried::SettledElsewhere

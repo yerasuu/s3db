@@ -522,3 +522,105 @@ async fn a_newer_time_that_keeps_a_delete_from_being_finished_is_reported() {
         assert_blocked_by(key, Unusable::NewerFormat).await;
     }
 }
+
+/// Leaves the deletes of `a` and `b` owed, and returns the key of the tombstone of `a`,
+/// which a sweep comes to first.
+async fn owe_two_deletes(backend: &Faulty, cipher: &Cipher) -> String {
+    owe_a_delete(backend, cipher).await;
+    let (tombstone, _) = backend.list_prefix("widgets/.deleted/").await.unwrap().remove(0);
+    assert_eq!(WIDGETS.put(backend, cipher, "b", &1u32, None).await.unwrap(), Cas::Ok);
+    backend.next(Op::DeleteCas, "widgets/b.json", Fault::Fail);
+    assert!(WIDGETS.delete(backend, cipher, "b").await.is_err());
+    tombstone
+}
+
+/// The entry is gone by then, so the next sweep only has that left to do.
+#[tokio::test]
+async fn a_finished_delete_the_store_does_not_record_is_left_for_the_next_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let tombstone = owe_two_deletes(&backend, &cipher).await;
+
+    backend.next(Op::Put, &tombstone, Fault::Fail);
+    let report = sweep_now(&backend, &cipher).await;
+
+    assert_eq!((report.tombstones_retried, report.tombstones_purged_now), (2, 1));
+    assert!(report.unreadable.is_empty(), "{report:?}");
+    let next = sweep_now(&backend, &cipher).await;
+    assert_eq!((next.tombstones_retried, next.tombstones_purged_now), (1, 1));
+    assert!(next.is_complete(), "{next:?}");
+}
+
+/// It is removed instead of recorded, or it would pass for the last delete.
+#[tokio::test]
+async fn a_finished_delete_that_was_not_the_last_does_not_stop_the_sweep_if_its_tombstone_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let tombstone = owe_two_deletes(&backend, &cipher).await;
+    let (mut confirmed, _) = get_json::<Value>(backend.as_ref(), &tombstone, &cipher).await.unwrap();
+    confirmed["restore_etag"] = json!("another");
+    confirmed["purge_state"] = json!(PurgeState::Purged);
+    let (dir_key, _) = tombstone.rsplit_once('/').unwrap();
+    let unseen = format!("{dir_key}/{:016x}-{:016x}.json", 1, 1);
+    let stored = put_json(backend.as_ref(), &unseen, &confirmed, None, &cipher).await;
+    assert_eq!(stored.unwrap(), Cas::Ok);
+
+    backend.next(Op::DeleteCas, &tombstone, Fault::Fail);
+    let report = sweep_now(&backend, &cipher).await;
+
+    assert_eq!((report.tombstones_retried, report.tombstones_purged_now), (2, 1));
+    let next = sweep_now(&backend, &cipher).await;
+    assert_eq!((next.tombstones_retried, next.tombstones_purged_now), (1, 1));
+}
+
+/// Somebody else wrote it meanwhile, and nothing tells what.
+#[tokio::test]
+async fn a_tombstone_the_store_does_not_return_once_its_delete_is_finished_fails_the_sweep_at_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let tombstone = owe_two_deletes(&backend, &cipher).await;
+
+    let (ours, other, key, other_cipher) = (backend.clone(), backend.sibling(), tombstone.clone(), cipher.clone());
+    let write_again = async move {
+        let (record, etag) = get_json::<Value>(other.as_ref(), &key, &other_cipher).await.unwrap();
+        let stored = put_json(other.as_ref(), &key, &record, etag.as_deref(), &other_cipher).await;
+        assert_eq!(stored.unwrap(), Cas::Ok);
+        ours.next(Op::Get, &key, Fault::Fail);
+    };
+    backend.next(Op::Put, &tombstone, Fault::After(Box::pin(write_again)));
+    let config = GcConfig::default().with_tombstone_retry_age(Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let swept = sweep(backend.as_ref(), &cipher, &WIDGETS, &config).await;
+
+    assert!(!backend.has_faults(), "the sweep never got to the injected fault");
+    let error = swept.unwrap_err();
+    assert!(format!("{error:#}").contains("injected"), "{error:#}");
+    let next = sweep_now(&backend, &cipher).await;
+    assert_eq!(
+        (next.tombstones_retried, next.tombstones_purged_now),
+        (1, 1),
+        "the sweep stopped before the other delete"
+    );
+}
+
+/// Only that version of s3db can tell what it says, and the sweep goes on.
+#[tokio::test]
+async fn a_tombstone_a_newer_version_writes_while_its_delete_is_finished_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, cipher) = Faulty::new(dir.path());
+    let tombstone = owe_two_deletes(&backend, &cipher).await;
+
+    let (other, key, other_cipher) = (backend.sibling(), tombstone.clone(), cipher.clone());
+    let upgrade = async move {
+        spoil(&other, &other_cipher, &key, Unusable::NewerFormat).await;
+    };
+    backend.next(Op::Put, &tombstone, Fault::After(Box::pin(upgrade)));
+    let report = sweep_now(&backend, &cipher).await;
+
+    assert_eq!((report.tombstones_retried, report.tombstones_purged_now), (2, 1));
+    assert_eq!(report.unreadable.len(), 1, "{report:?}");
+    assert_eq!(
+        (&report.unreadable[0].key, report.unreadable[0].kind),
+        (&tombstone, ErrorKind::Config)
+    );
+}

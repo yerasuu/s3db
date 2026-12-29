@@ -60,6 +60,10 @@
   `reencrypt` rewrote, damaged or written by a newer version of s3db, or a newer version's of when the entry was created
   or archived. Until now such a delete only counted in `tombstones_retried`, sweep after sweep, and nothing in the
   report said why.
+- `gc::sweep` no longer stops halfway when a delete is finished and that can't be recorded. If the store fails to write
+  or remove the tombstone, the delete counts in `tombstones_retried` and not in `tombstones_purged_now`, and the next
+  sweep records it. If a newer version of s3db has just written the tombstone, it is in `GcReport::unreadable`. If the
+  store fails to give one that somebody else has just written, the sweep returns that error, once it is over.
 
 ### Expiry
 

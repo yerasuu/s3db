@@ -26,8 +26,8 @@
 use crate::backend::{Backend, Cas};
 use crate::cipher::Cipher;
 use crate::clock::now_ms;
-use crate::collection::{Collection, HistoryTimestamp, Retried, StoredTimes};
-use crate::error::{ErrorKind, UnreadableObject, is_corrupt};
+use crate::collection::{Collection, HistoryTimestamp, Retried, StoredTimes, Unsettled};
+use crate::error::{ErrorKind, UnreadableObject, is_corrupt, unreadable_record};
 use crate::history_times::{ForgottenTimes, TimeRecord};
 use crate::migrate::rewrites::prune;
 use crate::snapshot;
@@ -269,10 +269,11 @@ type Unreadable = BTreeMap<String, UnreadableObject>;
 /// rest either: a damaged tombstone or entry, or a record that kept a delete from being
 /// finished, is in [`GcReport::unreadable`], and any other record of when a version was
 /// archived, or a snapshot lease, in a count of its own.
-/// Nor is a tombstone whose delete or removal the backend refuses, or an archived
-/// version it doesn't remove or date. All of them show in the log too, as a warning,
-/// and with any the report is not [complete](GcReport::is_complete). A time without a
-/// version that it doesn't remove only shows in the log.
+/// Nor is a tombstone whose delete or removal the backend refuses, one in which it doesn't
+/// record that the delete is finished, or an archived version it doesn't remove or date.
+/// All of them show in the log too, as a warning, and with any the report is not
+/// [complete](GcReport::is_complete). A time without a version that it doesn't remove only
+/// shows in the log.
 pub async fn sweep(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -285,7 +286,7 @@ pub async fn sweep(
     let mut first_failure = None;
     let mut unreadable = Unreadable::new();
     for mut filings in tombstones::load_all(backend, cipher, collection).await? {
-        sweep_tombstones(
+        let swept = sweep_tombstones(
             backend,
             cipher,
             collection,
@@ -294,7 +295,7 @@ pub async fn sweep(
             &mut report,
             &mut unreadable,
         )
-        .await?;
+        .await;
         // Nothing else tells of one that doesn't decide: it may be damaged too, or owed.
         let failures = filings.take_failures();
         // A restore or a delete is at them, and leaves one that can be read.
@@ -303,7 +304,7 @@ pub async fn sweep(
         } else {
             readable(collection, filings, &mut unreadable)
         };
-        for error in failures.into_iter().chain(decided.err()) {
+        for error in swept.err().into_iter().chain(failures).chain(decided.err()) {
             collection.warn_unreadable_tombstone(&error);
             first_failure.get_or_insert(error);
         }
@@ -532,6 +533,10 @@ async fn entry_damage(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Opti
 /// The part of [`sweep`] for the tombstones of one name. Adds to `unreadable` what it
 /// leaves for not being readable, except the tombstone that decides if it already was so
 /// in `filings`.
+///
+/// # Errors
+///
+/// The first tombstone that the store failed to give, once the rest is done.
 async fn sweep_tombstones(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -552,6 +557,7 @@ async fn sweep_tombstones(
     };
     let is_older = |deleted_at_ms: u64, age: Duration| now_ms().saturating_sub(deleted_at_ms) > age.as_millis() as u64;
     let mut is_last_settled = false;
+    let mut first_failure = None;
     // The last first, so those that wait for it come after.
     for filed in filings.iter().filter(|filed| filed.is_pending()) {
         if !is_last_settled && filings.has_to_wait(filed) {
@@ -562,12 +568,24 @@ async fn sweep_tombstones(
             continue;
         }
         let retried = match collection.retry_purge(backend, cipher, name, filings, filed).await {
-            Err(error) if is_corrupt(&error) => {
+            Ok(retried) => retried,
+            Err(unsettled) => {
                 report.tombstones_retried += 1;
-                leave_tombstone(collection, filed.key.clone(), &error, unreadable);
+                match unsettled {
+                    Unsettled::Unread(error) | Unsettled::Unrecorded(error)
+                        if is_corrupt(&error) || unreadable_record(&error).is_some() =>
+                    {
+                        leave_tombstone(collection, filed.key.clone(), &error, unreadable);
+                    }
+                    Unsettled::Unread(error) => {
+                        first_failure.get_or_insert(error.context(format!("reading a tombstone of {name}")));
+                    }
+                    Unsettled::Unrecorded(error) => {
+                        tracing::warn!(target: "s3db::gc", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(error.as_ref()), "couldn't record that a delete is finished");
+                    }
+                }
                 continue;
             }
-            retried => retried?,
         };
         report.tombstones_retried += usize::from(retried != Retried::SettledElsewhere);
         match retried {
@@ -590,7 +608,7 @@ async fn sweep_tombstones(
         }
     }
     if filings.is_changing {
-        return Ok(()); // which one is the last can't be told
+        return first_failure.map_or(Ok(()), Err); // which one is the last can't be told
     }
     let mut is_alone = true;
     for filed in filings.others() {
@@ -635,7 +653,7 @@ async fn sweep_tombstones(
             None => report.tombstones_forget_failed += 1,
         }
     }
-    Ok(())
+    first_failure.map_or(Ok(()), Err)
 }
 
 /// Whether it was this call that removed a tombstone. `None` if it may still be there,
