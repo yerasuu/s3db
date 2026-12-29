@@ -357,6 +357,79 @@ fn a_dropped_get_stream_never_overwrites_a_later_download_on_redb() {
     assert_a_dropped_download_leaves_a_later_one_alone(LocalEngine::Redb);
 }
 
+/// Large enough that a download of it is still running after its first poll.
+#[cfg(all(unix, feature = "streaming"))]
+const LARGE: usize = 8 << 20;
+
+/// Downloads `k` into `dest`, and gives what each look at the unfinished file told of it. It
+/// can't be missed: only a poll of the call renames it.
+#[cfg(all(unix, feature = "streaming"))]
+async fn watch_download(db: &LocalBackend, dest: &Path) -> Vec<std::fs::Metadata> {
+    let mut seen = Vec::new();
+    let mut call = db.get_stream("k", dest);
+    std::future::poll_fn(|context| {
+        let polled = call.as_mut().poll(context);
+        if polled.is_pending() {
+            let files = std::fs::read_dir(dest.parent().unwrap()).unwrap().map(Result::unwrap);
+            let unfinished = files.filter(|file| file.file_name().to_string_lossy().starts_with(".s3db-download-"));
+            seen.extend(unfinished.map(|file| file.metadata().unwrap()));
+        }
+        polled
+    })
+    .await
+    .unwrap();
+    assert!(!seen.is_empty(), "the unfinished file was never seen");
+    seen
+}
+
+/// Others could read the body while it came in, and from then on if the process was killed.
+#[cfg(all(unix, feature = "streaming"))]
+#[tokio::test]
+async fn an_unfinished_download_is_never_more_open_than_the_finished_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |of: &std::fs::Metadata| of.permissions().mode() & 0o777;
+    let set_mode = |path: &Path, mode| std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain");
+    std::fs::write(&plain, b"").unwrap();
+    let default_mode = mode(&std::fs::metadata(&plain).unwrap());
+
+    for engine in [LocalEngine::Files, LocalEngine::Redb] {
+        let root = dir.path().join(format!("{engine:?}"));
+        let db = LocalBackend::new(&LocalParams::new(root.to_string_lossy().into_owned(), engine));
+        assert_eq!(db.put_cas("k", vec![7; LARGE], None).await.unwrap(), Cas::Ok);
+        let stored_modes: &[u32] = match engine {
+            LocalEngine::Files => &[0o600, 0o640, 0o400],
+            _ => &[0],
+        };
+        for &stored in stored_modes {
+            if engine == LocalEngine::Files {
+                set_mode(&root.join("k"), stored);
+            }
+            for replaced in [None, Some(0o600), Some(0o640), Some(0o666)] {
+                let downloads = tempfile::tempdir().unwrap();
+                let dest = downloads.path().join("dest");
+                if let Some(replaced) = replaced {
+                    std::fs::write(&dest, b"mine").unwrap();
+                    set_mode(&dest, replaced);
+                }
+                let seen = watch_download(&db, &dest).await;
+                let case = format!("{engine:?}, stored {stored:o}, replacing {:o}", replaced.unwrap_or(0));
+                let finished = mode(&std::fs::metadata(&dest).unwrap());
+                let expected = match engine {
+                    LocalEngine::Files => stored,
+                    _ => replaced.unwrap_or(default_mode),
+                };
+                assert_eq!(finished, expected, "{case}: {finished:o}");
+                for unfinished in seen.iter().map(mode) {
+                    // What its owner may do is not what this is about.
+                    assert_eq!(unfinished & 0o077 & !finished, 0, "{case}: {unfinished:o}");
+                }
+            }
+        }
+    }
+}
+
 /// Writing into the destination kept its owner and group; replacing it has to hand them on.
 #[cfg(all(unix, feature = "streaming"))]
 #[tokio::test]
@@ -383,8 +456,11 @@ async fn a_replaced_destination_keeps_its_owner_and_group() {
     for engine in [LocalEngine::Files, LocalEngine::Redb] {
         let root = dir.path().join(format!("{engine:?}")).to_string_lossy().into_owned();
         let db = LocalBackend::new(&LocalParams::new(root, engine));
-        assert_eq!(db.put_cas("k", b"body".to_vec(), None).await.unwrap(), Cas::Ok);
-        db.get_stream("k", &dest).await.unwrap();
+        assert_eq!(db.put_cas("k", vec![7; LARGE], None).await.unwrap(), Cas::Ok);
+        for unfinished in watch_download(&db, &dest).await {
+            // Or what the mode gives that group would go to another one meanwhile.
+            assert_eq!(unfinished.gid(), before.gid(), "{engine:?}");
+        }
         let after = std::fs::metadata(&dest).unwrap();
         assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()), "{engine:?}");
     }

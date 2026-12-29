@@ -91,6 +91,8 @@
     Links are followed; pipes and devices are written to as before.
   - A process killed during a download leaves its `.s3db-download-*` file. s3db never removes one, as it can't tell it
     from a download still running: delete them when nothing is downloading into that directory.
+  - The `.s3db-download-*` file is never open to more users than the finished one, from its creation on. With `files`
+    that is the stored file's mode, 0600 unless you changed it, also while an existing file is being replaced.
   - `files`: a destination directory that isn't there is still `ErrorKind::NotFound`, and the message now names the
     destination instead of the key.
 

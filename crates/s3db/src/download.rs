@@ -22,10 +22,16 @@ pub(crate) struct Download {
     staged: Option<(TempPath, PathBuf)>,
     /// The file being replaced, as it was found.
     replaced: Option<Metadata>,
+    /// What `finish` gives the file. Until then only its owner has access.
+    permissions: Option<Permissions>,
 }
 
 impl Download {
-    pub(crate) async fn begin(dest: &Path) -> io::Result<Self> {
+    /// `permissions` are those the finished file gets instead of the ones it would
+    /// otherwise have. They are asked for here because the new file must never be open to
+    /// more than the finished one: the body is in it long before it is finished, and stays
+    /// there if the process is killed.
+    pub(crate) async fn begin(dest: &Path, permissions: Option<Permissions>) -> io::Result<Self> {
         let target = follow_links(dest);
         let found = match std::fs::metadata(&target) {
             Ok(found) => Some(found),
@@ -39,6 +45,7 @@ impl Download {
                 file,
                 staged: None,
                 replaced: None,
+                permissions: None,
             });
         }
         if found.is_some() {
@@ -51,17 +58,26 @@ impl Download {
         };
         let mut builder = tempfile::Builder::new();
         builder.prefix(PREFIX);
-        // What creating the destination itself would give, under the umask.
+        // What creating the destination itself would give, under the umask. Otherwise it is
+        // left at `tempfile`'s owner only: a mode taken back after creation is too late for
+        // whoever opened the file in between.
         #[cfg(unix)]
-        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+        if found.is_none() && permissions.is_none() {
+            builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+        }
         let (file, temp) = builder.tempfile_in(dir)?.into_parts();
         if let Some(found) = &found {
-            file.set_permissions(found.permissions())?;
+            // First, or what the mode gives the old file's group would go to this process's.
+            keep_group(&file, found)?;
+            if permissions.is_none() {
+                file.set_permissions(found.permissions())?;
+            }
         }
         Ok(Download {
             file,
             staged: Some((temp, target)),
             replaced: found,
+            permissions,
         })
     }
 
@@ -71,13 +87,12 @@ impl Download {
         self.file.try_clone()
     }
 
-    /// Puts the body at the destination, with `permissions` instead of those it would
-    /// otherwise have. Only once every write has landed.
-    pub(crate) fn finish(self, permissions: Option<Permissions>) -> io::Result<()> {
+    /// Puts the body at the destination. Only once every write has landed.
+    pub(crate) fn finish(self) -> io::Result<()> {
         let Some((temp, target)) = self.staged else {
             return Ok(());
         };
-        if let Some(permissions) = permissions {
+        if let Some(permissions) = self.permissions {
             self.file.set_permissions(permissions)?;
         }
         // After the permissions, which only the owner may change.
@@ -87,6 +102,22 @@ impl Download {
         drop(self.file);
         temp.persist(target).map_err(|e| e.error)
     }
+}
+
+/// Gives `file` the group of `old`, as far as this process may.
+#[cfg(unix)]
+fn keep_group(file: &File, old: &Metadata) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, fchown};
+    // Some file systems refuse any change of it.
+    if file.metadata()?.gid() != old.gid() {
+        let _ = fchown(file, None, Some(old.gid()));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn keep_group(_file: &File, _old: &Metadata) -> io::Result<()> {
+    Ok(())
 }
 
 /// Gives `file` the owner and group of `old`, which writing into `old` would have left

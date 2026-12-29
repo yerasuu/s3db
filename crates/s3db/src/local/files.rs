@@ -1285,15 +1285,16 @@ impl Backend for FilesBackend {
             let error = anyhow::Error::new(e).context(writing());
             if missing { ErrorKind::NotFound.tag(error) } else { error }
         };
-        let download = Download::begin(dest).await.map_err(failed)?;
+        let permissions = source
+            .metadata()
+            .with_context(|| format!("reading the permissions of {}", data_path.display()))?
+            .permissions();
+        let download = Download::begin(dest, Some(permissions)).await.map_err(failed)?;
         let mut file = download.file().map_err(failed)?;
-        let permissions = in_one_step(move || {
-            std::io::copy(&mut source, &mut file).context("copying the body")?;
-            Ok(source.metadata().context("reading its permissions")?.permissions())
-        })
-        .await
-        .with_context(writing)?;
-        download.finish(Some(permissions)).map_err(failed)
+        in_one_step(move || std::io::copy(&mut source, &mut file).context("copying the body"))
+            .await
+            .with_context(writing)?;
+        download.finish().map_err(failed)
     }
 
     #[cfg(feature = "streaming")]

@@ -661,13 +661,13 @@ impl Backend for RedbBackend {
             crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         }
         let writing = || format!("writing {}", dest.display());
-        let download = Download::begin(dest).await.with_context(writing)?;
+        let download = Download::begin(dest, None).await.with_context(writing)?;
         let mut file = download.file().with_context(writing)?;
         tokio::task::spawn_blocking(move || std::io::Write::write_all(&mut file, &body))
             .await
             .context("redb download task panicked")?
             .with_context(writing)?;
-        download.finish(None).with_context(writing)
+        download.finish().with_context(writing)
     }
 
     /// Buffers the whole object, for the reason given in [`Self::put_stream`].
