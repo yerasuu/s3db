@@ -94,6 +94,9 @@ aren't affected.
 
 ### Local drivers
 
+- `files`: a listing under a prefix with a `.` directory, such as `dir/./`, gave stored files back under that spelling
+  (`dir/./b` for `dir/b`), and `object_exists` took such an alias for a stored key. Those listings are now empty, as on
+  the other drivers. Data that release 0.6.3 or older wrote under such a key is listed under its plain spelling only.
 - `redb`: on 32-bit targets, `get_range` with an offset or end over 4 GiB was cut to its low half, giving the wrong bytes
   or panicking. It fails with `ErrorKind::InvalidInput`, as `files` does, and so does an offset and length that overflow
   on any target.

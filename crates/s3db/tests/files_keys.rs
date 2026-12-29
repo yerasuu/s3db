@@ -247,6 +247,44 @@ async fn a_prefix_selects_the_same_keys_in_the_same_order_on_both_engines() {
     assert_eq!(keys(&files, "work/1").await, ["work/1/a", "work/1/b", "work/10/a"]);
 }
 
+/// Joined onto the root, `dir/./b` is the file of `dir/b`: a listing under such a
+/// prefix gave that file back under a key nobody had stored.
+#[tokio::test]
+async fn a_listing_gives_no_key_that_is_only_another_spelling_of_a_stored_one() {
+    let (files_dir, redb_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let files = files(files_dir.path());
+    let redb = open(redb_dir.path(), LocalEngine::Redb);
+    for key in ["dir/b", "dir/sub/c"] {
+        create(&files, key, b"x").await;
+        create(&redb, key, b"x").await;
+    }
+    for prefix in [
+        "./",
+        "./dir/",
+        "./dir/b",
+        "dir/./",
+        "dir/./b",
+        "dir/./sub/",
+        "dir/sub/./c",
+        "dir//",
+        "dir//b",
+        "dir/sub//c",
+        "dir/b/",
+        "dir/b/.",
+        "dir/.",
+    ] {
+        for limit in [1, usize::MAX] {
+            assert_eq!(
+                files.list_page(prefix, None, limit).await.unwrap(),
+                redb.list_page(prefix, None, limit).await.unwrap(),
+                "{prefix:?}, limit {limit}"
+            );
+        }
+        assert_eq!(keys(&files, prefix).await, keys(&redb, prefix).await, "{prefix:?}");
+        assert!(!s3db::object_exists(&files, prefix).await.unwrap(), "{prefix:?}");
+    }
+}
+
 /// Before the bound this aborted the whole process instead of failing.
 #[tokio::test]
 async fn a_range_past_the_end_fails_before_allocating_it() {

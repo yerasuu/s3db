@@ -304,6 +304,11 @@ impl FilesBackend {
         // selects `work/10/...`: only what precedes its last `/` is a
         // directory, the rest is a filter over what is in there.
         let dir = prefix.rfind('/').map_or("", |end| &prefix[..end]);
+        // No key is listed with a `.` or empty directory in it, but the file system
+        // reads through both, and would hand a stored file back under that spelling.
+        if prefix.contains('/') && dir.split('/').any(|part| part == "." || part.is_empty()) {
+            return Ok(Vec::new());
+        }
         let scan = Scan {
             root: &self.root,
             prefix,
