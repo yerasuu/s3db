@@ -54,7 +54,7 @@
 //! [`build_resilient_backend`] returns -- its own invalidation needs to see
 //! the result of a write after retry/throttle have already run, not before.
 
-use crate::backend::{Backend, Cas, DeleteOutcome, UnexplainedConflict, retrying, watch_delete};
+use crate::backend::{Backend, Cas, DeleteOutcome, UnexplainedConflict, is_refused, retrying, watch_delete};
 use crate::cache::{CacheConfig, CachedBackend};
 use crate::metrics::SharedMetrics;
 use anyhow::Context as _;
@@ -287,6 +287,13 @@ fn is_final(err: &anyhow::Error) -> bool {
     crate::backend::is_permanent(err) || crate::error::is_corrupt(err)
 }
 
+/// [`crate::ErrorKind::Unconfirmed`] for `err`, the last thing known of a write or delete
+/// that an earlier attempt may have carried out. Only its text is kept: still marked as
+/// permanent it would read as "nothing was done", which holds for the last attempt alone.
+fn in_doubt(what: &str, err: &anyhow::Error) -> anyhow::Error {
+    crate::error::ErrorKind::Unconfirmed.tag(anyhow::anyhow!("couldn't tell whether {what} landed: {err:#}"))
+}
+
 /// Records a counter per call (`s3db_backend_<op>_total`) and per outcome
 /// (`s3db_backend_<op>_errors_total` on `Err`, or on a delete left
 /// unconfirmed) -- the outermost layer, so
@@ -459,6 +466,13 @@ pub(crate) fn full_jitter_backoff(base: Duration, attempt: u32) -> Duration {
 /// backoff with jitter between attempts. Sits *outside*
 /// [`ThrottledBackend`] -- see this module's doc comment for why the sleep
 /// between attempts must never hold a concurrency permit.
+///
+/// A write or a delete can take effect in an attempt whose reply is lost, and a later
+/// attempt then be turned down for good. That refusal isn't returned as such: for
+/// `put_cas` and `delete_cas` the key is read back, which gives [`Cas::Ok`] if it
+/// shows that they landed, and otherwise the error is
+/// [`crate::ErrorKind::Unconfirmed`], as it is for the plain deletes. So an error of
+/// those two that [`crate::backend::is_permanent`] accepts means that nothing was done.
 pub struct RetryBackend {
     inner: Arc<dyn Backend>,
     max_retries: u32,
@@ -524,6 +538,8 @@ impl RetryBackend {
     /// [`Self::run`] for a delete, which reports most failures in its
     /// outcome rather than as an `Err`. Those are retried only when the driver
     /// says another attempt may work.
+    ///
+    /// A final `Err` is [`in_doubt`] unless it is that of the first attempt.
     async fn run_delete<F, Fut>(&self, f: F) -> Result<DeleteOutcome>
     where
         F: Fn() -> Fut,
@@ -536,6 +552,9 @@ impl RetryBackend {
                 Ok(outcome) => !transient.is_empty() && !outcome.all_confirmed(),
                 Err(err) => !is_final(err),
             };
+            if !retry && attempt > 0 {
+                return result.map_err(|err| in_doubt("a repeated delete", &err));
+            }
             if !retry || attempt >= self.max_retries {
                 return result;
             }
@@ -569,6 +588,9 @@ impl RetryBackend {
                         pending = Cow::Owned(transient);
                     }
                 }
+                Err(err) if is_final(&err) && attempt > 0 => {
+                    return Err(in_doubt(&format!("a repeated delete of {} keys", keys.len()), &err));
+                }
                 Err(err) if is_final(&err) || attempt >= self.max_retries => return Err(err),
                 Err(_) => {}
             }
@@ -589,6 +611,13 @@ impl RetryBackend {
     /// When that read fails too, its error is the answer: on a `Conflict` a
     /// read-modify-write loop derives its change again, on top of the write
     /// that may have landed.
+    ///
+    /// An error that ends the retries, such as a credential revoked between two
+    /// attempts, tells as little about the earlier ones. The key is read then as
+    /// well, and if it doesn't hold this write the answer is
+    /// [`crate::ErrorKind::Unconfirmed`], even with the key as it was before: a
+    /// request without an answer may still be on its way. Except when the store can
+    /// never hold the key or the value, which goes for every attempt.
     async fn run_put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         let mut attempt = 0;
         let mut retried_after_failure = false;
@@ -607,10 +636,24 @@ impl RetryBackend {
                     return match self.confirm_own_write(key, &body).await {
                         Ok(true) => Ok(Cas::Ok),
                         Ok(false) => Ok(Cas::Conflict),
-                        Err(err) => Err(err.context(UnexplainedConflict { key: key.to_string() })),
+                        // Only the text, as in `in_doubt`: it was the read that failed.
+                        Err(err) => {
+                            Err(anyhow::anyhow!("{err:#}").context(UnexplainedConflict { key: key.to_string() }))
+                        }
                     };
                 }
                 Ok(value) => return Ok(value),
+                Err(err) if retried_after_failure && is_final(&err) && !is_refused(&err) => {
+                    let what = format!("the write to {key}");
+                    return match self.confirm_own_write(key, &body).await {
+                        Ok(true) => Ok(Cas::Ok),
+                        Ok(false) => Err(in_doubt(&what, &err)),
+                        Err(unread) => Err(in_doubt(
+                            &what,
+                            &err.context(format!("reading it back failed ({unread:#})")),
+                        )),
+                    };
+                }
                 Err(err) if is_final(&err) => return Err(err),
                 Err(err) if attempt >= self.max_retries => return Err(err),
                 Err(_) => {
@@ -631,7 +674,9 @@ impl RetryBackend {
     /// When the confirming read fails too, that is the answer: the key may or
     /// may not be gone. Its error is flattened into the message so that a
     /// permanent one isn't taken for this delete's: callers read that as "no
-    /// conditional delete here" and fall back to an unconditional one.
+    /// conditional delete here" and fall back to an unconditional one. A
+    /// permanent error of an attempt after the first is treated the same way,
+    /// unless the key turns out to be gone.
     async fn run_delete_cas(&self, key: &str, expected_etag: &str) -> Result<Cas> {
         let mut attempt = 0;
         let mut retried_after_failure = false;
@@ -641,12 +686,21 @@ impl RetryBackend {
                     return match self.confirm_absent(key).await {
                         Ok(true) => Ok(Cas::Ok),
                         Ok(false) => Ok(Cas::Conflict),
-                        Err(err) => Err(crate::error::ErrorKind::Unconfirmed.tag(anyhow::anyhow!(
-                            "couldn't tell whether the delete of {key} landed: {err:#}"
-                        ))),
+                        Err(err) => Err(in_doubt(&format!("the delete of {key}"), &err)),
                     };
                 }
                 Ok(value) => return Ok(value),
+                Err(err) if retried_after_failure && is_final(&err) && !is_refused(&err) => {
+                    let what = format!("the delete of {key}");
+                    return match self.confirm_absent(key).await {
+                        Ok(true) => Ok(Cas::Ok),
+                        Ok(false) => Err(in_doubt(&what, &err)),
+                        Err(unread) => Err(in_doubt(
+                            &what,
+                            &err.context(format!("reading it back failed ({unread:#})")),
+                        )),
+                    };
+                }
                 Err(err) if is_final(&err) => return Err(err),
                 Err(err) if attempt >= self.max_retries => return Err(err),
                 Err(_) => {
@@ -685,7 +739,8 @@ impl RetryBackend {
         let mut attempt = 0;
         loop {
             match self.attempt(self.inner.get(key)).await {
-                Ok((current_body, _etag)) => return Ok(current_body == *body),
+                // An absent key reads as an empty body, which may be what was written.
+                Ok((current_body, etag)) => return Ok(etag.is_some() && current_body == *body),
                 Err(err) if is_final(&err) => return Err(err),
                 Err(err) if attempt >= self.max_retries => return Err(err),
                 Err(_) => {

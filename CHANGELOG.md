@@ -80,6 +80,17 @@
   write spool or the log of an LSM table there, a power loss can take away files whose write was confirmed. Creating
   them there already failed, but those that existed were used without a word. They still work: move them to a local
   file system such as ext4, XFS or Btrfs if the log says "the file system refuses to sync a directory".
+### Retries
+
+- **A write that may have landed is no longer reported as refused.** If an attempt got no answer and a later one was
+  turned down for good, as with a credential revoked in between, `RetryBackend` (part of the resilience stack) returned
+  that `ErrorKind::Refused`, as if nothing had been written. `put_cas` and `delete_cas` now read the key back: `Cas::Ok`
+  if they landed, otherwise `ErrorKind::Unconfirmed`, for which `is_permanent` is `false`. `delete` and `delete_many`
+  fail with `Unconfirmed` too. A refusal of the first attempt is returned as before.
+- **The same if the later attempt met a conflict and reading the key back was refused**: `is_permanent` was `true` for
+  that error.
+- **Creating an empty object isn't reported as done when the key is absent.** It could be, if the object was deleted
+  while a write without an answer was being repeated.
 
 ### Breaking changes
 

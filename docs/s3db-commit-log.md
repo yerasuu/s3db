@@ -86,10 +86,8 @@ Consecuencias para el código que ya existe:
   `s3/marker.rs`: `put_cas(…, None)` crea encima de una marca, y la posición volvería a quedar libre.
 - **Lecturas con `get_uncached`.** Una caché que recuerde «no existe» para `log/<siguiente>` dejaría al lector parado
   en una base que avanza.
-- **El `PUT` de un registro no pasa por `RetryBackend`.** Tras un intento sin respuesta, su `run_put_cas` devuelve el
-  error permanente de un intento posterior (un `403`, por ejemplo) tal cual, y eso parece «no se escribió» cuando el
-  primero pudo llegar. Además compara el cuerpo guardado con el enviado, y un registro ya recortado no se parece. El
-  confirmador hace sus propios reintentos (sección 5.2).
+- **El `PUT` de un registro no pasa por `RetryBackend`.** Para reconocer su escritura compara el cuerpo guardado con el
+  enviado, y un registro ya recortado no se parece. El confirmador hace sus propios reintentos (sección 5.2).
 - Tampoco pasa por `SpooledBackend` ni `WriteCoalescer`.
 - Un `put_cas(…, None)` que pierde hace hoy un `HEAD` de más en S3, por si hay una marca. Con varios escritores, F2
   debería tener una creación que no lo haga (rendimiento).

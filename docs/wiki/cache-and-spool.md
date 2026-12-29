@@ -39,7 +39,9 @@ Reads, writes and listings each have their own concurrency budget and breaker. A
 
 **An `Err` from a conditional write may still have been applied.** The S3/R2 driver gives `put_cas` and `delete_cas` a
 single attempt. `RetryBackend` (part of the stack above) retries and re-reads to recognise its own write; with the bare
-driver from `build_backend`, re-read before retrying.
+driver from `build_backend`, re-read before retrying. If an attempt gets no answer and a later one is refused for good
+(a credential revoked in between), `RetryBackend` reads the key back: `Cas::Ok` if the write or delete landed,
+otherwise `ErrorKind::Unconfirmed`, not `Refused`. From it, `Refused` means that nothing was done.
 `MetricsRecorder` (two methods, `counter` and `gauge`) connects your own metrics system.
 
 ## Cache
