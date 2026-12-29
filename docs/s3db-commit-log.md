@@ -52,8 +52,9 @@ D6, D7, D11 y D12 siguen abiertas. Donde una de ellas haría falta, el texto dej
 - **`sst/` y `blob/`**: los 20 dígitos son el LSN que conocía el proceso al subir el objeto, y los 32 hex son 128 bits
   aleatorios. Un nombre no se usa dos veces. El LSN solo sirve para no tomar por abandonado lo que se acaba de subir
   (sección 9); no ordena nada.
-- **Dentro de los objetos los nombres van sin raíz ni directorio** (`<20 dígitos>-<32 hex>.sst`). Al descodificar se
-  comprueba que tienen esa forma exacta antes de componer una clave con ellos; si no, `Corrupt`.
+- **Dentro de los objetos los nombres van sin raíz ni directorio** (`<20 dígitos>-<32 hex>.sst`, con el hex en
+  minúsculas). Al descodificar se comprueba que tienen esa forma exacta antes de componer una clave con ellos; si no,
+  `Corrupt`. Los de `Candidates` pueden ser además de `blob/`, que no llevan `.sst`: por eso se distinguen.
 
 ### 2.1 Ninguna clave queda debajo de otra
 
@@ -209,6 +210,8 @@ primera entra siempre. El resumen de `data` cuenta para el tamaño. Son parámet
 quien lee admite cualquiera. Un registro no está sujeto a `MAX_OBJECT_BYTES`.
 
 Las escrituras de una tabla que no existe hacen el registro `Corrupt`: pasarlas por alto sería perderlas en silencio.
+También una clave de idempotencia que ya está en `keys`, o dos veces en el registro: quien valida (sección 6.3) nunca la
+escribe otra vez, y aplicarla sería repetir la transacción.
 
 ### 4.3 Resto
 
@@ -290,8 +293,8 @@ exacta. Un campo opcional ausente se omite. `[a, b]` es una lista de longitud fi
 | Resto, parte sellada | `database` bin 16, `lsn` u64, `id` bin 16 |
 
 - **Orden de las listas**, estricto y sin repetidos: `writes` y `data.tables` por tabla y clave; `tables` por
-  identificador; `sst` por nivel y nombre; `retired` por posición y nombre; `keys` por `at`; `remove` y `names` por
-  nombre. Las claves se comparan byte a byte. Quien lee da `Corrupt` si no se cumple.
+  identificador; `sst` y `add` por nivel y nombre; `retired` por posición y nombre; `keys` por `at`; `remove` y `names`
+  por nombre. Las claves se comparan byte a byte. Quien lee da `Corrupt` si no se cumple.
 - **«El mismo contenido»** de dos puntos de control (sección 8.2) es que lo que hay dentro del sello, una vez abierto,
   sea igual byte a byte. Por eso importan el orden y que los enteros vayan en su forma más corta, como los escribe
   `rmp-serde`.
@@ -387,8 +390,10 @@ con las transacciones de la cola, hasta llenar un lote o agotar la espera (5 ms 
 - **El lote se valida contra sí mismo.** Dos transacciones del mismo registro que leyeron la misma fila y la
   escriben chocan igual que si fueran de procesos distintos.
 - Al perder se revalida **todo** lo que lee o tiene condición.
-- **La cola es estricta**: nada adelanta a lo que llegó antes. Si la primera transacción espera una lectura (sección 6),
-  las demás esperan con ella, y las que perdieron una posición vuelven delante, en su orden.
+- **La cola es estricta**: nada adelanta a lo que llegó antes. El turno se toma antes de buscar las tablas (sección
+  4.4): si no, un commit pedido después podría pasar por delante de uno que sigue la cola para encontrar la suya. Si la
+  primera transacción espera una lectura (sección 6), las demás esperan con ella, y las que perdieron una posición
+  vuelven delante, en su orden.
 
 ### 5.2 Qué significa cada respuesta a la creación
 
@@ -456,6 +461,7 @@ posición está **en duda**.
 |---|---|---|---|
 | Un error pasajero | Esperan a su plazo | Esperan a su plazo | Repite, sección 5.7 |
 | Un error definitivo (credencial revocada) | `Unknown`, ya | `Refused`: no se enviaron | En duda |
+| Nada, y el `PUT` que llevó aquí se rechazó con un error definitivo, tras otro sin saberse | `Unknown`, ya: repetirlo daría lo mismo | `Refused` | En duda |
 | Un objeto que no abre, y no son los bytes enviados | `Unknown`, ya | `Corrupt` | En duda |
 | Un registro de otro `id` con `requires` más nuevo | `Config`, definitivo: la posición es de otro | `Config` | Resuelto, pero no puede seguir |
 | Un registro de otro `id`, dañado o que rompe la cadena | `Corrupt`, definitivo, por lo mismo | `Corrupt` | Igual |
@@ -475,6 +481,7 @@ exponente limitado a 6; `cas_backoff` se queda en 1,3 s, poco para un almacén q
 
 - **El confirmador**, entre intentos sobre la misma posición. El primer `get` tras un `PUT` sin respuesta va sin espera.
   No hay número máximo: lo acota el plazo de quien espera. Al ganar o perder la posición, vuelve a empezar.
+- **Leer una posición o listar `log/`**, al abrir y al seguir la cola: 8 intentos, y `Unconfirmed`.
 - **Leer o crear `FORMAT`** (sección 4.1) y **volver al paso 2 al abrir** (sección 7.1): 8 vueltas cada uno, como mucho.
 - **Subir una SST o un objeto `data`**: 5 intentos, cada uno **con otro nombre**. Uno sin respuesta puede llegar tarde;
   no lo nombra nadie y es un abandonado más (sección 9). Agotados, `Unavailable`.
@@ -533,10 +540,10 @@ Al validar, con el estado hasta `n`:
 3. Si no: se escribe, con la clave. Con una propia, es seguro que nunca se había aplicado; con una ajena, solo que no
    se ha aplicado desde `keys_since`.
 
-Al aplicar cada posición `n`, `keys_since` pasa a ser el mayor entre el que había y `n − key_window + 1`, y se olvidan
-las claves de posiciones anteriores. Un intento previo solo pudo escribirse en una posición mayor que `c`, así que el
-paso 2 rechaza justo cuando pudo haberse olvidado, también si `key_window` creció entre medias. Sin él, un reintento
-que llega tarde se aplicaría por segunda vez en silencio.
+`keys_since` empieza en 1. Al aplicar cada posición `n`, pasa a ser el mayor entre el que había y `n − key_window + 1`,
+y se olvidan las claves de posiciones anteriores. Un intento previo solo pudo escribirse en una posición mayor que `c`,
+así que el paso 2 rechaza justo cuando pudo haberse olvidado, también si `key_window` creció entre medias. Sin él, un
+reintento que llega tarde se aplicaría por segunda vez en silencio.
 
 **Clave ajena.** No lleva `c`, porque el cliente la elige sin conocer el registro, así que el paso 2 no se le puede
 aplicar: una clave olvidada y una nueva se ven igual. Sea `m` la posición en que se aplicó el primer intento y `w` el
@@ -638,6 +645,9 @@ Cómo se valida el texto del cliente y se reduce a 16 bytes se fija en F3.
 Volver a 2 tiene que dar un punto de control mayor que el anterior. Si no lo da en 8 vueltas (sección 5.7), `Corrupt`:
 hay un resto que nada cubre, o el listado esconde claves. Así, una base cuyo listado no enseña nada acaba en un error y
 no en una base vacía, porque `log/<1>` es un resto.
+
+Quien acaba de crear la base, con un `Ok` a su `FORMAT`, no lee nada: nadie pudo escribir antes. Si su creación quedó
+sin saberse y luego se la encontró, un error definitivo al leer el registro es `Unconfirmed`, como en la sección 4.1.
 
 ### 7.2 Seguir la cola
 

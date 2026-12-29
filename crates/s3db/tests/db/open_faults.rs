@@ -89,6 +89,20 @@ async fn a_refusal_after_an_unanswered_creation_leaves_it_in_doubt() {
         assert!(!s3db::backend::is_permanent(&error), "{error:#}");
     }
 
+    // It landed and was found, and then the log can't be read.
+    let dir = tempfile::tempdir().unwrap();
+    let backend = redb(dir.path());
+    let store = Store::over(&backend);
+    store.next(Op::Put, FORMAT, Fault::LandThenFail);
+    let (first, revoked) = (store.clone(), Fault::Refuse);
+    // The first read of that record is the one before creating.
+    let later = async move { first.next(Op::Get, FIRST_RECORD, revoked) };
+    store.next(Op::Get, FIRST_RECORD, Fault::After(Box::pin(later)));
+    let error = create(store.clone()).await.unwrap_err();
+    assert!(!store.has_faults());
+    assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
+    assert!(!s3db::backend::is_permanent(&error), "{error:#}");
+
     // An object above the root is a refusal of this crate's, no less.
     let dir = tempfile::tempdir().unwrap();
     let backend = redb(dir.path());

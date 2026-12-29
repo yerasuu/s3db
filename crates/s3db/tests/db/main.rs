@@ -1,7 +1,13 @@
 //! The new engine, `s3db::db`, through its public surface. What it stores is read here with
 //! structures of these tests, from `docs/s3db-commit-log.md` and not from the crate.
 
+mod commit;
+mod commit_faults;
+mod commit_processes;
+mod format_bytes;
+mod log;
 mod open;
 mod open_faults;
+mod read;
 mod rotation;
 mod store;

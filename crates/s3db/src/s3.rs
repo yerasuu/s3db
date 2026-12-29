@@ -760,7 +760,7 @@ impl Backend for S3Backend {
         if self.put_if(key, body.clone(), expected_etag).await? == Cas::Ok {
             return Ok(Cas::Ok);
         }
-        if expected_etag.is_some() {
+        if expected_etag.is_some() || crate::backend::is_never_deleted() {
             return Ok(Cas::Conflict);
         }
         // To every reader a marker is nothing, so a create can't conflict with one.

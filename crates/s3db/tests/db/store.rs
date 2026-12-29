@@ -5,7 +5,7 @@ use futures::future::BoxFuture;
 use s3db::cipher::SALT_LEN;
 use s3db::{Backend, Cas, Cipher, DeleteOutcome, ListPage, LocalBackend, LocalEngine, LocalParams};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
@@ -23,6 +23,11 @@ pub enum Fault {
     Refuse,
     /// The request is applied and its reply is lost.
     LandThenFail,
+    /// The request is applied twice, and the reply is the second one: a proxy that repeats it.
+    /// Of a write only.
+    Twice,
+    /// Nobody knows of the request until [`Store::land_late`] applies it. Of a write only.
+    Strand,
     /// Runs first, then the request goes through: another process in between.
     After(BoxFuture<'static, ()>),
 }
@@ -40,6 +45,7 @@ struct State {
     faults: Vec<(Op, String, Fault)>,
     requests: usize,
     dies: Option<(usize, Dying)>,
+    stranded: Option<(String, Vec<u8>)>,
 }
 
 pub struct Store {
@@ -59,7 +65,10 @@ pub fn redb(root: &Path) -> Arc<dyn Backend> {
 }
 
 pub fn cipher() -> Arc<Cipher> {
-    Arc::new(Cipher::derive("test passphrase", &[7; SALT_LEN]).unwrap())
+    // Once: deriving a key takes long on purpose, and a test opens hundreds of objects.
+    static CIPHER: LazyLock<Arc<Cipher>> =
+        LazyLock::new(|| Arc::new(Cipher::derive("test passphrase", &[7; SALT_LEN]).unwrap()));
+    Arc::clone(&CIPHER)
 }
 
 pub async fn put(backend: &dyn Backend, key: &str, body: &[u8]) {
@@ -107,17 +116,34 @@ impl Store {
         !self.state.lock().unwrap().faults.is_empty()
     }
 
+    /// Applies the write that [`Fault::Strand`] held back.
+    pub async fn land_late(&self) -> Cas {
+        let (key, body) = self.state.lock().unwrap().stranded.take().unwrap();
+        self.inner.put_cas(&key, body, None).await.unwrap()
+    }
+
+    fn hit(&self, op: Op, key: &str) -> Option<Fault> {
+        let mut state = self.state.lock().unwrap();
+        state.requests += 1;
+        let hit = state.faults.iter().position(|(on, at, _)| *on == op && at == key);
+        match state.dies {
+            Some((first, Dying::Before)) if state.requests >= first => Some(Fault::Fail),
+            Some((first, Dying::After)) if state.requests >= first => Some(Fault::LandThenFail),
+            _ => hit.map(|index| state.faults.remove(index).2),
+        }
+    }
+
     async fn run<T>(&self, op: Op, key: &str, request: impl Future<Output = Result<T>> + Send) -> Result<T> {
-        let fault = {
-            let mut state = self.state.lock().unwrap();
-            state.requests += 1;
-            let hit = state.faults.iter().position(|(on, at, _)| *on == op && at == key);
-            match state.dies {
-                Some((first, Dying::Before)) if state.requests >= first => Some(Fault::Fail),
-                Some((first, Dying::After)) if state.requests >= first => Some(Fault::LandThenFail),
-                _ => hit.map(|index| state.faults.remove(index).2),
-            }
-        };
+        let fault = self.hit(op, key);
+        Self::apply(fault, op, key, request).await
+    }
+
+    async fn apply<T>(
+        fault: Option<Fault>,
+        op: Op,
+        key: &str,
+        request: impl Future<Output = Result<T>> + Send,
+    ) -> Result<T> {
         match fault {
             None => request.await,
             Some(Fault::Fail) => bail!("injected {op:?} failure on {key}"),
@@ -130,6 +156,7 @@ impl Store {
                 other.await;
                 request.await
             }
+            Some(Fault::Twice | Fault::Strand) => panic!("{op:?} is no write"),
         }
     }
 }
@@ -149,8 +176,17 @@ impl Backend for Store {
     }
 
     async fn put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
-        self.run(Op::Put, key, self.inner.put_cas(key, body, expected_etag))
-            .await
+        match self.hit(Op::Put, key) {
+            Some(Fault::Strand) => {
+                self.state.lock().unwrap().stranded = Some((key.to_string(), body));
+                bail!("injected write on its way to {key}")
+            }
+            Some(Fault::Twice) => {
+                let _ = self.inner.put_cas(key, body.clone(), expected_etag).await?;
+                self.inner.put_cas(key, body, expected_etag).await
+            }
+            fault => Self::apply(fault, Op::Put, key, self.inner.put_cas(key, body, expected_etag)).await,
+        }
     }
 
     async fn list_page(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<ListPage> {

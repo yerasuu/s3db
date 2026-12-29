@@ -414,8 +414,8 @@ async fn a_database_created_and_used_meanwhile_is_not_a_damaged_one() {
         let store = Store::over(&backend);
         let winner = Arc::clone(&backend);
         let other = async move {
-            create(Arc::clone(&winner)).await.unwrap();
-            put(winner.as_ref(), FIRST_RECORD, b"a record").await;
+            let database = create(winner).await.unwrap();
+            database.create_table("users").await.unwrap();
         };
         store.next(Op::Get, FIRST_RECORD, Fault::After(Box::pin(other)));
         let opened = match create_it {

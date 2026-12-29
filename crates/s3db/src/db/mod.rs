@@ -1,8 +1,10 @@
 //! The new engine: a database over a log of commits shared by every process that writes to
 //! it.
 //!
-//! **Under construction.** A database can be created and opened, and nothing else yet.
-//! Its protocol is `docs/s3db-commit-log.md` in the repository.
+//! **Under construction, not for real data yet.** Rows are written and read by key. Nothing
+//! moves them out of the log yet, so a handle keeps all of them in memory, and opening a
+//! database reads every commit it ever had. A commit has no deadline: while the store
+//! fails, it waits. The protocol is `docs/s3db-commit-log.md` in the repository.
 //!
 //! A database is a root in a bucket: a prefix with everything of it below, next to
 //! whatever else the bucket holds. Nothing else may write or delete there, bucket
@@ -12,27 +14,55 @@
 //! [`crate::ErrorKind::Config`]: move those buckets to `redb` with `s3db-local-migrate`.
 //!
 //! ```
-//! use s3db::db::{Database, NewDatabase, Options};
-//! use s3db::{Backend, Cipher};
+//! use s3db::db::{Batch, Database, NewDatabase, Options};
+//! use s3db::{Backend, Cipher, LocalBackend, LocalEngine, LocalParams};
 //! use std::sync::Arc;
 //!
-//! async fn start(backend: Arc<dyn Backend>, cipher: Arc<Cipher>) -> anyhow::Result<Database> {
-//!     let new = NewDatabase::new(1_000_000, 100_000);
-//!     Database::open_or_create(backend, cipher, "app/main", new, Options::default()).await
-//! }
+//! # #[tokio::main]
+//! # async fn main() -> anyhow::Result<()> {
+//! # let dir = tempfile::tempdir()?;
+//! # let path = dir.path().to_string_lossy();
+//! let backend: Arc<dyn Backend> = Arc::new(LocalBackend::new(&LocalParams::new(path, LocalEngine::Redb)));
+//! let cipher = Arc::new(Cipher::derive("a long passphrase", &[7; s3db::cipher::SALT_LEN])?);
+//! let new = NewDatabase::new(1_000_000, 100_000);
+//! let database = Database::open_or_create(backend, cipher, "app/main", new, Options::default()).await?;
+//!
+//! database.create_table("users").await?;
+//! let mut batch = Batch::new();
+//! batch.put("users", "ada", "Ada Lovelace").delete("users", "bob");
+//! let version = database.commit(batch).await?;
+//!
+//! let row = database.snapshot().get("users", "ada").await?.expect("it was just written");
+//! assert_eq!((row.value.as_slice(), row.version), (b"Ada Lovelace".as_slice(), version));
+//! # Ok(())
+//! # }
 //! ```
 
+mod batch;
+mod bin;
+mod committer;
 mod format;
 mod keys;
+mod log;
+mod patience;
 mod presence;
+mod record;
+mod snapshot;
+mod state;
+
+pub use batch::Batch;
+pub use snapshot::{Row, Snapshot, Version};
 
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::error::check;
 use anyhow::Result;
-use format::{Id, Place};
+use committer::Committer;
+use format::{Creator, Place, creation_in_doubt, is_refusal};
 use keys::Root;
+use log::Log;
 pub(crate) use presence::{refuse_databases, trace_in_key, trace_in_store};
+use state::Shared;
 use std::sync::Arc;
 
 /// What is decided when a database is created, and stored in it: every process that opens
@@ -65,23 +95,20 @@ impl NewDatabase {
 pub struct Options {}
 
 /// An open database. Cloning it is cheap, and the clones are the same handle.
+///
+/// A handle knows of the commits of others when it commits, and when [`Self::latest`] is
+/// called. It doesn't look for them on its own.
 #[derive(Clone)]
-pub struct Database(Arc<Inner>);
-
-struct Inner {
-    backend: Arc<dyn Backend>,
-    cipher: Arc<Cipher>,
-    root: Root,
-    id: Id,
-}
+pub struct Database(Arc<Committer>);
 
 impl std::fmt::Debug for Database {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let log = &self.0.log;
         f.debug_struct("Database")
-            .field("root", &self.0.root.as_str())
-            .field("id", &self.0.id)
-            .field("backend", &self.0.backend)
-            .field("cipher", &self.0.cipher)
+            .field("root", &log.root.as_str())
+            .field("id", &log.database)
+            .field("backend", &log.backend)
+            .field("cipher", &log.cipher)
             .finish()
     }
 }
@@ -108,7 +135,7 @@ impl Database {
     /// - `Refused`: there is an object at `root` or at a prefix of it (`a` for `a/b`), or
     ///   the store turned the request down.
     /// - `Corrupt`: the database can't be read, by damage or with this `cipher`, or has data
-    ///   and lost its `FORMAT` object.
+    ///   and lost its `FORMAT` object, or a record of its log.
     /// - `Unconfirmed`: the store kept failing. The database may have been created: call this
     ///   again.
     pub async fn open_or_create(
@@ -149,12 +176,81 @@ impl Database {
             cipher: &cipher,
             root: &root,
         };
-        let id = place.load(new).await?.database;
-        Ok(Database(Arc::new(Inner {
+        let (format, creator) = place.load(new).await?;
+        let log = Log {
             backend,
             cipher,
             root,
-            id,
-        })))
+            database: format.database,
+            state: Arc::new(Shared::new(format.key_window)),
+        };
+        if creator != Creator::ThisCall {
+            log.read_whole().await.map_err(|error| match creator {
+                // A refusal says that nothing was written.
+                Creator::Unknown if is_refusal(&error) => creation_in_doubt(&log.root, &error),
+                _ => error,
+            })?;
+        }
+        Ok(Database(Arc::new(Committer::new(log))))
+    }
+
+    /// Creates the table `name`, unless there is one already, which is fine too: also one that
+    /// another process creates at the same time.
+    ///
+    /// `name` is 1 to 64 characters of `[A-Za-z0-9_-]`, where case matters. A database has 4096
+    /// tables at most, and none can be deleted or renamed yet.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for the name or the number of tables. The rest, as in [`Self::commit`].
+    pub async fn create_table(&self, name: &str) -> Result<()> {
+        self.0.create_table(name).await
+    }
+
+    /// Writes all of `batch` or nothing, and returns once it is stored for good.
+    ///
+    /// The commits of a handle and of its clones go one after another, in the order in which
+    /// these calls are first polled. None overtakes another, not even one that is still
+    /// insisting. Those of other handles and processes go in between.
+    ///
+    /// **There is no deadline yet**: while the store doesn't answer, this waits, and the
+    /// commits behind it too. Dropping the call before it returns is not an answer either: the
+    /// batch may be stored, or be stored a moment later. It never gets behind a later commit
+    /// of this handle.
+    ///
+    /// # Errors
+    ///
+    /// With `Unconfirmed` the batch may be stored, or be stored a moment later. **With any other
+    /// nothing of it is stored, and never will be.** [`ErrorKind`](crate::ErrorKind):
+    ///
+    /// - `InvalidInput`: `batch` is empty or breaks one of the limits of [`Batch`].
+    /// - `NotFound`: there is no table of that name.
+    /// - `Refused`: the store turned it down.
+    /// - `Config`: a newer version of this crate writes to the database.
+    /// - `Corrupt`: the log can't be read, by damage.
+    /// - `Unconfirmed`: the store turned a request down after another one without an answer, or
+    ///   what is stored in its place can't be read. Also if the log couldn't be read to look for
+    ///   a table that this handle doesn't know.
+    pub async fn commit(&self, batch: Batch) -> Result<Version> {
+        self.0.commit(batch).await
+    }
+
+    /// The database as this handle knows it: with every commit that it has confirmed, and those
+    /// of others up to the last one it has seen. It sends no request.
+    #[must_use]
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot::new(&self.0.log.state)
+    }
+
+    /// The database with every commit that anybody had confirmed when this was called.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind`](crate::ErrorKind) `Refused`, `Config` and `Corrupt` as in
+    /// [`Self::commit`], and `Unconfirmed` if the store kept failing. [`Self::snapshot`] goes
+    /// on working.
+    pub async fn latest(&self) -> Result<Snapshot> {
+        self.0.log.follow().await?;
+        Ok(self.snapshot())
     }
 }

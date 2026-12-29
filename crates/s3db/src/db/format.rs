@@ -2,75 +2,27 @@
 //! `docs/s3db-commit-log.md`.
 
 use super::NewDatabase;
+use super::bin::Id;
 use super::keys::Root;
+use super::patience::{MAX_TURNS, gave_up, is_definitive, pause};
 use crate::backend::{Backend, Cas, for_database, is_permanent};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::error::{ErrorKind, check, fail};
 use crate::msgpack;
-use crate::resilience::{full_jitter_backoff, in_doubt};
+use crate::resilience::in_doubt;
 use anyhow::{Context, Result};
-use serde::de::{IgnoredAny, Visitor};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::time::Duration;
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize};
 
 const VERSION: u32 = 1;
 pub(super) const FIRST_LSN: u64 = 1;
-const MAX_TURNS: u32 = 8;
-/// Doubled up to 3.2 s by the last wait.
-const BASE_BACKOFF: Duration = Duration::from_millis(50);
-
-/// 16 random bytes, stored as MessagePack `bin`: serde writes an array as a list of
-/// numbers, and would take one back.
-#[derive(Clone, Copy)]
-pub(super) struct Id([u8; 16]);
-
-impl Id {
-    fn random() -> Result<Self> {
-        let mut bytes = [0; 16];
-        getrandom::fill(&mut bytes).context("generating a database id (system RNG)")?;
-        Ok(Id(bytes))
-    }
-}
-
-impl std::fmt::Debug for Id {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
-    }
-}
-
-impl Serialize for Id {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bytes(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for Id {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Bytes;
-
-        impl Visitor<'_> for Bytes {
-            type Value = Id;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("16 bytes")
-            }
-
-            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Id, E> {
-                let id = bytes.try_into().map_err(|_| E::invalid_length(bytes.len(), &self))?;
-                Ok(Id(id))
-            }
-        }
-
-        deserializer.deserialize_bytes(Bytes)
-    }
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Format {
     format: u32,
     pub(super) database: Id,
-    key_window: u64,
+    pub(super) key_window: u64,
     retention: u64,
 }
 
@@ -122,8 +74,18 @@ pub(super) fn may_be_format(key: &str, sealed: &[u8], cipher: &Cipher) -> bool {
     decode::<AnyFormat>(key, &plain).is_ok() || decode::<IgnoredAny>(key, &plain).is_err()
 }
 
-fn decode<T: serde::de::DeserializeOwned>(key: &str, plain: &[u8]) -> Result<T> {
+pub(super) fn decode<T: serde::de::DeserializeOwned>(key: &str, plain: &[u8]) -> Result<T> {
     msgpack::from_slice(plain).map_err(|e| ErrorKind::Corrupt.context(e, format!("{key} is damaged")))
+}
+
+/// Who created the database that [`Place::load`] found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Creator {
+    /// This call, a moment ago: nobody had written to it.
+    ThisCall,
+    /// Maybe this call, with a write whose reply was lost.
+    Unknown,
+    SomebodyElse,
 }
 
 /// Where `FORMAT` is, or is about to be.
@@ -138,40 +100,34 @@ impl Place<'_> {
     ///
     /// Everything is looked at again on each turn: whoever else is creating the same
     /// database may win at any point, and a write without an answer may have landed.
-    pub(super) async fn load(&self, new: Option<&NewDatabase>) -> Result<Format> {
+    pub(super) async fn load(&self, new: Option<&NewDatabase>) -> Result<(Format, Creator)> {
         let mut unanswered = false;
         let mut turn = 0;
         loop {
             let error = match self.turn(new, &mut unanswered).await {
-                Ok(Some(format)) => return Ok(format),
+                Ok(Some((format, Creator::SomebodyElse))) if unanswered => return Ok((format, Creator::Unknown)),
+                Ok(Some(found)) => return Ok(found),
                 Ok(None) => anyhow::anyhow!("the store says that it exists, and then doesn't have it"),
                 // A refusal reads as "nothing was written", and an earlier write may still land.
-                Err(error) if unanswered && is_refusal(&error) => return Err(self.creation_in_doubt(&error)),
+                Err(error) if unanswered && is_refusal(&error) => return Err(creation_in_doubt(self.root, &error)),
                 Err(error) if is_definitive(&error) => return Err(error),
                 Err(error) => error,
             };
             turn += 1;
             if turn == MAX_TURNS {
                 return Err(match unanswered {
-                    true => self.creation_in_doubt(&error),
-                    false => {
-                        let what = format!("gave up on {} after {MAX_TURNS} attempts", self.root.format());
-                        ErrorKind::Unconfirmed.context(error, what)
-                    }
+                    true => creation_in_doubt(self.root, &error),
+                    false => gave_up(error, &self.root.format()),
                 });
             }
-            tokio::time::sleep(full_jitter_backoff(BASE_BACKOFF, turn - 1)).await;
+            pause(turn - 1).await;
         }
     }
 
-    fn creation_in_doubt(&self, error: &anyhow::Error) -> anyhow::Error {
-        in_doubt(&format!("the creation of {}", self.root.format()), error)
-    }
-
     /// `None` if somebody else created it meanwhile.
-    async fn turn(&self, new: Option<&NewDatabase>, unanswered: &mut bool) -> Result<Option<Format>> {
+    async fn turn(&self, new: Option<&NewDatabase>, unanswered: &mut bool) -> Result<Option<(Format, Creator)>> {
         if let Some(format) = self.read().await? {
-            return Ok(Some(format));
+            return Ok(Some((format, Creator::SomebodyElse)));
         }
         if self.has_data().await? {
             // Somebody may have created the database, and written to it, since that read.
@@ -183,7 +139,7 @@ impl Place<'_> {
                     self.root.format()
                 );
             };
-            return Ok(Some(format));
+            return Ok(Some((format, Creator::SomebodyElse)));
         }
         let Some(new) = new else {
             fail!(NotFound, "there is no database at {:?}", self.root.as_str());
@@ -199,7 +155,7 @@ impl Place<'_> {
         let key = self.root.format();
         let sealed = format.seal(&key, self.cipher)?;
         match self.backend.put_cas(&key, sealed, None).await {
-            Ok(Cas::Ok) => Ok(Some(format)),
+            Ok(Cas::Ok) => Ok(Some((format, Creator::ThisCall))),
             Ok(Cas::Conflict) => Ok(None),
             Err(error) => {
                 *unanswered |= !is_definitive(&error);
@@ -240,18 +196,11 @@ impl Place<'_> {
     }
 }
 
-/// Whether `error` says that a request was turned down, not what is stored.
-fn is_refusal(error: &anyhow::Error) -> bool {
-    is_permanent(error) || ErrorKind::of(error) == ErrorKind::Refused
+pub(super) fn creation_in_doubt(root: &Root, error: &anyhow::Error) -> anyhow::Error {
+    in_doubt(&format!("the creation of {}", root.format()), error)
 }
 
-/// Whether another turn would end the same way. The classes left out are those of a store
-/// that didn't answer, or that may answer something else later.
-fn is_definitive(error: &anyhow::Error) -> bool {
-    let kind = ErrorKind::of(error);
-    is_permanent(error)
-        || matches!(
-            kind,
-            ErrorKind::InvalidInput | ErrorKind::Config | ErrorKind::NotFound | ErrorKind::Refused | ErrorKind::Corrupt
-        )
+/// Whether `error` says that a request was turned down, not what is stored.
+pub(super) fn is_refusal(error: &anyhow::Error) -> bool {
+    is_permanent(error) || ErrorKind::of(error) == ErrorKind::Refused
 }

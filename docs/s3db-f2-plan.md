@@ -16,7 +16,7 @@ S0 → S1 → S2 → S3 → S4 → S5 → S6 → S7 ┐
 |---|---|---|---|
 | S0 ✅ | Especificación implementable | P | — |
 | S1 ✅ | Crear y abrir una base | P–M | S0 |
-| S2 | Commits de una transacción, lectura del registro, instantáneas | M–G | S1 |
+| S2 ✅ | Commits de una transacción, lectura del registro, instantáneas | M–G | S1 |
 | S3 | Los tres resultados | M | S2 |
 | S4 | Commit en grupo y condiciones | M | S3 |
 | S5 | Vaciar a SST y leer mezclando | G | S4 |
@@ -100,12 +100,14 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
   `Config` y no `Corrupt`; `files` rechazado, desnudo y bajo cada decorador de la biblioteca; respuesta perdida al
   crear, y muerte antes y después.
 
-### S2. Commits de una transacción, lectura del registro, instantáneas
+### S2. Commits de una transacción, lectura del registro, instantáneas ✅
 
 - **Qué**: duradero antes de confirmar, para escrituras a ciegas y con varios escritores. Secciones 4.2, 4.4 a 4.6, 5.1,
   7.1 (sin punto de control), 7.2 y 7.3.
-- **Ficheros**: `src/db/{record,state,committer,batch,snapshot}.rs`, `src/backend.rs` y `src/s3.rs` (crear en `log/` sin
-  el `HEAD`), `tests/db/{commit,read,format_bytes}.rs`, `tests/s3_requests.rs`.
+- **Ficheros**: `src/db/{record,state,committer,batch,snapshot}.rs`, `src/db/log.rs` (leer el registro),
+  `src/db/patience.rs` (las esperas de 5.7), `src/db/bin.rs` (los `bin` de MessagePack), `src/backend.rs` y `src/s3.rs`
+  (crear en `log/` sin el `HEAD`), `tests/db/{commit,commit_faults,commit_processes,read,format_bytes,log}.rs`,
+  `tests/s3_requests.rs`.
 - **Alcance**:
   - El formato entero del registro, con `key`, `data` y todos los cambios, para no tocarlo después. Lo que este paso no
     sabe aplicar (`data`, `Tables` con SST) es un error, nunca se pasa por alto.
@@ -127,7 +129,12 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
   perdida, conflicto con uno mismo y errores pasajeros en `log/<n>`: aplicado una vez; lo mismo con `RetryBackend` y
   `CachedBackend` encima; muerte antes y después de cada petición; varios procesos en `redb`, matando al que escribe, y
   lo confirmado sigue ahí (R5); perder una creación en S3 no envía un `HEAD`.
-- **Hasta S3** un commit no tiene plazo: con el almacén caído espera. No se publica así.
+- **Hasta S3** un commit no tiene plazo: con el almacén caído espera. No se publica así. Donde la especificación dice
+  `Unknown`, el error es `Unconfirmed`, sin `lsn` ni `record`. El ciclo corre en la llamada, con un turno estricto, y no
+  en una tarea: soltar un commit en vuelo es como la muerte del proceso, y el siguiente propone otro registro para esa
+  posición. Si el soltado llegó, lo lee como ajeno.
+- **Hasta S6** encontrar un resto es `Config`, y `Unconfirmed` para un commit que quería esa posición. Todo `Tables` que
+  valga es `Config`, lleve SST o no.
 
 ### S3. Los tres resultados
 

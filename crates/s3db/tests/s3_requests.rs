@@ -3,8 +3,9 @@
 
 use s3db::backend::is_permanent;
 use s3db::config::S3Params;
+use s3db::db::{Database, NewDatabase, Options};
 use s3db::resilience::RetryBackend;
-use s3db::{Backend, Cas, DeleteOutcome, ErrorKind, RecoveryReport, S3Backend, SpooledBackend};
+use s3db::{Backend, Cas, Cipher, DeleteOutcome, ErrorKind, RecoveryReport, S3Backend, SpooledBackend};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -353,4 +354,36 @@ async fn an_empty_range_of_a_missing_key_is_not_found() {
     let (backend, _) = server(|_| (404, "<Error><Code>NoSuchBucket</Code></Error>".to_string())).await;
     let error = backend.get_range("k", 0, 0).await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
+}
+
+/// Nothing is ever deleted in the log of a database, so whoever loses a position has nothing to
+/// look for there. A look that failed would take the place of the conflict, too.
+#[tokio::test]
+async fn losing_a_position_of_the_log_sends_no_head() {
+    let missing = || (404, "<Error><Code>NoSuchKey</Code></Error>".to_string());
+    let (backend, seen) = server(move |n| match n {
+        // `FORMAT`, the first record, the checkpoints and what is above the root.
+        0 | 1 | 3 => missing(),
+        2 => (
+            200,
+            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>".to_string(),
+        ),
+        // `FORMAT` is written. A log that nobody could write to yet isn't read.
+        4 => (200, String::new()),
+        5 => (412, "<Error><Code>PreconditionFailed</Code></Error>".to_string()),
+        6 => missing(),
+        _ => (200, String::new()),
+    })
+    .await;
+    let cipher = Arc::new(Cipher::disabled());
+    let new = NewDatabase::new(1, 1);
+    let database = Database::open_or_create(Arc::new(backend), cipher, "app", new, Options::default());
+    let database = database.await.unwrap();
+    database.create_table("t").await.unwrap();
+    let seen = seen.lock().unwrap();
+    let sent: Vec<_> = seen[5..]
+        .iter()
+        .map(|(line, _)| line.split(['?', ' ']).next().unwrap())
+        .collect();
+    assert_eq!(sent, ["PUT", "GET", "PUT"]);
 }

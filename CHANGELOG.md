@@ -24,9 +24,18 @@
 ### New engine, under construction
 
 - **New module `s3db::db`**, the engine that will take the place of the current one: a log of commits shared by every
-  process that writes. For now `Database::open_or_create` and `Database::open` create and open a database, which can't
-  hold anything yet. What decides the contents of a database, `NewDatabase`, is given when it is created and stored in
-  it; `Options` is what each process chooses.
+  process that writes. `Database::open_or_create` and `Database::open` create and open a database. What decides the
+  contents of a database, `NewDatabase`, is given when it is created and stored in it; `Options` is what each process
+  chooses.
+- **Tables of rows, with keys and values of any bytes.** `Database::create_table` creates one, and `Database::commit`
+  writes a `Batch` of puts and deletes, whole or not at all, and returns its `Version` once it is stored for good. The
+  commits of a handle keep the order they were asked in, and several processes can write at once. An error other than
+  `ErrorKind::Unconfirmed` means that nothing was written, nor will be.
+- **Reads are of a `Snapshot`**, which never changes: `Database::snapshot` is what the handle knows, without any
+  request, and `Database::latest` has every commit confirmed before the call. `Snapshot::get` returns a `Row`, with its
+  value and the version that wrote it.
+- **It is not for real data yet.** A commit has no deadline and waits while the store fails, every row stays in memory,
+  and opening a database reads its whole log.
 - **It doesn't work on the `files` engine**, bare or under any decorator of this crate: it fails with
   `ErrorKind::Config`. Move those buckets to `redb` with `s3db-local-migrate`.
 - **`key_rotation::reencrypt` and `Step::ResealOlderFormats` of `compat::apply` refuse a bucket that holds such a

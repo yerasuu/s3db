@@ -194,6 +194,8 @@ tokio::task_local! {
     static BEFORE_CREATING: ();
     /// Set while [`for_database`] is calling into the driver.
     static FOR_DATABASE: ();
+    /// Set while [`never_deleted`] is calling into the driver.
+    static NEVER_DELETED: ();
     /// Set while [`marking_deleted`] is calling into the driver, to `true` once it asked.
     static MAY_MARK_DELETED: Cell<bool>;
     /// The keys given to [`before_committing`] while it reads one of them, or
@@ -252,6 +254,22 @@ pub(crate) async fn for_database<F: Future>(read: F) -> F::Output {
 /// Whether the read being run comes from [`for_database`].
 pub(crate) fn is_for_database() -> bool {
     FOR_DATABASE.try_with(|()| ()).is_ok()
+}
+
+/// Runs `create`, which creates a key that nobody ever deletes, so that a driver which
+/// loses doesn't look for what it leaves in the place of a deleted object. That is one
+/// request less, and one less to fail: its error would take the place of the conflict and
+/// could read as a refusal.
+///
+/// Not a method of [`Backend`], as in [`before_creating`]. If a decorator from outside
+/// this crate runs the call in another task, the driver looks all the same.
+pub(crate) async fn never_deleted<F: Future>(create: F) -> F::Output {
+    NEVER_DELETED.scope((), create).await
+}
+
+/// Whether the creation being run comes from [`never_deleted`].
+pub(crate) fn is_never_deleted() -> bool {
+    NEVER_DELETED.try_with(|()| ()).is_ok()
 }
 
 /// [`Backend::delete_cas`] that a driver without conditional deletes may carry out by

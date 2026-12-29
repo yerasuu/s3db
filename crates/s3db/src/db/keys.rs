@@ -68,6 +68,11 @@ impl Root {
         format!("{}/log/{:016}/{:04}", self.0, lsn / LOG_DIRECTORY, lsn % LOG_DIRECTORY)
     }
 
+    /// The prefix of every record.
+    pub(super) fn records(&self) -> String {
+        format!("{}/log/", self.0)
+    }
+
     /// The prefix of every checkpoint.
     pub(super) fn checkpoints(&self) -> String {
         format!("{}/ckpt/", self.0)
