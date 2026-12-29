@@ -12,7 +12,7 @@ use crate::naming::validate_path;
 use crate::nesting::may_create;
 use crate::payload::{get_record, open_record};
 use crate::record_keys::{self, Layout, Read, RecordKey, Whose, hashed_prefix};
-use crate::tombstones::{self, Filed};
+use crate::tombstones::{self, Filed, Filings};
 use crate::ttl::{self, ExpiryAt};
 use anyhow::{Context, Result, anyhow};
 use serde::de::DeserializeOwned;
@@ -56,7 +56,8 @@ pub(super) fn hashed_times(view: &Collection, keys: Vec<String>) -> HashSet<Stri
 /// The tombstone of a delete made since the backup goes once the entry is back,
 /// in the order [`Collection::restore`] does it and for the same reason. It would
 /// call a live entry deleted, and undoing it would be refused. An older one was
-/// there when the backup was taken, next to the live entry, and stays.
+/// there when the backup was taken, next to the live entry, and stays. So does the last,
+/// settled, if there is an earlier one of a later release: see [`crate::tombstones`].
 pub(super) async fn restore_one_entity(ctx: &RestoreCtx<'_>, name: &str, plain: &[u8]) -> Result<()> {
     let dest_key = ctx.collection.key(name)?;
     refuse_unlisted(ctx, name).await?;
@@ -76,19 +77,14 @@ pub(super) async fn restore_one_entity(ctx: &RestoreCtx<'_>, name: &str, plain: 
         .await?;
     // Read before the entry is written: only so are they known not to be of a
     // delete made after that.
-    let undone = later_tombstones(ctx, name).await?;
+    let filings = known_tombstones(ctx, name).await?;
     write_over(ctx.dest_backend, &dest_key, &resealed, current_etag).await?;
-    for filed in undone {
-        let removed = async {
-            filed.remove(ctx.dest_backend, ctx.dest_cipher).await?;
-            filed.remove_copy(ctx.dest_backend, ctx.dest_cipher).await?;
-            anyhow::Ok(())
-        };
-        removed
-            .await
-            .with_context(|| format!("removing {}, whose entry was restored", filed.key))?;
-    }
-    Ok(())
+    let is_later =
+        |filed: &Filed| matches!(&filed.record, Ok(tombstone) if tombstone.deleted_at_ms >= ctx.started_at_ms);
+    filings
+        .undo(ctx.dest_backend, ctx.dest_cipher, is_later)
+        .await
+        .with_context(|| format!("removing the tombstones of {name}, whose entry was restored"))
 }
 
 /// Fails if restoring `name` would create an entry that the destination leaves out of its
@@ -101,27 +97,25 @@ pub(super) async fn refuse_unlisted(ctx: &RestoreCtx<'_>, name: &str) -> Result<
     Ok(())
 }
 
-/// The tombstones of `name` in the destination that are of deletes made since the
-/// backup was started, the oldest first.
-async fn later_tombstones(ctx: &RestoreCtx<'_>, name: &str) -> Result<Vec<Filed>> {
+/// The tombstones of `name` in the destination.
+///
+/// # Errors
+///
+/// Also if a later release wrote the last one: that does say when the delete was, to a
+/// version that can read it. An earlier one is left where it is.
+async fn known_tombstones(ctx: &RestoreCtx<'_>, name: &str) -> Result<Filings> {
     let filings = tombstones::load_any(ctx.dest_backend, ctx.dest_cipher, ctx.collection, name).await?;
-    let mut later = Vec::new();
-    for filed in filings.into_oldest_first() {
-        match &filed.record {
-            Ok(tombstone) if tombstone.deleted_at_ms >= ctx.started_at_ms => later.push(filed),
-            Ok(_) => {}
-            // That version does say when the delete was, to one that can read it.
-            Err(_) if filed.is_newer => {
-                filed.record?;
-            }
-            // Nothing says when that delete was. Failing would leave the restore
-            // unfinished for good, over an object it doesn't need.
-            Err(error) => {
-                tracing::warn!(target: "s3db::backup", key = %crate::redact::key(&filed.key), cause = %crate::redact::cause(error.as_ref()), "couldn't read the tombstone of a restored entry, leaving it");
-            }
+    if filings.unreadable().is_some_and(|last| last.is_newer) {
+        return filings.readable();
+    }
+    for filed in filings.iter().filter(|filed| !filed.is_newer) {
+        // Nothing says when that delete was. Failing would leave the restore
+        // unfinished for good, over an object it doesn't need.
+        if let Err(error) = &filed.record {
+            tracing::warn!(target: "s3db::backup", key = %crate::redact::key(&filed.key), cause = %crate::redact::cause(error.as_ref()), "couldn't read the tombstone of a restored entry, leaving it");
         }
     }
-    Ok(later)
+    Ok(filings)
 }
 
 // The backup's own objects are read uncached: `delete_backup` frees an id, so
@@ -343,10 +337,8 @@ pub(super) async fn restore_one_tombstone(ctx: &RestoreCtx<'_>, name: &str, mut 
     let (dest_backend, dest_cipher) = (ctx.dest_backend, ctx.dest_cipher);
     let (replaced, last) = tombstones::list(dest_backend, ctx.collection, name).await?;
     tombstones::file_after(dest_backend, dest_cipher, ctx.collection, name, tombstone, last).await?;
-    if !replaced.is_empty() {
-        // What stays is for a sweep: the one from the backup counts already.
-        let _ = dest_backend.delete_many(&replaced).await;
-    }
+    // The one from the backup counts already.
+    tombstones::remove_replaced(dest_backend, dest_cipher, &replaced).await;
     Ok(())
 }
 

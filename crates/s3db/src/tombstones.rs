@@ -50,6 +50,13 @@
 //! copy counts for nothing: the next run finishes it if the tombstone it is of is still
 //! there, and a sweep removes it if not.
 //!
+//! # Those of a later release
+//!
+//! This release can't tell what one says, so it never removes it, and the last tombstone
+//! that can be read stays with it: without that one, it would be the last. Everything that
+//! goes by the last would fail then, and to the release that can read it the way back would
+//! be to an older value.
+//!
 //! # Who forgot a tombstone that is being moved
 //!
 //! For a while there are two of one delete, and of several calls to forget it one may
@@ -67,7 +74,7 @@ use crate::backend::{Backend, Cas, is_permanent, is_refused};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, Tombstone};
-use crate::error::{is_corrupt, of_record};
+use crate::error::{is_corrupt, of_record, unreadable_record};
 use crate::migrate::digest;
 use crate::naming::validate_path;
 use crate::payload::{delete_confirmed, delete_unchanged, encode, list_all_keys, put_json};
@@ -247,6 +254,47 @@ impl Filed {
             changed = Some(current);
         }
         crate::error::fail!(Conflict, "{}: it kept changing while it was being removed", self.key)
+    }
+
+    /// [`Self::remove`] for one that isn't the last. `true` if it stays because a later
+    /// release wrote it, which is no error: see the module doc.
+    pub(crate) async fn remove_earlier(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<bool> {
+        if self.is_newer {
+            return Ok(true);
+        }
+        match self.remove(backend, cipher).await {
+            Ok(_) => Ok(false),
+            // Written since it was read here.
+            Err(error) if unreadable_record(&error).is_some() => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Marks it as [`PurgeState::Purged`], for a delete that was undone and whose tombstone
+    /// has to stay: no sweep is to finish it.
+    async fn settle(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
+        let mut changed = None;
+        for _ in 0..MAX_UPDATE_ATTEMPTS {
+            let filed = changed.as_ref().unwrap_or(self);
+            let Ok(record) = &filed.record else {
+                return Ok(());
+            };
+            if record.purge_state == PurgeState::Purged {
+                return Ok(());
+            }
+            let settled = Tombstone {
+                purge_state: PurgeState::Purged,
+                ..record.clone()
+            };
+            if without_replay(put_json(backend, &self.key, &settled, filed.etag(), cipher)).await? == Cas::Ok {
+                return Ok(());
+            }
+            let Some(current) = self.read_again(backend, cipher).await? else {
+                return Ok(());
+            };
+            changed = Some(current);
+        }
+        crate::error::fail!(Conflict, "{}: it kept changing while it was being settled", self.key)
     }
 
     /// Deletes this one and the copy that [`move_shared`] may have made of it. Not for one
@@ -624,6 +672,40 @@ impl Filings {
                 .is_some_and(|(current, _)| current.is_purged() && current.key != filed.key)
     }
 
+    /// Whether a later release wrote one that isn't the last.
+    pub(crate) fn has_newer_earlier(&self) -> bool {
+        self.others().any(|filed| filed.is_newer)
+    }
+
+    /// Removes those that `is_undone`, now that their entry is back. If one of a later
+    /// release stays, so does the last, settled: see the module doc.
+    pub(crate) async fn undo(
+        &self,
+        backend: &dyn Backend,
+        cipher: &Cipher,
+        is_undone: impl Fn(&Filed) -> bool,
+    ) -> Result<()> {
+        let mut keeps_last = self.has_newer_earlier();
+        for filed in self.others().filter(|filed| is_undone(filed)) {
+            keeps_last |= filed.remove_earlier(backend, cipher).await?;
+        }
+        // At the end, or stopping before would leave the way back to an older value.
+        if let Some((last, _)) = self.current().filter(|(last, _)| is_undone(last)) {
+            if keeps_last {
+                last.settle(backend, cipher).await?;
+            } else {
+                last.remove(backend, cipher).await?;
+            }
+        }
+        for filed in self.iter().filter(|filed| is_undone(filed)) {
+            // The last may be that copy.
+            if !(keeps_last && self.is_moved(filed)) {
+                filed.remove_copy(backend, cipher).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether [`Collection::restore`] may need `version`.
     pub(crate) fn name_version(&self, version: &str) -> bool {
         self.filed
@@ -785,6 +867,17 @@ pub(crate) async fn list(backend: &dyn Backend, collection: &Collection, name: &
         _ => false,
     });
     Ok((keys, last))
+}
+
+/// Removes the tombstones at `earlier`, which [`list`] gave, once a later one counts. One of
+/// a later release stays, so each is read before. What can't be removed is for a sweep,
+/// which reports it.
+pub(crate) async fn remove_replaced(backend: &dyn Backend, cipher: &Cipher, earlier: &[String]) {
+    for key in earlier {
+        if let Ok(Some(filed)) = read(backend, cipher, key).await {
+            let _ = filed.remove_earlier(backend, cipher).await;
+        }
+    }
 }
 
 /// Stores `tombstone` for a new delete of `name`, after all those up to `seen`.

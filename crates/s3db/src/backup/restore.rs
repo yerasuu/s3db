@@ -212,7 +212,8 @@ async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_i
 /// there; if one is under the same etag with another value, the backup's becomes
 /// `<etag>.2`, or the next free number. An entry deleted after the backup comes
 /// back and the tombstone of that delete goes; the value it deleted is still an
-/// archived version.
+/// archived version. If a newer version of s3db wrote the tombstone of an earlier delete,
+/// both stay, as with [`Collection::restore`].
 ///
 /// A restored entry has the deadline it had in the backup, or none if it had
 /// none there, whatever it has now. One that has passed meanwhile still counts:

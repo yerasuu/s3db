@@ -172,7 +172,7 @@ pub async fn back_up(backend: &dyn Backend, cipher: &Cipher) {
     tokio::time::sleep(Duration::from_millis(5)).await;
 }
 
-async fn bring_back(backend: &dyn Backend, cipher: &Cipher) {
+pub async fn bring_back(backend: &dyn Backend, cipher: &Cipher) {
     let (from, to) = (Source::new(backend, cipher), Destination::new(backend, cipher));
     let options = RestoreOptions::default().on_existing(OnExisting::Overwrite);
     restore_collection(from, to, &USERS, "one", options).await.unwrap();

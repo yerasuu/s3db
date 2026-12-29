@@ -89,7 +89,14 @@
 - A tombstone that a newer version of s3db writes exactly while `gc::sweep` removes it for its age, or for a later
   delete, is no longer deleted. It stays and is in `GcReport::unreadable`, as any other of a newer version.
   `Collection::restore`, `Collection::forget_tombstone` and `restore_collection` leave it too, and fail with
-  `ErrorKind::Config`. The two that restore have brought the entry back by then.
+  `ErrorKind::Config` if it is that of the last delete. The two that restore have brought the entry back by then.
+- The tombstone of an earlier delete that a newer version of s3db wrote is no longer deleted by a later
+  `Collection::delete`, `delete_without_archive`, `restore` or `forget_tombstone`, nor by `restore_collection`.
+  - Restoring brings the entry back and also leaves the tombstone of the last delete, as purged, so `list_tombstones`
+    still has the name. Without it, `list_tombstones` and backups of the whole collection would fail.
+    `restore_collection` failed with `ErrorKind::Config` over such an entry, and now restores it.
+  - `forget_tombstone` returns `Ok(false)` and removes nothing: call it, or sweep, with the newer version.
+  - A delete takes one more read for each earlier tombstone of the name, and removes them one by one.
 
 ### Expiry
 

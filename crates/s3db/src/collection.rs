@@ -1369,6 +1369,9 @@ impl Collection {
     /// Deleting a name that is already gone keeps the `restore_etag` its
     /// tombstone has, so a repeated call stays restorable.
     ///
+    /// The tombstones of earlier deletes of the name go, except those that a newer version
+    /// of s3db wrote. This one is the last all the same.
+    ///
     /// `Ok` means the entry is gone. [`PurgeState::Pending`] means that its
     /// tombstone, this call's or an earlier one's, couldn't be marked `Purged`:
     /// a second call, [`Self::retry_pending_purge`] or [`crate::gc::sweep`]
@@ -1526,8 +1529,7 @@ impl Collection {
         // later than all of those listed. Whether or not it landed, `restore` is
         // to undo this one, and with no other left there is one object per name.
         if !earlier.is_empty() && (looked.is_ok() || matches!(deleted, Ok(Cas::Ok))) {
-            // What stays is for a sweep, which reports what it can't remove.
-            let _ = backend.delete_many(&earlier).await;
+            tombstones::remove_replaced(backend, cipher, &earlier).await;
         }
         match deleted {
             Ok(Cas::Ok) => {}
@@ -1658,6 +1660,11 @@ impl Collection {
     /// that version, so losing it first could lose the entry with it. That takes no
     /// conditional delete.
     ///
+    /// If a newer version of s3db wrote the tombstone of an earlier delete, that one stays,
+    /// and so does the last, as [`PurgeState::Purged`]: without it, the other would pass for
+    /// the last, which this version can't read. [`Self::list_tombstones`] still has the name
+    /// then, as it has that of an entry deleted and created again.
+    ///
     /// The entry comes back byte for byte: `T` only has to be able to read it,
     /// and fields it doesn't have are kept.
     ///
@@ -1670,8 +1677,9 @@ impl Collection {
     /// archived version can't be read as a `T`. One that nests 256 arrays or maps
     /// or more can't, until [`crate::migrate::migrate_history`] flattens it.
     ///
-    /// Also when the backend doesn't confirm that the tombstone is gone. The entry
-    /// is back by then; calling this again removes what is left.
+    /// Also when the backend doesn't confirm that the tombstone is gone, or a newer version
+    /// of s3db writes the last one meanwhile. The entry is back by then; calling this again
+    /// removes what is left, which in the second case takes that version.
     pub async fn restore<T: Serialize + DeserializeOwned + Default>(
         &self,
         backend: &dyn Backend,
@@ -1679,9 +1687,9 @@ impl Collection {
         name: &str,
     ) -> Result<()> {
         let filings = tombstones::load(backend, cipher, self, name).await?;
-        let (last, replaced) = filings
+        let replaced = filings
             .current()
-            .and_then(|(last, tombstone)| Some((last, Deleted::of(last, tombstone)?)))
+            .and_then(|(last, tombstone)| Deleted::of(last, tombstone))
             .ok_or_else(|| {
                 ErrorKind::NotFound.tag(anyhow::anyhow!("nothing to restore: no archived version for this name"))
             })?;
@@ -1694,21 +1702,10 @@ impl Collection {
         decode::<T>(&history_key, &deleted)?;
         self.write_restored(backend, cipher, name, &deleted, replaced).await?;
         // Only the tombstones read above: the entry may have been deleted again
-        // since, and that delete can only be undone through its own. The last one
-        // goes last, or stopping here would leave the way back to an older value.
-        let removed = async {
-            for filed in filings.others().chain([last]) {
-                filed.remove(backend, cipher).await?;
-            }
-            for filed in filings.iter() {
-                filed.remove_copy(backend, cipher).await?;
-            }
-            anyhow::Ok(())
-        };
-        removed.await.with_context(|| {
+        // since, and that delete can only be undone through its own.
+        filings.undo(backend, cipher, |_| true).await.with_context(|| {
             format!("{name} was restored, but its tombstone is still there; restoring it again removes that")
-        })?;
-        Ok(())
+        })
     }
 
     /// Writes `deleted` back to `name` unless someone else's value is there.
@@ -2001,6 +1998,12 @@ impl Collection {
     /// which is no tombstone or a `Pending` one, or if somebody else removed it
     /// meanwhile.
     ///
+    /// Also `false`, with the record still there, if a newer version of s3db wrote the
+    /// tombstone of an earlier delete. This version can't tell what that one says, so it
+    /// leaves it, and with the last one gone it would pass for the last:
+    /// [`Self::list_tombstones`] and backups of the whole collection would fail, and that
+    /// version would restore an older value. Call this, or sweep, with that version.
+    ///
     /// Of several calls for one record only one gets `true`, also while
     /// [`crate::compat::Step::MoveTombstones`] is moving it.
     ///
@@ -2018,11 +2021,16 @@ impl Collection {
         let Some((last, _)) = filings.current().filter(|_| !filings.iter().any(Filed::is_pending)) else {
             return Ok(false);
         };
+        if filings.has_newer_earlier() {
+            return Ok(false);
+        }
         // Each delete has its own, so none of these can be of one made since.
         let was_removed = async {
             // A provisional copy goes with the one it is of, or with the next sweep.
             for filed in filings.others().filter(|filed| !filed.is_provisional()) {
-                filed.remove(backend, cipher).await?;
+                if filed.remove_earlier(backend, cipher).await? {
+                    return Ok(false);
+                }
             }
             let was_removed = last.forget(backend, cipher).await?;
             for filed in filings.others() {
