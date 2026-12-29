@@ -558,26 +558,27 @@ impl Scan {
         Ok(())
     }
 
-    /// Whether the hashed index entry at `key` has its value next to it, without
-    /// which a rehash can't move it.
-    async fn hashed_entry(&mut self, backend: &dyn Backend, cipher: &Cipher, key: &str, size: u64) -> Result<()> {
+    /// Looks at whether the hashed index entry at `key` has its value next to it,
+    /// without which a rehash can't move it. `false` if what is there turns out to be
+    /// no entry, so that it isn't counted as one.
+    async fn hashed_entry(&mut self, backend: &dyn Backend, cipher: &Cipher, key: &str, size: u64) -> Result<bool> {
         // What a sharded index keeps of its own there.
         if key.ends_with("/.shard-epoch.json") {
-            return Ok(());
+            return Ok(true);
         }
         let Some(sealed) = self.stored_record(backend, key, size).await? else {
-            return Ok(());
+            return Ok(true);
         };
         // The witness of a listing check is written in the clear, and can stay in an index directory.
         if is_leftover(key, &sealed) {
-            return Ok(());
+            return Ok(false);
         }
         match open_claim(cipher, key, &sealed) {
             Ok(Some(claim)) if claim.indexed.is_none() => self.find(Issue::HashedWithoutValue, "", key),
             Ok(_) => {}
             Err(_) => self.find_unreadable(key),
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn record(&mut self, backend: &dyn Backend, cipher: Option<&Cipher>, key: &str, size: u64) -> Result<()> {
@@ -623,14 +624,18 @@ impl Scan {
                 return Ok(());
             }
             Kind::HashedIndexEntry => {
-                self.detection.add(
-                    Family::IndexEntries,
-                    Era::since(Release::CURRENT),
-                    "named by a keyed hash",
-                    key,
-                );
-                if let Some(cipher) = cipher.filter(|_| self.reads_entries) {
-                    self.hashed_entry(backend, cipher, key, size).await?;
+                // Where entries aren't read, the key is all there is to go by.
+                let is_entry = match cipher.filter(|_| self.reads_entries) {
+                    Some(cipher) => self.hashed_entry(backend, cipher, key, size).await?,
+                    None => true,
+                };
+                if is_entry {
+                    self.detection.add(
+                        Family::IndexEntries,
+                        Era::since(Release::CURRENT),
+                        "named by a keyed hash",
+                        key,
+                    );
                 }
                 return Ok(());
             }

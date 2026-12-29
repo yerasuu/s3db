@@ -1855,6 +1855,9 @@ async fn a_leftover_listing_witness_in_a_hashed_index_is_not_a_record() {
     }
     let report = full_check(&bucket, &cipher).await;
     assert_eq!(issues(&report), issues(&before), "{:?}", report.findings);
+    let entries =
+        |report: &CheckReport| -> u64 { report.detection.of(Family::IndexEntries).map(|found| found.count).sum() };
+    assert_eq!(entries(&report), entries(&before), "{:?}", report.detection);
 
     // The name alone says nothing: these have to be looked at.
     let sealed = format!("idx/age/.h1/digest/{}", name(3));
@@ -1875,4 +1878,10 @@ async fn a_leftover_listing_witness_in_a_hashed_index_is_not_a_record() {
     let mut expected: Vec<_> = foreign.iter().map(|(key, _)| key).collect();
     expected.sort();
     assert_eq!(unreadable, expected);
+    assert_eq!(
+        entries(&report),
+        entries(&before) + foreign.len() as u64,
+        "{:?}",
+        report.detection
+    );
 }
