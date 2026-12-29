@@ -630,10 +630,17 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     ///
     /// The drivers in this crate put the object in a new file next to `dest`
     /// and rename it over `dest` once it is whole, so a call that fails or is
-    /// dropped leaves `dest` as it was. A `dest` that isn't a regular file,
-    /// like a pipe, is written to as the bytes come.
+    /// dropped leaves `dest` as it was. A handle already open on the old file
+    /// keeps the old content: open `dest` again to read the new one.
     ///
-    /// So the directory of `dest` has to accept new files and have room for the
+    /// A `dest` that can't be replaced is written to as the bytes come: a pipe
+    /// or a device, an open descriptor by name (`/dev/stdout`, `/dev/fd/N`,
+    /// `/proc/self/fd/N`), also when it is a regular file, and on Linux a file
+    /// that is itself a mount point, as containers mount single files. There a
+    /// call that fails leaves part of the object, and one that is dropped may
+    /// still truncate `dest` or write to it afterwards.
+    ///
+    /// For any other, the directory of `dest` has to accept new files and have room for the
     /// object while the old file is still there. On Unix a replaced file keeps
     /// its owner and group only as far as the process may set them, and it loses
     /// its hard links (other names keep the old content), ACLs and other

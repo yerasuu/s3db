@@ -97,4 +97,8 @@ this crate:
 - A process killed during a download leaves its `.s3db-download-*` file, with part or all of the object in it. s3db
   never removes one, as it can't tell it from the file of a download still running, in another process or on another
   machine that shares the directory. Delete them when nothing is downloading there.
-- A destination that isn't a regular file, like a pipe or a device, is written to as the bytes come.
+- A handle already open on the old file keeps the old content: open the destination again to read the new one.
+- A destination that can't be replaced is written to as the bytes come: a pipe or a device, an open descriptor by name
+  (`/dev/stdout`, `/dev/fd/N`, `/proc/self/fd/N`), also when it is a regular file, and on Linux a file that is itself a
+  mount point, as containers mount single files. There a call that fails leaves part of the object, and one that is
+  dropped may still truncate the destination or write to it afterwards.

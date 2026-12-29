@@ -161,7 +161,10 @@ aren't affected.
   - The destination's directory has to accept new files, and have room for the object while the old file is there.
   - A replaced file keeps its permissions (the `files` driver still gives it those of the stored file) and, on Unix,
     its owner and group as far as the process may set them, but not its hard links, ACLs or other extended attributes.
-    Links are followed; pipes and devices are written to as before.
+    Links are followed.
+  - A handle already open on the destination keeps the old file and its content: open it again to read the new one.
+  - Pipes, devices, open descriptors by name (`/dev/stdout`, `/dev/fd/N`, `/proc/self/fd/N`) and, on Linux, files that
+    are a mount point themselves are written to directly as before, without this protection.
   - A process killed during a download leaves its `.s3db-download-*` file. s3db never removes one, as it can't tell it
     from a download still running: delete them when nothing is downloading into that directory.
   - The `.s3db-download-*` file is never open to more users than the finished one, from its creation on. With `files`

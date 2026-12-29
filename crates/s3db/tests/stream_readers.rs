@@ -194,3 +194,109 @@ async fn a_download_keeps_what_the_destination_was() {
         assert_eq!(std::fs::read(&target).unwrap(), b"mine");
     }
 }
+
+/// A `/proc` link to a descriptor leads to what is open and not to what its text says. The
+/// text was taken for a path: a pipe failed, and an unlinked file got `Ok` with the object in
+/// a new file called `... (deleted)`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_download_into_an_open_descriptor_reaches_whoever_has_it() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let dir = tempfile::tempdir().unwrap();
+    let mut wrong = Vec::new();
+    for engine in [LocalEngine::Files, LocalEngine::Redb] {
+        let backend = local(&dir.path().join(format!("{engine:?}")), engine);
+        assert_eq!(backend.put_cas("k", b"body".to_vec(), None).await.unwrap(), Cas::Ok);
+        let files = tempfile::tempdir().unwrap();
+        for name in ["/proc/self/fd", "/dev/fd", "link"] {
+            let path_of = |fd: i32| match name {
+                // As `/dev/stdout` is one.
+                "link" => {
+                    let link = files.path().join(format!("link-{fd}"));
+                    let _ = std::fs::remove_file(&link);
+                    std::os::unix::fs::symlink(format!("/proc/self/fd/{fd}"), &link).unwrap();
+                    link
+                }
+                _ => Path::new(name).join(fd.to_string()),
+            };
+            let (mut reader, writer) = std::io::pipe().unwrap();
+            let result = backend.get_stream("k", &path_of(writer.as_raw_fd())).await;
+            drop(writer);
+            let mut received = Vec::new();
+            reader.read_to_end(&mut received).unwrap();
+            if result.is_err() || received != b"body" {
+                wrong.push(format!("{engine:?}, pipe by {name}: {result:?}, {received:?}"));
+            }
+
+            let named = files.path().join("named");
+            for kind in ["named", "unlinked", "nameless"] {
+                let mut open = match kind {
+                    "nameless" => tempfile::tempfile_in(files.path()).unwrap(),
+                    _ => std::fs::File::options()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(&named)
+                        .unwrap(),
+                };
+                if kind == "unlinked" {
+                    std::fs::remove_file(&named).unwrap();
+                }
+                let result = backend.get_stream("k", &path_of(open.as_raw_fd())).await;
+                let mut received = Vec::new();
+                open.read_to_end(&mut received).unwrap();
+                if result.is_err() || received != b"body" {
+                    wrong.push(format!("{engine:?}, {kind} file by {name}: {result:?}, {received:?}"));
+                }
+            }
+        }
+        for file in std::fs::read_dir(files.path()).unwrap() {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            if !name.starts_with("link-") {
+                wrong.push(format!("{engine:?} left {name}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Containers mount single files, which can't be renamed over.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_download_into_a_mounted_file_writes_to_it() {
+    use std::process::Command;
+    const DEST: &str = "S3DB_TEST_MOUNTED_FILE";
+    if let Some(dest) = std::env::var_os(DEST) {
+        let dir = tempfile::tempdir().unwrap();
+        for engine in [LocalEngine::Files, LocalEngine::Redb] {
+            let backend = local(&dir.path().join(format!("{engine:?}")), engine);
+            let body = format!("{engine:?}").into_bytes();
+            assert_eq!(backend.put_cas("k", body.clone(), None).await.unwrap(), Cas::Ok);
+            backend.get_stream("k", Path::new(&dest)).await.unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), body);
+        }
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (source, dest) = (dir.path().join("source"), dir.path().join("dest"));
+    std::fs::write(&source, b"old").unwrap();
+    std::fs::write(&dest, b"under the mount").unwrap();
+    let mounted = |then: &[&std::ffi::OsStr]| {
+        let mut command = Command::new("unshare");
+        command.args(["-rm", "sh", "-c", r#"mount --bind "$0" "$1" && shift && exec "$@""#]);
+        command.args([&source, &dest]).args(then).env(DEST, &dest);
+        command.output()
+    };
+    if !mounted(&["true".as_ref()]).is_ok_and(|ran| ran.status.success()) {
+        eprintln!("skipped: this system doesn't let the test mount a file");
+        return;
+    }
+    let this = std::env::current_exe().unwrap();
+    let name = "a_download_into_a_mounted_file_writes_to_it";
+    let ran = mounted(&[this.as_ref(), "--exact".as_ref(), name.as_ref()]).unwrap();
+    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stdout));
+    assert_eq!(std::fs::read(&source).unwrap(), b"Redb");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"under the mount");
+}

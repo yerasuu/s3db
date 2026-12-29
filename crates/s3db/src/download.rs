@@ -5,6 +5,9 @@
 //! had put there. So the body goes to a new file next to it, and the only thing that ever
 //! touches the destination is a rename made from the future itself, which a dropped call
 //! can't reach.
+//!
+//! What a rename can't replace is written to directly, without any of that: a pipe, a
+//! device, an open descriptor under its `/proc` name, a file that is a mount point.
 
 use std::fs::{File, Metadata, Permissions};
 use std::io::{self, ErrorKind};
@@ -18,7 +21,7 @@ const MAX_LINKS: usize = 40;
 pub(crate) struct Download {
     file: File,
     /// The new file and what it replaces. `None` when writing straight to a destination
-    /// that isn't a regular file.
+    /// that a rename can't replace.
     staged: Option<(TempPath, PathBuf)>,
     /// The file being replaced, as it was found.
     replaced: Option<Metadata>,
@@ -32,30 +35,32 @@ impl Download {
     /// more than the finished one: the body is in it long before it is finished, and stays
     /// there if the process is killed.
     pub(crate) async fn begin(dest: &Path, permissions: Option<Permissions>) -> io::Result<Self> {
-        let target = follow_links(dest);
+        let Some(target) = follow_links(dest) else {
+            return Self::straight_to(dest, permissions).await;
+        };
+        // Before looking at `target`: a file that another download puts there in between is
+        // then taken for what it is, and not for one that only `dest` leads to.
+        let reachable = target != dest && std::fs::metadata(dest).is_ok();
         let found = match std::fs::metadata(&target) {
             Ok(found) => Some(found),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        if found.as_ref().is_some_and(|found| !found.is_file()) {
-            // A pipe or a device can't be replaced. Opening one can block, hence `tokio`.
-            let file = tokio::fs::File::create(&target).await?.into_std().await;
-            return Ok(Download {
-                file,
-                staged: None,
-                replaced: None,
-                permissions: None,
-            });
+        match &found {
+            // The text of a link wasn't where it leads, as in a procfs mounted elsewhere.
+            None if reachable => return Self::straight_to(dest, permissions).await,
+            None => {}
+            Some(found) if !found.is_file() => return Self::straight_to(dest, permissions).await,
+            Some(_) => {
+                // A rename would replace a file that its owner made read-only.
+                let old = std::fs::OpenOptions::new().write(true).open(&target)?;
+                if is_mount_point(&old, &target) {
+                    drop(old);
+                    return Self::straight_to(dest, permissions).await;
+                }
+            }
         }
-        if found.is_some() {
-            // A rename would replace a file that its owner made read-only.
-            std::fs::OpenOptions::new().write(true).open(&target)?;
-        }
-        let dir = match target.parent() {
-            Some(dir) if !dir.as_os_str().is_empty() => dir,
-            _ => Path::new("."),
-        };
+        let dir = directory_of(&target);
         let mut builder = tempfile::Builder::new();
         builder.prefix(PREFIX);
         // What creating the destination itself would give, under the umask. Otherwise it is
@@ -78,6 +83,25 @@ impl Download {
             staged: Some((temp, target)),
             replaced: found,
             permissions,
+        })
+    }
+
+    /// Opens `dest` itself, so that it is the kernel that finds where it leads. A dropped
+    /// call may still truncate it or go on writing, and a failed one leaves part of a body.
+    async fn straight_to(dest: &Path, permissions: Option<Permissions>) -> io::Result<Self> {
+        // Opening a pipe can block, hence `tokio`.
+        let file = tokio::fs::File::create(dest).await?.into_std().await;
+        // Before the body is in it. Those of a pipe or a device aren't the object's to set.
+        if let Some(permissions) = permissions
+            && file.metadata()?.is_file()
+        {
+            file.set_permissions(permissions)?;
+        }
+        Ok(Download {
+            file,
+            staged: None,
+            replaced: None,
+            permissions: None,
         })
     }
 
@@ -148,15 +172,69 @@ fn keep_owner(_file: &File, _old: &Metadata) -> io::Result<()> {
     Ok(())
 }
 
+fn directory_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
 /// Where writing to `path` would end up, also through a link to a file that isn't there:
-/// the link stays and what it points to is replaced.
-fn follow_links(path: &Path) -> PathBuf {
+/// the link stays and what it points to is replaced. `None` if it goes through the name of
+/// an open descriptor, which only the kernel can follow.
+fn follow_links(path: &Path) -> Option<PathBuf> {
     let mut target = path.to_path_buf();
     for _ in 0..MAX_LINKS {
+        let Ok(found) = std::fs::symlink_metadata(&target) else {
+            break;
+        };
+        if names_a_descriptor(&target, &found) {
+            return None;
+        }
         let Ok(link) = std::fs::read_link(&target) else {
             break;
         };
         target = target.parent().unwrap_or(Path::new("")).join(link);
     }
-    target
+    Some(target)
+}
+
+/// The text of a link in procfs only describes what it leads to: `pipe:[7]`, or a path with
+/// ` (deleted)` after it. Even where it is the path of a file, whoever gave the descriptor
+/// goes on using that file and not one that takes its name.
+#[cfg(target_os = "linux")]
+fn names_a_descriptor(_path: &Path, found: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // By device, as `/dev/fd/7` gets there without `/proc` in it. `self` because it is
+    // missing where `/proc` is just a directory, on the same device as other files.
+    std::fs::symlink_metadata("/proc/self").is_ok_and(|procfs| procfs.is_symlink() && procfs.dev() == found.dev())
+}
+
+/// Elsewhere they aren't links, and look like the file they stand for.
+#[cfg(not(target_os = "linux"))]
+fn names_a_descriptor(path: &Path, _found: &Metadata) -> bool {
+    path.parent() == Some(Path::new("/dev/fd"))
+}
+
+/// Whether `file`, open from `path`, is mounted there by itself, as containers do with a
+/// single file: the kernel refuses to rename over it. `false` where that can't be told.
+#[cfg(target_os = "linux")]
+fn is_mount_point(file: &File, path: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let mount_of = |file: &File| {
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).ok()?;
+        let id = info.lines().find_map(|line| line.strip_prefix("mnt_id:"))?;
+        id.trim().parse::<u64>().ok()
+    };
+    // Not by device: a file can be mounted over another one of its own file system.
+    let dir = File::open(directory_of(path)).ok();
+    match (mount_of(file), dir.as_ref().and_then(mount_of)) {
+        (Some(file), Some(dir)) => file != dir,
+        _ => false,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_mount_point(_file: &File, _path: &Path) -> bool {
+    false
 }
