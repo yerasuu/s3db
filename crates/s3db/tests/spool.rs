@@ -511,3 +511,116 @@ async fn a_spool_file_held_by_a_running_backend_is_reported_as_skipped() {
     assert_eq!(report.skipped_files, 1);
     assert_eq!((report.resolved, report.still_pending), (0, 0));
 }
+
+/// A queued write of `key` that a sweep has delivered, and whose record a crash kept from being
+/// cleared. The backend that comes with it keeps a file open in the directory, as another process does,
+/// or the sweep would also forget the order of what it delivered.
+async fn deliver_and_keep_queued(
+    store: &Arc<dyn Backend>,
+    root: &Path,
+    key: &str,
+    expected_etag: Option<&str>,
+) -> SpooledBackend {
+    let dead = SpooledBackend::new(Arc::clone(store), root);
+    dead.enqueue(key, b"delivered".to_vec(), expected_etag).await.unwrap();
+    drop(dead);
+    age_all(root);
+    let [path] = spool_files(root).try_into().unwrap();
+    let queued = std::fs::read(&path).unwrap();
+    let live = SpooledBackend::new(Arc::clone(store), root);
+    live.enqueue("other", b"value".to_vec(), None).await.unwrap();
+
+    let sweeper = SpooledBackend::new(Arc::clone(store), root);
+    assert_eq!(sweeper.recover_pending().await.unwrap().resolved, 1);
+    assert_eq!(store.get(key).await.unwrap().0, b"delivered");
+    assert!(!path.exists());
+    std::fs::write(&path, queued).unwrap();
+    age_all(root);
+    live
+}
+
+#[tokio::test]
+async fn a_delivered_creation_still_queued_does_not_bring_back_a_deleted_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spool");
+    let store = local(&dir.path().join("data"));
+    let _live = deliver_and_keep_queued(&store, &root, "k", None).await;
+    // From a machine that doesn't share the spool.
+    store.delete("k").await.unwrap().ensure_complete().unwrap();
+
+    let sweeper = SpooledBackend::new(Arc::clone(&store), &root);
+    let report = sweeper.recover_pending().await.unwrap();
+
+    assert_eq!(store.get("k").await.unwrap().1, None);
+    assert_eq!((report.resolved, report.still_pending, report.set_aside), (1, 0, 0));
+}
+
+/// Nobody has to look at a write that did its job.
+#[tokio::test]
+async fn a_delivered_write_still_queued_is_not_set_aside_when_its_key_changes() {
+    for creates in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("spool");
+        let store = local(&dir.path().join("data"));
+        if !creates {
+            assert_eq!(store.put_cas("k", b"first".to_vec(), None).await.unwrap(), Cas::Ok);
+        }
+        let replaced = store.get("k").await.unwrap().1;
+        let _live = deliver_and_keep_queued(&store, &root, "k", replaced.as_deref()).await;
+        let etag = store.get("k").await.unwrap().1;
+        let put = store.put_cas("k", b"newer".to_vec(), etag.as_deref()).await;
+        assert_eq!(put.unwrap(), Cas::Ok);
+
+        let sweeper = SpooledBackend::new(Arc::clone(&store), &root);
+        let report = sweeper.recover_pending().await.unwrap();
+
+        assert_eq!(store.get("k").await.unwrap().0, b"newer", "creates: {creates}");
+        assert_eq!(
+            (report.resolved, report.still_pending, report.set_aside),
+            (1, 0, 0),
+            "creates: {creates}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_write_queued_after_a_delivered_one_is_still_delivered() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spool");
+    let store = local(&dir.path().join("data"));
+    let live = deliver_and_keep_queued(&store, &root, "k", None).await;
+    store.delete("k").await.unwrap().ensure_complete().unwrap();
+    live.enqueue("k", b"later".to_vec(), None).await.unwrap();
+
+    let sweeper = SpooledBackend::new(Arc::clone(&store), &root);
+    assert_eq!(sweeper.recover_pending().await.unwrap().resolved, 1);
+    assert_eq!(store.get("k").await.unwrap().1, None, "the later one is of `live`");
+    let report = live.recover_pending().await.unwrap();
+
+    assert_eq!(store.get("k").await.unwrap().0, b"later");
+    assert_eq!((report.resolved, report.still_pending, report.set_aside), (2, 0, 0));
+}
+
+/// Deleting a damaged counter, as its error says to, starts the numbers again, and a write
+/// can then get that of one delivered before.
+#[tokio::test]
+async fn a_write_with_the_number_of_a_delivered_one_is_still_delivered() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spool");
+    let store = local(&dir.path().join("data"));
+    let spooled = SpooledBackend::new(Arc::clone(&store), &root);
+    spooled.enqueue("k", b"first".to_vec(), None).await.unwrap();
+    // Its file is what keeps the order of `k` from being forgotten.
+    let live = SpooledBackend::new(Arc::clone(&store), &root);
+    live.enqueue("other", b"value".to_vec(), None).await.unwrap();
+    assert_eq!(live.recover_pending().await.unwrap().resolved, 1);
+    assert_eq!(spooled.recover_pending().await.unwrap().resolved, 1);
+    store.delete("k").await.unwrap().ensure_complete().unwrap();
+    std::fs::remove_file(root.join("order/counter")).unwrap();
+
+    spooled.enqueue("k", b"second".to_vec(), None).await.unwrap();
+    let report = spooled.recover_pending().await.unwrap();
+
+    assert_eq!(store.get("k").await.unwrap().0, b"second");
+    assert_eq!((report.resolved, report.still_pending, report.set_aside), (1, 0, 0));
+}

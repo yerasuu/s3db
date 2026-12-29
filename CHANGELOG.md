@@ -171,6 +171,13 @@
   - `RetryBackend` then repeats only those keys. It repeated the whole call, and could delete what had been written
     since at the keys already deleted.
 
+### Write spool
+
+- **A queued write that was delivered is not sent again if its record couldn't be cleared**, as when the process died
+  just then. If the key had been deleted meanwhile from a machine that doesn't share the spool directory, the next
+  `recover_pending` created it again, unless its history showed the value. If it had been written instead, the delivered
+  write was set aside in `rejected`. Now only its record is cleared.
+
 ### Breaking changes
 
 - **A write that returns an error is never applied later.** With the resilience stack, or a `SpooledBackend` of your own,

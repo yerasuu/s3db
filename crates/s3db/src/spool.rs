@@ -88,6 +88,8 @@
 //!   directory, is recorded there too, and what was queued for the key before it is too old
 //!   from then on. One that returns an error changes nothing: what is queued is still owed.
 //!   Nor does it stop what a sweep of another process is sending at that very moment.
+//! - So is the delivery of a queued write. If its record then stays in the queue, as after a
+//!   crash, the next sweep clears it and doesn't send it again, whatever the key has by then.
 //! - A conflict is left for a later sweep while there are spool files too new to be looked
 //!   into (see below): one may hold the write that explains it.
 //!
@@ -1081,6 +1083,12 @@ impl SpooledBackend {
         for _ in 0..MAX_REDO_ATTEMPTS {
             let owned = key.to_string();
             let past = self.spool.ordering(move |order| order.past(&owned)).await?;
+            // Its record outlived it, by a crash or a failure to clear it. Whatever became of the key
+            // since, sending it again could only undo that.
+            if past.has_landed(op_id) {
+                tracing::info!(target: "s3db::spool", key = %crate::redact::key(key), "cleared a queued write that had been delivered already");
+                return Ok(Redone::Settled);
+            }
             let is_behind = past.is_behind(pending);
             // Uncached, or its etag could be of a version that is no longer there.
             let stored = match self.inner.get_uncached(key).await {

@@ -43,6 +43,9 @@ pub(super) struct Left {
     /// Whether the key was there when it was sent, so that it can't be a creation that is
     /// still owed.
     has_met_another: bool,
+    /// See [`Past::has_landed`]. Told by where its line is in the file.
+    #[serde(skip)]
+    has_landed: bool,
 }
 
 impl Left {
@@ -71,7 +74,8 @@ impl Left {
 enum Line {
     /// The last one of each op id counts.
     Left(Left),
-    /// The key holds, or held, what a write with this number or a later one left there.
+    /// The key holds, or held, what the change with this number left there: one that wasn't
+    /// queued, or the queued write that has it in a line before this one.
     Settled(u64),
 }
 
@@ -87,6 +91,13 @@ impl Past {
     /// it by now.
     pub(super) fn is_behind(&self, pending: &PendingWrite) -> bool {
         pending.order < self.settled
+    }
+
+    /// Whether the store has confirmed the write, or was seen to hold its value, and only its
+    /// record is left in the queue. By its own line and not by its number alone, which one
+    /// queued after the counter was deleted can share with an older one.
+    pub(super) fn has_landed(&self, op_id: &str) -> bool {
+        self.left.get(op_id).is_some_and(|left| left.has_landed)
     }
 
     pub(super) fn has_met_another(&self, op_id: &str) -> bool {
@@ -227,7 +238,13 @@ impl Order {
                 Ok(Line::Left(left)) => {
                     past.left.insert(left.op_id.clone(), left);
                 }
-                Ok(Line::Settled(order)) => past.settled = past.settled.max(order),
+                Ok(Line::Settled(order)) => {
+                    past.settled = past.settled.max(order);
+                    // Zero is no number: every write queued by an earlier version has it.
+                    for left in past.left.values_mut().filter(|left| order > 0 && left.order == order) {
+                        left.has_landed = true;
+                    }
+                }
                 Err(_) => {}
             }
         }
