@@ -97,8 +97,8 @@ enum Endpoint {
     /// prefix goes through a directory below that object. `If-Match` on `DELETE` is ignored.
     HidesNested,
     /// A `PUT` for a key that others are stored below is turned down, as some MinIO versions do
-    /// for a key that is a directory to them.
-    KeepsDirectories,
+    /// for a key that is a directory to them. The status differs between those versions.
+    KeepsDirectories(u16),
     /// A `PUT` for a key below a stored object is turned down, as some MinIO versions do.
     KeepsParents,
     /// Listings are empty, whatever is stored.
@@ -380,8 +380,8 @@ impl Fake {
             {
                 return error(status, code);
             }
-            Endpoint::KeepsDirectories if request.method == "PUT" && self.has_below(&request.key) => {
-                return error(409, "XMinioObjectExistsAsDirectory");
+            Endpoint::KeepsDirectories(status) if request.method == "PUT" && self.has_below(&request.key) => {
+                return error(status, "XMinioObjectExistsAsDirectory");
             }
             Endpoint::KeepsParents if request.method == "PUT" && self.has_above(&request.key) => {
                 return error(400, "XMinioParentIsObject");

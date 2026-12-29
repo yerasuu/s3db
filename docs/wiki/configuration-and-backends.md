@@ -153,8 +153,8 @@ bytes, since `.json` follows it. The same goes for an index value that ends its 
 and `..` parts and some control characters.
 
 Some MinIO versions turn down a write to a key that other objects lie below (`par` next to `par/kid`) with
-`409 XMinioObjectExistsAsDirectory`. It fails with `ErrorKind::Refused` and isn't retried. One queued with `enqueue`
-stays queued, and lands on a later `recover_pending` once those objects are deleted.
+`XMinioObjectExistsAsDirectory`, as a `409` or, newer versions, a `400`. It fails with `ErrorKind::Refused` and isn't
+retried. One queued with `enqueue` stays queued, and lands on a later `recover_pending` once those objects are deleted.
 
 The other way round, some MinIO versions turn down a write below an object (`par/kid` next to `par`) with
 `400 XMinioParentIsObject`. It fails in the same way, and lands once `par` is deleted.

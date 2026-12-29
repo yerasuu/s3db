@@ -101,7 +101,7 @@
 //! so nothing tries it again.
 //!
 //! Some MinIO versions answer a write to a key that others are stored below (`p/par` next to
-//! `p/par/kid`) with `409 XMinioObjectExistsAsDirectory`. It fails with
+//! `p/par/kid`) with `XMinioObjectExistsAsDirectory`, as a 409 or, newer ones, a 400. It fails with
 //! [`crate::ErrorKind::Refused`] and isn't retried, though it can succeed once those objects
 //! are deleted. So does a write below an object (`p/par/kid` next to `p/par`) that they answer
 //! with `400 XMinioParentIsObject`, until that object is deleted.
@@ -1214,13 +1214,14 @@ fn rejects_key<E: ProvideErrorMetadata>(key: &str, err: &SdkError<E, HttpRespons
 }
 
 /// Whether a write was turned down because of how other keys lie over this one, as some MinIO
-/// versions answer: others are stored below it, or it is below an object. The first is a 409,
-/// which would otherwise be retried for as long as those objects are there. Neither is for
-/// good: deleting what is in the way lets the write land.
+/// versions answer: others are stored below it, or it is below an object. The first comes as a
+/// 409 from older versions, which would otherwise be retried for as long as those objects are
+/// there, and as a 400 from newer ones, which would pass for a key the store can never take.
+/// Neither is for good: deleting what is in the way lets the write land.
 fn is_in_the_way<E: ProvideErrorMetadata>(err: &SdkError<E, HttpResponse>) -> bool {
     matches!(
         (raw_status(err), err.code()),
-        (Some(409), Some("XMinioObjectExistsAsDirectory")) | (Some(400), Some("XMinioParentIsObject"))
+        (Some(400 | 409), Some("XMinioObjectExistsAsDirectory")) | (Some(400), Some("XMinioParentIsObject"))
     )
 }
 
