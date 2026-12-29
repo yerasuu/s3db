@@ -156,6 +156,9 @@ Some MinIO versions turn down a write to a key that other objects lie below (`pa
 `409 XMinioObjectExistsAsDirectory`. It fails with `ErrorKind::Refused` and isn't retried. One queued with `enqueue`
 stays queued, and lands on a later `recover_pending` once those objects are deleted.
 
+The other way round, some MinIO versions turn down a write below an object (`par/kid` next to `par`) with
+`400 XMinioParentIsObject`. It fails in the same way, and lands once `par` is deleted.
+
 **MinIO doesn't list a key that lies below another object's key**, although it stores it and reads it back
 (RELEASE.2025-09-07, with one drive and with four). With `par.json` and `par.json/kid.json` in a bucket, whichever is
 written first, every listing leaves out the second. Whatever goes by listings then misses that entry: backups,

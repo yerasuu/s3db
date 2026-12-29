@@ -8,6 +8,9 @@
   answer `409 XMinioObjectExistsAsDirectory` for `par` while `par/kid` is stored. `put_cas` and `put_stream` now fail
   with `ErrorKind::Refused` at once, and it no longer counts against the circuit breaker. One queued with `enqueue`
   stays queued, with a warning, until the objects below it are deleted.
+- **The same goes for a write below an object, where MinIO says so.** Some MinIO versions answer
+  `400 XMinioParentIsObject` for `par/kid` while `par` is stored. `put_stream` now fails with `ErrorKind::Refused`, and
+  `Blob::put` no longer leaves the parts of a blob whose manifest was turned down this way.
 
 ### Data loss on some S3 servers
 

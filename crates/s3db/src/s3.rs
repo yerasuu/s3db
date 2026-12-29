@@ -103,7 +103,8 @@
 //! Some MinIO versions answer a write to a key that others are stored below (`p/par` next to
 //! `p/par/kid`) with `409 XMinioObjectExistsAsDirectory`. It fails with
 //! [`crate::ErrorKind::Refused`] and isn't retried, though it can succeed once those objects
-//! are deleted.
+//! are deleted. So does a write below an object (`p/par/kid` next to `p/par`) that they answer
+//! with `400 XMinioParentIsObject`, until that object is deleted.
 //!
 //! MinIO also leaves out of its listings a key below another object's key
 //! (`p/par.json/kid.json` next to `p/par.json`), though it stores it and reads it
@@ -525,7 +526,7 @@ impl S3Backend {
             Err(err) => {
                 let permanent = status_is_permanent(&err);
                 let rejected = permanent && rejects_key(key, &err);
-                let clashes = is_directory_there(&err);
+                let clashes = is_in_the_way(&err);
                 let err = anyhow::Error::new(err).context(format!("couldn't write {key} to S3"));
                 if clashes {
                     return Err(crate::backend::clash(err));
@@ -1011,7 +1012,7 @@ impl Backend for S3Backend {
                 biased;
                 sent = request.send() => {
                     sent.map_err(|err| {
-                        let clashes = is_directory_there(&err);
+                        let clashes = is_in_the_way(&err);
                         let err = anyhow::Error::new(err).context(format!("uploading {key} to S3"));
                         if clashes { crate::backend::clash(err) } else { err }
                     })?;
@@ -1212,11 +1213,15 @@ fn rejects_key<E: ProvideErrorMetadata>(key: &str, err: &SdkError<E, HttpRespons
     }
 }
 
-/// Whether a write was turned down because other keys make a directory of this one, as some
-/// MinIO versions answer. It is a 409, which would otherwise be retried for as long as those
-/// objects are there. Not for good: MinIO drops a directory along with what is in it.
-fn is_directory_there<E: ProvideErrorMetadata>(err: &SdkError<E, HttpResponse>) -> bool {
-    raw_status(err) == Some(409) && err.code() == Some("XMinioObjectExistsAsDirectory")
+/// Whether a write was turned down because of how other keys lie over this one, as some MinIO
+/// versions answer: others are stored below it, or it is below an object. The first is a 409,
+/// which would otherwise be retried for as long as those objects are there. Neither is for
+/// good: deleting what is in the way lets the write land.
+fn is_in_the_way<E: ProvideErrorMetadata>(err: &SdkError<E, HttpResponse>) -> bool {
+    matches!(
+        (raw_status(err), err.code()),
+        (Some(409), Some("XMinioObjectExistsAsDirectory")) | (Some(400), Some("XMinioParentIsObject"))
+    )
 }
 
 /// Checked here so that the answer doesn't depend on reaching the endpoint.

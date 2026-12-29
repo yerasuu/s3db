@@ -99,6 +99,8 @@ enum Endpoint {
     /// A `PUT` for a key that others are stored below is turned down, as some MinIO versions do
     /// for a key that is a directory to them.
     KeepsDirectories,
+    /// A `PUT` for a key below a stored object is turned down, as some MinIO versions do.
+    KeepsParents,
     /// Listings are empty, whatever is stored.
     ListsNothing,
     /// Every key of a batch delete fails with this code.
@@ -255,6 +257,11 @@ impl Fake {
             .any(|stored| stored.starts_with(&below))
     }
 
+    fn has_above(&self, key: &str) -> bool {
+        let objects = self.objects.lock().unwrap();
+        key.match_indices('/').any(|(end, _)| objects.contains_key(&key[..end]))
+    }
+
     fn keys(&self) -> Vec<String> {
         self.objects.lock().unwrap().keys().cloned().collect()
     }
@@ -375,6 +382,9 @@ impl Fake {
             }
             Endpoint::KeepsDirectories if request.method == "PUT" && self.has_below(&request.key) => {
                 return error(409, "XMinioObjectExistsAsDirectory");
+            }
+            Endpoint::KeepsParents if request.method == "PUT" && self.has_above(&request.key) => {
+                return error(400, "XMinioParentIsObject");
             }
             Endpoint::DeniesProbes if request.key.contains("s3-delete-probe") => return error(403, "AccessDenied"),
             Endpoint::DeniesDeletingProbes if request.method == "DELETE" && request.key.contains("s3-delete-probe") => {
