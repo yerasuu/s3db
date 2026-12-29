@@ -37,6 +37,17 @@
 //! a bucket's own cipher can't be opened without that bucket's
 //! `.conf/encryption.json`: keep a copy elsewhere.
 //!
+//! **Databases of [`crate::db`] aren't part of it either**, and have no backup call yet. Their
+//! objects (`<root>/FORMAT` and what is under `<root>/log/`, `ckpt/`, `sst/` and `blob/`) are
+//! not leftovers: without them the database is lost, or opens without part of what it had.
+//! To copy one, stop every process that uses it and copy every object under `<root>/` byte
+//! for byte, with the tools of the store, under the same key: with encryption each object only
+//! opens under its own, and needs the same `.conf/encryption.json`. The copy has the same
+//! database id as the original (section 11 of `docs/s3db-commit-log.md`): a process that
+//! still has the database open when an older copy is put back would write after a state that
+//! no longer exists, and nothing detects that the copy is older, or lacks the last commits.
+//! Nothing gives a copy a new id yet.
+//!
 //! **Into an empty place, unless told otherwise.** A restore refuses a destination
 //! that already holds entries. [`OnExisting::Overwrite`] makes it write over a live
 //! entry of the same name, without archiving the value it replaces, and leave alone

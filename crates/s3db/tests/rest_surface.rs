@@ -473,3 +473,33 @@ async fn an_entry_on_a_later_page_keeps_its_collection_listed() {
         serde_json::json!({ "collections": ["late.index", "users"] })
     );
 }
+
+/// A database has no entries to browse, and listed as an empty collection it reads as
+/// leftovers that are safe to delete.
+#[tokio::test]
+async fn the_roots_of_databases_are_not_listed_as_collections() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = serving(dir.path()).await;
+    let backend = LocalBackend::new(&LocalParams::new(
+        dir.path().to_string_lossy().to_string(),
+        LocalEngine::Files,
+    ));
+    // Listing reads no bodies, so the form of the keys is all there is.
+    let keys = [
+        "app/main/FORMAT",
+        "app/main/log/0000000000000000/0001",
+        "created/FORMAT",
+        "trimmed/ckpt/00000000000000000007",
+        "trimmed/sst/00000000000000000007-0123456789abcdef0123456789abcdef.sst",
+        "trimmed/blob/00000000000000000007-0123456789abcdef0123456789abcdef",
+        "mixed/db/FORMAT",
+        "mixed/entry.json",
+    ];
+    for key in keys {
+        assert_eq!(backend.put_cas(key, vec![0], None).await.unwrap(), Cas::Ok, "{key}");
+    }
+
+    let listed = get(addr, "/collections", Some("localhost")).await;
+
+    assert_eq!(body(&listed), serde_json::json!({ "collections": ["mixed", "users"] }));
+}

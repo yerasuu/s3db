@@ -45,6 +45,13 @@ pub(crate) fn trace_in_key(key: &str) -> Option<Trace> {
     })
 }
 
+/// Whether `key` has the form of an object of a database, its `FORMAT` among them, for what
+/// only lists and so leaves it out rather than refuse anything.
+#[cfg(feature = "rest")]
+pub(crate) fn is_database_key(key: &str) -> bool {
+    root_of_data(key).is_some() || root_of_format(key).is_some()
+}
+
 /// Whether [`trace_in_value`] needs the value to tell.
 pub(crate) fn is_called_format(key: &str) -> bool {
     root_of_format(key).is_some()

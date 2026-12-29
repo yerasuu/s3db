@@ -455,6 +455,40 @@ async fn names(backend: &Arc<dyn Backend>, operands: &[String]) -> Result<()> {
         }
     }
     println!("{total} entry name(s)");
+    if total == 0 {
+        note_database(backend, &format!("{}/", collection.prefix)).await?;
+    }
+    Ok(())
+}
+
+/// Says if what is under `directory` is of a database of `s3db::db`: it has no entries to
+/// name, and a bare 0 reads as leftovers that are safe to delete.
+async fn note_database(backend: &Arc<dyn Backend>, directory: &str) -> Result<()> {
+    let mut after: Option<String> = None;
+    // By its name alone an entry of the application can be a `FORMAT` too, so any other
+    // object of a database is looked for first.
+    let mut format = None;
+    loop {
+        let page = backend.list_page(directory, after.as_deref(), PAGE).await?;
+        for (key, _size) in &page.entries {
+            if let Some(root) = forms::root_of_data(key) {
+                println!(
+                    "it holds a database of s3db::db at {root:?}, or what is left of one: not leftovers, don't delete it"
+                );
+                return Ok(());
+            }
+            if format.is_none() && forms::root_of_format(key).is_some() {
+                format = Some(key.clone());
+            }
+        }
+        match page.next_after {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    if let Some(key) = format {
+        println!("{key:?} may be the FORMAT of a database of s3db::db: don't delete it as a leftover");
+    }
     Ok(())
 }
 

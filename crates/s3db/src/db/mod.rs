@@ -69,6 +69,8 @@ use committer::Committer;
 use format::{Creator, Place, creation_in_doubt, is_refusal};
 use keys::Root;
 use log::Log;
+#[cfg(feature = "rest")]
+pub(crate) use presence::is_database_key;
 pub(crate) use presence::{
     Trace, is_called_format, may_reach_database, may_take_for_entries, refuse_databases, refuse_databases_in,
     refuse_deleting_databases, trace_in_key, trace_in_store, trace_in_value,

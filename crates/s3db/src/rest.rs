@@ -32,10 +32,14 @@
 //! A root starting with `.` (`.conf/users`, say) never appears, nor does one
 //! taken for an index root, see `discover_collections`. Reading by name is not
 //! restricted that way.
+//!
+//! The objects of a database of [`crate::db`] are told by the form of their keys and
+//! don't make a collection.
 
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::collection::Collection;
+use crate::db::is_database_key;
 use crate::error::ErrorKind;
 use crate::naming::validate_path;
 use anyhow::{Context, Result};
@@ -190,8 +194,8 @@ fn host_is_allowed(host: &str, bound: IpAddr) -> bool {
         .is_ok_and(|ip| ip.is_loopback() || ip == bound || bound.is_unspecified())
 }
 
-/// The bucket's top-level path segments, minus anything starting with `.` and
-/// minus index roots.
+/// The bucket's top-level path segments, minus anything starting with `.`, minus
+/// index roots and minus those that hold nothing but databases of [`crate::db`].
 ///
 /// An index root is told by its name, ending in `.index` as the derive macro
 /// names it, and by holding no `<root>/<name>.json`: indexes only write under
@@ -210,6 +214,11 @@ async fn discover_collections(backend: &dyn Backend) -> Result<Vec<String>> {
         for (key, _size) in &page.entries {
             let (top, rest) = key.split_once('/').unwrap_or((key, ""));
             if top.is_empty() || top.starts_with('.') {
+                continue;
+            }
+            // A database has nothing to browse, and listed as an empty collection it reads
+            // as leftovers that are safe to delete.
+            if is_database_key(key) {
                 continue;
             }
             let direct = !rest.contains('/') && !rest.starts_with('.') && rest.ends_with(".json");

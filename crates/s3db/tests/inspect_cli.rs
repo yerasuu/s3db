@@ -305,6 +305,38 @@ async fn rm_deletes_an_entry_called_format_with_the_key_that_tells_what_it_is() 
     assert!(bucket.get("app/FORMAT").await.unwrap().1.is_none());
 }
 
+/// A bare 0 reads as leftovers that are safe to delete.
+#[tokio::test]
+async fn names_says_that_a_prefix_holds_a_database() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path()).await;
+    let bucket = backend(dir.path());
+    let keys = [
+        "app/main/FORMAT",
+        "app/main/log/0000000000000000/0001",
+        "created/FORMAT",
+    ];
+    for key in keys {
+        assert_eq!(bucket.put_cas(key, vec![0], None).await.unwrap(), Cas::Ok);
+    }
+
+    for prefix in ["app", "app/main", "app/main/log/"] {
+        let out = run(dir.path(), None, &["names", prefix]);
+        assert!(out.success, "{}", out.stderr);
+        assert!(out.stdout.starts_with("0 entry name(s)\n"), "{}", out.stdout);
+        assert!(
+            out.stdout.contains("database of s3db::db at \"app/main\""),
+            "{prefix}: {}",
+            out.stdout
+        );
+    }
+    // Without anything else, a `FORMAT` can't be told by its name from an entry.
+    let out = run(dir.path(), None, &["names", "created"]);
+    assert!(out.stdout.contains("\"created/FORMAT\""), "{}", out.stdout);
+    let none = run(dir.path(), None, &["names", "nothing"]);
+    assert_eq!(none.stdout, "0 entry name(s)\n");
+}
+
 /// A trimmed record keeps a header in the clear, and is sealed under a name of its own.
 #[tokio::test]
 async fn verify_opens_what_a_trimmed_record_leaves() {

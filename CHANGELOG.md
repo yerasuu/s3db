@@ -53,6 +53,10 @@
 - **It is not for real data yet.** Every row stays in memory, and opening a database reads its whole log.
 - **It doesn't work on the `files` engine**, bare or under any decorator of this crate: it fails with
   `ErrorKind::Config`. Move those buckets to `redb` with `s3db-local-migrate`.
+- **The older tools don't take such a database for leftovers.** Backups don't include it: the
+  [backup guide](docs/wiki/backup-restore-migration.md#copying-a-database-of-s3dbdb) says how to copy one.
+  `GET /collections` of the `rest` server no longer lists a first segment that holds nothing but databases as an empty
+  collection, and `s3db-inspect names` says that a prefix holds one instead of only counting no entries.
 - **`s3db-inspect verify` opens what a trimmed record of such a database leaves**, a remnant with a clear header, instead
   of reporting it as damaged. Nothing trims yet.
 - **`key_rotation::reencrypt` and `Step::ResealOlderFormats` of `compat::apply` refuse a bucket that holds such a

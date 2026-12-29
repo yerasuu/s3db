@@ -24,7 +24,7 @@ println!("{} entries", manifest.entity_count);
 Included: live entries, archived versions, creation times, expiry deadlines, tombstones.
 
 **Not included:** indexes, LSM tables, singletons and other raw objects, `.conf/encryption.json`,
-`.conf/index-hash.json`. It is not a point-in-time backup: entries may be from different instants of the run. A
+`.conf/index-hash.json`, and databases of the new engine (`s3db::db`, see below). It is not a point-in-time backup: entries may be from different instants of the run. A
 finished backup id is never written again; several collections may share one. `backup_collection` refuses to copy a
 version whose archive time is damaged: delete the object its error names.
 
@@ -35,6 +35,22 @@ could end the key of an object of a database, such as `.sst`, would take those o
 a backup in which an earlier release copied one. So do they with what is left of a database, and with an entry
 `<something>/FORMAT` that can't be opened or has a `format` field, since it may be of one. Keep databases out of the
 prefix of such a collection.
+
+### Copying a database of `s3db::db`
+
+There is no backup call for one yet. **Its objects are not leftovers**: `<root>/FORMAT` and what is under
+`<root>/log/`, `<root>/ckpt/`, `<root>/sst/` and `<root>/blob/`. Without them the database is lost, or opens without part
+of what it had. To copy it:
+
+1. Stop every process that uses it.
+2. Copy every object under `<root>/` byte for byte with the tools of the store, keeping each key: with encryption an
+   object only opens under its own, and needs the same `.conf/encryption.json`. With the `redb` engine the objects are
+   inside its file: copy that whole, once no process has it open.
+
+**The copy has the same database id as the original**
+([section 11 of the specification](../s3db-commit-log.md#11-lo-que-detecta-y-lo-que-no)), and nothing gives it a new one
+yet. Before putting a copy back, stop every process that has the database open: one left running would write after a
+state that no longer exists. Nor is it detected that a copy is older than what there was, or lacks its last commits.
 
 ## Restore
 

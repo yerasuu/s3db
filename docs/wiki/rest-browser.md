@@ -38,6 +38,8 @@ Limits:
 
 - Collections are discovered as the first path segment of every key that doesn't start with `.`, and `/collections`
   scans the whole bucket.
+- Databases of `s3db::db` can't be browsed, and a segment that holds nothing else is left out of `/collections`. Their
+  objects are not leftovers: see [copying a database](backup-restore-migration.md#copying-a-database-of-s3dbdb).
 - Index roots are left out of `/collections`: a segment ending in `.index` with no `<segment>/<name>.json` right under
   it. An index with a root named otherwise is listed. A collection of yours named `*.index` is wrongly left out if none
   of its entries sits right under it: all its names contain `/`, or it uses hash prefixes, or it has no live entry.
