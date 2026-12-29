@@ -14,7 +14,7 @@ use s3db::gc::sweep;
 use s3db::txn::{self, TxnOp};
 use s3db::{
     Backend, Cas, Cipher, Collection, DeleteOutcome, ErrorKind, GcConfig, ListPage, PurgeState, S3Backend, S3Params,
-    delete_object_cas, get_json,
+    Segment, ShardedIndex, delete_object_cas, get_json,
 };
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -434,6 +434,38 @@ async fn nested_keys_are_listed_and_paged() {
             let names = NOTES.list_names(&*backend).await.unwrap();
             assert!(names.contains(&"par.json/kid".to_string()), "{names:?}");
             assert!(names.contains(&"par".to_string()), "{names:?}");
+        }
+    })
+    .await;
+}
+
+/// Where the server hides nested keys, that takes the check to be listed after every claim.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real S3 server, see S3DB_REAL_S3_ENDPOINT"]
+async fn a_rebalance_ends_only_with_every_claim_moved() {
+    on_server(|backend| async move {
+        let cipher = cipher(&*backend).await;
+        let index = ShardedIndex::new("users.index", "email", Segment::Raw);
+        let values: Vec<String> = (0..12).map(|n| format!("v{n:02}")).chain(["ñ".to_string()]).collect();
+        for value in &values {
+            assert!(index.claim_once(&*backend, &cipher, value, &1u32).await.unwrap());
+        }
+        index.begin_rebalance(&*backend, &cipher).await.unwrap();
+        create(&*backend, "users.index/email/0", b"x").await;
+        let completed = index.complete_rebalance(&*backend, &cipher).await;
+        if backend.hides_nested_keys().await.unwrap() {
+            assert_eq!(kind(completed), ErrorKind::Refused);
+            let deleted = backend.delete("users.index/email/0").await.unwrap();
+            deleted.ensure_complete().unwrap();
+            index.complete_rebalance(&*backend, &cipher).await.unwrap();
+        } else {
+            completed.unwrap();
+        }
+        // Another one can only begin once that one is over.
+        index.begin_rebalance(&*backend, &cipher).await.unwrap();
+        for value in &values {
+            let found = index.resolve::<u32>(&*backend, &cipher, value).await.unwrap().0;
+            assert_eq!(found, Some(1), "{value}");
         }
     })
     .await;

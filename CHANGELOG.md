@@ -15,6 +15,13 @@
     that version.
 - **A deadline that no sweep can finish says how to change it.** If the copy did say that a sweep had begun deleting
   the entry, those calls failed with `ErrorKind::Conflict` however often they were tried. They now fail as above.
+### Indexes on MinIO
+
+- **`ShardedIndex::complete_rebalance` no longer ends a rebalance with claims left behind.** With an object at exactly
+  the key of an old shard's directory, such as `users.index/email/0`, or the marker of a deleted one, MinIO lists none
+  of the claims of that shard. It is now `ErrorKind::Refused`, with the rebalance in flight and every claim reachable:
+  delete that object and complete it again. To find out, it writes and removes a small object in each old shard, only
+  on stores that hide keys.
 
 ## v0.8.1 - 2026-12-29
 

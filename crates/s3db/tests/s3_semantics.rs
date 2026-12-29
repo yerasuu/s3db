@@ -471,6 +471,17 @@ fn error(status: u16, code: &str) -> Response {
     }
 }
 
+fn percent_decoded(text: &str) -> String {
+    let mut parts = text.split('%');
+    let mut bytes = parts.next().unwrap_or_default().as_bytes().to_vec();
+    for part in parts {
+        let (code, rest) = part.split_at(2);
+        bytes.push(u8::from_str_radix(code, 16).unwrap());
+        bytes.extend(rest.as_bytes());
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
 async fn read_request(socket: &mut TcpStream) -> Option<Request> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
@@ -485,13 +496,9 @@ async fn read_request(socket: &mut TcpStream) -> Option<Request> {
     let query = query
         .split('&')
         .filter_map(|pair| pair.split_once('='))
-        .map(|(name, value)| {
-            let value = value.replace("%2F", "/").replace("%22", "\"").replace("%25", "%");
-            (name.to_string(), value)
-        })
+        .map(|(name, value)| (name.to_string(), percent_decoded(value)))
         .collect();
-    // Etags have quotes, and are part of the keys in a history.
-    let key = path.strip_prefix("/b/").unwrap_or_default().replace("%22", "\"");
+    let key = percent_decoded(path.strip_prefix("/b/").unwrap_or_default());
     let headers: BTreeMap<String, String> = lines
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string()))
@@ -1079,10 +1086,10 @@ async fn an_update_creating_a_key_a_listing_could_not_carry_writes_nothing() {
 #[tokio::test]
 async fn an_update_of_a_stored_key_a_listing_could_not_carry_is_applied() {
     let (fake, s3) = Fake::start(Endpoint::Aws).await;
-    let etag = fake.store("data/a%EF%BF%BF", b"old");
+    let etag = fake.store("data/a\u{ffff}", b"old");
     let ops = vec![UpdateOp::update("data/a\u{ffff}".into(), &2i64, &etag).unwrap()];
     assert!(run_update(&*s3, &cipher(), ops).await.unwrap().is_committed());
-    assert_eq!(fake.keys(), ["data/a%EF%BF%BF"]);
+    assert_eq!(fake.keys(), ["data/a\u{ffff}"]);
 }
 
 const UNLISTABLE: &str = "data/a\u{ffff}";
@@ -1168,7 +1175,7 @@ async fn a_batch_delete_sends_what_xml_cannot_carry_on_its_own() {
     let keys = ["a\u{ffff}".to_string(), "b".to_string()];
     let outcome = s3.delete_many(&keys).await.unwrap();
     assert_eq!((outcome.attempted, outcome.confirmed), (2, 2));
-    assert_eq!(fake.count("DELETE a%EF%BF%BF"), 1);
+    assert_eq!(fake.count("DELETE a\u{ffff}"), 1);
     assert_eq!(fake.count("POST"), 1);
 }
 

@@ -155,6 +155,12 @@ migrations and `reencrypt`, after which `forget_key` used to drop the key it sti
   (since 0.8.1). The indexed value doesn't matter. `copy_to_hashed`, `rehash` and rebalances of that index are refused
   too, since they go by listings. Claims already stored can be read, replaced and released. To move it, `reindex` into
   one with another root.
+- **`ShardedIndex::complete_rebalance` is refused** while there is an object at the key of an old shard's directory, such
+  as `users.index/email/0`, or [the marker](#conditional-deletes) of a deleted one, which reads as absent: the claims of
+  that shard aren't listed. The rebalance stays in flight and every claim can be found. Delete the object with
+  `Backend::delete`, which removes a marker too, and complete it again.
+- **To see that a directory of an index is listed whole**, s3db writes a small object in it whose name begins with
+  `U+10FFFD` and `s3db-listing-witness-`, and removes it. One left by a process that died is ignored, and safe to delete.
 - **`copy_to_hashed` and `rehash` of a `MultiIndex`** are also refused, with nothing copied, if a member they would copy
   has such a name, `a.json/b` (since 0.8.1): add it under another one and remove it first. One that is hidden already
   they can't see, so they log a warning. Look for those as below before `clear_unhashed` or `complete_rehash`.
@@ -220,9 +226,6 @@ Read each one with the name it has, write it under another, and delete it, all b
 have not been reproduced. Until then, on such a store, don't create an object of your own at, or above, a directory of
 an index.
 
-- `ShardedIndex::complete_rebalance` can take an old shard for empty, and end the rebalance with claims left in it, if
-  your application has an object at exactly the key of that shard's directory, such as `users.index/email/0`: its
-  claims are then not listed.
 - `ShardedIndex::clear_unhashed` looks for claims and then for the epoch record, in two listings, before it deletes
   the record. An object created above them before the first and deleted before the second makes it delete the record
   with claims left.

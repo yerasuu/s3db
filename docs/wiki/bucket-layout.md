@@ -39,6 +39,7 @@ Creation times and deadlines of names too long for the usual key are under `.by-
 | `<root>/<kind>/<value>/<member>.json` | multi index entry |
 | `<root>/<kind>/.h1/<hash-of-value>...` (`.h1-<n>/` after a rehash) | hashed index entries |
 | `<root>/<kind>/<shard>/<value>.json`, `.shard-epoch.json` | sharded index and its layout |
+| `<directory of an index>/<U+10FFFD>s3db-listing-witness-<random>` | only for a moment, where the store hides nested keys: shows that a listing is whole |
 | `<table>/MANIFEST.json` | the table's live SSTables |
 | `<table>/sst/<time>-<random>.sst` | SSTable |
 | `<table>/WRITER-LEASE.json` | writer lease |

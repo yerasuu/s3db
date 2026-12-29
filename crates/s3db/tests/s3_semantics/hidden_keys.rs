@@ -285,6 +285,102 @@ async fn an_index_is_not_moved_where_its_entries_may_be_hidden() {
     assert_refused(rehashed.rehash(s3, cipher).await);
 }
 
+/// An index of twelve claims, `v00` to `v11`, in the shards `0` and `1`, or on its way there from
+/// `0` alone if `in_flight`. Made where nothing is hidden, and copied to where it is.
+async fn two_shards(
+    (root, kind): (&str, &str),
+    in_flight: bool,
+    cipher: &Cipher,
+) -> (Arc<Fake>, Arc<dyn Backend>, Vec<String>) {
+    let (made, aws) = Fake::start(Endpoint::Aws).await;
+    let aws = aws.as_ref();
+    let index = ShardedIndex::new(root, kind, Segment::Raw);
+    let values: Vec<String> = (0..12).map(|n| format!("v{n:02}")).collect();
+    for value in &values {
+        assert!(index.claim_once(aws, cipher, value, &1u32).await.unwrap());
+    }
+    index.begin_rebalance(aws, cipher).await.unwrap();
+    if !in_flight {
+        index.complete_rebalance(aws, cipher).await.unwrap();
+    }
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    for (key, (body, _)) in made.objects.lock().unwrap().iter() {
+        fake.store(key, body);
+    }
+    (fake, s3, values)
+}
+
+/// What is hidden isn't moved, and once the old layout is over nothing looks for it there.
+#[tokio::test]
+async fn a_rebalance_is_not_over_while_an_old_shard_is_hidden() {
+    let cipher = &cipher();
+    let above = "users.index/email/0";
+    for how in ["object", "marker", "passing by"] {
+        let (fake, s3, values) = two_shards(("users.index", "email"), true, cipher).await;
+        let s3 = s3.as_ref();
+        let index = ShardedIndex::new("users.index", "email", Segment::Raw);
+        match how {
+            "object" => drop(fake.store(above, b"mine")),
+            "marker" => {
+                let etag = fake.store(above, b"mine");
+                let deleted = s3db::delete_object_cas(s3, above, &etag).await.unwrap();
+                assert_eq!(deleted, Cas::Ok);
+                assert_eq!(s3.get(above).await.unwrap().1, None);
+            }
+            // Only for the listing of the pass, the first after the check of the epoch record.
+            _ => {
+                fake.next("GET ", Mishap::WriteAt(above.to_string()));
+                fake.next("GET ", Mishap::VanishAt(above.to_string()));
+            }
+        }
+        let completed = index.complete_rebalance(s3, cipher).await;
+        let reader = ShardedIndex::new("users.index", "email", Segment::Raw);
+        for value in &values {
+            let found = reader.resolve::<u32>(s3, cipher, value).await.unwrap().0;
+            assert_eq!(found, Some(1), "{how}: {value}");
+        }
+        match how {
+            // Seen in time, so it is left for the next call.
+            "passing by" => completed.unwrap(),
+            _ => {
+                assert_refused(completed);
+                s3.delete(above).await.unwrap().ensure_complete().unwrap();
+            }
+        }
+        assert!(
+            !fake.keys().iter().any(|key| key.contains("witness")),
+            "{:?}",
+            fake.keys()
+        );
+
+        index.complete_rebalance(s3, cipher).await.unwrap();
+        for value in &values {
+            let found = reader.resolve::<u32>(s3, cipher, value).await.unwrap().0;
+            assert_eq!(found, Some(1), "{how}: {value}");
+        }
+        // Over at last: another one can begin.
+        index.begin_rebalance(s3, cipher).await.unwrap();
+    }
+}
+
+/// A process that died left it, and it is nobody's claim.
+#[tokio::test]
+async fn an_object_left_by_a_check_of_a_shard_does_not_stop_a_rebalance() {
+    let cipher = &cipher();
+    let (fake, s3, values) = two_shards(("users.index", "email"), true, cipher).await;
+    fake.next("PUT users.index/email/0/\u{10fffd}*", Mishap::LoseReply);
+    let index = ShardedIndex::new("users.index", "email", Segment::Raw);
+    index.complete_rebalance(s3.as_ref(), cipher).await.unwrap_err();
+    assert!(fake.keys().iter().any(|key| key.contains("witness")));
+    index.complete_rebalance(s3.as_ref(), cipher).await.unwrap();
+    index.begin_rebalance(s3.as_ref(), cipher).await.unwrap();
+    index.complete_rebalance(s3.as_ref(), cipher).await.unwrap();
+    for value in &values {
+        let found = index.resolve::<u32>(s3.as_ref(), cipher, value).await.unwrap().0;
+        assert_eq!(found, Some(1), "{value}");
+    }
+}
+
 /// Without its epoch record, the claims that the store stopped listing can't be found.
 #[tokio::test]
 async fn an_epoch_record_stays_when_claims_are_hidden_while_an_index_is_cleared() {

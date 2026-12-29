@@ -12,6 +12,7 @@
 //! upper one is there the lower one can't be found any more.
 
 use crate::backend::{Backend, Cas, clash, is_clash};
+use crate::payload::delete_confirmed;
 use crate::spool::without_replay;
 use anyhow::{Context, Result};
 
@@ -22,6 +23,9 @@ pub(crate) const ENTRY_SUFFIX: &str = ".json";
 /// Below here so that credentials limited to some prefixes need no other for this probe,
 /// and [`crate::compat`] of any release knows what one that was cut short left behind.
 pub(crate) const PROBE_PREFIX: &str = ".conf/s3-delete-probe";
+
+/// Keys listed at a time.
+const PAGE_KEYS: usize = 1000;
 
 /// Whether an entry of `name` under `prefix` would be below the key another entry can have,
 /// with `suffix` being what the collection ends its keys in.
@@ -166,6 +170,74 @@ pub(crate) async fn warn_if_hidden(backend: &dyn Backend, what: &'static str) ->
         }
     }
     true
+}
+
+/// What the name begins with, right below a directory, of the object that [`list_whole`] leaves there while it
+/// lists it. It begins with the last character that any key can have, so that a listing
+/// which gets to it has gone past everything else. Without `.json`: no index takes it for
+/// an entry.
+const WITNESS: &str = "\u{10fffd}s3db-listing-witness-";
+
+/// Whether `key` is what a [`list_whole`] that died left behind, or one under way has there.
+pub(crate) fn is_witness(key: &str) -> bool {
+    key.rsplit('/').next().is_some_and(|name| name.starts_with(WITNESS))
+}
+
+/// The keys under `directory`, which ends in `/`, after `after`. `None` if the store left some
+/// of them out, or may have.
+///
+/// An object at `directory` itself, without the `/`, hides all of it, and a listing
+/// then ends as that of an empty directory does. Looking for such an object doesn't tell: it can
+/// have come and gone meanwhile, and what is left of a deleted one hides as much and reads as
+/// absent. So this puts an object of its own at the end. All pages but the last show
+/// something, and are whole for that, and the last one is if it has got there.
+///
+/// Only for a caller that may write, and where [`Backend::hides_nested_keys`] may be `true`.
+pub(crate) async fn list_whole(
+    backend: &dyn Backend,
+    directory: &str,
+    after: Option<&str>,
+) -> Result<Option<Vec<String>>> {
+    // Of its own, or another call could delete it before this one has seen it.
+    let mut id = [0u8; 16];
+    getrandom::fill(&mut id).context("generating a witness id")?;
+    let witness = format!("{directory}{WITNESS}{:032x}", u128::from_be_bytes(id));
+    let body = b"s3db listing witness".to_vec();
+    // A conflict can only be with this write itself, sent again by something underneath.
+    let _ = without_replay(backend.put_cas(&witness, body, None))
+        .await
+        .with_context(|| format!("couldn't write an object to check the listing of {directory:?} with"))?;
+    let listed = list_to_witness(backend, directory, after, &witness).await;
+    // A plain delete, since a conditional one could leave a marker there.
+    if let Err(error) = delete_confirmed(backend, &witness).await {
+        tracing::warn!(target: "s3db::nesting", key = %crate::redact::key(&witness), cause = %crate::redact::cause(error.as_ref()), "couldn't delete an object written to check a listing");
+    }
+    listed
+}
+
+async fn list_to_witness(
+    backend: &dyn Backend,
+    directory: &str,
+    after: Option<&str>,
+    witness: &str,
+) -> Result<Option<Vec<String>>> {
+    let mut keys = Vec::new();
+    let mut is_whole = false;
+    let mut after = after.map(str::to_string);
+    loop {
+        let page = backend.list_page(directory, after.as_deref(), PAGE_KEYS).await?;
+        for (key, _size) in page.entries {
+            if key == witness {
+                is_whole = true;
+            } else {
+                keys.push(key);
+            }
+        }
+        match page.next_after {
+            Some(next) => after = Some(next),
+            None => return Ok(is_whole.then_some(keys)),
+        }
+    }
 }
 
 /// [`Backend::hides_nested_keys`] by trying it: stores an object and one below it, and

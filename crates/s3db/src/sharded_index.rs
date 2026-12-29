@@ -68,7 +68,7 @@ use crate::hashed_copy::{RehashReport, UnhashedClearReport};
 use crate::index::Segment;
 use crate::index_hash::{HashedEntry, MARK};
 use crate::metrics::{MetricsRecorder, escape_label_value};
-use crate::nesting::{ensure_index_listed, index_may_nest, may_create};
+use crate::nesting::{ensure_index_listed, index_may_nest, is_witness, list_whole, may_create};
 use crate::payload::{
     decode, delete_unchanged, encode, get_cached_record, get_record_or_default, list_all_keys, put_json,
 };
@@ -847,6 +847,15 @@ impl ShardedIndex {
     /// that landed since the entry was read. On a backend from outside
     /// this crate without it this fails and the rebalance stays in flight, with every entry reachable.
     /// [`Self::begin_rebalance`] refuses to start one there; up to v0.7.1 it did.
+    ///
+    /// Where [`Backend::hides_nested_keys`], as on MinIO, it writes a small object in each old
+    /// shard, once there is nothing left to move, to see that the store lists it, and removes it.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ErrorKind::Refused`], with the rebalance in flight and every entry reachable, if
+    /// the store leaves an old shard out of its listings, as MinIO does while there is an object
+    /// at the key of its directory (`users.index/email/0`), or what is left of a deleted one.
     pub async fn complete_rebalance(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<()> {
         // All of it: a copy that lands once the entry was released brings it back.
         without_replay(self.empty_old_layout(backend, cipher)).await
@@ -875,25 +884,9 @@ impl ShardedIndex {
             for old_shard in 0..old_shard_count {
                 let prefix = self.shard_prefix(old_shard, prev_bits);
                 for old_key in list_all_keys(backend, &prefix).await? {
-                    let segment_encoded = old_key
-                        .strip_prefix(&prefix)
-                        .and_then(|s| s.strip_suffix(".json"))
-                        .ok_or_else(|| {
-                            crate::error::ErrorKind::Corrupt
-                                .tag(anyhow!("{old_key}: doesn't match this index's own key shape"))
-                        })?;
-                    let new_key = self.key_for_listed(segment_encoded, epoch.prefix_bits)?;
-                    if new_key == old_key {
-                        continue; // this entry's shard didn't actually change
+                    if let Some(new_key) = self.move_target(&old_key, &prefix, prev_bits, epoch.prefix_bits)? {
+                        moved_any |= move_entry(backend, cipher, &old_key, &new_key).await?;
                     }
-                    if self.key_for_listed(segment_encoded, prev_bits)? != old_key {
-                        // Not where the old layout keeps this segment, so
-                        // nothing resolves it: a write stranded by an earlier
-                        // rebalance. Moving it could displace the real entry.
-                        tracing::warn!(target: "s3db::sharded_index", key = %crate::redact::key(&old_key), "skipping a misplaced index entry");
-                        continue;
-                    }
-                    moved_any |= move_entry(backend, cipher, &old_key, &new_key).await?;
                 }
             }
             if !moved_any {
@@ -907,7 +900,7 @@ impl ShardedIndex {
         // layout too, and a later maintenance-triggered `complete_rebalance`
         // call can keep draining it, instead of silently abandoning
         // stragglers by declaring the rebalance done anyway.
-        if !settled {
+        if !settled || !self.is_old_layout_empty(backend, prev_bits, epoch.prefix_bits).await? {
             return Ok(());
         }
 
@@ -924,6 +917,72 @@ impl ShardedIndex {
             // -- leave it to them rather than clobbering a newer epoch.
             Cas::Conflict => Ok(()),
         }
+    }
+
+    /// Where a rebalance from `prev_bits` moves the entry it has listed at `old_key`, under
+    /// `prefix`. `None` if it stays.
+    fn move_target(&self, old_key: &str, prefix: &str, prev_bits: u8, bits: u8) -> Result<Option<String>> {
+        if is_witness(old_key) {
+            return Ok(None);
+        }
+        let segment_encoded = old_key
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(".json"))
+            .ok_or_else(|| {
+                crate::error::ErrorKind::Corrupt.tag(anyhow!("{old_key}: doesn't match this index's own key shape"))
+            })?;
+        let new_key = self.key_for_listed(segment_encoded, bits)?;
+        if new_key == old_key {
+            return Ok(None); // this entry's shard didn't actually change
+        }
+        if self.key_for_listed(segment_encoded, prev_bits)? != old_key {
+            // Not where the old layout keeps this segment, so
+            // nothing resolves it: a write stranded by an earlier
+            // rebalance. Moving it could displace the real entry.
+            tracing::warn!(target: "s3db::sharded_index", key = %crate::redact::key(old_key), "skipping a misplaced index entry");
+            return Ok(None);
+        }
+        Ok(Some(new_key))
+    }
+
+    /// Whether the old layout, in which a whole pass has just found nothing to move, is
+    /// really empty. Where [`Backend::hides_nested_keys`], an object at the key of a shard's
+    /// directory keeps its entries out of those listings.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ErrorKind::Refused`] if the store leaves a shard out.
+    async fn is_old_layout_empty(&self, backend: &dyn Backend, prev_bits: u8, bits: u8) -> Result<bool> {
+        let hides = backend.hides_nested_keys().await.with_context(|| {
+            format!(
+                "couldn't tell whether the store lists every entry of {}/{}, so its rebalance stays in flight",
+                self.root, self.kind
+            )
+        })?;
+        if !hides {
+            return Ok(true);
+        }
+        for shard in 0..1u32 << prev_bits {
+            let prefix = self.shard_prefix(shard, prev_bits);
+            let Some(keys) = list_whole(backend, &prefix, None).await? else {
+                crate::error::fail!(
+                    Refused,
+                    "the rebalance of {}/{} stays in flight: this store, as MinIO does, leaves an object below another \
+                     one's key out of its listings, and those of {prefix:?} are left out. Delete the object at {:?}, also \
+                     if it seems to be gone, since what a conditional delete leaves there hides them too, and complete \
+                     the rebalance again",
+                    self.root,
+                    self.kind,
+                    prefix.trim_end_matches('/')
+                );
+            };
+            for key in &keys {
+                if self.move_target(key, &prefix, prev_bits, bits)?.is_some() {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Approximate entry count per current shard -- a real `list_prefix`
