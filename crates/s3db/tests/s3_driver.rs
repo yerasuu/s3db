@@ -447,6 +447,37 @@ async fn a_download_cut_short_is_an_error() {
     assert!(err.to_string().contains("doesn't exist"), "{err}");
 }
 
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn a_download_cut_short_leaves_the_destination_as_it_was() {
+    let (_stub, s3) = Stub::start(Behaviour::CutResponseBody, Some(&[7; 1000])).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("dest");
+    std::fs::write(&dest, b"mine").unwrap();
+    assert!(s3.get_stream("k", &dest).await.is_err());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"mine");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+/// Dropped with half the body in: a retry to the same path must find nothing in its way.
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn a_dropped_download_leaves_the_destination_as_it_was() {
+    let (stub, s3) = Stub::start(Behaviour::PauseInResponseBody, Some(&[7; 1 << 20])).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("dest");
+    std::fs::write(&dest, b"mine").unwrap();
+    let path = dest.clone();
+    let call = tokio::spawn(async move { s3.get_stream("k", &path).await });
+    stub.arrived.acquire().await.unwrap().forget();
+    // Time for the driver to take in the half that was sent.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"mine");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
 async fn advance(by: Duration) {
     tokio::time::pause();
     tokio::time::advance(by).await;

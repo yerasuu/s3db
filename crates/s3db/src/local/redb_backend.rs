@@ -43,6 +43,8 @@ use super::{DB_FILENAME, MAX_VERSION, clock_version, files, next_version};
 use crate::atomic::{AtomicBackend, BatchOp, BatchOutcome};
 use crate::backend::{Backend, Cas, DeleteOutcome, at_second_key, permanent, second_key_of};
 use crate::config::LocalParams;
+#[cfg(feature = "streaming")]
+use crate::download::Download;
 use crate::durable_dir;
 use crate::error::ErrorKind;
 use crate::range::RangeBackend;
@@ -658,9 +660,14 @@ impl Backend for RedbBackend {
         if etag.is_none() {
             crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         }
-        tokio::fs::write(dest, &body)
+        let writing = || format!("writing {}", dest.display());
+        let download = Download::begin(dest).await.with_context(writing)?;
+        let mut file = download.file().with_context(writing)?;
+        tokio::task::spawn_blocking(move || std::io::Write::write_all(&mut file, &body))
             .await
-            .with_context(|| format!("writing {}", dest.display()))
+            .context("redb download task panicked")?
+            .with_context(writing)?;
+        download.finish(None).with_context(writing)
     }
 
     /// Buffers the whole object, for the reason given in [`Self::put_stream`].

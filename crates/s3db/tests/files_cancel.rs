@@ -1,4 +1,4 @@
-//! What a dropped future leaves on the `files` engine.
+//! What a dropped future leaves on the local engines.
 //!
 //! What runs on the blocking pool goes on after its future is dropped. One blocking
 //! thread, taken by a gate, is what a busy pool looks like, and makes the interleaving the
@@ -6,6 +6,8 @@
 
 #![allow(deprecated)]
 
+#[cfg(feature = "streaming")]
+use s3db::LocalBackend;
 use s3db::{
     Backend, Cas, Cipher, CipherAlgorithm, DeleteOutcome, FilesBackend, LocalEngine, LocalParams, UpdateOp, get_json,
     run_update,
@@ -299,6 +301,60 @@ fn a_new_body_is_never_on_disk_with_the_counter_of_the_old_one() {
         .filter(|(body, counter)| versions[usize::try_from(*body).unwrap()] > *counter)
         .count();
     assert_eq!(torn, 0, "of {} looks", seen.len());
+}
+
+/// Cuts a download into a file at every step, then downloads another key into the same file
+/// before the abandoned step runs, as a retry after a timeout would.
+#[cfg(feature = "streaming")]
+fn assert_a_dropped_download_leaves_a_later_one_alone(engine: LocalEngine) {
+    let open = |dir: &Path| LocalBackend::new(&LocalParams::new(dir.to_string_lossy().into_owned(), engine));
+    let mut damaged = Vec::new();
+    for step in 0..MAX_STEPS {
+        let dir = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let dest = downloads.path().join("dest");
+        let (slow, other) = runtimes();
+        other.block_on(async {
+            let db = open(dir.path());
+            assert_eq!(db.put_cas(KEY, b"first".to_vec(), None).await.unwrap(), Cas::Ok);
+            assert_eq!(db.put_cas("n/other", b"retry".to_vec(), None).await.unwrap(), Cas::Ok);
+        });
+        let db = Arc::new(open(dir.path()));
+        let path = dest.clone();
+        // A `redb` file takes one handle at a time, which the retry has to share.
+        let retrying = Arc::clone(&db);
+        let call = Box::pin(async move { db.get_stream(KEY, &path).await.unwrap() });
+        let dropped = drop_at(&slow, call, step, |abandoned| {
+            other.block_on(retrying.get_stream("n/other", &dest)).unwrap();
+            abandoned.let_it_run();
+        });
+        if !dropped {
+            assert!(step > 0, "the call wasn't cut anywhere");
+            assert!(
+                damaged.is_empty(),
+                "the retry was overwritten after a drop at {damaged:?}"
+            );
+            return;
+        }
+        if std::fs::read(&dest).unwrap() != b"retry" {
+            damaged.push(step);
+        }
+        let left = std::fs::read_dir(downloads.path()).unwrap().count();
+        assert_eq!(left, 1, "files left next to the destination after a drop at {step}");
+    }
+    panic!("the call never ended");
+}
+
+#[cfg(feature = "streaming")]
+#[test]
+fn a_dropped_get_stream_never_overwrites_a_later_download_on_files() {
+    assert_a_dropped_download_leaves_a_later_one_alone(LocalEngine::Files);
+}
+
+#[cfg(feature = "streaming")]
+#[test]
+fn a_dropped_get_stream_never_overwrites_a_later_download_on_redb() {
+    assert_a_dropped_download_leaves_a_later_one_alone(LocalEngine::Redb);
 }
 
 /// Lets the abandoned step run once a transaction has committed, right before it writes

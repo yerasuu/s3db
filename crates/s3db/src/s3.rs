@@ -98,6 +98,8 @@ mod upload;
 
 use crate::backend::{Backend, Cas, DeleteOutcome, is_permanent};
 use crate::config::{R2Params, S3Params};
+#[cfg(feature = "streaming")]
+use crate::download::Download;
 use crate::error::ErrorKind;
 use anyhow::{Context, Result};
 use aws_sdk_s3::Client;
@@ -958,10 +960,13 @@ impl Backend for S3Backend {
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
         // Before creating `dest`, so that a missing key doesn't leave a file.
         let object = self.start_download(key).await?;
-        let mut file = tokio::fs::File::create(dest)
-            .await
-            .with_context(|| format!("creating {}", dest.display()))?;
-        copy_body(key, object, &mut file, dest.display()).await
+        let creating = || format!("creating {}", dest.display());
+        let download = Download::begin(dest).await.with_context(creating)?;
+        let mut file = tokio::fs::File::from_std(download.file().with_context(creating)?);
+        copy_body(key, object, &mut file, dest.display()).await?;
+        download
+            .finish(None)
+            .with_context(|| format!("writing {}", dest.display()))
     }
 
     #[cfg(feature = "streaming")]

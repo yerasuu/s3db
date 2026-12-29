@@ -61,6 +61,16 @@
   entry when it came. Now `expiry_of` and backups ignore such a copy, and `expire_due` finishes the move before it
   decides. Copies that earlier runs left are covered too.
 
+- **A dropped or failed `get_stream` no longer touches the destination.** The `files`, `redb`, `s3` and `r2` drivers
+  wrote into it: a call cancelled by a timeout could go on to truncate or overwrite what a retry to the same path had
+  downloaded, and a failed one left part of an object there. The object now goes to a `.s3db-download-*` file next to
+  the destination, renamed over it once whole.
+  - The destination's directory has to accept new files, and have room for the object while the old file is there.
+  - A replaced file keeps its permissions (the `files` driver still gives it those of the stored file), but not its
+    owner, hard links or extended attributes. Links are followed; pipes and devices are written to as before.
+  - `files`: a destination directory that isn't there is no longer reported as `ErrorKind::NotFound`, which means the
+    key is missing.
+
 ### REST browser
 
 - `GET /collections` no longer lists index roots such as `users.index`: names ending in `.index` with no

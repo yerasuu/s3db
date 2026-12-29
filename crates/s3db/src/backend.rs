@@ -618,6 +618,11 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// manifest lists), so this just gives that a clear message instead of
     /// failing later, confusingly, at the decrypt step. Same feature-gating
     /// and same provided body as [`Self::put_stream`].
+    ///
+    /// The drivers in this crate put the object in a new file next to `dest`
+    /// and rename it over `dest` once it is whole, so a call that fails or is
+    /// dropped leaves `dest` as it was. A `dest` that isn't a regular file,
+    /// like a pipe, is written to as the bytes come.
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
         let _ = dest;
         Err(no_streaming(key, "get_stream"))

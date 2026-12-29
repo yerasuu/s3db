@@ -64,6 +64,8 @@ use crate::backend::{
 };
 use crate::bootstrap::ENCRYPTION_META_KEY;
 use crate::config::LocalParams;
+#[cfg(feature = "streaming")]
+use crate::download::Download;
 use crate::durable_dir;
 use crate::error::ErrorKind;
 use crate::error::is_corrupt;
@@ -1266,15 +1268,25 @@ impl Backend for FilesBackend {
             crate::error::fail!(NotFound, "{key} doesn't exist in local storage");
         };
         let data_path = self.data_path(key);
-        let result = match fs::copy(&data_path, dest).await {
-            Ok(_) => Ok(()),
+        let mut source = match fs::File::open(&data_path).await {
+            Ok(file) => file.into_std().await,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Err(crate::error::ErrorKind::NotFound.tag(anyhow::anyhow!("{key} doesn't exist in local storage")))
+                crate::error::fail!(NotFound, "{key} doesn't exist in local storage")
             }
-            Err(e) => Err(e).with_context(|| format!("reading {}", data_path.display())),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", data_path.display())),
         };
+        // As in `get_stream_to`: the open handle keeps one version whole.
         drop(lock_file);
-        result
+        let writing = || format!("writing {}", dest.display());
+        let download = Download::begin(dest).await.with_context(writing)?;
+        let mut file = download.file().with_context(writing)?;
+        let permissions = in_one_step(move || {
+            std::io::copy(&mut source, &mut file).context("copying the body")?;
+            Ok(source.metadata().context("reading its permissions")?.permissions())
+        })
+        .await
+        .with_context(writing)?;
+        download.finish(Some(permissions)).with_context(writing)
     }
 
     #[cfg(feature = "streaming")]

@@ -141,3 +141,38 @@ async fn a_slow_consumer_neither_blocks_writers_nor_sees_their_write() {
     download.await.unwrap().unwrap();
     assert!(received == old);
 }
+
+/// The download replaces the destination instead of writing into it, which mustn't show:
+/// a link stays a link, a mode its owner set stays, and a read-only file is refused.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(deprecated)]
+async fn a_download_keeps_what_the_destination_was() {
+    use s3db::{Backend, LocalBackend, LocalEngine, LocalParams};
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("bucket").to_string_lossy().into_owned();
+    let db = LocalBackend::new(&LocalParams::new(root, LocalEngine::Redb));
+    assert_eq!(db.put_cas("k", b"body".to_vec(), None).await.unwrap(), Cas::Ok);
+
+    let (target, link) = (dir.path().join("target"), dir.path().join("link"));
+    std::os::unix::fs::symlink("target", &link).unwrap();
+    db.get_stream("k", &link).await.unwrap();
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(std::fs::read(&target).unwrap(), b"body");
+
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+    db.get_stream("k", &link).await.unwrap();
+    assert_eq!(mode(&target), 0o640);
+
+    db.get_stream("k", std::path::Path::new("/dev/null")).await.unwrap();
+
+    std::fs::write(&target, b"mine").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o400)).unwrap();
+    // Root writes to it all the same.
+    if std::fs::OpenOptions::new().write(true).open(&target).is_err() {
+        assert!(db.get_stream("k", &target).await.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"mine");
+    }
+}
