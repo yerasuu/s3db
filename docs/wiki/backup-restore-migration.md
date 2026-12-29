@@ -44,7 +44,9 @@ let report = restore_collection(
 ```
 
 - A destination that has entries is refused unless `OnExisting::Overwrite`, which writes over same-named entries
-  without archiving them and leaves the others.
+  without archiving them and leaves the others. Each entry of the backup is also looked for by its key (since 0.8.1),
+  one more read for each, because MinIO can
+  [leave one out of its listings](configuration-and-backends.md#looking-for-hidden-entries).
 - **Keep writers out until it returns.** An interrupted restore continues when run again;
   `abandon_restore` gives it up, leaving the collection half restored, so that another backup can be restored over it
   (for when its backup is damaged by then). A version whose archive time is damaged in the backup comes back without it.

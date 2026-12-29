@@ -97,6 +97,25 @@ pub(super) async fn refuse_unlisted(ctx: &RestoreCtx<'_>, name: &str) -> Result<
     Ok(())
 }
 
+/// Fails if the destination has an entry `name`. That it lists none isn't enough, see
+/// [`crate::nesting`]: the restore would write over the one it leaves out, unarchived.
+pub(super) async fn refuse_existing(ctx: &RestoreCtx<'_>, name: &str) -> Result<()> {
+    let key = ctx.collection.key(name)?;
+    let is_free = is_free(ctx, &key)
+        .await
+        .with_context(|| format!("looking for {key} before restoring it"))?;
+    if !is_free {
+        crate::error::fail!(
+            Conflict,
+            "restore: {} already holds {name}, though it wasn't listed; nothing of backup {} was written, pass \
+             OnExisting::Overwrite to restore over it",
+            ctx.collection.prefix,
+            ctx.backup_id
+        );
+    }
+    Ok(())
+}
+
 /// The tombstones of `name` in the destination.
 ///
 /// # Errors

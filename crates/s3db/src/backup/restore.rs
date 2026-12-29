@@ -162,7 +162,8 @@ async fn restore_keys(
     }
 }
 
-/// Fails if `collection` holds any entry.
+/// Fails if `collection` lists any entry. Of those that no listing shows, `check_backup`
+/// looks for the ones in the backup.
 async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_id: &str) -> Result<()> {
     let (names, _) = collection.list_names_page(backend, None, 1).await?;
     if let Some(name) = names.first() {
@@ -205,6 +206,11 @@ async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_i
 /// collection whose every entry was deleted can be restored without it. Nor does a
 /// restore of this backup left unfinished, which goes on whatever the options, as it
 /// was let in when it began.
+///
+/// Where [`Backend::hides_nested_keys`], the collection may hold entries that aren't listed.
+/// So each entry of the backup is also looked for by its key, on any store, which takes one
+/// more read for each, and is refused if it is there. One that the backup doesn't have isn't
+/// noticed, nor written over.
 ///
 /// With [`OnExisting::Overwrite`], entries the backup doesn't have are left
 /// alone: one created again after the delete the backup recorded stays, and
@@ -329,7 +335,7 @@ async fn copy_back(
         if options.on_existing == OnExisting::Refuse {
             refuse_entries(dest_backend, collection, backup_id).await?;
         }
-        check_backup(&mut ctx, &manifest).await?;
+        check_backup(&mut ctx, &manifest, options.on_existing).await?;
         let fresh = RestoreProgress {
             backup_id: backup_id.to_string(),
             started_at_ms: now_ms(),

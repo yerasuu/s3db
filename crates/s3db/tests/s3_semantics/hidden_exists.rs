@@ -1,7 +1,10 @@
 //! `object_exists`, and what rests on it, where the store leaves objects out of its listings.
 
 use super::*;
-use s3db::{delete_object_cas, object_exists};
+use s3db::backup::{
+    BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
+};
+use s3db::{LocalBackend, delete_object_cas, object_exists};
 
 const NOTES: Collection = Collection::new("notes");
 
@@ -167,6 +170,49 @@ async fn only_names_that_are_not_listed_are_looked_for() {
     assert_eq!(sendable(NOTES.list_deleted_names(s3)).await.unwrap(), ["gone"]);
     assert_eq!(reads(), (live, gone + 1));
     assert_eq!(fake.count("GET notes/"), all + 1, "no version is read");
+}
+
+/// The collection looks empty, which let the restore write over the entry, unarchived.
+#[tokio::test]
+async fn a_restore_does_not_write_over_a_hidden_entry_unasked() {
+    let dir = tempfile::tempdir().unwrap();
+    let params = LocalParams::new(dir.path().to_string_lossy().into_owned(), LocalEngine::Redb);
+    let from = LocalBackend::new(&params);
+    let cipher = cipher();
+    for name in ["another", "par.json/kid"] {
+        overwrite(&from, name, 1).await;
+    }
+    let source = Source::new(&from, &cipher);
+    let here = Destination::new(&from, &cipher);
+    backup_collection(source, here, &NOTES, "one", BackupOptions::default())
+        .await
+        .unwrap();
+
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let s3 = s3.as_ref();
+    let key = NOTES.key("par.json/kid").unwrap();
+    assert_eq!(put_json(s3, &key, &7u32, None, &cipher).await.unwrap(), Cas::Ok);
+    overwrite(s3, "par", 1).await;
+    NOTES.delete(s3, &cipher, "par").await.unwrap();
+    assert!(NOTES.list_names(s3).await.unwrap().is_empty());
+
+    let before = fake.keys();
+    let to = Destination::new(s3, &cipher);
+    let refused = restore_collection(source, to, &NOTES, "one", RestoreOptions::default()).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(ErrorKind::of(&refused), ErrorKind::Conflict, "{refused:#}");
+    let without_probes = |keys: Vec<String>| -> Vec<String> {
+        let is_probe = |key: &String| key.starts_with(".conf/s3-delete-probe/");
+        keys.into_iter().filter(|key| !is_probe(key)).collect()
+    };
+    assert_eq!(without_probes(fake.keys()), without_probes(before));
+    let kid = NOTES.get::<u32>(s3, &cipher, "par.json/kid").await.unwrap().0;
+    assert_eq!(kid, Some(7));
+
+    let over = RestoreOptions::default().on_existing(OnExisting::Overwrite);
+    restore_collection(source, to, &NOTES, "one", over).await.unwrap();
+    let kid = NOTES.get::<u32>(s3, &cipher, "par.json/kid").await.unwrap().0;
+    assert_eq!(kid, Some(1));
 }
 
 #[tokio::test]

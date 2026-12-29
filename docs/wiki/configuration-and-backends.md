@@ -217,7 +217,8 @@ Read each one with the name it has, write it under another, and delete it, all b
   listing for each entry created. Look for those at risk, as above, and store them under another name first.
 
 Since 0.8.1 these ask for the exact key, so a hidden entry isn't taken for a missing one: `object_exists`,
-`list_deleted_names` and `forget_deleted_history`. With 0.8.0 on such a store, don't remove the
+`list_deleted_names`, `forget_deleted_history`, and `restore_collection` with `OnExisting::Refuse`. The last one can't
+notice a hidden entry that the backup doesn't have, and leaves it alone. With 0.8.0 on such a store, don't remove the
 history of what `list_deleted_names` gives without reading each entry first.
 
 ### `files` engine

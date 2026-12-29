@@ -82,6 +82,9 @@ aren't affected.
   history of what it gives, with `forget_history_version`, lost that of a live entry. It now asks for each name it is
   about to give, on any store: two more requests for each, 16 names at a time, for which the credentials need read
   access. If one fails, so does the call.
+- **`restore_collection` with `OnExisting::Refuse` no longer writes over a hidden entry.** Once the entry that hid it was
+  deleted, the collection could look empty, and the restore replaced the value without archiving it. It is now
+  `ErrorKind::Conflict`, with nothing written, if any entry of the backup is there, for one more read of each.
 - **`object_exists` finds a hidden object**, and `Collection::forget_history_version` says `true` for a hidden version
   that it removed. Both said there was none. When the listing doesn't show a key with a `/`, `object_exists` now reads it
   too, on any store: one more `GET` for an absent object, for which the credentials need read access, and an error if
