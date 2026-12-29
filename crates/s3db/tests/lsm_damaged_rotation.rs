@@ -4,6 +4,7 @@
 //! stay for them to examine.
 
 mod forged_log;
+mod log_capture;
 
 use s3db::{Acknowledge, Backend, Cipher, LocalBackend, LocalEngine, LocalParams, Table, TableConfig, WriterAccess};
 use std::fmt::Write as _;
@@ -61,7 +62,7 @@ async fn rows_and_warnings(dir: &Path) -> (usize, Vec<String>) {
         LocalEngine::Redb,
     )));
     let warnings = Warnings::default();
-    let _guard = tracing::subscriber::set_default(warnings.clone());
+    let _guard = log_capture::set_default(warnings.clone());
     let table = Table::open(
         TableConfig::new(backend, cipher(), "t", dir.join("t.wal")),
         WriterAccess::SingleProcess,

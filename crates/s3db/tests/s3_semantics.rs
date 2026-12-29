@@ -25,6 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 mod conditional_put;
 #[path = "s3_semantics/hidden_keys.rs"]
 mod hidden_keys;
+mod log_capture;
 #[path = "s3_semantics/markers.rs"]
 mod markers;
 

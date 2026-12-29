@@ -2,6 +2,8 @@
 //! an error about not decoding it must say what is wrong without quoting it
 //! (CWE-209, CWE-532).
 
+mod log_capture;
+
 use s3db::bootstrap::get_or_create_cipher;
 use s3db::key_rotation::get_or_create_keyring;
 use s3db::migrate::{migrate_entries, migrate_history};
@@ -332,7 +334,7 @@ impl Subscriber for Capture {
 #[tokio::test]
 async fn no_level_of_the_log_quotes_a_value() {
     let capture = Capture::default();
-    let _guard = tracing::subscriber::set_default(capture.clone());
+    let _guard = log_capture::set_default(capture.clone());
     let dir = tempfile::tempdir().unwrap();
     let (backend, cipher) = (backend(dir.path()), cipher());
     assert_eq!(

@@ -3,6 +3,8 @@
 
 #![allow(deprecated)]
 
+mod log_capture;
+
 use anyhow::Result;
 use s3db::backend::permanent;
 use s3db::backup::{
@@ -88,7 +90,7 @@ impl Backend for Refusing {
 #[tokio::test]
 async fn warnings_name_the_area_of_a_key_but_never_the_key() {
     let capture = Capture::default();
-    let _guard = tracing::subscriber::set_default(capture.clone());
+    let _guard = log_capture::set_default(capture.clone());
 
     // A queued write that the store turns down again.
     let spool = tempfile::tempdir().unwrap();
@@ -136,7 +138,7 @@ async fn warnings_name_the_area_of_a_key_but_never_the_key() {
 #[tokio::test]
 async fn a_queued_write_that_retrying_will_not_fix_is_a_warning() {
     let capture = Capture::default();
-    let _guard = tracing::subscriber::set_default(capture.clone());
+    let _guard = log_capture::set_default(capture.clone());
     let dir = tempfile::tempdir().unwrap();
     let params = |engine| LocalParams::new(dir.path().join("data").to_string_lossy().into_owned(), engine);
     // Data of the other engine makes this one refuse until the configuration
@@ -167,7 +169,7 @@ async fn a_queued_write_that_retrying_will_not_fix_is_a_warning() {
 #[tokio::test]
 async fn an_old_transaction_that_is_given_up_is_a_warning() {
     let capture = Capture::default();
-    let _guard = tracing::subscriber::set_default(capture.clone());
+    let _guard = log_capture::set_default(capture.clone());
     let dir = tempfile::tempdir().unwrap();
     let backend = LocalBackend::new(&LocalParams::new(
         dir.path().to_string_lossy().into_owned(),
@@ -202,7 +204,7 @@ async fn an_old_transaction_that_is_given_up_is_a_warning() {
 #[tokio::test]
 async fn a_history_time_that_cannot_be_read_is_a_warning() {
     let capture = Capture::default();
-    let _guard = tracing::subscriber::set_default(capture.clone());
+    let _guard = log_capture::set_default(capture.clone());
     let dir = tempfile::tempdir().unwrap();
     let backend = LocalBackend::new(&LocalParams::new(
         dir.path().to_string_lossy().into_owned(),
@@ -251,7 +253,7 @@ async fn a_history_time_that_cannot_be_read_is_a_warning() {
 #[tokio::test]
 async fn a_blob_that_an_orphan_sweep_cannot_judge_is_a_warning() {
     let capture = Capture::default();
-    let _guard = tracing::subscriber::set_default(capture.clone());
+    let _guard = log_capture::set_default(capture.clone());
     let dir = tempfile::tempdir().unwrap();
     let backend = LocalBackend::new(&LocalParams::new(
         dir.path().to_string_lossy().into_owned(),
@@ -288,7 +290,7 @@ async fn a_blob_that_an_orphan_sweep_cannot_judge_is_a_warning() {
 #[tokio::test]
 async fn a_snapshot_lease_that_cannot_be_read_is_a_warning() {
     let capture = Capture::default();
-    let _guard = tracing::subscriber::set_default(capture.clone());
+    let _guard = log_capture::set_default(capture.clone());
     let dir = tempfile::tempdir().unwrap();
     let backend = LocalBackend::new(&LocalParams::new(
         dir.path().to_string_lossy().into_owned(),
@@ -328,7 +330,7 @@ async fn a_snapshot_lease_that_cannot_be_read_is_a_warning() {
 #[tokio::test]
 async fn a_value_set_aside_is_a_warning_naming_its_object() {
     let capture = Capture::default();
-    let _guard = tracing::subscriber::set_default(capture.clone());
+    let _guard = log_capture::set_default(capture.clone());
     let dir = tempfile::tempdir().unwrap();
     let backend = LocalBackend::new(&LocalParams::new(
         dir.path().to_string_lossy().into_owned(),
@@ -374,7 +376,7 @@ async fn a_value_set_aside_is_a_warning_naming_its_object() {
 #[tokio::test]
 async fn going_on_over_an_unreadable_record_says_why() {
     let capture = Capture::default();
-    let _guard = tracing::subscriber::set_default(capture.clone());
+    let _guard = log_capture::set_default(capture.clone());
     let dir = tempfile::tempdir().unwrap();
     let backend = LocalBackend::new(&LocalParams::new(
         dir.path().to_string_lossy().into_owned(),

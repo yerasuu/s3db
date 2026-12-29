@@ -456,7 +456,7 @@ async fn whatever_goes_by_a_listing_warns_that_it_may_not_be_whole() {
         (Endpoint::Aws, None),
     ] {
         let warnings = Warnings::default();
-        let _guard = tracing::subscriber::set_default(warnings.clone());
+        let _guard = log_capture::set_default(warnings.clone());
         let (_fake, s3) = Fake::start(endpoint).await;
         let ring = get_or_create_keyring(s3.as_ref(), "p1", &HashMap::new()).await.unwrap();
         let cipher = Arc::new(ring.cipher().unwrap());
