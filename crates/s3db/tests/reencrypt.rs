@@ -728,3 +728,97 @@ async fn a_write_set_aside_that_no_key_opens_blocks_forgetting() {
     std::fs::remove_file(damaged).unwrap();
     forget_key(&backend, &ring, &old).await.unwrap();
 }
+
+const PROBES: &str = ".conf/s3-delete-probe";
+const RANDOM: &str = "0123456789abcdef0123456789abcdef";
+
+/// A process that died, or credentials that can't delete there, leave these for good.
+#[tokio::test]
+async fn what_the_checks_of_a_store_leave_behind_needs_no_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bucket, ring, old) = rotated(dir.path(), &["a"]).await;
+    let left = [
+        (format!("{PROBES}/{RANDOM}"), "s3db conditional delete probe"),
+        (format!("{PROBES}/1{RANDOM}"), "s3db listing probe"),
+        (format!("{PROBES}/1{RANDOM}/below"), "s3db listing probe"),
+        (format!("{PROBES}/put-{RANDOM}"), "s3db conditional write probe"),
+        (
+            format!("{PROBES}/put-1{RANDOM}"),
+            "s3db conditional write probe, writer 3 of round 2",
+        ),
+        (
+            format!("idx/file/x/\u{10fffd}s3db-listing-witness-{RANDOM}"),
+            "s3db listing witness",
+        ),
+    ];
+    for (key, body) in &left {
+        let stored = bucket.put_cas(key, body.as_bytes().to_vec(), None).await.unwrap();
+        assert_eq!(stored, Cas::Ok);
+    }
+
+    let usage = scan_key_usage(bucket.as_ref(), &ring, &old, "").await.unwrap();
+    assert_eq!(usage.unreadable, [""; 0]);
+    // The entry, and when it was created.
+    assert_eq!((usage.checked, usage.still_encrypted_under_this_key), (2, 2));
+    let report = reencrypt(bucket.as_ref(), &ring, NO_LIMIT).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!((report.checked, report.rewritten), (2, 2));
+    forget_key(bucket.as_ref(), &ring, &old).await.unwrap();
+    for (key, body) in &left {
+        assert_eq!(bucket.get(key).await.unwrap().0, body.as_bytes(), "{key}");
+    }
+}
+
+/// The name alone says nothing: an entry of a collection without `.json` can have it.
+#[tokio::test]
+async fn what_is_only_named_as_a_leftover_is_looked_at() {
+    const BARE: Collection = Collection::new_with_suffix("some/bare", "");
+    let witness = format!("\u{10fffd}s3db-listing-witness-{RANDOM}");
+    let dir = tempfile::tempdir().unwrap();
+    let (bucket, mut ring) = bucket(dir.path()).await;
+    let old = ring.active_key_id().to_string();
+    put(bucket.as_ref(), ring.active_only(), &BARE, &witness, 7).await;
+    let probe = format!("{PROBES}/{RANDOM}");
+    let sealed = ring
+        .active_only()
+        .seal(&probe, b"s3db listing probe", CompressionStrategy::None)
+        .unwrap();
+    assert_eq!(bucket.put_cas(&probe, sealed, None).await.unwrap(), Cas::Ok);
+    rotate(bucket.as_ref(), &mut ring, "p2").await.unwrap();
+
+    let usage = scan_key_usage(bucket.as_ref(), &ring, &old, "").await.unwrap();
+    // With the record of when the entry was created.
+    assert_eq!(usage.still_encrypted_under_this_key, 3);
+    let refused = forget_key(bucket.as_ref(), &ring, &old).await.unwrap_err();
+    assert_eq!(s3db::ErrorKind::of(&refused), s3db::ErrorKind::Conflict, "{refused:#}");
+    let report = reencrypt(bucket.as_ref(), &ring, NO_LIMIT).await.unwrap();
+    assert!(report.is_complete() && report.rewritten == 3, "{report:?}");
+    let (kept, _) = BARE
+        .get::<u32>(bucket.as_ref(), ring.active_only(), &witness)
+        .await
+        .unwrap();
+    assert_eq!(kept, Some(7));
+
+    // Nor does what it holds, unless it is all of it and at a key of that kind.
+    let foreign = [
+        (format!("{PROBES}/1{RANDOM}"), "s3db listing probe."),
+        (format!("{PROBES}/2{RANDOM}"), "s3db listing witness"),
+        (
+            format!("{PROBES}/3{RANDOM}"),
+            "s3db conditional write probe, writer 9 of round 0",
+        ),
+        ("notes/a.json".to_string(), "s3db listing probe"),
+        (format!("some/{witness}"), "s3db listing probe"),
+    ];
+    for (key, body) in &foreign {
+        let stored = bucket.put_cas(key, body.as_bytes().to_vec(), None).await.unwrap();
+        assert_eq!(stored, Cas::Ok);
+    }
+    let mut expected = foreign.map(|(key, _)| key);
+    expected.sort();
+    let report = reencrypt(bucket.as_ref(), &ring, NO_LIMIT).await.unwrap();
+    assert_eq!(report.unreadable, expected);
+    let usage = scan_key_usage(bucket.as_ref(), &ring, &old, "").await.unwrap();
+    assert_eq!(usage.unreadable, expected);
+    forget_key(bucket.as_ref(), &ring, &old).await.unwrap_err();
+}

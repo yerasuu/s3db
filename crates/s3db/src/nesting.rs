@@ -23,6 +23,10 @@ pub(crate) const ENTRY_SUFFIX: &str = ".json";
 /// and [`crate::compat`] of any release knows what one that was cut short left behind.
 pub(crate) const PROBE_PREFIX: &str = ".conf/s3-delete-probe";
 
+/// What the objects of [`probe`] hold. Stores have some from earlier releases, which a key
+/// rotation tells by this: another text has to be added to this one, not replace it.
+pub(crate) const PROBE_BODY: &[u8] = b"s3db listing probe";
+
 /// Keys listed at a time.
 pub(crate) const PAGE_KEYS: usize = 1000;
 
@@ -176,6 +180,8 @@ pub(crate) async fn warn_if_hidden(backend: &dyn Backend, what: &'static str) ->
 /// which gets to it has gone past everything else. Without `.json`: no index takes it for
 /// an entry.
 const WITNESS: &str = "\u{10fffd}s3db-listing-witness-";
+/// What it holds. As with [`PROBE_BODY`], another one can't take its place.
+pub(crate) const WITNESS_BODY: &[u8] = b"s3db listing witness";
 
 /// Whether `key` is what a [`list_whole`] that died left behind, or one under way has there.
 pub(crate) fn is_witness(key: &str) -> bool {
@@ -204,8 +210,7 @@ pub(crate) async fn list_whole(
     let mut id = [0u8; 16];
     getrandom::fill(&mut id).context("generating a witness id")?;
     let witness = format!("{directory}{WITNESS}{:032x}", u128::from_be_bytes(id));
-    let body = b"s3db listing witness".to_vec();
-    let listed = match backend.put_cas(&witness, body, None).await {
+    let listed = match backend.put_cas(&witness, WITNESS_BODY.to_vec(), None).await {
         // A conflict can only be with this write itself, sent again by something underneath.
         Ok(Cas::Ok | Cas::Conflict) => list_to_witness(backend, directory, after, &witness).await,
         Err(error) => Err(error.context(format!(
@@ -347,9 +352,8 @@ pub(crate) async fn probe<B: Backend + ?Sized>(backend: &B) -> Result<bool> {
 
 async fn try_both<B: Backend + ?Sized>(backend: &B, above: &str, below: &str) -> Result<bool> {
     for key in [above, below] {
-        let body = b"s3db listing probe".to_vec();
         // A conflict can only be with this write itself, sent again by something underneath.
-        match backend.put_cas(key, body, None).await {
+        match backend.put_cas(key, PROBE_BODY.to_vec(), None).await {
             Ok(Cas::Ok | Cas::Conflict) => {}
             // It can't hold both, so it has none to hide.
             Err(error) if key == below && is_clash(&error) => return Ok(false),

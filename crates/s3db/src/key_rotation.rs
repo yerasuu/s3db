@@ -92,6 +92,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use zeroize::Zeroizing;
 
+mod leftovers;
 pub(crate) mod queue;
 mod reencrypt;
 mod rewrites;
@@ -734,7 +735,7 @@ impl KeyUsageReport {
 /// crate is sealed: entries and all the records around them, indexes, blobs,
 /// backups, [`Cipher::seal_stream`] objects and LSM SSTables, whose blocks and
 /// footer are checked one by one. `.conf/encryption.json` isn't encrypted and
-/// isn't counted. The writes that a spool set aside are checked too, and the queued
+/// isn't counted, nor is what a check of how the store behaves left behind. The writes that a spool set aside are checked too, and the queued
 /// ones counted, if it is the one under `backend`, as for [`reencrypt()`]. It waits for
 /// the writes in progress through `backend` to end. No other data outside the bucket is
 /// seen: the local log of an [`crate::lsm::Table`] and the spools of other backends.
@@ -806,6 +807,9 @@ async fn usage_of_stored(backend: &dyn Backend, ring: &KeyRing, key_id: &str, pr
                 }
             },
         };
+        if leftovers::is_leftover(&key, &object) {
+            continue;
+        }
         report.checked += 1;
         if let Some(own) = own
             && stored::needs(own, &key, &object).await

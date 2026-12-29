@@ -13,6 +13,14 @@
   `400 XMinioParentIsObject` for `par/kid` while `par` is stored. `put_stream` now fails with `ErrorKind::Refused`, and
   `Blob::put` no longer leaves the parts of a blob whose manifest was turned down this way.
 
+### Key rotation
+
+- **What the checks of a store leave behind no longer keeps a rotation from ending.** The small unencrypted objects under
+  `.conf/s3-delete-probe/`, and those named `s3db-listing-witness-` in the directories of indexes, stay if a process
+  dies halfway or the credentials can't delete there. `reencrypt` reported them in `unreadable`, so it was never
+  complete, and `forget_key` refused for good. Both now pass over them, and so does `scan_key_usage`: they aren't in
+  `checked` either. Only an object with such a key and exactly that content is passed over; any other is still looked at.
+
 ### New engine, under construction
 
 - **New module `s3db::db`**, the engine that will take the place of the current one: a log of commits shared by every

@@ -1193,6 +1193,26 @@ async fn an_answer_that_did_not_come_is_not_taken_for_a_good_one() {
     forget_key(s3, &ring, &old).await.unwrap();
 }
 
+/// The calls of a rotation write such objects themselves, so it could never end.
+#[tokio::test]
+async fn a_key_is_forgotten_where_the_probes_cannot_be_deleted() {
+    let (fake, s3) = Fake::start(Endpoint::DeniesDeletingProbes).await;
+    let s3 = s3.as_ref();
+    let mut ring = get_or_create_keyring(s3, "p1", &HashMap::new()).await.unwrap();
+    let old = ring.active_key_id().to_string();
+    let made = NOTES.put(s3, &ring.cipher().unwrap(), "one", &1u32, None).await;
+    assert_eq!(made.unwrap(), Cas::Ok);
+    // Leaves the one that it asks about conditional deletes with.
+    s3.delete_cas("notes/one.json", "\"other\"").await.unwrap_err();
+    rotate(s3, &mut ring, "p2").await.unwrap();
+
+    let report = reencrypt(s3, &ring, u64::MAX).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    forget_key(s3, &ring, &old).await.unwrap();
+    let kept: Vec<String> = fake.keys().into_iter().filter(|key| key.contains("probe")).collect();
+    assert!(kept.len() >= 5, "{kept:?}");
+}
+
 /// Only an object of the application, right at its root, is listed.
 #[tokio::test]
 async fn a_hidden_database_is_found_by_name_before_sealing_again() {

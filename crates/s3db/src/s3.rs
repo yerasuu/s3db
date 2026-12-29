@@ -120,6 +120,8 @@ mod marker;
 #[cfg(feature = "streaming")]
 mod upload;
 
+pub(crate) use conditional_put::is_probe_body as is_put_probe_body;
+
 use crate::backend::{Backend, Cas, DeleteOutcome, is_permanent};
 use crate::config::{R2Params, S3Params};
 #[cfg(feature = "streaming")]
@@ -187,6 +189,9 @@ const MAX_SEGMENT_BYTES: usize = 255;
 /// Where [`S3Backend::probe_conditional_delete`] and
 /// [`S3Backend::ensure_conditional_put`] put their objects.
 const DELETE_PROBE_PREFIX: &str = ".conf/s3-delete-probe";
+/// What the object of the former holds. As with [`crate::nesting::PROBE_BODY`], another text
+/// can't take its place.
+pub(crate) const DELETE_PROBE_BODY: &[u8] = b"s3db conditional delete probe";
 /// Shaped like a real etag, so that an endpoint which validates the header
 /// still has to compare it, and matching none.
 const WRONG_ETAG: &str = "\"00000000000000000000000000000000\"";
@@ -438,7 +443,7 @@ impl S3Backend {
             .put_object()
             .bucket(&self.bucket)
             .key(key)
-            .body(ByteStream::from_static(b"s3db conditional delete probe"));
+            .body(ByteStream::from_static(DELETE_PROBE_BODY));
         if let Err(err) = put.send().await {
             let permanent = status_is_permanent(&err);
             return tag_if(

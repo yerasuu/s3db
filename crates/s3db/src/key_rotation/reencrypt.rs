@@ -1,5 +1,6 @@
 //! [`reencrypt`]: what makes a retired key one that nothing needs any more.
 
+use super::leftovers::is_leftover;
 use super::rewrites::Rewrites;
 use super::{ENCRYPTION_CONFIG_KEY, KeyRing, queue, set_aside, stored, stream_start};
 use crate::backend::{Backend, Cas};
@@ -92,7 +93,8 @@ pub enum SkipReason {
 #[non_exhaustive]
 pub struct ReencryptReport {
     /// Objects looked at, those already under the active key included. Each counts
-    /// once, also if the bucket was gone over twice.
+    /// once, also if the bucket was gone over twice. Not `.conf/encryption.json` nor what a
+    /// check of how the store behaves left behind, which aren't encrypted.
     pub checked: u64,
     /// Objects written again under the active key.
     pub rewritten: u64,
@@ -373,7 +375,7 @@ async fn reencrypt_all(
             continue;
         }
         match run.look_at(&key).await? {
-            None => {} // vanished since it was listed
+            None => {} // vanished since it was listed, or was never sealed
             Some(Look::Settled(outcome)) => report.count(key, outcome),
             Some(Look::Outdated(rewrite)) if rewrite.may_be_of_entry() => {
                 batch.push(rewrite);
@@ -450,13 +452,16 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    /// `None` if nothing is there.
+    /// `None` if nothing is there, or nothing that a key is for.
     async fn look_at(&self, key: &str) -> Result<Option<Look>> {
         let (sealed, etag) = match read_object(self.backend, key).await? {
             StoredObject::Gone => return Ok(None),
             StoredObject::Found { sealed, etag } => (sealed, etag),
             StoredObject::Damaged => return Ok(Some(Look::Settled(Outcome::Unreadable))),
         };
+        if is_leftover(key, &sealed) {
+            return Ok(None);
+        }
         if self.target.met_by(key, &sealed).await {
             return Ok(Some(Look::Settled(Outcome::Current)));
         }

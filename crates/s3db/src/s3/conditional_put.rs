@@ -21,6 +21,18 @@ use std::time::Duration;
 
 const BODY: &[u8] = b"s3db conditional write probe";
 
+/// What a writer of a race stores.
+fn race_body(writer: usize, round: u32) -> String {
+    format!("s3db conditional write probe, writer {writer} of round {round}")
+}
+
+/// Whether `body` is what an object of this check holds. As with
+/// [`crate::nesting::PROBE_BODY`], those of earlier releases have to stay among them.
+pub(crate) fn is_probe_body(body: &[u8]) -> bool {
+    let mut races = (0..MAX_ASKS).flat_map(|round| (0..WRITERS).map(move |writer| race_body(writer, round)));
+    body == BODY || races.any(|raced| raced.as_bytes() == body)
+}
+
 /// Writers that meet at one key. Two are enough where it was measured, 40 rounds out of 40
 /// for each header, but only if they do overlap. With four, one that is held up on its way
 /// still leaves three pairs, and as they go at once they take no longer than two.
@@ -280,8 +292,7 @@ impl S3Backend {
         let writes = (0..WRITERS).map(|writer| {
             // Never what is there already: an etag can be the digest of the body, and a write
             // that leaves it as it was doesn't break the condition of the others.
-            let body = format!("s3db conditional write probe, writer {writer} of round {round}");
-            self.send(key, body.into_bytes(), expected)
+            self.send(key, race_body(writer, round).into_bytes(), expected)
         });
         let (mut winners, mut turned_down, mut failure) = (Vec::new(), 0, None);
         for reply in join_all(writes).await {

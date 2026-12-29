@@ -326,7 +326,7 @@ create another object, and four to replace the first one. Both objects are remov
   checks again.
 - **The credentials of whoever writes need write access to that prefix**, however few others they are limited to. Without
   delete access the check still works, but leaves two small objects there for each backend that writes. A process that
-  dies halfway leaves them too. All of them are safe to delete.
+  dies halfway leaves them too. All of them are safe to delete, and `reencrypt` and `forget_key` pass over them.
 - Read-only users are never asked for anything: reading and listing don't check.
 - A write queued with [`enqueue`](cache-and-spool.md#write-spool) stays there while the server is refused, and is delivered
   once the same endpoint supports the headers.
