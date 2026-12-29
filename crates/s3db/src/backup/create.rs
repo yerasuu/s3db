@@ -7,6 +7,7 @@ use crate::backend::{Backend, Cas, is_refused, or_at_second_key};
 use crate::cipher::{Cipher, CompressionStrategy};
 use crate::clock::now_ms;
 use crate::collection::{Collection, CreatedAt, HistoryTimestamp, StoredTimes, Tombstone};
+use crate::db::refuse_databases_in;
 use crate::naming::validate_segment;
 use crate::nesting::{ENTRY_SUFFIX, ensure_listed, may_nest, warn_if_hidden};
 use crate::payload::{list_all_keys, open_record, put_json};
@@ -244,6 +245,10 @@ async fn write_twin(
 /// [`crate::ErrorKind::Refused`] if the destination can't hold one of the keys the backup
 /// needs. A name that leaves no room for `.json` after it isn't such a case, nor are both
 /// `a` and `a.json/b` on the `files` engine, see [`crate::backup`].
+///
+/// Also [`crate::ErrorKind::Refused`], with nothing written, if the collection would take the
+/// objects of a database of [`crate::db`] for entries, or what is left of one. Only one whose
+/// suffix is empty, or could end such a key, as `.sst` could, with a database below its prefix.
 pub async fn backup_collection(
     source: Source<'_>,
     destination: Destination<'_>,
@@ -263,6 +268,15 @@ pub async fn backup_collection(
         return Err(already_used(backup_id, &collection.prefix));
     }
 
+    // Before that warning, which may write to find out.
+    refuse_databases_in(
+        src_backend,
+        src_cipher,
+        collection,
+        "this collection takes its objects for entries, and sealed again in another place, as a restore would do, they \
+         are no database. Nothing was copied",
+    )
+    .await?;
     warn_if_hidden(src_backend, "this backup").await;
 
     let src = (src_backend, src_cipher);

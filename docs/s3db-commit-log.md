@@ -846,6 +846,12 @@ esconder claves, `FORMAT` y `log/<1>` se piden además por su nombre bajo cada o
 `forget_key` no necesita cambios: ya se niega si algo sigue sellado con la clave o no se puede leer, y un resto cuenta
 como lo segundo.
 
+**Una colección puede tomar los objetos de una base por entradas suyas** si su sufijo es vacío, o puede ser el final de
+una de esas claves, y la base está bajo su prefijo. `backup_collection`, `restore_collection` y `migrate_entries` se
+niegan entonces con la misma detección, antes de escribir nada: sellar otra vez un registro, aquí o al restaurarlo, rompe
+la cadena. La restauración mira el destino y también los nombres que trae la copia, que pudo hacer una versión anterior.
+Lo que el almacén esconde no se busca por su nombre: estas operaciones van por el mismo listado y no lo tocan.
+
 ## 12. Coste
 
 | Operación | Peticiones |

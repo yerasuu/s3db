@@ -67,11 +67,15 @@ impl Format {
 /// version, or that can't be read. `false` only for what certainly is something else, as an
 /// entry called `FORMAT` of a collection that adds nothing to its names.
 pub(super) fn may_be_format(key: &str, sealed: &[u8], cipher: &Cipher) -> bool {
-    let Ok(plain) = cipher.open(key, sealed) else {
-        return true;
-    };
+    cipher
+        .open(key, sealed)
+        .map_or(true, |plain| may_be_opened_format(key, &plain))
+}
+
+/// [`may_be_format`] for one that is open.
+pub(super) fn may_be_opened_format(key: &str, plain: &[u8]) -> bool {
     // Without encryption, damage opens as well, and an entry is always a whole value.
-    decode::<AnyFormat>(key, &plain).is_ok() || decode::<IgnoredAny>(key, &plain).is_err()
+    decode::<AnyFormat>(key, plain).is_ok() || decode::<IgnoredAny>(key, plain).is_err()
 }
 
 pub(super) fn decode<T: serde::de::DeserializeOwned>(key: &str, plain: &[u8]) -> Result<T> {

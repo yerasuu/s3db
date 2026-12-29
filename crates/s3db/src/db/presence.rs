@@ -1,10 +1,12 @@
-//! Whether a bucket holds a database, for what goes over a whole bucket and would break it.
+//! Whether a bucket holds a database, for what goes over its objects and would break it.
 
-use super::format::{FIRST_LSN, may_be_format};
-use super::keys::{Root, root_of_data};
+use super::format::{FIRST_LSN, may_be_format, may_be_opened_format};
+use super::keys::{Root, may_begin_with, may_end_in, root_of_data, root_of_format};
 use crate::backend::Backend;
 use crate::cipher::Cipher;
-use crate::error::fail;
+use crate::collection::Collection;
+use crate::error::ErrorKind;
+use crate::nesting::PAGE_KEYS;
 use crate::payload::{StoredObject, read_object};
 use anyhow::Result;
 
@@ -19,12 +21,41 @@ pub(crate) struct Trace {
     is_format: bool,
 }
 
+impl Trace {
+    /// The error for not going on because of it. `holder` is what it was found in.
+    pub(crate) fn refusal(&self, holder: &str, why: &str) -> anyhow::Error {
+        let Trace { root, key, is_format } = self;
+        let left = match is_format {
+            true => format!("an object at {key:?} that can't be told from one"),
+            false => "what is left of one".to_string(),
+        };
+        ErrorKind::Refused.tag(anyhow::anyhow!(
+            "{holder} holds a database of s3db::db at {root:?}, or {left}: {why}"
+        ))
+    }
+}
+
 /// By the form of `key` alone, so not by a `FORMAT`: entries can be called that too.
 pub(crate) fn trace_in_key(key: &str) -> Option<Trace> {
     root_of_data(key).map(|root| Trace {
         root: root.to_string(),
         key: key.to_string(),
         is_format: false,
+    })
+}
+
+/// Whether [`trace_in_value`] needs the value to tell.
+pub(crate) fn is_called_format(key: &str) -> bool {
+    root_of_format(key).is_some()
+}
+
+/// By what the object at `key` would hold: `plain`, before sealing it.
+pub(crate) fn trace_in_value(key: &str, plain: &[u8]) -> Option<Trace> {
+    let root = root_of_format(key).filter(|_| may_be_opened_format(key, plain))?;
+    Some(Trace {
+        root: root.to_string(),
+        key: key.to_string(),
+        is_format: true,
     })
 }
 
@@ -40,7 +71,7 @@ pub(crate) async fn trace_in_store(
     size: u64,
     may_hide: bool,
 ) -> Result<Option<Trace>> {
-    if let Some(root) = key.strip_suffix("/FORMAT")
+    if let Some(root) = root_of_format(key)
         && size <= MAX_FORMAT_BYTES
         && let Ok(root) = Root::new(root)
         && let Some(found) = trace_of_format(backend, cipher, &root).await?
@@ -89,30 +120,73 @@ pub(crate) async fn refuse_databases(
     objects: &[(String, u64)],
     may_hide: bool,
 ) -> Result<()> {
-    // First, since it takes no request.
-    if let Some(found) = objects.iter().find_map(|(key, _)| trace_in_key(key)) {
-        return refuse(&found);
+    let keys = objects.iter().map(|(key, size)| (key.as_str(), *size));
+    match trace_among(backend, cipher, keys, may_hide).await? {
+        Some(found) => Err(found.refusal(
+            "the bucket",
+            "its objects can't be sealed again in place, since each record of its log has the digest of the one before",
+        )),
+        None => Ok(()),
     }
-    for (key, size) in objects {
-        if let Some(found) = trace_in_store(backend, cipher, key, *size, may_hide).await? {
-            return refuse(&found);
-        }
-    }
-    Ok(())
 }
 
-fn refuse(found: &Trace) -> Result<()> {
-    let Trace { root, key, is_format } = found;
-    if *is_format {
-        fail!(
-            Refused,
-            "the bucket holds a database of s3db::db at {root:?}, or an object at {key:?} that can't be told from \
-             one: its objects can't be sealed again in place"
-        );
+/// The first trace among the objects given, each with its size. `may_hide` is as for
+/// [`trace_in_store`].
+async fn trace_among<'a>(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    objects: impl Iterator<Item = (&'a str, u64)> + Clone,
+    may_hide: bool,
+) -> Result<Option<Trace>> {
+    // First, since it takes no request.
+    if let Some(found) = objects.clone().find_map(|(key, _)| trace_in_key(key)) {
+        return Ok(Some(found));
     }
-    fail!(
-        Refused,
-        "the bucket holds a database of s3db::db at {root:?}, or what is left of one: its objects can't be sealed \
-         again in place, since each record of its log has the digest of the one before"
-    )
+    for (key, size) in objects {
+        if let Some(found) = trace_in_store(backend, cipher, key, size, may_hide).await? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether an entry of `collection` can have the key of an object of a database. Not with a
+/// suffix such as `.json`, and then there is nothing to look for.
+pub(crate) fn may_take_for_entries(collection: &Collection) -> bool {
+    may_begin_with(&format!("{}/", collection.prefix)) && may_end_in(collection.suffix)
+}
+
+/// Refuses to go over the entries of `collection` if some of them are the objects of a
+/// database, or of what is left of one. `why` says what can't be done then. It only reads,
+/// and makes no request where [`may_take_for_entries`] is `false`.
+///
+/// One that the store leaves out of its listings isn't found: what goes over the entries
+/// goes by the same listing, and doesn't touch it.
+///
+/// # Errors
+///
+/// As [`refuse_databases`].
+pub(crate) async fn refuse_databases_in(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    why: &str,
+) -> Result<()> {
+    if !may_take_for_entries(collection) {
+        return Ok(());
+    }
+    let directory = format!("{}/", collection.prefix);
+    let mut after = None;
+    loop {
+        let page = backend.list_page(&directory, after.as_deref(), PAGE_KEYS).await?;
+        let listed = page.entries.iter().map(|(key, size)| (key.as_str(), *size));
+        let entries = listed.filter(|(key, _)| collection.name_from_key(key, &directory).is_some());
+        if let Some(found) = trace_among(backend, cipher, entries, false).await? {
+            return Err(found.refusal("the bucket", why));
+        }
+        match page.next_after {
+            Some(next) => after = Some(next),
+            None => return Ok(()),
+        }
+    }
 }

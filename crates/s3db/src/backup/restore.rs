@@ -6,6 +6,7 @@ use super::objects::restore_one_tombstone;
 use super::objects::{RestoreCtx, history_prefix, read_object, restore_one_entity, restore_one_key, tombstones_prefix};
 use super::verify::{
     HISTORY_OBJECTS, TIMES, check_backup, check_count, expected_entities, expected_times, expected_tombstones,
+    refuse_databases,
 };
 use super::{BackupManifest, Destination, OnExisting, RestoreOptions, Source, find_backup};
 use crate::backend::{Backend, Cas};
@@ -246,6 +247,11 @@ async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_i
 /// [`OnExisting::Overwrite`] wasn't asked for. Any later error leaves the restore
 /// unfinished: call this again.
 ///
+/// [`crate::ErrorKind::Refused`], also before anything is written, if the collection would take
+/// the objects of a database of [`crate::db`] for entries, and there is one below its prefix or
+/// the backup has a copy of one, which releases up to 0.8.1 made. If one of those left this
+/// restore halfway, it can only be given up, with [`abandon_restore`].
+///
 /// [`crate::ErrorKind::Config`] if a newer version of this crate wrote the backup's
 /// manifest, one of its records or the record of a restore left unfinished here:
 /// restore with that version. Also if it wrote the time of one of these versions in
@@ -285,6 +291,9 @@ pub async fn restore_collection(
         started_at_ms: manifest.started_at_ms,
         hashed_times: HashSet::new(),
     };
+
+    // Also before going on with one begun by a release that didn't look.
+    refuse_databases(&ctx).await?;
 
     let progress_key = restore_progress_key(collection);
     // Uncached: resuming from a cursor another process has since advanced, or

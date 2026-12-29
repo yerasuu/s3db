@@ -63,6 +63,13 @@
   the reseal isn't among those asked for, and names the database in `blocked_by`. The recovery steps run as before. On a
   store that hides nested keys, as MinIO does, `apply` also finds one that isn't listed if the reseal is asked for;
   `check` doesn't, since finding out whether a store does that takes writing.
+- **`backup_collection`, `restore_collection` and `migrate_entries` refuse a collection that would take the objects of
+  such a database for entries**, with `ErrorKind::Refused` and before writing anything. That takes a collection whose
+  suffix is empty, or could end one of those keys, as `.sst` could, and a database below its prefix, or what is left
+  of one: `Collection::new_with_suffix("app", "")` with a database at `app/main`. A migration rewrote its objects, and
+  a restore with `OnExisting::Overwrite` wrote over them, either of which destroys it. A restore also refuses a backup
+  that has the objects of a database, as earlier releases copy them. If one of those left such a restore halfway, give
+  it up with `abandon_restore`. These collections cost one more listing for each call, and any other nothing.
 
 ### Retries
 

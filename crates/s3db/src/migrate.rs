@@ -72,6 +72,7 @@ use crate::backend::{Backend, Cas};
 use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
 use crate::clock::now_ms;
 use crate::collection::{Collection, StoredTimes};
+use crate::db::refuse_databases_in;
 use crate::error::ErrorKind;
 use crate::payload::{encode, get_cached_record, put_json};
 use crate::record_format::RecordFormat;
@@ -492,6 +493,10 @@ pub async fn abandon_migration(
 /// at a directory within the collection. On such a store it logs a warning, and may be
 /// recorded as applied without them. Look for those with [`Collection::find_hidden`] first.
 ///
+/// Also [`ErrorKind::Refused`], with nothing written, if the collection would take the objects of
+/// a database of [`crate::db`] for entries, or what is left of one. Only one whose suffix is
+/// empty, or could end such a key, as `.sst` could, with a database below its prefix.
+///
 /// Refuses, with nothing rewritten, if a migration for another version is
 /// unfinished, or if one started by s3db 0.6.3 or older still has entries left.
 /// Those versions recorded progress once per 200 entries, so some of what is
@@ -524,6 +529,13 @@ where
         return Ok(MigrationReport::default());
     }
     stored.ensure_resumable(backend, collection).await?;
+    refuse_databases_in(
+        backend,
+        cipher,
+        collection,
+        "this collection takes its objects for entries, and rewriting one would break the database. Nothing was changed",
+    )
+    .await?;
     crate::nesting::warn_if_hidden(backend, listing::WHAT).await;
     let Stored {
         mut state,

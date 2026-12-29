@@ -4,6 +4,7 @@
 mod commit;
 mod commit_faults;
 mod commit_processes;
+mod copies;
 mod format_bytes;
 mod group_commit;
 mod log;

@@ -4,6 +4,7 @@ use super::objects::{
     read_tombstone, refuse_existing, refuse_unlisted, tombstones_prefix, vanished, whose_record,
 };
 use super::{BackupManifest, OnExisting};
+use crate::db::{Trace, is_called_format, may_take_for_entries, refuse_databases_in, trace_in_key, trace_in_value};
 use crate::payload::list_all_keys;
 use crate::record_keys::recorded;
 use crate::ttl;
@@ -130,6 +131,55 @@ pub(super) async fn check_backup(
             check_history_time(ctx, key).await?;
         } else {
             read_object(ctx, key).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuses to restore if the backup holds the objects of a database, which an earlier release
+/// copied as entries, or if the destination has a database among the entries of the collection.
+/// It only reads, and makes no request if no entry of the collection can have such a key.
+///
+/// By the keys that the entries would have in the destination: under another suffix, a name such
+/// as `log/0000000000000000/0001` is one like any other.
+///
+/// # Errors
+///
+/// [`crate::ErrorKind::Refused`] in both cases. Also when the backup can't be read.
+pub(super) async fn refuse_databases(ctx: &RestoreCtx<'_>) -> Result<()> {
+    if !may_take_for_entries(ctx.collection) {
+        return Ok(());
+    }
+    let among_entries = "this collection takes its objects for entries, and a restore could write over them. This one \
+                         wrote nothing";
+    refuse_databases_in(ctx.dest_backend, ctx.dest_cipher, ctx.collection, among_entries).await?;
+
+    let holder = format!("backup {}", ctx.backup_id);
+    let refused = |found: Trace| {
+        found.refusal(
+            &holder,
+            "it was copied as entries, and sealed again in the destination it would be no database, nor leave one that is \
+             there as it was. This restore wrote nothing",
+        )
+    };
+    let names = ctx.backup_view.list_names(ctx.backup_backend).await?;
+    for name in &names {
+        let key = ctx.collection.key(name)?;
+        if let Some(found) = trace_in_key(&key) {
+            return Err(refused(found));
+        }
+        if is_called_format(&key) {
+            let plain = read_object(ctx, &ctx.backup_view.key(name)?).await?;
+            if let Some(found) = trace_in_value(&key, &plain) {
+                return Err(refused(found));
+            }
+        }
+    }
+    for long in list_long_entries(ctx.backup_backend, ctx.backup_view).await? {
+        let (name, plain) = read_long_entry(ctx, &long).await?;
+        let key = ctx.collection.key(&name)?;
+        if let Some(found) = trace_in_key(&key).or_else(|| trace_in_value(&key, &plain)) {
+            return Err(refused(found));
         }
     }
     Ok(())

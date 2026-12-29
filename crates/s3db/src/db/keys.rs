@@ -12,6 +12,9 @@ const MAX_ROOT_PART_LEN: usize = 64;
 /// its objects among this one's records, or below an object of this one.
 const TAKEN: [&str; 5] = ["FORMAT", "log", "ckpt", "sst", "blob"];
 
+/// How many directories there are at most between the root and an object: `log/` has two.
+const MAX_DIRECTORIES: usize = 2;
+
 /// How many positions of the log share a directory. The remnants of trimmed records are
 /// never deleted, and MinIO keeps each object as a directory entry.
 const LOG_DIRECTORY: u64 = 10_000;
@@ -29,13 +32,9 @@ impl Root {
             "the root of a database has {parts} parts, the maximum is {MAX_ROOT_PARTS}"
         );
         for part in root.split('/') {
-            // No dots, so that it can't be the key of an entry (`….json`) either.
-            let is_name = part
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
             check!(
                 InvalidInput,
-                is_name && (1..=MAX_ROOT_PART_LEN).contains(&part.len()),
+                is_root_part(part),
                 "invalid root of a database: each part between `/` has 1 to {MAX_ROOT_PART_LEN} characters of \
                  [A-Za-z0-9_-]"
             );
@@ -77,6 +76,37 @@ impl Root {
     pub(super) fn checkpoints(&self) -> String {
         format!("{}/ckpt/", self.0)
     }
+}
+
+/// No dots, so that a root can't be the key of an entry (`….json`) either.
+fn is_root_part(part: &str) -> bool {
+    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+    (1..=MAX_ROOT_PART_LEN).contains(&part.len()) && part.bytes().all(is_name)
+}
+
+/// Whether the key of an object of a database can begin with `prefix`. Not exact: `true` for
+/// some that none begins with.
+pub(super) fn may_begin_with(prefix: &str) -> bool {
+    // The last part may be cut short. Those of a database after its root are names as well.
+    let whole = prefix.rsplit_once('/').map(|(whole, _)| whole);
+    whole.is_none_or(|whole| {
+        whole.split('/').count() <= MAX_ROOT_PARTS + MAX_DIRECTORIES && whole.split('/').all(is_root_part)
+    })
+}
+
+/// Whether the key of an object of a database can end in `suffix`. As inexact as
+/// [`may_begin_with`].
+pub(super) fn may_end_in(suffix: &str) -> bool {
+    let name = suffix.rsplit('/').next().unwrap_or(suffix);
+    let number = name.strip_suffix(".sst").unwrap_or(name);
+    "FORMAT".ends_with(name)
+        || ".sst".ends_with(name)
+        || number.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+}
+
+/// The root of the database that `key` would be the `FORMAT` of.
+pub(super) fn root_of_format(key: &str) -> Option<&str> {
+    key.strip_suffix("/FORMAT").filter(|root| Root::new(root).is_ok())
 }
 
 /// The root of the database that the object at `key` is of, by the form of the key alone.

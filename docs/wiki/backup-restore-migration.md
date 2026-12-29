@@ -28,6 +28,14 @@ Included: live entries, archived versions, creation times, expiry deadlines, tom
 finished backup id is never written again; several collections may share one. `backup_collection` refuses to copy a
 version whose archive time is damaged: delete the object its error names.
 
+**A database of the new engine (`s3db::db`) isn't copied like this.** A collection with an empty suffix, or one that
+could end the key of an object of a database, such as `.sst`, would take those of a database below its prefix for entries:
+`Collection::new_with_suffix("app", "")` with a database at `app/main`. `backup_collection`, `restore_collection` and
+`migrate_entries` refuse that with `ErrorKind::Refused`, before writing anything, and `restore_collection` also refuses
+a backup in which an earlier release copied one. So do they with what is left of a database, and with an entry
+`<something>/FORMAT` that can't be opened or has a `format` field, since it may be of one. Keep databases out of the
+prefix of such a collection.
+
 ## Restore
 
 ```rust

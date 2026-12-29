@@ -68,7 +68,10 @@ use committer::Committer;
 use format::{Creator, Place, creation_in_doubt, is_refusal};
 use keys::Root;
 use log::Log;
-pub(crate) use presence::{refuse_databases, trace_in_key, trace_in_store};
+pub(crate) use presence::{
+    Trace, is_called_format, may_take_for_entries, refuse_databases, refuse_databases_in, trace_in_key, trace_in_store,
+    trace_in_value,
+};
 use state::Shared;
 use std::sync::Arc;
 use std::time::Duration;
