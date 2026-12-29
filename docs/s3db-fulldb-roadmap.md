@@ -378,8 +378,8 @@ Tres requisitos, que sustituyen al «fuera de alcance» de la parte 1:
 
 1. `s3db` tiene que servir como base de datos para cualquier tipo de trabajo, con una sola condición: que el backend
    sea S3, R2 o local (`files`, `redb`). Sigue sin haber servicio de coordinación ni proceso aparte. (El 2026-12-29 se
-   decidió que el motor nuevo no admite `files`: queda para las colecciones de hoy y para migrarlas. Donde esta parte
-   habla de `files` como backend del motor nuevo, ya no vale.)
+   decidió que el motor nuevo no admite `files`: quien lo use pasa a `redb` antes de que se retire la API de hoy. Donde
+   esta parte habla de `files` como backend del motor nuevo, ya no vale.)
 2. Sea cual sea la velocidad de lectura y de escritura, no se pierde ningún dato. Lo que se pide escribir queda
    escrito, o quien lo pidió recibe un error. Nada desaparece por el camino sin avisar.
 3. Los datos no se desordenan. El orden lo da la posición en el registro de commits, nunca un reloj. Un lector ve un
@@ -809,6 +809,17 @@ detallar en su fase.
 **Convivencia.** El motor nuevo va en un módulo nuevo y con otro prefijo. La API de hoy (`Collection`, `lsm::Table`,
 `txn`, spool) sigue funcionando sobre su formato durante al menos una versión, marcada como obsoleta.
 
+**Quien use `files`** pasa a `redb` antes de que se retire esa API, porque el motor nuevo no admite `files` y no se
+mantiene una segunda implementación de `Collection` para él. Son dos pasos, y el primero ya existe:
+
+1. `s3db-local-migrate <directorio>` copia cada clave a un `s3db.redb`, la relee para comprobarla y deja los ficheros
+   como estaban. Exige parar a quien escribe y cambiar después `engine` a `redb`. Guarda dos copias del bucket en
+   memoria, así que uno grande necesita antes un arreglo.
+2. La migración de abajo, ya sobre `redb`. Esa herramienta no necesita leer `files`.
+
+Las dos cosas tienen que poder hacerse con la misma versión de `s3db`, la última que lleve la API de hoy. Las notas de
+las versiones anteriores a esa tienen que avisar.
+
 **Migración**, con una herramienta que no destruye nada:
 
 1. Tablas LSM: exige que estén vaciadas a bucket (`flush`) y sin escritor; lee manifest y SSTables y las carga por
@@ -869,7 +880,7 @@ en `rtx`.
 | F4 | Compactación por niveles en flujo, recorte del registro, borrado sin relojes, retención de historial, contrapresión | F2 | G |
 | F5 | Índices secundarios en la misma transacción, creación en línea, comprobador | F3 | M |
 | F6 | Recorridos en flujo, paginación, proyección, agregados, `subscribe` | F2 (F4 para rendimiento) | M |
-| F7 | Colecciones, historial, TTL, blobs, copias de seguridad y rotación de claves sobre el motor nuevo. Herramienta de migración desde 0.8.0 | F3, F4, F5 | XG |
+| F7 | Colecciones, historial, TTL, blobs, copias de seguridad y rotación de claves sobre el motor nuevo. Herramienta de migración desde 0.8.0, sobre `s3`, `r2` y `redb`; de `files` se pasa antes a `redb` (sección 10) | F3, F4, F5 | XG |
 | F8 | Cola local duradera (opcional) | F3 | P–M |
 | F9 | Auditoría de seguridad, pruebas largas en `rtx`, wiki, notas de versión, `0.9.0` | todas | M |
 
@@ -888,7 +899,7 @@ F5 y F6 pueden ir en paralelo con F4. F7 es la más grande porque toca toda la A
 | Aislamiento | Transferencias entre cuentas con la suma invariante; la prueba de escritura sesgada da `Conflict` en serializable y pasa en instantánea |
 | Índices | Tras cualquier secuencia con muertes, el comprobador da índice igual a tabla en toda instantánea |
 | Escala | Compactación y recorrido de una tabla mayor que la memoria, con un tope de memoria afirmado en la prueba (en `rtx`) |
-| Migración | Bucket 0.8.0 de muestra migrado; recuentos y resúmenes iguales; la herramienta repetida a medias da lo mismo |
+| Migración | Bucket 0.8.0 de muestra migrado, y otro de `files` que pasa antes por `redb`; recuentos y resúmenes iguales; la herramienta repetida a medias da lo mismo |
 
 **Verificación por modelo: sí, en F1.** El protocolo tiene pocos estados por proceso y muchas intercalaciones, que es
 donde las pruebas dejan huecos y un modelo no. La parte delicada es la interacción entre commit, recorte y borrado
@@ -922,7 +933,7 @@ Tomadas:
 | D2 | (a) Registro común con creación condicional, sin líder |
 | D3 | (a) Serializable por defecto; instantánea, como opción de cada transacción |
 | D4 | (a) Una base: una raíz, un backend |
-| D5 | (a) `Collection` se reimplementa sobre el motor nuevo |
+| D5 | (a) `Collection` se reimplementa sobre el motor nuevo. Es la única implementación que queda: la de hoy se retira con su API |
 | D8 | (a) Restos permanentes, pequeños, al recortar el registro |
 | D9 | (a) Un modelo en Rust dentro del repositorio, que corre en CI |
 
@@ -930,7 +941,8 @@ Y el 2026-12-29, sobre preguntas de la especificación:
 
 - Restos en todos los drivers en la primera versión (D8); antes de plantear otro mecanismo de recorte para `redb`, se
   mide.
-- El motor nuevo no admite `files`, que queda para las colecciones de hoy y para migrarlas.
+- El motor nuevo no admite `files`. Quien lo use migra a `redb` antes de que se retire la API de hoy; no se mantiene
+  una segunda implementación de `Collection` (sección 10).
 - Se aceptan claves de idempotencia de los clientes de la aplicación, con garantía más débil.
 
 Siguen abiertas D6, D7, D10, D11 y D12, y las

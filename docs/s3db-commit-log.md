@@ -26,7 +26,8 @@ Y el 2026-12-29:
 
 - **Restos en todos los drivers** en la primera versión, también en `redb`. Antes de plantear otro mecanismo de recorte
   para `redb`, se mide.
-- **El motor nuevo no admite `files`.** El driver sigue para las colecciones de hoy y para migrarlas.
+- **El motor nuevo no admite `files`.** Quien use ese driver pasa a `redb` antes de que se retire la API de hoy. No se
+  mantiene una segunda implementación de `Collection` para él.
 - **Se aceptan claves de idempotencia de los clientes de la aplicación**, con una garantía más débil
   ([sección 6.3](#63-claves-de-idempotencia)).
 
@@ -72,9 +73,10 @@ un error; no puede hacer que una base con datos parezca vacía.
 
 ## 3. Qué tiene que dar cada driver
 
-El motor nuevo **no admite `files`**: ese driver queda para las colecciones de hoy y para migrarlas. Además de estar
-obsoleto, no cumple R5 sin trabajo añadido y gasta tres ficheros por cada resto. Abrir o crear una base sobre él tiene
-que fallar.
+El motor nuevo **no admite `files`**: ese driver solo sirve a la API de hoy, y sus datos pasan a `redb` antes de que
+esta se retire ([roadmap, 10](s3db-fulldb-roadmap.md#10-formato-y-migración-desde-080)). Además de estar obsoleto, no
+cumple R5 sin trabajo añadido y gasta tres ficheros por cada resto. Abrir o crear una base sobre él tiene que fallar, y
+el error tiene que nombrar la herramienta que pasa los datos a `redb`.
 
 | # | Requisito | S3, R2, MinIO | `redb` |
 |---|---|---|---|
