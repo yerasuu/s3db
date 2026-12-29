@@ -101,6 +101,74 @@ async fn forgetting_deleted_history_spares_a_hidden_entry() {
     assert!(NOTES.list_versions(s3, "gone").await.unwrap().is_empty());
 }
 
+/// Whoever forgets the history of what this gives would lose that of a live entry.
+#[tokio::test]
+async fn a_hidden_entry_is_not_among_the_deleted_names() {
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let s3 = s3.as_ref();
+    let key = NOTES.key("par.json/kid").unwrap();
+    assert_eq!(put_json(s3, &key, &1u32, None, &cipher()).await.unwrap(), Cas::Ok);
+    for name in ["par.json/kid", "par", "flat", "gone"] {
+        overwrite(s3, name, 2).await;
+        overwrite(s3, name, 3).await;
+    }
+    NOTES.delete(s3, &cipher(), "gone").await.unwrap();
+    assert_eq!(NOTES.list_names(s3).await.unwrap(), ["flat", "par"]);
+
+    let before = writes(&fake);
+    assert_eq!(NOTES.list_deleted_names(s3).await.unwrap(), ["gone"]);
+
+    // What hides it now is the marker of the deleted entry, which isn't listed.
+    NOTES.delete(s3, &cipher(), "par").await.unwrap();
+    assert_eq!(NOTES.list_names(s3).await.unwrap(), ["flat"]);
+    assert!(writes(&fake) > before);
+    let before = writes(&fake);
+    assert_eq!(NOTES.list_deleted_names(s3).await.unwrap(), ["gone", "par"]);
+
+    // At the prefix itself, it hides names without a `/` too.
+    fake.store("notes", b"of somebody else");
+    assert!(NOTES.list_names(s3).await.unwrap().is_empty());
+    assert_eq!(NOTES.list_deleted_names(s3).await.unwrap(), ["gone", "par"]);
+    assert_eq!(writes(&fake), before, "it only reads");
+}
+
+#[tokio::test]
+async fn deleted_names_are_an_error_if_an_entry_can_not_be_looked_for() {
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let s3 = s3.as_ref();
+    let key = NOTES.key("par.json/kid").unwrap();
+    assert_eq!(put_json(s3, &key, &1u32, None, &cipher()).await.unwrap(), Cas::Ok);
+    overwrite(s3, "par.json/kid", 2).await;
+    overwrite(s3, "par", 1).await;
+
+    fake.next(&format!("GET {key}"), Mishap::Answer(403, "AccessDenied"));
+    assert!(NOTES.list_deleted_names(s3).await.is_err());
+    assert!(NOTES.list_deleted_names(s3).await.unwrap().is_empty());
+}
+
+/// Servers spawn it, which looking for several names at once can easily rule out.
+fn sendable<F: Future + Send>(future: F) -> F {
+    future
+}
+
+#[tokio::test]
+async fn only_names_that_are_not_listed_are_looked_for() {
+    let (fake, s3) = Fake::start(Endpoint::Aws).await;
+    let s3 = s3.as_ref();
+    for name in ["live", "gone"] {
+        overwrite(s3, name, 1).await;
+        overwrite(s3, name, 2).await;
+    }
+    NOTES.delete(s3, &cipher(), "gone").await.unwrap();
+
+    let reads = || (fake.count("GET notes/live.json"), fake.count("GET notes/gone.json"));
+    let (live, gone) = reads();
+    let all = fake.count("GET notes/");
+    assert_eq!(sendable(NOTES.list_deleted_names(s3)).await.unwrap(), ["gone"]);
+    assert_eq!(reads(), (live, gone + 1));
+    assert_eq!(fake.count("GET notes/"), all + 1, "no version is read");
+}
+
 #[tokio::test]
 async fn forgetting_a_hidden_version_says_that_it_was_there() {
     let (fake, s3) = Fake::start(Endpoint::HidesNested).await;

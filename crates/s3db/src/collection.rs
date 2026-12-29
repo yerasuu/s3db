@@ -21,12 +21,15 @@ use crate::record_keys::{self, Found};
 use crate::spool::without_replay;
 use crate::tombstones::{self, Filed, Filings};
 use anyhow::{Context, Result};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+
+/// Entries [`Collection::list_deleted_names`] looks for at a time.
+const CONCURRENT_LOOKS: usize = 16;
 
 /// Soft-delete marker for one [`Collection`] entry, under `{prefix}/.deleted/`,
 /// in an object of its own for each delete. Decoupled on purpose from whether the
@@ -2392,20 +2395,41 @@ impl Collection {
 
     /// Every name with archived versions and no entry, sorted: what is left of entries
     /// that were deleted or expired, for as long as their versions are kept. It goes by
-    /// the names of the objects and opens none.
+    /// the names of the objects and decrypts none.
     ///
     /// [`Self::list_tombstones`] gives the deletes themselves, which also has those with
     /// nothing archived.
     ///
-    /// It goes by listings alone, so where [`Backend::hides_nested_keys`] it also gives an
-    /// entry that is there and that they leave out. [`crate::object_exists`] tells.
+    /// An entry that is there is never among them, nor if listings leave it out, as they may
+    /// where [`Backend::hides_nested_keys`]. For that, [`crate::object_exists`] is asked of
+    /// each name it is about to give: two requests more for each, on any store, 16 names at a
+    /// time. The entries that are listed cost nothing more.
+    ///
+    /// # Errors
+    ///
+    /// When the store can't be listed, or doesn't tell whether one of those entries is there.
     pub async fn list_deleted_names(&self, backend: &dyn Backend) -> Result<Vec<String>> {
-        let deleted = self.deleted_names(backend, |object| !object.is_timestamp).await?;
-        Ok(deleted.into_iter().collect())
+        let unlisted = self.unlisted_names(backend, |object| !object.is_timestamp).await?;
+        // Whatever the key: an object at the prefix itself hides even names without a `/`, and
+        // so does the marker of a deleted one, which no listing shows.
+        // Gathered first: borrowed lazily, the futures leave this one's not `Send`.
+        let looks: Vec<_> = unlisted
+            .into_iter()
+            .map(|name| async move {
+                let is_there = object_exists(backend, &self.key(&name)?).await?;
+                anyhow::Ok((!is_there).then_some(name))
+            })
+            .collect();
+        futures::stream::iter(looks)
+            .buffered(CONCURRENT_LOOKS)
+            .try_filter_map(|name| async move { Ok(name) })
+            .try_collect()
+            .await
     }
 
-    /// The names without an entry that have an object under `.history/` that `counts`.
-    async fn deleted_names(
+    /// The names that have an object under `.history/` that `counts` and whose entry isn't
+    /// listed. It may be there all the same, so look for it before taking it for deleted.
+    async fn unlisted_names(
         &self,
         backend: &dyn Backend,
         counts: impl Fn(&HistoryObject) -> bool,
@@ -2461,7 +2485,7 @@ impl Collection {
     pub async fn forget_deleted_history(&self, backend: &dyn Backend) -> Result<usize> {
         let mut forgotten = 0;
         // A time without its version too: no entry of that name is left to need it.
-        for name in self.deleted_names(backend, |_| true).await? {
+        for name in self.unlisted_names(backend, |_| true).await? {
             let history = self.list_history(backend, &name).await?;
             // In this order. Without an entry now, all the versions just listed are of a
             // deleted one, whereas one created since the names were listed may have had

@@ -78,10 +78,14 @@ aren't affected.
   hides.
 - **`Collection::forget_deleted_history` no longer removes the archived versions of an entry that is there but hidden.**
   It took it for a deleted one. The entry itself was never touched; versions already removed can't be brought back.
+- **`Collection::list_deleted_names` no longer gives an entry that is there but hidden.** An application that removes the
+  history of what it gives, with `forget_history_version`, lost that of a live entry. It now asks for each name it is
+  about to give, on any store: two more requests for each, 16 names at a time, for which the credentials need read
+  access. If one fails, so does the call.
 - **`object_exists` finds a hidden object**, and `Collection::forget_history_version` says `true` for a hidden version
   that it removed. Both said there was none. When the listing doesn't show a key with a `/`, `object_exists` now reads it
   too, on any store: one more `GET` for an absent object, for which the credentials need read access, and an error if
-  that read fails. `Collection::list_deleted_names` still goes by listings alone, and can give a hidden entry.
+  that read fails.
 - `claim_op` of a hashed index whose root is a single part ending in `.json`, such as `users.json`, is no longer refused.
 
 ### Spool

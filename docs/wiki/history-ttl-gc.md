@@ -37,7 +37,9 @@ tombstone is purged (`GcConfig::tombstone_purge_age`).
 
 **A delete is not erasure.** Archived versions stay, also after `delete_without_archive` or a hard expiry. To remove
 them: `list_deleted_names`, `forget_deleted_history` (all deleted entries), `forget_history_version` (one version),
-`forget_tombstone`.
+`forget_tombstone`. `list_deleted_names` never gives an entry that is there. To be sure on stores that
+[leave some out of listings](configuration-and-backends.md#looking-for-hidden-entries), it makes two more requests for
+each name it gives, and fails if one gets no answer.
 
 ## Point-in-time reads
 
