@@ -159,6 +159,8 @@ migrations and `reencrypt`, after which `forget_key` used to drop the key it sti
   as `users.index/email/0`, or [the marker](#conditional-deletes) of a deleted one, which reads as absent: the claims of
   that shard aren't listed. The rebalance stays in flight and every claim can be found. Delete the object with
   `Backend::delete`, which removes a marker too, and complete it again.
+- **`ShardedIndex::clear_unhashed` keeps the epoch record**, in `skipped`, while a shard may have claims that aren't
+  listed, for the same reason.
 - **To see that a directory of an index is listed whole**, s3db writes a small object in it whose name begins with
   `U+10FFFD` and `s3db-listing-witness-`, and removes it. One left by a process that died is ignored, and safe to delete.
 - **`copy_to_hashed` and `rehash` of a `MultiIndex`** are also refused, with nothing copied, if a member they would copy
@@ -226,9 +228,6 @@ Read each one with the name it has, write it under another, and delete it, all b
 have not been reproduced. Until then, on such a store, don't create an object of your own at, or above, a directory of
 an index.
 
-- `ShardedIndex::clear_unhashed` looks for claims and then for the epoch record, in two listings, before it deletes
-  the record. An object created above them before the first and deleted before the second makes it delete the record
-  with claims left.
 - `IndexHasher::get_or_create` and `begin_rehash` don't see hidden hashed entries. A lost secret would be replaced
   instead of refused, and a rehash could be given the generation of hidden entries.
 - A rebalanced `ShardedIndex` whose epoch record is lost reads as never rebalanced if its claims are hidden, instead of

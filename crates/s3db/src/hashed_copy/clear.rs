@@ -7,9 +7,9 @@ use crate::cipher::Cipher;
 use crate::collection::MAX_UPDATE_ATTEMPTS;
 use crate::index::Segment;
 use crate::index_hash::{HashedEntry, IndexHasher, generation_of};
-use crate::nesting::warn_if_hidden;
+use crate::nesting::{is_witness, list_whole, warn_if_hidden};
 use crate::payload::{StoredObject, delete_unchanged, read_object};
-use crate::sharded_index::{ShardedIndex, open_claim};
+use crate::sharded_index::{ShardedIndex, open_claim, shard_directories};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -444,6 +444,9 @@ impl<'a> Clear<'a> {
                 let Some(name) = key.strip_prefix(&all).filter(|_| !key.starts_with(&keep)) else {
                     continue;
                 };
+                if is_witness(&key) {
+                    continue;
+                }
                 report.checked += 1;
                 if let Some((directory, generation, name)) = split_secret(name) {
                     let before = report.left();
@@ -518,9 +521,9 @@ impl<'a> Clear<'a> {
     async fn clear_epoch(&self, epoch: String, directory: &str, report: &mut UnhashedClearReport) -> Result<()> {
         // Read before looking for claims, so that a rebalance begun since then
         // makes the delete fail.
-        let etag = match read_object(self.backend, &epoch).await? {
+        let (sealed, etag) = match read_object(self.backend, &epoch).await? {
             StoredObject::Gone => return Ok(()),
-            StoredObject::Found { etag, .. } => etag,
+            StoredObject::Found { sealed, etag } => (sealed, etag),
             StoredObject::Damaged => {
                 report.skipped.push(epoch);
                 return Ok(());
@@ -529,8 +532,12 @@ impl<'a> Clear<'a> {
         // Sorts after the directories of the hashed names and before every shard, and before
         // an object called as one, which would keep its claims out of the listing.
         let before_shards = format!("{directory}/");
-        let claims = self.backend.list_page(directory, Some(&before_shards), 1).await?;
-        if !claims.entries.is_empty() || !self.is_listed(&epoch, directory).await? {
+        let claims = self
+            .backend
+            .list_page(directory, Some(&before_shards), PAGE_KEYS)
+            .await?;
+        let is_empty = claims.next_after.is_none() && claims.entries.iter().all(|(key, _size)| is_witness(key));
+        if !is_empty || !self.are_shards_empty(&epoch, &sealed, directory).await? {
             report.skipped.push(epoch);
         } else if report.delete(self.backend, &epoch, &etag).await == Deletion::Changed {
             report.unconfirmed += 1;
@@ -538,15 +545,26 @@ impl<'a> Clear<'a> {
         Ok(())
     }
 
-    /// Whether a listing of `directory` has `epoch`, its epoch record. Where
-    /// [`Backend::hides_nested_keys`], an object created above the directory takes all of it
-    /// out of the listings, and then finding no claims says nothing. Ask after looking for
-    /// them: before, the object could still come in between.
-    async fn is_listed(&self, epoch: &str, directory: &str) -> Result<bool> {
-        // The key without its extension sorts right before it.
-        let before = epoch.trim_end_matches(".json");
-        let page = self.backend.list_page(directory, Some(before), 1).await?;
-        Ok(page.entries.first().is_some_and(|(key, _size)| key == epoch))
+    /// Whether the shards that `epoch`, the record in `directory`, says there are have no claim,
+    /// after a listing that showed none. Where [`Backend::hides_nested_keys`] that says nothing,
+    /// and to list something known next to it doesn't help: what hid them can have come and
+    /// gone between the two.
+    async fn are_shards_empty(&self, epoch: &str, sealed: &[u8], directory: &str) -> Result<bool> {
+        if matches!(self.backend.hides_nested_keys().await, Ok(false)) {
+            return Ok(true);
+        }
+        let Some(shards) = shard_directories(self.cipher, epoch, sealed, directory) else {
+            return Ok(false);
+        };
+        for shard in shards {
+            if list_whole(self.backend, &shard, None)
+                .await?
+                .is_none_or(|claims| !claims.is_empty())
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn twin(&self, key: &str, name: &str, names: Names) -> Result<Twin> {

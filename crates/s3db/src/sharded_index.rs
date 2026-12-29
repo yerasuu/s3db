@@ -121,6 +121,38 @@ pub(crate) struct ShardEpoch {
     pub prev_prefix_bits: Option<u8>,
 }
 
+impl ShardEpoch {
+    /// Its bits decide how many shards get listed, up to 2^31 of them if a damaged record
+    /// was believed.
+    fn is_possible(&self) -> bool {
+        self.prefix_bits <= MAX_PREFIX_BITS && self.prev_prefix_bits.is_none_or(|prev| prev < self.prefix_bits)
+    }
+}
+
+/// The directory, ending in `/`, of `shard` in the index that has its own at `directory`.
+fn shard_directory(directory: &str, shard: u32, prefix_bits: u8) -> String {
+    let width = prefix_bits.div_ceil(4).max(1) as usize;
+    format!("{directory}{shard:0width$x}/")
+}
+
+/// Every directory where the index at `directory` keeps claims, as the epoch record `sealed` at
+/// `key` has it, those of a rebalance in flight included. `None` if the record isn't one.
+pub(crate) fn shard_directories(
+    cipher: &Cipher,
+    key: &str,
+    sealed: &[u8],
+    directory: &str,
+) -> Option<impl Iterator<Item = String>> {
+    let epoch: ShardEpoch = decode(key, &cipher.open(key, sealed).ok()?).ok()?;
+    let layouts = [Some(epoch.prefix_bits), epoch.prev_prefix_bits];
+    epoch.is_possible().then(|| {
+        layouts
+            .into_iter()
+            .flatten()
+            .flat_map(move |bits| (0..1u32 << bits).map(move |shard| shard_directory(directory, shard, bits)))
+    })
+}
+
 /// Whether a cache in the backend may answer a read.
 #[derive(Clone, Copy)]
 enum Read {
@@ -171,8 +203,7 @@ impl ShardedIndex {
     }
 
     fn shard_prefix(&self, shard: u32, prefix_bits: u8) -> String {
-        let width = prefix_bits.div_ceil(4).max(1) as usize;
-        format!("{}{shard:0width$x}/", self.directory())
+        shard_directory(&self.directory(), shard, prefix_bits)
     }
 
     fn key_for(&self, raw: &str, prefix_bits: u8) -> Result<String> {
@@ -248,8 +279,7 @@ impl ShardedIndex {
         Ok(epoch)
     }
 
-    /// The epoch record as it is stored, checked: its bits decide how many shards
-    /// get listed, up to 2^31 of them if a damaged record was believed.
+    /// The epoch record as it is stored, checked.
     async fn read_epoch(
         &self,
         backend: &dyn Backend,
@@ -261,7 +291,7 @@ impl ShardedIndex {
             Read::Cached => get_cached_record::<ShardEpoch>(backend, &key, cipher).await?,
             Read::Uncached => get_record_or_default::<ShardEpoch>(backend, &key, cipher).await?,
         };
-        if epoch.prefix_bits > MAX_PREFIX_BITS || epoch.prev_prefix_bits.is_some_and(|prev| prev >= epoch.prefix_bits) {
+        if !epoch.is_possible() {
             crate::error::fail!(
                 Corrupt,
                 "{key} holds an impossible shard layout: {} bits, {:?} before",
@@ -739,9 +769,10 @@ impl ShardedIndex {
     /// What is deleted and what is kept, as in
     /// [`crate::SecondaryIndex::clear_unhashed`]. The epoch record goes once no
     /// claim is seen next to it: one that a writer of the old layout makes right
-    /// after that can't be found any more. It stays, in
-    /// [`UnhashedClearReport::skipped`], if the store no longer lists it either: where
-    /// [`Backend::hides_nested_keys`], claims could be there all the same.
+    /// after that can't be found any more. Where [`Backend::hides_nested_keys`], as on MinIO,
+    /// it goes only once every shard is seen to be listed whole, with a small object that this
+    /// writes there and removes, and stays in [`UnhashedClearReport::skipped`] otherwise: claims
+    /// could be there all the same.
     ///
     /// # Errors
     ///

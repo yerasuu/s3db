@@ -22,6 +22,9 @@
   of the claims of that shard. It is now `ErrorKind::Refused`, with the rebalance in flight and every claim reachable:
   delete that object and complete it again. To find out, it writes and removes a small object in each old shard, only
   on stores that hide keys.
+- **`ShardedIndex::clear_unhashed` deletes the epoch record only after checking each shard the same way.** An object
+  created above the claims and deleted again while they were being looked for, or the marker of a deleted one, made it
+  delete the record with claims left, which nothing finds without it. It is now in `skipped`.
 
 ## v0.8.1 - 2026-12-29
 

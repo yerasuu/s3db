@@ -112,6 +112,8 @@ enum Mishap {
     Write(Vec<u8>),
     /// Another writer stores something at this other key first.
     WriteAt(String),
+    /// Another writer stores this at this other key first.
+    StoreAt(String, Vec<u8>),
     /// Somebody deletes the object at this other key first.
     VanishAt(String),
     /// Somebody deletes the object first.
@@ -124,6 +126,8 @@ enum Mishap {
     Answer(u16, &'static str),
     /// Nothing, so that the next one is for the request after it.
     Nothing,
+    /// Nothing, and from then on these wait too.
+    Then(Vec<(String, Mishap)>),
 }
 
 struct Fake {
@@ -238,12 +242,22 @@ impl Fake {
             if let Some(Mishap::WriteAt(key)) = &mishap {
                 self.store(key, b"other");
             }
+            if let Some(Mishap::StoreAt(key, body)) = &mishap {
+                self.store(key, body);
+            }
             if matches!(mishap, Some(Mishap::Vanish)) {
                 self.objects.lock().unwrap().remove(&request.key);
             }
             if let Some(Mishap::VanishAt(key)) = &mishap {
                 self.objects.lock().unwrap().remove(key);
             }
+            let mishap = match mishap {
+                Some(Mishap::Then(following)) => {
+                    self.mishaps.lock().unwrap().extend(following);
+                    None
+                }
+                mishap => mishap,
+            };
             let mut response = match mishap {
                 Some(Mishap::Fail) => error(500, "InternalError"),
                 Some(Mishap::Answer(status, code)) => error(status, code),

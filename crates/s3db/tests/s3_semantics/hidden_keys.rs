@@ -443,6 +443,63 @@ async fn an_epoch_record_stays_when_claims_are_hidden_while_an_index_is_cleared(
     }
 }
 
+/// What hides the claims is there only while they are looked for.
+#[tokio::test]
+async fn an_epoch_record_stays_when_a_claim_was_hidden_for_a_moment() {
+    let cipher = &cipher();
+    let (root, kind) = ("users.index", "email");
+    // Above the whole index: one above a shard is listed itself.
+    let above = "users.index/email";
+    let (fake, s3, values) = two_shards((root, kind), false, cipher).await;
+    let s3 = s3.as_ref();
+    let old = ShardedIndex::new(root, kind, Segment::Raw);
+    // One that a writer of the old layout makes again as soon as it was cleared.
+    let last = fake.keys().into_iter().rfind(|key| key.ends_with(".json")).unwrap();
+    let late = fake.keys().into_iter().find(|key| key.contains("/0/")).unwrap();
+    let value = late.rsplit_once('/').unwrap().1.trim_end_matches(".json");
+    let claim = s3.get(&late).await.unwrap().0;
+    let hasher = IndexHasher::get_or_create(s3, cipher).await.unwrap();
+    let new = ShardedIndex::new(root, kind, Segment::Hashed(hasher));
+    for value in &values {
+        assert!(new.claim_once(s3, cipher, value, &1u32).await.unwrap());
+    }
+    let epoch = "users.index/email/.shard-epoch.json";
+    let hidden = vec![
+        ("GET ".to_string(), Mishap::WriteAt(above.to_string())),
+        ("GET ".to_string(), Mishap::VanishAt(above.to_string())),
+    ];
+    fake.next(&format!("PUT {last}"), Mishap::StoreAt(late.clone(), claim));
+    fake.next(&format!("GET {epoch}"), Mishap::Then(hidden));
+    let report = new.clear_unhashed(s3, cipher, Segment::Raw, &values[0]).await.unwrap();
+    assert!(fake.mishaps.lock().unwrap().is_empty());
+    assert_eq!(report.skipped, [epoch], "{report:?}");
+    assert_eq!(old.resolve::<u32>(s3, cipher, value).await.unwrap().0, Some(1));
+
+    let report = new.clear_unhashed(s3, cipher, Segment::Raw, &values[0]).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(s3.get(epoch).await.unwrap().1, None);
+    assert!(!fake.keys().iter().any(|key| key.contains("witness")));
+}
+
+/// The marker reads as absent and hides as much as the object it was.
+#[tokio::test]
+async fn an_epoch_record_stays_when_a_deleted_object_hides_a_shard() {
+    let cipher = &cipher();
+    let (root, kind, above) = ("users.index", "email", "users.index/email/0");
+    let (fake, s3, values) = two_shards((root, kind), false, cipher).await;
+    let s3 = s3.as_ref();
+    let hasher = IndexHasher::get_or_create(s3, cipher).await.unwrap();
+    let new = ShardedIndex::new(root, kind, Segment::Hashed(hasher));
+    assert!(new.claim_once(s3, cipher, &values[0], &1u32).await.unwrap());
+    for key in fake.keys().iter().filter(|key| key.contains("/email/1/")) {
+        s3.delete(key).await.unwrap().ensure_complete().unwrap();
+    }
+    let etag = fake.store(above, b"mine");
+    assert_eq!(s3db::delete_object_cas(s3, above, &etag).await.unwrap(), Cas::Ok);
+    let report = new.clear_unhashed(s3, cipher, Segment::Raw, &values[0]).await.unwrap();
+    assert_eq!(report.skipped, ["users.index/email/.shard-epoch.json"], "{report:?}");
+}
+
 /// Three entries of an earlier secret that hold the same and don't say their value, all but
 /// the first of them in the index in use too. Returns their keys, in order, and the object
 /// that hides the last one.
