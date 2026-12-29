@@ -11,7 +11,8 @@ mod guarantees;
 mod model;
 mod store;
 
-use model::{Budget, Kind, Scenario};
+use database::ClientRequest;
+use model::{Budget, KeyKind, Kind, Scenario};
 use stateright::{Checker, HasDiscoveries, Model};
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -28,6 +29,15 @@ pub enum Bug {
     BatchCheckedOnlyAgainstTheLog,
     SessionGoesOnAfterFailure,
     OldKeyTakenForNew,
+    /// One commit before the window ends.
+    KeyForgottenTooSoon,
+    /// The key of a client is all it looks at.
+    OtherContentTakenForSame,
+    /// It compares what the transaction writes, and not what the client asked for.
+    FingerprintOfWhatIsWritten,
+    /// A repeated request is told that it landed with the first, which is still on its way.
+    AnsweredByItsOwnBatch,
+    CheckpointWithoutKeys,
     /// It deletes the records instead of leaving something in their place.
     TrimDeletes,
     RemnantWithoutId,
@@ -46,14 +56,18 @@ pub enum Bug {
 const BLIND: Kind = Kind {
     reads: false,
     is_big: false,
-    is_keyed: false,
+    key: KeyKind::Without,
 };
 const READS: Kind = Kind { reads: true, ..BLIND };
 const BIG: Kind = Kind { is_big: true, ..BLIND };
 const KEYED: Kind = Kind {
-    is_keyed: true,
+    key: KeyKind::Own,
     ..BLIND
 };
+/// Three requests of clients under one key, the last one for something else.
+const ASKS: Kind = asks(1);
+const READS_AND_ASKS: Kind = Kind { reads: true, ..ASKS };
+const ASKS_OTHER: Kind = asks(2);
 const NOTHING: Budget = Budget {
     crashes: 0,
     timeouts: 0,
@@ -61,6 +75,13 @@ const NOTHING: Budget = Budget {
     checkpoints: 0,
     collections: 0,
 };
+
+const fn asks(content: u8) -> Kind {
+    Kind {
+        key: KeyKind::Client(ClientRequest { key: 1, content }),
+        ..BLIND
+    }
+}
 
 /// Three writers for the same positions, with one that dies and one that stops waiting.
 fn race() -> Scenario {
@@ -194,6 +215,63 @@ fn forgetting() -> Scenario {
     }
 }
 
+/// A client's request reaches two processes, and a third gets another one with the same key.
+fn client_keys() -> Scenario {
+    Scenario {
+        writers: vec![vec![READS_AND_ASKS], vec![BLIND, ASKS], vec![ASKS_OTHER]],
+        key_window: Some(1),
+        budget: Budget {
+            crashes: 1,
+            timeouts: 1,
+            ..NOTHING
+        },
+        reaches: vec![
+            ("another process had landed it", guarantees::answered_by_another),
+            ("a repeated attempt had landed", guarantees::sent_again_after_landing),
+            ("a reused key is refused", guarantees::refused_a_reused_key),
+            ("a forgotten key lands again", guarantees::landed_twice),
+        ],
+        ..Scenario::default()
+    }
+}
+
+/// One process has the same request twice in its queue, and another a different one with that key.
+fn client_keys_in_batches() -> Scenario {
+    Scenario {
+        writers: vec![vec![ASKS, ASKS], vec![ASKS_OTHER], vec![BLIND]],
+        batch: 2,
+        budget: Budget {
+            crashes: 1,
+            timeouts: 1,
+            ..NOTHING
+        },
+        reaches: vec![("a reused key is refused", guarantees::refused_a_reused_key)],
+        ..Scenario::default()
+    }
+}
+
+/// A process that died or fell behind knows of a client's key only from a checkpoint.
+fn client_keys_in_checkpoints() -> Scenario {
+    Scenario {
+        writers: vec![vec![ASKS], vec![BLIND, ASKS], vec![ASKS_OTHER]],
+        maintainers: 1,
+        key_window: Some(2),
+        budget: Budget {
+            // It makes a caller ask again as well as a timeout does, which would add six times the states.
+            crashes: 1,
+            flushes: 1,
+            checkpoints: 1,
+            ..NOTHING
+        },
+        reaches: vec![
+            ("the log is trimmed past a writer", guarantees::trimmed_past_a_writer),
+            ("another process had landed it", guarantees::answered_by_another),
+            ("a forgotten key lands again", guarantees::landed_twice),
+        ],
+        ..Scenario::default()
+    }
+}
+
 /// All of it at once.
 fn everything() -> Scenario {
     Scenario {
@@ -290,6 +368,21 @@ fn idempotency_keys_are_forgotten() {
 }
 
 #[test]
+fn clients_bring_their_keys() {
+    holds(client_keys());
+}
+
+#[test]
+fn a_batch_repeats_a_client_key() {
+    holds(client_keys_in_batches());
+}
+
+#[test]
+fn client_keys_outlive_the_log() {
+    holds(client_keys_in_checkpoints());
+}
+
+#[test]
 fn everything_together() {
     holds(everything());
 }
@@ -335,6 +428,53 @@ fn a_failure_ends_the_session() {
 #[test]
 fn an_old_key_is_refused() {
     breaks(forgetting(), Bug::OldKeyTakenForNew, guarantees::TRUTHFUL);
+}
+
+#[test]
+fn a_client_key_is_looked_up_again_after_losing() {
+    breaks(client_keys(), Bug::NotCheckedAfterLosing, guarantees::TRUTHFUL);
+}
+
+#[test]
+fn a_client_key_is_known_for_the_whole_window() {
+    breaks(client_keys(), Bug::KeyForgottenTooSoon, guarantees::TRUTHFUL);
+}
+
+#[test]
+fn a_reused_key_is_not_ignored() {
+    breaks(client_keys(), Bug::OtherContentTakenForSame, guarantees::DURABLE);
+}
+
+#[test]
+fn a_repeated_request_is_not_taken_for_another() {
+    breaks(client_keys(), Bug::FingerprintOfWhatIsWritten, guarantees::TRUTHFUL);
+}
+
+#[test]
+fn a_client_key_is_looked_up_in_its_batch() {
+    breaks(
+        client_keys_in_batches(),
+        Bug::BatchCheckedOnlyAgainstTheLog,
+        guarantees::TRUTHFUL,
+    );
+}
+
+#[test]
+fn a_batch_answers_for_a_key_once_it_landed() {
+    breaks(
+        client_keys_in_batches(),
+        Bug::AnsweredByItsOwnBatch,
+        guarantees::DURABLE,
+    );
+}
+
+#[test]
+fn a_checkpoint_keeps_the_client_keys() {
+    breaks(
+        client_keys_in_checkpoints(),
+        Bug::CheckpointWithoutKeys,
+        guarantees::TRUTHFUL,
+    );
 }
 
 #[test]

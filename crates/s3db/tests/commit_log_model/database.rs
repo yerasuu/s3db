@@ -15,6 +15,48 @@ pub struct TxnId {
     pub seq: u8,
 }
 
+/// What an application passes on from its client: the key, and what the client asks for with it. The
+/// same request may come again from the same caller, or reach another process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ClientRequest {
+    pub key: u8,
+    pub content: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Key {
+    /// Made by the library, with the end of the log at that moment. That is what tells an old key
+    /// from a new one.
+    Own { made_at: Lsn },
+    /// Says nothing about when it was made, so one that was forgotten looks new.
+    Client(ClientRequest),
+}
+
+/// What two attempts have in common. The two kinds of key are apart: a client can't pick a key that
+/// the library made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum KeyId {
+    Own(TxnId),
+    Client(u8),
+}
+
+/// Stands for what a client asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Fingerprint {
+    content: u8,
+    /// Only in the variant that takes the fingerprint of what is written, which depends on what was
+    /// read.
+    reads: Option<Option<Place>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct KnownKey {
+    pub id: KeyId,
+    /// Of a client's key only.
+    pub fingerprint: Option<Fingerprint>,
+    pub at: Lsn,
+}
+
 /// A name nobody uses twice, as the random one of the real object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjectId {
@@ -37,9 +79,28 @@ pub struct Txn {
     pub reads: Option<Option<Place>>,
     /// Where its data is, if it was too much for the record.
     pub object: Option<ObjectId>,
-    /// The end of the log when the caller made its idempotency key. Without one, nobody can tell a
-    /// second attempt from a new transaction.
-    pub key: Option<Lsn>,
+    /// Its idempotency key. Without one, nobody can tell a second attempt from a new transaction.
+    pub key: Option<Key>,
+}
+
+impl Txn {
+    pub fn client(&self) -> Option<ClientRequest> {
+        match self.key? {
+            Key::Client(request) => Some(request),
+            Key::Own { .. } => None,
+        }
+    }
+
+    fn known_key(&self, at: Lsn, bug: Option<Bug>) -> Option<KnownKey> {
+        let (id, fingerprint) = match self.key? {
+            Key::Own { .. } => (KeyId::Own(self.id), None),
+            Key::Client(ClientRequest { key, content }) => {
+                let reads = self.reads.filter(|_| bug == Some(Bug::FingerprintOfWhatIsWritten));
+                (KeyId::Client(key), Some(Fingerprint { content, reads }))
+            }
+        };
+        Some(KnownKey { id, fingerprint, at })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -90,6 +151,8 @@ pub enum Verdict {
     /// By an earlier attempt, at this position.
     Already(Lsn),
     Conflict,
+    /// By a client, for something else, which is at this position.
+    KeyReused(Lsn),
     /// Whether an earlier attempt landed is no longer known.
     KeyTooOld,
 }
@@ -102,8 +165,8 @@ pub struct Database {
     pub flushed: Lsn,
     pub table: Option<ObjectId>,
     pub last_write: Option<Place>,
-    /// The idempotency keys still known, and the position each was committed at.
-    pub keys: Vec<(TxnId, Lsn)>,
+    /// The idempotency keys still known.
+    pub keys: Vec<KnownKey>,
     pub recent: Vec<(Lsn, Arc<Record>)>,
 }
 
@@ -115,7 +178,7 @@ impl Database {
         let garbage = match &**record {
             Record::Txns(txns) => {
                 for (index, txn) in txns.iter().enumerate() {
-                    self.write(txn, index);
+                    self.write(txn, index, bug);
                 }
                 self.recent.push((lsn, Arc::clone(record)));
                 Vec::new()
@@ -141,19 +204,18 @@ impl Database {
             }
         };
         if let Some(window) = key_window {
-            self.keys.retain(|(_, at)| lsn - at < window);
+            let early = u8::from(bug == Some(Bug::KeyForgottenTooSoon));
+            self.keys.retain(|key| lsn - key.at + early < window);
         }
         garbage
     }
 
-    fn write(&mut self, txn: &Txn, index: usize) {
+    fn write(&mut self, txn: &Txn, index: usize, bug: Option<Bug>) {
         self.last_write = Some(Place {
             lsn: self.applied,
             index: index as u8,
         });
-        if txn.key.is_some() {
-            self.keys.push((txn.id, self.applied));
-        }
+        self.keys.extend(txn.known_key(self.applied, bug));
     }
 
     /// Whether these transactions can go in the next record, each after the ones before it. The first
@@ -171,16 +233,23 @@ impl Database {
             if verdict != Verdict::Fits {
                 return (index, verdict);
             }
-            after.write(txn, index);
+            after.write(txn, index, bug);
         }
         (txns.len(), Verdict::Fits)
     }
 
     fn verdict(&self, end: Lsn, txn: &Txn, key_window: Option<Lsn>, bug: Option<Bug>) -> Verdict {
-        if let Some(made_at) = txn.key {
-            if let Some((_, at)) = self.keys.iter().find(|(id, _)| *id == txn.id) {
-                return Verdict::Already(*at);
-            }
+        if let Some(asked) = txn.known_key(end + 1, bug)
+            && let Some(known) = self.keys.iter().find(|known| known.id == asked.id)
+        {
+            let is_same = known.fingerprint == asked.fingerprint || bug == Some(Bug::OtherContentTakenForSame);
+            return if is_same {
+                Verdict::Already(known.at)
+            } else {
+                Verdict::KeyReused(known.at)
+            };
+        }
+        if let Some(Key::Own { made_at }) = txn.key {
             let is_forgotten = key_window.is_some_and(|window| end.saturating_sub(made_at) > window);
             if is_forgotten && bug != Some(Bug::OldKeyTakenForNew) {
                 return Verdict::KeyTooOld;
@@ -201,10 +270,14 @@ impl Database {
                 .any(|txn| txn.object == Some(id))
     }
 
-    pub fn checkpoint(&self) -> Database {
-        Database {
+    pub fn checkpoint(&self, bug: Option<Bug>) -> Database {
+        let mut checkpoint = Database {
             recent: Vec::new(),
             ..self.clone()
+        };
+        if bug == Some(Bug::CheckpointWithoutKeys) {
+            checkpoint.keys.clear();
         }
+        checkpoint
     }
 }

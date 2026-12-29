@@ -4,13 +4,14 @@
 //! position. A later one in its place is the damage that these are here to find.
 
 use crate::Bug;
-use crate::database::{Place, Record, RecordId};
+use crate::database::{Lsn, Place, Record, RecordId, Txn, TxnId};
 use crate::model::{Answer, Process, Scenario, State};
 use crate::store::{Request, Rows, Slot};
 use stateright::Property;
 
 pub const DURABLE: &str = "G1: a committed transaction stays, where its caller was told";
-pub const TRUTHFUL: &str = "G2: a failed one never lands, an unknown one only where it was sent, none twice";
+pub const TRUTHFUL: &str = "G2: a failed one never lands, an unknown one only where it was sent, none twice \
+                            while its key is known";
 pub const ORDERED: &str = "G3: the database is the records of the log, in the order of their positions";
 pub const PREFIX: &str = "G4: a read gives a whole prefix of the log or fails, and nobody goes back";
 pub const FRESH: &str = "G4: at the end of the log a reader has everything committed";
@@ -21,14 +22,14 @@ pub const SAME_CHECKPOINT: &str = "two checkpoints of a position are the same";
 
 pub fn all() -> Vec<Property<Scenario>> {
     vec![
-        Property::always(DURABLE, |_, state| is_durable(state)),
-        Property::always(TRUTHFUL, |_, state| is_truthful(state)),
+        Property::always(DURABLE, is_durable),
+        Property::always(TRUTHFUL, is_truthful),
         Property::always(ORDERED, |_, state: &State| {
             state.store.recover() == Some(rows_up_to(state, state.history.len()))
         }),
         Property::always(PREFIX, reads_a_prefix),
         Property::always(FRESH, |_, state| is_fresh(state)),
-        Property::always(IN_SESSION_ORDER, |_, state| is_in_session_order(state)),
+        Property::always(IN_SESSION_ORDER, is_in_session_order),
         Property::always(NOT_OVERWRITTEN, |_, state| is_not_overwritten(state)),
         Property::always(SERIALIZABLE, |_, state| is_serializable(state)),
         Property::always(SAME_CHECKPOINT, |_, state| has_same_checkpoints(state)),
@@ -42,30 +43,54 @@ fn rows_up_to(state: &State, end: usize) -> Rows {
         .collect()
 }
 
-fn is_durable(state: &State) -> bool {
+/// Told so, a caller finds there what it asked for, whichever attempt or process it was that landed.
+fn is_durable(scenario: &Scenario, state: &State) -> bool {
     let mut answers = state.writers.iter().flat_map(|writer| &writer.answers).peekable();
     if answers.peek().is_none() {
         return true;
     }
     let stored = state.store.recover();
     answers.all(|(id, _, answer)| match answer {
-        Answer::Committed(lsn) => stored.as_ref().is_some_and(|rows| rows.contains(&(*lsn, *id))),
-        Answer::Failed | Answer::Unknown(_) => true,
+        Answer::Committed(lsn) => stored.as_ref().is_some_and(|rows| {
+            rows.iter()
+                .any(|(at, landed)| at == lsn && scenario.is_same_request(*landed, *id))
+        }),
+        Answer::Failed | Answer::KeyReused(_) | Answer::Unknown(_) => true,
     })
 }
 
-fn is_truthful(state: &State) -> bool {
-    let landed = || {
-        let records = (1u8..).zip(&state.history);
-        records.flat_map(|(lsn, record)| record.txns().iter().map(move |txn| (lsn, txn)))
-    };
-    let is_once = landed().all(|(_, txn)| landed().filter(|(_, other)| other.id == txn.id).count() == 1);
+fn landed(state: &State) -> impl Iterator<Item = (Lsn, &Txn)> {
+    let records = (1..).zip(&state.history);
+    records.flat_map(|(lsn, record)| record.txns().iter().map(move |txn| (lsn, txn)))
+}
+
+/// Of two transactions, whether the later one may be there as well. A client's key promises nothing
+/// further on than the window, and up to there it stands for one request, whatever the other says.
+fn may_both_land(scenario: &Scenario, (first_at, first): (Lsn, &Txn), (at, txn): (Lsn, &Txn)) -> bool {
+    let key = |txn: &Txn| txn.client().map(|request| request.key);
+    if key(txn).is_some() && key(txn) == key(first) {
+        return scenario.key_window.is_some_and(|window| at > first_at + window);
+    }
+    txn.id != first.id
+}
+
+fn is_truthful(scenario: &Scenario, state: &State) -> bool {
+    let is_once = (1..).zip(landed(state)).all(|(next, first)| {
+        landed(state)
+            .skip(next)
+            .all(|later| may_both_land(scenario, first, later))
+    });
     let mut answers = state.writers.iter().flat_map(|writer| &writer.answers);
     is_once
         && answers.all(|(id, attempt, answer)| {
-            let mut places = landed().filter(|(_, txn)| txn.id == *id && txn.attempt == *attempt);
+            let mut places = landed(state).filter(|(_, txn)| txn.id == *id && txn.attempt == *attempt);
             match answer {
                 Answer::Failed => places.next().is_none(),
+                Answer::KeyReused(at) => {
+                    let is_other =
+                        |txn: &Txn| scenario.is_same_key(txn.id, *id) && !scenario.is_same_request(txn.id, *id);
+                    places.next().is_none() && landed(state).any(|(lsn, txn)| lsn == *at && is_other(txn))
+                }
                 Answer::Unknown(at) => places.all(|(lsn, _)| lsn == *at),
                 Answer::Committed(_) => true,
             }
@@ -91,7 +116,7 @@ fn is_fresh(state: &State) -> bool {
     let committed = state.writers.iter().flat_map(|writer| &writer.answers);
     let last = committed.filter_map(|(_, _, answer)| match answer {
         Answer::Committed(lsn) => Some(*lsn),
-        Answer::Failed | Answer::Unknown(_) => None,
+        Answer::Failed | Answer::KeyReused(_) | Answer::Unknown(_) => None,
     });
     let last = last.max().unwrap_or(0);
     state.everyone().all(|who| {
@@ -101,11 +126,24 @@ fn is_fresh(state: &State) -> bool {
     })
 }
 
-fn is_in_session_order(state: &State) -> bool {
+/// A request that another attempt answered for has no place of its own, and one whose key was
+/// forgotten may have two.
+fn is_in_session_order(scenario: &Scenario, state: &State) -> bool {
     (0..state.writers.len()).all(|index| {
-        let landed = state.history.iter().flat_map(|record| record.txns());
-        let of_session = landed.filter(|txn| usize::from(txn.id.writer) == index);
-        of_session.zip(0..).all(|(txn, position)| txn.id.seq == position)
+        let mut last = None;
+        let mut of_session = (0..)
+            .zip(landed(state))
+            .filter(|(_, (_, txn))| usize::from(txn.id.writer) == index);
+        of_session.all(|(before, (_, txn))| {
+            let previous = last.replace(txn.id.seq);
+            let is_after = previous.is_none_or(|seq| seq < txn.id.seq || (seq == txn.id.seq && txn.client().is_some()));
+            is_after
+                && (0..txn.id.seq).all(|seq| {
+                    let id = TxnId { seq, ..txn.id };
+                    let mut earlier = landed(state).take(before);
+                    earlier.any(|(_, other)| scenario.is_same_request(other.id, id))
+                })
+        })
     })
 }
 
@@ -186,6 +224,36 @@ pub fn sent_again_after_landing(_: &Scenario, state: &State) -> bool {
         let mut answers = writer.answers.iter();
         answers.any(|(id, _, answer)| matches!(answer, Answer::Unknown(at) if known(*id, *at)))
     })
+}
+
+/// Whether a caller is told of a commit that another process made for the same client.
+pub fn answered_by_another(_: &Scenario, state: &State) -> bool {
+    state
+        .writers
+        .iter()
+        .flat_map(|writer| &writer.answers)
+        .any(|(id, _, answer)| {
+            let Answer::Committed(at) = answer else { return false };
+            landed(state)
+                .filter(|(lsn, _)| lsn == at)
+                .all(|(_, txn)| txn.id.writer != id.writer)
+        })
+}
+
+/// Whether a client's request is there twice, its key having been forgotten.
+pub fn landed_twice(_: &Scenario, state: &State) -> bool {
+    (1..).zip(landed(state)).any(|(next, (_, first))| {
+        first.client().is_some()
+            && landed(state)
+                .skip(next)
+                .any(|(_, later)| later.client() == first.client())
+    })
+}
+
+/// Whether a key is refused because it came with something else.
+pub fn refused_a_reused_key(_: &Scenario, state: &State) -> bool {
+    let mut answers = state.writers.iter().flat_map(|writer| &writer.answers);
+    answers.any(|(_, _, answer)| matches!(answer, Answer::KeyReused(_)))
 }
 
 /// Whether a reader lacks an object that its snapshot needs.

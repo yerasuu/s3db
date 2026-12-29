@@ -587,6 +587,9 @@ mira. Todos los borrados y recortes se envían en cuanto se permite, con retenci
 | Limpieza | 2 escritores, 1 de mantenimiento | 1 muerte, vaciado, recorte, 1 limpieza de abandonados | 45 065 |
 | Dos compactadores | 1 escritor, 2 de mantenimiento | 2 vaciados, 1 punto de control, 1 limpieza | 80 243 |
 | Claves olvidadas | 2 escritores, 1 de mantenimiento | 1 muerte, 1 plazo agotado, `key_window` de 1 | 64 832 |
+| Claves ajenas | 3 escritores: la misma petición en 2, y otra con la misma clave | 1 muerte, 1 plazo agotado, `key_window` de 1 | 4 210 |
+| Claves ajenas en lotes | 3 escritores, uno con la petición repetida en su cola | 1 muerte, 1 plazo agotado | 2 822 |
+| Claves ajenas y recorte | Los de «Claves ajenas», 1 de mantenimiento | 1 muerte, vaciado, punto de control y recorte, `key_window` de 2 | 91 174 |
 | Todo a la vez | 2 escritores, 1 de mantenimiento, 1 lector | 1 de cada cosa | 1 863 481 |
 
 Todo el conjunto, con las variantes rotas, tarda unos 25 s limitado a 4 núcleos, sin optimizar. CI lo ejecuta dos
@@ -594,17 +597,18 @@ veces, una por trabajo de `s3db`. Hay además un escenario largo, `everything_to
 con `#[ignore]`: 18 244 345 estados, 169 s y más de 5 GB de memoria. Pasa, y es para `rtx`.
 
 Los escenarios exigen también que ciertas situaciones ocurran de verdad (enterarse solo por el resto, que limpien un
-objeto antes de nombrarlo, una instantánea demasiado vieja…): si dejaran de alcanzarse, la prueba falla.
+objeto antes de nombrarlo, una instantánea demasiado vieja, una clave ajena que se aplica dos veces fuera de la
+ventana…): si dejaran de alcanzarse, la prueba falla.
 
 **Qué comprueba en cada estado:**
 
 | Garantía | Invariante |
 |---|---|
-| G1 | Quien abre la base ahora encuentra todo lo confirmado, en la posición que se dijo |
-| G2 | Lo que se dio por fallido no está ni llega a estar; lo desconocido, solo en su posición; nada, dos veces |
+| G1 | Quien abre la base ahora encuentra todo lo confirmado, en la posición que se dijo; con una clave ajena, esa misma petición, la llevara quien la llevara |
+| G2 | Lo que se dio por fallido no está ni llega a estar; lo desconocido, solo en su posición; nada, dos veces, salvo una clave ajena a más de `key_window` posiciones; `KeyReused`, solo si en esa posición hay otra petición con la misma clave |
 | G3 | Lo que se lee al abrir es la lista de registros, en orden de posición |
 | G4 | Cada proceso lee un prefijo entero o un error que se resuelve avanzando; nadie retrocede; quien está al final lo ve todo |
-| G5 | Lo escrito de cada sesión es un principio de ella, en orden |
+| G5 | Lo escrito de cada sesión es un principio de ella, en orden; una petición ajena puede haberla escrito otro antes |
 | G6 | Ninguna posición cambia de registro |
 | Aislamiento | Una transacción que leyó va justo detrás de la versión que leyó |
 | 4.5 | Dos puntos de control de la misma posición son iguales |
@@ -620,6 +624,13 @@ objeto antes de nombrarlo, una instantánea demasiado vieja…): si dejaran de a
 | Validar el lote contra sí mismo (5.1) | Aislamiento |
 | Un fallo termina la sesión (6.2) | G5 |
 | Rechazar claves de idempotencia viejas (6.3) | G2 |
+| Buscar otra vez la clave ajena al perder (5.1) | G2 |
+| Recordar una clave ajena durante toda la ventana (6.3) | G2 |
+| Buscar la clave ajena también en el lote (5.1) | G2 |
+| No contestar por una del mismo lote antes de que se escriba (6.3) | G1 |
+| Otra petición con la misma clave es un error (6.3) | G1 |
+| La huella es de la petición, no de lo que se escribe (6.4) | G2 |
+| El punto de control guarda las claves ajenas (4.5) | G2 |
 | Dejar un resto en vez de borrar (D8) | G1 y G4 |
 | El resto guarda el `id` (4.3) | G2 |
 | Recortar solo con el punto de control almacenado (8.3) | G1 |
@@ -641,7 +652,8 @@ procesos o de commits. Además:
 - La retención `K` mayor que cero y la lista `retired`: con cero, un objeto se puede borrar en cuanto deja de hacer
   falta.
 - El resto que no se puede abrir (4.3), `Noop` y la compactación entre niveles.
-- Las claves de idempotencia ajenas (6.3): el modelo solo tiene las propias, y solo las repite el proceso que las creó.
+- Cambiar `key_window` con la base en marcha, y que coincidan las huellas de dos peticiones distintas (6.4).
+- Que una clave propia la repita un proceso distinto del que la creó. Las ajenas sí llegan a varios.
 - Las subidas de objetos son un solo paso. Una que llega tarde solo deja un objeto que nadie nombra.
 
 ## 14. Qué corrige del roadmap

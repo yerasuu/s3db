@@ -10,11 +10,20 @@
 //! - A process has at most one record on its way, as the protocol asks.
 
 use crate::Bug;
-use crate::database::{Database, Lsn, ObjectId, Place, Record, RecordId, Txn, TxnId, Verdict};
+use crate::database::{ClientRequest, Database, Key, Lsn, ObjectId, Place, Record, RecordId, Txn, TxnId, Verdict};
 use crate::guarantees;
 use crate::store::{Loaded, Request, Slot, Store};
 use stateright::{Model, Property};
 use std::sync::Arc;
+
+/// With a key, the caller sends its transaction again if it doesn't learn what happened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KeyKind {
+    #[default]
+    Without,
+    Own,
+    Client(ClientRequest),
+}
 
 /// What a transaction does, besides writing the row.
 #[derive(Debug, Clone, Copy, Default)]
@@ -23,8 +32,13 @@ pub struct Kind {
     pub reads: bool,
     /// Its data goes in an object of its own.
     pub is_big: bool,
-    /// It has an idempotency key, so the caller sends it again if it doesn't learn what happened.
-    pub is_keyed: bool,
+    pub key: KeyKind,
+}
+
+impl Kind {
+    fn is_keyed(&self) -> bool {
+        self.key != KeyKind::Without
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -79,6 +93,8 @@ pub struct Process {
 pub enum Answer {
     Committed(Lsn),
     Failed,
+    /// Its key is that of another request, at this position. It failed too.
+    KeyReused(Lsn),
     /// It may be at this position or nowhere.
     Unknown(Lsn),
 }
@@ -97,7 +113,7 @@ pub struct Writer {
     pub attempt: u8,
     /// Of `next` and the ones after it.
     pub begun: Vec<Begun>,
-    /// When the key of each transaction was made, which its caller keeps.
+    /// When the library made the key of each transaction, which its caller keeps.
     pub keys: Vec<Option<Lsn>>,
     pub uploads: u8,
     pub answers: Vec<(TxnId, u8, Answer)>,
@@ -236,6 +252,26 @@ impl Scenario {
         &self.writers[writer]
     }
 
+    fn client(&self, id: TxnId) -> Option<ClientRequest> {
+        match self.script(id.writer.into())[usize::from(id.seq)].key {
+            KeyKind::Client(request) => Some(request),
+            KeyKind::Without | KeyKind::Own => None,
+        }
+    }
+
+    /// Whether they ask for the same, so that either one landing answers both.
+    pub fn is_same_request(&self, one: TxnId, other: TxnId) -> bool {
+        one == other
+            || self
+                .client(one)
+                .is_some_and(|request| self.client(other) == Some(request))
+    }
+
+    pub fn is_same_key(&self, one: TxnId, other: TxnId) -> bool {
+        let key = |id| self.client(id).map(|request| request.key);
+        one == other || key(one).is_some_and(|one| key(other) == Some(one))
+    }
+
     fn is_done(&self, state: &State, writer: usize) -> bool {
         state.writers[writer].next >= self.script(writer).len()
     }
@@ -277,9 +313,13 @@ impl Scenario {
                     store.objects.insert(object, None);
                     begun.object = Some(object);
                 }
-                if kind.is_keyed {
-                    writer.keys[seq].get_or_insert(database.applied);
-                }
+                let key = match kind.key {
+                    KeyKind::Without => None,
+                    KeyKind::Own => Some(Key::Own {
+                        made_at: *writer.keys[seq].get_or_insert(database.applied),
+                    }),
+                    KeyKind::Client(request) => Some(Key::Client(request)),
+                };
                 txns.push(Txn {
                     id: TxnId {
                         writer: index as u8,
@@ -288,11 +328,17 @@ impl Scenario {
                     attempt: writer.attempt,
                     reads: begun.reads,
                     object: begun.object,
-                    key: writer.keys[seq],
+                    key,
                 });
             }
             let (fitting, verdict) = database.validate(&txns, self.key_window, self.bug);
             if fitting > 0 {
+                // It repeats one of the same record, which hasn't landed yet and may never do.
+                if self.bug == Some(Bug::AnsweredByItsOwnBatch)
+                    && let Verdict::Already(lsn) = verdict
+                {
+                    Self::answer(writer, index, writer.next + fitting, Answer::Committed(lsn));
+                }
                 txns.truncate(fitting);
                 writer.process.commit(store, Record::Txns(txns), self.bug);
                 return;
@@ -300,11 +346,12 @@ impl Scenario {
             writer.begun.remove(0);
             let answer = match verdict {
                 Verdict::Already(lsn) => Answer::Committed(lsn),
+                Verdict::KeyReused(lsn) => Answer::KeyReused(lsn),
                 Verdict::Fits | Verdict::Conflict | Verdict::KeyTooOld => Answer::Failed,
             };
             Self::answer(writer, index, writer.next, answer);
             writer.next += 1;
-            if answer == Answer::Failed {
+            if !matches!(answer, Answer::Committed(_)) {
                 self.end_session(writer, index);
             }
         }
@@ -334,7 +381,7 @@ impl Scenario {
     fn send_again(&self, writer: &mut Writer, index: usize, sent: usize) {
         writer.attempt += 1;
         writer.begun.clear();
-        if !self.script(index)[writer.next].is_keyed {
+        if !self.script(index)[writer.next].is_keyed() {
             writer.next += sent;
             self.end_session(writer, index);
         }
@@ -353,7 +400,7 @@ impl Scenario {
                     writer.attempt += 1;
                     writer.begun.clear();
                     // With a key, the caller asks again and gets the position it is at.
-                    if !self.script(index)[writer.next].is_keyed {
+                    if !self.script(index)[writer.next].is_keyed() {
                         writer.next += sent;
                     }
                 } else {
@@ -501,7 +548,7 @@ impl Scenario {
     fn write_checkpoint(&self, state: &mut State, index: usize) -> Option<()> {
         let State { store, maintainers, .. } = state;
         let maintainer = &mut maintainers[index];
-        let checkpoint = maintainer.process.database.as_ref()?.checkpoint();
+        let checkpoint = maintainer.process.database.as_ref()?.checkpoint(self.bug);
         let written = (checkpoint.applied, checkpoint.flushed);
         maintainer.checkpoint = Some(written);
         store.send(Request::Checkpoint(Box::new(checkpoint)), self.bug);
