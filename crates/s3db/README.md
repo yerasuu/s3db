@@ -272,8 +272,9 @@ write for later, with a weaker promise: see
   data.
 - **Point-in-time backups.** Entries in a backup can be from different instants of the run.
 
-On stores that ignore conditional `DELETE` (R2, MinIO), deletes leave a small marker object in place of the key, and a
-direct `Backend::delete_cas` returns an error: call `delete_object_cas` instead, which works on every built-in driver.
+On stores that ignore conditional `DELETE` (R2, MinIO), or fail to apply it to a write under way, deletes leave a
+small marker object in place of the key, and a direct `Backend::delete_cas` returns an error: call `delete_object_cas`
+instead, which works on every built-in driver.
 
 ## Security
 

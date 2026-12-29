@@ -68,6 +68,20 @@
   - A server that fails only now and then can still pass. See
     [Conditional writes](docs/wiki/configuration-and-backends.md#conditional-writes).
 
+- **A conditional delete is no longer trusted on a server that applies it over a write under way.** One that compares the
+  etag of a `DELETE` with `If-Match` when the request arrives, and not again when it removes the object, deletes a
+  version stored in between, though its writer was told that it was there. No server is known to do it; the check of
+  0.8.1 and earlier wouldn't have noticed.
+  - Now deletes and writes compete for one object, twice, before the first conditional delete of each `s3` or `r2`
+    backend. If one of each is carried out, the server is used as one without conditional deletes, such as R2 or
+    MinIO: entries, blobs, locks and claims are replaced by a marker of 20 bytes, and a direct `Backend::delete_cas`
+    fails with `ErrorKind::Refused`. Writes go on working.
+  - The check takes 21 small requests instead of 3 where the server refuses a wrong etag, and the same 3 where it
+    doesn't. Deletes that come at the same time now share one check. It needs no other permission than before, and what
+    it may leave under `.conf/s3-delete-probe/` is safe to delete.
+  - A server that fails only now and then can still pass. See
+    [Conditional deletes](docs/wiki/configuration-and-backends.md#conditional-deletes).
+
 ### Migrating from `files`
 
 - **`s3db-local-migrate` no longer holds two copies of the bucket in memory.** It copies one object at a time, still in

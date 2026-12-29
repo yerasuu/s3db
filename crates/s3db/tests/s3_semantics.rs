@@ -24,6 +24,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 #[path = "s3_semantics/batch_deletes.rs"]
 mod batch_deletes;
+#[path = "s3_semantics/conditional_delete.rs"]
+mod conditional_delete;
 #[path = "s3_semantics/conditional_put.rs"]
 mod conditional_put;
 #[path = "s3_semantics/directory_keys.rs"]
@@ -58,6 +60,9 @@ enum Endpoint {
     DeletesAnyway,
     /// `If-Match` on `DELETE` is a `501 NotImplemented`.
     RefusesConditionalDelete,
+    /// `If-Match` on `DELETE` is checked when the request arrives and not again when the object
+    /// is removed: right for one request after another, and a version stored in between goes.
+    DeletesOverlapping,
     /// As `DeletesAnyway`, and a `403` for the delete the driver tries that out with.
     DeniesDeletingProbes,
     /// A `403` for everything under the prefix of the driver's probes.
@@ -70,7 +75,8 @@ enum Endpoint {
     /// again when it is stored, as MEGA S4 was seen to do: right for one write after
     /// another, and every one of those that overlap is stored.
     TakesOverlapping(&'static str),
-    /// A `PUT` for a key that another one is under way for is answered with this.
+    /// A `PUT`, or a `DELETE` with `If-Match`, for a key that another one is under way for is
+    /// answered with this.
     TakesOneAtATime(u16, &'static str),
     /// A failed condition of a `PUT` is this answer instead of a `412`.
     ConflictIs(u16, &'static str),
@@ -107,7 +113,10 @@ enum Endpoint {
     KeyErrors(&'static str),
 }
 
-/// What the keys start with that the driver tries out conditional writes at.
+/// What the keys start with that the driver tries anything out at.
+const PROBE: &str = ".conf/s3-delete-probe/";
+
+/// What they start with where it is conditional writes.
 const PUT_PROBE: &str = ".conf/s3-delete-probe/put-";
 
 /// How long a write is under way where that matters: enough for others sent at the same
@@ -233,7 +242,7 @@ impl Fake {
     fn store(&self, key: &str, body: &[u8]) -> String {
         // The driver's own must not move the etags that tests count on. As on S3, theirs is a
         // digest of the body, so one written over with the same keeps it.
-        let version = match key.starts_with(PUT_PROBE) {
+        let version = match key.starts_with(PROBE) {
             true => {
                 let mut digest = DefaultHasher::new();
                 body.hash(&mut digest);
@@ -356,7 +365,14 @@ impl Fake {
                 tokio::time::sleep(WRITE_TAKES).await;
                 self.answer(request, found)
             }
-            Endpoint::TakesOneAtATime(status, code) if request.method == "PUT" => {
+            Endpoint::DeletesOverlapping if request.method == "DELETE" && request.headers.contains_key("if-match") => {
+                tokio::time::sleep(WRITE_TAKES).await;
+                self.answer(request, found)
+            }
+            Endpoint::TakesOneAtATime(status, code)
+                if request.method == "PUT"
+                    || (request.method == "DELETE" && request.headers.contains_key("if-match")) =>
+            {
                 if !self.writing.lock().unwrap().insert(request.key.clone()) {
                     return error(status, code);
                 }
@@ -759,7 +775,7 @@ async fn delete_cas_checks_the_etag_and_probes_the_endpoint_once() {
     assert_eq!(fake.keys(), ["k"]);
     assert_eq!(s3.delete_cas("k", &current).await.unwrap(), Cas::Ok);
     assert!(fake.keys().is_empty());
-    assert_eq!(fake.count("PUT"), 1);
+    assert_eq!(fake.count(&format!("PUT {PROBE}")), 6);
 }
 
 /// A probe that failed proved nothing either way: the delete isn't sent, and

@@ -36,7 +36,7 @@ pub(crate) fn is_probe_body(body: &[u8]) -> bool {
 /// Writers that meet at one key. Two are enough where it was measured, 40 rounds out of 40
 /// for each header, but only if they do overlap. With four, one that is held up on its way
 /// still leaves three pairs, and as they go at once they take no longer than two.
-const WRITERS: usize = 4;
+pub(super) const WRITERS: usize = 4;
 
 /// How often one question is sent while the endpoint puts off the answer, and how many
 /// races are held at most to settle one header.
@@ -45,7 +45,7 @@ const MAX_ASKS: u32 = 3;
 /// R2 takes one write per second to the same key, and the probe needs several to its own.
 /// Left to a retry from above, which starts over with a new key, it would never get past
 /// the second one.
-const PAUSE: Duration = Duration::from_millis(1100);
+pub(super) const PAUSE: Duration = Duration::from_millis(1100);
 
 /// For the whole removal of a probe object, so that an endpoint that stopped answering
 /// doesn't hold the write that is about to fail for much longer.
@@ -224,7 +224,7 @@ impl S3Backend {
     ///
     /// Returns the etag of `key`, if the credentials can read it. They may not: only write
     /// and delete access to these keys is asked for.
-    async fn connect_writers(&self, key: &str) -> Option<String> {
+    pub(super) async fn connect_writers(&self, key: &str) -> Option<String> {
         let looks = (0..WRITERS).map(|_| {
             let head = self.client.head_object().bucket(&self.bucket).key(key).customize();
             head.config_override(Self::conditional_call(0)).send()
@@ -369,7 +369,7 @@ impl S3Backend {
     }
 
     /// Best-effort: one left behind is harmless, and safe to delete.
-    async fn remove_probe(&self, key: &str) {
+    pub(super) async fn remove_probe(&self, key: &str) {
         let limits = TimeoutConfig::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .operation_attempt_timeout(REMOVAL_TIMEOUT)

@@ -739,6 +739,10 @@ async fn what_the_checks_of_a_store_leave_behind_needs_no_key() {
     let (bucket, ring, old) = rotated(dir.path(), &["a"]).await;
     let left = [
         (format!("{PROBES}/{RANDOM}"), "s3db conditional delete probe"),
+        (
+            format!("{PROBES}/2{RANDOM}"),
+            "s3db conditional delete probe, writer 3 of round 3",
+        ),
         (format!("{PROBES}/1{RANDOM}"), "s3db listing probe"),
         (format!("{PROBES}/1{RANDOM}/below"), "s3db listing probe"),
         (format!("{PROBES}/put-{RANDOM}"), "s3db conditional write probe"),
@@ -806,6 +810,10 @@ async fn what_is_only_named_as_a_leftover_is_looked_at() {
         (
             format!("{PROBES}/3{RANDOM}"),
             "s3db conditional write probe, writer 9 of round 0",
+        ),
+        (
+            format!("{PROBES}/4{RANDOM}"),
+            "s3db conditional delete probe, writer 0 of round 4",
         ),
         ("notes/a.json".to_string(), "s3db listing probe"),
         (format!("some/{witness}"), "s3db listing probe"),

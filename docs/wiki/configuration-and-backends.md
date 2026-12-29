@@ -339,10 +339,24 @@ its own, and several servers behind one endpoint that differ.
 
 ## Conditional deletes
 
-`delete` of an entry or blob is "archive, then delete only if unchanged". The `s3`/`r2` drivers probe once whether the
-endpoint honours `If-Match` on `DELETE`, on the first delete that needs it (writing and removing a small object under
-`.conf/s3-delete-probe/`, so the credentials should have access to that prefix). AWS S3 general purpose buckets honour
-the condition. Where it doesn't:
+`delete` of an entry or blob is "archive, then delete only if unchanged". The `s3`/`r2` drivers check once per backend
+whether the endpoint honours `If-Match` on `DELETE`, on the first delete that needs it. They create a small object under
+`.conf/s3-delete-probe/` and try to delete it under a wrong etag. If that is refused, two deletes and two writes at once
+compete for the object under its etag, and then for a second one: only one of the four can be right. The objects are
+removed, so the credentials should have access to that prefix. That is 21 requests (6 `PUT`, 8 `HEAD`, 7 `DELETE`), or 3
+if the wrong etag isn't refused; other conditional deletes wait meanwhile. A race that shows nothing, such as one
+answered with `429`, is held again after a second, four in all at most.
+
+The races are there because a server may compare the etag when the request arrives and not again when it removes the
+object. It would then delete a version stored in between, whose writer was told that it was there. A server that
+carries out a delete and a write of the same version is used as one without conditional deletes, with a warning in the
+log.
+
+**The races are a sample, not a proof.** They can't see a server that only seldom does that, or only under load,
+through different machines of its own or with larger objects, nor several servers behind one endpoint that differ. If
+such a server passes, a write that meets a delete of the same key can still be lost.
+
+AWS S3 general purpose buckets document the condition. Where the check fails:
 
 - What the crate deletes at a key that is used again is replaced, with `If-Match`, by a **marker**: the 20 bytes
   `s3db deleted object` and a newline. That covers entries and blobs (`delete`, `expire_due`, `gc::sweep`), the keys of

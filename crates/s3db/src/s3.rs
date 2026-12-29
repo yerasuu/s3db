@@ -23,14 +23,23 @@
 //! [`Backend::delete_cas`] is `DeleteObject` with `If-Match`, which AWS S3
 //! honours on general-purpose buckets. Other endpoints ignore the header,
 //! delete whatever is there and answer `204` exactly as if the etag had
-//! matched; R2 doesn't list it among the conditions it supports. So the first
-//! `delete_cas` of each [`S3Backend`] finds out: it writes a small object under
-//! `.conf/s3-delete-probe/`, sends a `DELETE` with a wrong `If-Match` for it,
-//! and removes it. If the endpoint doesn't refuse that, every `delete_cas`
-//! fails with a permanent error and deletes nothing, except those of what this crate
-//! deletes at keys that are used again and of [`crate::delete_object_cas`] (see
-//! [below](#markers)). The credentials need write and delete access to that prefix,
-//! and a process that dies halfway leaves the object behind, which is safe to delete.
+//! matched; R2 doesn't list it among the conditions it supports. And one that
+//! compares the etag only when the request arrives also deletes a version stored
+//! while the request was under way, whose writer was told that it is there. So the
+//! first `delete_cas` of each [`S3Backend`] finds out: it writes a small object under
+//! `.conf/s3-delete-probe/` and sends a `DELETE` with a wrong `If-Match` for it. If
+//! that is refused, two deletes and two writes at once compete for the object under
+//! its etag, and then for a second one. Both are removed. That is 21 requests in all
+//! (6 `PUT`, 8 `HEAD` and 7 `DELETE`), or 3 if the wrong etag isn't refused. A race that
+//! shows nothing is held again, up to four in all.
+//!
+//! If the endpoint doesn't refuse the wrong etag, or carries out both a delete and a
+//! write of the same version, every `delete_cas` fails with a permanent error and
+//! deletes nothing, except those of what this crate deletes at keys that are used
+//! again and of [`crate::delete_object_cas`] (see [below](#markers)). The races are a
+//! sample: an endpoint that goes wrong only now and then can pass them. The
+//! credentials need write and delete access to that prefix, and a process that dies
+//! halfway leaves the objects behind, which are safe to delete.
 //!
 //! An expected etag has to name one version. `*`, a list of etags and anything else that
 //! `If-Match` would take for more than that, or for no condition, is refused with
@@ -55,10 +64,11 @@
 //!
 //! # Markers
 //!
-//! Where there is no conditional delete, what this crate deletes at a key that is used
-//! again is replaced, with `If-Match`, by a marker: the 20 bytes `s3db deleted object` and
-//! a newline. That is an entry or a blob, expired ones included, a key of a transaction
-//! being undone, a lock and an index claim, the time of an archived version if a restore
+//! Where there is no conditional delete that can be used, what this crate deletes at a
+//! key that is used again is replaced, with `If-Match`, by a marker: the 20 bytes
+//! `s3db deleted object` and a newline. That is an entry or a blob, expired ones
+//! included, a key of a transaction being undone, a lock and an index claim, the time
+//! of an archived version if a restore
 //! could be writing another over it, and whatever a caller deletes with
 //! [`crate::delete_object_cas`]. A plain delete could take what somebody else had just
 //! written there. This driver takes a marker for no object: reads don't find it, listings
@@ -114,12 +124,14 @@
 //! refuses too. [`Backend::put_cas`] doesn't look: don't write such keys with it.
 
 mod attempts;
+mod conditional_delete;
 mod conditional_put;
 mod expected_etag;
 mod marker;
 #[cfg(feature = "streaming")]
 mod upload;
 
+pub(crate) use conditional_delete::is_probe_body as is_delete_probe_body;
 pub(crate) use conditional_put::is_probe_body as is_put_probe_body;
 
 use crate::backend::{Backend, Cas, DeleteOutcome, is_permanent};
@@ -145,6 +157,7 @@ use aws_sdk_s3::types::{Delete, EncodingType, ObjectIdentifier};
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::result::SdkError;
 use bytes::Bytes;
+use conditional_delete::Verdict;
 use sha2::{Digest, Sha256};
 #[cfg(feature = "streaming")]
 use std::path::Path;
@@ -186,12 +199,9 @@ const MAX_KEY_BYTES: usize = 1024;
 /// The longest part of a key between slashes that RustFS and MinIO take, each
 /// one being a directory on their disks.
 const MAX_SEGMENT_BYTES: usize = 255;
-/// Where [`S3Backend::probe_conditional_delete`] and
+/// Where [`S3Backend::conditional_delete`] and
 /// [`S3Backend::ensure_conditional_put`] put their objects.
 const DELETE_PROBE_PREFIX: &str = ".conf/s3-delete-probe";
-/// What the object of the former holds. As with [`crate::nesting::PROBE_BODY`], another text
-/// can't take its place.
-pub(crate) const DELETE_PROBE_BODY: &[u8] = b"s3db conditional delete probe";
 /// Shaped like a real etag, so that an endpoint which validates the header
 /// still has to compare it, and matching none.
 const WRONG_ETAG: &str = "\"00000000000000000000000000000000\"";
@@ -202,8 +212,7 @@ pub struct S3Backend {
     /// See [`S3Backend::spool_owner`].
     spool_owner: String,
     conditional_put: conditional_put::ConditionalPut,
-    /// Whether `DELETE` honours `If-Match` here, once a probe has told.
-    conditional_delete: OnceLock<bool>,
+    conditional_delete: conditional_delete::ConditionalDelete,
     /// [`Backend::hides_nested_keys`], once a probe has told.
     hides_nested_keys: OnceLock<bool>,
 }
@@ -406,68 +415,9 @@ impl S3Backend {
             bucket: bucket.to_string(),
             spool_owner: spool_owner(endpoint_url, bucket),
             conditional_put: conditional_put::ConditionalPut::default(),
-            conditional_delete: OnceLock::new(),
+            conditional_delete: conditional_delete::ConditionalDelete::default(),
             hides_nested_keys: OnceLock::new(),
         })
-    }
-
-    /// Whether [`Backend::delete_cas`] can be trusted on this endpoint. A
-    /// failed probe is an error and isn't remembered.
-    ///
-    /// Concurrent first calls each run their own probe: waiting for one another
-    /// would add up their timeouts while the endpoint is down.
-    async fn has_conditional_delete(&self) -> Result<bool> {
-        if let Some(&known) = self.conditional_delete.get() {
-            return Ok(known);
-        }
-        let mut id = [0u8; 16];
-        getrandom::fill(&mut id).context("generating a probe id")?;
-        let key = format!("{DELETE_PROBE_PREFIX}/{:032x}", u128::from_be_bytes(id));
-        let supported = self.probe_conditional_delete(&key).await?;
-        if self.conditional_delete.set(supported).is_ok() && !supported {
-            tracing::info!(
-                target: "s3db::s3",
-                "this S3 endpoint has no conditional delete, so what is deleted leaves a marker of 20 bytes"
-            );
-        }
-        Ok(supported)
-    }
-
-    /// Asks for `key`, which nobody else uses, to be deleted under an etag it
-    /// doesn't have. Unlike in the conditional calls proper, the SDK may retry
-    /// this: only a lost race against itself makes that unsafe, and here no
-    /// attempt is meant to delete anything.
-    async fn probe_conditional_delete(&self, key: &str) -> Result<bool> {
-        let put = self
-            .client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .body(ByteStream::from_static(DELETE_PROBE_BODY));
-        if let Err(err) = put.send().await {
-            let permanent = status_is_permanent(&err);
-            return tag_if(
-                permanent,
-                Err(err).with_context(|| format!("couldn't write {key} to S3")),
-            );
-        }
-        let delete = self.client.delete_object().bucket(&self.bucket).key(key);
-        let supported = match delete.if_match(WRONG_ETAG).send().await {
-            Ok(_) => Ok(false),
-            // Only the status that means the etag was compared counts as a yes.
-            Err(err) if raw_status(&err) == Some(412) => Ok(true),
-            Err(err) if raw_status(&err) == Some(501) => Ok(false),
-            Err(err) => {
-                let permanent = status_is_permanent(&err);
-                tag_if(
-                    permanent,
-                    Err(err).with_context(|| format!("couldn't check for conditional deletes with {key}")),
-                )
-            }
-        };
-        // Best-effort, and logged by `delete` itself if it fails.
-        let _ = self.delete(key).await?;
-        supported
     }
 
     /// What is stored at `key`, a [`marker`] included.
@@ -802,18 +752,26 @@ impl Backend for S3Backend {
         // no conditional delete, and `delete_unchanged` would go on to a plain one.
         let may_mark = crate::backend::may_mark_deleted();
         expected_etag::ensure_one_version(key, expected_etag)?;
-        let is_conditional = match self.has_conditional_delete().await {
+        let verdict = match self.conditional_delete().await {
             // Not allowed to probe. A marker is right on any endpoint.
-            Err(error) if may_mark && is_permanent(&error) => false,
+            Err(error) if may_mark && is_permanent(&error) => return self.mark_deleted(key, expected_etag).await,
             known => known?,
         };
-        if !is_conditional {
+        let shortcoming = match verdict {
+            Verdict::Honours => None,
+            Verdict::Ignores => Some("it doesn't honour If-Match on DELETE"),
+            Verdict::Overlaps => Some(
+                "it honours If-Match on DELETE only if nothing else is under way, and would delete a version \
+                 written at the same time",
+            ),
+        };
+        if let Some(shortcoming) = shortcoming {
             if may_mark {
                 return self.mark_deleted(key, expected_etag).await;
             }
             return Err(crate::backend::permanent(anyhow::anyhow!(
-                "{key}: this S3 endpoint has no conditional delete (it doesn't honour If-Match on DELETE), \
-                 so nothing was deleted"
+                "{key}: this S3 endpoint has no conditional delete that can be used ({shortcoming}), so nothing was \
+                 deleted"
             )));
         }
         let req = self

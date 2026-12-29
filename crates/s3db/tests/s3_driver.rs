@@ -115,7 +115,7 @@ impl Stub {
                     if is_stale {
                         status(412, "Precondition Failed", "PreconditionFailed")
                     } else {
-                        *writes += usize::from(request.method == "PUT");
+                        *writes += usize::from(request.method == "PUT" || request.method == "DELETE");
                         format!("HTTP/1.1 200 OK\r\nETag: \"probe-{writes}\"\r\nContent-Length: 0\r\n\r\n")
                     }
                 };
