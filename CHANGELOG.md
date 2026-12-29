@@ -46,6 +46,9 @@
   again. To find out, they may write and remove a small object there, only on stores that hide keys.
   In a `MultiIndex`, members hidden from before by another member, or by a marker at the directory of one value, still
   aren't seen: a warning is logged.
+- **`reindex` is refused in the same way** if an object at the key of the collection's directory, such as `users`, or its
+  marker, hides entries: it was complete with none indexed. On stores that hide keys it also logs a warning, since
+  those hidden by another entry aren't seen, nor any in a collection whose suffix has no dot.
 - **`IndexHasher::get_or_create` refuses to create a secret in a bucket that already holds objects**
   (`ErrorKind::Refused`), besides its encryption config: hashed entries that MinIO doesn't list may need one that was
   lost, and with another their values could be claimed again. A bucket that has its secret isn't affected. If no index

@@ -245,7 +245,8 @@ impl MultiIndex {
     /// doesn't stop the others: it is in [`ReindexReport::unreadable`], and the report
     /// is not [complete](ReindexReport::is_complete).
     ///
-    /// As [`crate::SecondaryIndex::reindex`] for the hasher of a hashed one.
+    /// As [`crate::SecondaryIndex::reindex`] for the hasher of a hashed one, and for a store that
+    /// leaves entries of the collection out of its listings.
     pub async fn reindex<T, P, I>(
         &self,
         backend: &dyn Backend,

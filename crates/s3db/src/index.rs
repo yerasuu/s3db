@@ -630,6 +630,14 @@ impl SecondaryIndex {
     /// [`crate::ErrorKind::Conflict`] when this index is hashed and its
     /// [`IndexHasher`] is neither the bucket's nor the one of the rehash under way:
     /// before anything is written, or at the end if that changed meanwhile.
+    ///
+    /// [`crate::ErrorKind::Refused`] if the store leaves entries of the collection out of its
+    /// listings, as MinIO while there is an object at the key of its directory (`users`), or what
+    /// is left of a deleted one. Delete it and run this again. Where
+    /// [`Backend::hides_nested_keys`], this may write a small object there to find out, and
+    /// removes it. Not in a collection whose suffix has no dot, where that would pass for an
+    /// entry. There, and for entries hidden by another one (`a.json/b` next to `a`), only a warning
+    /// is logged.
     pub async fn reindex<T, P, I>(
         &self,
         backend: &dyn Backend,

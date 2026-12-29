@@ -371,3 +371,41 @@ async fn an_object_left_by_a_check_is_not_an_entry_and_a_value_named_as_one_is()
         assert!(report.is_complete() && report.copied == 2, "{kind:?}: {report:?}");
     }
 }
+
+/// How a sharded index gets its hashed names, and any other that has to be made again.
+#[tokio::test]
+async fn an_index_is_not_made_again_from_a_hidden_collection() {
+    let cipher = &cipher();
+    let users = Collection::new("users");
+    for above in Above::ALL {
+        let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+        let s3 = s3.as_ref();
+        for value in VALUES {
+            let stored = users.put(s3, cipher, value, &value.to_string(), None).await;
+            assert_eq!(stored.unwrap(), Cas::Ok);
+        }
+        let segment = Segment::Hashed(IndexHasher::get_or_create_unchecked(s3, cipher).await.unwrap());
+        let unique = Kind::unique(&segment);
+        let members = MultiIndex::new("users.index", "team", segment.clone());
+        let sharded = ShardedIndex::new("users.index", "nick", segment.clone());
+        let reindex = async || {
+            let pointer = |name: &str, value: &String| [(value.clone(), name.to_string())];
+            let member = |name: &str, value: &String| [(value.clone(), name.to_string(), 1u32)];
+            [
+                unique.reindex(s3, cipher, &users, pointer).await,
+                members.reindex(s3, cipher, &users, member).await,
+                sharded.reindex(s3, cipher, &users, pointer).await,
+            ]
+        };
+        above.put(&fake, s3, "users").await;
+        for made in reindex().await {
+            assert_refused(made, &format!("{above:?}"));
+        }
+        delete(s3, "users").await;
+        for made in reindex().await {
+            let report = made.unwrap();
+            assert!(report.is_complete() && report.indexed == 5, "{above:?}: {report:?}");
+        }
+        assert_no_witness(&fake);
+    }
+}

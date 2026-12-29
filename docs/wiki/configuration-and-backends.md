@@ -169,11 +169,13 @@ migrations and `reencrypt`, after which `forget_key` used to drop the key it sti
   entries they go over aren't listed because of an object at the key of the directory they are in, such as
   `users.index/email`, or the marker of a deleted one. Nothing is deleted, and what was copied stays copied. Delete the
   object and run it again. The step `HashIndexes` of `compat::apply` ends as `Failed` then.
+- **`reindex` is refused too** if entries of the collection aren't listed, for the same reason: an object at `users`, for
+  the collection `users`. What it had indexed stays.
 - **`IndexHasher::get_or_create` creates no secret in a bucket that already holds objects**, besides its encryption
   config: there may be hashed entries that aren't listed, of a secret that was lost. Put the last copy back or, if no
   index was ever hashed there, call `get_or_create_unchecked`. `begin_rehash` takes a generation up to 16 million
   higher, at random, so as not to get the one of such entries.
-- **To see that a directory of an index is listed whole**, s3db writes a small object in it whose name begins with
+- **To see that a directory of an index, or of a collection for `reindex`, is listed whole**, s3db writes a small object in it whose name begins with
   `U+10FFFD` and `s3db-listing-witness-`, and removes it. One left by a process that died is ignored, and safe to delete.
 - **`copy_to_hashed` and `rehash` of a `MultiIndex`** are also refused, with nothing copied, if a member they would copy
   has such a name, `a.json/b` (since 0.8.1): add it under another one and remove it first. One that is hidden already
@@ -252,6 +254,8 @@ directory of an index.
   (`a.json/b` next to `a`), or by such a marker at the directory of one value, unless it is the known one. They log a
   warning, and can report that they are complete without those. Nothing the store answers tells of them: look for them
   on MinIO's disks, as above, before `clear_unhashed` or `complete_rehash`.
+- `reindex` only logs a warning, and can report that it is complete, for entries hidden by another one, or by an object or
+  a marker at a directory within the collection, and for any in a collection whose suffix has no dot.
 
 Since 0.8.1 these ask for the exact key, so a hidden entry isn't taken for a missing one: `object_exists`,
 `list_deleted_names`, `forget_deleted_history`, and `restore_collection` and `restore_blobs` with `OnExisting::Refuse`.

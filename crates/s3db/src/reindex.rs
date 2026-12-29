@@ -4,16 +4,17 @@
 //! from the entries: until then every lookup misses, and somebody else can claim
 //! a value an entry already has.
 
-use crate::backend::Backend;
+use crate::backend::{Backend, ListPage};
 use crate::cipher::Cipher;
 use crate::collection::Collection;
 use crate::error::{UnreadableObject, is_corrupt};
+use crate::nesting::{PAGE_KEYS, list_shown_page, warn_if_hidden};
 use crate::payload::get_json_uncached;
 use anyhow::Result;
 use serde::de::DeserializeOwned;
 
-/// Names listed at a time, so that the whole collection's are never in memory.
-const REINDEX_PAGE: usize = 200;
+/// What the errors and the log call it.
+const WHAT: &str = "this reindex";
 
 /// What one `reindex` did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -70,7 +71,9 @@ pub(crate) struct Entities<'a> {
     backend: &'a dyn Backend,
     cipher: &'a Cipher,
     collection: &'a Collection,
+    /// Of one page, so that the whole collection's are never in memory.
     names: std::vec::IntoIter<String>,
+    /// The key that the next page begins after.
     after: Option<String>,
     listed_all: bool,
     unreadable: Vec<UnreadableObject>,
@@ -128,13 +131,31 @@ impl<'a> Entities<'a> {
             if self.listed_all {
                 return Ok(None);
             }
-            let (names, next) = self
-                .collection
-                .list_names_page(self.backend, self.after.as_deref(), REINDEX_PAGE)
-                .await?;
+            let directory = format!("{}/", self.collection.prefix);
+            let page = self.page(&directory).await?;
+            let names = page.entries.iter();
+            let names: Vec<String> = names
+                .filter_map(|(key, _size)| self.collection.name_from_key(key, &directory))
+                .collect();
             self.names = names.into_iter();
-            self.listed_all = next.is_none();
-            self.after = next;
+            self.listed_all = page.next_after.is_none();
+            self.after = page.next_after;
         }
+    }
+
+    /// The next page of the collection, whose keys begin with `directory`, or the error that says
+    /// that some of it isn't listed.
+    async fn page(&self, directory: &str) -> Result<ListPage> {
+        let after = self.after.as_deref();
+        if after.is_none() {
+            warn_if_hidden(self.backend, WHAT).await;
+        }
+        // The object that finds it out would pass for an entry of any other collection.
+        if !self.collection.suffix.contains('.') {
+            return self.backend.list_page(directory, after, PAGE_KEYS).await;
+        }
+        let records = format!("{directory}.");
+        let has_entries = |below: &str| !below.starts_with(&records);
+        list_shown_page(self.backend, directory, after, WHAT, has_entries).await
     }
 }

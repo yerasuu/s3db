@@ -24,7 +24,7 @@ pub(crate) const ENTRY_SUFFIX: &str = ".json";
 pub(crate) const PROBE_PREFIX: &str = ".conf/s3-delete-probe";
 
 /// Keys listed at a time.
-const PAGE_KEYS: usize = 1000;
+pub(crate) const PAGE_KEYS: usize = 1000;
 
 /// Whether an entry of `name` under `prefix` would be below the key another entry can have,
 /// with `suffix` being what the collection ends its keys in.
