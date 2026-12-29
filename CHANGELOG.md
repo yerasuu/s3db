@@ -32,6 +32,12 @@
   of the old one. Where they can't be kept the call fails and that file is left as it was. A file already taken over
   has to be given back by hand (`chown`).
 
+### Local drivers
+
+- `redb`: on 32-bit targets, `get_range` with an offset or end over 4 GiB was cut to its low half, giving the wrong bytes
+  or panicking. It fails with `ErrorKind::InvalidInput`, as `files` does, and so does an offset and length that overflow
+  on any target.
+
 ### LSM tables
 
 - A manifest whose flush count has no successor (forged or damaged) is refused with `ErrorKind::Corrupt`. The next

@@ -385,17 +385,17 @@ impl Backend for RedbBackend {
                 crate::error::fail!(NotFound, "{key} doesn't exist");
             };
             let (_, body) = guard.value();
-            let end = offset
-                .checked_add(len)
-                .with_context(|| format!("get_range: offset {offset} + len {len} overflows"))?;
-            let (start, end) = (offset as usize, end as usize);
-            crate::error::check!(
-                InvalidInput,
-                end <= body.len(),
-                "requested range {start}..{end} of {key} exceeds its {} stored bytes",
-                body.len()
-            );
-            Ok(body[start..end].to_vec())
+            // Compared as `u64`: the range comes from a stored manifest or block index, and cast to `usize` first a
+            // 32-bit target keeps only the low half, then answers with the wrong bytes or panics on the slice.
+            let Some(end) = offset.checked_add(len).filter(|end| *end <= body.len() as u64) else {
+                crate::error::fail!(
+                    InvalidInput,
+                    "{key}: {len} bytes at offset {offset} are past the end of its {} bytes",
+                    body.len()
+                );
+            };
+            // Both are at most `body.len()` here, so neither cast drops anything.
+            Ok(body[offset as usize..end as usize].to_vec())
         })
         .await
         .context("redb range task panicked")?
