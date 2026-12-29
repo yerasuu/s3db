@@ -71,6 +71,11 @@
   - `files`: a destination directory that isn't there is no longer reported as `ErrorKind::NotFound`, which means the
     key is missing.
 
+- **A directory created for an LSM log is synced before it is used.** `Table::open` synced the missing parents of the
+  log only after creating them all, and never again: after a sync that failed, or a process that died in between, the
+  next open took them as they were, and a power loss could take the log with its acknowledged writes. Each directory is
+  now synced before the next is created, and one that can't be synced is removed and the open fails.
+
 ### REST browser
 
 - `GET /collections` no longer lists index roots such as `users.index`: names ending in `.index` with no

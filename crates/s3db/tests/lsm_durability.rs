@@ -1012,3 +1012,30 @@ async fn a_root_no_flush_can_store_under_is_refused_before_it_takes_rows() {
         std::fs::remove_file(wal_path(dir.path())).unwrap();
     }
 }
+
+/// A directory whose name couldn't be synced can be gone after a power loss with every
+/// record acknowledged in it, so trying again mustn't pass for having synced it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_log_directory_that_cant_be_synced_is_refused_every_time() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    // Takes new entries, but can't be opened to sync them.
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o300)).unwrap();
+    // Root opens it all the same.
+    if std::fs::File::open(&locked).is_ok() {
+        return;
+    }
+    let wal = locked.join("a/b/t.wal");
+    let mut taken = Vec::new();
+    for _ in 0..2 {
+        let config = TableConfig::new(bucket(dir.path()), cipher(), "t", wal.clone());
+        let table = Table::open(config, WriterAccess::SingleProcess, Acknowledge::InLocalLog).await;
+        taken.push(table.is_ok());
+    }
+    // Before anything can fail: the temporary directory can't be removed like this.
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(taken, [false, false], "a directory that nothing synced was taken");
+}

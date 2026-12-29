@@ -104,9 +104,10 @@ use super::manifest::Generation;
 use super::memtable::MemValue;
 use super::table::LogContents;
 use crate::cipher::{Cipher, CompressionStrategy, EncryptionMode};
+use crate::durable_dir;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
-use std::fs::TryLockError;
+use std::fs::{DirBuilder, TryLockError};
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tokio::fs::{self, OpenOptions};
@@ -184,17 +185,11 @@ async fn sync_dir(_dir: &Path) -> Result<()> {
 
 /// Creates `dir` and its missing parents, durably.
 async fn create_dir_synced(dir: &Path) -> Result<()> {
-    let missing: Vec<&Path> = dir
-        .ancestors()
-        .take_while(|dir| !dir.as_os_str().is_empty() && !dir.exists())
-        .collect();
-    fs::create_dir_all(dir)
+    let owned = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || durable_dir::create_dir(&owned, &DirBuilder::new()))
         .await
-        .with_context(|| format!("creating {}", dir.display()))?;
-    for created in missing {
-        sync_dir(dir_of(created)).await?;
-    }
-    Ok(())
+        .context("creating the WAL's directory panicked")?
+        .with_context(|| format!("creating {}", dir.display()))
 }
 
 /// The right to use the WAL at one path, given up when dropped (or by the
