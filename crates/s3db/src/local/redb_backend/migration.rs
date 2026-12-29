@@ -28,7 +28,7 @@ impl RedbBackend {
     ///
     /// # Errors
     ///
-    /// A database that already has rows, or an object that can't be read: nothing is
+    /// A database that already has rows, or a key with no object that can be read: nothing is
     /// loaded then. One that doesn't read back identical: the database is committed, and
     /// has to be moved out of the directory to keep using the files.
     pub async fn migrate_files(&self, keys: Vec<String>) -> Result<usize> {
@@ -47,6 +47,11 @@ impl RedbBackend {
                 let (body, etag) = runtime
                     .block_on(files.read_object(&key))
                     .with_context(|| format!("reading {key}"))?;
+                // What is listed but not there (a link to nothing, say) reads as
+                // absent, which must not be stored as an empty object.
+                if etag.is_none() {
+                    bail!("reading {key}: listed, but no object can be read under this name");
+                }
                 // An object that has no counter (lost, or a crash came before it) has an
                 // etag that isn't a number, and `redb` can only go on from one.
                 let etag = etag.filter(|etag| etag.parse::<u64>().is_ok());

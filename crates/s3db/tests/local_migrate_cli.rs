@@ -304,3 +304,40 @@ async fn a_migration_that_stops_halfway_commits_nothing() {
     let error = redb_backend(dir.path()).migrate_files(keys()).await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Conflict, "{error:#}");
 }
+
+/// The listing has names that no object can be read under: a link to nothing, a link to
+/// a directory, and a name that isn't UTF-8, which is listed under another spelling.
+/// Each was stored as an empty object and reported as verified, with what was behind it
+/// left out.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_listed_name_with_no_object_stops_the_migration() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("inner"), b"kept elsewhere").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let files = files_backend(dir.path());
+    assert_eq!(files.put_cas("a", b"one".to_vec(), None).await.unwrap(), Cas::Ok);
+    symlink("nowhere", dir.path().join("dangling")).unwrap();
+    symlink(outside.path(), dir.path().join("linked")).unwrap();
+    std::fs::write(dir.path().join(std::ffi::OsStr::from_bytes(b"latin-\xe9")), b"two").unwrap();
+
+    for args in [&["--dry-run"][..], &[]] {
+        let out = run(dir.path(), args);
+        assert!(!out.success, "{args:?}: {}", out.stdout);
+        for key in [
+            "reading dangling:",
+            "reading linked:",
+            "reading latin-",
+            "3 of 4 key(s)",
+        ] {
+            assert!(out.stderr.contains(key), "{args:?}: {key}: {}", out.stderr);
+        }
+        assert!(!dir.path().join("s3db.redb").exists());
+    }
+    let keys = vec!["a".to_string(), "dangling".to_string()];
+    redb_backend(dir.path()).migrate_files(keys).await.unwrap_err();
+    redb_backend(dir.path()).get("a").await.unwrap_err();
+}

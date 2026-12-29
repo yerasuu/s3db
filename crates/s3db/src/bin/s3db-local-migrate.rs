@@ -80,7 +80,12 @@ async fn migrate(root: &str, dry_run: bool) -> Result<()> {
     // repaired or removed by hand. One body at a time, here and below.
     let mut unreadable = 0;
     for (key, _size) in &keys {
-        if let Err(error) = files.get(key).await.with_context(|| format!("reading {key}")) {
+        let read = files.get(key).await.and_then(|(_, etag)| {
+            // Without an etag nothing is there: it would be stored as an empty object.
+            etag.map(drop)
+                .context("listed, but no object can be read under this name")
+        });
+        if let Err(error) = read.with_context(|| format!("reading {key}")) {
             unreadable += 1;
             eprintln!("{}", printable(&format!("{error:#}")));
         }

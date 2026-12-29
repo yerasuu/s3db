@@ -24,6 +24,9 @@
 - **`s3db-local-migrate` no longer holds two copies of the bucket in memory.** It copies one object at a time, still in
   a single write transaction, and checks each against its SHA-256 instead of a second copy of its body. Its memory now
   grows with the number of keys and the size of the largest object. It reads each file twice.
+- **A name that is listed but has no object stops the migration.** A symbolic link to nothing or to a directory, or a
+  file name that isn't UTF-8, was stored as an empty object and reported as verified, without what was behind it.
+  Check a bucket migrated before for empty entries under such names; the old files are still there.
 - New `RedbBackend::migrate_files`, which the tool uses: it copies `files` objects of the same directory into the
   database that way.
 
