@@ -13,7 +13,7 @@ use crate::index::Segment;
 use crate::nesting::{ENTRY_SUFFIX, may_create, may_nest, warn_if_hidden};
 use crate::payload::{get_record, put_json};
 use crate::spool::without_replay;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::borrow::Cow;
 use std::collections::HashSet;
 
@@ -151,9 +151,12 @@ pub async fn backup_blobs(
 /// blobs as its manifest says, when one of those it has under the hash of their name (see
 /// [`crate::backup`]) can't be read whole or isn't the one its key says, and with
 /// [`OnExisting::Refuse`] when `blobs` holds one that the backup doesn't have, or has with
-/// other contents. Also when any other blob can't be read whole, when `blobs` has no room
-/// for a name, or, with [`OnExisting::Refuse`], when somebody else creates one of them
-/// meanwhile.
+/// other contents. Where [`Backend::hides_nested_keys`], `blobs` may hold some that aren't
+/// listed: so each blob of the backup that isn't is also looked for by its key, on any store,
+/// which takes one more read for each, and is treated as a listed one if it is there. One that
+/// the backup doesn't have isn't noticed, nor written over. Also when any other blob can't be
+/// read whole, when `blobs` has no room for a name, or, with [`OnExisting::Refuse`], when
+/// somebody else creates one of them meanwhile.
 pub async fn restore_blobs(
     source: BlobSource<'_>,
     destination: Destination<'_>,
@@ -196,8 +199,23 @@ pub async fn restore_blobs(
             }
         }
         OnExisting::Refuse => {
+            let mut there = blobs.list_names(backend).await?;
+            // Not listed isn't absent, see `crate::nesting`: its create would fail after others
+            // had been written.
+            let mut unlisted = Vec::new();
+            for name in held.names().filter(|name| there.binary_search(name).is_err()) {
+                let key = blobs.manifest_key(name)?;
+                let (_, etag) = backend
+                    .get_uncached(&key)
+                    .await
+                    .with_context(|| format!("looking for {key} before restoring it"))?;
+                if etag.is_some() {
+                    unlisted.push(name.clone());
+                }
+            }
+            there.extend(unlisted);
             let mut restored = HashSet::new();
-            for name in blobs.list_names(backend).await? {
+            for name in there {
                 if !held.has(&name) || !blobs.holds(backend, cipher, &name, &held.read(&name).await?).await? {
                     crate::error::fail!(
                         Conflict,

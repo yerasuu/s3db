@@ -2,9 +2,10 @@
 
 use super::*;
 use s3db::backup::{
-    BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
+    BackupOptions, BlobSource, Destination, OnExisting, RestoreOptions, Source, backup_blobs, backup_collection,
+    restore_blobs, restore_collection,
 };
-use s3db::{LocalBackend, delete_object_cas, object_exists};
+use s3db::{Blob, LocalBackend, delete_object_cas, object_exists};
 
 const NOTES: Collection = Collection::new("notes");
 
@@ -213,6 +214,59 @@ async fn a_restore_does_not_write_over_a_hidden_entry_unasked() {
     restore_collection(source, to, &NOTES, "one", over).await.unwrap();
     let kid = NOTES.get::<u32>(s3, &cipher, "par.json/kid").await.unwrap().0;
     assert_eq!(kid, Some(1));
+}
+
+/// Its create fails, but only when its turn comes, after `another` was written.
+#[tokio::test]
+async fn a_restore_of_blobs_looks_for_hidden_ones_before_writing() {
+    const PAGES: Blob = Blob::new("pages");
+    let cipher = Arc::new(cipher());
+    let open = |dir: &tempfile::TempDir| -> Arc<dyn Backend> {
+        let params = LocalParams::new(dir.path().to_string_lossy().into_owned(), LocalEngine::Redb);
+        Arc::new(LocalBackend::new(&params))
+    };
+    let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let [from, same, other] = [open(&dirs[0]), open(&dirs[1]), open(&dirs[2])];
+    let put = async |to: &dyn Backend, name: &str, body: &[u8]| {
+        assert_eq!(PAGES.put(to, &cipher, name, body, None).await.unwrap(), Cas::Ok);
+    };
+    for name in ["another", "par", "par.json/kid"] {
+        put(from.as_ref(), name, b"backed up").await;
+    }
+    let source = BlobSource::new(&from, &cipher);
+    let here = Destination::new(from.as_ref(), &cipher);
+    backup_blobs(source, here, &PAGES, "one").await.unwrap();
+
+    for (before, body) in [(&same, "backed up"), (&other, "since then")] {
+        put(before.as_ref(), "par", b"backed up").await;
+        put(before.as_ref(), "par.json/kid", body.as_bytes()).await;
+        // As an earlier version left it: no create of this one stores what the store hides.
+        let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+        for (key, _) in before.list_prefix("").await.unwrap() {
+            fake.store(&key, &before.get(&key).await.unwrap().0);
+        }
+        assert_eq!(PAGES.list_names(s3.as_ref()).await.unwrap(), ["par"]);
+
+        let stored = fake.keys();
+        let to = Destination::new(s3.as_ref(), &cipher);
+        let restored = restore_blobs(source, to, &PAGES, "one", RestoreOptions::default()).await;
+        let kid = async || PAGES.get(&s3, &cipher, "par.json/kid").await.unwrap().0.unwrap();
+        if body == "backed up" {
+            restored.unwrap();
+            assert_eq!(kid().await, b"backed up");
+            let another = PAGES.get(&s3, &cipher, "another").await.unwrap().0;
+            assert_eq!(another.unwrap(), b"backed up");
+        } else {
+            let refused = restored.unwrap_err();
+            assert_eq!(ErrorKind::of(&refused), ErrorKind::Conflict, "{refused:#}");
+            let without_probes = |keys: Vec<String>| -> Vec<String> {
+                let is_probe = |key: &String| key.starts_with(".conf/s3-delete-probe/");
+                keys.into_iter().filter(|key| !is_probe(key)).collect()
+            };
+            assert_eq!(without_probes(fake.keys()), without_probes(stored));
+            assert_eq!(kid().await, b"since then");
+        }
+    }
 }
 
 #[tokio::test]

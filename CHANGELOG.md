@@ -90,6 +90,10 @@ aren't affected.
   the old claims were no longer listed: it took them for gone, reported that all was done, and without the record they
   couldn't be found. The record now stays and is in `skipped`, for one more listing. Run it again once that object is
   gone.
+- **`restore_blobs` with `OnExisting::Refuse` finds a hidden blob before it writes.** One with other contents than the
+  backup's was only noticed when its turn came, with others already written, and one with the same contents failed the
+  call though it needed nothing. The first is now refused with nothing written and the second taken for restored, for
+  one more read of each blob of the backup that isn't listed.
 - **`object_exists` finds a hidden object**, and `Collection::forget_history_version` says `true` for a hidden version
   that it removed. Both said there was none. When the listing doesn't show a key with a `/`, `object_exists` now reads it
   too, on any store: one more `GET` for an absent object, for which the credentials need read access, and an error if

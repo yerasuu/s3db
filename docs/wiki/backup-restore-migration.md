@@ -79,6 +79,10 @@ restore_blobs(
 .await?;
 ```
 
+`restore_blobs` keeps no cursor: run again after a failure, it starts over, and with `OnExisting::Refuse` takes the
+blobs that are there with the contents of the backup for restored, refusing any other. It looks for each blob of the
+backup by its key too (since 0.8.1), as `restore_collection` does.
+
 `delete_backup(backend, id)` deletes everything stored under a backup id.
 
 ## Schema migrations
