@@ -677,6 +677,106 @@ async fn a_rehash_does_not_get_the_generation_of_hidden_entries() {
     assert_eq!(now.generation(), next.generation());
 }
 
+/// Stores the entries of `old` as they are there, and clears them from `new`, a hashed index that
+/// has them all, while an object created at `above` once the first of them was cleared hides the
+/// rest. Returns how many are left.
+async fn clear_while_hidden(old: &[(&str, &str)], above: &str, passes_by: bool) -> usize {
+    let cipher = &cipher();
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let s3 = s3.as_ref();
+    let hasher = IndexHasher::get_or_create(s3, cipher).await.unwrap();
+    let plain = MultiIndex::new("users.index", "team", Segment::Raw);
+    let hashed = MultiIndex::new("users.index", "team", Segment::Hashed(hasher));
+    let mut keys = Vec::new();
+    for (value, member) in old {
+        plain.add_member(s3, cipher, value, member).await.unwrap();
+        hashed.add_member(s3, cipher, value, member).await.unwrap();
+        keys.push(plain.entry_key(value, member).unwrap());
+    }
+    keys.sort();
+    // Asked for already, so that the next listing is of the index.
+    assert!(s3.hides_nested_keys().await.unwrap());
+    fake.next(&format!("PUT {}", keys[0]), Mishap::WriteAt(above.to_string()));
+    if passes_by {
+        // The one of the next page, and then it is gone.
+        let next = ("GET ".to_string(), Mishap::Nothing);
+        let gone = ("GET ".to_string(), Mishap::VanishAt(above.to_string()));
+        fake.next(&format!("GET {}", keys[0]), Mishap::Then(vec![next, gone]));
+    }
+    let clear = async || hashed.clear_unhashed(s3, cipher, Segment::Raw, old[0].0).await.unwrap();
+    let report = clear().await;
+    assert!(fake.mishaps.lock().unwrap().is_empty(), "{above}");
+    let mut left = 0;
+    for key in &keys {
+        left += usize::from(s3.get(key).await.unwrap().1.is_some());
+    }
+    assert!(!report.is_complete(), "{above}: {left} left, {report:?}");
+    assert!(report.unconfirmed > 0, "{above}: {report:?}");
+
+    s3.delete(above).await.unwrap().ensure_complete().unwrap();
+    let report = clear().await;
+    assert!(report.is_complete(), "{above}: {report:?}");
+    for key in &keys {
+        assert_eq!(s3.get(key).await.unwrap().1, None, "{key}");
+    }
+    // Pages with nothing but markers aren't taken for hidden entries.
+    let report = clear().await;
+    assert!(report.is_complete() && report.checked == 0, "{above}: {report:?}");
+    assert!(
+        !fake.keys().iter().any(|key| key.contains("witness")),
+        "{:?}",
+        fake.keys()
+    );
+    left
+}
+
+#[tokio::test]
+async fn an_index_is_not_cleared_while_old_entries_became_hidden() {
+    let one = [("a", "1"), ("a", "2"), ("a", "3"), ("a", "4"), ("a", "5"), ("a", "6")];
+    // The rest of a value's members, with those of another one after them.
+    let two = [&one[..], &[("b", "1"), ("b", "2"), ("b", "3")]].concat();
+    // `a-b/` sorts between `a` and `a/`.
+    let between = [
+        ("a-b", "1"),
+        ("a-b", "2"),
+        ("a-b", "3"),
+        ("a", "1"),
+        ("a", "2"),
+        ("c", "1"),
+    ];
+    for passes_by in [false, true] {
+        assert!(clear_while_hidden(&one, "users.index/team", passes_by).await > 0);
+        assert!(clear_while_hidden(&two, "users.index/team/a", passes_by).await > 0);
+        assert!(clear_while_hidden(&between, "users.index/team/a", passes_by).await > 0);
+    }
+}
+
+/// The same with unique values, which have no directories.
+#[tokio::test]
+async fn a_unique_index_is_not_cleared_while_old_entries_became_hidden() {
+    let cipher = &cipher();
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let s3 = s3.as_ref();
+    let hasher = IndexHasher::get_or_create(s3, cipher).await.unwrap();
+    let old = SecondaryIndex::new("users.index", "email", Segment::Raw);
+    let new = SecondaryIndex::new("users.index", "email", Segment::Hashed(hasher));
+    for value in ["so.a", "so.b", "so.c", "so.d", "so.e"] {
+        assert!(old.claim_once(s3, cipher, value, &1u32).await.unwrap());
+        assert!(new.claim_once(s3, cipher, value, &1u32).await.unwrap());
+    }
+    let above = "users.index/email";
+    let first = old.key("so.a").unwrap();
+    fake.next(&format!("PUT {first}"), Mishap::WriteAt(above.to_string()));
+    let report = new.clear_unhashed(s3, cipher, Segment::Raw, "so.a").await.unwrap();
+    assert_eq!(old.resolve::<u32>(s3, cipher, "so.e").await.unwrap().0, Some(1));
+    assert!(!report.is_complete() && report.unconfirmed == 1, "{report:?}");
+
+    s3.delete(above).await.unwrap().ensure_complete().unwrap();
+    let report = new.clear_unhashed(s3, cipher, Segment::Raw, "so.a").await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(old.resolve::<u32>(s3, cipher, "so.e").await.unwrap().0, None);
+}
+
 /// Three entries of an earlier secret that hold the same and don't say their value, all but
 /// the first of them in the index in use too. Returns their keys, in order, and the object
 /// that hides the last one.

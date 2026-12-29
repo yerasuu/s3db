@@ -229,7 +229,7 @@ async fn list_to_witness(
         for (key, _size) in page.entries {
             if key == witness {
                 is_whole = true;
-            } else {
+            } else if !is_witness(&key) {
                 keys.push(key);
             }
         }

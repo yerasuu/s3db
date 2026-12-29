@@ -15,6 +15,7 @@
     that version.
 - **A deadline that no sweep can finish says how to change it.** If the copy did say that a sweep had begun deleting
   the entry, those calls failed with `ErrorKind::Conflict` however often they were tried. They now fail as above.
+
 ### Indexes on MinIO
 
 - **`ShardedIndex::complete_rebalance` no longer ends a rebalance with claims left behind.** With an object at exactly
@@ -30,6 +31,9 @@
   and its values could be claimed again. As one that really never was looks the same, new claims and `begin_rebalance`,
   `rehash` and `clear_unhashed` are `ErrorKind::Refused` in both until the object is deleted; what is claimed can
   still be resolved and released. The first call on an index that lists nothing yet makes a few more requests.
+- **`clear_unhashed` is no longer complete when old entries became hidden while it ran**, in any index: each directory
+  with some that MinIO stopped listing counts in `unconfirmed`. Delete the object above them and run it again. Of a
+  `MultiIndex`, it logs a warning that members such as `a.json/b`, hidden from before, aren't seen.
 - **`IndexHasher::get_or_create` refuses to create a secret in a bucket that already holds objects**
   (`ErrorKind::Refused`), besides its encryption config: hashed entries that MinIO doesn't list may need one that was
   lost, and with another their values could be claimed again. A bucket that has its secret isn't affected. If no index

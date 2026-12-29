@@ -233,15 +233,20 @@ Read each one with the name it has, write it under another, and delete it, all b
 - An entry `par` isn't refused where a `par.json/kid` from an earlier version is, which it hides: that would take a
   listing for each entry created. Look for those at risk, as above, and store them under another name first.
 
-**Known limits**, left for 0.9.0. Each takes an unusual bucket or bad timing; they were found by reading the code and
-have not been reproduced. Until then, on such a store, don't create an object of your own at, or above, a directory of
-an index.
+- **`clear_unhashed` counts in `unconfirmed`** each directory of the index with old entries that the store stopped
+  listing while it ran. Delete the object above them and run it again.
+
+**Known limits.** Each takes an unusual bucket. On such a store, don't create an object of your own at, or above, a
+directory of an index.
 
 - `ShardedIndex::resolve` gives `None`, and no error, for the values of a rebalanced index that lost its epoch record, if
   a deleted object left [a marker](#conditional-deletes) at the index's directory: it reads as absent, and a read
   doesn't write to find out. `claim_once` and `release` do, and fail.
-- `clear_unhashed` of a `SecondaryIndex` or `MultiIndex` can report that it is complete while old entries that became
-  hidden during the run are still there. None is deleted wrongly.
+- `clear_unhashed` doesn't see old entries that were hidden before it began by a member's own key (`a.json/b` next to
+  `a`), for which it logs a warning, or by such a marker at the directory of one value or, without an epoch record, of
+  a shard. It can report that it is complete with those left. None is deleted wrongly.
+- `copy_to_hashed` can report that it is complete, with `checked` at 0, while an object at the index's directory, such as
+  `users.index/email`, hides all of it. Check `checked` before you switch to the hashed index.
 
 Since 0.8.1 these ask for the exact key, so a hidden entry isn't taken for a missing one: `object_exists`,
 `list_deleted_names`, `forget_deleted_history`, and `restore_collection` and `restore_blobs` with `OnExisting::Refuse`.

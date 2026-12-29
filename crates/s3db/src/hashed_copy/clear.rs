@@ -2,7 +2,7 @@
 //! entry at a time and only what the hashed index is seen to have too.
 
 use super::{HashedCopy, PAGE_KEYS, Shape, indexed_value, other_segment};
-use crate::backend::{Backend, Cas};
+use crate::backend::{Backend, Cas, ListPage};
 use crate::cipher::Cipher;
 use crate::collection::MAX_UPDATE_ATTEMPTS;
 use crate::index::Segment;
@@ -28,7 +28,9 @@ pub struct UnhashedClearReport {
     /// Deletes the backend confirmed.
     pub deleted: u64,
     /// Deletes it didn't, and entries left because they changed meanwhile or are
-    /// of a rehash begun meanwhile: those keys may still be there. Run it again.
+    /// of a rehash begun meanwhile: those keys may still be there. Also each directory of the
+    /// index with entries that the store stopped listing meanwhile, as MinIO does once there is an
+    /// object at its key, or what is left of a deleted one. Run it again, without that object.
     pub unconfirmed: u64,
     /// Keys of entries the hashed index doesn't have. Of an earlier secret, also all
     /// those that hold the same as one that doesn't say its value and may be missing: where
@@ -49,7 +51,12 @@ pub struct UnhashedClearReport {
 }
 
 impl UnhashedClearReport {
-    /// `true` when only the hashed names in use are left.
+    /// `true` when only the hashed names in use are left, as far as the store lists them.
+    ///
+    /// Where [`Backend::hides_nested_keys`], as on MinIO, a member of a [`crate::MultiIndex`] below the
+    /// key of another, such as `a.json/b` once there is `a`, was hidden before this began,
+    /// and so is what is below a deleted object that left a marker, see
+    /// [`crate::delete_object_cas`]. Nothing tells of those here; for the first a warning is logged.
     pub fn is_complete(&self) -> bool {
         self.unconfirmed == 0 && self.missing.is_empty() && self.conflicts.is_empty() && self.skipped.is_empty()
     }
@@ -291,6 +298,9 @@ impl<'a> Clear<'a> {
 
     pub(crate) async fn run(&self, known: &[u8]) -> Result<UnhashedClearReport> {
         self.require_known(known).await?;
+        if matches!(self.layout, Layout::Flat(Shape::Memberships)) {
+            warn_if_hidden(self.backend, "clearing this index").await;
+        }
         let mut report = UnhashedClearReport::default();
         let names = self.names().await?;
         let mut earlier = self.clear_plain(names, &mut report).await?;
@@ -440,6 +450,7 @@ impl<'a> Clear<'a> {
         let mut after: Option<String> = None;
         loop {
             let page = self.backend.list_page(&all, after.as_deref(), PAGE_KEYS).await?;
+            report.unconfirmed += self.count_hidden(&all, after.as_deref(), &page).await?;
             for (key, _size) in page.entries {
                 let Some(name) = key.strip_prefix(&all).filter(|_| !key.starts_with(&keep)) else {
                     continue;
@@ -485,6 +496,47 @@ impl<'a> Clear<'a> {
             }
         }
         Ok(earlier)
+    }
+
+    /// In how many directories of `all`, that of the index, there may be entries which `page`, the
+    /// one after `after`, passed over.
+    ///
+    /// Where [`Backend::hides_nested_keys`], an object at a directory hides what is in it. In
+    /// the page that would show it, that object is listed, and reported. One created once the listing had
+    /// gone past its key isn't, and the rest of its directory is missing with no other sign.
+    /// So each directory that could be so, and of which `page` shows nothing, is looked at again.
+    async fn count_hidden(&self, all: &str, after: Option<&str>, page: &ListPage) -> Result<u64> {
+        let mut unseen = Vec::new();
+        // Even with nothing left to clear there is the entry of the known value, or a page before.
+        if page.entries.is_empty() {
+            unseen.push(all.to_string());
+        }
+        let last = page.entries.last().map(|(key, _size)| key.as_str());
+        let passed = after.and_then(|after| Some((after, after.strip_prefix(all)?)));
+        if let Some((after, name)) = passed {
+            let keep = self.segment.directory(self.root, self.kind);
+            // The keys that `after` begins with and that come before the end of their directory: the one
+            // it is in, and also `a` if it is in `a-b/`, which sorts between `a` and `a/`.
+            let ends = name.char_indices().filter(|(end, c)| *end > 0 && *c <= '/');
+            for (end, _) in ends {
+                let directory = format!("{}/", &after[..all.len() + end]);
+                let is_ahead = page.next_after.is_some() && last.is_some_and(|last| last < directory.as_str());
+                let is_shown = page.entries.iter().any(|(key, _size)| key.starts_with(&directory));
+                // What is in the hashed names in use isn't cleared.
+                if !is_ahead && !is_shown && !directory.starts_with(&keep) {
+                    unseen.push(directory);
+                }
+            }
+        }
+        if unseen.is_empty() || matches!(self.backend.hides_nested_keys().await, Ok(false)) {
+            return Ok(0);
+        }
+        let mut hidden = 0;
+        for directory in unseen {
+            let missed = list_whole(self.backend, &directory, after).await?;
+            hidden += u64::from(missed.is_none_or(|keys| !keys.is_empty()));
+        }
+        Ok(hidden)
     }
 
     /// Deletes `key` if the hashed index has the same, or reports it. Compares
