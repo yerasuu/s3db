@@ -380,7 +380,7 @@ async fn losing_a_position_of_the_log_sends_no_head() {
     let new = NewDatabase::new(1, 1);
     let database = Database::open_or_create(Arc::new(backend), cipher, "app", new, Options::default());
     let database = database.await.unwrap();
-    database.create_table("t").await.unwrap();
+    database.create_table("t", Duration::from_secs(60)).await.unwrap();
     let seen = seen.lock().unwrap();
     let sent: Vec<_> = seen[6..]
         .iter()

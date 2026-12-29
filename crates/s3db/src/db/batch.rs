@@ -22,11 +22,12 @@ const MAX_WRITES: usize = 10_000;
 ///
 /// ```
 /// use s3db::db::{Batch, Database};
+/// use std::time::Duration;
 ///
 /// async fn rename(database: &Database, from: &str, to: &str, user: &[u8]) -> anyhow::Result<()> {
 ///     let mut batch = Batch::new();
 ///     batch.delete("users", from).put("users", to, user);
-///     database.commit(batch).await?;
+///     database.commit(batch, Duration::from_secs(10)).await?;
 ///     Ok(())
 /// }
 /// ```

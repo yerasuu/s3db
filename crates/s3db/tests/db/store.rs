@@ -32,12 +32,14 @@ pub enum Fault {
     After(BoxFuture<'static, ()>),
 }
 
-/// What happens to the requests of a process that dies.
+/// What happens to the requests of a process that dies, or whose store does.
 #[derive(Debug, Clone, Copy)]
 pub enum Dying {
     Before,
     /// They are applied, and nobody is there for the reply.
     After,
+    /// The store turns them down, as with a revoked credential.
+    Refused,
 }
 
 #[derive(Default)]
@@ -107,6 +109,15 @@ impl Store {
         self.state.lock().unwrap().dies = Some((first, dying));
     }
 
+    /// All of them fail from now on.
+    pub fn go_down(&self, how: Dying) {
+        self.die_at(0, how);
+    }
+
+    pub fn come_back(&self) {
+        self.state.lock().unwrap().dies = None;
+    }
+
     pub fn requests(&self) -> usize {
         self.state.lock().unwrap().requests
     }
@@ -129,6 +140,7 @@ impl Store {
         match state.dies {
             Some((first, Dying::Before)) if state.requests >= first => Some(Fault::Fail),
             Some((first, Dying::After)) if state.requests >= first => Some(Fault::LandThenFail),
+            Some((first, Dying::Refused)) if state.requests >= first => Some(Fault::Refuse),
             _ => hit.map(|index| state.faults.remove(index).2),
         }
     }

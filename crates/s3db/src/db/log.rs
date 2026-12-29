@@ -7,7 +7,7 @@ use super::record::{Opened, is_remnant};
 use super::state::Shared;
 use crate::backend::Backend;
 use crate::cipher::Cipher;
-use crate::error::{check, fail};
+use crate::error::check;
 use anyhow::Result;
 use std::sync::Arc;
 
@@ -49,6 +49,25 @@ impl Log {
         Ok(())
     }
 
+    /// [`Self::follow`], but no further than the position `lsn`.
+    pub(super) async fn follow_to(&self, lsn: u64) -> Result<()> {
+        while self.state.applied() < lsn && self.advance().await? {}
+        Ok(())
+    }
+
+    /// The identifier of the record at the position `lsn`, if there is one.
+    pub(super) async fn id_at(&self, lsn: u64) -> Result<Option<Id>> {
+        let key = self.root.log(lsn);
+        let (stored, etag) = insist(&key, || self.backend.get_uncached(&key)).await?;
+        if etag.is_none() {
+            return Ok(None);
+        }
+        check_not_trimmed(&key, &stored)?;
+        Opened::new(&key, &stored, &self.cipher)?
+            .id_at(self.database, lsn)
+            .map(Some)
+    }
+
     /// Applies the next record, if there is one.
     async fn advance(&self) -> Result<bool> {
         let lsn = self.state.applied() + 1;
@@ -58,12 +77,7 @@ impl Log {
         if etag.is_none() {
             return Ok(false);
         }
-        if is_remnant(&stored) {
-            fail!(
-                Config,
-                "{key} was trimmed, and this version of s3db can't start from a checkpoint: use a newer one"
-            );
-        }
+        check_not_trimmed(&key, &stored)?;
         let opened = Opened::new(&key, &stored, &self.cipher)?;
         self.apply(&key, &opened, lsn, &stored)?;
         Ok(true)
@@ -73,4 +87,13 @@ impl Log {
         let record = opened.record(self.database, lsn)?;
         self.state.apply(key, record, Digest::of(stored))
     }
+}
+
+fn check_not_trimmed(key: &str, stored: &[u8]) -> Result<()> {
+    check!(
+        Config,
+        !is_remnant(stored),
+        "{key} was trimmed, and this version of s3db can't start from a checkpoint: use a newer one"
+    );
+    Ok(())
 }

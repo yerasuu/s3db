@@ -34,13 +34,16 @@
   chooses.
 - **Tables of rows, with keys and values of any bytes.** `Database::create_table` creates one, and `Database::commit`
   writes a `Batch` of puts and deletes, whole or not at all, and returns its `Version` once it is stored for good. The
-  commits of a handle keep the order they were asked in, and several processes can write at once. An error other than
-  `ErrorKind::Unconfirmed` means that nothing was written, nor will be.
+  commits of a handle keep the order they were asked in, and several processes can write at once.
+- **A commit ends stored, not stored, or not known, and it says which.** `commit` and `create_table` take a timeout.
+  An error other than `ErrorKind::Unconfirmed` means that nothing was written, nor will be; if the store couldn't be
+  reached in time, it is the new `ErrorKind::Unavailable`. With `Unconfirmed` the error has a `db::Unknown`, and
+  `Database::settle` finds out whether it was stored, from any process: `Unknown::new` builds it again from its `lsn` and
+  `record`. A handle works again as soon as the store does.
 - **Reads are of a `Snapshot`**, which never changes: `Database::snapshot` is what the handle knows, without any
   request, and `Database::latest` has every commit confirmed before the call. `Snapshot::get` returns a `Row`, with its
   value and the version that wrote it.
-- **It is not for real data yet.** A commit has no deadline and waits while the store fails, every row stays in memory,
-  and opening a database reads its whole log.
+- **It is not for real data yet.** Every row stays in memory, and opening a database reads its whole log.
 - **It doesn't work on the `files` engine**, bare or under any decorator of this crate: it fails with
   `ErrorKind::Config`. Move those buckets to `redb` with `s3db-local-migrate`.
 - **`key_rotation::reencrypt` and `Step::ResealOlderFormats` of `compat::apply` refuse a bucket that holds such a
@@ -53,6 +56,12 @@
   the reseal isn't among those asked for, and names the database in `blocked_by`. The recovery steps run as before. On a
   store that hides nested keys, as MinIO does, `apply` also finds one that isn't listed if the reseal is asked for;
   `check` doesn't, since finding out whether a store does that takes writing.
+
+### Retries
+
+- **`RetryBackend::put_cas` tells apart the attempts that the circuit breaker stopped.** A refusal that came after nothing
+  but such attempts was `ErrorKind::Unconfirmed`, though nothing had been sent before it: it is now returned as it is,
+  `Refused` as a rule. A conflict after them no longer reads the key back.
 
 ### Data loss on some S3 servers
 

@@ -68,7 +68,13 @@ pub enum ErrorKind {
     /// The store didn't answer or didn't confirm, so a write or a delete may or
     /// may not have landed; or the request wasn't sent because the store has
     /// been failing (an open circuit breaker). Retry later.
+    ///
+    /// From [`crate::db`] a commit has it only if it may be stored, and
+    /// [`crate::db::Unknown`] in the chain says where to look.
     Unconfirmed,
+    /// The store couldn't be reached in time, and nothing of the write was sent, or can land
+    /// any more. Retry later. Only [`crate::db`] tells it from [`Self::Unconfirmed`].
+    Unavailable,
     /// A limit of this crate on what it holds locally is reached, such as the queue of
     /// [`crate::SpooledBackend::enqueue`]. Nothing was accepted: retry once there is room.
     Overloaded,
@@ -98,6 +104,9 @@ impl ErrorKind {
             }
             if let Some(tagged) = layer.downcast_ref::<Tagged>() {
                 return tagged.kind;
+            }
+            if layer.downcast_ref::<crate::db::Unknown>().is_some() {
+                return ErrorKind::Unconfirmed;
             }
             // A permanent error hides what it wraps from `downcast_ref`, so a
             // class given below it has to be looked for by hand.

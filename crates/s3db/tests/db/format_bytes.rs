@@ -1,7 +1,7 @@
 //! The bytes of a record, both ways: those the crate writes, and what it makes of others that
 //! `docs/s3db-commit-log.md` allows or forbids.
 
-use crate::commit::{read, with_table};
+use crate::commit::{WAIT, read, with_table};
 use crate::log::{Data, Edit, IdempotencyKey, Record, Sst, Txn, append, create_table, key, next, records, sealed, txn};
 use crate::open::{open, stored_id};
 use crate::store::{cipher, put, redb};
@@ -63,7 +63,7 @@ fn client(id: u8) -> IdempotencyKey {
 #[tokio::test]
 async fn a_record_is_stored_as_documented() {
     let (_dir, backend, database) = with_table().await;
-    database.create_table("s").await.unwrap();
+    database.create_table("s", WAIT).await.unwrap();
     let mut batch = Batch::new();
     // Tables go by their identifier and not by their name.
     batch
@@ -71,7 +71,7 @@ async fn a_record_is_stored_as_documented() {
         .put("t", "b", "")
         .put("t", "a", "2")
         .delete("t", "ab");
-    database.commit(batch).await.unwrap();
+    database.commit(batch, WAIT).await.unwrap();
 
     let found = records(backend.as_ref()).await;
     assert_eq!(found[0].edits, [create_table("t")]);
@@ -355,7 +355,7 @@ async fn idempotency_keys_are_remembered_for_the_window() {
         let new = NewDatabase::new(window, 1);
         let opened = Database::open_or_create(Arc::clone(&backend), cipher(), "app/main", new, Options::default());
         let database = opened.await.unwrap();
-        database.create_table("t").await.unwrap();
+        database.create_table("t", WAIT).await.unwrap();
         (dir, backend, database)
     };
     // How far the repetition is, with a window of 3: position 2 is forgotten by position 5.

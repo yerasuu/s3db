@@ -173,6 +173,31 @@ pub(crate) fn is_unexplained_conflict(err: &anyhow::Error) -> bool {
     crate::error::find::<UnexplainedConflict>(err).is_some()
 }
 
+/// The error of a request that the circuit breaker didn't let through. Any other error that
+/// isn't [`is_permanent`] may be of one that was carried out.
+#[derive(Debug)]
+struct Unsent(String);
+
+impl std::fmt::Display for Unsent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unsent {}
+
+/// An error of class [`ErrorKind::Unconfirmed`] that [`is_unsent`] tells from the rest.
+pub(crate) fn unsent(message: String) -> anyhow::Error {
+    ErrorKind::Unconfirmed.tag(anyhow::Error::new(Unsent(message)))
+}
+
+/// `true` if the `put_cas` that ended in `err` sent nothing, so that nothing of it can land.
+/// Only for that method: `RetryBackend` takes the mark off if it isn't so for all of its attempts,
+/// and doesn't for the others.
+pub(crate) fn is_unsent(err: &anyhow::Error) -> bool {
+    crate::error::find::<Unsent>(err).is_some()
+}
+
 /// `true` for an HTTP status a driver already checked that retrying will
 /// never fix: the request itself is at fault (4xx) or asks for something the
 /// server doesn't implement (501) -- as opposed to a timeout (408), a clash

@@ -3,7 +3,7 @@
 use crate::backend::is_permanent;
 use crate::error::ErrorKind;
 use crate::resilience::full_jitter_backoff;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::time::Duration;
 
 pub(super) const MAX_TURNS: u32 = 8;
@@ -11,6 +11,21 @@ const BASE_BACKOFF: Duration = Duration::from_millis(50);
 /// 3.2 s at most: a store that limits the rate needs long waits, and one that is back
 /// shouldn't be left waiting.
 const MAX_DOUBLINGS: u32 = 6;
+
+/// How long a request may take before it counts as one without an answer. The drivers of this
+/// crate have shorter limits, so this is for one that never answers, which would hold every later
+/// commit of the handle.
+const REQUEST_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// On top of it, for the body: a slow upload that is cut short would start again from nothing.
+/// As slow as the S3 driver allows for.
+const MIN_UPLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
+
+/// The answer of `request`, which sends `body_len` bytes.
+pub(super) async fn answered<T>(request: impl Future<Output = Result<T>>, body_len: usize) -> Result<T> {
+    let upload = Duration::from_secs(body_len as u64 / MIN_UPLOAD_BYTES_PER_SEC);
+    let answer = tokio::time::timeout(REQUEST_LIMIT + upload, request).await;
+    answer.context("the store never answered")?
+}
 
 /// Waits before trying again, longer the more waits there were `before`.
 pub(super) async fn pause(before: u32) {

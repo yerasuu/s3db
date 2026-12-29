@@ -3,8 +3,8 @@
 //!
 //! **Under construction, not for real data yet.** Rows are written and read by key. Nothing
 //! moves them out of the log yet, so a handle keeps all of them in memory, and opening a
-//! database reads every commit it ever had. A commit has no deadline: while the store
-//! fails, it waits. The protocol is `docs/s3db-commit-log.md` in the repository.
+//! database reads every commit it ever had. The
+//! protocol is `docs/s3db-commit-log.md` in the repository.
 //!
 //! A database is a root in a bucket: a prefix with everything of it below, next to
 //! whatever else the bucket holds. Nothing else may write or delete there, bucket
@@ -17,6 +17,7 @@
 //! use s3db::db::{Batch, Database, NewDatabase, Options};
 //! use s3db::{Backend, Cipher, LocalBackend, LocalEngine, LocalParams};
 //! use std::sync::Arc;
+//! use std::time::Duration;
 //!
 //! # #[tokio::main]
 //! # async fn main() -> anyhow::Result<()> {
@@ -27,10 +28,11 @@
 //! let new = NewDatabase::new(1_000_000, 100_000);
 //! let database = Database::open_or_create(backend, cipher, "app/main", new, Options::default()).await?;
 //!
-//! database.create_table("users").await?;
+//! let timeout = Duration::from_secs(10);
+//! database.create_table("users", timeout).await?;
 //! let mut batch = Batch::new();
 //! batch.put("users", "ada", "Ada Lovelace").delete("users", "bob");
-//! let version = database.commit(batch).await?;
+//! let version = database.commit(batch, timeout).await?;
 //!
 //! let row = database.snapshot().get("users", "ada").await?.expect("it was just written");
 //! assert_eq!((row.value.as_slice(), row.version), (b"Ada Lovelace".as_slice(), version));
@@ -41,6 +43,7 @@
 mod batch;
 mod bin;
 mod committer;
+mod error;
 mod format;
 mod keys;
 mod log;
@@ -49,8 +52,10 @@ mod presence;
 mod record;
 mod snapshot;
 mod state;
+mod ticket;
 
 pub use batch::Batch;
+pub use error::Unknown;
 pub use snapshot::{Row, Snapshot, Version};
 
 use crate::backend::Backend;
@@ -64,6 +69,7 @@ use log::Log;
 pub(crate) use presence::{refuse_databases, trace_in_key, trace_in_store};
 use state::Shared;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// What is decided when a database is created, and stored in it: every process that opens
 /// it has to go by the same values, so they are not [`Options`].
@@ -203,8 +209,8 @@ impl Database {
     /// # Errors
     ///
     /// `InvalidInput` for the name or the number of tables. The rest, as in [`Self::commit`].
-    pub async fn create_table(&self, name: &str) -> Result<()> {
-        self.0.create_table(name).await
+    pub async fn create_table(&self, name: &str, timeout: Duration) -> Result<()> {
+        self.0.create_table(name, timeout).await
     }
 
     /// Writes all of `batch` or nothing, and returns once it is stored for good.
@@ -213,26 +219,51 @@ impl Database {
     /// these calls are first polled. None overtakes another, not even one that is still
     /// insisting. Those of other handles and processes go in between.
     ///
-    /// **There is no deadline yet**: while the store doesn't answer, this waits, and the
-    /// commits behind it too. Dropping the call before it returns is not an answer either: the
-    /// batch may be stored, or be stored a moment later. It never gets behind a later commit
-    /// of this handle.
+    /// It goes on insisting while the store fails, until `timeout` is over. Dropping the call
+    /// is like that: what wasn't sent yet never is, and what was may be stored. Either way no
+    /// later commit of this handle gets before it.
+    ///
+    /// The writing is done by a task of the runtime that polls the call. If that one is shut down,
+    /// the calls that wait from another one end with an error, and the handle still works.
     ///
     /// # Errors
     ///
-    /// With `Unconfirmed` the batch may be stored, or be stored a moment later. **With any other
-    /// nothing of it is stored, and never will be.** [`ErrorKind`](crate::ErrorKind):
+    /// With `Unconfirmed` the batch may be stored, or be stored a moment later: the error has an
+    /// [`Unknown`], for [`Self::settle`]. **With any other nothing of it is stored, and never
+    /// will be.** None of them stays with the handle. [`ErrorKind`](crate::ErrorKind):
     ///
     /// - `InvalidInput`: `batch` is empty or breaks one of the limits of [`Batch`].
     /// - `NotFound`: there is no table of that name.
+    /// - `Unavailable`: `timeout` was over, or the store kept failing, before anything was sent.
+    ///   Also if the circuit breaker of [`crate::ThrottledBackend`] is open.
     /// - `Refused`: the store turned it down.
     /// - `Config`: a newer version of this crate writes to the database.
     /// - `Corrupt`: the log can't be read, by damage.
-    /// - `Unconfirmed`: the store turned a request down after another one without an answer, or
-    ///   what is stored in its place can't be read. Also if the log couldn't be read to look for
-    ///   a table that this handle doesn't know.
-    pub async fn commit(&self, batch: Batch) -> Result<Version> {
-        self.0.commit(batch).await
+    /// - `Unconfirmed`: `timeout` was over with a request on its way, the store turned one down
+    ///   after another without an answer, or what is stored in its place can't be read.
+    pub async fn commit(&self, batch: Batch, timeout: Duration) -> Result<Version> {
+        self.0.commit(batch, timeout).await
+    }
+
+    /// Whether the commit that ended in `unknown` is stored: `true` if it is, for good, and
+    /// `false` if it isn't and never will be. Any handle on the same database can tell, of
+    /// whatever process.
+    ///
+    /// If nothing is in its position yet, this puts a record without changes there, so that it
+    /// can't arrive any more. If it was this handle that sent it, and couldn't find out, it is
+    /// sent again instead, and ends stored unless somebody else gets there first.
+    ///
+    /// # Errors
+    ///
+    /// **None of them says that it isn't stored.** [`ErrorKind`](crate::ErrorKind):
+    ///
+    /// - `Unconfirmed`: it still isn't known, for whatever reason, which the text has. The error
+    ///   has the same [`Unknown`] again.
+    /// - `Corrupt`: the log ends before that position. It lost records, or `unknown` is of
+    ///   another database.
+    /// - `InvalidInput`: no log has that position.
+    pub async fn settle(&self, unknown: &Unknown, timeout: Duration) -> Result<bool> {
+        self.0.settle(*unknown, timeout).await
     }
 
     /// The database as this handle knows it: with every commit that it has confirmed, and those
@@ -243,6 +274,9 @@ impl Database {
     }
 
     /// The database with every commit that anybody had confirmed when this was called.
+    ///
+    /// It reads up to the end of the log, which takes as long as others write faster than it
+    /// reads. Dropping it halfway is fine, and [`Self::snapshot`] has what was read until then.
     ///
     /// # Errors
     ///

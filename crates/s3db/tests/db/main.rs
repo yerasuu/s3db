@@ -8,6 +8,7 @@ mod format_bytes;
 mod log;
 mod open;
 mod open_faults;
+mod outcomes;
 mod read;
 mod rotation;
 mod store;

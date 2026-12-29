@@ -6,6 +6,10 @@ use crate::store::{Store, objects, redb};
 use s3db::db::{Batch, Database, Snapshot, Version};
 use s3db::{Backend, ErrorKind};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// Longer than any test takes, also those that make a commit insist for long with the clock paused.
+pub const WAIT: Duration = Duration::from_secs(600);
 
 pub fn one(table: &str, key: &str, value: &str) -> Batch {
     let mut batch = Batch::new();
@@ -23,14 +27,14 @@ pub async fn with_table() -> (tempfile::TempDir, Arc<dyn Backend>, Database) {
     let dir = tempfile::tempdir().unwrap();
     let backend = redb(dir.path());
     let database = create(Arc::clone(&backend)).await.unwrap();
-    database.create_table("t").await.unwrap();
+    database.create_table("t", WAIT).await.unwrap();
     (dir, backend, database)
 }
 
 #[tokio::test]
 async fn what_is_committed_is_read_back_also_after_reopening() {
     let (_dir, backend, database) = with_table().await;
-    database.create_table("T").await.unwrap();
+    database.create_table("T", WAIT).await.unwrap();
     let mut batch = Batch::new();
     batch
         .put("t", "kept", "first")
@@ -38,7 +42,7 @@ async fn what_is_committed_is_read_back_also_after_reopening() {
         .put("t", "gone", "x")
         .put("T", "kept", "in the other table")
         .put("t", [0, 255], [255, 0]);
-    let first = database.commit(batch).await.unwrap();
+    let first = database.commit(batch, WAIT).await.unwrap();
     let mut batch = Batch::new();
     batch
         .delete("t", "gone")
@@ -48,7 +52,7 @@ async fn what_is_committed_is_read_back_also_after_reopening() {
         .put("t", "back", "yes")
         .delete("t", "never there");
     assert_eq!(batch.len(), 4);
-    let second = database.commit(batch).await.unwrap();
+    let second = database.commit(batch, WAIT).await.unwrap();
     assert_eq!((first.lsn(), first.index(), second.lsn(), second.index()), (3, 0, 4, 0));
     assert!(first < second);
 
@@ -80,10 +84,10 @@ async fn a_snapshot_does_not_change_while_others_write() {
         if round == 3 {
             batch.delete("t", "k");
         }
-        writer.commit(batch).await.unwrap();
+        writer.commit(batch, WAIT).await.unwrap();
         taken.push(database.latest().await.unwrap());
     }
-    database.create_table("later").await.unwrap();
+    database.create_table("later", WAIT).await.unwrap();
     // Dropping one must not take what the others read.
     drop(taken.remove(3));
     let mut seen = Vec::new();
@@ -104,8 +108,8 @@ async fn handles_that_alternate_leave_no_gap() {
     let mut versions = Vec::new();
     for round in 0..10 {
         let key = round.to_string();
-        versions.push(database.commit(one("t", &key, "a")).await.unwrap().lsn());
-        versions.push(other.commit(one("t", &key, "b")).await.unwrap().lsn());
+        versions.push(database.commit(one("t", &key, "a"), WAIT).await.unwrap().lsn());
+        versions.push(other.commit(one("t", &key, "b"), WAIT).await.unwrap().lsn());
     }
     assert_eq!(versions, (2..=21).collect::<Vec<u64>>());
     assert_eq!(records(backend.as_ref()).await.len(), 21);
@@ -124,7 +128,7 @@ async fn handles_that_write_at_once_lose_nothing() {
             let mut committed = Vec::new();
             for round in 0..15 {
                 let key = format!("{writer}-{round}");
-                let version = database.commit(one("t", &key, &key)).await.unwrap();
+                let version = database.commit(one("t", &key, &key), WAIT).await.unwrap();
                 committed.push((key, version));
             }
             committed
@@ -145,16 +149,16 @@ async fn handles_that_write_at_once_lose_nothing() {
 async fn the_commits_of_a_handle_keep_the_order_they_were_asked_in() {
     let (_dir, backend, database) = with_table().await;
     let other = open(Arc::clone(&backend)).await.unwrap();
-    other.create_table("new").await.unwrap();
+    other.create_table("new", WAIT).await.unwrap();
     let rival = tokio::spawn(async move {
         for _ in 0..30 {
-            other.commit(one("t", "rival", "x")).await.unwrap();
+            other.commit(one("t", "rival", "x"), WAIT).await.unwrap();
         }
     });
     let commits = (0..30).map(|number| {
         let table = if number % 7 == 0 { "new" } else { "t" };
         let (database, batch) = (database.clone(), one(table, "last", &number.to_string()));
-        async move { database.commit(batch).await.unwrap() }
+        async move { database.commit(batch, WAIT).await.unwrap() }
     });
     let versions = futures::future::join_all(commits).await;
     rival.await.unwrap();
@@ -168,18 +172,18 @@ async fn the_commits_of_a_handle_keep_the_order_they_were_asked_in() {
 async fn a_table_of_another_process_is_found_by_its_name() {
     let (_dir, backend, database) = with_table().await;
     let other = open(Arc::clone(&backend)).await.unwrap();
-    other.create_table("theirs").await.unwrap();
-    let version = database.commit(one("theirs", "k", "v")).await.unwrap();
+    other.create_table("theirs", WAIT).await.unwrap();
+    let version = database.commit(one("theirs", "k", "v"), WAIT).await.unwrap();
     assert_eq!(version.lsn(), 3);
 
     let before = objects(backend.as_ref()).await;
     let mut batch = one("t", "k", "v");
     batch.put("nobody's", "k", "v");
-    let invalid = database.commit(batch).await.unwrap_err();
+    let invalid = database.commit(batch, WAIT).await.unwrap_err();
     assert_eq!(ErrorKind::of(&invalid), ErrorKind::InvalidInput);
     let mut batch = one("t", "k", "v");
     batch.put("nobodys", "k", "v");
-    let unknown = database.commit(batch).await.unwrap_err();
+    let unknown = database.commit(batch, WAIT).await.unwrap_err();
     assert_eq!(ErrorKind::of(&unknown), ErrorKind::NotFound, "{unknown:#}");
     assert_eq!(
         objects(backend.as_ref()).await,
@@ -192,11 +196,11 @@ async fn a_table_of_another_process_is_found_by_its_name() {
 async fn creating_a_table_that_exists_writes_nothing() {
     let (_dir, backend, database) = with_table().await;
     let other = open(Arc::clone(&backend)).await.unwrap();
-    other.create_table("theirs").await.unwrap();
+    other.create_table("theirs", WAIT).await.unwrap();
     // The first time it finds out by losing the position.
     for _ in 0..2 {
-        database.create_table("theirs").await.unwrap();
-        database.create_table("t").await.unwrap();
+        database.create_table("theirs", WAIT).await.unwrap();
+        database.create_table("t", WAIT).await.unwrap();
     }
     let edits: Vec<Edit> = records(backend.as_ref())
         .await
@@ -205,7 +209,8 @@ async fn creating_a_table_that_exists_writes_nothing() {
         .collect();
     assert_eq!(edits, [create_table("t"), create_table("theirs")]);
 
-    let created = futures::future::join_all([&database, &other, &database, &other].map(|d| d.create_table("both")));
+    let created =
+        futures::future::join_all([&database, &other, &database, &other].map(|d| d.create_table("both", WAIT)));
     created.await.into_iter().for_each(Result::unwrap);
     assert_eq!(records(backend.as_ref()).await.len(), 3);
 }
@@ -240,28 +245,28 @@ async fn the_limits_are_checked_before_any_request() {
         ("long table", one(&long_name, "k", "v")),
         ("table", one("a/b", "k", "v")),
     ] {
-        let error = database.commit(batch).await.unwrap_err();
+        let error = database.commit(batch, WAIT).await.unwrap_err();
         assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{what}: {error:#}");
     }
     for name in ["", ".", "a b", "ñ", "a\n", &long_name] {
-        let error = database.create_table(name).await.unwrap_err();
+        let error = database.create_table(name, WAIT).await.unwrap_err();
         assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{name:?}");
     }
     assert_eq!(store.requests(), requests);
 
-    database.create_table(&longest).await.unwrap();
+    database.create_table(&longest, WAIT).await.unwrap();
     let mut most = Batch::new();
     for number in 0..10_000_u32 {
         most.put(&longest, number.to_be_bytes(), "");
     }
-    database.commit(most).await.unwrap();
+    database.commit(most, WAIT).await.unwrap();
     let mut biggest = Batch::new();
     for number in 0..15_u8 {
         biggest.put("t", [number], vec![number; 1024 * 1024]);
     }
     // What is left once the keys are counted.
     biggest.put("t", vec![15; 1024], vec![15; 1024 * 1024 - 1024 - 15]);
-    database.commit(biggest).await.unwrap();
+    database.commit(biggest, WAIT).await.unwrap();
     let snapshot = open(backend).await.unwrap().snapshot();
     assert_eq!(
         snapshot.get("t", [14]).await.unwrap().unwrap().value,
@@ -274,11 +279,11 @@ async fn a_database_has_a_limit_of_tables() {
     let (_dir, backend, database) = with_table().await;
     let edits = (1..4095).map(|number| create_table(&format!("t{number}"))).collect();
     append(backend.as_ref(), Vec::new(), edits).await;
-    database.create_table("the_last").await.unwrap();
-    let error = database.create_table("one_more").await.unwrap_err();
+    database.create_table("the_last", WAIT).await.unwrap();
+    let error = database.create_table("one_more", WAIT).await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::InvalidInput, "{error:#}");
-    database.create_table("t4094").await.unwrap();
-    database.commit(one("the_last", "k", "v")).await.unwrap();
+    database.create_table("t4094", WAIT).await.unwrap();
+    database.commit(one("the_last", "k", "v"), WAIT).await.unwrap();
     assert_eq!(
         records(backend.as_ref()).await.last().unwrap().txns[0].writes[0].0,
         4096
@@ -290,11 +295,14 @@ async fn neither_keys_nor_values_are_shown() {
     let (_dir, _, database) = with_table().await;
     let batch = one("t", "secret-key", "secret-value");
     let mut shown = format!("{batch:?}");
-    database.commit(batch).await.unwrap();
+    database.commit(batch, WAIT).await.unwrap();
     let snapshot = database.snapshot();
     let row = snapshot.get("t", "secret-key").await.unwrap();
     shown += &format!("{database:?} {snapshot:?} {row:?}");
-    let long = database.commit(one("t", &"secret".repeat(200), "v")).await.unwrap_err();
+    let long = database
+        .commit(one("t", &"secret".repeat(200), "v"), WAIT)
+        .await
+        .unwrap_err();
     shown += &format!("{long:?} {long:#}");
     assert!(!shown.contains("secret"), "{shown}");
 }

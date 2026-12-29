@@ -247,6 +247,7 @@ impl Backend for Failing {
             "users/missing.json" => ErrorKind::NotFound,
             "users/conflict.json" => ErrorKind::Conflict,
             "users/unconfirmed.json" => ErrorKind::Unconfirmed,
+            "users/unavailable.json" => ErrorKind::Unavailable,
             "users/corrupt.json" => ErrorKind::Corrupt,
             _ => return self.0.get(key).await,
         };
@@ -293,6 +294,7 @@ async fn the_class_of_a_failure_picks_the_status_and_nothing_else_leaks() {
         ("missing", "404"),
         ("conflict", "409"),
         ("unconfirmed", "503"),
+        ("unavailable", "503"),
         ("corrupt", "500"),
     ] {
         let response = get(addr, &format!("/collections/users/{name}"), Some("localhost")).await;

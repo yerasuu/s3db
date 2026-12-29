@@ -54,10 +54,11 @@
 //! [`build_resilient_backend`] returns -- its own invalidation needs to see
 //! the result of a write after retry/throttle have already run, not before.
 
-use crate::backend::{Backend, Cas, DeleteOutcome, UnexplainedConflict, is_refused, retrying, watch_delete};
+use crate::backend::{
+    Backend, Cas, DeleteOutcome, UnexplainedConflict, is_refused, is_unsent, retrying, unsent, watch_delete,
+};
 use crate::cache::{CacheConfig, CachedBackend};
 use crate::metrics::SharedMetrics;
-use anyhow::Context as _;
 use anyhow::Result;
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -618,12 +619,15 @@ impl RetryBackend {
     /// [`crate::ErrorKind::Unconfirmed`], even with the key as it was before: a
     /// request without an answer may still be on its way. Except when the store can
     /// never hold the key or the value, which goes for every attempt.
+    ///
+    /// An attempt that the circuit breaker didn't let through can't have landed, so it doesn't
+    /// count as an earlier one.
     async fn run_put_cas(&self, key: &str, body: Vec<u8>, expected_etag: Option<&str>) -> Result<Cas> {
         let mut attempt = 0;
-        let mut retried_after_failure = false;
+        let mut may_have_landed = false;
         loop {
             match self.inner.put_cas(key, body.clone(), expected_etag).await {
-                Ok(Cas::Conflict) if retried_after_failure => {
+                Ok(Cas::Conflict) if may_have_landed => {
                     // The confirming read matters more here than an
                     // ordinary request: a transient failure on it must not
                     // be mistaken for "no, this wasn't my own write" -- it
@@ -643,7 +647,7 @@ impl RetryBackend {
                     };
                 }
                 Ok(value) => return Ok(value),
-                Err(err) if retried_after_failure && is_final(&err) && !is_refused(&err) => {
+                Err(err) if may_have_landed && is_final(&err) && !is_refused(&err) => {
                     let what = format!("the write to {key}");
                     return match self.confirm_own_write(key, &body).await {
                         Ok(true) => Ok(Cas::Ok),
@@ -655,9 +659,13 @@ impl RetryBackend {
                     };
                 }
                 Err(err) if is_final(&err) => return Err(err),
+                // It is of the last attempt alone, like a refusal.
+                Err(err) if attempt >= self.max_retries && may_have_landed && is_unsent(&err) => {
+                    return Err(in_doubt(&format!("the write to {key}"), &err));
+                }
                 Err(err) if attempt >= self.max_retries => return Err(err),
-                Err(_) => {
-                    retried_after_failure = true;
+                Err(err) => {
+                    may_have_landed |= !is_unsent(&err);
                     tokio::time::sleep(self.backoff_for(attempt)).await;
                     attempt += 1;
                 }
@@ -1065,15 +1073,12 @@ impl Lane {
 
     /// [`CircuitBreaker::admit`], with the error an open breaker fails with.
     fn admit(&self) -> Result<Admission<'_>> {
-        self.breaker
-            .admit()
-            .with_context(|| {
-                format!(
-                    "circuit breaker open for {}: too many recent failures, failing fast",
-                    self.name
-                )
-            })
-            .map_err(|e| crate::error::ErrorKind::Unconfirmed.tag(e))
+        self.breaker.admit().ok_or_else(|| {
+            unsent(format!(
+                "circuit breaker open for {}: too many recent failures, failing fast",
+                self.name
+            ))
+        })
     }
 }
 

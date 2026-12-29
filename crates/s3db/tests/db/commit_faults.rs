@@ -2,7 +2,7 @@
 //! once, or with an error that says what is known. The clock is paused, so that the waits
 //! between attempts take no time.
 
-use crate::commit::{one, read, with_table};
+use crate::commit::{WAIT, one, read, with_table};
 use crate::log::{key, records};
 use crate::open::{create, open};
 use crate::store::{Dying, Fault, Op, Store, redb};
@@ -22,7 +22,7 @@ fn retried(inner: Arc<dyn Backend>) -> Arc<dyn Backend> {
 }
 
 /// A database with the table `t`, and a handle on it through a store that fails when told.
-async fn through_store() -> (tempfile::TempDir, Arc<dyn Backend>, Arc<Store>, Database) {
+pub async fn through_store() -> (tempfile::TempDir, Arc<dyn Backend>, Arc<Store>, Database) {
     let (dir, backend, _) = with_table().await;
     let store = Store::over(&backend);
     let database = open(store.clone()).await.unwrap();
@@ -30,11 +30,11 @@ async fn through_store() -> (tempfile::TempDir, Arc<dyn Backend>, Arc<Store>, Da
 }
 
 /// Commits `value` through another handle.
-fn rival(backend: &Arc<dyn Backend>, value: &'static str) -> Fault {
+pub fn rival(backend: &Arc<dyn Backend>, value: &'static str) -> Fault {
     let backend = Arc::clone(backend);
     Fault::After(Box::pin(async move {
         let database = open(backend).await.unwrap();
-        database.commit(one("t", "rival", value)).await.unwrap();
+        database.commit(one("t", "rival", value), WAIT).await.unwrap();
     }))
 }
 
@@ -79,10 +79,10 @@ async fn a_commit_is_applied_once_whatever_happens_to_its_requests() {
             for (op, fault) in faults(&backend) {
                 store.next(op, &key(2), fault);
             }
-            let version = database.commit(one("t", "k", "v")).await.unwrap();
+            let version = database.commit(one("t", "k", "v"), WAIT).await.unwrap();
             assert_eq!(version.lsn(), expected, "{name}, {what}");
             assert!(!store.has_faults(), "{name}, {what}");
-            database.commit(one("t", "next", "v")).await.unwrap();
+            database.commit(one("t", "next", "v"), WAIT).await.unwrap();
 
             let records = records(backend.as_ref()).await;
             let writes = records
@@ -108,7 +108,7 @@ async fn a_position_taken_between_the_write_and_the_look_is_lost() {
     let (_dir, backend, store, database) = through_store().await;
     store.next(Op::Put, &key(2), Fault::Fail);
     store.next(Op::Get, &key(2), rival(&backend, "a"));
-    assert_eq!(database.commit(one("t", "k", "v")).await.unwrap().lsn(), 3);
+    assert_eq!(database.commit(one("t", "k", "v"), WAIT).await.unwrap().lsn(), 3);
     assert!(!store.has_faults());
     assert_eq!(read(&database.snapshot(), "t", "rival").await.unwrap(), "a");
 }
@@ -118,9 +118,9 @@ async fn creating_a_table_survives_the_same() {
     for fault in [Fault::Fail, Fault::LandThenFail, Fault::Twice] {
         let (_dir, backend, store, database) = through_store().await;
         store.next(Op::Put, &key(2), fault);
-        database.create_table("users").await.unwrap();
+        database.create_table("users", WAIT).await.unwrap();
         assert_eq!(records(backend.as_ref()).await.len(), 2);
-        assert_eq!(database.commit(one("users", "k", "v")).await.unwrap().lsn(), 3);
+        assert_eq!(database.commit(one("users", "k", "v"), WAIT).await.unwrap().lsn(), 3);
     }
 }
 
@@ -128,7 +128,7 @@ async fn creating_a_table_survives_the_same() {
 async fn a_refused_commit_is_not_written_and_the_next_one_is() {
     let (_dir, backend, store, database) = through_store().await;
     store.next(Op::Put, &key(2), Fault::Refuse);
-    let error = database.commit(one("t", "k", "refused")).await.unwrap_err();
+    let error = database.commit(one("t", "k", "refused"), WAIT).await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
     assert_eq!(records(backend.as_ref()).await.len(), 1);
 
@@ -136,10 +136,10 @@ async fn a_refused_commit_is_not_written_and_the_next_one_is() {
     store.next(Op::Put, &key(2), Fault::Fail);
     store.next(Op::Put, &key(2), rival(&backend, "a"));
     store.next(Op::Put, &key(3), Fault::Refuse);
-    let error = database.commit(one("t", "k", "refused")).await.unwrap_err();
+    let error = database.commit(one("t", "k", "refused"), WAIT).await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Refused, "{error:#}");
 
-    assert_eq!(database.commit(one("t", "k", "v")).await.unwrap().lsn(), 3);
+    assert_eq!(database.commit(one("t", "k", "v"), WAIT).await.unwrap().lsn(), 3);
     assert_eq!(read(&database.snapshot(), "t", "k").await.unwrap(), "v");
 }
 
@@ -172,37 +172,46 @@ async fn a_refusal_after_an_unanswered_request_leaves_the_commit_in_doubt() {
         for (op, fault) in faults() {
             store.next(op, &key(2), fault);
         }
-        let error = database.commit(one("t", "k", "in doubt")).await.unwrap_err();
+        let error = database.commit(one("t", "k", "in doubt"), WAIT).await.unwrap_err();
         assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{what}: {error:#}");
         assert!(!s3db::backend::is_permanent(&error), "{what}");
         assert!(!store.has_faults(), "{what}");
 
-        // The handle goes on, and what landed goes before what comes next.
-        let next = database.commit(one("t", "next", "v")).await.unwrap();
-        assert_eq!(next.lsn(), if landed { 3 } else { 2 }, "{what}");
-        let found = read(&database.snapshot(), "t", "k").await;
-        assert_eq!(found.is_some(), landed, "{what}");
-        assert_eq!(records(backend.as_ref()).await.len(), if landed { 3 } else { 2 });
+        assert_eq!(
+            records(backend.as_ref()).await.len(),
+            if landed { 2 } else { 1 },
+            "{what}"
+        );
+
+        // The handle goes on, and never puts another record where that one may be.
+        let next = database.commit(one("t", "next", "v"), WAIT).await.unwrap();
+        assert_eq!(next.lsn(), 3, "{what}");
+        assert_eq!(
+            read(&database.snapshot(), "t", "k").await.unwrap(),
+            "in doubt",
+            "{what}"
+        );
+        assert_eq!(records(backend.as_ref()).await.len(), 3);
     }
 }
 
-/// It can only be where it was sent to: before the next commit of the handle, or nowhere.
+/// It can only be where it was sent to, which is before the next commit of the handle.
 #[tokio::test(start_paused = true)]
 async fn a_request_that_arrives_late_never_goes_over_a_later_commit() {
     for before_the_next in [true, false] {
         let (_dir, backend, store, database) = through_store().await;
         store.next(Op::Put, &key(2), Fault::Strand);
         store.next(Op::Get, &key(2), Fault::Refuse);
-        let error = database.commit(one("t", "k", "old")).await.unwrap_err();
+        let error = database.commit(one("t", "k", "old"), WAIT).await.unwrap_err();
         assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{error:#}");
         if before_the_next {
             assert_eq!(store.land_late().await, Cas::Ok);
         }
-        let next = database.commit(one("t", "k", "new")).await.unwrap();
+        let next = database.commit(one("t", "k", "new"), WAIT).await.unwrap();
         if !before_the_next {
             assert_eq!(store.land_late().await, Cas::Conflict);
         }
-        assert_eq!(next.lsn(), if before_the_next { 3 } else { 2 });
+        assert_eq!(next.lsn(), 3);
         for database in [database, open(backend).await.unwrap()] {
             assert_eq!(read(&database.latest().await.unwrap(), "t", "k").await.unwrap(), "new");
         }
@@ -210,17 +219,25 @@ async fn a_request_that_arrives_late_never_goes_over_a_later_commit() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_commit_dropped_on_its_way_does_not_stop_the_next() {
+async fn a_request_that_never_ends_does_not_stop_the_next_commit() {
     let (_dir, backend, store, database) = through_store().await;
     store.next(Op::Put, &key(2), Fault::After(Box::pin(std::future::pending())));
     let minute = Duration::from_secs(60);
-    let dropped = tokio::time::timeout(minute, database.commit(one("t", "k", "dropped")));
+    let dropped = tokio::time::timeout(minute, database.commit(one("t", "k", "dropped"), WAIT));
     // Behind it, and dropped before its turn.
-    let queued = tokio::time::timeout(minute / 2, database.commit(one("t", "k", "queued")));
+    let queued = tokio::time::timeout(minute / 2, database.commit(one("t", "k", "queued"), WAIT));
     let (dropped, queued) = tokio::join!(dropped, queued);
     assert!(dropped.is_err() && queued.is_err());
-    assert_eq!(database.commit(one("t", "k", "next")).await.unwrap().lsn(), 2);
-    assert_eq!(records(backend.as_ref()).await.len(), 2);
+    assert_eq!(database.commit(one("t", "k", "next"), WAIT).await.unwrap().lsn(), 3);
+    let written = records(backend.as_ref()).await;
+    let values: Vec<_> = written[1..]
+        .iter()
+        .map(|record| record.txns[0].writes[0].2.clone())
+        .collect();
+    assert_eq!(
+        values,
+        ["dropped", "next"].map(|value| Some(serde_bytes::ByteBuf::from(value)))
+    );
 }
 
 /// Nor is a reader of the log held up by a commit that waits for the store.
@@ -232,19 +249,19 @@ async fn reading_the_log_during_a_commit_does_not_disturb_it() {
     let meanwhile = async move {
         let other = open(rival_backend).await.unwrap();
         for value in ["1", "2", "3"] {
-            other.commit(one("t", "rival", value)).await.unwrap();
+            other.commit(one("t", "rival", value), WAIT).await.unwrap();
         }
         assert_eq!(reader.latest().await.unwrap().lsn(), 4);
     };
     store.next(Op::Put, &key(2), Fault::After(Box::pin(meanwhile)));
-    assert_eq!(database.commit(one("t", "k", "v")).await.unwrap().lsn(), 5);
+    assert_eq!(database.commit(one("t", "k", "v"), WAIT).await.unwrap().lsn(), 5);
 
     // This time it is the commit's own record that the reader finds.
     let reader = database.clone();
     store.next(Op::Put, &key(6), Fault::LandThenFail);
     let meanwhile = async move { assert_eq!(reader.latest().await.unwrap().lsn(), 6) };
     store.next(Op::Get, &key(6), Fault::After(Box::pin(meanwhile)));
-    assert_eq!(database.commit(one("t", "k", "w")).await.unwrap().lsn(), 6);
+    assert_eq!(database.commit(one("t", "k", "w"), WAIT).await.unwrap().lsn(), 6);
     assert_eq!(read(&database.snapshot(), "t", "k").await.unwrap(), "w");
     assert_eq!(records(backend.as_ref()).await.len(), 6);
 }
@@ -265,30 +282,29 @@ async fn a_process_that_dies_committing_loses_nothing_that_was_confirmed() {
             store.next(Op::Put, &key(3), {
                 let backend = Arc::clone(&backend);
                 Fault::After(Box::pin(async move {
-                    open(backend).await.unwrap().create_table("rival").await.unwrap();
+                    open(backend).await.unwrap().create_table("rival", WAIT).await.unwrap();
                 }))
             });
             store.die_at(request, dying);
             let confirmed = std::sync::Mutex::new(Vec::new());
             let life = async {
                 let database = open(store.clone()).await.ok()?;
-                database.create_table("t").await.ok()?;
+                database.create_table("t", WAIT).await.ok()?;
                 for number in 0..COMMITS {
                     let mut batch = one("t", &format!("{number}-a"), "v");
                     batch
                         .put("t", format!("{number}-b"), "v")
                         .put("t", "last", number.to_string());
-                    let version = database.commit(batch).await.ok()?;
+                    let version = database.commit(batch, WAIT).await.ok()?;
                     confirmed.lock().unwrap().push(version);
                 }
                 Some(())
             };
-            // Without a deadline a commit waits for the store, and nobody is left to.
-            let ended = tokio::time::timeout(Duration::from_secs(600), life).await;
+            let ended = life.await;
             let confirmed = confirmed.into_inner().unwrap();
 
             let database = open(Arc::clone(&backend)).await.unwrap();
-            database.create_table("t").await.unwrap();
+            database.create_table("t", WAIT).await.unwrap();
             let snapshot = database.snapshot();
             let mut stored = 0;
             for number in 0..COMMITS {
@@ -309,11 +325,11 @@ async fn a_process_that_dies_committing_loses_nothing_that_was_confirmed() {
             );
             let last = stored.checked_sub(1).map(|number| number.to_string());
             assert_eq!(read(&snapshot, "t", "last").await, last, "{dying:?} {request}");
-            database.commit(one("t", "after", "v")).await.unwrap();
+            database.commit(one("t", "after", "v"), WAIT).await.unwrap();
             records(backend.as_ref()).await;
 
             if store.requests() < request {
-                assert_eq!((ended, confirmed.len()), (Ok(Some(())), COMMITS));
+                assert_eq!((ended, confirmed.len()), (Some(()), COMMITS));
                 finished = true;
                 break;
             }

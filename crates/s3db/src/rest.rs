@@ -105,7 +105,9 @@ impl IntoResponse for ApiError {
                     ErrorKind::InvalidInput => (StatusCode::BAD_REQUEST, "invalid request"),
                     ErrorKind::NotFound => (StatusCode::NOT_FOUND, "not found"),
                     ErrorKind::Conflict => (StatusCode::CONFLICT, "conflict"),
-                    ErrorKind::Unconfirmed => (StatusCode::SERVICE_UNAVAILABLE, "store unavailable"),
+                    ErrorKind::Unconfirmed | ErrorKind::Unavailable => {
+                        (StatusCode::SERVICE_UNAVAILABLE, "store unavailable")
+                    }
                     _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
                 };
                 (status, message.to_string())

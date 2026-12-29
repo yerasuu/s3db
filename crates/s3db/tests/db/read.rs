@@ -1,6 +1,6 @@
 //! Following the log: what a handle sees of others, and a log that is damaged or can't be read.
 
-use crate::commit::{one, read, with_table};
+use crate::commit::{WAIT, one, read, with_table};
 use crate::log::{append, create_table, key, next, records, sealed, txn};
 use crate::open::open;
 use crate::store::{Dying, Fault, Op, Store, put};
@@ -26,7 +26,12 @@ async fn a_cache_that_remembers_no_record_is_not_believed() {
     let cached: Arc<dyn Backend> = Arc::new(CachedBackend::new(Arc::clone(&backend), CacheConfig::default()));
     let database = open(Arc::clone(&cached)).await.unwrap();
     assert!(cached.get(&key(2)).await.unwrap().1.is_none());
-    open(backend).await.unwrap().commit(one("t", "k", "v")).await.unwrap();
+    open(backend)
+        .await
+        .unwrap()
+        .commit(one("t", "k", "v"), WAIT)
+        .await
+        .unwrap();
     assert_eq!(read(&database.latest().await.unwrap(), "t", "k").await.unwrap(), "v");
 }
 
@@ -35,14 +40,14 @@ async fn a_missing_record_is_told_from_the_end() {
     let (_dir, backend, database) = with_table().await;
     let behind = open(Arc::clone(&backend)).await.unwrap();
     for value in ["1", "2", "3"] {
-        database.commit(one("t", "k", value)).await.unwrap();
+        database.commit(one("t", "k", value), WAIT).await.unwrap();
     }
     let _ = backend.delete(&key(3)).await.unwrap();
     let error = open(Arc::clone(&backend)).await.unwrap_err();
     assert_eq!(ErrorKind::of(&error), ErrorKind::Corrupt, "{error:#}");
     // One that is open can't tell yet, until something is written there.
     assert_eq!(behind.latest().await.unwrap().lsn(), 2);
-    behind.commit(one("t", "k", "over the gap")).await.unwrap();
+    behind.commit(one("t", "k", "over the gap"), WAIT).await.unwrap();
     assert_eq!(kinds(&behind, &backend).await, [ErrorKind::Corrupt; 2]);
 }
 
@@ -53,7 +58,7 @@ async fn a_log_that_grows_while_it_is_opened_is_not_a_damaged_one() {
     let store = Store::over(&backend);
     let writes = async move {
         for value in ["1", "2", "3"] {
-            database.commit(one("t", "k", value)).await.unwrap();
+            database.commit(one("t", "k", value), WAIT).await.unwrap();
         }
     };
     store.next(Op::List, "app/main/log/", Fault::After(Box::pin(writes)));
@@ -84,7 +89,7 @@ async fn a_record_that_is_not_the_right_one_is_not_applied() {
     for (what, expected, forge) in forgeries {
         let (_dir, backend, database) = with_table().await;
         let behind = open(Arc::clone(&backend)).await.unwrap();
-        database.commit(one("t", "k", "v")).await.unwrap();
+        database.commit(one("t", "k", "v"), WAIT).await.unwrap();
         let (first, _) = backend.get(&key(1)).await.unwrap();
         let (second, _) = backend.get(&key(2)).await.unwrap();
         replace(backend.as_ref(), &key(2), forge(first, second)).await;
@@ -92,7 +97,7 @@ async fn a_record_that_is_not_the_right_one_is_not_applied() {
         assert_eq!(behind.snapshot().lsn(), 1, "{what}");
 
         // A commit can't tell whether that was its own record.
-        let error = behind.commit(one("t", "k", "w")).await.unwrap_err();
+        let error = behind.commit(one("t", "k", "w"), WAIT).await.unwrap_err();
         assert_eq!(ErrorKind::of(&error), ErrorKind::Unconfirmed, "{what}: {error:#}");
         assert_eq!(
             read(&database.snapshot(), "t", "k").await.unwrap(),
@@ -106,10 +111,10 @@ async fn a_record_that_is_not_the_right_one_is_not_applied() {
 #[tokio::test]
 async fn a_record_replaced_by_another_one_breaks_the_chain() {
     let (_dir, backend, database) = with_table().await;
-    database.commit(one("t", "k", "v")).await.unwrap();
+    database.commit(one("t", "k", "v"), WAIT).await.unwrap();
     let mut second = records(backend.as_ref()).await.remove(1);
     let behind = open(Arc::clone(&backend)).await.unwrap();
-    database.commit(one("t", "k", "w")).await.unwrap();
+    database.commit(one("t", "k", "w"), WAIT).await.unwrap();
     second.txns = vec![txn(&[(1, "k", Some("forged"))])];
     replace(backend.as_ref(), &key(2), sealed(&key(2), &second)).await;
     let error = open(Arc::clone(&backend)).await.unwrap_err();
@@ -127,8 +132,8 @@ async fn a_commit_that_loses_to_a_record_it_cannot_apply_was_not_written() {
         theirs.requires = requires;
         put(backend.as_ref(), &key(2), &sealed(&key(2), &theirs)).await;
         for error in [
-            database.commit(one("t", "k", "v")).await.unwrap_err(),
-            database.create_table("u").await.unwrap_err(),
+            database.commit(one("t", "k", "v"), WAIT).await.unwrap_err(),
+            database.create_table("u", WAIT).await.unwrap_err(),
         ] {
             assert_eq!(ErrorKind::of(&error), expected, "{error:#}");
         }
@@ -139,7 +144,7 @@ async fn a_commit_that_loses_to_a_record_it_cannot_apply_was_not_written() {
 #[tokio::test(start_paused = true)]
 async fn a_read_that_fails_once_is_repeated() {
     let (_dir, backend, database) = with_table().await;
-    database.commit(one("t", "k", "v")).await.unwrap();
+    database.commit(one("t", "k", "v"), WAIT).await.unwrap();
     for (op, at) in [
         (Op::Get, key(1)),
         (Op::Get, key(3)),
@@ -158,7 +163,7 @@ async fn a_read_that_fails_once_is_repeated() {
 #[tokio::test(start_paused = true)]
 async fn what_a_handle_has_is_read_while_the_store_is_down() {
     let (_dir, backend, database) = with_table().await;
-    database.commit(one("t", "k", "v")).await.unwrap();
+    database.commit(one("t", "k", "v"), WAIT).await.unwrap();
     let store = Store::over(&backend);
     let database = open(store.clone()).await.unwrap();
     store.die_at(1, Dying::Before);

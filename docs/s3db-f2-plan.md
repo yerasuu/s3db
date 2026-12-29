@@ -17,7 +17,7 @@ S0 → S1 → S2 → S3 → S4 → S5 → S6 → S7 ┐
 | S0 ✅ | Especificación implementable | P | — |
 | S1 ✅ | Crear y abrir una base | P–M | S0 |
 | S2 ✅ | Commits de una transacción, lectura del registro, instantáneas | M–G | S1 |
-| S3 | Los tres resultados | M | S2 |
+| S3 ✅ | Los tres resultados | M | S2 |
 | S4 | Commit en grupo y condiciones | M | S3 |
 | S5 | Vaciar a SST y leer mezclando | G | S4 |
 | S6 | Puntos de control | M | S5 |
@@ -129,18 +129,15 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
   perdida, conflicto con uno mismo y errores pasajeros en `log/<n>`: aplicado una vez; lo mismo con `RetryBackend` y
   `CachedBackend` encima; muerte antes y después de cada petición; varios procesos en `redb`, matando al que escribe, y
   lo confirmado sigue ahí (R5); perder una creación en S3 no envía un `HEAD`.
-- **Hasta S3** un commit no tiene plazo: con el almacén caído espera. No se publica así. Donde la especificación dice
-  `Unknown`, el error es `Unconfirmed`, sin `lsn` ni `record`. El ciclo corre en la llamada, con un turno estricto, y no
-  en una tarea: soltar un commit en vuelo es como la muerte del proceso, y el siguiente propone otro registro para esa
-  posición. Si el soltado llegó, lo lee como ajeno.
 - **Hasta S6** encontrar un resto es `Config`, y `Unconfirmed` para un commit que quería esa posición. Todo `Tables` que
   valga es `Config`, lleve SST o no.
 
-### S3. Los tres resultados
+### S3. Los tres resultados ✅
 
 - **Qué**: secciones 5.2 y 5.4 a 5.7, y la 10.
-- **Ficheros**: `src/db/{committer,error}.rs`, `src/error.rs`, `src/resilience.rs`, `src/backend.rs`,
-  `tests/db/outcomes.rs`, `docs/wiki/errors.md`.
+- **Ficheros**: `src/db/{committer,error}.rs`, `src/db/ticket.rs` (lo que comparten quien llama y la tarea),
+  `src/db/{patience,log,record,bin}.rs`, `src/error.rs`, `src/resilience.rs`, `src/backend.rs`, `src/rest.rs`
+  (`Unavailable` es un `503`), `tests/db/outcomes.rs`, `docs/wiki/errors.md`.
 - **Público**:
   - Plazo obligatorio: `[PUB] commit(Batch, timeout)` y `create_table(name, timeout)`.
   - `[PUB] ErrorKind::Unavailable`.
@@ -152,6 +149,8 @@ Hecho: secciones 4.6 a 4.8, 5.6 y 5.7 nuevas, y precisiones en las demás. D10, 
   - `ThrottledBackend` marca su error como «no se envió». **`RetryBackend` quita la marca si un intento anterior de la
     misma llamada falló sin saberse.**
   - Las paradas de la sección 5.6: ni bucle sin fin ni error pegado al manejador.
+  - La cola no tiene límite hasta S4: la acotan los plazos de quienes esperan.
+  - Un resto en la posición de un `Unknown` lo deja en `Unknown` hasta S7, también si se podría abrir.
 - **Pruebas**: cada fila de las tablas de 5.2 y 5.6; una petición que llega tarde, tras `Unknown`, ganando y perdiendo
   la posición; `settle` en los tres casos, desde otro manejador y con el error reconstruido; soltar el futuro en la cola
   y en vuelo; almacén que cae y vuelve; credencial revocada con un `PUT` sin respuesta: `Unknown`, el siguiente

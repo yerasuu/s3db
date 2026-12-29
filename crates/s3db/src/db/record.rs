@@ -186,14 +186,21 @@ impl<'a> Opened<'a> {
         self.header.id
     }
 
-    /// The record, which has to be the one of `database` at `lsn`.
-    pub(super) fn record(&self, database: Id, lsn: u64) -> Result<Record> {
-        let Opened { key, plain, header } = self;
+    /// [`Self::id`], of a record that has to be the one of `database` at `lsn`.
+    pub(super) fn id_at(&self, database: Id, lsn: u64) -> Result<Id> {
+        let Opened { key, header, .. } = self;
         check!(
             Corrupt,
             header.database == database && header.lsn == lsn,
             "{key} has the record of another place: it was copied there"
         );
+        Ok(header.id)
+    }
+
+    /// The record, which has to be the one of `database` at `lsn`.
+    pub(super) fn record(&self, database: Id, lsn: u64) -> Result<Record> {
+        self.id_at(database, lsn)?;
+        let Opened { key, plain, header } = self;
         // Before the strict decoding, which would take a field of a newer version for damage.
         check!(
             Config,

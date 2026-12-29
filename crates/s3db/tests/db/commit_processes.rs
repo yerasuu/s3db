@@ -2,7 +2,7 @@
 //! stored, or was read by another one, stays. Each is this same test binary, run again as
 //! [`peer_process`].
 
-use crate::commit::{one, with_table};
+use crate::commit::{WAIT, one, with_table};
 use crate::log::records;
 use crate::open::open;
 use crate::store::redb;
@@ -25,7 +25,7 @@ async fn peer_process() {
     loop {
         let mut batch = one("t", &format!("{name}-{number}"), "v");
         batch.put("t", name.as_str(), number.to_string());
-        let version = database.commit(batch).await.unwrap();
+        let version = database.commit(batch, WAIT).await.unwrap();
         // After the commit was confirmed, and in one write.
         let mut stdout = std::io::stdout().lock();
         stdout
@@ -95,7 +95,7 @@ async fn what_was_confirmed_or_read_outlives_the_processes_that_wrote_it() {
                 "{name}: {confirmed}, {stored}"
             );
         }
-        let own = database.commit(one("t", "survivor", "v")).await.unwrap();
+        let own = database.commit(one("t", "survivor", "v"), WAIT).await.unwrap();
         assert!(own.lsn() > after.lsn());
         records(backend.as_ref()).await;
     }

@@ -13,7 +13,7 @@ fn status(err: &anyhow::Error) -> u16 {
         ErrorKind::InvalidInput => 400,
         ErrorKind::NotFound => 404,
         ErrorKind::Conflict => 409,
-        ErrorKind::Unconfirmed => 503,
+        ErrorKind::Unconfirmed | ErrorKind::Unavailable => 503,
         _ => 500,
     }
 }
@@ -27,11 +27,50 @@ fn status(err: &anyhow::Error) -> u16 {
 | `Conflict` | a lease, a snapshot, a run or a value held by someone else; reading again and retrying may work |
 | `Refused` | the store will turn this request down again: key too long, unsupported operation, bad credential |
 | `Unconfirmed` | no answer or no confirmation: the write or delete may or may not have happened. Retry later |
+| `Unavailable` | the store couldn't be reached in time and nothing was sent: nothing is written, nor will be. Retry later. Only `s3db::db` gives it |
 | `Overloaded` | a local limit is reached, such as the queue of `SpooledBackend::enqueue`: nothing was accepted. Retry later |
 | `Corrupt` | stored data can't be authenticated or decoded (damaged, replaced, other key, wrong schema) |
 | `Other` | not classified, e.g. a plain I/O or network error |
 
 The enum is `#[non_exhaustive]`.
+
+## Commits of `s3db::db`
+
+`Database::commit` and `create_table` take a timeout and end in one of three ways:
+
+| Result | Is it stored? |
+|---|---|
+| `Ok` | yes, for good |
+| an error of any class but `Unconfirmed` | no, and it never will be |
+| `Unconfirmed` | not known: it may be, or may still arrive |
+
+The third one has an `Unknown` in it, which `Database::settle` turns into a yes or a no:
+
+```rust
+use s3db::db::{Batch, Database, Unknown};
+use std::time::Duration;
+
+/// Whether `batch` is stored.
+async fn is_committed(database: &Database, batch: Batch) -> anyhow::Result<bool> {
+    let timeout = Duration::from_secs(10);
+    let Err(error) = database.commit(batch, timeout).await else {
+        return Ok(true);
+    };
+    match error.downcast_ref::<Unknown>() {
+        Some(unknown) => database.settle(unknown, timeout).await,
+        None => Err(error),
+    }
+}
+```
+
+- To ask later, or from another process, keep `Unknown::lsn` and `Unknown::record` and build it again with
+  `Unknown::new`.
+- `settle` closes the question: after a `false` the commit can't arrive any more. Asked of the handle that sent it, it
+  may send it again, and answer `true`.
+- **An error of `settle` never means that the commit isn't stored.** While it can't tell, it is `Unconfirmed` with the
+  same `Unknown`, also if the store refuses the read.
+- Don't repeat a commit that ended `Unconfirmed` without settling it, unless writing it twice is fine.
+- Dropping the call before it returns is like running out of time, without the error that tells which.
 
 ## Things that are not errors
 

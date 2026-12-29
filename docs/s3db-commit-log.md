@@ -126,7 +126,11 @@ Consecuencias para el código que ya existe:
 - **«No se envió» necesita una marca interna.** El error del cortacircuitos es `Unconfirmed`, igual que «no se sabe».
   `ThrottledBackend` lo marca, y **`RetryBackend` tiene que quitar la marca si un intento anterior de la misma llamada
   quedó sin saberse**: hoy devuelve el error del último intento, y ese puede ser el cortacircuitos abierto después de
-  un `PUT` que sí llegó. Sin la marca, el motor lo trata como «no se sabe», que es lo seguro.
+  un `PUT` que sí llegó. Sin la marca, el motor lo trata como «no se sabe», que es lo seguro. Al revés también: un
+  intento que el cortacircuitos no dejó salir no cuenta como uno sin saberse, y el rechazo que venga después es
+  definitivo. La marca solo vale en `put_cas`. Un decorador ajeno que repita la llamada por encima de
+  `ThrottledBackend` tiene que hacer lo mismo que `RetryBackend`, con ella y con `is_permanent`: devolver el error del
+  último intento sin más daría por no escrito lo que sí llegó.
 - **Crear en `log/` no busca marcas de borrado.** Un `put_cas(…, None)` que pierde hace hoy un `HEAD` de más en S3. En
   `log/` no las hay nunca. Además, si ese `HEAD` falla con un `4xx`, el `412` que lo provocó se pierde y el error parece
   un rechazo definitivo. F2 lo evita con otra marca local a la tarea; un driver que no la vea sigue siendo correcto,
@@ -438,9 +442,18 @@ ya podría haberla repetido.
 resto), se escribió; si tiene otro, no se escribió ni se escribirá; si no hay nada, aún puede llegar. Quien necesite
 cerrarlo confirma un `Noop`: al ocupar la posición, la pregunta queda contestada.
 
-Para eso, el proceso que pregunta tiene que haber llegado a `lsn − 1`. Si la cola termina antes, `Corrupt`: quien lo
+Eso es `settle`: `true` o `false`, para siempre. Para ocupar la posición, el proceso que pregunta tiene que haber
+llegado a `lsn − 1`. Si la cola termina antes, `Corrupt`: quien lo
 intentó había leído hasta ahí. Un resto que no se puede abrir deja la respuesta en `Unknown`. `lsn` y `record` tienen
 que poder guardarse y volver a construirse, o no se podría preguntar desde otro proceso.
+
+**Todo lo demás que impida contestar es otra vez el mismo `Unknown`**, con la causa en el texto: el plazo, un almacén que
+falla o que rechaza la lectura, un objeto dañado, un registro de una versión más nueva por delante. `Refused` o
+`Unavailable` serían de la pregunta, y quien los recibiera los leería como «no se escribió» (sección 10). De quién es el
+registro de `lsn` se puede decir aunque no se pueda aplicar: basta con abrirlo.
+
+**Si pregunta el manejador que lo envió**, y la posición sigue en duda, no la ocupa con un `Noop`: vuelve a mandar los
+mismos bytes (sección 5.6). El commit acaba escrito, salvo que otro llegue antes, y la respuesta es `true`.
 
 **Soltar el futuro de un commit** es dejar de esperar sin leer la respuesta: en la cola, se retira; en vuelo, sigue su
 curso y no pasa a otra posición. El confirmador corre en su propia tarea, así que nadie se lo lleva por delante.
@@ -450,9 +463,11 @@ curso y no pasa a otra posición. El confirmador corre en su propia tarea, así 
 No hay nada que recuperar. Un `PUT` en vuelo llega o no; si llega, es un commit válido en su posición. El proceso nuevo
 abre la base (sección 7.1) y sigue. Los objetos subidos y no nombrados los recoge la sección 9.
 
-Soltar el último manejador es lo mismo: el confirmador para y un `PUT` en vuelo llega o no. Si el confirmador muere solo
+Soltar el último manejador es lo mismo: ya nadie espera, así que el confirmador acaba la petición que tenga en marcha y
+para. La tarea solo existe mientras alguien espera, en el ejecutor de quien la hizo falta. Si el confirmador muere solo
 (su ejecutor se apaga), quien espera recibe `Unknown` si su transacción estaba en vuelo, con `lsn` y `record`, y
-`Unavailable` si no.
+`Unavailable` si no. El manejador sigue valiendo: la siguiente llamada arranca otra tarea, y la posición que quedó en
+duda sigue en duda.
 
 ### 5.6 Cuándo deja de insistir el confirmador
 
@@ -469,9 +484,17 @@ posición está **en duda**.
 | Un registro de otro `id`, dañado o que rompe la cadena | `Corrupt`, definitivo, por lo mismo | `Corrupt` | Igual |
 | Un resto que no abre | `Unknown` | Siguen por la sección 5.3 | Resuelto |
 
+«Un error definitivo» es también el que dice que no hay permiso, venga con la clase que venga: a las de la cola les
+llega como `Refused`, o `Config` o `Corrupt` si es eso. Un registro con el `id` de `R` y otros bytes es `R`, y el
+`previous` del siguiente es el resumen de los bytes **guardados**.
+
+Seguir la cola para encontrar una tabla (sección 4.4) ocurre antes de enviar nada: si el almacén no contesta en los 8
+intentos de la sección 5.7, es `Unavailable`, nunca `Unknown`. Quien espera por ello retiene la cola, y si se va, deja de
+retenerla.
+
 - **En duda, sin nadie esperando, se para.** No sigue pidiendo al almacén por su cuenta. La siguiente llamada que
-  necesite el registro (`commit`, lectura al día, vaciado, aclarar un `Unknown`) empieza por el paso 4, con los mismos
-  bytes. Nunca se propone otro registro para una posición en duda: habría que reconocer dos `id`.
+  necesite el registro (`commit`, vaciado, aclarar un `Unknown`) empieza por el paso 4, con los mismos bytes. Una lectura
+  al día solo mira la posición, que es el final si está vacía: no envía nada. Nunca se propone otro registro para una posición en duda: habría que reconocer dos `id`.
 - **Los errores no se quedan pegados al manejador.** Cada llamada vuelve a leer, y si el almacén ya contesta, sigue. Las
   lecturas sobre la instantánea que ya se tiene funcionan mientras tanto.
 - Una transacción a la que se contestó `Unknown` no pasa a otra posición, sea cual sea el motivo (sección 5.4).
@@ -489,6 +512,11 @@ exponente limitado a 6; `cas_backoff` se queda en 1,3 s, poco para un almacén q
   no lo nombra nadie y es un abandonado más (sección 9). Agotados, `Unavailable`.
 
 Perder una posición no espera: algún otro ha avanzado.
+
+**Una petición tiene un límite**: 5 minutos, más lo que tarde su cuerpo a 16 KiB/s. Pasado, es una sin respuesta. Los
+drivers de la biblioteca acaban antes por su cuenta; es para uno que no conteste nunca, que retendría para siempre los
+commits siguientes del manejador. No es el plazo de quien llama: cortar la subida en cada plazo la empezaría de nuevo
+cada vez, y en una red lenta no acabaría.
 
 ## 6. Validar
 
@@ -669,7 +697,8 @@ con el mantenimiento o al aclarar un `Unknown`. Un seguimiento continuo llegará
 
 - **Seguida**: el estado que el proceso tenga. Sin peticiones.
 - **Al día**: seguir la cola hasta encontrar una posición vacía, con al menos un `get` que haya empezado después de la
-  petición. Contiene todo commit confirmado antes de empezar.
+  petición. Contiene todo commit confirmado antes de empezar. Si otros escriben más deprisa de lo que se lee, no acaba, y
+  tampoco abrir (sección 7.1): propuesta en la [sección 15](#15-preguntas-para-el-dueño).
 
 Una instantánea es una copia del estado: nombra sus SST y tiene en memoria las filas de los registros `flushed+1` a
 `n`. Se lee mezclando las dos cosas, y de cada clave vale la versión mayor.
@@ -759,7 +788,7 @@ subida larga. En una base parada no avanza, y lo abandonado espera.
 | `Conflict`, `Aborted` | No | No | `Conflict` |
 | `InvalidInput` | No | No | `InvalidInput` |
 | `Overloaded` | No | No | `Overloaded` |
-| `Unavailable` | No | No | falta: `Unconfirmed` abarca también lo que no se sabe. Se añade |
+| `Unavailable` | No | No | `Unavailable`. Solo lo da el motor nuevo: fuera de él, el cortacircuitos abierto sigue siendo `Unconfirmed` |
 | `Refused`: el almacén lo rechaza y lo volverá a rechazar | No | No | `Refused` |
 | `Config`: base de un formato más nuevo, o sobre `files` | No | No | `Config` |
 | `NotFound`: no hay esa base o esa tabla | No | No | `NotFound` |
@@ -772,6 +801,10 @@ subida larga. En una base parada no avanza, y lo abandonado espera.
 Son `anyhow::Error`, como en el resto de la biblioteca, y se distinguen con `ErrorKind::of`. `Unknown` es además un tipo
 que se saca con `downcast_ref`, porque hacen falta sus dos datos; no puede quedar debajo de `ErrorKind::tag`, que lo
 taparía. Ningún error lleva claves de fila ni valores.
+
+La tabla es de lo que confirma. En `settle` ningún error dice que no se escribiera: es `Unknown`, `Corrupt` si el
+registro no llega hasta esa posición, o `InvalidInput` si es la 0. Leer al día y abrir dan `Unconfirmed` cuando el
+almacén no contesta, sin `Unknown` dentro: ahí no hay nada escrito que aclarar.
 
 ## 11. Lo que detecta y lo que no
 
@@ -971,6 +1004,14 @@ S1 y S2 del [plan](s3db-f2-plan.md).
 **`key_window` y retención (D11).** ¿Qué valores iniciales? Cuanto mayor `key_window`, más tarde se puede repetir una
 transacción y más grande es el punto de control. Es también toda la protección de una clave de idempotencia ajena. Se
 pueden cambiar después. No bloquea F2 (P11); hace falta antes de publicar.
+
+**Leer con escritores que no paran.** `latest` y abrir leen hasta la primera posición vacía. Si otros escriben más
+deprisa, no acaban. Propuesta, sin hacer: al empezar, un listado de `log/` detrás de la posición conocida da hasta dónde
+llegaba el registro, y se para ahí. Contiene todo lo confirmado antes de la petición, y acota la lectura sin ningún
+parámetro. Cuesta un listado, y cuando faltan más de 1 000 registros, uno por cada 1 000; se puede dejar para cuando ya
+se hayan leído unos cuantos. El listado solo propone (regla L): si esconde claves, la lectura al día se quedaría corta
+sin aviso, y habría que decidir si eso se acepta. La otra opción es un plazo obligatorio, como en `commit`. Mientras
+tanto, `latest` se puede soltar a medias sin perder lo leído; abrir, no.
 
 ### Contestadas
 

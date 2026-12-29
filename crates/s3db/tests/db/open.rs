@@ -1,6 +1,7 @@
 //! Creating and opening a database: what is stored, what is refused, and who else may be
 //! doing it at the same time.
 
+use crate::commit::WAIT;
 use crate::store::{Fault, Op, Store, cipher, objects, put, redb};
 use s3db::cipher::SALT_LEN;
 use s3db::db::{Database, NewDatabase, Options};
@@ -417,7 +418,7 @@ async fn a_database_created_and_used_meanwhile_is_not_a_damaged_one() {
         let winner = Arc::clone(&backend);
         let other = async move {
             let database = create(winner).await.unwrap();
-            database.create_table("users").await.unwrap();
+            database.create_table("users", WAIT).await.unwrap();
         };
         store.next(Op::Get, FIRST_RECORD, Fault::After(Box::pin(other)));
         let opened = match create_it {

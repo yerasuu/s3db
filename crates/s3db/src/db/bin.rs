@@ -23,6 +23,18 @@ impl Id {
     }
 }
 
+impl<const N: usize> Fixed<N> {
+    pub(super) fn bytes(self) -> [u8; N] {
+        self.0
+    }
+}
+
+impl<const N: usize> From<[u8; N]> for Fixed<N> {
+    fn from(bytes: [u8; N]) -> Self {
+        Fixed(bytes)
+    }
+}
+
 impl Digest {
     /// What the first record has for the one before it.
     pub(super) const NONE: Self = Fixed([0; 32]);
