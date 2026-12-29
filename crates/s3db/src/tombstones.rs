@@ -620,6 +620,21 @@ impl Filings {
         self.deciding().filter(|filed| filed.unreadable().is_some())
     }
 
+    /// Takes out those that the store failed to give, and says why. Without them the rest
+    /// may tell another delete for the last one, so only for whoever is done with that.
+    pub(crate) fn take_failures(&mut self) -> Vec<anyhow::Error> {
+        let is_failed = |filed: &mut Filed| filed.record.is_err() && filed.unreadable().is_none();
+        let failed: Vec<Filed> = self.filed.extract_if(.., is_failed).collect();
+        failed
+            .into_iter()
+            .filter_map(|filed| {
+                let whose = self.name.as_ref().unwrap_or(&filed.key);
+                let error = filed.record.err()?;
+                Some(error.context(format!("reading a tombstone of {whose}")))
+            })
+            .collect()
+    }
+
     /// Fails if what decides can't be read.
     pub(crate) fn readable(mut self) -> Result<Self> {
         let failed = self.filed.iter().position(|filed| self.may_decide(filed));

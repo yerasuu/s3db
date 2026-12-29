@@ -4,7 +4,10 @@
 use crate::faulty::{Fault, Faulty, Op};
 use s3db::gc::sweep;
 use s3db::snapshot::forget_unreadable_leases;
-use s3db::{Backend, Cas, Cipher, Collection, ErrorKind, GcConfig, GcReport, PurgeState, ReadSnapshot};
+use s3db::{
+    Backend, Cas, Cipher, Collection, ErrorKind, GcConfig, GcReport, PurgeState, ReadSnapshot, get_json, put_json,
+};
+use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -369,4 +372,43 @@ async fn a_damaged_tombstone_of_an_earlier_delete_is_reported_until_it_is_remove
     let removed = sweep_now(&backend, &cipher).await;
     assert_eq!(removed.tombstones_replaced, 1);
     assert!(removed.is_complete(), "{removed:?}");
+}
+
+/// Stores a copy of the only tombstone there is as that of a delete before it, and returns
+/// the keys of both, the earlier first.
+async fn copy_as_earlier(backend: &Faulty, cipher: &Cipher) -> [String; 2] {
+    let (last, _) = backend.list_prefix("widgets/.deleted/").await.unwrap().remove(0);
+    let (record, _) = get_json::<Value>(backend, &last, cipher).await.unwrap();
+    let (dir_key, _) = last.rsplit_once('/').unwrap();
+    let earlier = format!("{dir_key}/{:016x}-{:016x}.json", 1, 1);
+    let stored = put_json(backend, &earlier, &record, None, cipher).await;
+    assert_eq!(stored.unwrap(), Cas::Ok);
+    [earlier, last]
+}
+
+/// It doesn't decide anything, and the sweep still couldn't tell what to do about it.
+#[tokio::test]
+async fn an_earlier_tombstone_the_store_does_not_return_is_an_error_of_the_sweep() {
+    for is_last_going in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher) = Faulty::new(dir.path());
+        create(&backend, &cipher, 1).await;
+        WIDGETS.delete(backend.as_ref(), &cipher, "a").await.unwrap();
+        let [earlier, last] = copy_as_earlier(&backend, &cipher).await;
+
+        backend.next(Op::Get, &earlier, Fault::Fail);
+        if is_last_going {
+            let (other, key) = (backend.sibling(), last.clone());
+            let remove = async move { other.delete(&key).await.unwrap().ensure_complete().unwrap() };
+            backend.next(Op::Get, &last, Fault::After(Box::pin(remove)));
+        }
+        let swept = sweep(backend.as_ref(), &cipher, &WIDGETS, &GcConfig::default()).await;
+
+        assert!(!backend.has_faults(), "the sweep never got to the injected fault");
+        let error = swept.expect_err("the report would say that it is complete");
+        assert!(format!("{error:#}").contains("injected"), "{error:#}");
+        let again = sweep_now(&backend, &cipher).await;
+        assert!(again.is_complete(), "{again:?}");
+        assert_eq!(again.tombstones_replaced, usize::from(!is_last_going));
+    }
 }

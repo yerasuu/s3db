@@ -38,6 +38,11 @@
   not what its key says or can't be decoded, as `UnreadableRecords`. It was `UnfinishedUpdates`, whose advice was to
   run that recovery. Such a record is no longer a blocker for `compat::apply`.
 
+### Garbage collection
+
+- `gc::sweep` returns the error when the store fails to give the tombstone of an earlier delete, as it did for that of
+  the last one. The rest of the sweep still runs. Before, nothing told of it, and the report could be complete.
+
 ### REST browser
 
 - `GET /collections` no longer lists index roots such as `users.index`: names ending in `.index` with no

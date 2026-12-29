@@ -278,7 +278,7 @@ pub async fn sweep(
 
     let mut first_failure = None;
     let mut unreadable = Unreadable::new();
-    for filings in tombstones::load_all(backend, cipher, collection).await? {
+    for mut filings in tombstones::load_all(backend, cipher, collection).await? {
         sweep_tombstones(
             backend,
             cipher,
@@ -289,10 +289,15 @@ pub async fn sweep(
             &mut unreadable,
         )
         .await?;
+        // Nothing else tells of one that doesn't decide: it may be damaged too, or owed.
+        let failures = filings.take_failures();
         // A restore or a delete is at them, and leaves one that can be read.
-        if !filings.is_changing
-            && let Err(error) = readable(collection, filings, &mut unreadable)
-        {
+        let decided = if filings.is_changing {
+            Ok(None)
+        } else {
+            readable(collection, filings, &mut unreadable)
+        };
+        for error in failures.into_iter().chain(decided.err()) {
             collection.warn_unreadable_tombstone(&error);
             first_failure.get_or_insert(error);
         }
