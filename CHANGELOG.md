@@ -68,6 +68,14 @@
 - **`IndexHasher::begin_rehash` takes a generation up to 16 million higher**, at random, instead of the next one, which
   hidden entries could have if an older copy of the secret was put back. The directories are named accordingly:
   `.h1-7340212/` instead of `.h1-2/`.
+
+### Local drivers
+
+- **A file system that refuses to sync directories, such as an SMB share, is now warned about.** With either engine, the
+  write spool or the log of an LSM table there, a power loss can take away files whose write was confirmed. Creating
+  them there already failed, but those that existed were used without a word. They still work: move them to a local
+  file system such as ext4, XFS or Btrfs if the log says "the file system refuses to sync a directory".
+
 ### Breaking changes
 
 - **A write that returns an error is never applied later.** With the resilience stack, or a `SpooledBackend` of your own,

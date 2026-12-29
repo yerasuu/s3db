@@ -188,6 +188,10 @@ pub enum LocalEngine {
     /// Real ACID transactions, native range scans, no CAS emulation.
     /// Several processes can have it open and write to it.
     ///
+    /// Needs a file system that syncs directories. On one that refuses to, such as an SMB
+    /// share, creating the database fails, but one that is there opens with a warning in the
+    /// log: a power loss can take it away.
+    ///
     /// It refuses a directory with data of the [`Self::Files`] engine, told by its version
     /// counters, its lock files or `.conf/encryption.json`. Any other file is taken for an
     /// unrelated one: the database is created next to it, and a bucket copied without all

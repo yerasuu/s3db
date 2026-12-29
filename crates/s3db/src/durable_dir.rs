@@ -3,6 +3,10 @@
 //! The fsync of a file says nothing about its name, nor that of a directory about its own:
 //! each is an entry of the directory above, which has to be synced too. Without that a
 //! write that was acknowledged can go with the whole directory it is in.
+//!
+//! Some file systems, SMB shares among them, refuse to sync a directory. What this process
+//! creates there fails, but what it finds may have been there for years, so that only gets
+//! a warning. One that takes the sync and does nothing can't be told from the others.
 
 use std::fs::{DirBuilder, File};
 use std::io::{self, ErrorKind};
@@ -51,17 +55,30 @@ pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
 }
 
 /// [`sync_dir`] for a `dir` whose entries this process may have nothing to do with, as the
-/// one that a bucket is mounted in. One that can't be read, or is on a file system that
-/// syncs no directory, is left alone: here nothing is created without a sync.
+/// one that a bucket is mounted in. One that can't be read is left alone as well: here
+/// nothing is created without a sync.
 pub(crate) fn sync_found(dir: &Path) -> io::Result<()> {
-    use ErrorKind::{InvalidInput, PermissionDenied, ReadOnlyFilesystem, Unsupported};
+    match sync_if_possible(dir) {
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => Ok(()),
+        synced => synced,
+    }
+}
+
+/// [`sync_dir`], except that a file system which syncs no directory only gets a warning.
+pub(crate) fn sync_if_possible(dir: &Path) -> io::Result<()> {
     match sync_dir(dir) {
-        Err(e)
-            if matches!(
-                e.kind(),
-                InvalidInput | PermissionDenied | ReadOnlyFilesystem | Unsupported
-            ) =>
-        {
+        // Nothing is waiting to be written there.
+        Err(e) if e.kind() == ErrorKind::ReadOnlyFilesystem => Ok(()),
+        Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {
+            // Its path can have the parts of a key in it, see `redact`.
+            tracing::debug!(target: "s3db::detail", dir = %dir.display(), "the directory of the next warning");
+            tracing::warn!(
+                target: "s3db::durable_dir",
+                cause = %e.kind(),
+                "the file system refuses to sync a directory that is in use: a power loss can take files away that \
+                 were created there, even after their write was confirmed. Move the data to a local file system such \
+                 as ext4, XFS or Btrfs. The debug log of `s3db::detail` has the path"
+            );
             Ok(())
         }
         synced => synced,

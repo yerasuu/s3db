@@ -70,6 +70,19 @@ directory copied without the version counters (`<key>.s3dbrev`), the lock files 
 
 Neither engine is for a directory shared between machines (NFS and the like).
 
+#### File systems
+
+A write is confirmed once it is on disk, its name included, which takes syncing directories as well as files. Use a
+local file system that does both, such as ext4, XFS or Btrfs. This also goes for the directories of the
+[write spool](cache-and-spool.md#write-spool) and of the log of [LSM tables](lsm-tables.md).
+
+- **One that refuses to sync a directory**, as SMB shares do, can lose files after a power loss, even those of confirmed
+  writes. Creating anything there that needs such a sync fails. Data that was there already still opens, with a
+  warning in the log, "the file system refuses to sync a directory": move it to another file system. The path is in the
+  debug log of `s3db::detail`, since it can have parts of a key.
+- **One that takes the sync and does nothing**, as some FUSE file systems and disks do, can't be told apart. There is no
+  warning.
+
 ### Version counters of the `files` engine
 
 With `engine = "files"` the version of each object is a number in a file next to it, `<key>.s3dbrev`. An object whose
