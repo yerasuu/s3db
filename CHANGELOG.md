@@ -129,6 +129,8 @@
   - A migration that an earlier version recorded that way isn't run again. If `entries_rewritten` in `schema_state` is
     lower than it should be on such a store, migrate to one more version, with a transform that keeps what is already
     in the new shape.
+- **The small object written for these checks is removed also when writing it returned an error**, as it may have been
+  stored all the same. If it can't be removed, a warning names it; one left behind is harmless and safe to delete.
 - **The steps `SettleDeletes`, `MoveTombstones` and `MoveTimes` of `compat::apply` log a warning** on stores that hide
   keys, as `ResealOlderFormats` did: they can end as `Done` without the objects that aren't listed.
 - **`IndexHasher::get_or_create` refuses to create a secret in a bucket that already holds objects**

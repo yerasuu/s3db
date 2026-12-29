@@ -205,13 +205,15 @@ pub(crate) async fn list_whole(
     getrandom::fill(&mut id).context("generating a witness id")?;
     let witness = format!("{directory}{WITNESS}{:032x}", u128::from_be_bytes(id));
     let body = b"s3db listing witness".to_vec();
-    // A conflict can only be with this write itself, sent again by something underneath.
-    let _ = backend
-        .put_cas(&witness, body, None)
-        .await
-        .with_context(|| format!("couldn't write an object to check the listing of {directory:?} with"))?;
-    let listed = list_to_witness(backend, directory, after, &witness).await;
-    // A plain delete, since a conditional one could leave a marker there.
+    let listed = match backend.put_cas(&witness, body, None).await {
+        // A conflict can only be with this write itself, sent again by something underneath.
+        Ok(Cas::Ok | Cas::Conflict) => list_to_witness(backend, directory, after, &witness).await,
+        Err(error) => Err(error.context(format!(
+            "couldn't write an object to check the listing of {directory:?} with"
+        ))),
+    };
+    // Also after an error, which may come from a write that did land. A plain delete, since a
+    // conditional one could leave a marker there.
     if let Err(error) = delete_confirmed(backend, &witness).await {
         tracing::warn!(target: "s3db::nesting", key = %crate::redact::key(&witness), cause = %crate::redact::cause(error.as_ref()), "couldn't delete an object written to check a listing");
     }

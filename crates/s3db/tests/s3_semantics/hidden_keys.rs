@@ -369,6 +369,10 @@ async fn an_object_left_by_a_check_of_a_shard_does_not_stop_a_rebalance() {
     let cipher = &cipher();
     let (fake, s3, values) = two_shards(("users.index", "email"), true, cipher).await;
     fake.next("PUT users.index/email/0/\u{10fffd}*", Mishap::LoseReply);
+    fake.next(
+        "DELETE users.index/email/0/\u{10fffd}*",
+        Mishap::Answer(403, "AccessDenied"),
+    );
     let index = ShardedIndex::new("users.index", "email", Segment::Raw);
     index.complete_rebalance(s3.as_ref(), cipher).await.unwrap_err();
     assert!(fake.keys().iter().any(|key| key.contains("witness")));
@@ -378,6 +382,36 @@ async fn an_object_left_by_a_check_of_a_shard_does_not_stop_a_rebalance() {
     for value in &values {
         let found = index.resolve::<u32>(s3.as_ref(), cipher, value).await.unwrap().0;
         assert_eq!(found, Some(1), "{value}");
+    }
+}
+
+/// Whether the write of the object landed can't be told from its error.
+#[tokio::test]
+async fn a_check_of_a_shard_whose_write_got_no_answer_leaves_no_object() {
+    let cipher = &cipher();
+    for (mishap, is_cleared) in [
+        (Mishap::LoseReply, true),
+        (Mishap::LoseReply, false),
+        (Mishap::Fail, true),
+    ] {
+        let (fake, s3, _) = two_shards(("users.index", "email"), true, cipher).await;
+        fake.next("PUT users.index/email/0/\u{10fffd}*", mishap);
+        if !is_cleared {
+            fake.next(
+                "DELETE users.index/email/0/\u{10fffd}*",
+                Mishap::Answer(403, "AccessDenied"),
+            );
+        }
+        let index = ShardedIndex::new("users.index", "email", Segment::Raw);
+        let error = index.complete_rebalance(s3.as_ref(), cipher).await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("couldn't write an object to check the listing"),
+            "{error}"
+        );
+        assert!(fake.mishaps.lock().unwrap().is_empty());
+        let is_left = fake.keys().iter().any(|key| key.contains("witness"));
+        assert_eq!(is_left, !is_cleared, "{:?}", fake.keys());
     }
 }
 
