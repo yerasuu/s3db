@@ -556,6 +556,153 @@ async fn a_copy_whose_original_cannot_be_read_can_be_changed() {
     }
 }
 
+/// Leaves what a sweep that died deleting the entry does, copied by a run that died too, with an
+/// original that `what` describes. Returns the version of the entry being deleted and what is at
+/// the key of the original.
+async fn copied_claim(what: &str, backend: &Arc<Faulty>, cipher: &Cipher) -> (String, String, Vec<u8>) {
+    set(backend.as_ref(), cipher, 4).await;
+    let entry = REPOS.key(NAME).unwrap();
+    backend.next(Op::DeleteCas, &entry, Fault::Fail);
+    let swept = sweep_at_4(backend.as_ref(), cipher).await;
+    assert_eq!(swept.failures.len(), 1, "{what}: {swept:?}");
+    die_after_copying(backend, cipher, async {}).await;
+    let hashed = list_all_keys(backend.as_ref(), "repos/.expiry-at/.by-hash/")
+        .await
+        .unwrap();
+    let [hashed] = hashed.try_into().unwrap();
+    let stored = unreadable(what, cipher, &hashed);
+    overwrite(backend.as_ref(), &hashed, stored.clone()).await;
+    let version = backend.get(&entry).await.unwrap().1.unwrap();
+    (version, hashed, stored)
+}
+
+/// That sweep may still be about to delete it, and nothing stored tells any more. No sweep gets
+/// past the original either, so without a hint the caller would try again for ever.
+#[tokio::test]
+async fn a_copied_claim_whose_original_cannot_be_read_says_how_to_change_the_deadline() {
+    for what in UNREADABLE {
+        for to in [Some(2_000), None] {
+            let case = format!("{what}, {to:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher, _) = copied(dir.path()).await;
+            let (_, hashed, stored) = copied_claim(what, &backend, &cipher).await;
+            let copy = backend.get(USUAL_DEADLINE).await.unwrap();
+
+            for _ in 0..2 {
+                let error = change(backend.as_ref(), &cipher, to).await.unwrap_err();
+
+                let expected = if what == "newer format" {
+                    ErrorKind::Config
+                } else {
+                    ErrorKind::Corrupt
+                };
+                assert_eq!(ErrorKind::of(&error), expected, "{case}: {error:#}");
+                let text = error.to_string();
+                assert!(text.contains(&hashed), "{case}: {text}");
+                assert!(text.contains("write the entry again"), "{case}: {text}");
+                assert!(!sweep_at_4(backend.as_ref(), &cipher).await.is_complete(), "{case}");
+            }
+
+            assert!(is_there(backend.as_ref()).await, "{case}: deleted");
+            assert_eq!(backend.get(USUAL_DEADLINE).await.unwrap(), copy, "{case}");
+            assert_eq!(backend.get(&hashed).await.unwrap().0, stored, "{case}");
+        }
+    }
+}
+
+/// The delete that may still land is of the version there was.
+#[tokio::test]
+async fn an_entry_written_again_gets_past_a_copied_claim_whose_original_cannot_be_read() {
+    for what in UNREADABLE {
+        for to in [Some(2_000), None] {
+            for is_conditional in [true, false] {
+                let case = format!("{what}, {to:?}, conditional: {is_conditional}");
+                let dir = tempfile::tempdir().unwrap();
+                let (backend, cipher, _) = copied(dir.path()).await;
+                let (version, hashed, stored) = copied_claim(what, &backend, &cipher).await;
+                let store = on_store(&backend, is_conditional);
+                let store = store.as_ref();
+                let (value, etag) = REPOS.get::<u32>(store, &cipher, NAME).await.unwrap();
+                let put = REPOS.put(store, &cipher, NAME, &value.unwrap(), etag.as_deref()).await;
+                assert_eq!(put.unwrap(), Cas::Ok, "{case}");
+
+                change(store, &cipher, to).await.unwrap();
+
+                let late = backend.delete_cas(&REPOS.key(NAME).unwrap(), &version).await;
+                assert_eq!(late.unwrap(), Cas::Conflict, "{case}");
+                for _ in 0..2 {
+                    assert_eq!(deadline(store, &cipher).await, to.map(at), "{case}");
+                    let swept = sweep_at_4(store, &cipher).await;
+                    assert!(swept.is_complete(), "{case}: {swept:?}");
+                }
+                let (kept, _) = REPOS.get::<u32>(store, &cipher, NAME).await.unwrap();
+                assert_eq!(kept, value, "{case}");
+                assert_eq!(backend.get(&hashed).await.unwrap().0, stored, "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_entry_gets_past_a_copied_claim_whose_original_cannot_be_read() {
+    for what in UNREADABLE {
+        for to in [Some(2_000), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher, _) = copied(dir.path()).await;
+            copied_claim(what, &backend, &cipher).await;
+            REPOS.delete(backend.as_ref(), &cipher, NAME).await.unwrap();
+
+            change(backend.as_ref(), &cipher, to).await.unwrap();
+
+            assert_eq!(deadline(backend.as_ref(), &cipher).await, to.map(at), "{what}");
+            assert!(sweep_at_4(backend.as_ref(), &cipher).await.is_complete(), "{what}");
+        }
+    }
+}
+
+/// The deadline goes before the entry, so a restore doesn't get past it by itself.
+#[tokio::test]
+async fn a_restore_over_a_copied_claim_whose_original_cannot_be_read_can_be_finished() {
+    for what in UNREADABLE {
+        for backed_up in [Some(BACKED_UP), None] {
+            let case = format!("{what}, {backed_up:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let (backend, cipher, _) = copied(dir.path()).await;
+            let (source, _) = Faulty::new(&dir.path().join("source"));
+            let put = REPOS.put(source.as_ref(), &cipher, NAME, &2, None).await;
+            assert_eq!(put.unwrap(), Cas::Ok);
+            change(source.as_ref(), &cipher, backed_up).await.unwrap();
+            let stored = back_up(source.as_ref(), &cipher, dir.path()).await;
+            copied_claim(what, &backend, &cipher).await;
+            let (from, to) = (
+                Source::new(stored.as_ref(), &cipher),
+                Destination::new(backend.as_ref(), &cipher),
+            );
+            let options = RestoreOptions::default().on_existing(OnExisting::Overwrite);
+            let refused = restore_collection(from, to, &REPOS, "daily", options)
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{refused:#}").contains("write the entry again"),
+                "{case}: {refused:#}"
+            );
+            assert!(is_there(backend.as_ref()).await, "{case}: deleted");
+
+            let (value, etag) = REPOS.get::<u32>(backend.as_ref(), &cipher, NAME).await.unwrap();
+            let value = value.unwrap();
+            let put = REPOS
+                .put(backend.as_ref(), &cipher, NAME, &value, etag.as_deref())
+                .await;
+            assert_eq!(put.unwrap(), Cas::Ok, "{case}");
+            restore(stored.as_ref(), backend.as_ref(), &cipher).await;
+
+            assert_eq!(deadline(backend.as_ref(), &cipher).await, backed_up.map(at), "{case}");
+            let (restored, _) = REPOS.get::<u32>(backend.as_ref(), &cipher, NAME).await.unwrap();
+            assert_eq!(restored, Some(2), "{case}");
+        }
+    }
+}
+
 /// What the original says counts again if the record written over the copy is deleted.
 #[tokio::test]
 async fn a_restore_over_a_damaged_copy_does_not_bring_back_its_original() {

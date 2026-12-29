@@ -85,6 +85,11 @@ let report = ttl::expire_due(b, &cipher, &NOTES, SystemTime::now(), &ExpiryConfi
 - On an endpoint without conditional deletes (R2, MinIO), a name whose deadline was cancelled or carried out keeps a
   small object under `.expiry-at/`, until it is given a deadline again. On any endpoint, a name keeps one from then on
   if a process died while setting or cancelling its deadline and a sweep had to clean up after it.
+- `set_expiry`, `clear_expiry` or a restore can fail with "an expiry sweep began deleting this entry and may still do
+  it". `compat apply --steps move-times` died halfway, a sweep had begun deleting the entry, and the original record of
+  the deadline is damaged or of a newer version. Trying again doesn't help, and `expire_due` reports the entry in
+  `failures` each time. To keep the entry, read it and `put` it again with the same value; otherwise `delete` it. Then
+  repeat the call. Don't delete the record: that cancels the deadline while a delete may still be on its way.
 
 ## Garbage collection
 

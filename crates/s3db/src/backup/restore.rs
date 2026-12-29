@@ -225,8 +225,9 @@ async fn refuse_entries(backend: &dyn Backend, collection: &Collection, backup_i
 /// none there, whatever it has now. One that has passed meanwhile still counts:
 /// the next [`ttl::expire_due`] deletes the entry, unless [`ttl::set_expiry`] or
 /// [`ttl::clear_expiry`] comes first. If a sweep is deleting an entry just then, or
-/// died doing so, this fails; run it again after a sweep. A backup without
-/// deadlines leaves those of the collection alone.
+/// died doing so, this fails; run it again after a sweep, or do what the error says if no
+/// sweep can finish: see [`ttl::set_expiry`]. A backup without deadlines leaves those of the
+/// collection alone.
 ///
 /// [`Collection::created_at`] is what it was in the backup. To a
 /// [`crate::ReadSnapshot`] of the destination, an entry that wasn't there exists

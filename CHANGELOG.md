@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Expiry
+
+- **A deadline that no sweep can finish says how to change it.** If `MoveTimes` died halfway, a sweep had begun
+  deleting the entry, and the original record of the deadline is damaged or of a newer version, `set_expiry`,
+  `clear_expiry` and `restore_collection` failed with `ErrorKind::Conflict` however often they were tried. They now
+  fail with `ErrorKind::Corrupt`, or `ErrorKind::Config` for a newer version, and the error says what to do: write the
+  entry again, with the same value if need be, or delete it, and repeat the call. Nothing is deleted or ignored for you.
+
 ## v0.8.1 - 2026-12-29
 
 A patch release over 0.8.0: nothing to convert, and no change of the storage format.
