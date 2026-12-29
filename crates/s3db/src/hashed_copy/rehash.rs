@@ -2,13 +2,13 @@
 //! rehash under way, from the value that the entry holds.
 
 use super::clear::{Held, Layout};
-use super::{Copied, PAGE_KEYS, Shape, write_entry};
+use super::{Copied, PAGE_KEYS, Shape, entry_may_nest, write_entry};
 use crate::backend::Backend;
 use crate::cipher::Cipher;
 use crate::index::{SecondaryIndex, Segment};
 use crate::index_hash::IndexHasher;
 use crate::multi_index::MultiIndex;
-use crate::nesting::ensure_index_listed;
+use crate::nesting::{ensure_index_listed, may_create, warn_if_hidden};
 use crate::sharded_index::{self, ShardedIndex};
 use anyhow::Result;
 
@@ -85,7 +85,8 @@ impl MultiIndex {
     ///
     /// # Errors
     ///
-    /// As [`SecondaryIndex::rehash`].
+    /// As [`SecondaryIndex::rehash`]. [`crate::ErrorKind::Refused`], copying nothing, also
+    /// for a member that [`Self::copy_to_hashed`] refuses to copy.
     pub async fn rehash(&self, backend: &dyn Backend, cipher: &Cipher) -> Result<RehashReport> {
         let next = hasher_of(&self.segment, &self.root, &self.kind)?;
         let index = Rehash::new(backend, cipher, (&self.root, &self.kind), next).await?;
@@ -110,6 +111,20 @@ pub(crate) enum To<'a> {
     Flat,
     /// Claimed one by one, in whatever layout the index has.
     Sharded(&'a ShardedIndex),
+}
+
+/// What a key under the secret in use is to a rehash.
+enum Found<'k> {
+    /// Released since the listing, or never held by anybody.
+    Nothing,
+    Skipped,
+    WithoutValue,
+    Entry {
+        value: Vec<u8>,
+        /// What follows the hash in the key.
+        rest: &'k str,
+        stored: Vec<u8>,
+    },
 }
 
 /// One index being moved to the secret of a rehash.
@@ -148,6 +163,11 @@ impl<'a> Rehash<'a> {
     pub(crate) async fn run(&self, from: Layout<'_>, to: To<'_>) -> Result<RehashReport> {
         ensure_index_listed(self.backend, self.root, self.kind).await?;
         let old = self.current().directory(self.root, self.kind);
+        if matches!(from, Layout::Flat(Shape::Memberships))
+            && warn_if_hidden(self.backend, "this rehash of an index").await
+        {
+            self.ensure_copies_listed(from, &old).await?;
+        }
         let mut report = RehashReport::default();
         let mut after: Option<String> = None;
         loop {
@@ -157,31 +177,20 @@ impl<'a> Rehash<'a> {
                 if from.is_epoch(name) {
                     continue;
                 }
-                let (indexed, stored) = match from.read(self.backend, self.cipher, &key).await? {
-                    // Released since the listing, or never held by anybody.
-                    Held::Nothing | Held::Reservation { .. } => continue,
-                    Held::Entry { indexed, stored, .. } => (indexed, stored),
-                    Held::Unreadable => {
-                        report.checked += 1;
+                let found = self.find(from, &key, name).await?;
+                report.checked += u64::from(!matches!(found, Found::Nothing));
+                let (value, rest, stored) = match found {
+                    Found::Nothing => continue,
+                    Found::Skipped => {
                         report.skipped.push(key);
                         continue;
                     }
+                    Found::WithoutValue => {
+                        report.without_value.push(key);
+                        continue;
+                    }
+                    Found::Entry { value, rest, stored } => (value, rest, stored),
                 };
-                report.checked += 1;
-                let Some((hash, rest)) = from.split(name).filter(|(hash, _)| from.reaches(hash, &key)) else {
-                    report.skipped.push(key);
-                    continue;
-                };
-                let Some(value) = indexed else {
-                    report.without_value.push(key);
-                    continue;
-                };
-                // No lookup of the value finds this one, which was made for another
-                // name or index: moved, it would answer for it.
-                if self.current.segment(self.root, self.kind, &value) != hash {
-                    report.skipped.push(key);
-                    continue;
-                }
                 match self.copy(to, &value, rest, &stored).await? {
                     Copied::Written => report.copied += 1,
                     Copied::AlreadyThere => {}
@@ -200,12 +209,65 @@ impl<'a> Rehash<'a> {
         Ok(report)
     }
 
+    /// What `key` has, whose `name` follows the directory of the secret in use.
+    async fn find<'k>(&self, from: Layout<'_>, key: &str, name: &'k str) -> Result<Found<'k>> {
+        let (indexed, stored) = match from.read(self.backend, self.cipher, key).await? {
+            Held::Nothing | Held::Reservation { .. } => return Ok(Found::Nothing),
+            Held::Entry { indexed, stored, .. } => (indexed, stored),
+            Held::Unreadable => return Ok(Found::Skipped),
+        };
+        let Some((hash, rest)) = from.split(name).filter(|(hash, _)| from.reaches(hash, key)) else {
+            return Ok(Found::Skipped);
+        };
+        let Some(value) = indexed else {
+            return Ok(Found::WithoutValue);
+        };
+        // No lookup of the value finds this one, which was made for another
+        // name or index: moved, it would answer for it.
+        if self.current.segment(self.root, self.kind, &value) != hash {
+            return Ok(Found::Skipped);
+        }
+        Ok(Found::Entry { value, rest, stored })
+    }
+
+    /// As that of [`super::HashedCopy`], for the entries under `old`.
+    async fn ensure_copies_listed(&self, from: Layout<'_>, old: &str) -> Result<()> {
+        let mut after: Option<String> = None;
+        loop {
+            let page = self.backend.list_page(old, after.as_deref(), PAGE_KEYS).await?;
+            for (key, _size) in &page.entries {
+                let Some(name) = key.strip_prefix(old) else { continue };
+                // By its name first: hardly any does, and the rest needn't be read twice.
+                let nests = from
+                    .split(name)
+                    .is_some_and(|(_, rest)| entry_may_nest(self.root, self.kind, rest));
+                if !nests {
+                    continue;
+                }
+                // A copy that is there already only gets compared.
+                if let Found::Entry { value, rest, .. } = self.find(from, key, name).await? {
+                    let _ = may_create(self.backend, &self.new_key(&value, rest)).await?;
+                }
+            }
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// The key that a flat index gives the entry.
+    fn new_key(&self, value: &[u8], rest: &str) -> String {
+        let directory = Segment::Hashed(self.next.clone()).directory(self.root, self.kind);
+        format!("{directory}{}{rest}", self.next.segment(self.root, self.kind, value))
+    }
+
     async fn copy(&self, to: To<'_>, value: &[u8], rest: &str, stored: &[u8]) -> Result<Copied> {
         match to {
             To::Flat => {
-                let directory = Segment::Hashed(self.next.clone()).directory(self.root, self.kind);
-                let key = format!("{directory}{}{rest}", self.next.segment(self.root, self.kind, value));
-                write_entry(self.backend, self.cipher, &key, value, stored).await
+                let nests = entry_may_nest(self.root, self.kind, rest);
+                let key = self.new_key(value, rest);
+                write_entry(self.backend, self.cipher, (&key, nests), value, stored).await
             }
             To::Sharded(index) => {
                 // It only takes text, so nothing else is an entry of it.

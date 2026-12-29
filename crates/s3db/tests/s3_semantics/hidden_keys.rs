@@ -285,6 +285,133 @@ async fn an_index_is_not_moved_where_its_entries_may_be_hidden() {
     assert_refused(rehashed.rehash(s3, cipher).await);
 }
 
+/// An index `idx/file` that an earlier version filled, in a store that hides nested keys.
+/// `0` and `z` come before and after `a.json/b` in its listing.
+async fn filled(segment: Segment, cipher: &Cipher) -> (Arc<Fake>, Arc<dyn Backend>) {
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let index = MultiIndex::new("idx", "file", segment);
+    for member in ["0", "a.json/b", "z"] {
+        let key = index.entry_key("so.me", member).unwrap();
+        assert_eq!(put_json(s3.as_ref(), &key, &1u32, None, cipher).await.unwrap(), Cas::Ok);
+    }
+    (fake, s3)
+}
+
+/// `a.json/b` is a member that would be below the key of `a`. All of the index or nothing.
+#[tokio::test]
+async fn a_member_that_would_not_be_listed_is_not_copied_nor_any_other() {
+    let cipher = &cipher();
+    for (segment, encoded) in [(Segment::Raw, "so.me"), (Segment::Base64, "c28ubWU")] {
+        let (fake, s3) = filled(segment.clone(), cipher).await;
+        let s3 = s3.as_ref();
+        let hasher = IndexHasher::get_or_create(s3, cipher).await.unwrap();
+        let hashed = MultiIndex::new("idx", "file", Segment::Hashed(hasher));
+        let before = fake.keys();
+        assert_refused(hashed.copy_to_hashed(s3, cipher, segment.clone(), "so.me").await);
+        assert_eq!(fake.keys(), before);
+
+        // The way out: under another name.
+        let old = MultiIndex::new("idx", "file", segment.clone());
+        old.add(s3, cipher, "so.me", "a/b", &1u32).await.unwrap();
+        s3.delete(&format!("idx/file/{encoded}/a.json/b.json"))
+            .await
+            .unwrap()
+            .ensure_complete()
+            .unwrap();
+        let report = hashed.copy_to_hashed(s3, cipher, segment, "so.me").await.unwrap();
+        assert!(report.is_complete() && report.copied == 3, "{report:?}");
+        assert_eq!(hashed.members(s3, cipher, "so.me").await.unwrap(), ["0", "a/b", "z"]);
+    }
+}
+
+/// What an earlier version copied is there to be compared, not created.
+#[tokio::test]
+async fn a_nested_member_copied_already_does_not_stop_a_copy() {
+    let cipher = &cipher();
+    let (_fake, s3) = filled(Segment::Raw, cipher).await;
+    let s3 = s3.as_ref();
+    let hasher = IndexHasher::get_or_create(s3, cipher).await.unwrap();
+    let hashed = MultiIndex::new("idx", "file", Segment::Hashed(hasher));
+    let key = hashed.entry_key("so.me", "a.json/b").unwrap();
+    // As a build from before entries had their value left it: the copy adds it.
+    assert_eq!(put_json(s3, &key, &1u32, None, cipher).await.unwrap(), Cas::Ok);
+    let report = hashed.copy_to_hashed(s3, cipher, Segment::Raw, "so.me").await.unwrap();
+    assert!(report.is_complete() && report.copied == 3, "{report:?}");
+    let report = hashed.copy_to_hashed(s3, cipher, Segment::Raw, "so.me").await.unwrap();
+    assert!(report.is_complete() && report.copied == 0, "{report:?}");
+}
+
+#[tokio::test]
+async fn a_member_that_would_not_be_listed_stops_a_rehash_before_it_copies() {
+    let cipher = &cipher();
+    let (from, aws) = Fake::start(Endpoint::Aws).await;
+    let aws = aws.as_ref();
+    let hasher = IndexHasher::get_or_create(aws, cipher).await.unwrap();
+    let hashed = MultiIndex::new("idx", "file", Segment::Hashed(hasher));
+    // Several values, since the order of their hashes isn't known.
+    for value in ["a", "b", "c"] {
+        hashed.add_member(aws, cipher, value, "z").await.unwrap();
+    }
+    hashed.add_member(aws, cipher, "b", "a.json/b").await.unwrap();
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let s3 = s3.as_ref();
+    for key in from.keys() {
+        fake.store(&key, &aws.get(&key).await.unwrap().0);
+    }
+
+    let next = IndexHasher::begin_rehash(s3, cipher).await.unwrap();
+    let rehashed = MultiIndex::new("idx", "file", Segment::Hashed(next));
+    let before = fake.keys();
+    assert_refused(rehashed.rehash(s3, cipher).await);
+    assert_eq!(fake.keys(), before);
+    // Forged, it isn't copied, and stops nothing.
+    let nested = hashed.entry_key("b", "a.json/b").unwrap();
+    fake.store(&nested, b"forged");
+    let report = rehashed.rehash(s3, cipher).await.unwrap();
+    assert_eq!((report.copied, report.skipped), (3, vec![nested]));
+
+    // Where nothing is hidden, it is copied like any other.
+    let next = IndexHasher::begin_rehash(aws, cipher).await.unwrap();
+    let rehashed = MultiIndex::new("idx", "file", Segment::Hashed(next));
+    let report = rehashed.rehash(aws, cipher).await.unwrap();
+    assert!(report.is_complete() && report.copied == 4, "{report:?}");
+}
+
+/// One hidden already can't be reported, so the log says that there may be some.
+#[tokio::test]
+async fn a_copy_of_memberships_warns_that_it_may_not_see_them_all() {
+    let cipher = &cipher();
+    for (endpoint, expected) in [(Endpoint::HidesNested, 2), (Endpoint::Aws, 0)] {
+        let warnings = Warnings::default();
+        let _guard = log_capture::set_default(warnings.clone());
+        let (_fake, s3) = Fake::start(endpoint).await;
+        let s3 = s3.as_ref();
+        let hasher = IndexHasher::get_or_create(s3, cipher).await.unwrap();
+        BY_FILE.add_member(s3, cipher, "so.me", "z").await.unwrap();
+        let hashed = MultiIndex::new("idx", "file", Segment::Hashed(hasher));
+        let report = hashed.copy_to_hashed(s3, cipher, Segment::Raw, "so.me").await.unwrap();
+        assert_eq!(report.copied, 1);
+        let next = IndexHasher::begin_rehash(s3, cipher).await.unwrap();
+        let rehashed = MultiIndex::new("idx", "file", Segment::Hashed(next));
+        assert_eq!(rehashed.rehash(s3, cipher).await.unwrap().copied, 1);
+        assert_eq!(warnings.0.lock().unwrap().len(), expected);
+    }
+}
+
+/// A name that nobody sealed isn't copied, so it is no reason to refuse the others.
+#[tokio::test]
+async fn a_forged_nested_member_does_not_stop_a_copy() {
+    let (fake, s3) = Fake::start(Endpoint::HidesNested).await;
+    let (s3, cipher) = (s3.as_ref(), &cipher());
+    let hasher = IndexHasher::get_or_create(s3, cipher).await.unwrap();
+    BY_FILE.add_member(s3, cipher, "so.me", "z").await.unwrap();
+    let forged = BY_FILE.entry_key("so.me", "a.json/b").unwrap();
+    fake.store(&forged, b"forged");
+    let hashed = MultiIndex::new("idx", "file", Segment::Hashed(hasher));
+    let report = hashed.copy_to_hashed(s3, cipher, Segment::Raw, "so.me").await.unwrap();
+    assert_eq!((report.copied, report.skipped), (1, vec![forged]));
+}
+
 /// `lsm/par.json` is the key of an entry, and `users.json` at the root of the bucket isn't.
 #[tokio::test]
 async fn a_table_whose_objects_would_not_be_listed_is_not_created() {

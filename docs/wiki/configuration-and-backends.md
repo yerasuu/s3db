@@ -155,6 +155,9 @@ migrations and `reencrypt`, after which `forget_key` used to drop the key it sti
   (since 0.8.1). The indexed value doesn't matter. `copy_to_hashed`, `rehash` and rebalances of that index are refused
   too, since they go by listings. Claims already stored can be read, replaced and released. To move it, `reindex` into
   one with another root.
+- **`copy_to_hashed` and `rehash` of a `MultiIndex`** are also refused, with nothing copied, if a member they would copy
+  has such a name, `a.json/b` (since 0.8.1): add it under another one and remove it first. One that is hidden already
+  they can't see, so they log a warning. Look for those as below before `clear_unhashed` or `complete_rehash`.
 - **A new LSM table** with such a root is refused too (since 0.8.1). One with a manifest or a lease in the bucket opens
   and is written as before; `Table::read_log` returns the rows of one that was never flushed.
 - **A key given to `TxnOp::create` or `UpdateOp::create`** is judged without knowing its collection: refused if a part

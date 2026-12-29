@@ -109,6 +109,11 @@ impl Bucket {
 
 #[async_trait::async_trait]
 impl Backend for Bucket {
+    /// Or finding out would use up the writes left.
+    async fn hides_nested_keys(&self) -> Result<bool> {
+        self.inner.hides_nested_keys().await
+    }
+
     async fn get(&self, key: &str) -> Result<(Vec<u8>, Option<String>)> {
         self.turn().await;
         self.inner.get(key).await

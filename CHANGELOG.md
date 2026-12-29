@@ -49,6 +49,10 @@ aren't affected.
   This covers `SecondaryIndex`, `MultiIndex` and `ShardedIndex`, their transaction ops and `reindex`. What is stored can
   still be read, replaced and released. `copy_to_hashed`, `rehash` and rebalances of such an index are refused too:
   they go by listings, and would lose what isn't listed. Move it to another root with `reindex`.
+- **`copy_to_hashed` and `rehash` of a `MultiIndex` with a member such as `a.json/b`** are refused before anything is
+  copied (`ErrorKind::Refused`), as adding that member already was: the copy could have been left out of listings. Add
+  it under another name and remove it, then run them again. They now also log a warning on such a store, since a member
+  that is hidden already isn't copied and can't be reported.
 - **A new LSM table with such a root** (`Table::open`, `SecondaryLsmIndex::open`, `WriterLease::acquire`) is refused.
   One that has a manifest or a lease in the bucket opens and is written as before. If a table was never flushed, all it
   has is its local log: `Table::read_log` returns the rows, to put them in a table with another root.

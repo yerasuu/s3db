@@ -135,9 +135,10 @@ pub(crate) async fn ensure_listed(backend: &dyn Backend, key: &str) -> Result<()
 }
 
 /// Warns that `what`, about to go by the listings of `backend`, may miss some objects.
-pub(crate) async fn warn_if_hidden(backend: &dyn Backend, what: &'static str) {
+/// `false` if it can't.
+pub(crate) async fn warn_if_hidden(backend: &dyn Backend, what: &'static str) -> bool {
     match backend.hides_nested_keys().await {
-        Ok(false) => {}
+        Ok(false) => return false,
         Ok(true) => tracing::warn!(
             target: "s3db::nesting",
             "this store leaves objects below another one's key out of its listings: {what} doesn't see entries \
@@ -153,6 +154,7 @@ pub(crate) async fn warn_if_hidden(backend: &dyn Backend, what: &'static str) {
             );
         }
     }
+    true
 }
 
 /// [`Backend::hides_nested_keys`] by trying it: stores an object and one below it, and

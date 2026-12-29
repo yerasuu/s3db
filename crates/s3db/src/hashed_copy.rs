@@ -22,7 +22,7 @@ use crate::error::ErrorKind;
 use crate::index::{IndexKey, SecondaryIndex, Segment};
 use crate::index_hash::{HashedEntry, IndexHasher};
 use crate::multi_index::MultiIndex;
-use crate::nesting::ensure_index_listed;
+use crate::nesting::{ensure_index_listed, index_may_nest, may_create, warn_if_hidden};
 use crate::payload::{StoredObject, read_object};
 use anyhow::Result;
 
@@ -221,7 +221,11 @@ impl MultiIndex {
     ///
     /// # Errors
     ///
-    /// As [`SecondaryIndex::copy_to_hashed`].
+    /// As [`SecondaryIndex::copy_to_hashed`]. [`crate::ErrorKind::Refused`], before anything
+    /// is copied, also when the copy of some member would be an entry that [`Self::add`]
+    /// refuses to create, such as that of `a.json/b` on MinIO: add it under another name
+    /// and remove it first. One that the store already leaves out of its listings can't be
+    /// seen here: a warning is logged where there may be any.
     pub async fn copy_to_hashed(
         &self,
         backend: &dyn Backend,
@@ -326,6 +330,9 @@ impl<'a> HashedCopy<'a> {
         if matches!(self.from, Segment::Raw) {
             self.refuse_encoded_names(backend, cipher, &old).await?;
         }
+        if matches!(self.shape, Shape::Memberships) && warn_if_hidden(backend, "this copy of an index").await {
+            self.ensure_copies_listed(backend, cipher, &old, &new).await?;
+        }
         let mut report = HashedCopyReport::default();
         let mut after: Option<String> = None;
         loop {
@@ -338,16 +345,13 @@ impl<'a> HashedCopy<'a> {
                     continue;
                 }
                 report.checked += 1;
-                let value = self
-                    .shape
-                    .split(name)
-                    .and_then(|(encoded, rest)| Some((indexed_value(self.from, encoded)?, rest)));
-                let Some((value, rest)) = value else {
+                let Some((value, rest)) = self.entry(name) else {
                     report.skipped.push(key.clone());
                     continue;
                 };
-                let new_key = format!("{new}{}{rest}", self.hasher.segment(self.root, self.kind, &value));
-                match copy_entry(backend, cipher, key, &new_key, &value).await? {
+                let new_key = self.new_key(&new, &value, rest);
+                let nests = entry_may_nest(self.root, self.kind, rest);
+                match copy_entry(backend, cipher, key, (&new_key, nests), &value).await? {
                     Copied::Written => report.copied += 1,
                     Copied::AlreadyThere => {}
                     Copied::Conflict => report.conflicts.push(key.clone()),
@@ -362,6 +366,40 @@ impl<'a> HashedCopy<'a> {
         // Out of use meanwhile, nothing that was copied since is ever found.
         self.hasher.ensure_in_use(backend, cipher).await?;
         Ok(report)
+    }
+
+    /// The value that the old entry `name` is of, and what follows it in the key.
+    fn entry<'n>(&self, name: &'n str) -> Option<(Vec<u8>, &'n str)> {
+        let (encoded, rest) = self.shape.split(name)?;
+        Some((indexed_value(self.from, encoded)?, rest))
+    }
+
+    fn new_key(&self, new: &str, value: &[u8], rest: &str) -> String {
+        format!("{new}{}{rest}", self.hasher.segment(self.root, self.kind, value))
+    }
+
+    /// Fails if the store would leave the copy of some entry out of its listings. Of all of
+    /// them before the first is written, or the index would be left half copied.
+    async fn ensure_copies_listed(&self, backend: &dyn Backend, cipher: &Cipher, old: &str, new: &str) -> Result<()> {
+        let mut after: Option<String> = None;
+        loop {
+            let page = backend.list_page(old, after.as_deref(), PAGE_KEYS).await?;
+            for (key, _size) in &page.entries {
+                let name = key.strip_prefix(old).filter(|name| !name.starts_with('.'));
+                let Some((value, rest)) = name.and_then(|name| self.entry(name)) else {
+                    continue;
+                };
+                // One that doesn't open isn't copied, and anybody can write its name.
+                if entry_may_nest(self.root, self.kind, rest) && opens(backend, cipher, key).await? {
+                    // A copy that is there already only gets compared.
+                    let _ = may_create(backend, &self.new_key(new, &value, rest)).await?;
+                }
+            }
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => return Ok(()),
+            }
+        }
     }
 
     /// Fails unless `known` has an entry under the name `from` gives it.
@@ -512,13 +550,19 @@ async fn opens(backend: &dyn Backend, cipher: &Cipher, key: &str) -> Result<bool
     Ok(matches!(stored, StoredObject::Found { sealed, .. } if cipher.open(key, &sealed).is_ok()))
 }
 
+/// Whether the entry whose key goes on with `rest` after its value may be below the key of
+/// another, see [`crate::nesting`].
+fn entry_may_nest(root: &str, kind: &str, rest: &str) -> bool {
+    index_may_nest(root, kind, rest.strip_prefix('/').unwrap_or_default())
+}
+
 /// Seals what `old_key` holds for `new_key`, the hashed name of `value`, unless
-/// something is there.
+/// something is there. With `new_key` goes whether it [may nest](entry_may_nest).
 async fn copy_entry(
     backend: &dyn Backend,
     cipher: &Cipher,
     old_key: &str,
-    new_key: &str,
+    new_key: (&str, bool),
     value: &[u8],
 ) -> Result<Copied> {
     let sealed = match read_object(backend, old_key).await? {
@@ -537,13 +581,21 @@ async fn copy_entry(
 }
 
 /// Makes `key`, the hashed name of `value`, hold `stored`, unless it holds
-/// something else. One that holds it without the value gets that.
-async fn write_entry(backend: &dyn Backend, cipher: &Cipher, key: &str, value: &[u8], stored: &[u8]) -> Result<Copied> {
+/// something else. One that holds it without the value gets that. If it `nests`, it is only
+/// created where the store lists it.
+async fn write_entry(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    (key, nests): (&str, bool),
+    value: &[u8],
+    stored: &[u8],
+) -> Result<Copied> {
     let plain = HashedEntry::seal_form(value, stored)?;
     let mut expected = None;
     for _ in 0..MAX_UPDATE_ATTEMPTS {
+        let is_there = expected.is_none() && nests && may_create(backend, key).await? == Cas::Conflict;
         let sealed = cipher.seal(key, &plain, CompressionStrategy::None)?;
-        if backend.put_cas(key, sealed, expected.as_deref()).await? == Cas::Ok {
+        if !is_there && backend.put_cas(key, sealed, expected.as_deref()).await? == Cas::Ok {
             return Ok(Copied::Written);
         }
         let (there, etag) = backend.get_uncached(key).await?;
