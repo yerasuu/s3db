@@ -293,13 +293,11 @@ fn rmpv_to_json(value: rmpv::Value) -> serde_json::Value {
             .unwrap_or_else(|| J::String(i.to_string())),
         V::F32(f) => serde_json::Number::from_f64(f as f64).map(J::Number).unwrap_or(J::Null),
         V::F64(f) => serde_json::Number::from_f64(f).map(J::Number).unwrap_or(J::Null),
-        // Bytes declared as a string in the msgpack that aren't valid UTF-8:
-        // there is no reasonable text form, so they are treated as binary
-        // (same prefix as `Binary`). `is_str()` (which only takes `&self`)
-        // picks the branch BEFORE `into_str`/`into_bytes` moves `s` -- asking
-        // for both by value doesn't compile (`Utf8String` isn't `Copy`).
-        V::String(s) if s.is_str() => J::String(s.into_str().expect("is_str() ya lo confirmó")),
-        V::String(s) => J::String(format!("base64:{}", BASE64.encode(s.into_bytes()))),
+        // The bytes are taken whole so that a string that isn't UTF-8 is shown
+        // as binary, with nothing assumed about where the value came from.
+        V::String(s) => J::String(
+            String::from_utf8(s.into_bytes()).unwrap_or_else(|e| format!("base64:{}", BASE64.encode(e.into_bytes()))),
+        ),
         V::Binary(bytes) => J::String(format!("base64:{}", BASE64.encode(bytes))),
         V::Array(items) => J::Array(items.into_iter().map(rmpv_to_json).collect()),
         V::Map(entries) => {

@@ -17,6 +17,11 @@
   - If the check gets no answer, that write fails with the error and the next one checks again.
   - A bucket that was written to through such a server may have lost updates already, which nothing can tell now.
 
+### REST browser
+
+- `GET /collections/{name}/{entry}` converts stored strings without an internal `expect`. No stored value was found
+  to reach it, so responses don't change.
+
 ## v0.8.0 - 2026-12-27
 
 Coming from 0.7.1? [Upgrading to 0.8.0](docs/upgrading/0.8.0.md) lists every breaking change, by area. From 0.6.x or

@@ -203,6 +203,19 @@ async fn a_key_that_is_itself_a_map_does_not_inflate_the_answer() {
 }
 
 #[tokio::test]
+async fn a_string_that_is_not_utf8_is_shown_as_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = serving(dir.path()).await;
+    // {"a": str(0xff 0xfe)}
+    store_raw(dir.path(), "latin", &[0x81, 0xa1, b'a', 0xa2, 0xff, 0xfe]).await;
+
+    let response = get(addr, "/collections/users/latin", Some("localhost")).await;
+
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert!(response.contains(r#"{"a":"base64://4="}"#), "{response:?}");
+}
+
+#[tokio::test]
 async fn a_value_nested_too_deeply_is_an_error_not_a_stack_overflow() {
     let dir = tempfile::tempdir().unwrap();
     let addr = serving(dir.path()).await;
