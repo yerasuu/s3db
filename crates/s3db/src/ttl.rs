@@ -59,7 +59,7 @@
 mod move_deadline;
 
 pub(crate) use move_deadline::move_deadline;
-use move_deadline::what_counts;
+use move_deadline::{give_up_original, what_counts};
 
 use crate::backend::{Backend, Cas, delete_marking, is_permanent};
 use crate::cipher::Cipher;
@@ -165,7 +165,8 @@ struct ReverseMarker {
 /// on any store: the one at the hashed key would count again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum Twin {
-    /// At the usual key: as copied from the one at the hashed key, which had this etag.
+    /// At the usual key: as copied from the one at the hashed key, which had this etag. Or what
+    /// [`give_up_original`] notes.
     CopyOf(String),
     /// At the usual key: written after it was copied, so the other one doesn't count.
     Superseded,
@@ -328,42 +329,31 @@ async fn find_deadline<'a>(
 /// the original before it was copied claims that one, gives its claim back or deletes the entry,
 /// and what is written over the copy doesn't stop it. Finishing the move does.
 ///
-/// It is still a copy if the original can't be read, and the error of that comes with it. No
-/// sweep goes on over that one either, and failing would leave no way to change the deadline.
+/// # Errors
+///
+/// Among others, if the original can't be read and a sweep may be deleting the entry because of
+/// it: see [`give_up_original`].
 async fn find_to_change<'a>(
     backend: &dyn Backend,
     cipher: &Cipher,
     collection: &Collection,
     name: &'a str,
-) -> Result<(Found<'a>, Option<anyhow::Error>)> {
-    let found = find_deadline(backend, collection, name, Read::Uncached).await?;
-    let stored = (found.sealed.clone(), found.etag.clone());
-    let (marker, _) = open_record::<ReverseMarker>(&found.at.key, stored, cipher)?;
-    if !matches!(marker.twin, Some(Twin::CopyOf(_))) {
-        return Ok((found, None));
+) -> Result<Found<'a>> {
+    for _ in 0..MAX_UPDATE_ATTEMPTS {
+        let found = find_deadline(backend, collection, name, Read::Uncached).await?;
+        let stored = (found.sealed.clone(), found.etag.clone());
+        let (marker, _) = open_record::<ReverseMarker>(&found.at.key, stored, cipher)?;
+        if !matches!(marker.twin, Some(Twin::CopyOf(_))) {
+            return Ok(found);
+        }
+        match move_deadline(backend, cipher, collection, name).await {
+            Err(error) if is_unreadable(&error) => {
+                give_up_original(backend, cipher, collection, name, error).await?;
+            }
+            moved => moved?,
+        }
     }
-    match move_deadline(backend, cipher, collection, name).await {
-        Ok(()) => Ok((find_deadline(backend, collection, name, Read::Uncached).await?, None)),
-        Err(error) if is_unreadable(&error) => Ok((found, Some(error))),
-        Err(error) => Err(error),
-    }
-}
-
-/// The error for a copy at `at` of a sweep's claim, whose original can't be read because of
-/// `unreadable`.
-///
-/// Whether that sweep is still at it can't be told, so the claim holds. No sweep gets past the
-/// original to end it, so this is not a [`ErrorKind::Conflict`], which trying again may solve.
-/// Every delete of that sweep is of the version it claimed: with another one stored, or none,
-/// the claim is over, see [`is_over`].
-fn stuck_claim(unreadable: anyhow::Error, at: &RecordKey<'_>) -> anyhow::Error {
-    unreadable.context(format!(
-        "{}: an expiry sweep began deleting this entry and may still do it: the record that would tell, {}, can't be \
-         read. To keep the entry, write the entry again, with the same value if need be; if not, delete it. Then \
-         try again. Don't delete that record",
-        at.name,
-        at.other()
-    ))
+    crate::error::fail!(Conflict, "{name}: its expiry kept being moved, try again")
 }
 
 /// Whether `error` is that of a record which is damaged, or of a newer version.
@@ -385,9 +375,13 @@ fn is_unreadable(error: &anyhow::Error) -> bool {
 ///
 /// [`ErrorKind::Corrupt`], or [`ErrorKind::Config`] for one of a newer version, if a record of
 /// the deadline can't be read. If that is the original of a copy that
-/// [`crate::compat::Step::MoveTimes`] left halfway, it only fails if a sweep had begun deleting
-/// the entry, and trying again doesn't help: write the entry again, with the same value if need
-/// be, or delete it. The sweep can't delete what is written since, and this works then.
+/// [`crate::compat::Step::MoveTimes`] left halfway, a sweep may be deleting the entry and nothing
+/// tells, so trying again doesn't help:
+///
+/// - If it is damaged, write the entry again after the error, with the same value if need be, or
+///   delete it. No sweep can delete what is written since. This works then, and replaces that
+///   record. It works at once if there is no entry.
+/// - If it is of a newer version, only that version can change the deadline.
 pub async fn set_expiry(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -446,21 +440,12 @@ async fn store_deadline(
         // Looked up every time, not only read again: one that was cleared may have been
         // set at its other key since, and writing here too would leave a second one
         // that comes back when the first is cleared.
-        let (mut found, unreadable) = find_to_change(backend, cipher, collection, name).await?;
+        let mut found = find_to_change(backend, cipher, collection, name).await?;
         if is_hashed && found.etag.is_none() {
             found.at = RecordKey::new(&expiry_at_prefix(collection), name, Layout::Hashed);
         }
         let is_new = found.etag.is_none() && found.at.layout == Layout::Usual;
-        match set_found(
-            backend,
-            cipher,
-            collection,
-            expires_at_ms,
-            (found, unreadable),
-            &mut unused,
-        )
-        .await
-        {
+        match set_found(backend, cipher, collection, expires_at_ms, found, &mut unused).await {
             Ok(Cas::Ok) => {
                 for key in &unused {
                     delete_best_effort(backend, key).await;
@@ -486,7 +471,7 @@ async fn set_found(
     cipher: &Cipher,
     collection: &Collection,
     expires_at_ms: u64,
-    (found, unreadable): (Found<'_>, Option<anyhow::Error>),
+    found: Found<'_>,
     unused: &mut Vec<String>,
 ) -> Result<Cas> {
     let Found {
@@ -511,9 +496,6 @@ async fn set_found(
     if is_claimed(backend, cipher, collection, name, &previous).await?
         && !is_over(backend, &entry_key, previous.claim.as_ref()).await?
     {
-        if let Some(unreadable) = unreadable {
-            return Err(stuck_claim(unreadable, &reverse));
-        }
         crate::error::fail!(
             Conflict,
             "{name}: an expiry sweep is currently purging this entry; retry once it's gone"
@@ -799,8 +781,8 @@ async fn twin_of_damaged(backend: &dyn Backend, at: &RecordKey<'_>) -> Result<Op
 /// # Errors
 ///
 /// `name` may still expire; call this again. It also fails once a sweep has
-/// begun deleting the entry, which is then past saving, except for a copy whose original can't
-/// be read: see [`set_expiry`].
+/// begun deleting the entry, which is then past saving, except if it isn't known whether one has:
+/// see [`set_expiry`].
 pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &Collection, name: &str) -> Result<()> {
     without_replay(cancel_deadline(backend, cipher, collection, name)).await
 }
@@ -808,17 +790,14 @@ pub async fn clear_expiry(backend: &dyn Backend, cipher: &Cipher, collection: &C
 async fn cancel_deadline(backend: &dyn Backend, cipher: &Cipher, collection: &Collection, name: &str) -> Result<()> {
     let entry_key = collection.key(name)?;
     for _ in 0..MAX_UPDATE_ATTEMPTS {
-        let (found, unreadable) = find_to_change(backend, cipher, collection, name).await?;
         let Found {
             at: reverse,
             sealed,
             etag,
-        } = found;
+        } = find_to_change(backend, cipher, collection, name).await?;
         let (current, etag) = open_record::<ReverseMarker>(&reverse.key, (sealed, etag), cipher)?;
         let Some(etag) = etag else { return Ok(()) };
-        // A copy that says so is written over all the same: what it was copied from can't be
-        // read now, and if that is put right it counts until the copy stops being one.
-        if current.expires_at_ms == CLEARED_MS && !matches!(current.twin, Some(Twin::CopyOf(_))) {
+        if current.expires_at_ms == CLEARED_MS {
             // Only where that is conditional, see `CLEARED_MS`.
             if !current.fenced && current.twin.is_none() {
                 let _ = backend.delete_cas(&reverse.key, &etag).await;
@@ -830,9 +809,6 @@ async fn cancel_deadline(backend: &dyn Backend, cipher: &Cipher, collection: &Co
         if is_claimed(backend, cipher, collection, name, &current).await?
             && !is_over(backend, &entry_key, current.claim.as_ref()).await?
         {
-            if let Some(unreadable) = unreadable {
-                return Err(stuck_claim(unreadable, &reverse));
-            }
             crate::error::fail!(
                 Conflict,
                 "{name}: an expiry sweep is currently purging this entry, too late to cancel it"

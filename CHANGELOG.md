@@ -4,11 +4,17 @@
 
 ### Expiry
 
-- **A deadline that no sweep can finish says how to change it.** If `MoveTimes` died halfway, a sweep had begun
-  deleting the entry, and the original record of the deadline is damaged or of a newer version, `set_expiry`,
-  `clear_expiry` and `restore_collection` failed with `ErrorKind::Conflict` however often they were tried. They now
-  fail with `ErrorKind::Corrupt`, or `ErrorKind::Config` for a newer version, and the error says what to do: write the
-  entry again, with the same value if need be, or delete it, and repeat the call. Nothing is deleted or ignored for you.
+- **`set_expiry` and `clear_expiry` no longer succeed on an entry that is then deleted.** It happened if `MoveTimes`
+  died halfway, a sweep claimed the entry after its deadline was copied, and the original record of the deadline was
+  then damaged or written by a newer version. Whether a sweep has claimed the entry can't be told in that state, so
+  both calls, and `restore_collection`, now refuse to change the deadline of an entry that exists, also where they used
+  to go ahead and no sweep was running:
+  - If the record is damaged, with `ErrorKind::Corrupt`. The error says what to do: write the entry again, with the
+    same value if need be, or delete it, and repeat the call. The damaged record is replaced then.
+  - If it is of a newer version, with `ErrorKind::Config`, whether the entry exists or not. Change the deadline with
+    that version.
+- **A deadline that no sweep can finish says how to change it.** If the copy did say that a sweep had begun deleting
+  the entry, those calls failed with `ErrorKind::Conflict` however often they were tried. They now fail as above.
 
 ## v0.8.1 - 2026-12-29
 

@@ -18,17 +18,27 @@
 //! run dies then, only the copy is left, and no other run comes to it. So a copy never
 //! counts by itself: whoever reads one asks [`what_counts`], and whoever changes the deadline,
 //! or deletes the entry for it, finishes the move first.
+//!
+//! That can't be done if the original can't be read. A sweep may have claimed it after it was
+//! copied, or claimed the entry as it is now, so what the copy says of that proves nothing. See
+//! [`give_up_original`].
 
 use super::{
-    CLAIMED_FOR_PURGE_MS, CLEARED_MS, NEVER_MS, ReverseMarker, Twin, create_due, drop_replaced_due, due_key,
+    CLAIMED_FOR_PURGE_MS, CLEARED_MS, Claim, NEVER_MS, ReverseMarker, Twin, create_due, drop_replaced_due, due_key,
     expiry_at_prefix,
 };
 use crate::backend::{Backend, Cas, is_clash};
 use crate::cipher::Cipher;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS};
 use crate::payload::{delete_best_effort, delete_unchanged, get_record};
+use crate::record_format::open_readable;
 use crate::record_keys::{Layout, RecordKey};
 use anyhow::Result;
+
+/// Before the etag of an original that can't be read, in the [`Twin::CopyOf`] of a copy that
+/// [`give_up_original`] has written a claim to. That is the etag of nothing, so if the original can
+/// be read again, by whoever has its key for one, it counts and is copied anew.
+const UNREAD: &str = "unread:";
 
 /// Moves the deadline of `name` that is at its hashed key, if one is. If there is another
 /// one at the usual key, that one stays: every store reads it first.
@@ -89,12 +99,7 @@ pub(crate) async fn move_deadline(
             None => copy.expires_at_ms != CLEARED_MS,
         });
         if is_current {
-            let moved = ReverseMarker {
-                expires_at_ms: CLEARED_MS,
-                twin: Some(Twin::Moved),
-                ..Default::default()
-            };
-            let was_moved = hashed.put_here(backend, cipher, &moved, Some(&etag)).await?;
+            let was_moved = hashed.put_here(backend, cipher, &moved(), Some(&etag)).await?;
             if was_moved == Cas::Ok && copy.is_some_and(|(copy, _)| copy.due_id != original.due_id) {
                 drop_replaced_due(backend, collection, name, &original).await;
             }
@@ -118,6 +123,104 @@ pub(crate) async fn move_deadline(
     crate::error::fail!(
         Conflict,
         "{}: kept changing while it was being moved, try again",
+        hashed.key
+    )
+}
+
+/// What is written over an original that doesn't count any more.
+fn moved() -> ReverseMarker {
+    ReverseMarker {
+        expires_at_ms: CLEARED_MS,
+        twin: Some(Twin::Moved),
+        ..Default::default()
+    }
+}
+
+/// Puts the original of a copy out of the way, for a change of the deadline of `name`, after
+/// [`move_deadline`] failed with `unreadable`. That can then finish.
+///
+/// The original may hold the claim of a sweep, on any version of the entry there has been. While
+/// it stands, that sweep can also claim a later one: it may have a key that isn't known here. So
+/// this takes two calls, unless there is no entry:
+///
+/// 1. The version there is now and the etag of the original are noted in the copy, as a claim,
+///    and the call fails. The original stays.
+/// 2. Once there is another version, the original is written over if it still has that etag. No
+///    sweep has claimed anything else in between then, nor will one, and every delete already
+///    sent is of the version noted or one before it.
+///
+/// # Errors
+///
+/// `unreadable`, with what to do, while the entry is the one that a sweep may be deleting. Also
+/// if the original is of a newer version, which is never written over.
+pub(super) async fn give_up_original(
+    backend: &dyn Backend,
+    cipher: &Cipher,
+    collection: &Collection,
+    name: &str,
+    unreadable: anyhow::Error,
+) -> Result<()> {
+    let prefix = expiry_at_prefix(collection);
+    let [usual, hashed] = [Layout::Usual, Layout::Hashed].map(|layout| RecordKey::new(&prefix, name, layout));
+    let entry_key = collection.key(name)?;
+    for _ in 0..MAX_UPDATE_ATTEMPTS {
+        let copy = get_record::<ReverseMarker>(backend, &usual.key, cipher).await?;
+        let Some((copy, copy_etag)) = copy else { return Ok(()) };
+        let Some(Twin::CopyOf(copied)) = &copy.twin else {
+            return Ok(());
+        };
+        let (sealed, etag) = backend.get_uncached(&hashed.key).await?;
+        let Some(etag) = etag else { return Ok(()) };
+        match open_readable::<ReverseMarker>(&hashed.key, &sealed, cipher) {
+            Ok(Err(_)) => {}
+            // It was something else that couldn't be read.
+            Ok(Ok(_)) => return Err(unreadable),
+            Err(newer) => {
+                return Err(newer.context(format!(
+                    "{name}: an expiry sweep of a newer version may be deleting this entry. Change its deadline with \
+                     that version"
+                )));
+            }
+        }
+        // After the original, whose claim is then on this version or one before it.
+        let entry_etag = backend.get_uncached(&entry_key).await?.1;
+        let noted = format!("{UNREAD}{etag}");
+        let claim = copy.claim.as_ref().filter(|_| *copied == noted);
+        let Some(claim) = claim else {
+            let deadline_ms = match &copy.claim {
+                Some(claim) => claim.deadline_ms,
+                None => Some(copy.expires_at_ms),
+            };
+            let claimed = ReverseMarker {
+                expires_at_ms: CLAIMED_FOR_PURGE_MS,
+                claim: Some(Claim {
+                    entry_etag,
+                    takeovers: 0,
+                    deadline_ms,
+                }),
+                twin: Some(Twin::CopyOf(noted)),
+                ..copy
+            };
+            // Either way the next round goes by what is there.
+            let _ = usual.put_here(backend, cipher, &claimed, Some(&copy_etag)).await?;
+            continue;
+        };
+        if entry_etag.is_some() && entry_etag == claim.entry_etag {
+            return Err(unreadable.context(format!(
+                "{name}: an expiry sweep may be deleting this entry: the record that would tell, {}, can't be read. To \
+                 keep the entry, write the entry again, with the same value if need be; if not, delete it. Then try \
+                 again. Don't delete that record",
+                hashed.key
+            )));
+        }
+        if hashed.put_here(backend, cipher, &moved(), Some(&etag)).await? == Cas::Ok {
+            tracing::warn!(target: "s3db::ttl", collection = %collection.prefix, name = %crate::redact::name(name), cause = %crate::redact::cause(unreadable.as_ref()), "replaced a deadline that can't be read, which is being changed");
+            return Ok(());
+        }
+    }
+    crate::error::fail!(
+        Conflict,
+        "{}: kept changing while its deadline was being changed, try again",
         hashed.key
     )
 }
