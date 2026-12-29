@@ -623,6 +623,18 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// and rename it over `dest` once it is whole, so a call that fails or is
     /// dropped leaves `dest` as it was. A `dest` that isn't a regular file,
     /// like a pipe, is written to as the bytes come.
+    ///
+    /// So the directory of `dest` has to accept new files and have room for the
+    /// object while the old file is still there. On Unix a replaced file keeps
+    /// its owner and group only as far as the process may set them, and it loses
+    /// its hard links (other names keep the old content), ACLs and other
+    /// extended attributes.
+    ///
+    /// A process that is killed during a download leaves the new file behind, as
+    /// `.s3db-download-*`, with part or all of the object in it. These drivers
+    /// never remove one: it can't be told from the file of a download that is
+    /// still running, in this process, another one or another machine sharing
+    /// the directory. Delete them when nothing is downloading there.
     async fn get_stream(&self, key: &str, dest: &Path) -> Result<()> {
         let _ = dest;
         Err(no_streaming(key, "get_stream"))

@@ -86,6 +86,24 @@ async fn a_writer_receives_the_stored_bytes() {
     }
 }
 
+/// The kind each driver gave for a destination that can't be created because its
+/// directory is missing, which callers may branch on.
+#[tokio::test]
+async fn a_missing_destination_directory_keeps_its_error_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    for (engine, kind) in [
+        (LocalEngine::Files, ErrorKind::NotFound),
+        (LocalEngine::Redb, ErrorKind::Other),
+    ] {
+        let backend = local(&dir.path().join(format!("{engine:?}")), engine);
+        assert_eq!(backend.put_cas("k", b"body".to_vec(), None).await.unwrap(), Cas::Ok);
+        let dest = dir.path().join("missing").join("dest");
+        let error = backend.get_stream("k", &dest).await.unwrap_err();
+        assert_eq!(ErrorKind::of(&error), kind, "{engine:?}: {error:#}");
+        assert!(error.to_string().contains("dest"), "{engine:?}: {error:#}");
+    }
+}
+
 /// The two halves of a download that stores nothing: what the backend writes
 /// is what the cipher reads.
 #[tokio::test]

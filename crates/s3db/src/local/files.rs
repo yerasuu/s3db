@@ -1278,15 +1278,22 @@ impl Backend for FilesBackend {
         // As in `get_stream_to`: the open handle keeps one version whole.
         drop(lock_file);
         let writing = || format!("writing {}", dest.display());
-        let download = Download::begin(dest).await.with_context(writing)?;
-        let mut file = download.file().with_context(writing)?;
+        // A missing destination directory has always been `NotFound` from this driver, and
+        // callers may branch on it.
+        let failed = |e: std::io::Error| {
+            let missing = e.kind() == std::io::ErrorKind::NotFound;
+            let error = anyhow::Error::new(e).context(writing());
+            if missing { ErrorKind::NotFound.tag(error) } else { error }
+        };
+        let download = Download::begin(dest).await.map_err(failed)?;
+        let mut file = download.file().map_err(failed)?;
         let permissions = in_one_step(move || {
             std::io::copy(&mut source, &mut file).context("copying the body")?;
             Ok(source.metadata().context("reading its permissions")?.permissions())
         })
         .await
         .with_context(writing)?;
-        download.finish(Some(permissions)).with_context(writing)
+        download.finish(Some(permissions)).map_err(failed)
     }
 
     #[cfg(feature = "streaming")]

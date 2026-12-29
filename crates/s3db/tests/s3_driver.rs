@@ -459,6 +459,15 @@ async fn a_download_cut_short_leaves_the_destination_as_it_was() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn a_missing_destination_directory_is_not_a_missing_key() {
+    let (_stub, s3) = Stub::start(Behaviour::NoEtag, Some(&[7; 1000])).await;
+    let dir = tempfile::tempdir().unwrap();
+    let error = s3.get_stream("k", &dir.path().join("missing/dest")).await.unwrap_err();
+    assert_eq!(s3db::ErrorKind::of(&error), s3db::ErrorKind::Other, "{error:#}");
+}
+
 /// Dropped with half the body in: a retry to the same path must find nothing in its way.
 #[cfg(feature = "streaming")]
 #[tokio::test]

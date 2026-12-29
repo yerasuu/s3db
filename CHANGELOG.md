@@ -66,10 +66,13 @@
   downloaded, and a failed one left part of an object there. The object now goes to a `.s3db-download-*` file next to
   the destination, renamed over it once whole.
   - The destination's directory has to accept new files, and have room for the object while the old file is there.
-  - A replaced file keeps its permissions (the `files` driver still gives it those of the stored file), but not its
-    owner, hard links or extended attributes. Links are followed; pipes and devices are written to as before.
-  - `files`: a destination directory that isn't there is no longer reported as `ErrorKind::NotFound`, which means the
-    key is missing.
+  - A replaced file keeps its permissions (the `files` driver still gives it those of the stored file) and, on Unix,
+    its owner and group as far as the process may set them, but not its hard links, ACLs or other extended attributes.
+    Links are followed; pipes and devices are written to as before.
+  - A process killed during a download leaves its `.s3db-download-*` file. s3db never removes one, as it can't tell it
+    from a download still running: delete them when nothing is downloading into that directory.
+  - `files`: a destination directory that isn't there is still `ErrorKind::NotFound`, and the message now names the
+    destination instead of the key.
 
 - **A directory created for an LSM log is synced before it is used.** `Table::open` synced the missing parents of the
   log only after creating them all, and never again: after a sync that failed, or a process that died in between, the

@@ -357,6 +357,39 @@ fn a_dropped_get_stream_never_overwrites_a_later_download_on_redb() {
     assert_a_dropped_download_leaves_a_later_one_alone(LocalEngine::Redb);
 }
 
+/// Writing into the destination kept its owner and group; replacing it has to hand them on.
+#[cfg(all(unix, feature = "streaming"))]
+#[tokio::test]
+async fn a_replaced_destination_keeps_its_owner_and_group() {
+    use std::os::unix::fs::{MetadataExt, chown};
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("dest");
+    std::fs::write(&dest, b"mine").unwrap();
+    let own = std::fs::metadata(&dest).unwrap();
+    // Another user for root, else another group the process belongs to.
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let groups = status.lines().find_map(|line| line.strip_prefix("Groups:"));
+    let other_group = groups
+        .into_iter()
+        .flat_map(str::split_whitespace)
+        .filter_map(|group| group.parse().ok())
+        .find(|&group| group != own.gid() && chown(&dest, None, Some(group)).is_ok());
+    let other_user = chown(&dest, Some(own.uid() + 1), None).is_ok();
+    if other_group.is_none() && !other_user {
+        eprintln!("skipped: no other owner or group to give the destination");
+        return;
+    }
+    let before = std::fs::metadata(&dest).unwrap();
+    for engine in [LocalEngine::Files, LocalEngine::Redb] {
+        let root = dir.path().join(format!("{engine:?}")).to_string_lossy().into_owned();
+        let db = LocalBackend::new(&LocalParams::new(root, engine));
+        assert_eq!(db.put_cas("k", b"body".to_vec(), None).await.unwrap(), Cas::Ok);
+        db.get_stream("k", &dest).await.unwrap();
+        let after = std::fs::metadata(&dest).unwrap();
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()), "{engine:?}");
+    }
+}
+
 /// Lets the abandoned step run once a transaction has committed, right before it writes
 /// `key`.
 #[derive(Debug)]
