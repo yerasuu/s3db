@@ -1885,3 +1885,30 @@ async fn a_leftover_listing_witness_in_a_hashed_index_is_not_a_record() {
         report.detection
     );
 }
+
+#[tokio::test]
+async fn the_epoch_of_a_hashed_sharded_index_is_not_counted_as_an_entry() {
+    let (bucket, cipher) = open("v0.7.1/files-xchacha", XCHACHA).await;
+    let db = bucket.db.as_ref();
+    let entries =
+        |report: &CheckReport| -> u64 { report.detection.of(Family::IndexEntries).map(|found| found.count).sum() };
+    // With the entries read, and with their keys alone to go by.
+    let by_keys = CheckOptions::default().with_sealed_formats(false);
+    let read = full_check(&bucket, &cipher).await;
+    let unread = check(db, Some(&cipher), &by_keys).await.unwrap();
+    let named = check(db, None, &CheckOptions::default()).await.unwrap();
+
+    for (at, directory) in ["idx/email/.h1", "idx/age/.h1-0123456789abcdef"].iter().enumerate() {
+        let key = format!("{directory}/.shard-epoch.json");
+        let epoch = cipher.seal(&key, b"epoch", CompressionStrategy::None).unwrap();
+        assert_eq!(db.put_cas(&key, epoch, None).await.unwrap(), Cas::Ok);
+
+        let after_read = full_check(&bucket, &cipher).await;
+        let after_unread = check(db, Some(&cipher), &by_keys).await.unwrap();
+        let after_named = check(db, None, &CheckOptions::default()).await.unwrap();
+        for (before, after) in [(&read, &after_read), (&unread, &after_unread), (&named, &after_named)] {
+            assert_eq!(entries(after), entries(before), "{at}: {:?}", after.detection);
+            assert_eq!(issues(after), issues(before), "{at}: {:?}", after.findings);
+        }
+    }
+}

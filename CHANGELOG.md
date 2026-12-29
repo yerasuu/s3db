@@ -23,6 +23,8 @@
 - **Nor does such an object keep `compat::check` from finding a bucket clean.** With a cipher and `sealed_formats`, one
   left in a hashed index was reported as `UnreadableRecords`, and counted as evidence of `IndexEntries`. It is now passed
   over for both, under the same rule. Without a cipher or `sealed_formats` entries aren't read, and it is still counted.
+- **`compat::check` no longer counts the epoch record of a sharded index as evidence of `IndexEntries`.** A hashed index
+  keeps `.shard-epoch.json` in its own directory, and it isn't an entry.
 
 ### New engine, under construction
 

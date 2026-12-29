@@ -562,10 +562,6 @@ impl Scan {
     /// without which a rehash can't move it. `false` if what is there turns out to be
     /// no entry, so that it isn't counted as one.
     async fn hashed_entry(&mut self, backend: &dyn Backend, cipher: &Cipher, key: &str, size: u64) -> Result<bool> {
-        // What a sharded index keeps of its own there.
-        if key.ends_with("/.shard-epoch.json") {
-            return Ok(true);
-        }
         let Some(sealed) = self.stored_record(backend, key, size).await? else {
             return Ok(true);
         };
@@ -624,6 +620,10 @@ impl Scan {
                 return Ok(());
             }
             Kind::HashedIndexEntry => {
+                // What a sharded index keeps of its own there, whether or not it holds any entry.
+                if key.ends_with("/.shard-epoch.json") {
+                    return Ok(());
+                }
                 // Where entries aren't read, the key is all there is to go by.
                 let is_entry = match cipher.filter(|_| self.reads_entries) {
                     Some(cipher) => self.hashed_entry(backend, cipher, key, size).await?,
