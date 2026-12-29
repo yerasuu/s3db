@@ -2,7 +2,11 @@
 #![allow(deprecated)]
 
 use crate::faulty::{Fault, Faulty, Op, Unconditional};
+use crate::history_undated::{UNREADABLE, overwrite, unreadable};
 use anyhow::{Result, bail};
+use s3db::backup::{
+    BackupOptions, Destination, OnExisting, RestoreOptions, Source, backup_collection, restore_collection,
+};
 use s3db::compat::{ApplyOptions, ApplyReport, CheckOptions, Issue, Step, StepOutcome, apply, check};
 use s3db::ttl::{clear_expiry, expire_due, expiry_of, set_expiry};
 use s3db::{
@@ -299,6 +303,96 @@ async fn a_copy_of_a_deadline_changed_before_a_run_died_expires_nothing() {
                 }
             }
         }
+    }
+}
+
+/// Runs the move until it dies right after its copy of the deadline is there, which `change`
+/// got in before.
+async fn die_after_copying(backend: &Arc<Faulty>, cipher: &Cipher, change: impl Future<Output = ()> + Send + 'static) {
+    backend.next(Op::Put, USUAL_DEADLINE, Fault::After(Box::pin(change)));
+    // The time of creation is moved first, in two writes.
+    let dying = Dying::new(backend.clone(), 3, true);
+    let options = ApplyOptions::default().with_steps([Step::MoveTimes]);
+    let died = apply(&dying, cipher, &options).await;
+    assert!(dying.is_dead() && !backend.has_faults(), "{died:?}");
+    let usual = backend.get(USUAL_DEADLINE).await.unwrap();
+    assert!(usual.1.is_some(), "it died before the copy");
+}
+
+// One that has passed isn't restored.
+const BACKED_UP: u64 = 8_000_000_000;
+
+/// Deletes the entry with [`BACKED_UP`] as its deadline, and returns a backup of that.
+async fn back_up_deleted(backend: &dyn Backend, cipher: &Cipher, root: &Path) -> Arc<Faulty> {
+    set(backend, cipher, BACKED_UP).await;
+    REPOS.delete(backend, cipher, NAME).await.unwrap();
+    let (stored, _) = Faulty::new(&root.join("backup"));
+    let (from, to) = (Source::new(backend, cipher), Destination::new(stored.as_ref(), cipher));
+    let backed_up = backup_collection(from, to, &REPOS, "daily", BackupOptions::default()).await;
+    backed_up.unwrap();
+    stored
+}
+
+async fn restore(stored: &dyn Backend, backend: &dyn Backend, cipher: &Cipher) {
+    let (from, to) = (Source::new(stored, cipher), Destination::new(backend, cipher));
+    let options = RestoreOptions::default().on_existing(OnExisting::Overwrite);
+    let restored = restore_collection(from, to, &REPOS, "daily", options).await;
+    restored.unwrap();
+}
+
+/// A copy that doesn't count is no deadline of the destination's, which a restore would keep.
+#[tokio::test]
+async fn a_restore_gives_a_deleted_entry_its_deadline_over_a_copy_that_does_not_count() {
+    for (changed, expected) in [(None, BACKED_UP), (Some(BACKED_UP + 5), BACKED_UP + 5)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher, _) = copied(dir.path()).await;
+        let stored = back_up_deleted(backend.as_ref(), &cipher, dir.path()).await;
+        let (other, other_cipher) = (backend.sibling(), cipher.clone());
+        let change = async move {
+            match changed {
+                Some(seconds) => set(other.as_ref(), &other_cipher, seconds).await,
+                None => clear_expiry(other.as_ref(), &other_cipher, &REPOS, NAME).await.unwrap(),
+            }
+        };
+        die_after_copying(&backend, &cipher, change).await;
+        assert_eq!(deadline(backend.as_ref(), &cipher).await, changed.map(at));
+
+        restore(stored.as_ref(), backend.as_ref(), &cipher).await;
+
+        let (entry, _) = REPOS.get::<u32>(backend.as_ref(), &cipher, NAME).await.unwrap();
+        assert!(entry.is_none(), "{changed:?}: not deleted any more");
+        assert_eq!(
+            deadline(backend.as_ref(), &cipher).await,
+            Some(at(expected)),
+            "{changed:?}"
+        );
+        assert!(move_times(backend.as_ref(), &cipher).await.is_complete(), "{changed:?}");
+        assert_eq!(
+            deadline(backend.as_ref(), &cipher).await,
+            Some(at(expected)),
+            "{changed:?}"
+        );
+    }
+}
+
+/// Whether the copy counts can't be told then, and the restore could never be finished.
+#[tokio::test]
+async fn a_restore_leaves_a_copy_whose_original_cannot_be_read() {
+    for what in UNREADABLE {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cipher, _) = copied(dir.path()).await;
+        let stored = back_up_deleted(backend.as_ref(), &cipher, dir.path()).await;
+        die_after_copying(&backend, &cipher, async {}).await;
+        let hashed = list_all_keys(backend.as_ref(), "repos/.expiry-at/.by-hash/")
+            .await
+            .unwrap();
+        let [hashed] = hashed.try_into().unwrap();
+        overwrite(backend.as_ref(), &hashed, unreadable(what, &cipher, &hashed)).await;
+        let before = backend.get(USUAL_DEADLINE).await.unwrap();
+
+        restore(stored.as_ref(), backend.as_ref(), &cipher).await;
+
+        assert_eq!(backend.get(USUAL_DEADLINE).await.unwrap(), before, "{what}");
     }
 }
 

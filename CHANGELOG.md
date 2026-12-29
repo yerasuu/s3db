@@ -61,6 +61,8 @@
   that run died right after the copy. `expiry_of` went on giving the old deadline, and `expire_due` could delete the
   entry when it came. Now `expiry_of` and backups ignore such a copy, and `expire_due` finishes the move before it
   decides. Copies that earlier runs left are covered too.
+- Restoring a backup gives a deleted entry its deadline back also where such a copy is left. The copy passed for a
+  deadline the collection had, so the one in the backup was skipped and the entry, once restored, never expired.
 
 - **A dropped or failed `get_stream` no longer touches the destination.** The `files`, `redb`, `s3` and `r2` drivers
   wrote into it: a call cancelled by a timeout could go on to truncate or overwrite what a retry to the same path had

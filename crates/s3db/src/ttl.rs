@@ -65,14 +65,14 @@ use crate::backend::{Backend, Cas, delete_marking, is_permanent};
 use crate::cipher::Cipher;
 use crate::clock;
 use crate::collection::{Collection, MAX_UPDATE_ATTEMPTS, PurgeState, SoftPurge, UPDATE_BASE_BACKOFF};
-use crate::error::is_corrupt;
+use crate::error::{ErrorKind, is_corrupt};
 use crate::migrate::digest;
 use crate::naming::validate_path;
 use crate::ordinal;
 use crate::payload::{
     delete_best_effort, delete_confirmed, get_record_or_default, list_all_keys, open_record, put_json,
 };
-use crate::record_format::{RecordFormat, decode_readable, open_readable};
+use crate::record_format::{RecordFormat, open_readable};
 use crate::record_keys::{self, Found, Layout, Read, RecordKey, Whose, needs_hashed};
 use crate::spool::without_replay;
 use anyhow::Result;
@@ -808,7 +808,7 @@ async fn put_cleared(
 }
 
 /// Whether something is stored as `name`'s deadline that a restore has to leave
-/// alone. A record that can't be read is.
+/// alone. A record that can't be read is, and a copy whose original can't be.
 pub(crate) async fn has_expiry_record(
     backend: &dyn Backend,
     cipher: &Cipher,
@@ -816,12 +816,18 @@ pub(crate) async fn has_expiry_record(
     name: &str,
 ) -> Result<bool> {
     let Found { at, sealed, etag } = find_deadline(backend, collection, name, Read::Uncached).await?;
-    let cleared = || {
-        let plain = cipher.open(&at.key, &sealed).ok()?;
-        let marker = decode_readable::<ReverseMarker>(&at.key, &plain).ok()??;
-        Some(marker.expires_at_ms == CLEARED_MS)
+    if etag.is_none() {
+        return Ok(false);
+    }
+    let Ok(Ok(marker)) = open_readable::<ReverseMarker>(&at.key, &sealed, cipher) else {
+        return Ok(true);
     };
-    Ok(etag.is_some() && cleared() != Some(true))
+    match what_counts(backend, cipher, collection, name, marker).await {
+        Ok(marker) => Ok(marker.expires_at_ms != CLEARED_MS),
+        // Damaged, or of a newer version. Failing would leave the restore unfinished for good.
+        Err(error) if matches!(ErrorKind::of(&error), ErrorKind::Corrupt | ErrorKind::Config) => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 /// Removes every entry whose deadline has passed at `now`, usually
